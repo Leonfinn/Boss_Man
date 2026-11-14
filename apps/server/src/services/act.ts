@@ -54,6 +54,7 @@ export function actVerdict(i: ActInput): ActResult {
 export function createActCap(opts: { perHour?: number; now?: () => Date } = {}) {
   const perHour = opts.perHour ?? ACT_PER_HOUR;
   const now = opts.now ?? (() => new Date());
+  // shortcut: act's hourly count is in memory and starts again when the server restarts; lost on restart, harmless because it can only make act stricter for a moment, never looser (BOS-339).
   const hits = new Map<string, number[]>();
   const HOUR_MS = 60 * 60 * 1000;
   /** Whether this company still has room this hour, and if so, spends one (so the caller can act on a true answer). */
