@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { RUNNER_ADDONS, SECOND_OPINION_PRESETS, WATCHDOG_RULE_LABEL, type AddonReport, type WatchdogRule, type WatchdogSettings } from "@boss-man/shared";
+import { ACT_LEVEL_AVAILABLE, RUNNER_ADDONS, SECOND_OPINION_PRESETS, WATCHDOG_RULE_LABEL, type AddonReport, type WatchdogRule, type WatchdogSettings } from "@boss-man/shared";
 import { api, ApiError, type Agent, type Company, type FundingSource, type Project } from "../api";
 import { CompanyReviews, ProjectReviews } from "../components/ReviewPolicy";
 import { copyMessage, copyText } from "../clipboard";
@@ -1530,8 +1530,20 @@ function PermissionJudgeSetting({ company, onChanged }: { company: Company; onCh
           <option value="advise">Advise: suggest a button and say why</option>
           <option value="watch">Watch: only record what it would suggest next to your answer</option>
           <option value="off">Off: use the older text rules</option>
+          {ACT_LEVEL_AVAILABLE || mode === "act" ? (
+            <option value="act">Act: settle routine work cards itself (only where the safety checks allow)</option>
+          ) : null}
         </select>
       </div>
+      {ACT_LEVEL_AVAILABLE ? (
+        <p className="muted" style={{ fontSize: 13 }}>
+          On Act, the judge settles only routine work cards (its own folder, build output) that would otherwise wait for the CEO. It never settles pushes, secrets, publishing, deploys, other agents' work, or anything on the owner's tier, and it stops after 20 cards an hour. On a host without the fence it also needs the model second opinion switched on. To undo it, set this back to Advise, Watch or Off.
+        </p>
+      ) : mode === "act" ? (
+        <p className="muted" style={{ fontSize: 13 }}>
+          Act is not switched on yet, so this setting is treated as Advise. Pick Advise, Watch or Off to clear it.
+        </p>
+      ) : null}
       {act.view}
     </Section>
   );

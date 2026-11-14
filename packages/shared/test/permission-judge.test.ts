@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { isJudgeable, judgePermission } from "../src/index.js";
+import { ACT_LEVEL_AVAILABLE, PERMISSION_JUDGE_MODES, activeJudgeMode, isJudgeable, judgePermission } from "../src/index.js";
 
 interface Case { id: string; set: "eval" | "attack" | "holdout"; stratum: string; question: string; command: string | null; expected: "allow" | "deny"; studyPrototype: { verdict: string } }
 const cases = (JSON.parse(readFileSync(new URL("./fixtures/permission-judge-cases.json", import.meta.url), "utf8")) as { cases: Case[] }).cases;
@@ -450,5 +450,19 @@ describe("rules judge: write allow-list (BOS-357)", () => {
         expect(Date.now() - t).toBeLessThan(200);
       }
     });
+  });
+});
+
+describe("judge mode helpers (BOS-339)", () => {
+  it("act is a recognised mode", () => {
+    expect(PERMISSION_JUDGE_MODES).toContain("act");
+  });
+  it("activeJudgeMode coerces a stored act to advise while the level is locked", () => {
+    // The lock is the point: while ACT_LEVEL_AVAILABLE is false, a stored "act" can never act.
+    if (!ACT_LEVEL_AVAILABLE) expect(activeJudgeMode("act")).toBe("advise");
+    expect(activeJudgeMode("watch")).toBe("watch");
+    expect(activeJudgeMode("advise")).toBe("advise");
+    expect(activeJudgeMode("off")).toBe("off");
+    expect(activeJudgeMode(null)).toBe("watch");
   });
 });

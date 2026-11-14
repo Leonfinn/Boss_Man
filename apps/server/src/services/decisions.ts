@@ -17,6 +17,7 @@ import {
   isJudgeable,
   judgePermission,
   commandOf,
+  activeJudgeMode,
   type JudgeReading,
   type PermissionJudgeMode,
   TEMP_CLEANUP_RULE,
@@ -38,6 +39,7 @@ import {
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import type { SecondOpinionCard, SecondOpinionResult } from "./second-opinion.js";
+import { actVerdict, createActCap } from "./act.js";
 import { record } from "./activity.js";
 import { REVIEW_REASON } from "./review-kinds.js";
 import { type CardLint, type HostFacts, NOT_OVERRIDABLE, lintLines, lintOwnerSteps } from "./steps.js";
@@ -575,6 +577,8 @@ export type AnswerExtra = {
   handled?: { summary: string; at: string };
   /** The CEO answered with the decisions tool: recorded as theirs, with its note as the reason (BOS-111). */
   settledBy?: { agentId: string };
+  /** The permission judge settled it at the act level (BOS-339): recorded as the judge's, not a person's. */
+  settledByJudge?: boolean;
   /** A model change the owner edited before approving; checked with the same validator as the tool. */
   modelConfig?: AgentModelConfig;
   /**
@@ -610,7 +614,8 @@ export type SecondNote = { state: "pending" } | { state: "allow" } | { state: "d
 /** Asks the company's model, if it has one switched on (BOS-338). */
 export type SecondOpinionHook = { enabled: (companyId: string) => Promise<boolean>; ask: (companyId: string, card: SecondOpinionCard) => Promise<SecondOpinionResult> };
 
-export type Settled = { agentId: string; name: string; note: string | null; at: string };
+/** Who settled a card: a team member (agentId set), or the permission judge at the act level (BOS-339: agentId null, by "judge"). */
+export type Settled = { agentId: string | null; name: string; note: string | null; at: string; by?: "judge" };
 
 /** How long a permission or plan request waits with the CEO before it moves to the owner: the runner gives up at 10 minutes (BOS-111, BOS-119). */
 export const CEO_HANDOVER_MINUTES = 5;
@@ -796,6 +801,8 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
 export function decisionsService(db: Db, send: Sender, now: () => Date = () => new Date(), isConnected: (runnerId: string) => boolean = () => false, log: (message: string) => void = () => {}, workspaceRoot?: string) {
   // The record of permission decisions (BOS-306); app.ts swaps in one that writes log lines.
   let permLog: PermissionLog = createPermissionLog();
+  // The act level's hourly brake, per company (BOS-339). In memory, like permLog's hour.
+  const actCap = createActCap({ now });
   let wake: WakeHook | null = null;
   let cancelRun: ((runId: string) => Promise<{ endedHere?: boolean }>) | null = null;
   let onEngagement: EngagementHook | null = null;
@@ -1063,6 +1070,24 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       })
       .where(and(eq(decisions.id, decisionId), sql`${decisions.context} #>> '{judge,second,state}' = 'pending'`));
     if (note.state === "failed") log(`second opinion for decision ${decisionId} failed (${note.reason}); the rules judge decided alone`);
+  }
+
+  /**
+   * Whether this run is actually inside the agent fence (BOS-339): the runner reports `fenced` on run.started when the
+   * server asked for the fence and it could be set up. The server does not ask for it yet (BOS-325 owns that), so this
+   * is false for a host that merely could fence; act never trusts "could fence" as "is fenced".
+   */
+  async function isFencedRun(runId: string, companyId: string): Promise<boolean> {
+    const [ev] = await db
+      .select({ payload: runnerEvents.payload })
+      .from(runnerEvents)
+      .where(and(eq(runnerEvents.type, "run.started"), sql`${runnerEvents.payload}->>'runId' = ${runId}`))
+      .limit(1);
+    if (!ev) return false;
+    // The event row belongs to a runner; its company is checked so one company's run can't be read through another's.
+    const [r] = await db.select({ companyId: runners.companyId }).from(runnerEvents).innerJoin(runners, eq(runnerEvents.runnerId, runners.id)).where(and(eq(runnerEvents.type, "run.started"), sql`${runnerEvents.payload}->>'runId' = ${runId}`)).limit(1);
+    if (r && r.companyId !== companyId) return false;
+    return (ev.payload as { fenced?: boolean }).fenced === true;
   }
 
   async function tellCeo(companyId: string, question: string, agentId?: string) {
@@ -1445,16 +1470,27 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const always = tier === "owner" ? alwaysChoices(info, explain) : [];
       // The rules judge (BOS-337) only picks which button is suggested. The policy above already decided who answers; nothing here answers a card.
       const [company] = await db.select({ mode: companies.permissionJudge }).from(companies).where(eq(companies.id, runner.companyId));
-      const judgeMode = company?.mode ?? "watch";
+      // The stored setting, and the mode the pipeline acts on: a stored "act" reads as "advise" while the level is locked (BOS-339).
+      const storedMode = company?.mode ?? "watch";
+      const judgeMode = activeJudgeMode(storedMode);
       const judgedCommand = commandOf(info.rawInput);
       // Very long commands are not judged (the old recommendation stays): the patterns are not built for them and this runs on the server loop.
       const reading = judgeMode === "off" || !isJudgeable(judgedCommand) ? null : judgePermission(`${explain.title}. ${explain.summary}`, judgedCommand, run?.ticketId ?? undefined, workspaceRoot && (run?.ticketId ?? run?.agentId) ? `${workspaceRoot}/${run?.ticketId ?? run?.agentId}`.replace(/[^A-Za-z0-9]/g, "-") : undefined, workspaceRoot);
       // The model second opinion (BOS-338) is asked only when the rules judge allows: it can only make a card stricter.
-      const askSecond = !!reading && reading.verdict === "allow" && judgeMode !== "off" && !!secondOpinion && (await secondOpinion.enabled(runner.companyId).catch(() => false));
+      const modelOn = !!reading && reading.verdict === "allow" && judgeMode !== "off" && !!secondOpinion && (await secondOpinion.enabled(runner.companyId).catch(() => false));
+      // At act (BOS-339) only a band-B card on the CEO's tier can be settled by the judge at all; on an unfenced run the
+      // model has to agree, so it is asked and awaited up front rather than in the background. Every other case keeps
+      // the normal background ask, and an owner-tier or band-A card never reaches the act path.
+      const fenced = judgeMode === "act" && tier === "ceo" ? await isFencedRun(event.runId, runner.companyId) : false;
+      // On an unfenced run act needs the model to answer before it can decide, so it is asked here (bounded by the same deadline).
+      const actNeedsModel = judgeMode === "act" && tier === "ceo" && !!reading && reading.verdict === "allow" && !fenced;
+      const askSecond = modelOn && (judgeMode !== "act" || actNeedsModel);
       const judge: JudgeNote | undefined = reading && judgeMode !== "off" ? { mode: judgeMode, verdict: reading.verdict, row: reading.row, reason: reading.reasonLabel, ...(askSecond ? { second: { state: "pending" as const } } : {}) } : undefined;
       const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}), toolTitle: event.title, toolInput: inputFingerprint(event.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always } : {}) };
       // workingCopy stays when it falls to the owner (CEO paused), so the card and the audit still say so.
       const stored = { ...context, rule, ...(workingCopy ? { workingCopy } : {}), ...(ladder ? { ...(rule === TEMP_CLEANUP_RULE ? { tempCleanup: true } : {}), ladder } : {}) };
+      // At act, on an unfenced run, ask the model now and keep its verdict: the card's fate depends on it.
+      let actSecond: SecondNote | undefined = judge?.second;
       const [row] = await db
         .insert(decisions)
         .values({
@@ -1476,8 +1512,14 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         })
         .onConflictDoNothing()
         .returning({ id: decisions.id, question: decisions.question });
-      // Asked in the background: the runner's events wait on this function, and a slow model must not hold up every agent's events.
-      if (row && askSecond && secondOpinion) {
+      // At the act level on an unfenced run, the model must answer before the judge can decide: ask it now and record it.
+      if (row && actNeedsModel && secondOpinion) {
+        const ownTicket = run?.ticketId ?? null;
+        const r = await secondOpinion.ask(runner.companyId, { question: `${explain.title}. ${explain.summary}`, command: judgedCommand, ownTicket }).catch((err: Error): SecondOpinionResult => ({ failed: err.message }));
+        await settleSecondOpinion(row.id, r);
+        actSecond = "failed" in r ? { state: "failed", reason: r.failed } : r.verdict === "deny" ? { state: "deny", reason: r.reason } : { state: "allow" };
+      } else if (row && askSecond && secondOpinion) {
+        // Asked in the background: the runner's events wait on this function, and a slow model must not hold up every agent's events.
         const ownTicket = run?.ticketId ?? null;
         const p = secondOpinion
           .ask(runner.companyId, { question: `${explain.title}. ${explain.summary}`, command: judgedCommand, ownTicket })
@@ -1486,7 +1528,25 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           .finally(() => secondInFlight.delete(p));
         secondInFlight.add(p);
       }
-      if (row && ceoId && "ladder" in stored && stored.ladder) {
+      // The act level (BOS-339): when every condition holds and the hourly cap has room, the judge settles the card
+      // itself through the normal answer path, so the runner is told, the audit is written and the card reads
+      // "allowed by the judge". A refusal (band A, owner tier, model off/deny/failed, over the cap) leaves it open.
+      let actedDecisionId: string | null = null;
+      if (row && judgeMode === "act") {
+        const verdict = actVerdict({ tier, ladderRung: ladder?.rung, explain, judgeVerdict: reading?.verdict ?? "deny", second: actSecond, fenced });
+        if (verdict.act && actCap.take(runner.companyId)) {
+          const audit = `permission judge (act): decision ${row.id} settled ALLOW band=B fenced=${fenced} second=${actSecond?.state ?? "none"} run=${event.runId} agent=${agent?.name ?? (run?.agentId ?? "?")}`;
+          log(audit);
+          const settledAnswer = await this.answer(row.id, ALLOW, { settledByJudge: true, note: `allowed by the judge (band B, ${fenced ? "the rules judge allowed on a fenced run" : `both judges allowed; model second opinion ${actSecond?.state ?? "allow"}`})` }).catch((err: Error) => (log(`permission judge (act): could not settle decision ${row.id}: ${err.message}`), null));
+          if (settledAnswer) actedDecisionId = row.id;
+        } else if (!verdict.act) {
+          log(`permission judge (act): decision ${row.id} left for the human (${verdict.why})`);
+        } else {
+          log(`permission judge (act): decision ${row.id} left for the human (hourly cap ${actCap.cap} reached)`);
+        }
+      }
+      // An act card is already settled, so it must not also wake the CEO about a card that is answered.
+      if (!actedDecisionId && row && ceoId && "ladder" in stored && stored.ladder) {
         await wakeLadderCeo(runner.companyId, row, stored as typeof stored & { ladder: Ladder }, ceoId, [
           `A permission request is waiting for you (decision ${row.id}): ${row.question}`,
           `Command: ${explain.command ?? ""}`,
@@ -2295,6 +2355,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         return null;
       }
       // The server's own guard (BOS-149): a CEO answer may never settle an owner-only card, whatever the tool text says.
+      // The permission judge (BOS-339) is not the CEO and never reaches this path with an owner-tier card (the caller
+      // checks tier "ceo"), so its own refusal rules are enforced where it is wired, not here.
       if (extra.settledBy) {
         // The Scrum Master settles its own alerts through `settledBy` too, so the "not yours yet" rung
         // rule only applies when the settler is the CEO (BOS-64) — the rest of the refusal does not.
@@ -2335,7 +2397,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // on ctx itself, so reopening a card later restores the pre-answer context without this record.
       let settled: Settled | undefined;
       let settledContext: DecisionContext | undefined;
-      if (extra.settledBy) {
+      if (extra.settledByJudge) {
+        // The permission judge at the act level (BOS-339): not a person, so no agent id; the note is the verdict.
+        settled = { agentId: null, name: "the permission judge", note: extra.note?.trim().replace(/\s+/g, " ").slice(0, 500) || "allowed by the judge", at: now().toISOString(), by: "judge" };
+        settledContext = { ...(ctx as object), settled } as DecisionContext;
+      } else if (extra.settledBy) {
         const [who] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, extra.settledBy.agentId));
         settled = { agentId: extra.settledBy.agentId, name: who?.name ?? "the CEO", note: extra.note?.trim().replace(/\s+/g, " ").slice(0, 500) || null, at: now().toISOString() };
         settledContext = { ...(ctx as object), settled } as DecisionContext;
@@ -2417,7 +2483,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const [permRun] = await db.select({ endedAt: runs.endedAt }).from(runs).where(eq(runs.id, ctx.runId));
         delivered = send(ctx.runnerId, { type: "permission.decide", runId: ctx.runId, requestId: ctx.requestId, verdict: allowed ? "allow" : "deny" });
         const [asked] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, ctx.runId));
-        permLog.answer({ companyId: d.companyId, runId: ctx.runId, agentId: asked?.agentId ?? null, ticketId: asked?.ticketId ?? null, decisionId: id, answeredBy: extra.settledBy ? "ceo" : "owner", answer });
+        permLog.answer({ companyId: d.companyId, runId: ctx.runId, agentId: asked?.agentId ?? null, ticketId: asked?.ticketId ?? null, decisionId: id, answeredBy: extra.settledByJudge ? "judge" : extra.settledBy ? "ceo" : "owner", answer });
         if (!delivered && permRun?.endedAt) {
           // The agent has finished, so there is nothing to deliver to: record that and don't alarm the owner (BOS-342).
           await db.update(decisions).set({ context: { ...ctx, ...(repeatsNow ? { repeats: repeatsNow } : {}), delivered: "run_ended" } }).where(eq(decisions.id, id));
