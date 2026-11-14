@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api, REVIEW_KINDS, RISKS, type Agent, type ReviewerRef, type ReviewKindName, type ReviewPolicy } from "../api";
 import { usePoll } from "../hooks";
 import { SaveButton, useSaveState } from "./SaveButton";
+import { Loader } from "./Loader";
 
 // Mirrors the server's defaults (packages/shared/src/review-policy.ts) for "Reset to defaults".
 const DEFAULTS: ReviewPolicy = {
@@ -76,7 +77,8 @@ export function ReviewPolicyTable({ value, onChange, agents, idPrefix }: { value
   };
   return (
     // Seven columns of selects are wider than a card: scroll inside it rather than past its edge.
-    <div style={{ overflowX: "auto" }}>
+    // Vertical stays hidden so a one-pixel overflow can't swallow the page's wheel (BOS-554).
+    <div style={{ overflowX: "auto", overflowY: "hidden" }}>
     <table style={{ width: "100%", borderCollapse: "collapse" }}>
       <thead>
         <tr style={{ textAlign: "left" }}>
@@ -143,7 +145,7 @@ export function CompanyReviews({ companyId, agents }: { companyId: string; agent
       setBusy(false);
     }
   };
-  if (!form) return <p className="muted">Loading…</p>;
+  if (!form) return <Loader label="Loading the review policy" />;
   return (
     <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <ReviewPolicyTable value={form} onChange={setForm} agents={agents} idPrefix="co" />

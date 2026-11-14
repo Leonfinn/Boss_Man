@@ -4,8 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company, Decision } from "../src/api";
 import { Decisions } from "../src/pages/Decisions";
 import { when } from "../src/pages/Runs";
+import { clearAllDrafts } from "../src/drafts";
 
 afterEach(() => {
+  clearAllDrafts();
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -34,6 +36,7 @@ const decision = (over: Partial<Decision> = {}): Decision => ({
   score: 52.4,
   parts: { blocking: 30, urgency: 12, age: 10.4, liveRun: 0 },
   reasons: ["Waiting 40 min"],
+  ageReason: "Waiting 40 min",
   dueDate: null,
   ...over,
 });
@@ -69,27 +72,42 @@ describe("decision queue", () => {
     render(<Decisions decisions={[plan]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     expect(screen.getByText("Skills: dogfood.", { exact: false })).toBeTruthy();
     fireEvent.click(screen.getByRole("checkbox", { name: /Rae/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Hire the ticked ones" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hire the ticked ones, recommended" }));
     await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/decisions/d1/answer", expect.objectContaining({ body: JSON.stringify({ answer: "Hire the ticked ones", picks: [0] }) })));
+  });
+
+  it("a hire card lists the skills the new agent gets from its first run (BOS-889)", () => {
+    const hire = decision({
+      kind: "approval",
+      question: "The CEO wants to hire Ada as QA.",
+      options: ["Hire", "Don't hire"],
+      recommendedOption: "Hire",
+      context: { type: "hire", proposal: { skills: ["triage", "copy"] } },
+    });
+    render(<Decisions decisions={[hire]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText(/triage, copy\. They have them from their first run\./)).toBeTruthy();
+    // A hire with no skills shows no skills line.
+    cleanup();
+    render(<Decisions decisions={[decision({ kind: "approval", question: "The CEO wants to hire Rae.", options: ["Hire", "Don't hire"], recommendedOption: "Hire", context: { type: "hire", proposal: {} } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.queryByText("Skills:", { exact: false })).toBeNull();
   });
 
   it("shows the score, what it blocks and the recommendation, and answers with one click", async () => {
     const fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
     vi.stubGlobal("fetch", fetch);
     const onAnswered = vi.fn();
-    render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={onAnswered} />);
+    const { container } = render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={onAnswered} />);
 
     expect(screen.getByRole("heading", { name: "App Co has used 92% of its $60 budget. Raise it?" })).toBeTruthy();
-    expect(screen.getByLabelText("Score 52")).toBeTruthy();
-    expect(screen.getByRole("link", { name: "APP-3 Checkout error states" }).getAttribute("href")).toBe("#/tickets/t1");
-    expect(screen.getByText("Score 52: 30 for the tasks it blocks + 12 for being due soon + 10.4 for waiting.")).toBeTruthy();
-    // The legend folds away behind one line (BOS-245), so it opens before it can be read.
-    fireEvent.click(screen.getByText("How the ranking works"));
-    expect(screen.getByText(/what it holds up: tasks it blocks, or 5 when an agent is paused/)).toBeTruthy();
+    // (BOS-1236) The score column, its bars and its fold are gone: plain pills say what the card holds up.
+    expect(container.querySelector(".score")).toBeNull();
+    expect(container.querySelector(".parts")).toBeNull();
+    expect(screen.queryByText("What the score means")).toBeNull();
+    expect(screen.getByText("Holds up APP-3")).toBeTruthy();
     // The list really is newest first, so the subtitle says so rather than "ranked by what they unblock".
-    expect(screen.getByText(`1 decision waiting in ${company.name}, newest first.`, { exact: false })).toBeTruthy();
+    expect(screen.getByText(`1 decision to do in ${company.name}, newest first.`, { exact: false })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Raise to $80" }));
+    fireEvent.click(screen.getByRole("button", { name: "Raise to $80, recommended" }));
     await waitFor(() => expect(screen.getByText("Answered: Raise to $80.")).toBeTruthy());
     expect(fetch).toHaveBeenCalledWith("/api/decisions/d1/answer", expect.objectContaining({ method: "POST", body: JSON.stringify({ answer: "Raise to $80" }) }));
     expect(onAnswered).toHaveBeenCalled();
@@ -222,22 +240,67 @@ describe("decision queue", () => {
       refs: { "APP-70": { ticketId: "t70", ref: "APP-70", title: "Restore proof" } },
     });
     render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    expect(screen.getByRole("link", { name: "APP-70" }).getAttribute("href")).toBe("#/tickets/t70");
-    expect(screen.getByRole("link", { name: "APP-71 Release" }).getAttribute("href")).toBe("#/tickets/t71");
+    // (BOS-1236) The ticket is a small chip in the head line (its title is the tooltip) and the text still links known references.
+    const links = screen.getAllByRole("link", { name: "APP-70" });
+    expect(links.map((l) => l.getAttribute("href"))).toEqual(["#/tickets/t70", "#/tickets/t70"]);
+    expect(links[0]!.getAttribute("title")).toBe("Restore proof");
+    expect(screen.getByText("Holds up APP-70 +1 more")).toBeTruthy();
     expect(screen.queryByRole("link", { name: "ZZZ-9" })).toBeNull();
     expect(screen.getByRole("heading", { name: /ZZZ-9/ })).toBeTruthy();
   });
 
-  it("explains a paused agent's score", () => {
-    render(<Decisions decisions={[decision({ score: 5, parts: { blocking: 0, urgency: 0, age: 0, liveRun: 5 } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    expect(screen.getByText("Score 5: 5 for a paused agent + 0 for waiting.")).toBeTruthy();
+  it("says in words that an agent is waiting on the owner, and when it is due (BOS-1236)", () => {
+    render(<Decisions decisions={[decision({ blocks: [], dueDate: "2026-11-14T12:00:00Z", parts: { blocking: 0, urgency: 0, age: 0, liveRun: 5 } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText("CEO is waiting on you")).toBeTruthy();
+    expect(screen.getByText(/^Due .*\b1[3-5]\b/)).toBeTruthy();
+    expect(screen.queryByText(/Holds up/)).toBeNull();
+  });
+
+  it("shows no score line or number for a card scoring 0 (BOS-804)", () => {
+    const { container } = render(<Decisions decisions={[decision({ score: 0, parts: { blocking: 0, urgency: 0, age: 0, liveRun: 0 }, reasons: ["Raised just now"], ageReason: "Raised just now", blocks: [] })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.queryByText(/Score 0/)).toBeNull();
+    expect(screen.queryByText(/for waiting/)).toBeNull();
+    expect(screen.queryByLabelText(/^Score/)).toBeNull();
+    expect(container.querySelector(".parts")).toBeNull();
+  });
+
+  it("says how long ago a card was raised, not 'just now', once it is minutes old (BOS-804)", () => {
+    const eightMin = new Date(Date.now() - 8 * 60_000).toISOString();
+    // The server sends the age as a rank reason too ("Raised just now" under an hour): the card must not
+    // repeat it beside the "8 min ago" label, or it contradicts itself.
+    render(<Decisions decisions={[decision({ createdAt: eightMin, reasons: ["Raised just now"], ageReason: "Raised just now" })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText("8 min ago")).toBeTruthy();
+    expect(screen.queryByText("just now")).toBeNull();
+  });
+
+  it("shows the age once, in the head line, and none of the rank's reason sentences (BOS-804, BOS-1236)", () => {
+    const hours = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    render(<Decisions decisions={[decision({ createdAt: hours, reasons: ["Open a while (about 3 hours)", "Blocks 1 ticket"], ageReason: "Open a while (about 3 hours)" })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getAllByText("3h ago")).toHaveLength(1);
+    expect(screen.queryByText("Open a while (about 3 hours)")).toBeNull();
+    expect(screen.queryByText("Blocks 1 ticket")).toBeNull();
+  });
+
+  it("shows the age in hours and days as the card gets older (BOS-804)", () => {
+    const hours = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    const { unmount } = render(<Decisions decisions={[decision({ createdAt: hours })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText("3h ago")).toBeTruthy();
+    unmount();
+    const days = new Date(Date.now() - 5 * 86_400_000).toISOString();
+    render(<Decisions decisions={[decision({ createdAt: days })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText("5d ago")).toBeTruthy();
+  });
+
+  it("still says 'just now' for a card raised in the last minute (BOS-804)", () => {
+    render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText("just now")).toBeTruthy();
   });
 
   it("says why an answer was refused", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "invalid_answer", message: "That ticket is already done." }), { status: 422 })));
     render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "Keep $60" }));
-    expect((await screen.findByRole("alert")).textContent).toBe("That ticket is already done.");
+    expect((await screen.findByRole("alert")).textContent).toBe("Couldn't send your answer: That ticket is already done. Your note is kept; try again.");
   });
 
   it("is empty with the right illustration: done when idle, busy while agents work", () => {
@@ -279,14 +342,29 @@ describe("decision queue", () => {
       />,
     );
     expect(screen.getByRole("link", { name: "Checkout error states" }).getAttribute("href")).toBe("#/tickets/t1");
-    expect(screen.getByText("Last activity 14 minutes ago: Run npm test in_progress")).toBeTruthy();
+    expect(screen.getByText("Last activity 14 min ago: Run npm test in_progress")).toBeTruthy();
     expect(screen.getByText("Runner: offline since", { exact: false })).toBeTruthy();
     expect(screen.getByText("It is not waiting on you.")).toBeTruthy();
-    expect(screen.getByText("Cancel run: stops it; message the agent on the task to start again.")).toBeTruthy();
-    expect(screen.getByText("Keep waiting: you'll be asked again in 30 minutes if it stays quiet.")).toBeTruthy();
+    // (BOS-1236) Each line sits under its own button, which it describes.
+    expect(screen.getByText("Stops it; message the agent on the task to start again.")).toBeTruthy();
+    expect(screen.getByText("You'll be asked again in 30 minutes if it stays quiet.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Cancel run" }).getAttribute("aria-describedby")).toBeTruthy();
     expect((await screen.findByRole("link", { name: "See the whole run" })).getAttribute("href")).toBe("#/runs/r1");
     expect(screen.queryByText("Step 1")).toBeNull();
     expect(screen.getByText("Step 6")).toBeTruthy();
+  });
+
+  it("gives a stalled run's age in one wording, the same as its Raised line (BOS-888)", () => {
+    // 119 minutes: the card used to say "for 119 minutes" and "119 min ago" is "1h ago" (age.ts floors).
+    const at = new Date(Date.now() - 119 * 60_000).toISOString();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ run: { id: "r1", endedAt: null }, items: [], next: 0, more: false }), { status: 200 })));
+    const evidence = { runId: "r1", agent: "CEO", ticketId: null, ticket: null, startedAt: at, lastEventAt: at, lastStep: null, runner: { connected: true, lastSeenAt: null }, waitingOnOwner: false };
+    render(<Decisions decisions={[decision({ kind: "stalled_run", createdAt: at, question: "CEO has sent nothing for 119 minutes.", options: ["Keep waiting", "Cancel run"], recommendedOption: "Keep waiting", evidence })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText("Last activity 1h ago", { exact: false })).toBeTruthy();
+    // The Raised line is the same age in its long words, and both floor 119 minutes to the same hour.
+    expect(document.querySelector(".head-line time")?.textContent).toBe("1h ago");
+    expect(screen.queryByText(/119 minutes ago/)).toBeNull();
+    expect(screen.queryByText(/2 hours ago/)).toBeNull();
   });
 
   it("says when a stalled run never gave a sign of life", () => {
@@ -314,21 +392,35 @@ describe("permission cards", () => {
     expect(screen.getByRole("link", { name: "BOS-208" }).getAttribute("href")).toBe(`#/tickets/${ticketId}`);
     expect(screen.getByText("Pushes to main.")).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toContain("Pushes to main.");
-    expect(screen.getByRole("button", { name: "Deny" }).className).toContain("primary");
+    expect(screen.getByRole("button", { name: "Deny, recommended" }).className).toContain("primary");
   });
 
   it("lead with plain words and keep the command behind a fold", () => {
     const explain = { title: "Wiki Maintainer wants to run a command", summary: "Only reads information (the machine's memory); it doesn't change anything.", effect: "reads" as const, command: "grep MemTotal /proc/meminfo", reason: "Check how much memory is available" };
     render(<Decisions decisions={[decision({ kind: "permission", question: "ignored", options: ["Allow once", "Deny"], recommendedOption: "Allow once", context: { type: "permission", explain } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    expect(screen.getByRole("heading", { name: explain.title })).toBeTruthy();
+    // (BOS-1236) The question says what the command does; the card has Does / For / Command rows.
+    expect(screen.getByRole("heading", { name: "Let CEO run a command that only reads files?" })).toBeTruthy();
     expect(screen.getByText("Reads only")).toBeTruthy();
     expect(screen.getByText(explain.summary, { exact: false })).toBeTruthy();
-    expect(screen.getByText("What the agent says it's for: Check how much memory is available")).toBeTruthy();
+    const rows = [...document.querySelectorAll(".facts dt")].map((t) => t.textContent);
+    expect(rows).toEqual(["Does", "For", "Command"]);
+    expect(screen.getByText("Check how much memory is available", { exact: false })).toBeTruthy();
+    // A short command shows in full; it appears once.
+    expect(document.body.textContent!.split("grep MemTotal").length).toBe(2);
+    expect(screen.queryByText("Show the exact command")).toBeNull();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
+    // Each button says what it sets off, and describes the button.
+    expect(screen.getByText("The command runs this one time. CEO carries on.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Allow once, recommended" }).getAttribute("aria-describedby")).toBeTruthy();
+  });
+
+  it("folds a command longer than three lines behind 'Show the exact command' (BOS-1236)", () => {
+    const command = "set -e\ncd /srv/app\nnpm ci\nnpm test";
+    const explain = { title: "Dev wants to run a command", summary: "Runs the tests.", effect: "changes" as const, command };
+    render(<Decisions decisions={[decision({ kind: "permission", question: "ignored", options: ["Allow once", "Deny"], recommendedOption: "Allow once", context: { type: "permission", explain } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     const details = screen.getByText("Show the exact command").closest("details")!;
     expect(details.hasAttribute("open")).toBe(false);
-    expect(details.textContent).toContain("grep MemTotal /proc/meminfo");
-    expect(document.body.textContent!.split("grep MemTotal").length).toBe(2);
-    expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
+    expect(details.textContent).toContain("npm ci");
   });
 });
 
@@ -340,11 +432,25 @@ describe("Allow always", () => {
     render(<Decisions decisions={[decision({ kind: "permission", options: ["Allow once", ...always.map((a) => a.label), "Deny"], context: { type: "permission", explain, always } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     expect(screen.getByRole("button", { name: "Always allow every crawl4ai tool" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Always allow crawl4ai's md tool" }));
-    await waitFor(() => expect(screen.getByText(/Saved as a rule in Settings → Rules\./)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Saved as a rule for every agent\./)).toBeTruthy());
   });
-  it("says why a command has no always option", () => {
+  it("shows the rule as a sentence before saving, defaults to this agent, and sends the scope picked", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const always = [{ label: "Always allow crawl4ai's md tool", what: "use crawl4ai's md tool" }];
+    render(<Decisions decisions={[decision({ kind: "permission", options: ["Allow once", always[0]!.label, "Deny"], context: { type: "permission", explain, always, alwaysAgent: { id: "a1", name: "Researcher" } } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText("Always allow Researcher to use crawl4ai's md tool.")).toBeTruthy();
+    expect((screen.getByLabelText("Researcher only") as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByLabelText("Every agent in this company"));
+    expect(screen.getByText("Always allow any agent to use crawl4ai's md tool.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: always[0]!.label }));
+    await waitFor(() => expect(screen.getByText(/Saved as a rule for every agent\. To undo it, remove it under Settings → Permissions\./)).toBeTruthy());
+    const answerCall = fetchMock.mock.calls.find((c) => (c[0] as unknown as string) === "/api/decisions/d1/answer") as unknown as [string, { body: string }];
+    expect(JSON.parse(answerCall[1].body)).toMatchObject({ answer: always[0]!.label, alwaysScope: "company" });
+  });
+  it("no longer explains a button that isn't there (BOS-1236)", () => {
     render(<Decisions decisions={[decision({ kind: "permission", options: ["Allow once", "Deny"], context: { type: "permission", explain: { ...explain, alwaysNote: "Boss Man doesn't offer 'always' for commands that change, delete, push or use the network." } } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    expect(screen.getByText(/doesn't offer 'always'/)).toBeTruthy();
+    expect(screen.queryByText(/doesn't offer 'always'/)).toBeNull();
   });
 
   it("shows a proposed rule's explanation and folds the exact rule away", () => {
@@ -362,7 +468,7 @@ describe("Allow always", () => {
     expect(fold.open).toBe(false);
     expect(fold.textContent).toContain("^mcp__github__(get|list)_");
     expect(fold.textContent).toContain("Then: Allow");
-    expect(screen.getByRole("button", { name: "Add this rule" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add this rule, recommended" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Write my own answer" })).toBeTruthy();
   });
 });
@@ -382,6 +488,14 @@ describe("owner asks with steps", () => {
     const tried = screen.getByText(/tried first/).closest("details")!;
     expect(tried.open).toBe(false);
     expect(tried.textContent).toMatch(/no host access/);
+  });
+
+  it("shows how the host steps were proven as a banner above them (R11, DR-024)", () => {
+    const card = (proof: NonNullable<NonNullable<Decision["context"]>["lint"]>["proof"]) =>
+      decision({ id: proof!.rehearsed ? "d1" : "d2", kind: "question", question: "Restart Tailscale?", options: ["Done"], recommendedOption: "Done", context: { type: "question", steps: ["Run docker compose up -d."], lint: { warn: [], proof } } });
+    const { container } = render(<Decisions decisions={[card({ rehearsed: true, script: "tailscale", commit: "0123abcd9" }), card({ rehearsed: false, part: "the login with your own Tailscale account" })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(container.querySelector("[data-proof=rehearsed]")?.textContent).toBe("Tried on a test machine at 0123abc (tailscale).");
+    expect(container.querySelector("[data-proof=not-rehearsed]")?.textContent).toBe("First time on a real machine: the login with your own Tailscale account");
   });
 });
 
@@ -405,16 +519,19 @@ describe("references in steps and folded text", () => {
 });
 
 describe("raised time", () => {
-  it("every card kind shows when it was raised, in the notifications format, from the original time", () => {
+  it("every card kind shows how long ago it was raised, with the exact time on hover (BOS-804)", () => {
     const earlier = "2026-10-20T09:30:00.000Z";
     const now = new Date().toISOString();
     const kinds = ["budget", "question", "permission", "approval"];
     const ds = kinds.map((kind, i) => decision({ id: `d${i}`, kind, createdAt: i === 0 ? earlier : now, question: `Card ${kind}` }));
     render(<Decisions decisions={ds} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    const times = Array.from(document.querySelectorAll("time")).map((t) => t.textContent);
+    const times = Array.from(document.querySelectorAll("time"));
     expect(times).toHaveLength(4);
-    expect(times[0]).toBe(when(earlier));
-    expect(times[1]).toBe(when(now));
+    // Old cards say how many days, as the Plan page does; the flat Notifications wording is on hover.
+    expect(times[0]!.textContent).toMatch(/^\d+d ago$/);
+    expect(times[0]!.getAttribute("title")).toBe(when(earlier));
+    expect(times[1]!.textContent).toBe("just now");
+    expect(times[1]!.getAttribute("title")).toBe(when(now));
   });
 
   it("Reassign on a stale-blocker card opens a picker of that company's agents, and won't send without a pick", async () => {
@@ -548,11 +665,74 @@ describe("write my own answer", () => {
   });
 });
 
+describe("attaching a picture or file to my own answer (BOS-759)", () => {
+  const IMG = "11111111-2222-3333-4444-555555555555";
+  const openWithFetch = () => {
+    const d = decision({ kind: "question", question: "Which screen is wrong?", options: ["The list", "The detail"], recommendedOption: "The list", blocks: [{ ticketId: "t1", ref: "APP-3", title: "Checkout" }] });
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/companies/c1/images") {
+        const { name } = JSON.parse(String(init!.body)) as { name: string };
+        return new Response(JSON.stringify({ markdown: `![${name}](/api/ticket-images/${IMG})` }), { status: 201 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Write my own answer" }));
+    return { fetch, box: screen.getByLabelText("Your answer, in your own words") as HTMLTextAreaElement };
+  };
+  const send = () => screen.getByRole("button", { name: "Send my answer" }) as HTMLButtonElement;
+
+  it("pastes a screenshot, shows it under the box, and sends its link on the end of the answer", async () => {
+    const { fetch, box } = openWithFetch();
+    expect(screen.getByRole("button", { name: "Attach file" })).toBeTruthy();
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "wrong.png", { type: "image/png" });
+    fireEvent.paste(box, { clipboardData: { files: [file], getData: () => "" } });
+    await waitFor(() => expect(screen.getByRole("img", { name: "wrong.png" })).toBeTruthy());
+    expect(box.value).toBe("");
+    // Uploaded through the message box's own route, onto the ticket the card is about.
+    const [url, init] = fetch.mock.calls.find((c) => c[0] === "/api/companies/c1/images") as unknown as [string, RequestInit];
+    expect(url).toBe("/api/companies/c1/images");
+    expect(JSON.parse(String(init.body))).toMatchObject({ name: "wrong.png", ticketId: "t1" });
+    // An attachment alone is enough to send.
+    expect(send().disabled).toBe(false);
+    fireEvent.change(box, { target: { value: "It's the detail screen." } });
+    fireEvent.click(send());
+    await waitFor(() => expect(fetch.mock.calls.some((c) => c[0] === "/api/decisions/d1/answer")).toBe(true));
+    const [, answer] = fetch.mock.calls.find((c) => c[0] === "/api/decisions/d1/answer") as unknown as [string, RequestInit];
+    expect(JSON.parse(String(answer.body))).toEqual({ answer: `It's the detail screen.\n![wrong.png](/api/ticket-images/${IMG})`, custom: true });
+  });
+
+  it("a removed attachment is not sent", async () => {
+    const { fetch, box } = openWithFetch();
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "wrong.png", { type: "image/png" });
+    fireEvent.paste(box, { clipboardData: { files: [file], getData: () => "" } });
+    await waitFor(() => expect(screen.getByRole("img", { name: "wrong.png" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(screen.queryByRole("img")).toBeNull();
+    fireEvent.change(box, { target: { value: "Only text." } });
+    fireEvent.click(send());
+    await waitFor(() => expect(fetch.mock.calls.some((c) => c[0] === "/api/decisions/d1/answer")).toBe(true));
+    const [, answer] = fetch.mock.calls.find((c) => c[0] === "/api/decisions/d1/answer") as unknown as [string, RequestInit];
+    expect(JSON.parse(String(answer.body))).toEqual({ answer: "Only text.", custom: true });
+  });
+
+  it("Back to the options drops what was attached", async () => {
+    const { box } = openWithFetch();
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "again.png", { type: "image/png" });
+    fireEvent.paste(box, { clipboardData: { files: [file], getData: () => "" } });
+    await waitFor(() => expect(screen.getByRole("img", { name: "again.png" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Back to the options" }));
+    fireEvent.click(screen.getByRole("button", { name: "Write my own answer" }));
+    expect(screen.queryByRole("img")).toBeNull();
+  });
+});
+
 describe("approval card while the merge runs", () => {
   const approval = (over: Partial<Decision> = {}) =>
     decision({
       kind: "approval",
-      question: "Ada approved \"Export CSV\", which is rated medium risk. Merge it, or send it back?",
+      question: "Merge \"Export CSV\"? Ada approved it, and it is rated medium risk.",
       options: ["Approve and merge", "Send it back"],
       recommendedOption: "Approve and merge",
       context: { type: "risk_review", ticketId: "t9" },
@@ -590,9 +770,41 @@ describe("approval card while the merge runs", () => {
       }),
     );
     render(<Decisions decisions={[approval()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Approve and merge" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Approve and merge, recommended" }));
     expect(await screen.findByText(/Already being checked and merged since .*nothing more to do\./)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("button", { name: "Approve and merge" })).toBeNull();
+  });
+
+  it("a workflow-change card says why Apply and Skip are greyed out until a reason is typed (BOS-799)", () => {
+    const change = decision({
+      kind: "approval",
+      question: "Apply this workflow change?",
+      options: ["Apply the change", "Skip the change"],
+      recommendedOption: "Apply the change",
+      context: { type: "workflow_change" },
+    });
+    render(<Decisions decisions={[change]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    const apply = screen.getByRole("button", { name: "Apply the change, recommended" });
+    expect((apply as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Skip the change" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(apply.getAttribute("title")).toBe("Type a reason above to Apply or Skip");
+    expect(screen.getByText("Type a reason above to Apply or Skip")).toBeTruthy();
+
+    const box = screen.getByLabelText(/Why \(shown on the Changes table, required\)/) as HTMLTextAreaElement;
+    fireEvent.click(apply);
+    expect(document.activeElement === box).toBe(true);
+
+    fireEvent.change(box, { target: { value: "Adds a skill; waits for BOS-172" } });
+    expect(screen.queryByText("Type a reason above to Apply or Skip")).toBeNull();
+    expect((screen.getByRole("button", { name: "Apply the change, recommended" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Apply the change, recommended" }).getAttribute("title")).toBeNull();
+  });
+
+  it("other card kinds never show the reason hint (BOS-799)", () => {
+    const ask = decision({ kind: "budget", question: "Raise the budget?", context: undefined });
+    render(<Decisions decisions={[ask]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.queryByText("Type a reason above to Apply or Skip")).toBeNull();
+    expect((screen.getByRole("button", { name: "Raise to $80, recommended" }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

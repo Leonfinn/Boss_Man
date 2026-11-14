@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>About me: why I built Boss Man</title>
+<meta name="description" content="Who makes Boss Man, and why.">
+<link rel="stylesheet" href="mock.css">
+<link rel="stylesheet" href="about.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="home.html"><img src="img/boss-mark-256.png" alt="">Boss Man</a>
+    <nav aria-label="Main" id="main-menu">
+      <a href="#">Guides</a>
+      <a href="#" class="ext">Roadmap<span class="sr"> and feedback, on our feedback portal</span><span class="arrow" aria-hidden="true">↗</span><span class="menu-sub" aria-hidden="true">See what's planned, vote and suggest</span></a>
+      <a href="about.html" aria-current="page">About</a>
+      <a href="#">FAQ</a>
+      <a href="#">GitHub</a>
+      <a class="btn small" href="#">Install</a>
+    </nav>
+    <button class="menu" type="button" aria-expanded="false" aria-controls="main-menu">Menu</button>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- The owner's own words, typed into Penpot on 12 Nov (BOS-1080). Only spelling and punctuation were tidied, and the
+     feature run became a list; keep the wording as it is unless the owner changes it.
+     Photo: the owner attached it to BOS-1080 (11 Nov), 928 x 1152. It is not in the repo: save it as img/owner.jpg (see README).
+     The first section is "About me" (owner, 11 Nov); "Why I built Boss Man" heads the story below. -->
+<section class="about-head dark">
+  <div class="wrap">
+    <figure class="portrait">
+      <img class="photo" src="img/owner.jpg" width="928" height="1152" alt="Leon Finnerty, smiling, on a clifftop above the sea.">
+      <img class="sidekick" src="img/hero-clean.png" alt="">
+    </figure>
+    <div class="about-title">
+      <h1>About me</h1>
+      <p class="lead">I'm a product manager, and I've worked on some of England's largest IT systems across financial services and public-sector national infrastructure. I've also been a passionate tech geek all my life: I wrote my first program in BASIC on my Acorn Electron at the age of 7.</p>
+      <p class="byline">Leon Finnerty</p>
+    </div>
+  </div>
+</section>
+
+<section class="band story-band">
+  <div class="wrap story">
+    <article class="story-text" aria-labelledby="story-h">
+      <h2 id="story-h">Why I built Boss Man</h2>
+      <p>Given my inclination to tinker with new tech, I started learning some of the Python machine-learning tools (scikit-learn, Keras, etc.) back in 2017. I managed to develop a few useful tools, but it was tough going. Then LLMs came along. Initially they were pretty poor, but it wasn't long before they could generate code better than I could write myself. More recently agents came along and made that process even easier. A huge thanks to the developers of Hermes Agent and Paperclip, both of which have influenced my development of Boss Man.</p>
+      <p>Despite liking those tools, I did keep running into a number of frustrations. I won't list them in detail here, but essentially I wanted to be able to work with my agent teams the same way as I work with my human teams at work.</p>
+      <h3>What Boss Man does differently</h3>
+      <p>I wanted to try to reduce wasted tokens, so Boss Man doesn't have a heartbeat (waking agents just to check if they might be needed). Instead, a lot of that mundane checking is written into Boss Man. You can also set up a scrum master agent to help keep work flowing. Boss Man also has these, and much more:</p>
+      <ul class="has-list">
+        <li>a kanban board per project</li>
+        <li>cross-company engagements: one team requesting work from a different team in a formal, tracked way</li>
+        <li>a roadmap you can share publicly</li>
+        <li>a user feedback portal, where your users can suggest ideas and vote on what they'd like to see next</li>
+        <li>retros: a review of the last period of work, to see how the team can improve, with actionable outcomes</li>
+      </ul>
+      <p>And yes, after the initial three weeks of development, Boss Man is now developed fully by Boss Man. There's even a blue/green, zero-downtime deployment option. I suspect most people won't need it, but for me it's invaluable.</p>
+    </article>
+
+    <aside class="in-short" aria-labelledby="short-h">
+      <h2 id="short-h">Boss Man in short</h2>
+      <dl>
+        <div><dt>Price</dt><dd>Free and open source, under the Apache 2.0 licence.</dd></div>
+        <div><dt>Stage</dt><dd><span class="flag">ALPHA</span>It works, and it still changes often.</dd></div>
+        <div><dt>Where it runs</dt><dd>On your own Linux machine with Docker. There's no Boss Man cloud.</dd></div>
+        <div><dt>Your AI</dt><dd>Your own Claude or ChatGPT plan, or an OpenAI-compatible key.</dd></div>
+      </dl>
+      <a class="textlink" href="#">See the code on GitHub</a>
+    </aside>
+  </div>
+</section>
+
+<!-- Close the story with the two things a reader can do next: shape what comes next, or try it. -->
+<section class="band dark next-band">
+  <div class="wrap next">
+    <img src="img/boss-done.webp" width="640" height="605" alt="">
+    <div>
+      <h2>Help decide what comes next</h2>
+      <p class="intro muted">Boss Man's roadmap is public. See what's planned, vote for the features you want, and suggest your own. It uses Boss Man's own feedback portal.</p>
+      <div class="actions">
+        <a class="btn" href="#">Open the roadmap<span class="arrow" aria-hidden="true">↗</span></a>
+        <a class="textlink" href="#">Install Boss Man</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot dark">
+  <div class="wrap">
+    <div>
+      <a class="brand" href="home.html"><img src="img/boss-mark-256.png" alt="">Boss Man</a>
+      <p>Boss Man is in alpha: it works, and it still changes often. Free and open source under the Apache 2.0 licence.</p>
+    </div>
+    <nav aria-label="Footer">
+      <a href="#">Guides</a><a href="#">Roadmap and feedback</a><a href="about.html">About</a><a href="#">FAQ</a><a href="#">GitHub</a><a href="#">Report a problem</a><a href="#">Licence</a>
+    </nav>
+  </div>
+</footer>
+<script src="menu.js"></script>
+</body>
+</html>

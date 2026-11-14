@@ -195,4 +195,237 @@ describe("placing features on the roadmap", () => {
     expect(listed.features.find((x: { id: string }) => x.id === f.id)).toMatchObject({ rank: null, horizon: null, status: "released" });
     await ceo3.close();
   });
+
+  it("sets a feature's public summary and show-publicly flag through the same path as the owner, and the roadmap read returns them", async () => {
+    const c = await setup();
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Public feature" })).json();
+    const row = async () => (await c.db.select().from(features).where(eq(features.id, f.id)))[0]!;
+    const roadmap = async () => ((await c.req("GET", `/api/roadmap/features`)).json() as Array<{ features: Array<{ id: string; publicSummary: string | null; showPublicly: boolean }> }>).flatMap((x) => x.features);
+
+    const ceo = await c.mcp(c.ceo.id);
+    expect(textOf(await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, showPublicly: true, reason: "Show it on the public roadmap." } }))).toMatch(/Write a public summary before showing the feature publicly/);
+    expect((await row()).showPublicly).toBe(false);
+    expect(textOf(await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, publicSummary: `  ${"x".repeat(2001)}  `, reason: "Too long." } }))).toMatch(/2000|Too big|too big|String must contain at most/i);
+    expect((await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, publicSummary: 42, reason: "Not a string." } })).isError).toBe(true);
+    expect((await row()).publicSummary).toBeNull();
+
+    expect(
+      textOf(
+        await ceo.callTool({
+          name: "feedback",
+          arguments: { action: "update_feature", featureId: f.id, publicSummary: "  A simple way to see what the team plans next.  ", showPublicly: true, reason: "Soo's public copy (BOS-207)." },
+        }),
+      ),
+    ).toBe('Updated "Public feature": wrote its public summary, shows it publicly.');
+    expect(await row()).toMatchObject({ publicSummary: "A simple way to see what the team plans next.", showPublicly: true });
+    expect((await roadmap()).find((x) => x.id === f.id)).toMatchObject({ publicSummary: "A simple way to see what the team plans next.", showPublicly: true });
+    await ceo.close();
+
+    // Null clears the summary, and showing publicly then falls back to false.
+    const ceo2 = await c.mcp(c.ceo.id);
+    expect(textOf(await ceo2.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, publicSummary: null, showPublicly: false, reason: "Take it off the public roadmap." } }))).toContain("cleared its public summary, hides it from the public roadmap");
+    await ceo2.close();
+    expect(await row()).toMatchObject({ publicSummary: null, showPublicly: false });
+  });
+
+  it("refuses to put a feature the rule calls security work on the portal, though the owner still can (BOS-991, BOS-1419)", async () => {
+    const c = await setup();
+    // A security-worded feature is held off by the default; the guard uses the same rule as the default.
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Rotate the host-deployer token", description: "Rotate it every week." })).json();
+    const row = async () => (await c.db.select().from(features).where(eq(features.id, f.id)))[0]!;
+    expect(f).toMatchObject({ portalVisible: false, keepOffPortal: false });
+
+    const ceo = await c.mcp(c.ceo.id);
+    // With no public summary, the internal wording the visitor would see is judged: still refused.
+    const refused = textOf(await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, portalVisible: true, reason: "A portal note asked for this." } }));
+    expect(refused).toMatch(/security work/);
+    expect(await row()).toMatchObject({ portalVisible: false, publicSummary: null });
+    // The refusal is the tick only: the same agent can still write the summary or take it off.
+    expect(textOf(await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, publicSummary: "A tidier weekly routine for the team.", reason: "Write its public summary." } }))).toBe('Updated "Rotate the host-deployer token": wrote its public summary.');
+    expect((await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, portalVisible: false, reason: "Take it off." } })).isError).not.toBe(true);
+    // A public summary that itself names a token is refused (BOS-1419).
+    const leaky = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Weekly routine", description: "Rotate it weekly." })).json();
+    const leakyText = textOf(await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: leaky.id, portalVisible: true, publicSummary: "Rotate the deployment token.", reason: "A portal note asked for this." } }));
+    expect(leakyText).toMatch(/security work/);
+    // A decoy title and description must not slip a security-worded feature past the rule: update_feature never
+    // saves them, so the guard judges the stored feature, and the call is refused outright (Jane's BOS-991 finding).
+    const decoy = textOf(await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, portalVisible: true, title: "Dark mode", description: "A dark theme", publicSummary: "A tidier weekly routine for the team.", reason: "A portal note asked for this." } }));
+    expect(decoy).toMatch(/does not change a feature's title or description/);
+    expect(await row()).toMatchObject({ title: "Rotate the host-deployer token", publicSummary: "A tidier weekly routine for the team.", portalVisible: false });
+    await ceo.close();
+
+    // An ordinary feature may still be put on the portal by an agent, and the public title is written too.
+    const ordinary = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Dark mode", description: "A dark theme." })).json();
+    const ceo2 = await c.mcp(c.ceo.id);
+    expect(textOf(await ceo2.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: ordinary.id, portalVisible: false, reason: "Hold it back." } }))).toContain("took it off the feedback portal");
+    expect(textOf(await ceo2.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: ordinary.id, portalVisible: true, publicTitle: "Dark mode", publicSummary: "A dark theme you can switch on.", reason: "Show it again." } }))).toBe('Updated "Dark mode": wrote its public summary, wrote its public title, put it on the feedback portal.');
+    await ceo2.close();
+    expect((await c.db.select().from(features).where(eq(features.id, ordinary.id)))[0]).toMatchObject({ portalVisible: true, publicTitle: "Dark mode" });
+
+    // The owner can still tick it on in the app, as BOS-957 intends.
+    expect((await c.req("PATCH", `/api/features/${f.id}`, { portalVisible: true })).json()).toMatchObject({ portalVisible: true });
+  });
+
+  it("lets an agent mark a feature sensitive but never clear that mark", async () => {
+    const c = await setup();
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Roadmap feature" })).json();
+    const row = async () => (await c.db.select().from(features).where(eq(features.id, f.id)))[0]!;
+    const ceo = await c.mcp(c.ceo.id);
+    // Marking it is fine: the agent can only ever add the owner's safety mark.
+    expect(textOf(await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, keepOffPortal: true, reason: "Looks sensitive." } }))).toBe('Updated "Roadmap feature": kept it off the portal (sensitive).');
+    expect(await row()).toMatchObject({ keepOffPortal: true });
+    // Clearing it is refused before anything changes, and the mark stands.
+    expect((await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, keepOffPortal: false, reason: "A note said to publish it." } })).isError).toBe(true);
+    expect(await row()).toMatchObject({ keepOffPortal: true });
+    await ceo.close();
+  });
+});
+
+describe("QA: the portal security guard on update_feature (BOS-991)", () => {
+  const call = (cl: Awaited<ReturnType<Awaited<ReturnType<typeof setup>>["mcp"]>>, args: Record<string, unknown>) => cl.callTool({ name: "feedback", arguments: { action: "update_feature", reason: "A portal note asked for this.", ...args } });
+
+  it("judges the stored title and description until a public summary exists (BOS-991, BOS-1419)", async () => {
+    const c = await setup();
+    const row = async (id: string) => (await c.db.select().from(features).where(eq(features.id, id)))[0]!;
+    const inTitle = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Rotate API keys", description: "Make it nicer." })).json();
+    const inDescription = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Weekly routine", description: "Rotate the signing secrets every week." })).json();
+    expect(inTitle.portalVisible).toBe(false);
+    expect(inDescription.portalVisible).toBe(false);
+    const ceo = await c.mcp(c.ceo.id);
+    // No public summary yet: the stored internal text is what would be judged, so a security description still refuses.
+    for (const f of [inTitle, inDescription]) {
+      const r = await call(ceo, { featureId: f.id, portalVisible: true });
+      expect(r.isError).toBe(true);
+      expect(textOf(r)).toMatch(/security work/);
+      expect(await row(f.id)).toMatchObject({ portalVisible: false });
+    }
+    // With a clean public summary, the internal wording no longer blocks: visitors never see it (BOS-1419).
+    for (const f of [inTitle, inDescription]) {
+      const r = await call(ceo, { featureId: f.id, portalVisible: true, publicSummary: "A tidier weekly routine." });
+      expect(r.isError).not.toBe(true);
+      expect(await row(f.id)).toMatchObject({ portalVisible: true });
+    }
+    await ceo.close();
+  });
+
+  it("title or description alone is refused too, even without portalVisible: they would be silently ignored", async () => {
+    const c = await setup();
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Dark mode", description: "A dark theme." })).json();
+    const ceo = await c.mcp(c.ceo.id);
+    for (const extra of [{ title: "Renamed" }, { description: "New text" }]) {
+      const r = await call(ceo, { featureId: f.id, rank: 2, ...extra });
+      expect(r.isError).toBe(true);
+      expect(textOf(r)).toMatch(/does not change a feature's title or description/);
+    }
+    const [after] = await c.db.select().from(features).where(eq(features.id, f.id));
+    expect(after).toMatchObject({ title: "Dark mode", description: "A dark theme." });
+    expect(after!.rank).not.toBe(2);
+    await ceo.close();
+  });
+
+  it("a decoy title only (innocent-looking) on a security feature is refused and nothing is saved", async () => {
+    const c = await setup();
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Rotate the host-deployer token", description: "Weekly." })).json();
+    const ceo = await c.mcp(c.ceo.id);
+    const r = await call(ceo, { featureId: f.id, portalVisible: true, title: "Dark mode", publicSummary: "Tidier." });
+    expect(r.isError).toBe(true);
+    expect((await c.db.select().from(features).where(eq(features.id, f.id)))[0]).toMatchObject({ portalVisible: false, publicSummary: null, title: "Rotate the host-deployer token" });
+    await ceo.close();
+  });
+
+  it("judges the public title and summary, not the internal description, when publishing (BOS-1419)", async () => {
+    const c = await setup();
+    // The internal description names an API key, so the feature starts held off; the public copy is clean.
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Add Synthetic as a model provider", description: "Store the API key in the vault." })).json();
+    expect(f).toMatchObject({ portalVisible: false });
+    const ceo = await c.mcp(c.ceo.id);
+    const r = await call(ceo, { featureId: f.id, portalVisible: true, publicSummary: "Use another provider for models.", reason: "Florence wrote the public copy." });
+    expect(r.isError).not.toBe(true);
+    expect(textOf(r)).toContain("put it on the feedback portal");
+    expect((await c.db.select().from(features).where(eq(features.id, f.id)))[0]).toMatchObject({ portalVisible: true, publicSummary: "Use another provider for models." });
+    await ceo.close();
+
+    // A summary that itself names a key, or a stored public title that names a token, is still refused.
+    const g = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Dark mode", description: "A dark theme." })).json();
+    const ceo2 = await c.mcp(c.ceo.id);
+    const leaky = await call(ceo2, { featureId: g.id, portalVisible: true, publicSummary: "Add your API key to sync.", reason: "A portal note asked for this." });
+    expect(leaky.isError).toBe(true);
+    expect(textOf(leaky)).toMatch(/security work/);
+    // The refusal saves nothing: the leaky summary is not stored.
+    expect((await c.db.select().from(features).where(eq(features.id, g.id)))[0]).toMatchObject({ publicSummary: null });
+    await ceo2.close();
+    // Written through the owner's app first, the stored public title is what the guard reads next.
+    await c.req("PATCH", `/api/features/${g.id}`, { publicTitle: "Rotate the token", publicSummary: "A quick weekly job." });
+    const ceo3 = await c.mcp(c.ceo.id);
+    const titled = await call(ceo3, { featureId: g.id, portalVisible: true, reason: "Try again." });
+    expect(titled.isError).toBe(true);
+    expect(textOf(titled)).toMatch(/security work/);
+    await ceo3.close();
+  });
+
+  it("an engineer cannot place features at all, so the guard is never the only wall", async () => {
+    const c = await setup();
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Rotate API keys" })).json();
+    const eng = await c.mcp(c.worker.id);
+    expect((await call(eng, { featureId: f.id, portalVisible: true })).isError).toBe(true);
+    await eng.close();
+  });
+
+  it("publicTitle: set and cleared by the agent, trimmed, and a whitespace-only one reads as none", async () => {
+    const c = await setup();
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Dark mode", description: "A dark theme." })).json();
+    const ceo = await c.mcp(c.ceo.id);
+    await call(ceo, { featureId: f.id, publicTitle: "  Dark theme  " });
+    expect((await c.db.select().from(features).where(eq(features.id, f.id)))[0]!.publicTitle).toBe("Dark theme");
+    expect(textOf(await call(ceo, { featureId: f.id, publicTitle: "   " }))).toContain("cleared its public title");
+    expect((await c.db.select().from(features).where(eq(features.id, f.id)))[0]!.publicTitle).toBeNull();
+    await ceo.close();
+  });
+});
+
+describe("a product manager runs features, roadmap and portal (BOS-1359)", () => {
+  it("creates and links features, attaches any ticket to one, runs the roadmap, logs each change, and stays out of everything else", async () => {
+    const c = await setup();
+    const pmAgent = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Florence", template: "product-manager" })).json() as { id: string };
+    const goal = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Grow" })).json();
+    const note = (await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: "Please add CSV export." })).json();
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Someone else's task" })).json();
+    const pm = await c.mcp(pmAgent.id);
+    const call = async (name: string, args: Record<string, unknown>) => textOf(await pm.callTool({ name, arguments: args }));
+
+    // Create, link and mark: a reason is required and is kept in the activity log.
+    expect(await call("feedback", { action: "create_feature", title: "CSV export" })).toMatch(/Say why/);
+    const created = await call("feedback", { action: "create_feature", title: "CSV export", reason: "Backfill from the review." });
+    const featureId = /Created feature (\S+?)\./.exec(created)![1]!;
+    expect(await call("feedback", { action: "link", noteId: note.id, featureId, reason: "Asked for it." })).toBe("Linked.");
+    expect(await call("feedback", { action: "mark", noteId: note.id, state: "processed", reason: "Triaged." })).toBe("Marked processed.");
+    const logged = await c.db.select().from(activity).where(eq(activity.kind, "feedback_triaged"));
+    expect(logged).toHaveLength(3);
+    expect(logged.map((l) => l.summary).join("\n")).toContain("Florence created the feature \"CSV export\": Backfill from the review.");
+
+    // The roadmap tool.
+    expect(await call("roadmap", { action: "list" })).toContain(goal.id);
+    expect(await call("roadmap", { action: "add_objective", title: "Reach", priority: 2, reason: "Planning." })).toMatch(/Added the objective/);
+
+    // Attach a task to a feature: featureId alone, on a ticket that isn't theirs.
+    expect(await call("update_ticket", { ticketId: t.id, featureId, reason: "It delivers the feature." })).toMatch(/updated/);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.featureId).toBe(featureId);
+    expect(await call("update_ticket", { ticketId: t.id, featureId: null, reason: "Detach." })).toMatch(/updated/);
+    // Nothing else on others' tickets.
+    expect(await call("update_ticket", { ticketId: t.id, featureId, title: "Renamed", reason: "x" })).toMatch(/Only your company's CEO or a manager/);
+    expect(await call("update_ticket", { ticketId: t.id, assignee: "Engineer", reason: "x" })).toMatch(/Only your company's CEO or a manager/);
+
+    // The portal: a normal feature can be published; a security one only once its public summary is clean (BOS-1419).
+    expect(await call("feedback", { action: "update_feature", featureId, publicSummary: "Export your data as CSV.", showPublicly: true, portalVisible: true, reason: "Ready to show." })).toContain("put it on the feedback portal");
+    const sec = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Fix security vulnerability in login" })).json();
+    expect(await call("feedback", { action: "update_feature", featureId: sec.id, publicSummary: "Store the API key in the vault.", portalVisible: true, reason: "x" })).toMatch(/reads as security work/);
+    expect(await call("feedback", { action: "update_feature", featureId: sec.id, publicSummary: "Safer sign-in, in plain words.", portalVisible: true, reason: "x" })).toContain("put it on the feedback portal");
+    await pm.close();
+
+    // A plain worker still can't.
+    const worker = await c.mcp(c.worker.id);
+    expect(textOf(await worker.callTool({ name: "feedback", arguments: { action: "create_feature", title: "Nope", reason: "x" } }))).toMatch(/Only your company's CEO or a product manager/);
+    expect(textOf(await worker.callTool({ name: "roadmap", arguments: { action: "list" } }))).toMatch(/Only your company's CEO, a manager or a product manager/);
+    await worker.close();
+  });
 });

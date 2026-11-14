@@ -10,7 +10,9 @@ const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 // it sits under (null at the top level). Enough for these plain single-line rules.
 function rules(selector: string, exact = false) {
   const found: { at: string | null; body: string }[] = [];
-  const re = /@media\s*\(([^)]*)\)\s*\{([\s\S]*?)\n\}/g;
+  // Only multi-line blocks (`{` then a newline, closed by `}` at line start): a one-line block like
+  // `@media (...) { .x { ... } }` has no "\n}", so the lazy match would run on into the next block.
+  const re = /^@media\s*\(([^)]*)\)\s*\{\n([\s\S]*?)\n\}/gm;
   for (let m; (m = re.exec(css)); ) {
     const at = m[1] ?? null;
     const body = m[2] ?? "";
@@ -34,10 +36,14 @@ describe("side menu height", () => {
     expect(side().at).toBe("min-width: 641px");
   });
 
-  it("fills the window with dynamic viewport height, falling back to 100vh", () => {
+  it("fills the whole window with 100vh, not the shorter dynamic viewport", () => {
+    // BOS-599: on a phone browser whose toolbar is showing, 100dvh is shorter than the window, so
+    // a menu sized with it ends above the bottom edge and leaves a blank strip. 100vh follows the
+    // window itself, so the column always reaches the bottom; its contents scroll inside it.
     const decls = side().body.split(";").map((d) => d.trim()).filter(Boolean);
     const heights = decls.filter((d) => d.startsWith("height:")).map((d) => d.slice("height:".length).trim());
-    expect(heights).toEqual(["100vh", "100dvh"]);
+    expect(heights).toEqual(["100vh"]);
+    expect(side().body).not.toContain("dvh");
   });
 
   it("stays in view while the page scrolls and scrolls its own overflow", () => {
@@ -52,7 +58,8 @@ describe("side menu height", () => {
   it("keeps the menu beside the page, not wrapped above it, from 641px up", () => {
     // The shell must not wrap at this width, and the menu must keep a fixed column so it and the
     // page share one row instead of the menu taking the whole screen on a row of its own.
-    const [shell] = rules(".app", true);
+    // The phone block also has an `.app` rule (BOS-1213), so pick the one under the 641px query.
+    const shell = rules(".app", true).find((r) => r.at === "min-width: 641px");
     if (!shell) throw new Error(".app no-wrap rule missing from styles.css");
     expect(shell.at).toBe("min-width: 641px");
     expect(shell.body).toContain("flex-wrap: nowrap");
@@ -60,6 +67,15 @@ describe("side menu height", () => {
     const main = rules(".app > main", true).find((r) => r.at === "min-width: 641px");
     expect(main?.at).toBe("min-width: 641px");
     expect(main?.body).toContain("flex: 1 1 0");
+  });
+
+  it("narrows the menu to an icon strip when collapsed, inside the same beside-the-page layout (BOS-290)", () => {
+    const [strip] = rules(".app.side-collapsed > nav.side");
+    if (!strip) throw new Error("collapsed sidebar width rule missing from styles.css");
+    expect(strip.at).toBe("min-width: 641px");
+    expect(strip.body).toContain("flex: 0 0 64px");
+    // The expanded menu keeps its 232px column, so the strip only swaps the width.
+    expect(side().body).toContain("flex: 0 0 232px");
   });
 
   it("leaves the phone bar above the page alone", () => {

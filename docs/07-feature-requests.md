@@ -23,7 +23,7 @@ Checked on 16 Oct 2026 against Productboard's help centre and public portals:
 ## Boss Man's own additions
 
 - **Agents.**
-  - The CEO can triage feedback through MCP: list unprocessed notes, link them to features, create features and log feedback it hears.
+  - The CEO and product managers (agents from the product-manager template, BOS-1359) can triage feedback through MCP: list unprocessed notes, link them to features, create features and log feedback they hear. A product manager also runs the roadmap tool, places and sizes features, writes their public summary and portal flags, and attaches any ticket to a feature (`update_ticket` with `featureId` alone). It gives a reason for each change, kept in the activity log. Nothing else on others' tickets (assignee, state, risk, body) changes, and the BOS-991 guard still keeps security-reading features off the portal: only the owner publishes those.
   - It can do this on its own when new feedback arrives (off by default, because it costs a run).
   - The owner chat can file feedback.
 - **Delivery.**
@@ -35,8 +35,18 @@ Checked on 16 Oct 2026 against Productboard's help centre and public portals:
 
 1. Server: notes, insights, features, areas, criteria, customers and scoring. **Built.**
 2. Web: the feedback inbox (select a passage, pick or create a feature, set importance), the features list with inline prioritisation, and the feature page. **Built.**
-3. Agents and tickets: the `feedback` MCP tool (anyone logs and reads; the CEO links, creates features and marks notes), optional CEO triage wakes, the chat's `log_feedback` and `features`, tickets made from a feature (described from its feedback, with outside words marked untrusted), and features following their tickets to in progress and released. **Built.**
+3. Agents and tickets: the `feedback` MCP tool (anyone logs and reads; the CEO and product managers link, create features and mark notes), optional CEO triage wakes, the chat's `log_feedback` and `features`, tickets made from a feature (described from its feedback, with outside words marked untrusted), and features following their tickets to in progress and released. **Built.**
 4. The portal: an opt-in page behind a secret link, with an optional listener of its own. **Built.**
+
+## What goes on the portal
+
+New features go on the portal by default, so the owner doesn't have to open each one to add it. The rule is a plain keyword check, not a model call:
+
+- **Kept off as security work** when the feature's area, criteria, title or description mention security, permissions, credentials, secrets, tokens, passwords, vulnerabilities, the agent fence/sandbox or the network guard (whole words and a few phrases such as "API key"). A feature kept off this way shows "kept off: security" on its list row.
+- **Marked sensitive by hand.** The feature page has a "Keep off the portal (sensitive)" tick that the owner, CEO or PM can set; the default never overrides it, and its row says "kept off: sensitive".
+- **Needs a public summary.** Visitors see the feature's public summary (in place of the internal description), so a feature is held off until someone writes a public summary on its feature page; its row says "needs public summary".
+
+Each row on the Features list has an "On portal" tick that saves at once and matches the tick on the feature page. The owner can tick a held feature on by hand if they disagree with the rule (writing a public summary first, if that's what held it off).
 
 ## The portal and security
 

@@ -2,12 +2,16 @@
 // hiring from role templates. Every change is kept with what it was before, and can be undone.
 import { useState, type FormEvent } from "react";
 import { Star } from "lucide-react";
-import { describeRoles, HARNESSES, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
+import { describeRoles, HARNESSES, isInfiniteModel, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
 import { api, usd, type Company, type FundingSource, type ReviewPolicy } from "../api";
 import { Avatar } from "../components/Avatar";
+import { RowMenu } from "../components/RowMenu";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
 import { when } from "./Runs";
+import { clearDraft, saveDraft } from "../drafts";
+import { DraftTextarea } from "../components/DraftTextarea";
+import { MoreAbout } from "../components/MoreAbout";
 
 type Template = { id: string; title: string; role: "manager" | "worker"; modelTier: string; summary: string; instructions: string };
 type AgentRow = {
@@ -31,13 +35,21 @@ type AgentRow = {
   status: "working" | "idle" | "paused" | "retired";
   current: { ticketId: string; title: string | null } | null;
   openTickets: number;
+  /** Tickets in progress, and the owner's limit per agent (null: no limit), for "3 / 2" (BOS-1029). */
+  wipCount?: number;
+  wipLimit?: number | null;
   pa: { posted: number; escalated: number; wrong: number } | null;
   month: { costMicros: number; runs: number; tokens: number };
 };
 type Change = { c: { id: string; field: string; before: unknown; after: unknown; undoneAt: string | null; createdAt: string; byAgentId: string | null }; by: string | null };
 
 type ModelChoice = { value: string; name: string; description?: string | null };
-type ModelLists = { runner: Record<string, { models: ModelChoice[]; observedAt: string }>; api: Array<{ fundingSourceId: string; name: string; provider: string; models: ModelChoice[]; error: string | null }> };
+type ModelLists = {
+  runner: Record<string, { models: ModelChoice[]; observedAt: string }>;
+  api: Array<{ fundingSourceId: string; name: string; provider: string; models: ModelChoice[]; error: string | null }>;
+  /** Synthetic's Infinite mode (free, slow) for this funding source (BOS-279); empty for other providers. */
+  infinite?: Array<{ fundingSourceId: string; name: string; model: ModelChoice }>;
+};
 const OTHER = "__other__";
 const KINDS: Array<[string, string]> = HARNESSES.map((h) => [h.value, h.label]);
 function KindSelect({ id, value, onChange }: { id: string; value: string; onChange: (v: string) => void }) {
@@ -80,13 +92,16 @@ function ModelPicker({ id, value, onChange, agentKind, fundingSourceId, lists, r
   // The adapter's own "default" is the same as leaving the model blank.
   const fromRunner = (lists?.runner[agentKind]?.models ?? []).filter((m) => m.value !== "default");
   const fromApi = lists?.api.find((a) => a.fundingSourceId === fundingSourceId);
-  const known = [...fromRunner, ...(fromApi?.models ?? [])].some((m) => m.value === value);
+  // Infinite mode is its own group, labelled free and slow, so it's never mistaken for a normal model (BOS-279).
+  const infinite = agentKind === "opencode" ? lists?.infinite?.find((i) => i.fundingSourceId === fundingSourceId)?.model : undefined;
+  const known = [...fromRunner, ...(fromApi?.models ?? []), ...(infinite ? [infinite] : [])].some((m) => m.value === value);
   const [typing, setTyping] = useState(false);
   const [q, setQ] = useState("");
   const match = (m: { value: string; name: string }) => `${m.name} ${m.value}`.toLowerCase().includes(q.trim().toLowerCase());
   const runnerShown = fromRunner.filter(match);
   const apiShown = (fromApi?.models ?? []).filter(match);
-  const offered = fromRunner.length + (fromApi?.models.length ?? 0) > 0;
+  const infiniteShown = infinite && match(infinite) && ![...fromRunner, ...(fromApi?.models ?? [])].some((m) => m.value === infinite.value) ? [infinite] : [];
+  const offered = fromRunner.length + (fromApi?.models.length ?? 0) + (infinite ? 1 : 0) > 0;
   if (!offered || typing)
     return (
       <>
@@ -130,10 +145,19 @@ function ModelPicker({ id, value, onChange, agentKind, fundingSourceId, lists, r
             ))}
           </optgroup>
         )}
+        {infiniteShown.length > 0 && (
+          <optgroup label="Synthetic Infinite mode (free, slow, background runs)">
+            {infiniteShown.map((m) => (
+              <option key={`i-${m.value}`} value={m.value}>
+                {m.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
         <option value={OTHER}>Other…</option>
       </select>
       <small className="muted">
-        {q.trim() && `${runnerShown.length + apiShown.length} of ${fromRunner.length + (fromApi?.models.length ?? 0)} models match.`}
+        {q.trim() && `${runnerShown.length + apiShown.length + infiniteShown.length} of ${fromRunner.length + (fromApi?.models.length ?? 0) + (infinite ? 1 : 0)} models match.`}
         {refreshButton}
       </small>
       {fromApi?.error && <small className="error">{fromApi.error}</small>}
@@ -182,10 +206,14 @@ function Hire({ companyId, templates, sources, lists, refresh, onDone }: { compa
   const [form, setForm] = useState({ name: "", title: "", instructions: "", model: "", thinking: "", fundingSourceId: "", agentKind: "claude" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The instructions box is kept in this browser as it is typed (DR-045); it goes once the hire goes
+  // through, and Cancel/the sheet closing keeps it on purpose.
+  const instructionsKey = `hire-instructions/${companyId}`;
   const choose = (t: Template | null) => {
     setTpl(t);
     // Swap the name along with the template unless the owner typed their own.
     setForm({ ...form, name: form.name === (tpl?.title ?? "") ? (t?.title ?? "") : form.name, title: t?.title ?? "", instructions: t?.instructions ?? "" });
+    saveDraft(instructionsKey, t?.instructions ?? "");
   };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -205,6 +233,7 @@ function Hire({ companyId, templates, sources, lists, refresh, onDone }: { compa
           agentKind: form.agentKind,
         },
       });
+      clearDraft(instructionsKey);
       onDone(form.name.trim());
     } catch (err) {
       setError((err as Error).message);
@@ -270,11 +299,11 @@ function Hire({ companyId, templates, sources, lists, refresh, onDone }: { compa
       </div>
       <div className="field">
         <label htmlFor="hire-instructions">Instructions</label>
-        <textarea id="hire-instructions" rows={7} value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} />
+        <DraftTextarea draftKey={instructionsKey} id="hire-instructions" rows={7} value={form.instructions} onChange={(text) => setForm({ ...form, instructions: text })} />
         <small className="muted">Given to the agent at the start of every run. Tailor them to your company.</small>
       </div>
       <small className="muted">
-        Who does code, security, infra and adversarial reviews is chosen in <a href={`#/settings/${companyId}/workflow`}>Settings › Reviews</a>. A Senior Developer hire takes the cells set to Senior Developer; name any other reviewer there.
+        Who does code, security, infra and adversarial reviews is chosen in <a href={`#/settings/${companyId}/reviews`}>Settings › Reviews</a>. A Senior Developer hire takes the cells set to Senior Developer; name any other reviewer there.
       </small>
       {error && (
         <p className="error" role="alert">
@@ -317,6 +346,8 @@ function Picture({ a, run }: { a: AgentRow; run: (fn: () => Promise<unknown>, do
 
 function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: AgentRow; sources: FundingSource[]; lists: ModelLists | null; refresh: () => Promise<string>; onSaved: () => void; template?: { title: string; instructions: string }; policy?: { rules: ReviewPolicy; companyId: string } | null }) {
   const [form, setForm] = useState({ name: a.name, title: a.title ?? "", instructions: a.instructions ?? "", model: a.model ?? "", thinking: a.thinking ?? "", fundingSourceId: a.fundingSourceId ?? "", agentKind: a.agentKind });
+  // The instructions box is kept in this browser as it is typed (DR-045); it goes once saved.
+  const instructionsKey = `agent-instructions/${a.id}`;
   const history = usePoll((signal) => api<Change[]>(`/api/agents/${a.id}/history`, { signal }), 60_000, `history-${a.id}`);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const sv = useSaveState(form);
@@ -339,7 +370,10 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
     setBusy(true);
     const ok = await run(() => api(`/api/agents/${a.id}`, { method: "PATCH", body }), "Saved.");
     setBusy(false);
-    if (ok) sv.markSaved();
+    if (ok) {
+      sv.markSaved();
+      clearDraft(instructionsKey);
+    }
   };
   const retired = !!a.retiredAt;
   return (
@@ -362,7 +396,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
               <div className="field">
                 <span className="label">Reviews</span>
                 <p style={{ margin: 0 }}>
-                  {describeRoles(reviewRolesOf(policy.rules as SharedPolicy, a.id, a.template === SENIOR_DEV_TEMPLATE))} <a href={`#/settings/${policy.companyId}/workflow`}>Change in Settings › Reviews</a>
+                  {describeRoles(reviewRolesOf(policy.rules as SharedPolicy, a.id, a.template === SENIOR_DEV_TEMPLATE))} <a href={`#/settings/${policy.companyId}/reviews`}>Change in Settings › Reviews</a>
                 </p>
               </div>
             )}
@@ -389,14 +423,14 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
           </div>
           <div className="field">
             <label htmlFor={`instructions-${a.id}`}>Instructions</label>
-            <textarea id={`instructions-${a.id}`} rows={6} value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} />
+            <DraftTextarea draftKey={instructionsKey} id={`instructions-${a.id}`} rows={6} value={form.instructions} onChange={(text) => setForm({ ...form, instructions: text })} />
             <small className="muted">{a.role === "ceo"
-                ? "The CEO picks up new instructions in its next chapter (Settings › CEO chapters)."
+                ? "The CEO picks up new instructions in its next chapter (Settings › Team and CEO › CEO chapters)."
                 : a.duty === "wiki"
                   ? "Boss Man gives the wiki maintainer its job in every run (the Index, Log, Status pages, filing finished work, the health check). Add only extra house rules here; they're used from its next run."
                   : "Used from the agent's next run."}</small>
             {template && form.instructions.trim() !== template.instructions.trim() && (
-              <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={() => setForm({ ...form, instructions: template.instructions })}>
+              <button type="button" className="linkish" style={{ alignSelf: "flex-start" }} onClick={() => { setForm({ ...form, instructions: template.instructions }); saveDraft(instructionsKey, template.instructions); }}>
                 {form.instructions.trim() ? `Replace with the current ${template.title} template` : `Fill in from the ${template.title} template`}
               </button>
             )}
@@ -451,7 +485,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   );
 }
 
-type AgentNote = { id: string; title: string; text: string; why: string; source: "chat" | "ticket" | "owner" | "request"; requestedBy: string | null; ticketId: string | null; ticketRef: string | null; updatedAt: string };
+type AgentNote = { id: string; title: string; text: string; why: string; source: "chat" | "ticket" | "owner" | "request"; requestedBy: string | null; ticketId: string | null; ticketRef: string | null; updatedAt: string; reviewBy: string | null; ageDays: number; reviewDue: boolean; reviewReason: string | null };
 type NoteRequest = { id: string; title: string; text: string; why: string; from: string; ticketId: string; ticketRef: string | null; status: "pending" | "accepted" | "declined"; declineReason: string | null; createdAt: string };
 
 /** Where a note came from, for the owner. */
@@ -480,14 +514,20 @@ function NoteOrigin({ n }: { n: AgentNote }) {
 type NoteLimits = { count: number; title: number; text: number; why: number };
 
 /** One note's fields, for adding or editing. */
-function NoteForm({ id, start, limits, onSave, onCancel }: { id: string; start: { title: string; text: string; why: string }; limits: NoteLimits; onSave: (f: { title: string; text: string; why: string }) => Promise<boolean>; onCancel?: () => void }) {
-  const [f, setF] = useState(start);
+function NoteForm({ id, start, limits, onSave, onCancel }: { id: string; start: { title: string; text: string; why: string; reviewBy: string | null }; limits: NoteLimits; onSave: (f: { title: string; text: string; why: string; reviewBy: string | null }) => Promise<boolean>; onCancel?: () => void }) {
+  const [f, setF] = useState({ title: start.title, text: start.text, why: start.why, reviewBy: start.reviewBy });
+  // The note text is kept in this browser as it is typed (DR-045); it goes once the note is saved.
+  const textKey = `agent-note/${id}`;
   return (
     <form
       style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}
       onSubmit={(e) => {
         e.preventDefault();
-        void onSave({ title: f.title.trim(), text: f.text.trim(), why: f.why.trim() }).then((ok) => ok && !onCancel && setF({ title: "", text: "", why: "" }));
+        void onSave({ title: f.title.trim(), text: f.text.trim(), why: f.why.trim(), reviewBy: f.reviewBy || null }).then((ok) => {
+          if (!ok) return;
+          clearDraft(textKey);
+          if (!onCancel) setF({ title: "", text: "", why: "", reviewBy: null });
+        });
       }}
     >
       <div className="field">
@@ -496,11 +536,15 @@ function NoteForm({ id, start, limits, onSave, onCancel }: { id: string; start: 
       </div>
       <div className="field">
         <label htmlFor={`${id}-text`}>Note</label>
-        <textarea id={`${id}-text`} rows={2} maxLength={limits.text} value={f.text} onChange={(e) => setF({ ...f, text: e.target.value })} required />
+        <DraftTextarea draftKey={textKey} id={`${id}-text`} rows={2} maxLength={limits.text} value={f.text} onChange={(text) => setF({ ...f, text })} required />
       </div>
       <div className="field">
         <label htmlFor={`${id}-why`}>Why (what you said)</label>
         <input id={`${id}-why`} maxLength={limits.why} value={f.why} onChange={(e) => setF({ ...f, why: e.target.value })} required />
+      </div>
+      <div className="field">
+        <label htmlFor={`${id}-review`}>Review by (optional)</label>
+        <input id={`${id}-review`} type="date" value={f.reviewBy ?? ""} onChange={(e) => setF({ ...f, reviewBy: e.target.value || null })} />
       </div>
       <div style={{ display: "flex", gap: 8 }}>
         <button type="submit" className="btn primary">
@@ -573,7 +617,10 @@ function CeoNotes({ agentId }: { agentId: string }) {
                 </div>
                 <div>{n.text}</div>
                 <div className="muted" style={{ fontSize: 13 }}>
-                  Why: “{n.why}” · <NoteOrigin n={n} />, {when(n.updatedAt)}
+                  Why: “{n.why}” · <NoteOrigin n={n} />, {when(n.updatedAt)} ({n.ageDays === 0 ? "today" : `${n.ageDays} d ago`}){n.reviewBy ? ` · review by ${n.reviewBy}` : ""}
+                  {n.reviewDue && (
+                    <strong className="error"> · Review due: {n.reviewReason}</strong>
+                  )}
                 </div>
               </li>
             ),
@@ -600,7 +647,7 @@ function CeoNotes({ agentId }: { agentId: string }) {
           </ul>
         </>
       )}
-      {items.length < limits.count && <NoteForm id={`note-new-${agentId}`} start={{ title: "", text: "", why: "" }} limits={limits} onSave={(f) => run(() => api(`/api/agents/${agentId}/notes`, { method: "POST", body: f }), "Note added.")} />}
+      {items.length < limits.count && <NoteForm id={`note-new-${agentId}`} start={{ title: "", text: "", why: "", reviewBy: null }} limits={limits} onSave={(f) => run(() => api(`/api/agents/${agentId}/notes`, { method: "POST", body: f }), "Note added.")} />}
     </details>
   );
 }
@@ -635,7 +682,11 @@ function CeoApprovals({ companyId }: { companyId: string }) {
           </option>
         ))}
       </select>
-      <small className="muted">Every hire and model change always waits for you, whatever this setting says: it shows all four fields (harness, provider, model and paid from) on a card in Decisions for you to approve, edit or reject. This setting only decides whether the CEO may change an agent's instructions without waiting. Anything else you're told about, and can undo from the agent's history.</small>
+      <MoreAbout lead="Choose whether the CEO's changes to an agent's instructions wait for you.">
+        <li>Hires and model changes always wait for you, whichever you choose. Each one is a card in Decisions showing four fields: harness, provider, model and paid from. You can approve, edit or reject it.</li>
+        <li>If instructions apply at once, you get a note each time the CEO changes them. You can see the change, or undo it, in Agents → the agent → History.</li>
+        <li>Any other change is not held for you either: you're told about it, and you can undo it from the agent's history.</li>
+      </MoreAbout>
       {error && (
         <p className="error" role="alert">
           {error}
@@ -684,12 +735,67 @@ export function Agents({ company, onChanged }: { company: Company | undefined; o
     const used = a.fundingKind === "subscription" || !a.month.costMicros ? `${compact(a.month.tokens)} tokens` : usd(a.month.costMicros);
     return (
       <li key={a.id} className="card agent-card">
-        <div className="agent-line">
+        <div
+          className="agent-line"
+          onClick={(e) => {
+            // A click on the card itself opens the row too, but never one meant for a link, button or the menu.
+            if ((e.target as HTMLElement).closest("a, button, input, select, textarea, [role=menu]")) return;
+            setOpen(open === a.id ? null : a.id);
+          }}
+        >
           <Avatar agent={a} className={`big ${a.role}`} />
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <strong>{a.name}</strong>
-            {jobOf(a) !== a.name && <span className="muted"> · {jobOf(a)}</span>}
-            <div className="muted" style={{ fontSize: 13 }}>
+          <div className="agent-head">
+            <button type="button" className="agent-name" aria-expanded={open === a.id} aria-controls={`agent-panel-${a.id}`} onClick={() => setOpen(open === a.id ? null : a.id)}>
+              {a.name}
+            </button>
+            {a.starred && !a.retiredAt && <Star size={14} className="agent-star" aria-label="Starred" fill="currentColor" />}
+            {jobOf(a) !== a.name && <span className="muted agent-job">{jobOf(a)}</span>}
+            <span className={`pill ${tone || "grey"} ${a.status}`}>
+              <span className="pill-mark" aria-hidden="true" />
+              {label}
+            </span>
+          </div>
+          <div className="agent-actions">
+            {!a.retiredAt && (
+              <button type="button" className="btn" onClick={() => void act(() => api(`/api/agents/${a.id}`, { method: "PATCH", body: { paused: !a.paused } }), a.paused ? `${a.name} started.` : `${a.name} paused.`)}>
+                {a.paused ? "Start" : "Pause"}
+              </button>
+            )}
+            {a.retiredAt ? (
+              <button type="button" className="btn" aria-expanded={open === a.id} aria-controls={`agent-panel-${a.id}`} onClick={() => setOpen(open === a.id ? null : a.id)}>
+                {open === a.id ? "Close" : "History"}
+              </button>
+            ) : (
+              <RowMenu
+                label={`More for ${a.name}`}
+                heading={a.name}
+                subheading={jobOf(a) !== a.name ? jobOf(a) : undefined}
+                items={[
+                  { label: `Edit ${a.name}`, hint: "Name, model, instructions and history", onSelect: () => setOpen(a.id) },
+                  {
+                    label: a.starred ? `Unstar ${a.name}` : `Star ${a.name}`,
+                    hint: a.starred ? "Stop showing under Chat" : "Show under Chat in the menu",
+                    onSelect: () => void act(() => api(`/api/agents/${a.id}`, { method: "PATCH", body: { starred: !a.starred } }), a.starred ? `${a.name} unstarred.` : `${a.name} starred.`),
+                  },
+                  ...(a.role !== "ceo"
+                    ? [
+                        {
+                          label: `Retire ${a.name}…`,
+                          hint: "Asks first. Their tasks go back to unassigned.",
+                          danger: true,
+                          dividerBefore: true,
+                          onSelect: () =>
+                            window.confirm(`Retire ${a.name}? They stop working, their open tasks go back to unassigned and they stop watching tasks. You can rehire them from their history.`) &&
+                            void act(() => api(`/api/agents/${a.id}/retire`, { method: "POST" }), `${a.name} retired.`),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            )}
+          </div>
+          <div className="agent-body">
+            <div className="agent-doing">
               {a.current ? (
                 <>
                   Working on <a href={`#/tickets/${a.current.ticketId}`}>{a.current.title ?? "a task"}</a>
@@ -699,43 +805,40 @@ export function Agents({ company, onChanged }: { company: Company | undefined; o
               ) : (
                 "No open tasks"
               )}
-              {" · "}
+              {a.wipLimit != null && a.wipCount !== undefined && (
+                <>
+                  {" · "}
+                  <span title="Tickets in progress, against the limit per agent set in Settings" className={a.wipCount > a.wipLimit ? "over-limit" : undefined}>
+                    {a.wipCount} / {a.wipLimit} in progress{a.wipCount > a.wipLimit ? ", over the limit" : ""}
+                  </span>
+                </>
+              )}
+              {isInfiniteModel(a.model) && (
+                <>
+                  {" "}
+                  <span className="tag" title="Synthetic Infinite mode: free (doesn't spend the plan's credits) and slow. Runs in the background slots from Settings › Server and runner › Agents at once.">
+                    Infinite mode · free, slow
+                  </span>
+                </>
+              )}
+            </div>
+            <div className="muted agent-stats">
               <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? "no funding set"} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
             </div>
             {a.pa && (
-              <div className="muted" style={{ fontSize: 13 }}>
+              <div className="muted agent-stats">
                 Answers: {a.pa.posted} posted, {a.pa.escalated} passed to the CEO
                 {a.pa.posted + a.pa.escalated > 0 && ` (${Math.round((a.pa.escalated / (a.pa.posted + a.pa.escalated)) * 100)}%)`}, {a.pa.wrong} marked wrong
               </div>
             )}
           </div>
-          <div className="agent-actions">
-            <span className={`tag ${tone}`}>{label}</span>
-            {!a.retiredAt && <StarButton agent={a} onToggle={() => void act(() => api(`/api/agents/${a.id}`, { method: "PATCH", body: { starred: !a.starred } }), a.starred ? `${a.name} unstarred.` : `${a.name} starred.`)} />}
-            {!a.retiredAt && (
-              <button type="button" className="btn" onClick={() => void act(() => api(`/api/agents/${a.id}`, { method: "PATCH", body: { paused: !a.paused } }), a.paused ? `${a.name} started.` : `${a.name} paused.`)}>
-                {a.paused ? "Start" : "Pause"}
-              </button>
-            )}
-            <button type="button" className="btn" aria-expanded={open === a.id} onClick={() => setOpen(open === a.id ? null : a.id)}>
-              {open === a.id ? "Close" : a.retiredAt ? "History" : "Edit"}
-            </button>
-            {!a.retiredAt && a.role !== "ceo" && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() =>
-                  window.confirm(`Retire ${a.name}? They stop working, their open tasks go back to unassigned and they stop watching tasks. You can rehire them from their history.`) &&
-                  void act(() => api(`/api/agents/${a.id}/retire`, { method: "POST" }), `${a.name} retired.`)
-                }
-              >
-                Retire
-              </button>
-            )}
-          </div>
         </div>
         {a.role === "ceo" && !a.retiredAt && <CeoNotes agentId={a.id} />}
-        {open === a.id && <Edit a={a} sources={srcs} lists={models.data} refresh={refreshModels} onSaved={() => changed()} template={a.role === "ceo" ? templates.data?.ceo : templates.data?.templates.find((t) => t.id === a.template)} policy={reviewPolicy.data && company ? { rules: reviewPolicy.data, companyId: company.id } : null} />}
+        {open === a.id && (
+          <div id={`agent-panel-${a.id}`}>
+            <Edit a={a} sources={srcs} lists={models.data} refresh={refreshModels} onSaved={() => changed()} template={a.role === "ceo" ? templates.data?.ceo : templates.data?.templates.find((t) => t.id === a.template)} policy={reviewPolicy.data && company ? { rules: reviewPolicy.data, companyId: company.id } : null} />
+          </div>
+        )}
       </li>
     );
   };

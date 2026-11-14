@@ -41,6 +41,8 @@ async function setup(reply: () => Promise<Response> = answerAllow) {
   let seq = 0;
   // Writes the mode straight into the row, past the PATCH guard: what a future unlock would leave stored.
   const forceMode = (mode: string) => db.update(companies).set({ permissionJudge: mode as never }).where(eq(companies.id, companyId));
+  // Writes the fence mode straight into the row, past the PATCH guard (enforce is locked until BOS-323).
+  const forceFence = (mode: string) => db.update(companies).set({ fenceMode: mode as never }).where(eq(companies.id, companyId));
   const turnOnModel = () => req("PUT", `/api/companies/${companyId}/second-opinion`, { enabled: true, baseUrl: "https://models.example/v1/", model: "some/model", secretId: null });
   const ask = async (command: string, opts: { fenced?: boolean } = {}) => {
     const runId = randomUUID();
@@ -51,7 +53,7 @@ async function setup(reply: () => Promise<Response> = answerAllow) {
     const [d] = await db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`));
     return d!;
   };
-  return { ...built, db, close, req, companyId, ask, sent, forceMode, turnOnModel };
+  return { ...built, db, close, req, companyId, ask, sent, forceMode, forceFence, turnOnModel };
 }
 
 beforeEach(async () => {
@@ -80,6 +82,22 @@ describe("act level: the lock (BOS-339)", () => {
     const after = await reload(d.id);
     expect(after.status).toBe("open");
     expect((after.context as { judge?: { mode: string } }).judge?.mode).toBe("advise");
+  });
+
+  it("once unlocked, act on a fenced host needs no model; on an unfenced host it needs the model second opinion on", async () => {
+    __setActLevelUnlockedForTests(true);
+    // Fenced (watch or enforce) is let through: the rules judge may act alone.
+    await ctx.forceFence("watch");
+    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { permissionJudge: "act" })).statusCode).toBe(200);
+    // Unfenced with the model off is refused.
+    await ctx.forceFence("off");
+    await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { permissionJudge: "advise" });
+    const r = await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { permissionJudge: "act" });
+    expect(r.statusCode).toBe(400);
+    expect((r.json() as { error: string }).error).toMatch(/model second opinion switched on/);
+    // Unfenced with the model on is allowed.
+    await ctx.turnOnModel();
+    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { permissionJudge: "act" })).statusCode).toBe(200);
   });
 });
 

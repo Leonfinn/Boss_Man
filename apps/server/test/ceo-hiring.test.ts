@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, decisions, fundingSources, notifications, projects, settings, tickets } from "../src/db/schema.js";
+import { activity, agentSkills, agents, decisions, fundingSources, notifications, projects, settings, skills, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -22,7 +22,7 @@ async function setup() {
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
   const funding = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
@@ -108,6 +108,47 @@ describe("the CEO builds the team (R62)", () => {
     // A real move: a Claude agent hired onto Claude Max 2 instead of Claude Max.
     const claude2 = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "G", fundingSourceId: claude2.id }) }))).toMatch(/waiting for the owner's approval/);
+    await client.close();
+  });
+
+  it("model_options can be narrowed by agent, funding source or section, so a 30-agent answer fits a chat (BOS-1402)", async () => {
+    const c = (ctx = await setup());
+    const second = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    for (let i = 0; i < 32; i++) {
+      const a = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: `Dev ${i}`, template: "engineer" })).json() as { id: string };
+      await c.db.update(agents).set({ fundingSourceId: i % 2 ? second.id : c.funding.id, model: "claude-opus-4-5" }).where(eq(agents.id, a.id));
+    }
+    const models = Array.from({ length: 400 }, (_, i) => ({ value: `ollama/model-${i}-with-a-long-name`, name: `Model number ${i} with a long display name` }));
+    await c.db.insert(settings).values({ key: `models:${c.company.id}:opencode`, value: { models, observedAt: new Date().toISOString() } });
+    const client = await c.mcp(c.ceo.id);
+    const call = async (args: Record<string, unknown>) => textOf(await client.callTool({ name: "model_options", arguments: args }));
+
+    const whole = await call({});
+    expect(JSON.parse(whole).current.length).toBeGreaterThan(30);
+    expect(whole.length).toBeGreaterThan(40_000); // the unfiltered answer is the big one
+
+    const one = await call({ agent: "dev 3" });
+    expect(one.length).toBeLessThan(whole.length / 2);
+    expect(JSON.parse(one).current).toEqual([expect.objectContaining({ name: "Dev 3", fundingSourceName: "Claude Max 2", harness: "claude" })]);
+    expect(JSON.parse(one).models.runner).not.toHaveProperty("opencode");
+
+    const paid = JSON.parse(await call({ paidFrom: second.id, section: "current" }));
+    expect(Object.keys(paid)).toEqual(["current"]);
+    expect(paid.current).toHaveLength(16);
+    expect(paid.current.every((a: { fundingSourceId: string }) => a.fundingSourceId === second.id)).toBe(true);
+    expect(JSON.parse(await call({ paidFrom: second.id })).fundingSources).toEqual([expect.objectContaining({ id: second.id })]);
+
+    const section = await call({ section: "fundingSources" });
+    expect(Object.keys(JSON.parse(section))).toEqual(["fundingSources"]);
+    expect(section.length).toBeLessThan(2_000);
+    // Current for 34 agents stays far under the chat limit (ticket asks for under 10,000).
+    const currentAll = await call({ section: "current" });
+    const count = JSON.parse(currentAll).current.length as number;
+    expect((currentAll.length / count) * 30).toBeLessThan(10_000); // 30 agents' worth
+    expect((await call({ paidFrom: second.id, section: "current" })).length).toBeLessThan(10_000);
+
+    expect(await client.callTool({ name: "model_options", arguments: { agent: "Nobody" } })).toMatchObject({ isError: true });
+    expect(await client.callTool({ name: "model_options", arguments: { paidFrom: "nope" } })).toMatchObject({ isError: true });
     await client.close();
   });
 
@@ -322,6 +363,58 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     const [dee] = await c.db.select().from(agents).where(eq(agents.name, "Dee"));
     expect((await ticketOf(c, "Design the filter bar")).assigneeAgentId).toBe(dee!.id);
     expect((await ticketOf(c, "Already taken")).assigneeAgentId).toBe(c.worker.id);
+    await client.close();
+  });
+
+  it("takes skills on a hire, lists them on the card, and the new agent has them from its first run (BOS-889)", async () => {
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    await c.req("POST", `/api/companies/${c.company.id}/skills`, { from: "written", name: "triage", description: "Sorts bug reports.", body: "Steps." });
+    await c.req("POST", `/api/companies/${c.company.id}/skills`, { from: "written", name: "copy", description: "Writes the copy.", body: "Steps." });
+    // An unknown skill is refused with the same words a team plan uses, and no card is raised.
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "Nope", reason: "r", skills: ["missing"] }) }))).toBe("There's no skill or pack called missing in the library.");
+    expect(await c.db.select().from(decisions)).toEqual([]);
+
+    const r = await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "Ada", template: "qa", reason: "Checks the releases.", skills: ["triage", "copy"] }) });
+    expect(textOf(r)).toContain("and skills");
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    expect(d!.question).toContain("Skills: triage, copy.");
+    expect((d!.context as { proposal: { skills?: string[] } }).proposal.skills).toEqual(["triage", "copy"]);
+    expect(await c.db.select().from(agents).where(eq(agents.name, "Ada"))).toEqual([]);
+
+    expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire" })).statusCode).toBeLessThan(300);
+    const [ada] = await c.db.select().from(agents).where(eq(agents.name, "Ada"));
+    const held = (await c.db.select().from(agentSkills).where(eq(agentSkills.agentId, ada!.id))).length;
+    expect(held).toBe(2);
+    const list = (await c.req("GET", `/api/companies/${c.company.id}/skills`)).json() as Array<{ name: string; agents: Array<{ name: string }> }>;
+    expect(list.filter((s) => s.agents.some((a) => a.name === "Ada")).map((s) => s.name).sort()).toEqual(["copy", "triage"]);
+    await client.close();
+  });
+
+  it("refuses a hire whose skill was deleted before approval, and no duplicate is hired on a retry (BOS-889 review)", async () => {
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    // The skill is added straight to the library, then deleted by its id while the card sits open.
+    await c.req("POST", `/api/companies/${c.company.id}/skills`, { from: "written", name: "triage", description: "Sorts bug reports.", body: "Steps." });
+    const triage = (await c.db.select({ id: skills.id }).from(skills).where(eq(skills.name, "triage")))[0]!;
+    await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "Ada", template: "qa", reason: "r", skills: ["triage"] }) });
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    // The skill goes away while the card sits open. The answer is refused and nobody is hired, so the
+    // card can be answered again without hiring a second Ada.
+    await c.req("DELETE", `/api/companies/${c.company.id}/skills/${triage.id}`);
+    expect(await c.db.select().from(skills).where(eq(skills.name, "triage"))).toEqual([]);
+    const failed = await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire" });
+    expect(failed.json().message).toContain("Nobody was hired");
+    expect(failed.json().message).toContain("There's no skill or pack called triage in the library.");
+    expect((await c.db.select().from(decisions).where(eq(decisions.id, d!.id)))[0]!.status).toBe("open");
+    expect(await c.db.select().from(agents).where(eq(agents.name, "Ada"))).toEqual([]);
+
+    // Nothing was hired, so a second answer after the skill is back hires exactly one Ada.
+    await c.req("POST", `/api/companies/${c.company.id}/skills`, { from: "written", name: "triage", description: "Sorts bug reports.", body: "Steps." });
+    expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire" })).statusCode).toBeLessThan(300);
+    const adas = await c.db.select().from(agents).where(eq(agents.name, "Ada"));
+    expect(adas).toHaveLength(1);
+    expect(await c.db.select().from(agentSkills).where(eq(agentSkills.agentId, adas[0]!.id))).toHaveLength(1);
     await client.close();
   });
 

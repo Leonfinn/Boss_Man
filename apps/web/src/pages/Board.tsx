@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { api, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
 import { ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
@@ -6,15 +6,20 @@ import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
 import { art } from "../brand";
 import { RiskHelp, useRiskTiers, type RiskTiers } from "../components/RiskHelp";
 import { State } from "../components/State";
+import { Loader } from "../components/Loader";
 import { usePoll } from "../hooks";
+import { DRAFT_CHANGED, clearDraft, readDraftJson, saveFormDraft } from "../drafts";
+import { DraftTextarea } from "../components/DraftTextarea";
+import { away } from "../server-watch";
 import { GoalSelect, STATUS_TONE, type GoalLink, type Tree } from "./Features";
 import { StarButton } from "./Agents";
 import { ProjectBudget } from "./ProjectBudget";
 import { WatchdogHealth } from "../components/WatchdogHealth";
-import { ArchiveProject, ProjectBrief, ProjectRow } from "./Settings";
+import { ArchiveProject, ProjectBrief, ProjectRow } from "./settings/Projects";
 import { Avatar } from "../components/Avatar";
 import { RunLabelLink } from "./Runs";
 import { ago } from "./Dashboard";
+import { ageShort } from "../age";
 
 const DONE_SHOWN = 8;
 const PROJECT_TABS = [
@@ -40,14 +45,11 @@ const iconProps = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", 
 
 /** "25m", "3h", "2d": how long since the ticket last moved (there is no per-column timestamp, so this is its last activity). */
 function age(iso: string | undefined, now = Date.now()) {
-  if (!iso) return "";
-  const m = Math.max(0, Math.round((now - new Date(iso).getTime()) / 60_000));
-  return m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+  return iso ? ageShort(now - new Date(iso).getTime()) : "";
 }
 /** The card footer's time: how long the run has been going ("23m"), or "now" in its first minute. */
 export function workingFor(since: string | null | undefined, now = Date.now()) {
-  const a = age(since ?? undefined, now);
-  return !a || a === "0m" ? "now" : a;
+  return age(since ?? undefined, now) || "now";
 }
 /** "today", "3 days ago": for the done list. */
 function when(iso: string | undefined, now = Date.now()) {
@@ -140,16 +142,84 @@ type NewFeatureInput = { title: string; description: string | null; planWithCeo:
 /** What the add form was opened for: a feature, or a task (optionally inside one feature). */
 type Adding = { mode: "feature" | "task"; featureId: string };
 
+/**
+ * The New task / New feature form, one draft per project and form type (BOS-773): a reload or the
+ * "please reload" prompt must not take what the owner wrote. The draft goes only once the task or
+ * feature is created, or the owner presses Discard; Cancel keeps it on purpose.
+ */
+type FormDraft = { mode: "feature" | "task"; title: string; body: string; risk: Risk | "none"; assignee: string; feature: string; plan: boolean; goal: GoalLink; criteria: string; after: number[]; attached: string[] };
+
 /** Add form: a new feature (the top-level card) or a new task, optionally part of a feature. */
-function AddForm({ companyId, initial, agents, features, goals, tiers, hasCeo, onAddTask, onAddFeature, onGrill, onClose }: { companyId: string; initial: Adding; agents: Company["agents"]; features: Feature[]; goals: Tree; tiers: RiskTiers; hasCeo: boolean; onAddTask: (t: NewTicketInput) => Promise<unknown>; onAddFeature: (f: NewFeatureInput) => Promise<unknown>; onGrill: (d: { kind: "task" | "feature"; title: string; description: string | null }) => Promise<unknown>; onClose: () => void }) {
+function AddForm({ companyId, projectId, initial, agents, features, goals, tiers, hasCeo, onAddTask, onAddFeature, onGrill, onClose }: { companyId: string; projectId: string; initial: Adding; agents: Company["agents"]; features: Feature[]; goals: Tree; tiers: RiskTiers; hasCeo: boolean; onAddTask: (t: NewTicketInput) => Promise<unknown>; onAddFeature: (f: NewFeatureInput) => Promise<unknown>; onGrill: (d: { kind: "task" | "feature"; title: string; description: string | null }) => Promise<unknown>; onClose: () => void }) {
   const blank = { title: "", body: "", risk: "none" as Risk | "none", assignee: "", feature: initial.featureId, plan: hasCeo, goal: { objectiveId: null, milestoneId: null } as GoalLink, criteria: "", after: new Set<number>() };
+  const draftKey = (mode: "feature" | "task") => `new-${mode}/${companyId}/${projectId}`;
+  // Restoring is worked out once, before the first save, or the save would write the blank form over it.
   const [mode, setMode] = useState(initial.mode);
-  const [form, setForm] = useState(blank);
+  const [restored, setRestored] = useState(() => readDraftJson<FormDraft>(draftKey(initial.mode)));
+  const [form, setForm] = useState(() => (restored ? { ...blank, ...restored, goal: restored.goal ?? blank.goal, after: new Set(restored.after ?? []) } : blank));
   const img = useImageAttach(companyId);
+  // A restored draft keeps its attached files: they are already uploaded, so their links go back with it.
+  // After the first render, so it is this form's attachment state and not the hook's opening order.
+  useEffect(() => {
+    if (restored?.attached?.length) img.setAttached(restored.attached);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  // Set while switching tabs: the save effect must not run for the swapped-over form, or the tab
+  // being left could save its text under the key of the one being opened.
+  const reading = useRef(false);
   const isFeature = mode === "feature";
-  const leaving = () => img.clear();
+  // What the form holds that is worth keeping; an untouched form has no draft at all.
+  const settingsTouched = form.assignee !== "" || form.risk !== "none" || form.plan !== blank.plan || !!form.goal.objectiveId || !!form.goal.milestoneId;
+  const filled = () => !!(form.title.trim() || form.body.trim() || form.criteria.trim() || settingsTouched || img.attached.length);
+  // Kept as it is typed, under the key for the form on screen; switching tab moves to that one's own draft.
+  useEffect(() => {
+    // A tab swap just settled the new form and its draft; writing again would put a blank (or the old
+    // tab's text) under the new key. switchMode already saved the tab being left.
+    if (reading.current) {
+      reading.current = false;
+      return;
+    }
+    if (!filled()) {
+      clearDraft(draftKey(mode));
+      window.dispatchEvent(new Event(DRAFT_CHANGED));
+      return;
+    }
+    saveFormDraft(draftKey(mode), { ...form, mode, after: [...form.after], attached: img.attached } satisfies FormDraft);
+    setSaved(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, form, img.attached]);
+  // Both tabs keep their own draft (one per project and form type): moving between them saves and swaps.
+  const switchMode = (next: "feature" | "task") => {
+    if (next === mode) return;
+    if (!filled()) {
+      clearDraft(draftKey(mode));
+      window.dispatchEvent(new Event(DRAFT_CHANGED));
+    } else {
+      saveFormDraft(draftKey(mode), { ...form, mode, after: [...form.after], attached: img.attached } satisfies FormDraft);
+    }
+    // The tab being left is saved above; the form below is the one being opened. Skip the save
+    // effect for it, or it would re-save the old text (or a blank) under this tab's key.
+    reading.current = true;
+    const other = readDraftJson<FormDraft>(draftKey(next));
+    setMode(next);
+    setError(null);
+    setRestored(other);
+    setSaved(false);
+    setForm(other ? { ...blank, ...other, goal: other.goal ?? blank.goal, after: new Set(other.after ?? []) } : blank);
+    img.setAttached(other?.attached ?? []);
+  };
+  const discardDraft = () => {
+    clearDraft(draftKey(mode));
+    window.dispatchEvent(new Event(DRAFT_CHANGED));
+    setForm(blank);
+    img.clear();
+    setRestored(null);
+    setSaved(false);
+    setError(null);
+  };
   // Plan first follows the risk level: high and critical work is planned and approved first.
   const planFirst = form.risk === "high" || form.risk === "critical";
   const body = () => withAttachments(form.body, img.attached).trim();
@@ -174,9 +244,13 @@ function AddForm({ companyId, initial, agents, features, goals, tiers, hasCeo, o
             .filter((x) => x.line)
             .map((x): Criterion => (x.on ? { text: x.line, after: "merge" } : x.line)),
         });
+      // Created: the draft goes, or a reload would offer to create it again. A failed create keeps it.
+      clearDraft(draftKey(mode));
+      window.dispatchEvent(new Event(DRAFT_CHANGED));
+      img.clear();
       onClose();
     } catch (err) {
-      setError((err as Error).message);
+      setError(`${(err as Error).message} What you wrote is still here: it wasn't saved as a task.`);
     } finally {
       setBusy(false);
     }
@@ -187,8 +261,12 @@ function AddForm({ companyId, initial, agents, features, goals, tiers, hasCeo, o
     setBusy(true);
     try {
       await onGrill({ kind: mode, title: form.title.trim(), description: body() || null });
+      // Handed to the CEO: the CEO's conversation now holds it, and the draft must not create it twice.
+      clearDraft(draftKey(mode));
+      window.dispatchEvent(new Event(DRAFT_CHANGED));
+      img.clear();
     } catch (err) {
-      setError((err as Error).message);
+      setError(`${(err as Error).message} What you wrote is still here: it wasn't handed to the CEO.`);
       setBusy(false);
     }
   };
@@ -215,11 +293,19 @@ function AddForm({ companyId, initial, agents, features, goals, tiers, hasCeo, o
     >
       <div role="radiogroup" aria-label="What are you adding?" style={{ display: "flex", gap: 8 }}>
         {(["feature", "task"] as const).map((m) => (
-          <button key={m} type="button" role="radio" aria-checked={mode === m} className={`btn${mode === m ? " primary" : ""}`} onClick={() => setMode(m)}>
+          <button key={m} type="button" role="radio" aria-checked={mode === m} className={`btn${mode === m ? " primary" : ""}`} onClick={() => switchMode(m)}>
             {m === "feature" ? "New feature" : "New task"}
           </button>
         ))}
       </div>
+      {restored && (
+        <p className="muted" role="status" style={{ margin: 0, fontSize: 13 }}>
+          Draft restored. It's kept in this browser until you add it or discard it.{" "}
+          <button type="button" className="link" style={{ padding: 0 }} onClick={discardDraft}>
+            Discard draft
+          </button>
+        </p>
+      )}
       <div className="field">
         <label htmlFor="nt-title">Title</label>
         <input id="nt-title" autoFocus required maxLength={200} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
@@ -249,13 +335,15 @@ function AddForm({ companyId, initial, agents, features, goals, tiers, hasCeo, o
       {!isFeature && (
         <div className="field">
           <label htmlFor="nt-criteria">Done when (one acceptance criterion per line)</label>
-          <textarea
+          <DraftTextarea
+            draftKey={null}
+            noDraft="the whole New task form keeps one draft, so this box's text is saved under the form's key"
             id="nt-criteria"
             rows={3}
             maxLength={2_000}
             placeholder={"Health check returns 200\nNo criteria is fine"}
             value={form.criteria}
-            onChange={(e) => setForm({ ...form, criteria: e.target.value })}
+            onChange={(text) => setForm({ ...form, criteria: text })}
             style={{ padding: "8px 12px", border: "1px solid var(--line-strong)", borderRadius: 8, font: "inherit" }}
           />
           <small className="muted">Optional, up to 10. The agent reports pass or fail against each before merge when it asks for review.</small>
@@ -354,7 +442,7 @@ function AddForm({ companyId, initial, agents, features, goals, tiers, hasCeo, o
             Let the CEO question me first
           </button>
         )}
-        <button className="btn" type="button" onClick={() => { leaving(); onClose(); }}>
+        <button className="btn" type="button" onClick={onClose}>
           Cancel
         </button>
         <span className="muted" style={{ fontSize: 13 }}>
@@ -421,6 +509,159 @@ function FeatureCards({ features, onAddTask }: { features: Feature[]; onAddTask:
   );
 }
 
+/** True while the element's text is cut by its line clamp or its ellipsis. Frozen while the card is open (the clamp is off then), so the arrow stays. */
+function useCut(ref: { current: HTMLElement | null }, text: string, open: boolean) {
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      if (!open) setCut(el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref, text, open]);
+  return cut;
+}
+
+/** A Done-column row: the title is cut to 2 lines, and the full title shows on hover only when it was cut. */
+function DoneTitle({ id, title }: { id: string; title: string }) {
+  const ref = useRef<HTMLAnchorElement>(null);
+  const cut = useCut(ref, title, false);
+  return <a ref={ref} className="clamp2" href={`#/tickets/${id}`} title={cut ? title : undefined}>{title}</a>;
+}
+
+type BoardTicket = BoardData["columns"][number]["tickets"][number];
+
+function TicketCard({ t, mine, merging, who, name, prefix, tiers, numberOf, onRunNow }: { t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
+  const titleRef = useRef<HTMLAnchorElement>(null);
+  const noteRef = useRef<HTMLSpanElement>(null);
+  const waitsRef = useRef<HTMLSpanElement>(null);
+  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
+  const blockers = t.blockedBy.filter((b) => b.ticketId);
+  const refOf = (b: (typeof blockers)[number]) => {
+    const n = b.ticketNumber ?? numberOf(b.ticketId!);
+    return n ? ticketRef(prefix, n) : null;
+  };
+  const waitsFull = blockers.map((b) => `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${b.until ? ` (until ${b.until})` : ""}`).join("; ");
+  const titleCut = useCut(titleRef, t.title, open);
+  const noteCut = useCut(noteRef, noteText, open);
+  const waitsCut = useCut(waitsRef, waitsFull, open);
+  const ticketRefText = t.number ? ticketRef(prefix, t.number) : t.title;
+  const hover = (cut: boolean, text: string) => (cut && !open ? text : undefined);
+  const first = who ? name.split(" ")[0]! : name;
+  return (
+    <article className={`ticket${mine ? " mine" : ""}${t.working?.length ? " live" : ""}${open ? " open" : ""}`} id={bodyId}>
+      <div className="top">
+        <span className={`type${t.parentTitle ? " sub" : ""}`}>{t.parentTitle ? "Sub-task" : "Task"}</span>
+        {(t.risk === "high" || t.risk === "critical") && (
+          <span className={`tag ${t.risk === "critical" ? "red" : "amber"}`} title={tiers.find((x) => x.tier === t.risk)?.summary}>
+            {t.risk === "critical" ? "Critical" : "High"} risk
+          </span>
+        )}
+        {t.size && (
+          <span className="tag" title="Size, relative to other tasks">
+            Size {t.size}
+          </span>
+        )}
+        {t.planFirst && !t.planApprovedAt && <span className="tag blue">{t.plan ? "Plan waiting" : "Planning"}</span>}
+        {t.blockedBy.length > 0 && <span className="tag amber">Blocked by {t.blockedBy.length === 1 ? (t.blockedBy[0]!.decisionId ? "a decision" : t.blockedBy[0]!.engagementId ? "an engagement" : "a task") : t.blockedBy.length}</span>}
+        {t.hold && (
+          <span className="tag amber" title={t.hold.reason}>
+            Held: {t.hold.label}
+            {t.hold.reviewer ? ` · ${t.hold.reviewer}` : ""}
+          </span>
+        )}
+        {t.outcome === "cancelled" && <span className="tag">Cancelled</span>}
+        {t.number && <span className="mono muted ref">{ticketRef(prefix, t.number)}</span>}
+      </div>
+      <h3>
+        <a ref={titleRef} className={open ? undefined : "clamp2"} href={`#/tickets/${t.id}`} title={hover(titleCut, t.title)}>{t.title}</a>
+      </h3>
+      {mine && <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>}
+      {t.recheckingBy && !mine && <span className="note" data-testid="board-rechecking">Card being re-checked by {t.recheckingBy}</span>}
+      {mine && (
+        <a className="btn primary small" href={t.ownerQuestion ? (t.ownerQuestionId ? `#/decisions/${t.ownerQuestionId}` : "#/decisions") : `#/tickets/${t.id}`} style={{ justifyContent: "center" }}>
+          {t.ownerQuestion ? "Answer in Decisions" : "Review and approve"}
+        </a>
+      )}
+      {t.wipExempt && (
+        <span className="note" title="This ticket can't move right now, so it doesn't count towards the work-in-progress limit.">
+          Not counted: {t.wipExempt === "plan" ? "plan with owner" : t.wipExempt === "live" ? "merged, waiting to go live" : `waits on ${blockers.map((b) => refOf(b) ?? b.ticketTitle ?? "a task").join(", ")}`}
+        </span>
+      )}
+      {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
+      {t.featureTitle && (
+        <span className="fchip" title={t.featureTitle}>
+          <b>Feature</b>
+          <span>{t.featureTitle}</span>
+        </span>
+      )}
+      {blockers.length > 0 &&
+        (open ? (
+          <span className="note waits-open">
+            Waits on
+            {blockers.map((b) => (
+              <span key={b.ticketId} className="waits-line">
+                <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ? `${refOf(b)} · ` : ""}{b.ticketTitle ?? "a task"}</a>
+                {b.until ? ` (until ${b.until})` : ""}
+              </span>
+            ))}
+          </span>
+        ) : (
+          <span ref={waitsRef} className="note clamp1" title={hover(waitsCut, waitsFull)}>
+            Waits on{" "}
+            {blockers.length === 1 ? (
+              <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+            ) : (
+              blockers.map((b, i) => (
+                <span key={b.ticketId}>
+                  {i > 0 && ", "}
+                  <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ?? b.ticketTitle ?? "a task"}</a>
+                </span>
+              ))
+            )}
+          </span>
+        ))}
+      {t.quotaHeldUntil && !t.working?.length && (
+        <span className="note" role="status">
+          Held by the quota hold{t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.{" "}
+          <button type="button" className="linkish" onClick={() => onRunNow(t.id)}>
+            Run now
+          </button>
+        </span>
+      )}
+      {t.reviewWait && !t.working?.length && <span className="muted" style={{ fontSize: 12 }}>Waiting: {t.reviewWait}</span>}
+      {merging && t.mergeNote && <span className="note">{t.mergeNote}</span>}
+      {!!t.working?.length && (
+        <span className="working" role="status">
+          <span className="pulse-dot" aria-hidden="true" />
+          {t.working.join(" and ")}
+        </span>
+      )}
+      <div className="row">
+        <span className="who" title={who ? `${who.name} (${who.agentKind})` : undefined}>
+          {who && <Avatar agent={who} title={`${who.name} (${who.agentKind})`} />}
+          <span className="who-name">{first}</span>
+        </span>
+        <span className="end">
+          <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>
+          {(titleCut || noteCut || waitsCut || open) && (
+            <button type="button" className="icon-btn expand" aria-expanded={open} aria-controls={bodyId} aria-label={`${open ? "Show less of" : "Show all of"} ${ticketRefText}`} onClick={() => setOpen(!open)}>
+              <svg width="16" height="16" {...iconProps} style={{ transform: open ? "rotate(180deg)" : undefined }}><path d="M6 9l6 6 6-6" /></svg>
+            </button>
+          )}
+        </span>
+      </div>
+    </article>
+  );
+}
+
 export function Board({ companies, projectId, subpage, go, onCompaniesChanged }: { companies: Company[]; projectId: string | undefined; subpage?: string; go: (to: string) => void; onCompaniesChanged: () => void }) {
   const projects = usePoll(
     async (signal) => (await Promise.all(companies.map((c) => api<Project[]>(`/api/companies/${c.id}/projects`, { signal })))).flat(),
@@ -465,12 +706,22 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
   // A saved feature that is not in this company's list (other company, deleted) counts as any.
   const featureFilter = filters.feature === "any" || filters.feature === "none" || featureList.some((f) => f.id === filters.feature) ? filters.feature : "any";
   const visibleFeatures = featureList.filter((f) => shownStates.includes(f.status));
-  // The review column is two lanes: agent review, and every ticket, from any column, whose next step is the owner's.
-  const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "Agent review" : c.name);
+  // The review column is three lanes (BOS-667): still with its reviewers, approved by all of them and
+  // only merging, and every ticket, from any column, whose next step is the owner's. Approved work used
+  // to sit with the work awaiting review, so a long merge line read as a reviewer shortage.
+  const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "Awaiting review" : c.name);
   const waiting = (board.data?.columns ?? []).flatMap((c) => c.tickets.filter((t) => t.waitingOnOwner));
-  const lanes = (board.data?.columns ?? []).flatMap((col) => {
-    const lane = { col, tickets: col.tickets.filter((t) => !t.waitingOnOwner), mine: false };
-    return col.systemState === "review" ? [lane, { col, tickets: waiting, mine: true }] : [lane];
+  const lanes = (board.data?.columns ?? []).flatMap((col): Array<{ col: typeof col; tickets: typeof col.tickets; mine: boolean; merging?: boolean; held?: boolean }> => {
+    const open = col.tickets.filter((t) => !t.waitingOnOwner);
+    if (col.systemState !== "review") return [{ col, tickets: open, mine: false }];
+    // A reviewer's hold (BOS-808): passed, kept from merging on purpose. Its own lane, shown only when something is held.
+    const held = open.filter((t) => t.reviewStage === "held");
+    return [
+      { col, tickets: open.filter((t) => t.reviewStage !== "merging" && t.reviewStage !== "held"), mine: false },
+      { col, tickets: open.filter((t) => t.reviewStage === "merging"), mine: false, merging: true },
+      ...(held.length ? [{ col, tickets: held, mine: false, held: true }] : []),
+      { col, tickets: waiting, mine: true },
+    ];
   });
   const rename = async (columnId: string, name: string) => {
     // The columns endpoint takes the whole list, so send every column with only this one renamed.
@@ -527,8 +778,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
           <p className="label">{company ? `${company.name} · project` : "Project"}</p>
           <h1>{current?.name ?? "Kanban"}</h1>
           {current?.repoUrl && <p className="sub mono" style={{ fontSize: 13 }}>{current.repoUrl}</p>}
+          {/* (BOS-1126 Q10) The watchdog status is a small pill on the line under the project name, not floating mid-heading. */}
+          {current && <p style={{ margin: "6px 0 0" }}><WatchdogHealth companyId={current.companyId} /></p>}
         </div>
-        {current && <WatchdogHealth companyId={current.companyId} />}
         {current && (
           <StarButton
             agent={current}
@@ -578,6 +830,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
         <AddForm
           key={adding.n}
           companyId={current.companyId}
+          projectId={current.id}
           initial={adding}
           agents={company?.agents ?? []}
           features={(feats.data?.features ?? []).filter((f) => f.status !== "declined")}
@@ -615,7 +868,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
         />
       )}
       {note && <p role="status">{note}</p>}
-      {board.error && (
+      {board.error && !away(board.error) && (
         <p className="error" role="alert">
           {board.error.message}
         </p>
@@ -658,7 +911,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
             ))}
           </div>
           {view !== "features" && (
-            <input type="search" aria-label="Search tasks" placeholder="Search: HOL-12, title, words…" value={query} onChange={(e) => setQuery(e.target.value)} style={{ minWidth: 220 }} />
+            <input type="search" aria-label="Search tasks" placeholder="Search: HOL-12, title, words…" value={query} onChange={(e) => setQuery(e.target.value)} />
           )}
           {view !== "features" && (
             <label>
@@ -694,12 +947,6 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
             </button>
           )}
         </div>
-        {view !== "features" && (
-          <p>
-            <svg width="14" height="14" {...iconProps}>{PENCIL}</svg>
-            Rename a column with its pencil. Agents always see the fixed state.
-          </p>
-        )}
       </div>
       {/* The cards with progress only on the Features view: on All the list would grow above the columns; each task's chip names its feature. */}
       {view === "features" && (
@@ -716,8 +963,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
       {view !== "features" && (
       <div className="board-scroll">
         <div className="board">
-          {lanes.map(({ col, tickets, mine }) => {
-            const full = col.wipLimit != null && col.tickets.length >= col.wipLimit;
+          {!board.data && current && !board.error && (
+            <section className="lane" aria-label="Loading tasks"><Loader label="Loading tasks" /></section>
+          )}
+          {lanes.map(({ col, tickets, mine, merging, held }) => {
+            // Tickets that can't move (waits-on, plan with owner, merged and waiting to go live) don't count towards the limit (BOS-1172).
+            const counted = col.tickets.filter((t) => !t.wipExempt).length;
+            const full = col.wipLimit != null && counted >= col.wipLimit;
             const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
             // Every word must appear in the ticket's reference, title, feature or description.
             const hit = (t: (typeof tickets)[number]) => !words.length || words.every((w) => [t.number ? ticketRef(company?.ticketPrefix, t.number) : "", t.title, t.featureTitle ?? "", t.body ?? ""].join("\n").toLowerCase().includes(w));
@@ -730,13 +982,31 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
             const rows = done ? [...shown].sort((x, y) => (y.lastActivityAt ?? "").localeCompare(x.lastActivityAt ?? "")) : shown;
             const visible = done && !allDone && !words.length ? rows.slice(0, DONE_SHOWN) : rows;
             return (
-              <section className={`lane${mine ? " mine" : ""}`} key={mine ? "your-review" : col.id} id={mine ? "your-review" : undefined} aria-labelledby={mine ? "lane-your-review" : `lane-${col.id}`}>
+              <section className={`lane${mine ? " mine" : ""}`} key={mine ? "your-review" : merging ? "merging" : held ? "held" : col.id} id={mine ? "your-review" : undefined} aria-labelledby={mine ? "lane-your-review" : merging ? "lane-merging" : held ? "lane-held" : `lane-${col.id}`}>
                 {mine ? (
                   <header className="lane-head">
                     <div className="lane-title">
                       <h2 id="lane-your-review">Your review</h2>
                       <span className="count-badge">{shown.length}</span>
                     </div>
+                  </header>
+                ) : merging ? (
+                  <header className="lane-head">
+                    <div className="lane-title">
+                      <h2 id="lane-merging">Approved, merging</h2>
+                      <span className="mono">{shown.length}</span>
+                    </div>
+                    <span className="lane-hint">
+                      Every reviewer approved. Boss Man checks and merges these itself. <a href={`#/merge-queue/${current?.companyId ?? ""}`}>See the merge queue</a>
+                    </span>
+                  </header>
+                ) : held ? (
+                  <header className="lane-head">
+                    <div className="lane-title">
+                      <h2 id="lane-held">Passed, held</h2>
+                      <span className="mono">{shown.length}</span>
+                    </div>
+                    <span className="lane-hint">A reviewer passed these but is holding the merge on purpose. Nothing is wrong, and nobody is woken until the hold ends.</span>
                   </header>
                 ) : renaming === col.id ? (
                   <RenameColumn col={col} onCancel={() => setRenaming(null)} onSave={async (name) => { await rename(col.id, name); setRenaming(null); }} />
@@ -745,9 +1015,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
                     <div className="lane-title">
                       <h2 id={`lane-${col.id}`}>{label(col)}</h2>
                       <span className="mono" style={full ? { color: "var(--amber-ink)" } : undefined}>
-                        {col.wipLimit != null ? `${shown.length} / ${col.wipLimit}` : shown.length}
+                        {col.wipLimit != null ? `${counted} / ${col.wipLimit}` : shown.length}
                       </span>
-                      <button type="button" className="icon-btn" aria-label={`Rename the ${label(col)} column`} onClick={() => setRenaming(col.id)}>
+                      <button type="button" className="icon-btn" aria-label={`Rename the ${label(col)} column`} title="Rename this column. Agents always see the fixed state." onClick={() => setRenaming(col.id)}>
                         <svg width="15" height="15" {...iconProps}>{PENCIL}</svg>
                       </button>
                     </div>
@@ -758,7 +1028,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
                     )}
                   </header>
                 )}
-                {shown.length === 0 && <p className="lane-empty">{EMPTY_HINT[col.systemState] ?? "No tasks here."}</p>}
+                {shown.length === 0 && <p className="lane-empty">{merging ? "Nothing approved is waiting to merge." : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>}
                 {done ? (
                   <>
                     <ul className="done-list">
@@ -766,8 +1036,8 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
                         <li key={t.id}>
                           <svg width="16" height="16" {...iconProps} strokeWidth={2.2}><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
                           <span>
-                            <a href={`#/tickets/${t.id}`}>{t.title}</a>
-                            <small>{t.number ? `${ticketRef(company?.ticketPrefix, t.number)} · ` : ""}{named(t)} · {when(t.lastActivityAt)}</small>
+                            <DoneTitle id={t.id} title={t.title} />
+                            <small title={named(t)}>{t.number ? `${ticketRef(company?.ticketPrefix, t.number)} · ` : ""}{t.assigneeAgentId ? named(t).split(" ")[0] : named(t)} · {when(t.lastActivityAt)}</small>
                           </span>
                         </li>
                       ))}
@@ -779,83 +1049,20 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged }:
                     )}
                   </>
                 ) : (
-                  shown.map((t) => {
-                  const who = t.assigneeAgentId ? agents.get(t.assigneeAgentId) : undefined;
-                  return (
-                    <article className={`ticket${mine ? " mine" : ""}${t.working?.length ? " live" : ""}`} key={t.id}>
-                      <div className="top">
-                        <span className={`type${t.parentTitle ? " sub" : ""}`}>{t.parentTitle ? "Sub-task" : "Task"}</span>
-                        {t.number && <span className="mono muted">{ticketRef(company?.ticketPrefix, t.number)}</span>}
-                        {(t.risk === "high" || t.risk === "critical") && (
-                          <span className={`tag ${t.risk === "critical" ? "red" : "amber"}`} title={tiers.find((x) => x.tier === t.risk)?.summary}>
-                            {t.risk} risk
-                          </span>
-                        )}
-                        {t.size && (
-                          <span className="tag" title="Size, relative to other tasks">
-                            Size {t.size}
-                          </span>
-                        )}
-                      </div>
-                      <h3>
-                        <a href={`#/tickets/${t.id}`}>{t.title}</a>
-                      </h3>
-                      {mine && <span className="note">{t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`}</span>}
-                      {mine && (
-                        <a className="btn primary small" href={t.ownerQuestion ? "#/decisions" : `#/tickets/${t.id}`} style={{ justifyContent: "center" }}>
-                          {t.ownerQuestion ? "Answer in Decisions" : "Review and approve"}
-                        </a>
-                      )}
-                      {t.planFirst && !t.planApprovedAt && <span className="tag blue" style={{ alignSelf: "flex-start" }}>{t.plan ? "Plan waiting" : "Planning"}</span>}
-                      {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
-                      {t.featureTitle && (
-                        <span className="fchip" title={t.featureTitle}>
-                          <b>Feature</b>
-                          <span>{t.featureTitle}</span>
-                        </span>
-                      )}
-                      {t.blockedBy.length > 0 && <span className="tag amber" style={{ alignSelf: "flex-start" }}>Blocked by {t.blockedBy.length === 1 ? (t.blockedBy[0]!.decisionId ? "a decision" : t.blockedBy[0]!.engagementId ? "an engagement" : "a task") : `${t.blockedBy.length} things`}</span>}
-                      {t.blockedBy.some((b) => b.ticketId) && (
-                        <span className="note">
-                          Waits on{" "}
-                          {t.blockedBy
-                            .filter((b) => b.ticketId)
-                            .map((b, i) => (
-                              <span key={b.ticketId}>
-                                {i > 0 && ", "}
-                                <a href={`#/tickets/${b.ticketId}`}>{b.ticketTitle ?? "a task"}</a>
-                              </span>
-                            ))}
-                        </span>
-                      )}
-                      {t.outcome === "cancelled" && <span className="tag" style={{ alignSelf: "flex-start" }}>Cancelled</span>}
-                      {t.quotaHeldUntil && !t.working?.length && (
-                        <span className="note" role="status">
-                          Held by the quota hold{t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.{" "}
-                          <button type="button" className="linkish" onClick={() => void runNow(t.id)}>
-                            Run now
-                          </button>
-                        </span>
-                      )}
-                      {t.reviewWait && !t.working?.length && <span className="muted" style={{ fontSize: 12 }}>Waiting: {t.reviewWait}</span>}
-                      {!!t.working?.length && (
-                        <span className="working" role="status">
-                          <span className="pulse-dot" aria-hidden="true" />
-                          {t.working.join(" and ")}
-                        </span>
-                      )}
-                      <div className="row">
-                        <span className="who">
-                          {who && (
-                            <Avatar agent={who} title={`${who.name} (${who.agentKind})`} />
-                          )}
-                          {named(t)}
-                        </span>
-                        <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>
-                      </div>
-                    </article>
-                  );
-                  })
+                  shown.map((t) => (
+                    <TicketCard
+                      key={t.id}
+                      t={t}
+                      mine={!!mine}
+                      merging={!!merging}
+                      who={t.assigneeAgentId ? agents.get(t.assigneeAgentId) : undefined}
+                      name={named(t)}
+                      prefix={company?.ticketPrefix}
+                      tiers={tiers}
+                      numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
+                      onRunNow={(id) => void runNow(id)}
+                    />
+                  ))
                 )}
               </section>
             );
