@@ -5,8 +5,15 @@
 #
 #   host-deployer.sh              handle one request, if there is one
 #   host-deployer.sh --dry-run    run every check and say what would happen; changes nothing
+#   host-deployer.sh --facts      write outbox/host.json once, the way a tick does, and stop (BOS-986)
+#   host-deployer.sh --self-check read the settings, write nothing, exit 0: what a new copy is checked with
+#                                 before it replaces the one that runs (BOS-2884)
 #   host-deployer.sh --rollback   blue/green only, by hand on the host, as root: go back to the other colour (the
 #                                 previous release), also after the 15-minute window. With --dry-run it only checks.
+#
+# BOS-2890: the "This host" report (outbox/host.json) is written by scripts/host-report.sh, a small script that
+# runs without root and updates like any app file, so a fix to that report no longer changes what root runs. Each
+# tick hands it the settings and log the deployer has; run it by hand with --report (or --facts, its old name).
 #
 # It reads one small request file the server wrote, treats it as data only, checks it, and runs
 # one of three fixed actions: scripts/deploy.sh (target "server"), scripts/update-runner.sh
@@ -48,9 +55,16 @@
 # Without that, nothing under the "Blue/green" heading runs.
 set -euo pipefail
 
-DRY=0 ROLLBACK=0 ACK=0 FACTS=0
+DRY=0 ROLLBACK=0 ACK=0 FACTS=0 SELF_CHECK=0
 for arg in "$@"; do
-  case "$arg" in --dry-run) DRY=1 ;; --rollback) ROLLBACK=1 ;; --ack-health) ACK=1 ;; --facts) FACTS=1 ;; *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --facts" >&2; exit 2 ;; esac
+  case "$arg" in
+    --dry-run) DRY=1 ;;
+    --rollback) ROLLBACK=1 ;;
+    --ack-health) ACK=1 ;;
+    --facts | --report) FACTS=1 ;;
+    --self-check) SELF_CHECK=1 ;;
+    *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --report | --self-check" >&2; exit 2 ;;
+  esac
 done
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin # cron's PATH is minimal
@@ -76,7 +90,23 @@ if [[ -e $CONF ]]; then
   source "$CONF"
 fi
 INBOX="$D/inbox" OUTBOX="$D/outbox" STATE="$D/state" LOG="$D/deployer.log"
-# Files that change how Boss Man runs or deploys. Build-only scripts (make-app-icons, check-*, test-*, lint-migrations, backups) are not on it (BOS-269);
+# BOS-2884: a new copy of this script is checked with this before it replaces the one that runs: the settings are read
+# (above, so a bad host.conf fails here too), nothing is written and nothing is run. It says what it read, so the
+# first run of a new copy can be checked from the log alone.
+if ((SELF_CHECK)); then
+  # The one setting a bad value would only show up later is the standby window (it goes into available.json); the rest
+  # are checked where they are used, so a bad one never stops a deploy.
+  problems=""
+  [[ $SOAK_SECONDS =~ ^[0-9]{1,6}$ ]] || problems+="SOAK_SECONDS is not a whole number of seconds. "
+  [[ $SOAK_CHECK_SECONDS =~ ^[0-9]{1,4}$ ]] || problems+="SOAK_CHECK_SECONDS is not a whole number of seconds. "
+  if [[ -n $problems ]]; then printf 'self-check failed: %s\n' "$problems" >&2; exit 1; fi
+  printf 'self-check ok: %s, repo %s, folders %s and %s, staging %s\n' \
+    "$(id -un)" "$([[ -d $REPO ]] && echo present || echo missing)" "$([[ -d $INBOX ]] && echo present || echo missing)" \
+    "$([[ -d $OUTBOX ]] && echo present || echo missing)" "$([[ -n $STAGING_DIR ]] && echo on || echo off)"
+  exit 0
+fi
+# Files that change how Boss Man runs or deploys. Build-only scripts (make-app-icons, check-*, test-*, lint-migrations, backups) and the "This host" report
+# (host-report.sh, BOS-2890: it runs without root and updates like an app file) are not on it (BOS-269);
 # docs/09-self-deploy.md lists the same files. scripts/host-deployer.sh stays on the list (BOS-1588, security review): it is
 # what root runs, so a change to it is applied by the owner on the hand-apply card; that hand deploy then refreshes the copy
 # itself with scripts/install-deployer.sh (also on the list, as it runs as root).
@@ -421,49 +451,26 @@ refresh_available() {
   chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
 }
 
-# Host facts (BOS-427, BOS-541): the machine's own name and, for the folders it knows, their owner, group, mode
-# and role, read with `stat` only (never their contents). The server's owner-card lint (R6) uses this to refuse a
-# step that would run as the owner's login and hit a folder that login can't read, or would open a backup, data
-# or secrets folder to everyone. The role is what the folder IS on this host, not what its name looks like: the
-# install folder holds the database backups by default, so it carries the "backups" role too. Every folder is
-# optional: one that isn't there is skipped, and a stat that fails is skipped too, so a host on another layout
-# still gets a record. The file is written mode 644 (no secrets in it) and only replaced when it changed.
-write_host_facts() {
-  local f="$OUTBOX/host.json"
-  ((DRY)) && { log "[dry-run] would write $f"; return 0; }
-  local name; name="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo localhost)"
-  name="${name%%[[:space:]]*}"
-  [[ $name =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || name="localhost"
-  local rows="" sep="" p d o g m r
-  # The install folder (the deployer's parent), the deployer folder, backups, data and the checkout's secrets.
-  # One folder can have more than one role (the install folder holds the backups by default), so paths repeat.
-  local -a folders=("$D/..:install" "${BOSSMAN_BACKUP_DIR:-$D/..}:backups" "$D:deployer" "${BOSSMAN_DATA:-/srv/boss-man/data}:data" "$REPO/secrets:secrets")
-  # Roles by path, in a fixed order (private ones first), so the same host always gets the same row.
-  local -A roles=()
-  for p in "${folders[@]}"; do
-    r="${p##*:}" d="${p%:*}"
-    [[ -n $d && -d $d ]] || continue
-    d="$(cd "$d" 2>/dev/null && pwd)" || continue
-    [[ -n $d ]] || continue
-    case " ${roles[$d]:-} " in *" $r "*) continue ;; esac
-    case $r in
-      backups | data | secrets) roles[$d]="$r${roles[$d]:+ ${roles[$d]}}" ;;
-      *) roles[$d]="${roles[$d]:+${roles[$d]} }$r" ;;
-    esac
-  done
-  while IFS= read -r p; do
-    [[ -n $p ]] || continue
-    o="$(stat -c %U "$p" 2>/dev/null || stat -c %u "$p" 2>/dev/null)" || continue
-    g="$(stat -c %G "$p" 2>/dev/null || stat -c %g "$p" 2>/dev/null)" || continue
-    m="$(stat -c %a "$p" 2>/dev/null)" || continue
-    [[ $m =~ ^[0-7]{3,4}$ ]] || continue
-    local rl="" rlsep=""
-    for r in ${roles[$p]}; do rl+="$rlsep$(jstr "$r")"; rlsep=", "; done
-    rows+="$sep{\"path\": $(jstr "$p"), \"owner\": $(jstr "$o"), \"group\": $(jstr "$g"), \"mode\": \"$m\", \"roles\": [$rl]}"; sep=", "
-  done < <(printf '%s\n' "${!roles[@]}" | LC_ALL=C sort)
-  local extra; extra="$(host_extra_facts 2>/dev/null)" || extra=""
-  printf '{"version": 1, "name": %s, "writtenAt": %s, "ownership": [%s]%s}\n' "$(jstr "$name")" "$(jstr "$(now)")" "$rows" "$extra" >"$f.tmp"
-  chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
+# ---------------------------------------------------------------------------------------------------
+# The "This host" report (BOS-427, BOS-541; moved out of this script by BOS-2890).
+# scripts/host-report.sh reads the machine's own name and, for the folders it knows, their owner, group, mode and
+# role, with `stat` only (never their contents), plus the allowlisted facts in host_extra_facts below. The server's
+# owner-card lint (R6) uses the folder rows to refuse a step that would run as the owner's login and hit a folder
+# that login can't read, or would open a backup, data or secrets folder to everyone. It is a separate script so a
+# fix to that report changes an app file, which the server deploys itself, and not what root runs: before, about
+# three updates in four said "this changes scripts that run as administrator" for report fixes alone.
+# This script still hands it the settings and log it has (the report must read the same folders a deploy uses), and
+# runs it every tick; a host whose checkout does not have it yet keeps reporting nothing until the next update.
+# Exit 0 when the report ran; 1 with one line on stderr when it could not (the caller logs it and goes on).
+report_script() { printf '%s/scripts/host-report.sh' "$REPO"; }
+write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
+  local s rc=0 err
+  s="$(report_script)"
+  if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $s"; return 0; fi
+  [[ -f $s ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$s" >&2; return 1; }
+  err="$(BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" timeout 300 bash "$s" 2>&1 >/dev/null)" || rc=$?
+  [[ -z $err ]] || log "Host report: $err"
+  if ((rc != 0)); then printf 'host reporting failed (exit %s).\n' "$rc" >&2; return 1; fi
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -619,10 +626,15 @@ mem_report() { # once the update is over: one log line, kept for headroom.json's
 }
 
 # BOS-419 (DR-008, DR-023, DR-024): more allowlisted host facts, as a JSON fragment that starts with ", " so it can be
-# appended to host.json. Every section is optional and a section that fails is left out, so an older server (which
-# ignores unknown fields) and a host with no docker both still get a record. Nothing here reads a key, token, auth
-# file or the contents of .env: only the keys on the PORT_KEYS list below, and only values that look like an address
-# or a port. Everything the deployer runs is fixed in this file; nothing comes from a request or from the server.
+# appended to host.json. host_extra_facts (and the DEPLOYER_FACTS_END line after it) is kept in ONE piece by
+# scripts/host-report.sh, which is this text from here to there (a test keeps the two files equal): the report reads
+# the same facts whether it runs for a tick or by hand. Every section is optional and a section that fails is left
+# out, so an older server (which ignores unknown fields) and a host with no docker both still get a record. Nothing
+# here reads a key, token, auth file or the contents of .env: only the keys on the PORT_KEYS list below, and only
+# values that look like an address or a port. Everything it runs is fixed in this file; nothing comes from a
+# request or from the server (BOS-2890: that is why it can run without root).
+# $STATE is the deployer's state folder (given by the reporter as BOSSMAN_REPORT_STATE); $REPORT_NOW is the time
+# the report is stamped with.
 PORT_KEYS="BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT"
 REPO_PROBE_SECONDS="${REPO_PROBE_SECONDS:-3600}"
 ADDON_SERVICES="tailscale:tailscale ntfy:ntfy penpot:penpot-frontend" # add-on name:Compose service label
@@ -689,7 +701,7 @@ host_extra_facts() {
       if (GIT_SSH_COMMAND="$probe_ssh" timeout 20 git -C "$REPO" ls-remote origin refs/heads/main >/dev/null 2>"$errf"); then ok=1; else rc=$?; fi
       if ((!ok)) && (GIT_SSH_COMMAND="$probe_ssh" timeout 20 git -C "$REPO" ls-remote origin HEAD >/dev/null 2>"$errf"); then ok=1; else ((ok)) || rc=$?; fi
       if ((ok)); then probe=ok; else probe=failed; fi
-      probed="$(now)"
+      probed="$REPORT_NOW" # BOS-2890: the reporter's clock (the same text the deployer's now() prints)
       # One short line saying which part failed, secret-free: drop anything that looks like a URL or a credential,
       # cut every token to 80 characters, and keep 200 characters in all.
       if [[ $probe == failed ]]; then
@@ -1012,6 +1024,11 @@ host_extra_facts() {
   out+="$sep\"checks\": {$checks}"
   printf '%s' "$out"
 }
+# DEPLOYER_FACTS_END (BOS-2890): everything from the BOS-419 note to here is copied into scripts/host-report.sh word
+# for word by scripts/sync-host-report-facts.mjs; a test fails when the two copies differ.
+# It is kept here on purpose, unused: this script runs as root, and the block is the one place those facts are
+# written, so nobody has a second, drifting copy of read-only root code to keep safe. What runs is the reporter's.
+# shellcheck disable=SC2329 # called by scripts/host-report.sh, which holds this same text
 
 # One function per action, so a later phase can change what "deploy the server" means in one place.
 do_deploy_server() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" scripts/deploy.sh --yes --no-runner --commit "$COMMIT"); }
@@ -1903,8 +1920,10 @@ handle_phone_login() {
 main() {
   local req="$INBOX/request.json"
   # What this host says about itself (BOS-427), refreshed every tick, so an owner card's steps can be
-  # checked against the real folders before they reach the owner.
-  write_host_facts || true  # never let a stat failure stop a deploy
+  # checked against the real folders before they reach the owner. BOS-2890: the report itself is
+  # scripts/host-report.sh, which runs without root; this hands it the settings and log. A failure here
+  # (or a checkout that has no reporter yet) never stops a deploy.
+  write_host_facts || log "This tick went on without a fresh This host report."
   # Free memory against what an update needs (BOS-420), and whether a waiting request is held for it. A failure
   # here never stops a deploy: with no numbers, nothing is held.
   if ((!ROLLBACK)); then
@@ -2104,9 +2123,10 @@ main() {
 
 # BOS-986: a by-hand look at what this host says about itself, on the same terms as a tick, but with no request read,
 # no deploy run and no lock held. It writes outbox/host.json exactly as a tick would, so a fix's effect can be checked
-# straight away without waiting a minute for the next cron run.
+# straight away without waiting a minute for the next cron run. (BOS-2890: without root, scripts/host-report.sh does
+# the same and is the one to run once the host has it.)
 if [[ ${FACTS:-0} == 1 ]]; then
-  write_host_facts || { echo "ERROR: could not write $OUTBOX/host.json." >&2; exit 1; }
+  write_host_facts || { echo "ERROR: could not write $OUTBOX/host.json (the reason is above)." >&2; exit 1; }
   echo "Wrote $OUTBOX/host.json"
   exit 0
 fi
