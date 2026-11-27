@@ -59,7 +59,7 @@ async function setup(opts: { deployer?: boolean } = {}) {
     outbox("status.json", { id: "", target: "server", result: "deployed", message: "Deployed.", from_commit: A, to_commit: B, started: "2026-10-20T12:01:00Z", ended: "2026-10-20T12:03:00Z", backup: "", ...over });
   const open = async () => (await db.select().from(decisions).where(eq(decisions.status, "open"))).filter((d) => (d.context as { type: string }).type === "self_deploy");
   const todos = async () => (await db.select().from(decisions).where(eq(decisions.status, "open"))).filter((d) => (d.context as { type: string }).type === "owner_todo");
-  return { ...built, db, close, dir, req, available, status, open, todos, made };
+  return { ...built, db, close, dir, req, available, status, open, todos, made, outbox };
 }
 
 describe("self-deploy (docs/09-self-deploy.md)", () => {
@@ -348,6 +348,46 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.sync();
     const [d] = await c.open();
     expect((d!.context as { doAfter?: Array<{ decisionId: string; label: string }> }).doAfter).toEqual([{ decisionId: measure!.id, label: "Read the memory figure" }]);
+  });
+
+  it("a root-run script change with ROOT_SCRIPTS=approve is an ordinary Deploy card that names the files and says they run as administrator (BOS-2884)", async () => {
+    const c = (ctx = await setup());
+    await c.available({
+      commits: [{ sha: B, subject: "Change the deployer" }],
+      paths: ["scripts/host-deployer.sh", "scripts/daily-backup.sh"],
+      rootScripts: "approve",
+      rootPaths: ["scripts/host-deployer.sh", "scripts/daily-backup.sh"],
+    });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    const ctxd = d!.context as { infra?: boolean; update?: { risks: string[] } };
+    expect(ctxd.infra).toBeUndefined();
+    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.question).toContain("host-deployer.sh and daily-backup.sh");
+    expect(d!.question).toContain("as administrator (root) on your server");
+    expect(d!.question).toContain("old copy is put back");
+    expect(ctxd.update!.risks.join(" ")).toContain("as administrator (root) on your server");
+  });
+
+  it("tells the owner once, naming the failed version, when the wrapper put the old deployer copy back (BOS-2884)", async () => {
+    const c = (ctx = await setup());
+    await c.available({});
+    await c.outbox("self-update.json", { result: "restored", failedCommit: B, reason: "the new copy exited with 3", restoredAt: "2026-10-20T12:10:00Z" });
+    await c.selfDeploy.sync();
+    await c.selfDeploy.sync();
+    const told = (await c.db.select().from(notifications)).filter((n) => n.title.includes("old one is back"));
+    expect(told).toHaveLength(1);
+    expect(told[0]!.body).toContain(B.slice(0, 8));
+    expect(told[0]!.body).toContain("exited with 3");
+  });
+
+  it("an older host (no rootScripts) keeps the by-hand card for a root-run script change (BOS-2884)", async () => {
+    const c = (ctx = await setup());
+    await c.available({ commits: [{ sha: B, subject: "Change the deployer" }], paths: ["scripts/host-deployer.sh"], infraPaths: ["scripts/host-deployer.sh"] });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect((d!.context as { infra?: boolean }).infra).toBe(true);
+    expect(d!.question).not.toContain("as administrator");
   });
 
   it("names the merged tickets and what changes the risk, on the card and the to-do (BOS-213)", async () => {

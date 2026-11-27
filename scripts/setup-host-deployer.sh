@@ -160,7 +160,7 @@ Description=Boss Man host deployer (one tick)
 
 [Service]
 Type=oneshot
-ExecStart=$D/host-deployer.sh
+ExecStart=$RUN
 StandardOutput=null"
       write_file "$ETC/systemd/system/boss-man-deployer.timer" 644 "[Unit]
 Description=Run the Boss Man host deployer every minute
@@ -179,12 +179,12 @@ WantedBy=timers.target"
         did "timer boss-man-deployer.timer enabled and started"; "$SYSTEMCTL" enable --now boss-man-deployer.timer
       fi ;;
     cron)
-      write_file "$ETC/cron.d/boss-man-deployer" 644 "* * * * * root $D/host-deployer.sh > /dev/null" ;;
+      write_file "$ETC/cron.d/boss-man-deployer" 644 "* * * * * root $RUN > /dev/null" ;;
     truenas)
       say manual "TrueNAS keeps cron jobs in its own database, so add one in System > Advanced > Cron Jobs > Add:"
-      say "" "Command $D/host-deployer.sh, Run As User root, Schedule Custom with * in every field,"
+      say "" "Command $RUN, Run As User root, Schedule Custom with * in every field,"
       say "" "Hide Standard Output ticked, Hide Standard Error unticked, Enabled ticked." ;;
-    *) say manual "No timer set up. Run $D/host-deployer.sh as root every minute (cron or a systemd timer)." ;;
+    *) say manual "No timer set up. Run $RUN as root every minute (cron or a systemd timer)." ;;
   esac
 }
 
@@ -193,6 +193,18 @@ ensure_dir "$D/inbox" "$SERVER_UID" "$SERVER_GID" 750
 ensure_dir "$D/outbox" "$(id -u "$ROOT_USER")" "$(id -g "$ROOT_USER")" 755
 ensure_dir "$D/state" "$(id -u "$ROOT_USER")" "$(id -g "$ROOT_USER")" 700
 copy_script
+# BOS-2884: the fixed run wrapper (what the timer runs; it puts the old deployer copy back if a new one fails). Put in when
+# missing, never refreshed by the deployer. A checkout without it (an older version) keeps the timer on the deployer itself.
+RUN="$D/host-deployer.sh"
+if [[ -f $SRC/scripts/deployer-run.sh ]]; then
+  RUN="$D/deployer-run.sh"
+  if [[ ! -f $RUN ]]; then
+    did "run wrapper $RUN (first copy, from the checkout)"
+    if ! ((DRY)); then
+      t="$(mktemp "$RUN.XXXXXX")"; cp "$SRC/scripts/deployer-run.sh" "$t"; chmod 750 "$t"; [[ -n $TEST ]] || chown root:root "$t"; mv -f "$t" "$RUN"
+    fi
+  else ok "run wrapper $RUN"; fi
+fi
 ((COMPOSE == 0)) || fix_env
 install_timer
 

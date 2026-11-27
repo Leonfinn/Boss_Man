@@ -40,6 +40,13 @@ const RUNNER_STEP ="rebuild the runners: Settings → Server and runner → Upda
 const KEEP_TICKETS = 20;
 const KEEP_OTHER_COMMITS = 30;
 
+/** BOS-2884: what the card says about the scripts the server's deployer runs as administrator. */
+export function rootRunWords(files: string[]): string {
+  const names = files.map((f) => f.replace(/^scripts\//, ""));
+  const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0]!;
+  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}`;
+}
+
 const Available = z.object({
   checkedAt: z.string(),
   deployed: z.string(),
@@ -47,6 +54,9 @@ const Available = z.object({
   commits: z.array(z.object({ sha: z.string(), subject: z.string().optional() })).default([]),
   paths: z.array(z.string()).default([]),
   infraPaths: z.array(z.string()).default([]),
+  // BOS-2884: the host's ROOT_SCRIPTS setting and the root-run scripts this range changes. Absent from an older host script.
+  rootScripts: z.string().optional(),
+  rootPaths: z.array(z.string()).default([]),
   runnerChanged: z.boolean().default(false),
   // What the host really looks like (BOS-269). Absent from an older host script: the card then says it can't tell.
   srcDir: z.string().optional(),
@@ -133,6 +143,9 @@ export const DEPLOYER_LATE_MS = 10 * 60_000;
 /** How many of the newest checked merges the host is told about (BOS-753): far more than can land between a card and its deploy. */
 const CHECKED_LIMIT = 500;
 const HostStamp = z.object({ writtenAt: z.string() });
+/** outbox/self-update.json (BOS-2884), written by the host's run wrapper when it puts the old deployer copy back. */
+const SelfUpdate = z.object({ result: z.string(), failedCommit: z.string(), reason: z.string(), restoredAt: z.string() });
+const SELF_UPDATE_SEEN_KEY = "self_update_restore_seen";
 
 /** The services only the owner's own step applies: a server update never restarts them (BOS-458, BOS-487). */
 const OWNER_SERVICES = ["db", "proxy"] as const;
@@ -883,7 +896,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const risks: string[] = [];
     if (migrations) risks.push(`${migrations} database migration${migrations === 1 ? "" : "s"} ${migrations === 1 ? "is" : "are"} included. Boss Man backs the database up first.`);
     for (const s of ownerChanged) risks.push(`This update changes the ${SERVICE_WORDS[s]}'s settings. Applying the update does not restart it; a separate card follows${s === "db" ? ", with a backup first" : ""}.`);
-    if (hostDeployerChanged) risks.push("It changes host-deployer.sh, the script that runs deploys on your server. The hand steps include copying it into place.");
+    // BOS-2884: with the host's ROOT_SCRIPTS=approve these scripts go in with this card; say which, and who runs them.
+    const rootRun = target === "server" && !infra && a?.rootScripts === "approve" ? (a?.rootPaths ?? []) : [];
+    if (rootRun.length) risks.push(rootRunWords(rootRun));
+    else if (hostDeployerChanged) risks.push("It changes host-deployer.sh, the script that runs deploys on your server. The hand steps include copying it into place.");
     if (launcherChanged) risks.push("It changes the launcher. The hand steps include rebuilding it.");
     // BOS-835: the merge gate runs in the runner, so it keeps the old code until the runners are rebuilt.
     if (a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial.`);
@@ -953,7 +969,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         ? `Update the runners to ${short(commit)}?\n\n${alreadyRun}This rebuilds the runner containers from the version Boss Man runs (${short(commit)}); the server itself doesn't change. The new image is built and checked first. Then nothing new starts in any company; runs in progress finish (you are asked after about 30 minutes if some are still going), and each company's runner is swapped as soon as it is idle. Without the launcher the runners restart at once and cut runs off.${runnerTickets.length ? `\n\nIt also carries ${runnerTickets.map((t) => `"${t.title}"`).join("; ")}. Their only setup step is the runner update above, so they have no card of their own.` : ""}`
         : infra
           ? `Main has moved to ${short(commit)}. This update has to be applied by hand on the machine that runs Boss Man, so the steps stay on your queue until it's applied or you mark it done.${carries}`
-          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
+          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun)}` : ""}${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
     const options = infra ? [APPROVE_HAND_APPLY, NOT_NOW] : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : a?.runnerChanged ? [DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW] : [DEPLOY, NOT_NOW];
@@ -1742,6 +1758,26 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return { text: leftSentence(left, r.e, open ? HAND_LEFT_LABEL : null), stepsLeft: anyLeft(left) };
   }
 
+  /**
+   * BOS-2884: the host's run wrapper put the old deployer copy back after a new one failed twice (outbox/self-update.json).
+   * One owner note per restore, naming the version that failed; the restore's time is the mark that it was told.
+   */
+  async function syncSelfUpdateRestore() {
+    if (!dir) return;
+    const r = await readJson(path.join(dir, "outbox", "self-update.json"), SelfUpdate);
+    if (!r || r.result !== "restored") return;
+    const seen = await getSetting<{ restoredAt: string }>(SELF_UPDATE_SEEN_KEY);
+    if (seen?.restoredAt === r.restoredAt) return;
+    await deps.notify({
+      companyId: null,
+      level: "page",
+      title: "The deployer's new script failed, the old one is back",
+      body: `The host's deployer script from version ${short(r.failedCommit)} failed on its first two runs (${r.reason}), so the wrapper put the previous copy back at ${r.restoredAt}. Server updates keep working. Nothing for you to do now; the failed version needs a fix before it goes out again.`,
+      link: "#/settings",
+    });
+    await putSetting(SELF_UPDATE_SEEN_KEY, { restoredAt: r.restoredAt });
+  }
+
   /** One owner card while the host's deployer script is behind or unknown; updated in place, closed when it matches (BOS-990). */
   async function syncDeployerScript() {
     const st = await deployerScriptState();
@@ -1958,6 +1994,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // A to-do clears as soon as what runs is the approved commit, even if the rest below returns early.
       if (a) await this.clearDoneOwnerTodos(a, s).catch((err) => deps.log?.(`self-deploy: clearing done to-dos failed: ${(err as Error).message}`));
       await syncDeployerScript().catch((err) => deps.log?.(`self-deploy: deployer script check failed: ${(err as Error).message}`));
+      await syncSelfUpdateRestore().catch((err) => deps.log?.(`self-deploy: the deployer restore check failed: ${(err as Error).message}`));
       // BOS-2336: a hand-apply to-do the card check held when the owner approved is raised again here.
       await reraiseHeldHandApply(db).catch((err) => deps.log?.(`self-deploy: re-raising held hand-apply cards failed: ${(err as Error).message}`));
       // Close any runner card, and drop any held offer, that the live image already has the change for (BOS-764).
