@@ -2,13 +2,17 @@
 // the code before this ticket: the merge path ignored waits-on links and ran the broken check, a failed check always
 // sent the ticket back, and every move into review opened a new review round whatever the head.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+// Hoisted so it is set before review.ts reads it: a landing re-reads its queued check job this often (BOS-1503).
+vi.hoisted(() => { process.env.BOSSMAN_CHECK_JOB_POLL_MS = "20"; });
 import { and, eq } from "drizzle-orm";
 import { SENIOR_DEV_TEMPLATE, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, projects, reviewHolds, reviewRequests, runners, settings, ticketDependencies, tickets } from "../src/db/schema.js";
 import { holdView, wakeReadyHolds } from "../src/services/review-holds.js";
+import { CHECK_JOBS, playQueue, QUEUE_PREPARED } from "./helpers/queue-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 afterEach(async () => {
@@ -36,17 +40,21 @@ async function setup() {
   const sent: RunnerCommand[] = [];
   const state = { head: HEAD, verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 5 } as typeof RED | { ok: true; exitCode: 0; timedOut: false; output: string; ms: number }, covers: false, onVerify: null as null | (() => Promise<void>), files: ["src/a.ts"] };
   const diff = (): WorkspaceDiff => ({ baseCommit: "a".repeat(40), head: state.head, commits: [{ sha: state.head, subject: "Add it" }], files: state.files.map((path) => ({ path, added: 1, removed: 0 })), diff: "diff --git a/src/a.ts b/src/a.ts\n+x", truncated: false });
+  // BOS-1503: the merge's check is a queued job; this fake runner ends it with state.verify, after state.onVerify (the check
+  // "running"). The test's close stops the queue timer.
+  const queue = playQueue(built.checks, reg.runnerId, async () => (await state.onVerify?.(), state.verify));
+  const closeAll = async () => (queue.stop(), await close());
   built.runners.connect(reg.runnerId, (c) => {
     sent.push(c);
     const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
     if (c.type === "workspace.diff") reply(diff());
-    if (c.type === "workspace.verify") void (state.onVerify?.() ?? Promise.resolve()).then(() => reply(state.verify));
-    if (c.type === "workspace.merge") reply({ status: "merged", commit: MERGE });
+    if (c.type === "check.run") queue.run(c);
+    if (c.type === "workspace.merge") reply(c.phase === "prepare" ? QUEUE_PREPARED : { status: "merged", commit: MERGE });
     if (c.type === "workspace.migrations") reply({ needed: false, reason: "none" });
     if (c.type === "workspace.carried") reply({ carried: [] });
     if (c.type === "workspace.covers") reply({ covers: state.covers, reason: state.covers ? "only main merged in" : "new code", newCommits: 0, handMerges: 0 });
     return true;
-  }, ["carried-check", "signoff-covers"]);
+  }, ["carried-check", "signoff-covers", CHECK_JOBS]);
   const hire = async (name: string, set: Partial<typeof agents.$inferInsert> = {}) => {
     const a = (await req("POST", `/api/companies/${company.id}/agents`, { name })).json() as { id: string };
     if (Object.keys(set).length) await db.update(agents).set(set).where(eq(agents.id, a.id));
@@ -63,9 +71,10 @@ async function setup() {
   const approve = (ticketId: string) => built.review.submit(ticketId, { verdict: "approved", reviewer: "Reviewer", reviewerAgentId: reviewer.id });
   const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
   const rounds = async (id: string) => db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, id));
-  const verifies = () => sent.filter((c) => c.type === "workspace.verify").length;
+  // Checks run: queued jobs the runner was handed.
+  const verifies = () => sent.filter((c) => c.type === "check.run").length;
   const merges = () => sent.filter((c) => c.type === "workspace.merge").length;
-  return { ...built, db, close, req, company, project, worker, reviewer, ticket, slot, approve, row, rounds, verifies, merges, state };
+  return { ...built, db, close: closeAll, req, company, project, worker, reviewer, ticket, slot, approve, row, rounds, verifies, merges, state };
 }
 
 /** Waits for the background merge to finish (the landing marker says when), with a deadline rather than a fixed sleep. */

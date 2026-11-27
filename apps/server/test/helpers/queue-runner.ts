@@ -16,15 +16,16 @@ type Checks = { pump(): Promise<void>; onDone(runnerId: string, msg: { type: "ch
  * `run` to answer a check.run with; `answer` is read when the job ends. With `held`, each reply waits in that list until
  * the test calls it. Call `stop` when done.
  */
-export function playQueue(checks: Checks, runnerId: string, answer: (command: string) => CheckAnswer, held?: Array<() => void>) {
+export function playQueue(checks: Checks, runnerId: string, answer: (command: string) => CheckAnswer | Promise<CheckAnswer>, held?: Array<() => void>) {
   const timer = setInterval(() => void checks.pump().catch(() => undefined), 20);
   return {
     stop: () => clearInterval(timer),
     run(c: { jobId: string; commit: string; command: string }) {
-      const done = () => {
-        const v = answer(c.command);
-        void checks.onDone(runnerId, { type: "check.done", jobId: c.jobId, commit: c.commit, exitCode: v.ok ? 0 : v.exitCode, timedOut: v.timedOut, tail: v.output }).catch(() => undefined);
-      };
+      // An answer that is a promise is the check still running (a test can act meanwhile, as while a real check runs).
+      const done = () =>
+        void Promise.resolve(answer(c.command))
+          .then((v) => checks.onDone(runnerId, { type: "check.done", jobId: c.jobId, commit: c.commit, exitCode: v.ok ? 0 : v.exitCode, timedOut: v.timedOut, tail: v.output }))
+          .catch(() => undefined);
       if (held) held.push(done);
       else setTimeout(done, 0);
     },
