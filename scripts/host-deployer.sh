@@ -68,6 +68,9 @@ for arg in "$@"; do
 done
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin # cron's PATH is minimal
+# BOS-2890: the facts block copied into scripts/host-report.sh is kept here in one piece and is never called from this
+# script, so every line of it is "unreachable code" (SC2317). scripts/check-shell.sh drops those notes and nothing else;
+# it decides "unreachable" before it reads any disable, so a disable here would not have helped.
 # The copy lives in the deployer folder, which sits beside the checkout (src) in the install folder.
 D="${BOSSMAN_DEPLOYER:-$(cd "$(dirname "$0")" && pwd)}"
 REPO="$D/../src"
@@ -1025,10 +1028,9 @@ host_extra_facts() {
   printf '%s' "$out"
 }
 # DEPLOYER_FACTS_END (BOS-2890): everything from the BOS-419 note to here is copied into scripts/host-report.sh word
-# for word by scripts/sync-host-report-facts.mjs; a test fails when the two copies differ.
-# It is kept here on purpose, unused: this script runs as root, and the block is the one place those facts are
-# written, so nobody has a second, drifting copy of read-only root code to keep safe. What runs is the reporter's.
-# shellcheck disable=SC2329 # called by scripts/host-report.sh, which holds this same text
+# for word by scripts/sync-host-report-facts.mjs; a test fails when the two copies differ. It is kept here on purpose,
+# unused: this script runs as root, and the block is the one place those facts are written, so nobody keeps a second,
+# drifting copy of read-only root code. What runs is the reporter's, with this same text.
 
 # One function per action, so a later phase can change what "deploy the server" means in one place.
 do_deploy_server() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" scripts/deploy.sh --yes --no-runner --commit "$COMMIT"); }
