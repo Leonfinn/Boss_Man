@@ -36,9 +36,10 @@ printf 'MemTotal: 33554432 kB\nMemFree: 100000 kB\nMemAvailable: 30000000 kB\nSw
 conf() { printf 'REPO=%s\nAVAILABLE_REFRESH_SECONDS=0\n%s\n' "$T/src" "$1" >"$D/host.conf"; chmod 600 "$D/host.conf"; }
 jget() { node -e 'const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(String(o[process.argv[2]]))' "$1" "$2"; }
 req() { printf '{"id":"%s","target":"server","commit":"%s","requestedAt":"2026-10-20T12:00:00.000Z","approvedBy":"owner-1"}\n' "$(cat /proc/sys/kernel/random/uuid)" "$1" >"$D/inbox/request.json"; }
-host() { "$here/host-deployer.sh" "$@" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-deployer exited non-zero"; }; }
+host() { "$here/host-deployer.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-deployer exited non-zero"; }; }
 
 # A commit that changes only the deployer script (and install-deployer.sh: also root-run).
+# shellcheck disable=SC2016
 printf '#!/usr/bin/env bash\necho new-deployer\n[[ ${1:-} == --self-check ]] && exit 0\n' >"$T/w/scripts/host-deployer.sh"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm "deployer change"; gpush "$T/w" origin HEAD:main
 c1="$(git -C "$T/w" rev-parse HEAD)"
@@ -75,6 +76,7 @@ git -C "$T/src" show "$c1:scripts/host-deployer.sh" | cmp -s - "$D/host-deployer
 git -C "$T/src" checkout -q -- scripts/host-deployer.sh
 
 # 4. A new copy whose --self-check fails is not swapped in.
+# shellcheck disable=SC2016
 printf '#!/usr/bin/env bash\n[[ ${1:-} == --self-check ]] && exit 1\n' >"$T/w/scripts/host-deployer.sh"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm "broken deployer"; gpush "$T/w" origin HEAD:main
 c2="$(git -C "$T/w" rev-parse HEAD)"; git -C "$T/src" fetch -q origin

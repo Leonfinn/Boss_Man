@@ -51,7 +51,7 @@ printf '%s\n' "$n" >"$FAILS"
 if [[ -f $D/host-deployer.sh.prev ]]; then
   reason="the new copy exited with $rc"; ((rc != 0)) || reason="the new copy left no fresh host.json"
   tmp="$(mktemp "$D/.host-deployer.sh.XXXXXX")" || exit "$rc"
-  cp -p "$D/host-deployer.sh.prev" "$tmp" && mv -f "$tmp" "$D/host-deployer.sh" || { rm -f "$tmp"; exit "$rc"; }
+  if ! { cp -p "$D/host-deployer.sh.prev" "$tmp" && mv -f "$tmp" "$D/host-deployer.sh"; }; then rm -f "$tmp"; exit "$rc"; fi
   rm -f "$SWAP" "$FAILS"
   esc() { printf '%s' "$1" | tr -c 'A-Za-z0-9 ._,:-' '?'; }
   printf '{"result": "restored", "failedCommit": "%s", "reason": "%s", "restoredAt": "%s"}\n' "$(esc "$commit")" "$(esc "$reason")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$D/outbox/self-update.json.tmp" \
