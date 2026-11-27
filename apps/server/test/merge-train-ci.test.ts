@@ -183,7 +183,6 @@ async function setup(opts: { slots?: number } = {}) {
     },
     ["carried-check", "check-jobs", "merge-base", "merge-pin", "ci-publish"],
   );
-  await db.insert(settings).values({ key: "check_queue_mode", value: "server" });
   await db.insert(settings).values({ key: "check_slots", value: opts.slots ?? 3 });
   await db.insert(settings).values({ key: "merge_train", value: true });
   const ticket = async (name: string) => {
