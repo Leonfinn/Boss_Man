@@ -15,6 +15,8 @@ import { supersedeSignoffs } from "../src/services/decisions.js";
 import { MERGE_CHECK_LIMIT_KEY } from "../src/services/check-gate.js";
 import { settings } from "../src/db/schema.js";
 import { approveAndWait } from "./helpers.js";
+import { fakeGitea, landByPullRequest, pushed } from "./helpers/pr-landing.js";
+import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 
@@ -25,10 +27,10 @@ let app: ReturnType<typeof buildApp> | undefined;
 beforeAll(async () => {
   shared = await sharedDatabase();
 });
-let pumping: ReturnType<typeof setInterval> | undefined;
+let stopQueue: (() => void) | undefined;
 afterEach(async () => {
-  clearInterval(pumping);
-  pumping = undefined;
+  stopQueue?.();
+  stopQueue = undefined;
   // A fake-runner reply still held open would let a landing run on into the next test's emptied tables.
   ctx?.held.splice(0).forEach((release) => release());
   if (ctx) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -49,37 +51,15 @@ const DIFF: WorkspaceDiff = {
 };
 
 type Answers = { verify?: unknown; merge?: unknown | ((c: { phase?: string }) => unknown); diff?: unknown; carried?: unknown; migrations?: unknown; carriedFailures?: number };
-type Verify = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string };
-/** A merge's prepare step as a queue-era runner answers it: the merge commit and tree the queued check runs on. */
-const QUEUE_PREPARED = { status: "prepared", commit: "c".repeat(40), tree: "9".repeat(40), targetSha: "1".repeat(40), branchSha: "b".repeat(40) };
 
 // The app is built once for the file, so its fetch goes through this; a pull-request test (pr) swaps in a fake Gitea.
 let fetchFake: typeof globalThis.fetch = (...a) => globalThis.fetch(...a);
-const GITEA = "http://192.168.1.50:3003";
-/** A fake Gitea that opens pull request 7 and merges it, enough for the gate's pull-request landing (see pull-requests.test.ts). */
-function fakeGitea(): typeof globalThis.fetch {
-  const json = (status: number, body?: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-  const pr = { number: 7, html_url: `${GITEA}/leon/customer-app/pulls/7`, state: "open", merged: false, merge_commit_sha: null as string | null };
-  let opened = false;
-  return (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = String(input);
-    const method = init?.method ?? "GET";
-    const base = `${GITEA}/api/v1/repos/leon/customer-app/pulls`;
-    if (url === `${GITEA}/api/v1/version`) return json(200, { version: "28.0.0" });
-    if (method === "GET" && url.startsWith(`${base}/main/`)) return opened ? json(200, pr) : json(404, { message: "not found" });
-    if (method === "POST" && url === base) return (opened = true), json(201, pr);
-    if (method === "POST" && url === `${base}/7/merge`) return Object.assign(pr, { state: "closed", merged: true, merge_commit_sha: "c".repeat(40) }), json(200);
-    if (method === "GET" && url === `${base}/7`) return json(200, pr);
-    if (method === "GET" && /\/commits\/[0-9a-f]+\/status$/.test(url)) return json(200, { state: "pending", statuses: [] });
-    return json(404, { message: `no fake for ${method} ${url}` });
-  }) as typeof globalThis.fetch;
-}
 
 /**
- * queue: the fake runner plays the check queue (BOS-1503: every merge with checks is a queued job). It takes each check.run
- * and ends it with answers.verify, and answers a merge's prepare step itself unless answers.merge is a function.
- * pr: the project lands by pull request on a fake Gitea. Those merges still run the project's checks on the branch through
- * the in-process gate (unqueuedChecks), so the retry and lock-wait tests use it to keep that path covered.
+ * queue: the fake runner plays the check queue (helpers/queue-runner.ts; BOS-1503: every merge with checks is a queued job).
+ * It ends each check.run with answers.verify, and answers a merge's prepare step itself unless answers.merge is a function.
+ * pr: the project lands by pull request on a fake Gitea (helpers/pr-landing.ts), whose checks still run through the
+ * in-process gate: the retry, lock-wait and gate-limit tests use it to keep that path covered.
  */
 async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean; queue?: boolean; pr?: boolean } = {}) {
   const held: Array<() => void> = [];
@@ -93,13 +73,13 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  if (opts.pr) {
-    await req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/customer-app.git`, landing: "pull_request" });
-    const { secret } = (await req("POST", "/api/secrets", { name: "Gitea", kind: "generic", value: "gitea-token-value" })).json();
-    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
-  } else await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
+  if (opts.pr) await landByPullRequest(req, project.id, company.id);
+  else await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
+  // afterEach stops it.
+  const queue = opts.queue ? playQueue(built.checks, reg.runnerId, () => answers.verify as CheckAnswer, opts.hold ? held : undefined) : null;
+  stopQueue = queue?.stop;
   if (opts.online !== false) {
     // A fake runner that answers diff requests.
     built.runners.connect(reg.runnerId, (c) => {
@@ -110,13 +90,8 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
         if (opts.hold) held.push(reply);
         else queueMicrotask(reply);
       }
-      if (c.type === "check.run") {
-        const v = answers.verify as Verify;
-        const done = () => void built.checks.onDone(reg.runnerId, { type: "check.done", jobId: c.jobId, commit: c.commit, exitCode: v.ok ? 0 : v.exitCode, timedOut: v.timedOut, tail: v.output });
-        if (opts.hold) held.push(done);
-        else setTimeout(done, 0);
-      }
-      if (c.type === "workspace.push") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "pushed", branch: `bossman/${c.ticketId}`, commit: DIFF.head } }));
+      if (c.type === "check.run") queue?.run(c);
+      if (c.type === "workspace.push") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: pushed(c.ticketId, DIFF.head) }));
       if (c.type === "workspace.merge") {
         const prepare = opts.queue && typeof answers.merge !== "function" && (c as { phase?: string }).phase === "prepare";
         const data = prepare ? QUEUE_PREPARED : typeof answers.merge === "function" ? (answers.merge as (c: unknown) => unknown)(c) : answers.merge;
@@ -130,10 +105,8 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
       }
       if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: answers.migrations }));
       return true;
-    }, opts.queue ? ["carried-check", "check-jobs"] : ["carried-check"]);
+    }, opts.queue ? ["carried-check", CHECK_JOBS] : ["carried-check"]);
   }
-  // Plays main.ts's "check queue" timer (every 15 s there), which starts due jobs; afterEach stops it.
-  if (opts.queue) pumping = setInterval(() => void built.checks.pump().catch(() => undefined), 20);
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   await db.update(tickets).set({ branch: `bossman/${ticket.id}` }).where(eq(tickets.id, ticket.id));
   await db.delete(wakes);
