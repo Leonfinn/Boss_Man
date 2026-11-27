@@ -871,7 +871,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   );
 }
 
-type CheckQueueView = { mode: "legacy" | "server"; slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; cancelled?: number; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
+type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
 /** BOS-1803: the server's MAX_BACKGROUND_LANE_AGE_MINUTES (a day); the server refuses anything above it. */
 const MAX_LANE_AGE_MINUTES = 1440;
 
@@ -961,44 +961,32 @@ export function PrivateDetails() {
   );
 }
 
-/** Settings → Server and runner → Limits and checks (BOS-798): the owner's switch for the server-owned check queue (DR-003). */
+/** Settings → Server and runner → Limits and checks (BOS-798): the server-owned check queue's settings (DR-003; always on since BOS-1503). */
 export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
   const view = usePoll((signal) => api<CheckQueueView>("/api/settings/check-queue", { signal }), 30_000, "check-queue");
   const act = useAction();
-  const [edit, setEdit] = useState<{ mode: "legacy" | "server"; slots: string; train: boolean; policy: SlotPolicy; laneAge: string } | null>(null);
+  const [edit, setEdit] = useState<{ slots: string; train: boolean; policy: SlotPolicy; laneAge: string } | null>(null);
   const [savedQueue, setSavedQueue] = useState(false);
   const d = view.data;
   if (!d) return null;
   const hasLaneAge = d.laneAgeMinutes !== undefined;
-  const v = edit ?? { mode: d.mode, slots: String(d.slots), train: !!d.train, policy: d.runnerPolicy ?? DEFAULT_POLICY, laneAge: String(d.laneAgeMinutes ?? "") };
+  const v = edit ?? { slots: String(d.slots), train: !!d.train, policy: d.runnerPolicy ?? DEFAULT_POLICY, laneAge: String(d.laneAgeMinutes ?? "") };
   const n = Number(v.slots);
   const lane = Number(v.laneAge);
   const laneValid = !hasLaneAge || (v.laneAge.trim() !== "" && Number.isInteger(lane) && lane >= 0 && lane <= MAX_LANE_AGE_MINUTES);
   const valid = Number.isInteger(n) && n >= 1 && n <= d.maxSlots && policyValid(v.policy, n) && laneValid;
   const was = d.runnerPolicy ?? DEFAULT_POLICY;
-  const changed = v.mode !== d.mode || n !== d.slots || v.train !== !!d.train || v.policy.takes !== was.takes || v.policy.mergeKept !== was.mergeKept || (hasLaneAge && lane !== d.laneAgeMinutes);
+  const changed = n !== d.slots || v.train !== !!d.train || v.policy.takes !== was.takes || v.policy.mergeKept !== was.mergeKept || (hasLaneAge && lane !== d.laneAgeMinutes);
   return (
     <Section id="check-queue-h" title="Checks">
-      <fieldset style={{ border: 0, padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 4 }}>
-        <legend>Who runs the checks</legend>
-        <label style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
-          <input type="radio" name="check-queue-mode" value="legacy" checked={v.mode === "legacy"} onChange={() => setEdit({ ...v, mode: "legacy" })} />
-          <span>
-            <strong>Each agent runs its own.</strong> <code className="mono">legacy</code> <span className="muted">Each agent runs the quick check inside its own session. A check dies if the session ends or the runner restarts, and agents wait in line for a free slot.</span>
-          </span>
-        </label>
-        <label style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
-          <input type="radio" name="check-queue-mode" value="server" checked={v.mode === "server"} onChange={() => setEdit({ ...v, mode: "server" })} />
-          <span>
-            <strong>Boss Man runs them.</strong> <code className="mono">server queue</code> <span className="muted">Agents ask for a check and Boss Man runs it on the runner. The check keeps going after the agent's session ends or the runner restarts, a pass on the same code is reused, and the agent is woken with the result. The merge check before each merge uses this queue too.</span>
-          </span>
-        </label>
-      </fieldset>
+      <p className="muted" style={{ fontSize: 14 }} data-testid="check-queue-intro">
+        Boss Man runs every check on the runner. Agents ask for a check, it keeps going after the agent's session ends or the runner restarts, a pass on the same code is reused, and the agent is woken with the result. The merge check before each merge goes through the same line.
+      </p>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="check-slots">Checks at once (1 to {d.maxSlots})</label>
         <input id="check-slots" type="number" min={1} max={d.maxSlots} value={v.slots} onChange={(e) => setEdit({ ...v, slots: e.target.value })} style={{ width: 80 }} />
         <p className="muted" style={{ fontSize: 14 }}>
-          How many queued checks one company's runner runs at the same time (default {d.defaultSlots}). Only used by the server queue. Each check uses a lot of memory and CPU: raise it only if the runner's machine has room, or checks start failing with out-of-memory errors. The runners' memory follows this number; there is nothing to edit on the host.
+          How many queued checks one company's runner runs at the same time (default {d.defaultSlots}). Each check uses a lot of memory and CPU: raise it only if the runner's machine has room, or checks start failing with out-of-memory errors. The runners' memory follows this number; there is nothing to edit on the host.
         </p>
         {/* BOS-1602: what the company runner's slots take; shown only to a server that knows the setting. */}
         {d.runnerPolicy && (
@@ -1009,7 +997,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
             <SlotSplitFields value={v.policy} onChange={(policy) => setEdit({ ...v, policy })} slots={Number.isInteger(n) && n >= 1 ? n : 1} idPrefix="check-runner" />
           </>
         )}
-        {d.effectiveSlots !== undefined && d.mode === "server" && (
+        {d.effectiveSlots !== undefined && (
           <p style={{ fontSize: 14 }} data-testid="check-effective-slots">
             Checks running at once right now: <strong>{d.effectiveSlots}</strong>.
             {d.runnerSlotsReported !== null && d.runnerSlotsReported !== undefined && d.runnerSlotsReported < d.slots ? <> The runner says it runs {d.runnerSlotsReported} at once, so Boss Man starts no more than that until the runner is restarted with the new setting.</> : null}
@@ -1040,7 +1028,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         <input type="checkbox" data-testid="merge-train" checked={v.train} onChange={(e) => setEdit({ ...v, train: e.target.checked })} />
         <span>
           <strong>Merge approved work in the order it was approved.</strong> <code className="mono">merge train</code>{" "}
-          <span className="muted">Up to one approved ticket per check slot is checked on top of the tickets ahead of it, and they land in that order, so a merge landing ahead no longer spoils the long checks behind it. Main still only ever gets exactly what passed its check. With "Wait for GitHub CI" on, each one also runs on GitHub, and a GitHub pass on a ticket further back lets the tickets ahead of it land too. Needs the server queue. Turning it off takes effect for the next merge.</span>
+          <span className="muted">Up to one approved ticket per check slot is checked on top of the tickets ahead of it, and they land in that order, so a merge landing ahead no longer spoils the long checks behind it. Main still only ever gets exactly what passed its check. With "Wait for GitHub CI" on, each one also runs on GitHub, and a GitHub pass on a ticket further back lets the tickets ahead of it land too. Turning it off takes effect for the next merge.</span>
         </span>
       </label>
       {v.train && (d.runnersTooOldForTrain ?? []).length > 0 && (
@@ -1059,9 +1047,6 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         </div>
       )}
       <CheckWorkers workers={d.workers ?? []} maxSlots={d.maxSlots} reload={view.reload} companyId={companyId} />
-      <p className="muted" style={{ fontSize: 14 }}>
-        Switching back to legacy cancels checks that are still waiting (their agents are told to run the check themselves); checks already running finish.
-      </p>
       <div>
         <SaveButton
           dirty={changed}
@@ -1070,12 +1055,11 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
           disabled={!valid}
           onClick={() =>
             void act.run(async () => {
-              const r = await api<CheckQueueView>("/api/settings/check-queue", { method: "PUT", body: { mode: v.mode, slots: n, train: v.train, ...(d.runnerPolicy ? { runnerPolicy: v.policy } : {}), ...(hasLaneAge ? { laneAgeMinutes: lane } : {}) } });
+              const r = await api<CheckQueueView>("/api/settings/check-queue", { method: "PUT", body: { slots: n, train: v.train, ...(d.runnerPolicy ? { runnerPolicy: v.policy } : {}), ...(hasLaneAge ? { laneAgeMinutes: lane } : {}) } });
               setSavedQueue(true);
               setEdit(null);
               view.reload();
-              const applied = r.applying ? " The runners are restarted with the new limit as each company goes idle." : "";
-              return r.cancelled ? `Saved. ${r.cancelled} waiting check${r.cancelled === 1 ? " was" : "s were"} cancelled.${applied}` : `Saved.${applied}`;
+              return `Saved.${r.applying ? " The runners are restarted with the new limit as each company goes idle." : ""}`;
             })
           }
         />
