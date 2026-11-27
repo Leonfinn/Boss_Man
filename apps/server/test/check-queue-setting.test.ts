@@ -2,8 +2,11 @@
 // Owner only; one slot by default; saving starts waiting jobs. BOS-1503 retired the legacy mode: it is refused, and a
 // stored "legacy" row is ignored.
 import { randomBytes } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -114,6 +117,24 @@ describe("the check queue settings (BOS-798; the legacy mode was retired by BOS-
     expect((await c.db.select().from(checkJobs).where(eq(checkJobs.id, job.id)))[0]!.state).toBe("passed");
     const told = (await c.db.select().from(wakes)).filter((w) => w.agentId === c.ceo.id && w.reason === "check_result");
     expect(told.some((w) => /passed/.test(w.note ?? ""))).toBe(true);
+  });
+
+  it("the retire_legacy_check_mode migration moves an existing legacy row to server, and writes server where there was none", async () => {
+    const c = (ctx = await setup([]));
+    // The row stays "server" for an older release switched back in by blue/green, which still reads it.
+    const stored = async () => (await c.db.select().from(settings).where(eq(settings.key, CHECK_QUEUE_MODE_KEY)))[0]?.value;
+    // Found by name, not number: main keeps taking the next migration number while this waits to merge.
+    const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../drizzle");
+    const [name] = readdirSync(dir).filter((f) => f.endsWith("_retire_legacy_check_mode.sql"));
+    const migration = sql.raw(readFileSync(path.join(dir, name!), "utf8"));
+    // An install still on legacy (the test database starts with no settings rows).
+    await c.db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: "legacy" });
+    await c.db.execute(migration);
+    expect(await stored()).toBe("server");
+    // An install that never saved the setting (a missing row read as legacy before).
+    await c.db.delete(settings).where(eq(settings.key, CHECK_QUEUE_MODE_KEY));
+    await c.db.execute(migration);
+    expect(await stored()).toBe("server");
   });
 });
 
