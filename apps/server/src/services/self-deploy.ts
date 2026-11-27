@@ -56,7 +56,7 @@ const Available = z.object({
   infraPaths: z.array(z.string()).default([]),
   // BOS-2884: the host's ROOT_SCRIPTS setting and the root-run scripts this range changes. Absent from an older host script.
   rootScripts: z.string().optional(),
-  rootPaths: z.array(z.string()).default([]),
+  rootPaths: z.array(z.string()).optional(),
   runnerChanged: z.boolean().default(false),
   // What the host really looks like (BOS-269). Absent from an older host script: the card then says it can't tell.
   srcDir: z.string().optional(),

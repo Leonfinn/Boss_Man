@@ -6,12 +6,12 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
-has() { grep -qF -- "$2" "$1" || fail "$1 lacks: $2 (has: $(cat "$1" 2>/dev/null))"; }
+has() { grep -qF -- "$2" "$1" || fail "$1 lacks: $2 (has: $(cat "$1"))"; }
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 gpush() { local err; err="$(git -C "$1" push -q "${@:2}" 2>&1)" || fail "push failed: $err"; }
 
 git init -q --bare -b main "$T/origin.git"
-git clone -q "$T/origin.git" "$T/w" 2>/dev/null
+git clone -q "$T/origin.git" "$T/w"
 mkdir -p "$T/w/scripts" "$T/w/apps/server"
 cat >"$T/w/scripts/deploy.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -24,7 +24,7 @@ cp "$here/install-deployer.sh" "$here/deployer-run.sh" "$T/w/scripts/"
 chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main
-git clone -q "$T/origin.git" "$T/src" 2>/dev/null
+git clone -q "$T/origin.git" "$T/src"
 
 D="$T/deployer"; mkdir -p "$D/inbox" "$D/outbox"; chmod 755 "$D"
 printf '#!/usr/bin/env bash\necho old-deployer\n' >"$D/host-deployer.sh"; chmod 750 "$D/host-deployer.sh"
@@ -87,7 +87,7 @@ has "$T/inst.out" "--self-check"
 
 # 5. A bad ROOT_SCRIPTS value stops the deployer; --self-check exits 0 and writes nothing.
 conf "ROOT_SCRIPTS=sometimes"
-if "$here/host-deployer.sh" --self-check >/dev/null 2>&1; then fail "a bad ROOT_SCRIPTS was accepted"; fi
+if out="$("$here/host-deployer.sh" --self-check 2>&1)"; then fail "a bad ROOT_SCRIPTS was accepted: $out"; fi
 conf "ROOT_SCRIPTS=approve"
 rm -rf "$D/outbox" "$D/state"; mkdir "$D/outbox"
 "$here/host-deployer.sh" --self-check >/dev/null || fail "--self-check failed"

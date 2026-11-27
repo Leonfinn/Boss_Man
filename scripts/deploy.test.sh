@@ -130,7 +130,7 @@ PATH="$t/bin:$PATH" scripts/deploy.sh --yes --no-runner --commit "$two" >/dev/nu
 # BOS-1588: a good deploy refreshes the host's copy of the deployer; a refresh that can't be done only warns.
 # BOS-2884: the copy comes from the deployed commit (git show), so the fresh script is committed here.
 git reset -q --hard "$three"; cp "$here/install-deployer.sh" scripts/; printf '#!/usr/bin/env bash\necho fresh\n' >scripts/host-deployer.sh
-git add -A; git commit -qm four; four="$(git rev-parse HEAD)"; git push -q origin HEAD:main 2>/dev/null; git reset -q --hard "$one"
+git add -A; git commit -qm four; four="$(git rev-parse HEAD)"; git push -q origin HEAD:main; git reset -q --hard "$one"
 mkdir -p "$t/deployer"; chmod 755 "$t/deployer"; printf 'stale\n' >"$t/deployer/host-deployer.sh"; chmod 750 "$t/deployer/host-deployer.sh"
 : >"$FAKE_LOG"
 PATH="$t/bin:$PATH" scripts/deploy.sh --yes --no-runner --commit "$four" >"$t/refresh.out" 2>&1 || { echo "FAIL: deploy with a deployer copy"; cat "$t/refresh.out"; exit 1; }
