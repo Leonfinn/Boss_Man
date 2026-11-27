@@ -369,7 +369,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         return null;
       case "known_red":
         // R40: no "ci" pass row on purpose: this tree never passed GitHub CI, so no later run may reuse it as green.
-        // The gate's own check still decides: alongsideCi waits for it (known_red isn't in ciStops), ciThenChecked runs it next.
+        // The gate's own check still decides: alongsideCi waits for it (known_red isn't in ciStops).
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI failed only in ${o.jobs.join(", ")}, which also fails on main (${o.refs.join(", ")}) and which this branch doesn't touch, so it merges on Boss Man's own check. Nothing to do.` });
         startCiWaiters();
         return null;
@@ -420,7 +420,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
           : "- the workflow failed before any job ran; open the commit's checks on GitHub";
         // As for the gate's own check (checkFailed, BOS-1173): a merge-check fix marked, or a waits-on link added, while
         // CI ran means the failure is main's until that fix is in force (BOS-1643). The throw ends the attempt held, the
-        // way checkFailed's does: ciVerdict is awaited inside alongsideCi / ciThenChecked, so it reaches the landing.
+        // way checkFailed's does: ciVerdict is awaited inside alongsideCi, so it reaches the landing.
         const waiting = await holdForWaits(ticketId);
         if (waiting) throw waiting;
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: prep.commit, kind: "ci", passed: false, detail: (jobs.join(", ") || "workflow failed").slice(0, 500) });
