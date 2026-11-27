@@ -300,7 +300,6 @@ export type RecentRow = {
 
 export type MergeQueueView = {
   companyId: string;
-  mode: "legacy" | "server";
   slots: number;
   /** BOS-1942: the name Boss Man records for this server's host, for "Running on this server (name)"; null when none is recorded. */
   serverHost?: string | null;
@@ -516,7 +515,7 @@ export function mergeQueueService(
     serverHost?: () => Promise<string | null>;
     /** BOS-1942: how many of the check slots each machine holds (ranOn as in RunningNow). */
     slotSplit?: (companyId: string) => Promise<Array<{ ranOn: string; slots: number }>>;
-    queueStatus?: (companyId: string) => Promise<{ mode: "legacy" | "server"; slots: number; running: number; waiting: number } | null>;
+    queueStatus?: (companyId: string) => Promise<{ slots: number; running: number; waiting: number } | null>;
     /** BOS-1384: each queued merge's place in the check queue's serving order, and why it is ahead (urgent, moved to front). */
     places?: (companyId: string) => Promise<Map<string, { place: number | null; why: string | null; seatPlace?: number | null; lane?: string | null }>>;
     /** BOS-2508: each ticket the merge train holds waiting for a seat, with its place among them (1 = seated next), job or not. */
@@ -696,8 +695,9 @@ export function mergeQueueService(
     const turnWait = new Map<string, TurnWait>(); // not state: local to this call
     // BOS-1942: where each running merge check runs, from its check job.
     const ranOnOf = new Map<string, string>();
-    const queueMode = deps.runningChecks ? await deps.queueStatus?.(companyId).catch(() => null) : null;
-    if (deps.runningChecks && queueMode?.mode === "server") {
+    // The queue's status read is the "slot use is known" signal (BOS-1503: there is no other mode); a failed read means unknown.
+    const queueKnown = deps.runningChecks ? await deps.queueStatus?.(companyId).catch(() => null) : null;
+    if (deps.runningChecks && queueKnown) {
       const held = await deps.runningChecks(companyId);
       held.forEach((j, i) => { if (j.kind === "merge" && !slotOf.has(j.ticketId)) { slotOf.set(j.ticketId, i + 1); if (j.startedAt) checkStart.set(j.ticketId, j.startedAt); if (j.ranOn) ranOnOf.set(j.ticketId, j.ranOn); } });
       for (const l of live) if (!slotOf.has(l.ticketId) && /restarted/i.test(l.startedBy)) restarted.add(l.ticketId);
@@ -791,10 +791,10 @@ export function mergeQueueService(
       // BOS-1486: live state for the reason a merge waits. Absent deps (older callers, tests) mean "unknown", never a reason.
       const runnerUp = deps.runnerConnected ? await deps.runnerConnected(companyId).catch(() => null) : null;
       const runnerUpdateOn = deps.runnerUpdateOn ? await deps.runnerUpdateOn().catch(() => false) : false;
-      const detail = deps.queueDetail && queue?.mode === "server" ? await deps.queueDetail(companyId).catch(() => null) : null;
+      const detail = deps.queueDetail && queue ? await deps.queueDetail(companyId).catch(() => null) : null;
       // BOS-2508: tickets the merge train itself holds waiting for a seat (1 = seated next). Such a merge has no check job yet,
       // so the check queue knows nothing of it; without this it fell through to the company-wide "ahead" count.
-      const trainSeats = deps.seatPlaces && queue?.mode === "server" ? await deps.seatPlaces(companyId).catch(() => new Map<string, number>()) : new Map<string, number>();
+      const trainSeats = deps.seatPlaces && queue ? await deps.seatPlaces(companyId).catch(() => new Map<string, number>()) : new Map<string, number>();
 
       const waiting: WaitingRow[] = [];
       // BOS-1517: the status line's own parts, set as each row's reason is worked out (a hold's label is its step).
@@ -1008,7 +1008,7 @@ export function mergeQueueService(
           continue;
         }
         if (!detail) {
-          // Legacy check-queue mode, or the detail lookup failed: slot use is not known, so don't claim a slot is free.
+          // The status or detail lookup failed: slot use is not known, so don't claim a slot is free.
           waiting.push({ ...base, state: "waiting_for_check_capacity", label: `waiting for a check slot${why}`, stuck: overAnHour, next: "Boss Man checks and merges it by itself.", actor: "system", decisionId: null });
           continue;
         }
@@ -1102,12 +1102,11 @@ export function mergeQueueService(
       const brakeOff = startBrakeOff({ brakeLimit: company?.brakeLimit ?? null, waiting, landed, now: t });
       return {
         companyId,
-        mode: queue?.mode ?? "legacy",
         startBrakeOff: brakeOff,
         slots,
         serverHost: deps.serverHost ? await deps.serverHost().catch(() => null) : null,
         ...(await (async () => {
-          const split = deps.slotSplit && queue?.mode === "server" ? await deps.slotSplit(companyId).catch(() => []) : [];
+          const split = deps.slotSplit && queue ? await deps.slotSplit(companyId).catch(() => []) : [];
           return split.length > 1 ? { slotSplit: split } : {};
         })()),
         running,

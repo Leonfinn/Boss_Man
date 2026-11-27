@@ -1,13 +1,14 @@
-// The owner's switch for the server-owned check queue (BOS-798, DR-003): Settings → Server and runner → Checks.
-// Owner only; legacy and one slot by default; switching on starts waiting jobs, switching back cancels them with a reason.
+// The owner's settings for the server-owned check queue (BOS-798, DR-003): Settings → Server and runner → Checks.
+// Owner only; one slot by default; saving starts waiting jobs. BOS-1503 retired the legacy mode: it is refused, and a
+// stored "legacy" row is ignored.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, tickets, wakes } from "../src/db/schema.js";
-import { checkQueue, DEFAULT_SLOT_POLICY, isDefaultPolicy, MAX_CHECK_SLOTS, readPolicy, slotShape, type SlotPolicy } from "../src/services/check-queue.js";
+import { checkJobs, settings, tickets, wakes } from "../src/db/schema.js";
+import { CHECK_QUEUE_MODE_KEY, checkQueue, DEFAULT_SLOT_POLICY, isDefaultPolicy, MAX_CHECK_SLOTS, readPolicy, slotShape, type SlotPolicy } from "../src/services/check-queue.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -34,10 +35,10 @@ async function setup(features: string[]) {
   return { ...built, db, close, req, company, ceo, sent, queue, enqueue, runnerId: reg.runnerId };
 }
 
-describe("the check queue switch (BOS-798)", () => {
-  it("is legacy with one slot until the owner changes it, and names a connected runner too old to run queued checks", async () => {
+describe("the check queue settings (BOS-798; the legacy mode was retired by BOS-1503)", () => {
+  it("has one slot until the owner changes it, no mode to choose, and names a connected runner too old to run queued checks", async () => {
     const c = (ctx = await setup([]));
-    expect((await c.req("GET", "/api/settings/check-queue")).json()).toEqual({ mode: "legacy", slots: 1, effectiveSlots: 1, runnerSlotsReported: null, runner: null, maxSlots: 8, defaultSlots: 1, runnersTooOld: ["App Co"], train: false, runnersTooOldForTrain: ["App Co"], laneAgeMinutes: 120, defaultLaneAgeMinutes: 120, runnerPolicy: { takes: "both", mergeKept: 0 }, workers: [] });
+    expect((await c.req("GET", "/api/settings/check-queue")).json()).toEqual({ slots: 1, effectiveSlots: 1, runnerSlotsReported: null, runner: null, maxSlots: 8, defaultSlots: 1, runnersTooOld: ["App Co"], train: false, runnersTooOldForTrain: ["App Co"], laneAgeMinutes: 120, defaultLaneAgeMinutes: 120, runnerPolicy: { takes: "both", mergeKept: 0 }, workers: [] });
   });
 
   it("background lane wait (BOS-1803): 120 min by default, saved when sent, left alone by a page that doesn't send it, 0 to 1440", async () => {
@@ -75,67 +76,42 @@ describe("the check queue switch (BOS-798)", () => {
   it("is owner only: no session, no read and no change", async () => {
     const c = (ctx = await setup(["check-jobs"]));
     expect((await c.app.inject({ method: "GET", url: "/api/settings/check-queue" })).statusCode).toBe(401);
-    expect((await c.app.inject({ method: "PUT", url: "/api/settings/check-queue", payload: { mode: "server", slots: 1 } })).statusCode).toBe(401);
-    expect(await c.queue.mode()).toBe("legacy");
+    expect((await c.app.inject({ method: "PUT", url: "/api/settings/check-queue", payload: { slots: 2 } })).statusCode).toBe(401);
+    expect(await c.queue.slots()).toBe(1);
   });
 
-  it("refuses a mode it doesn't know and slots outside 1 to 8", async () => {
+  it("refuses legacy with the reason, a mode it doesn't know, and slots outside 1 to 8, changing nothing", async () => {
     const c = (ctx = await setup(["check-jobs"]));
-    for (const body of [{ mode: "on", slots: 1 }, { mode: "server", slots: 0 }, { mode: "server", slots: 9 }, { mode: "server", slots: 1.5 }, { mode: "server" }])
+    const legacy = await c.req("PUT", "/api/settings/check-queue", { mode: "legacy", slots: 2 });
+    expect(legacy.statusCode).toBe(400);
+    expect(legacy.body).toMatch(/legacy check mode was removed/);
+    for (const body of [{ mode: "on", slots: 2 }, { slots: 0 }, { slots: 9 }, { slots: 1.5 }, { mode: "server" }, {}])
       expect((await c.req("PUT", "/api/settings/check-queue", body)).statusCode).toBe(400);
-    expect(await c.queue.mode()).toBe("legacy");
+    expect(await c.queue.slots()).toBe(1);
   });
 
-  it("switching to server saves both settings and starts a job already waiting on the runner", async () => {
+  it("saving the slots starts a job already waiting on the runner; a page from before that still sends mode: server saves too", async () => {
     const c = (ctx = await setup(["check-jobs"]));
     const { job } = await c.enqueue("t1");
     expect(c.sent.filter((s) => s.type === "check.run")).toHaveLength(0);
-    const r = await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 2 });
+    const r = await c.req("PUT", "/api/settings/check-queue", { slots: 2 });
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toMatchObject({ mode: "server", slots: 2, runnersTooOld: [], cancelled: 0 });
+    expect(r.json()).toMatchObject({ slots: 2, runnersTooOld: [] });
+    expect(r.json()).not.toHaveProperty("mode");
     expect(await c.queue.slots()).toBe(2);
     expect(c.sent.filter((s) => s.type === "check.run").map((s) => (s as { jobId: string }).jobId)).toEqual([job.id]);
+    expect((await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 3 })).json()).toMatchObject({ slots: 3 });
   });
 
-  it("switching back to legacy cancels waiting jobs with a reason and wakes whoever asked; a running job is left to finish", async () => {
+  it("an existing install whose stored setting still says legacy runs its checks through the queue (BOS-1503)", async () => {
     const c = (ctx = await setup(["check-jobs"]));
-    await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 1 });
-    const running = (await c.enqueue("t1")).job;
-    await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 1 }); // pumps: t1 takes the one slot
-    const waiting = (await c.enqueue("t2")).job;
-    expect(waiting.state).toBe("queued");
-    const r = await c.req("PUT", "/api/settings/check-queue", { mode: "legacy", slots: 1 });
-    expect(r.json()).toMatchObject({ mode: "legacy", cancelled: 1 });
-    const rows = await c.db.select().from(checkJobs);
-    expect(rows.find((j) => j.id === running.id)!.state).toBe("running");
-    const gone = rows.find((j) => j.id === waiting.id)!;
-    expect(gone.state).toBe("cancelled");
-    expect(gone.reason).toMatch(/switched the check queue off/);
-    const told = (await c.db.select().from(wakes)).filter((w) => w.agentId === c.ceo.id && w.reason === "check_result");
-    expect(told.map((w) => w.note).join("\n")).toMatch(/switched the check queue off/);
-    // Saving legacy again (already legacy) cancels nothing more.
-    expect((await c.req("PUT", "/api/settings/check-queue", { mode: "legacy", slots: 1 })).json()).toMatchObject({ cancelled: 0 });
-  });
-
-  it("server → legacy → server never sends a job twice, never starts a cancelled one, and a running job's result still lands", async () => {
-    const c = (ctx = await setup(["check-jobs"]));
-    const runs = () => c.sent.filter((s) => s.type === "check.run").map((s) => (s as { jobId: string }).jobId);
-    await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 1 });
-    const running = (await c.enqueue("t1")).job;
-    await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 1 });
-    const waiting = (await c.enqueue("t2")).job;
-    expect(runs()).toEqual([running.id]);
-    await c.req("PUT", "/api/settings/check-queue", { mode: "legacy", slots: 1 });
-    // Back on, twice: the running job is not sent again and the cancelled one stays cancelled.
-    await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 1 });
-    await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 2 });
+    // As on a server that never switched (or before the migration): the old row is there and says legacy.
+    await c.db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: "legacy" }).onConflictDoUpdate({ target: settings.key, set: { value: "legacy" } });
+    const { job } = await c.enqueue("t1");
     await c.checks.pump();
-    expect(runs()).toEqual([running.id]);
-    expect((await c.db.select().from(checkJobs).where(eq(checkJobs.id, waiting.id)))[0]!.state).toBe("cancelled");
-    // The running job finishes (with the queue switched off meanwhile, as in the owner flipping it mid-run) and its agent is told.
-    await c.req("PUT", "/api/settings/check-queue", { mode: "legacy", slots: 1 });
-    await c.checks.onDone(c.runnerId, { jobId: running.id, commit: "c-t1", exitCode: 0, timedOut: false, tail: "ok" });
-    expect((await c.db.select().from(checkJobs).where(eq(checkJobs.id, running.id)))[0]!.state).toBe("passed");
+    expect(c.sent.filter((s) => s.type === "check.run").map((s) => (s as { jobId: string }).jobId)).toEqual([job.id]);
+    await c.checks.onDone(c.runnerId, { jobId: job.id, commit: "c-t1", exitCode: 0, timedOut: false, tail: "ok" });
+    expect((await c.db.select().from(checkJobs).where(eq(checkJobs.id, job.id)))[0]!.state).toBe("passed");
     const told = (await c.db.select().from(wakes)).filter((w) => w.agentId === c.ceo.id && w.reason === "check_result");
     expect(told.some((w) => /passed/.test(w.note ?? ""))).toBe(true);
   });

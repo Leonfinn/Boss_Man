@@ -28,7 +28,7 @@ export const COVERED_WHY = "is covered by";
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, checkMerged } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
   // Everything here sits behind the switch: off, the flow below is unchanged.
@@ -542,10 +542,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     return v ? { status: "early", result: v } : null;
   };
 
-  // The project's checks on the branch, through the gate (legacy mode). Without CI they run here, before the merge, as
-  // always; with CI they run inside the split merge below, beside the CI wait.
-  const legacyChecks = async (stop: CiStop): Promise<LandOnceResult | null> => {
-  for (const command of checkMerged || serverChecks ? [] : checks) {
+  // The project's checks on the branch, through the in-process gate, for a merge the check queue doesn't take: a pull-request
+  // landing (BOS-1503 retired legacy check mode, so every other merge with checks is a queued job). Without CI they run here,
+  // before the merge; with CI they run inside the split merge, beside the CI wait.
+  const unqueuedChecks = async (stop: CiStop): Promise<LandOnceResult | null> => {
+  for (const command of serverChecks ? [] : checks) {
     await touch();
     // Through the gate: at most N checks run at once. A runner that doesn't answer counts as an infra failure too.
     const runCheck = (alone: boolean) =>
@@ -585,7 +586,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   return null;
   };
   a.ci = ci;
-  return { publishAndWait, ciVerdict, alongsideCi, legacyChecks, ciCovered, stopWhy };
+  return { publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
 }
 
 export type CiStepParts = Awaited<ReturnType<typeof ciStep>>;
