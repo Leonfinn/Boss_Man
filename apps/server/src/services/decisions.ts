@@ -286,7 +286,7 @@ export type DecisionContext =
    * commit differs, the hand-apply reached the host (BOS-122). `lastFailure` keeps the owner's note from
    * "A step failed" on the card.
    */
-  | { type: "owner_todo"; ofDecisionId: string; steps: string[]; ownerMustDo?: true; check?: string; rollback?: string; /** BOS-2742: options that need a screenshot attached (the R19 "My screen looks different" stop). */ attachOptions?: string[];/** What the to-do applies: a self-deploy's target and commit, or a deploy target's deploy id. */ target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; lastFailure?: { note: string; at: string }; /** What the approved update contains, so the to-do says the same as the card (BOS-213). */ update?: DeployUpdate; /** Owner cards that must be done first, because this update restarts the server (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** A server update's quiet-machine check, while the owner waits to apply it by hand (BOS-420). */ quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** BOS-2783: the steps of a by-hand update still to do after its server part went live (no target: it isn't an update of its own). */ handLeft?: { deployer: boolean; runner: boolean } }
+  | { type: "owner_todo"; ofDecisionId: string; steps: string[]; ownerMustDo?: true; check?: string; rollback?: string; /** BOS-2742: options that need a screenshot attached (the R19 "My screen looks different" stop). */ attachOptions?: string[];/** What the to-do applies: a self-deploy's target and commit, or a deploy target's deploy id. */ target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; lastFailure?: { note: string; at: string }; /** What the approved update contains, so the to-do says the same as the card (BOS-213). */ update?: DeployUpdate; /** Owner cards that must be done first, because this update restarts the server (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** A server update's quiet-machine check, while the owner waits to apply it by hand (BOS-420). */ quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** BOS-2783: the steps of a by-hand update still to do after its server part went live (no target: it isn't an update of its own). */ handLeft?: { deployer: boolean; runner: boolean }; /** BOS-2887: the owner approved with APPROVE_HAND_APPLY_AND_RUNNERS, so the runner update is queued once the host runs the commit; `runnersQueued` marks it done, once. */ thenRunners?: true; runnersQueued?: true }
   /**
    * The owner's setup steps for a ticket, raised by Boss Man once the ticket's change is live (DR-011).
    * `ticketId` links it back; `commit` is the live commit it was raised on, so a later switch-back to
@@ -367,6 +367,16 @@ export const TODO_DONE = "Done, it's applied";
 export const TODO_FAILED = "A step failed";
 /** The approval for a change that has to be applied by hand: approving it leaves a to-do rather than deploying. */
 export const APPROVE_HAND_APPLY = "Approve";
+/**
+ * BOS-2887: on a hand-apply server card whose change needs a runner rebuild: approve, and the runner update is queued by
+ * itself once the host runs the applied commit (it still waits for the trial and the drain), as DEPLOY_AND_RUNNERS does.
+ */
+export const APPROVE_HAND_APPLY_AND_RUNNERS = "Approve, then update runners after the trial";
+/**
+ * The hand steps a queued runner update does itself (self-deploy.ts writes them): the runner rebuild, and the launcher
+ * rebuild, which scripts/update-runner.sh runs too (BOS-335). Dropped from the to-do when the owner chose the combined answer.
+ */
+const RUNNER_UPDATE_DOES = /^(?:Rebuild the runners: Settings → Server and runner → Updates → Build and update runners\.$|Rebuild the launcher with this command|The launcher changed and has to be rebuilt)/;
 /** A hand-applied server update's to-do (BOS-420): make room on the machine before the owner applies it. */
 export const QUIET_FIRST = "Quiet the machine first";
 
@@ -609,7 +619,7 @@ export function ceoFirstMergeNote(title: string, cardId: string, what: string) {
  */
 export async function raiseOwnerTodo(
   db: Db,
-  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean } },
+  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean },
 ) {
   // BOS-2336: Boss Man's own cards pass the same step checks as an agent's card and a ticket's setup (R19, R19b, R19c,
   // the host fences). A refused step list never reaches the owner: the CEO gets a card with the findings instead.
@@ -631,7 +641,7 @@ export async function raiseOwnerTodo(
       tier: "owner",
       raisedByAgentId: t.raisedByAgentId ?? null,
       dedupeKey: t.key,
-      context: { type: "owner_todo", ofDecisionId: t.ofDecisionId, steps, ownerMustDo: true, ...(sendsToSite ? { attachOptions: [SCREEN_DIFFERENT_OPTION] } : {}), ...(t.check ? { check: t.check } : {}), ...(t.rollback ? { rollback: t.rollback } : {}), ...(t.target ? { target: t.target } : {}), ...(t.commit ? { commit: t.commit } : {}), ...(t.fromCommit ? { fromCommit: t.fromCommit } : {}), ...(t.deployId ? { deployId: t.deployId } : {}), ...(t.update ? { update: t.update } : {}), ...(t.doAfter?.length ? { doAfter: t.doAfter } : {}), ...(t.handLeft ? { handLeft: t.handLeft } : {}) } satisfies DecisionContext,
+      context: { type: "owner_todo", ofDecisionId: t.ofDecisionId, steps, ownerMustDo: true, ...(sendsToSite ? { attachOptions: [SCREEN_DIFFERENT_OPTION] } : {}), ...(t.check ? { check: t.check } : {}), ...(t.rollback ? { rollback: t.rollback } : {}), ...(t.target ? { target: t.target } : {}), ...(t.commit ? { commit: t.commit } : {}), ...(t.fromCommit ? { fromCommit: t.fromCommit } : {}), ...(t.deployId ? { deployId: t.deployId } : {}), ...(t.update ? { update: t.update } : {}), ...(t.doAfter?.length ? { doAfter: t.doAfter } : {}), ...(t.handLeft ? { handLeft: t.handLeft } : {}), ...(t.thenRunners ? { thenRunners: true as const } : {}) } satisfies DecisionContext,
     })
     .onConflictDoNothing()
     .returning({ id: decisions.id });
@@ -658,12 +668,14 @@ export function currentHandSteps(steps: string[]): string[] {
     .map((s) => s.replace(/^cp -v (\S+\/host-deployer\.sh) (\S+) && chown root:root \2 && chmod 750 \2$/m, "install -v -m 0750 -o root -g root $1 $2"));
 }
 /** The hand-apply to-do of an approved infra update (BOS-122), raised when the owner approves and again by reraiseHeldHandApply. */
-export async function raiseHandApplyTodo(db: Db, d: { id: string; companyId: string; question: string; raisedByAgentId: string | null }, ctx: SelfDeployCtx, quietFirst: boolean) {
+export async function raiseHandApplyTodo(db: Db, d: { id: string; companyId: string; question: string; raisedByAgentId: string | null }, ctx: SelfDeployCtx, quietFirst: boolean, thenRunners = false) {
+  const steps = ctx.handSteps?.length ? currentHandSteps(ctx.handSteps).filter((s) => !(thenRunners && RUNNER_UPDATE_DOES.test(s))) : [];
   return raiseOwnerTodo(db, {
     companyId: d.companyId,
-    question: `"${d.question.split("\n\n")[0]}" was approved. It's waiting for you to apply it by hand on the machine that runs Boss Man.`,
+    question: `"${d.question.split("\n\n")[0]}" was approved. It's waiting for you to apply it by hand on the machine that runs Boss Man.${thenRunners ? " Once the server runs it, Boss Man updates the runners (and the launcher) by itself after the trial; you don't need to press Build and update runners." : ""}`,
     key: `${HAND_APPLY_KEY}${ctx.commit}`,
-    steps: ctx.handSteps?.length ? currentHandSteps(ctx.handSteps) : ["Apply the approved change by hand on the server that runs Boss Man."],
+    steps: steps.length ? steps : ["Apply the approved change by hand on the server that runs Boss Man."],
+    ...(thenRunners ? { thenRunners: true } : {}),
     check: ctx.check,
     rollback: ctx.rollback,
     ofDecisionId: d.id,
@@ -687,10 +699,10 @@ export async function reraiseHeldHandApply(db: Db) {
   let raised = 0;
   for (const h of held) {
     const commit = h.key!.slice(ownerTodoFixKey(HAND_APPLY_KEY).length);
-    const [d] = await db.select().from(decisions).where(and(eq(decisions.status, "answered"), eq(decisions.answer, APPROVE_HAND_APPLY), sql`${decisions.context}->>'type' = 'self_deploy' and ${decisions.context}->>'commit' = ${commit}`)).orderBy(desc(decisions.answeredAt)).limit(1);
+    const [d] = await db.select().from(decisions).where(and(eq(decisions.status, "answered"), inArray(decisions.answer, [APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS]), sql`${decisions.context}->>'type' = 'self_deploy' and ${decisions.context}->>'commit' = ${commit}`)).orderBy(desc(decisions.answeredAt)).limit(1);
     if (!d) continue;
     const ctx = d.context as SelfDeployCtx;
-    if (await raiseHandApplyTodo(db, d, ctx, ctx.target === "server")) raised++;
+    if (await raiseHandApplyTodo(db, d, ctx, ctx.target === "server", d.answer === APPROVE_HAND_APPLY_AND_RUNNERS && ctx.target === "server")) raised++;
   }
   return raised;
 }
@@ -3719,11 +3731,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       } else if (ctx.type === "deploy") {
         await onDeploy?.(ctx.deployId, answer === "Approve");
       } else if (ctx.type === "self_deploy") {
-        if (ctx.infra && answer === APPROVE_HAND_APPLY) {
+        if (ctx.infra && (answer === APPROVE_HAND_APPLY || answer === APPROVE_HAND_APPLY_AND_RUNNERS)) {
           // The change touches deployment files, so Boss Man can't deploy it. Approval doesn't clear it:
           // it leaves an owner to-do with the steps, the check and the rollback (BOS-122).
           // A hold by the card check is retried by reraiseHeldHandApply on each deployer pass.
-          await raiseHandApplyTodo(db, d, ctx, ctx.target === "server" && !!deployWait);
+          // BOS-2887: the combined answer marks the to-do, and self-deploy.ts queues the runner update once it is applied.
+          await raiseHandApplyTodo(db, d, ctx, ctx.target === "server" && !!deployWait, answer === APPROVE_HAND_APPLY_AND_RUNNERS && ctx.target === "server");
         } else if (answer === DEPLOY || answer === UPDATE_RUNNERS || answer === DEPLOY_AND_RUNNERS) {
           try {
             // A server update waits for a quiet machine (BOS-420); it is sent at once when the machine is quiet already.
