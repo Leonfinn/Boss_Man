@@ -66,4 +66,28 @@ exec 7>"$D/lock"; flock -n 7
 "$D/deployer-run.sh"; "$D/deployer-run.sh"; "$D/deployer-run.sh"
 exec 7>&-
 [[ ! -e $D/state/self-fails && ! -e $D/outbox/self-update.json ]] || fail "counted a run that found the lock taken"
+# 7. BOS-2961: a copy that is fine idle but crashes on a request. Idle successes between do not clear the request tally, so the
+# second request failure restores .prev; the failed copy's hash is kept so install-deployer.sh does not put it back.
+mkdir -p "$D/inbox"
+# shellcheck disable=SC2016 # the stub copy expands the variables, not this test
+printf '#!/usr/bin/env bash\nshopt -s nullglob\nr=("%s"/inbox/*.json)\n((${#r[@]})) && exit 3\n: >"%s/state/tick"\n' "$D" "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"
+prev; swap "$(date +%s)"; rm -f "$D/state/self-req-fails" "$D/state/self-failed-hash"
+want="$(sha256sum "$D/host-deployer.sh")"; want="${want%% *}"
+"$D/deployer-run.sh"
+printf '{}\n' >"$D/inbox/request.json"; "$D/deployer-run.sh" || true
+[[ $(cat "$D/state/self-req-fails") == 1 ]] || fail "first request failure not counted"
+rm -f "$D/inbox/request.json"; "$D/deployer-run.sh"
+[[ $(cat "$D/state/self-req-fails") == 1 ]] || fail "an idle success cleared the request tally"
+[[ ! -e $D/outbox/self-update.json ]] || fail "restored after one request failure"
+printf '{}\n' >"$D/inbox/request.json"; "$D/deployer-run.sh" || true
+cmp -s "$D/host-deployer.sh" "$D/host-deployer.sh.prev" || fail "request-only failure not restored"
+grep -q "while handling a request" "$D/outbox/self-update.json" || fail "reason does not say request"
+[[ $(cat "$D/state/self-failed-hash") == "$want" ]] || fail "failed copy's hash not kept"
+[[ ! -e $D/state/self-req-fails && ! -e $D/state/self-swap ]] || fail "tallies kept after restore"
+rm -f "$D/inbox/request.json"
+
+# 7b. A request that succeeds clears the request tally.
+good; swap "$(date +%s)"; printf '1\n' >"$D/state/self-req-fails"; printf '{}\n' >"$D/inbox/request.json"
+"$D/deployer-run.sh"; [[ ! -e $D/state/self-req-fails ]] || fail "a good request kept the tally"
+rm -f "$D/inbox/request.json"
 echo "deployer-run.test.sh: ok"
