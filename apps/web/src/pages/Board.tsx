@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { BULK_TICKET_MAX, isLiveCheckWait, POINTS_EXPLAINED, ticketRef, type Criterion } from "@boss-man/shared";
+import { BULK_TICKET_MAX, isLiveCheckWait, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -721,6 +721,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
           </span>
         )}
         {isLiveCheckWait(t) && <span className="tag green">Merged</span>}
+        {isLiveCheckWait(t) && t.goLiveWaiting && <span className="tag">Waiting for go-live</span>}
         {isLiveCheckWait(t) && watchNoDateDays(t) !== null && <span className="tag amber">No date · {watchNoDateDays(t)} days</span>}
         {t.wipExempt === "busy" && !isLiveCheckWait(t) && <span className="tag">Agent busy</span>}
         {t.hold && (
@@ -1067,11 +1068,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     inProgress: (progressCol?.tickets ?? []).filter((t) => !t.waitingOnOwner && !t.wipExempt && !t.recurring && !t.ownCheck && passes(t)).length,
     nextUp: (readyCol?.tickets ?? []).filter((t) => t.nextUp && passes(t)).length,
     beingChecked: (lanes.find((l) => l.checking)?.tickets.filter(passes).length ?? 0) + (progressCol?.tickets ?? []).filter((t) => !t.waitingOnOwner && !t.wipExempt && !t.recurring && t.ownCheck && passes(t)).length,
-    watching: lanes.find((l) => l.liveCheck)?.tickets.filter(passes).length ?? 0,
+    // BOS-2934: the lane in two counts, each watch once (a check ticket counts with its build while that is in the lane too).
+    waitingGoLive: lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "go-live").length ?? 0,
+    watching: lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "watching").length ?? 0,
   };
   // BOS-1910: every shown card the watchdog has handed on, in lane order; the strip links to the first.
   const stuckCards = lanes.flatMap((l) => l.tickets.filter((t) => t.looksStuck && passes(t)));
-  const standingTargets = { inProgress: progressCol ? `lane-${progressCol.id}` : undefined, nextUp: readyCol ? `lane-${readyCol.id}` : undefined, beingChecked: "lane-being-checked", watching: "lane-live-check" };
+  const standingTargets = { inProgress: progressCol ? `lane-${progressCol.id}` : undefined, nextUp: readyCol ? `lane-${readyCol.id}` : undefined, beingChecked: "lane-being-checked", waitingGoLive: "lane-live-check", watching: "lane-live-check" };
   const rename = async (columnId: string, name: string) => {
     // The columns endpoint takes the whole list, so send every column with only this one renamed.
     await api(`/api/projects/${current!.id}/columns`, { method: "PUT", body: board.data!.columns.map((c) => ({ name: c.id === columnId ? name : c.name, systemState: c.systemState, wipLimit: c.wipLimit })) });
@@ -1476,7 +1479,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-live-check" tabIndex={-1}>Merged, watching</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    <span className="lane-hint">Already merged. Each card says what it waits for. Nothing is stuck and none of these count as blocked.</span>
+                    {/* BOS-2934: a held update reads as one: "waiting for go-live" apart from "watching", each watch once. */}
+                    <span className="lane-hint lane-watch-counts" data-testid="lane-watch-counts">
+                      <span data-testid="lane-go-live">{shown.filter((t) => watchGroup(t) === "go-live").length} waiting for go-live</span>
+                      {" · "}
+                      <span data-testid="lane-watching">{shown.filter((t) => watchGroup(t) === "watching").length} watching</span>
+                    </span>
+                    <span className="lane-hint">Already merged. Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.</span>
                   </header>
                 ) : renaming === col.id ? (
                   <RenameColumn col={col} onCancel={() => setRenaming(null)} onSave={async (name) => { await rename(col.id, name); setRenaming(null); }} />

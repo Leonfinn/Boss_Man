@@ -82,7 +82,9 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     await work.addDependency(c.id, { ticketId: t.id, until: "merged" }, opts.byAgentId);
     await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: "blocked", reason: `Boss Man: waits on ${ref}'s merge (BOS-2643)`, now: new Date() });
-    if (opts.assigneeAgentId) await db.update(tickets).set({ assigneeAgentId: opts.assigneeAgentId }).where(eq(tickets.id, c.id));
+    // BOS-2934: never opened with no assignee: the one named, else the build's own (BOS-2886 and BOS-2888 had nobody).
+    const assignee = opts.assigneeAgentId ?? t.assigneeAgentId;
+    if (assignee) await db.update(tickets).set({ assigneeAgentId: assignee }).where(eq(tickets.id, c.id));
     const [numbered] = await db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, c.id));
     const checkRef = ticketRef(prefix, numbered?.number) ?? `"${c.title}"`;
     await record(db, { companyId: t.companyId, ticketId: t.id, agentId: opts.byAgentId, kind: "after_merge_check", summary: `Criterion ${n}'s watch ("${phrase}") is on its own check ticket ${checkRef}, so this ticket can close once it is live.`, detail: { checkTicketId: c.id, criterion: n } });
@@ -112,7 +114,7 @@ export const longWatchNote = (checks: readonly LongWatchCheck[]): string =>
 type Tie = { checkId: string; criterion: number };
 
 /** BOS-2855: every open check ticket tie of a build's criteria, the check's own and the folded ones. */
-async function openTies(db: Db, buildId: string): Promise<Tie[]> {
+export async function openTies(db: Db, buildId: string): Promise<Tie[]> {
   const own = await db.select({ checkId: tickets.id, criterion: tickets.checksCriterion }).from(tickets).where(and(eq(tickets.checksTicketId, buildId), ne(tickets.systemState, "done"), isNotNull(tickets.checksCriterion)));
   const folded = await db
     .select({ checkId: checkTicketLinks.checkTicketId, criterion: checkTicketLinks.criterion })

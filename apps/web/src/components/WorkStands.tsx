@@ -1,12 +1,14 @@
 // The "Where work stands" strip (BOS-1909, from the BOS-1905 mock-ups): how many tickets are being worked, then a lighter
-// dashed group for the three kinds that move by themselves and count toward no limit. An item at 0 is hidden; with all three
-// at 0 only "N in progress" shows. Each item links to its lane.
+// dashed group for the kinds that move by themselves and count toward no limit. An item at 0 is hidden; with all of them
+// at 0 only "N in progress" shows. Each item links to its lane. BOS-2934: "waiting for go-live" is apart from "merged,
+// watching", so a held update reads as a held update and not as watches piling up.
 import type { MouseEvent } from "react";
 
-export type WorkStandsCounts = { inProgress: number; nextUp: number; beingChecked: number; watching: number };
+/** BOS-2934: waitingGoLive (merged, waiting for the update) is counted apart from watching (live, check running); missing from an older server. */
+export type WorkStandsCounts = { inProgress: number; nextUp: number; beingChecked: number; waitingGoLive?: number; watching: number };
 
 /** The id of each lane's heading on the Board (`lane-<column id>`, or its own name for the review and blocked sub-lanes). */
-export type WorkStandsTargets = { inProgress?: string; nextUp?: string; beingChecked?: string; watching?: string };
+export type WorkStandsTargets = { inProgress?: string; nextUp?: string; beingChecked?: string; waitingGoLive?: string; watching?: string };
 
 /** Moves the view to a lane and puts keyboard focus on its heading. Plain `#lane-x` links would collide with the hash router. */
 export function goToLane(id: string) {
@@ -20,6 +22,7 @@ type Item = { key: keyof WorkStandsCounts; icon: string; words: string };
 const QUIET: Item[] = [
   { key: "nextUp", icon: "→", words: "next up" },
   { key: "beingChecked", icon: "⧗", words: "being checked" },
+  { key: "waitingGoLive", icon: "⏸", words: "waiting for go-live" },
   { key: "watching", icon: "👁", words: "merged, watching" },
 ];
 
@@ -32,7 +35,7 @@ export function goToCard(ticketId: string) {
 }
 
 export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId, onShowStuck, working }: { /** BOS-2879: agents with a live run now (the figure of "N agents running now"); leads the strip so "in progress" is not read as agents. Omitted: no pill. */ working?: number; /** BOS-2351: on the Board, clicking "looks stuck" calls this to show only the stuck cards, instead of moving to the first. */ onShowStuck?: () => void; counts: WorkStandsCounts; targets?: WorkStandsTargets; /** Off the Board: where each item goes instead (the Board page). */ hrefFor?: string; /** BOS-1910: tickets the watchdog has handed to the Scrum Master; hidden at 0. */ stuck?: number; /** The first of them, which the item links to. */ stuckTicketId?: string }) {
-  const quiet = QUIET.filter((i) => counts[i.key] > 0);
+  const quiet = QUIET.filter((i) => (counts[i.key] ?? 0) > 0);
   const link = (i: Item | "inProgress", text: string, icon: string) => {
     const key = i === "inProgress" ? "inProgress" : i.key;
     const target = targets?.[key];
