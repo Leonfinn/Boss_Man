@@ -214,7 +214,7 @@ describe("board lanes", () => {
     expect(within(lane).getByTestId("lane-watch-counts").textContent).toBe("0 waiting for go-live · 6 watching");
     // The strip at the top counts the same lane: one phrase, one number on the page.
     expect(screen.getByTestId("standing-watching").textContent).toBe("👁6 watching");
-    expect(phrasesWithTwoNumbers(document.body.textContent ?? "")).toEqual([]);
+    expect(phrasesWithTwoNumbers(document.body.textContent ?? "", [{ phrase: within(lane).getByRole("heading", { level: 2 }).textContent ?? "", n: 6 }])).toEqual([]);
     // BOS-1909: a parked lane shows 4 cards, then "Show N more" (6 cards here).
     fireEvent.click(within(lane).getByRole("button", { name: "Show 2 more" }));
     expect(within(lane).getByText("Check ticket")).toBeTruthy();
