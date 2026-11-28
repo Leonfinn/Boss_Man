@@ -393,7 +393,7 @@ jobs:
           sudo apt-get install -y shellcheck >/dev/null
           scripts/check-shell.sh
           scripts/test-shell.sh
-      - name: The host deployer's root-only cases (BOS-2890: the reporter drops privileges, the deploy lock, the fds)
+      - name: "The host deployer's root-only cases (BOS-2890: the reporter drops privileges, the deploy lock, the fds)"
         if: matrix.arch == 'amd64'
         run: |
           # As root, through test-shell.sh (so the failing line is named): the cases print "skipped: not root" otherwise.
