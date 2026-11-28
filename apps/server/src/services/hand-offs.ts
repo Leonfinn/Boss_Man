@@ -147,10 +147,11 @@ export const followUpReady = (criteria: readonly Criterion[], size: number | nul
 
 /** BOS-2927 (item 3): assign_ticket's refusal for a ticket Boss Man opened from followUps that still lacks criteria or a size; null when fine. */
 export async function followUpNotReadyRefusal(db: Db, ticketId: string): Promise<string | null> {
+  const [t] = await db.select({ criteria: tickets.acceptanceCriteria, size: tickets.size, body: tickets.body }).from(tickets).where(eq(tickets.id, ticketId));
+  // A primary-key read first: every follow-up Boss Man opens carries this footer line, so an ordinary ticket never reaches the activity scan.
+  if (!t || !t.body?.includes("Opened by Boss Man from the closing ticket's followUps")) return null;
   const [opened] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.kind, "follow_up"), sql`${activity.detail}->>'followUpTicketId' = ${ticketId}`)).limit(1);
   if (!opened) return null;
-  const [t] = await db.select({ criteria: tickets.acceptanceCriteria, size: tickets.size }).from(tickets).where(eq(tickets.id, ticketId));
-  if (!t) return null;
   const hasCriteria = readCriteria(t.criteria).some((c) => !isUsabilityCriterion(c));
   if (hasCriteria && isTaskSize(t.size)) return null;
   const lacks = [hasCriteria ? null : "acceptance criteria of its own (only the usability gate is there)", isTaskSize(t.size) ? null : "a size"].filter(Boolean).join(" and ");
