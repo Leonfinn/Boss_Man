@@ -51,7 +51,8 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
     case ${_kv%%=*} in
       REPO | BOSSMAN_BACKUP_DIR | BOSSMAN_DATA | DOCKER_HOST | NTFY_BASE_URL | REPO_PROBE_SECONDS | COMPOSE_FILE | \
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
-        NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT)
+        NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
+        BOSSMAN_REPORT_PROBE_ENC)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -69,11 +70,12 @@ REPO="${REPO:-$_here/..}" REPO="$(cd "$REPO" && pwd)"
 OUTBOX="${BOSSMAN_REPORT_OUTBOX:-$D/outbox}"
 [[ -d $OUTBOX ]] || { echo "host-report: no outbox folder at $OUTBOX." >&2; exit 1; }
 # BOS-2890: where the report goes. Outbox is root-owned (docs/09) and the deployer runs this as the checkout's owner,
-# so it cannot write outbox/host.json there. The deployer then names a file in the reporter's own private work folder
-# (BOSSMAN_REPORT_OUT) and reads the result back from the file IT opened; by hand, or with no deployer, that file is
-# outbox/host.json. A path with a folder that isn't there is refused, so the report is never silently dropped.
+# so it cannot write outbox/host.json there. The deployer names `-` and root opens the reporter's stdout to a file it
+# owns, so the reporter writes no file of its own and root never reads a path this user controls; by hand, or with no
+# deployer, the report goes to outbox/host.json. A path with a folder that isn't there is refused, so the report is
+# never silently dropped.
 REPORT_OUT="${BOSSMAN_REPORT_OUT:-$OUTBOX/host.json}"
-[[ -d ${REPORT_OUT%/*} ]] || { echo "host-report: the folder for $REPORT_OUT does not exist." >&2; exit 1; }
+if [[ $REPORT_OUT != - ]]; then [[ -d ${REPORT_OUT%/*} ]] || { echo "host-report: the folder for $REPORT_OUT does not exist." >&2; exit 1; }; fi
 LOG="${BOSSMAN_REPORT_LOG:-$OUTBOX/host-report.log}"
 CONF="$D/host.conf"
 if [[ -e $CONF ]]; then
@@ -618,11 +620,16 @@ main() {
   [[ $name =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || name="localhost"
   ownership_facts
   local extra; extra="$(host_extra_facts 2>/dev/null)" || extra=""
-  # BOS-2890: the report is built whole in memory and written ONCE, to the file the deployer named (its own private
-  # folder, read back by root) or to outbox/host.json when run by hand. Written beside and renamed over, so whoever
-  # reads it always sees a whole report and never a half-written one. No `.tmp` is made when there is nowhere to put it.
   local report
   report="$(printf '{"version": 1, "name": %s, "writtenAt": %s, "ownership": [%s]%s}\n' "$(jstr "$name")" "$(jstr "$REPORT_NOW")" "$OWNERSHIP_ROWS" "$extra")"
+  # BOS-2890: a deployer run names `-`, and the report goes to STDOUT, which root opened to a file it owns: the
+  # reporter writes no file at all, so root never reads a path the checkout's owner controls (Jane's blocking 2). A
+  # by-hand run (outbox/host.json) is written beside and renamed over, so whoever reads it always sees a whole report
+  # and never a half-written one.
+  if [[ $f == - ]]; then
+    printf '%s\n' "$report"
+    return 0
+  fi
   printf '%s\n' "$report" >"$f.tmp"
   chmod 644 "$f.tmp" 2>/dev/null || true
   mv "$f.tmp" "$f"

@@ -289,6 +289,17 @@ git -C "$T/src" remote set-url origin "$T/origin.git"
 rm -f "$D/state/repo-probe"; BOSSMAN_REPORT_PROBE=ok host_report
 has "$D/outbox/host.json" '"probe": "ok"'
 has "$D/outbox/host.json" '"probeWhy": ""'
+# BOS-2890 (Rod's must-fix): the deployer hands the failed read's reason over inside BOSSMAN_REPORT_ENV as
+# BOSSMAN_REPORT_PROBE_ENC, so the reporter's allowlist of handed-over keys must carry it or probeWhy is always empty
+# on a real host. Hand it over exactly as the deployer does (a NUL-separated block, base64) and demand the decoded
+# reason in the report.
+_reason="fatal: could not read from remote repository"
+_enc="$(printf '%s' "$_reason" | base64 -w0)"
+_envblock="$(printf 'REPO=%s\0BOSSMAN_REPORT_PROBE=failed\0BOSSMAN_REPORT_PROBE_AT=2026-11-09_10:00:00\0BOSSMAN_REPORT_PROBE_ENC=%s\0' "$(cd "$T/src" && pwd)" "$_enc" | base64 -w0)"
+env BOSSMAN_REPORT_ENV="$_envblock" BOSSMAN_REPORT_DEPLOYER_SHA="$(sha256sum "$here/host-deployer.sh" | cut -d' ' -f1)" BOSSMAN_DEPLOYER="${BOSSMAN_DEPLOYER:-$D}" BOSSMAN_REPORT_LOG="$D/deployer.log" BOSSMAN_REPORT_STATE="$D/state" bash "$here/host-report.sh" >"$T/report.out" 2>&1
+has "$D/outbox/host.json" '"probe": "failed"'
+has "$D/outbox/host.json" "\"probeWhy\": \"$_reason\""
+rm -f "$D/state/repo-probe"
 # BOS-986: compose.files is de-duplicated, so a file named twice (or under two spellings) shows once.
 printf 'COMPOSE_FILE=docker-compose.yml:deploy/truenas.yml:deploy/tailscale.yml:deploy/tailscale-bluegreen.yml:deploy/tailscale.yml:./deploy/truenas.yml\n' >"$T/src/.env"
 host_report
@@ -620,6 +631,24 @@ if [[ $(id -u) == 0 ]]; then
   if [[ -s $RO/deployer/outbox/host.json ]]; then
     node -e 'const h=require(process.argv[1]);const f=" "+(h.fdlist||"")+" ";if(/ 4 | 9 /.test(f)){console.error("fds: "+f);process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "a fd other than 0/1/2 reached the reporter (BOS-2890, Jane's condition 3)"
   fi
+  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+  # Jane's blocking 1 again, the other half: a report that ends with the newline the reporter always writes must be
+  # ACCEPTED (before this fix root demanded '}' as the very last byte, so every real report was refused and the panel
+  # said "Not updating" for good). A reporter that prints a whole report ending in "}\n" publishes it.
+  printf '#!/usr/bin/env bash\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": []}\\n"\n' >"$RO/src/scripts/host-report.sh"
+  chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "a report ending in a newline was refused (BOS-2890, Jane's blocking 1)"; }
+  [[ -s $RO/deployer/outbox/host.json ]] || fail "a report ending in a newline was not published (BOS-2890, Jane's blocking 1)"
+  [[ ! -e $RO/deployer/outbox/host.json.stale ]] || fail "a report ending in a newline left a stale line (BOS-2890)"
+  # A report the reporter cut off mid-object (no closing brace) is refused: the last good report stays and a stale
+  # line says why.
+  printf '#!/usr/bin/env bash\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": ["\n' >"$RO/src/scripts/host-report.sh"
+  chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  # The good report of the case above is still there (kept), and the stale line now exists.
+  [[ -s $RO/deployer/outbox/host.json ]] || fail "a cut-off report wiped the last good one (BOS-2890)"
+  [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a cut-off report left no stale line (BOS-2890)"
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
 fi
 

@@ -73,6 +73,14 @@ out="$(cd "$I/src" && BOSSMAN_REPORT_OUT="$I/deployer/state/report/out/host.json
 if (cd "$I/src" && BOSSMAN_REPORT_OUT="$I/deployer/state/report/nope/host.json" bash scripts/host-report.sh) >"$T/out" 2>&1; then fail "a report path under a missing folder must fail"; fi
 has "$T/out" "the folder for"
 rm -rf "$I/deployer/state/report"
+# BOS-2890 (Jane's blocking 2): the deployer names `-`, and the reporter prints the report to STDOUT and writes no file
+# at all, so root reads only a file it opened itself. Any file the reporter might have written must not appear.
+rm -f "$I/deployer/outbox/host.json"
+so="$(cd "$I/src" && BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh 2>"$T/err")" || { cat "$T/err"; fail "BOSSMAN_REPORT_OUT=- made the report fail (BOS-2890)"; }
+[[ $(printf '%s' "$so" | head -c 1) == '{' ]] || fail "BOSSMAN_REPORT_OUT=- did not print a report to stdout: ${so:0:80}"
+printf '%s\n' "$so" | grep -q '"version": 1' || fail "the stdout report has no version (BOS-2890)"
+[[ ! -e $I/deployer/outbox/host.json ]] || fail "BOSSMAN_REPORT_OUT=- also wrote outbox/host.json (BOS-2890)"
+[[ ! -e $I/deployer/outbox/.host.json.tmp ]] || fail "BOSSMAN_REPORT_OUT=- left a temporary file (BOS-2890)"
 
 # 3b. BOS-2890 review: host.conf is root-owned (mode 600), so the deployer's run as the checkout's owner cannot read it.
 # That is passed over with one warning line, never an error, and the report is still written: a host with a

@@ -653,10 +653,13 @@ report_stale() { # reason
 # A whole report, checked once on a copy root capped and owns (the size the reporter's prlimit allowed; the server's
 # own reader also caps it). Empty, not JSON, or cut off means "not a report": the caller keeps the last one and says why.
 report_check() { # file
-  local f=$1
+  local f=$1 last=""
   [[ -s $f && $(stat -c %s "$f" 2>/dev/null || echo 0) -le 2097152 ]] || return 1
   LC_ALL=C head -c 1 "$f" | grep -q '^{' || return 1
-  LC_ALL=C tail -c 1 "$f" | grep -q '}$' || return 1
+  # The reporter ends its report with a newline, so the closing brace is the last NON-whitespace byte, not the last byte
+  # (Jane's blocking 1). Read the tail and drop trailing whitespace before the brace check.
+  last="$(LC_ALL=C tail -c 64 "$f" 2>/dev/null | tr -d '\n\r\t ' )"
+  [[ ${last: -1} == '}' ]] || return 1
   grep -q '"version": 1' "$f"
 }
 # The report is either published (and the stale line is gone) or is not; this publishes it and only then clears the
@@ -735,40 +738,48 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       chown -R "$uid:$gid" "$work/docker" 2>/dev/null && chmod -R 700 "$work/docker" 2>/dev/null; then
       BOSSMAN_REPORT_DOCKER_DIR="$work/docker"
     fi
-    # The reporter writes the report itself (atomically, beside-and-rename) into its own work folder, at the file root
-    # names below; root takes one capped copy of that file and reads only its own copy. Its stdout and stderr go to
-    # root's own files, through no pipe and no folder the user can swap.
+    # The reporter prints the report to STDOUT (BOSSMAN_REPORT_OUT=-) and writes no file of its own; root opened that
+    # stdout to $so_file, a file root names, and reads one capped copy of it. Its stderr likewise goes to root's own
+    # $se_file, through no pipe and no folder the user can swap.
     so_file="$run/stdout" se_file="$run/stderr"
     if ! : >"$so_file" || ! : >"$se_file" || ! chmod 644 "$so_file" "$se_file"; then
       rm -rf "$run"; printf 'host reporting skipped: could not open %s.\n' "$so_file" >&2
       report_stale "root could not open the report's files"; return 1
     fi
-    # A hard 300-second limit in the reporter's own session: `setsid` makes the run a session and process group of its
-    # own, so `kill -- -pgid` at the end stops whatever it left behind, and `timeout` inside stops a hung one. The run
+    # A hard 300-second limit, in a process group of its own: `timeout -k 5 300` (without --foreground) makes the run
+    # a process group and signals all of it, so `kill -- -pgid` at the end stops whatever it left behind. The run
     # drops to the checkout's owner by uid and gid (plain `--clear-groups`, no supplementary group, so no docker group
     # even if the passwd entry names one), with `--no-new-privs`. fd 9 (the deploy lock) and every other inherited fd
     # are closed before the drop (Jane's blocking 1), so a leftover child can neither hold the lock nor write into the
     # next tick's report. HOME and GIT_SSH_COMMAND are not passed (Jane's condition 4): the facts root read instead.
     rc=0
-    # shellcheck disable=SC2016 # this small script is the one inside bash -c: $0/$1/$@ are for it to expand, not for root
-    setsid bash -c '
-      exec 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-
-      exec "$@" 1>"$0" 2>"$1"
-    ' "$so_file" "$se_file" \
-      report_env /usr/bin/prlimit --fsize=2097152 -- /usr/bin/timeout -s KILL 300 \
+    # Run the reporter in a process group of its own with NO `bash -c` wrapper and no shell function passed through
+    # it: the command is built here, and the parent's own redirects (stdout/stderr to the root-opened files, stdin
+    # from /dev/null, and fds 9 and 3-8 closed) apply to the child before it execs (Jane's blocking 1 and Freddy's
+    # blocker). Passing a function name or the file paths as words to `bash -c` puts them in the wrong place, so the
+    # reporter never ran. `timeout -k 5 300` (run by root, outside setpriv) makes its own process group and signals
+    # all of it, so `pgid=$!` is that group and `kill -- -$pgid` below stops whatever the reporter left behind
+    # (Jane's condition 1: no `--foreground`). `env -i` keeps root's own environment (and secrets) out of the run, as
+    # report_env did: only the fixed settings below and the facts' block reach it.
+    /usr/bin/env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
+      BOSSMAN_REPORT_OUTBOX="$OUTBOX" BOSSMAN_REPORT_DEPLOYER_SHA="$(deployer_sha)" \
+      BOSSMAN_REPORT_ENV="$(report_env_block)" \
+      /usr/bin/timeout -k 5 300 /usr/bin/prlimit --fsize=2097152 -- \
       /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- /usr/bin/env -u HOME -u GIT_SSH_COMMAND \
-      BOSSMAN_REPORT_WORK="$work" BOSSMAN_REPORT_OUT="$work/host.json" /usr/bin/env bash "$s" &
+      BOSSMAN_REPORT_WORK="$work" BOSSMAN_REPORT_OUT=- /usr/bin/env bash "$s" \
+      1>"$so_file" 2>"$se_file" </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- &
     pgid=$!
     wait "$pgid" || rc=$?
     # Whatever the reporter left behind in its session is stopped now, so nothing of it outlives the tick.
     kill -- -"$pgid" 2>/dev/null || true
-    # The report the reporter wrote is in the owner's work folder; take ONE capped copy of it into a file root names, and
-    # check and publish that copy, so what is read is what is published (Jane's condition 2). A cut-off copy fails the
-    # size check below and the last report is kept.
+    # The reporter prints its report to STDOUT, and root opened that to $so_file itself, so root reads its OWN file and
+    # never a path the checkout's owner controls (Jane's blocking 2): no FIFO to block on and no symlink to follow.
+    # Take ONE capped copy of it into a file root names, and check and publish that copy, so what is read is what is
+    # published (Jane's condition 2).
     out_file="$run/report.json"
-    head -c 2097153 "$work/host.json" >"$out_file" 2>/dev/null || : >"$out_file"
+    timeout 10 head -c 2097153 "$so_file" >"$out_file" 2>/dev/null || : >"$out_file"
     chmod 644 "$out_file" 2>/dev/null || true
-    warn="$(cat "$so_file" "$se_file" 2>/dev/null | head -c 65536 || true)"
+    warn="$(timeout 10 head -c 65536 "$se_file" 2>/dev/null || true)"
     [[ -z $warn ]] || log "Host report: $warn"
     # Read the report ONCE, with a size cap, and check and publish that same copy (Jane's condition 2): a file that is
     # not a whole report keeps the last one and says why. Never the user's file by name: root's own copy of it.
