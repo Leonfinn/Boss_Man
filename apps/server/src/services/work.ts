@@ -585,10 +585,11 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         })(),
         // BOS-2934: the lane's two counts. Waiting for go-live: merged, and it or (for a check ticket) its build still
         // waits for the update. A check whose build is itself still in the lane counts with the build, not again.
-        goLiveWaiting: !!(t.mergeCommit ? t.goLiveWait : t.checksTicketId && byId.get(t.checksTicketId)?.mergeCommit && byId.get(t.checksTicketId)?.goLiveWait),
-        countedWithParent: (() => {
+        // Sent only when true: false on every card would push the 10 s refresh past its size budget (board-card-fields test).
+        ...(t.mergeCommit ? t.goLiveWait : t.checksTicketId && byId.get(t.checksTicketId)?.mergeCommit && byId.get(t.checksTicketId)?.goLiveWait) ? { goLiveWaiting: true as const } : {},
+        ...(() => {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
-          return !!parent && isLiveCheckWait(parent);
+          return parent && isLiveCheckWait(parent) ? { countedWithParent: true as const } : {};
         })(),
         watchEndsAt: t.mergeCommit ? (watchEndsAt(t)?.toISOString() ?? null) : null,
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
