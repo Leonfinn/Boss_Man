@@ -15,6 +15,13 @@
 // - A merged, live build whose only unreported after-merge criteria are tied to open check tickets closes by itself
 //   (BOS-2417 allowed it; nothing did it), so the lane counts the watch once, on the check.
 // - An open check ticket with no assignee takes its build's.
+//
+// BOS-2962: the end no longer depends on the wording. BOS-2934 still left about 25 watches with no end, because their
+// event was worded in a way the BOS-2797 list doesn't hold ("the next answered card", "the next host warning"). Now every
+// unreported after-merge criterion gets the end, except a dated duration watch ("over 3 days live"), whose length is its
+// own and whose assignee reports. Since a criterion that only now gets an end may be weeks past its 7 days, nothing
+// closes with less than a day's notice: a criterion not yet warned about with less than a day left gets a day from the
+// warning (warnOnce).
 import { and, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
   EVENT_WATCH_DAYS,
@@ -62,14 +69,17 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
 /**
- * BOS-2934: which kind of watch that can't end by itself an after-merge criterion is: an event, or (on a ticket from
- * before BOS-2864) one the runner can't observe. Null for anything else, which keeps its assignee's own report.
+ * Which line an after-merge criterion's watch ends with, or null when it keeps its assignee's own report. BOS-2962: every
+ * criterion gets an end except a dated duration watch ("over 3 days live"): "blind" for one from before BOS-2864 the
+ * runner can't observe (and that names no event, as BOS-2934 had it), "event" for the rest, whatever its wording.
  */
 export function endlessKind(text: string, createdAt: Date): "event" | "blind" | null {
-  if (isEventCriterion(text)) return "event";
-  if (createdAt < new Date(RUNNER_BLIND_FROM) && runnerBlindRefusal([{ text, after: "merge" }])) return "blind";
-  return null;
+  if (createdAt < new Date(RUNNER_BLIND_FROM) && !isEventCriterion(text) && runnerBlindRefusal([{ text, after: "merge" }])) return "blind";
+  return longWatchPhrase(text) ? null : "event";
 }
+
+/** The criteria BOS-2934's rule ended (its warnings didn't say which they named); BOS-2962 warns about the others too. */
+const endedBefore2962 = (text: string, kind: "event" | "blind") => kind === "blind" || isEventCriterion(text);
 
 /**
  * BOS-2934: the end of a watch from before the rules. The first time a pass sees it: 7 days after go-live, or the date
@@ -89,17 +99,32 @@ async function backfillEnd(db: Db, t: { id: string; companyId: string; watchUnti
   return ends;
 }
 
-/** Warns the assignee once when the end is a day away or less. True when it warned. */
-async function warnOnce(db: Db, deps: EventCheckDeps, t: { id: string; companyId: string; assigneeAgentId: string | null }, x: { ref: string; ends: Date; now: Date; numbers: number[]; line: string }): Promise<boolean> {
-  if (x.ends.getTime() - x.now.getTime() > EVENT_WATCH_WARN_HOURS * HOUR || !t.assigneeAgentId) return false;
+/**
+ * Warns the assignee when the end is a day away or less, once per criterion, and returns the end to use. BOS-2962: when
+ * a criterion not warned about yet has less than a day left (or is already past its end, as a wording no rule covered
+ * before can be), the end moves to a day from now and is stored, so nothing closes without a day's notice. A warning
+ * records the criteria it named; one from before that names none and counts for `legacy` (what BOS-2934 ended).
+ */
+async function warnOnce(db: Db, deps: EventCheckDeps, t: { id: string; companyId: string; assigneeAgentId: string | null }, x: { ref: string; ends: Date; now: Date; numbers: number[]; legacy: number[]; line: string }): Promise<{ ends: Date; warned: boolean }> {
+  const notice = EVENT_WATCH_WARN_HOURS * HOUR;
+  const left = x.ends.getTime() - x.now.getTime();
+  if (left > notice || !t.assigneeAgentId) return { ends: x.ends, warned: false };
   const key = `event-check-warned:${t.id}`;
-  const [told] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, t.id), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
-  if (told) return false;
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Told the assignee this watch ends at ${x.ends.toISOString()}.`, detail: { key }, at: x.now });
+  // not state: a local, rebuilt from the activity rows on every call.
+  const told = new Set<number>();
+  for (const r of await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, t.id), sql`${activity.detail}->>'key' = ${key}`))) {
+    const named = r.detail?.criteria;
+    for (const n of Array.isArray(named) ? named : x.legacy) told.add(Number(n));
+  }
+  if (x.numbers.every((n) => told.has(n))) return { ends: x.ends, warned: false };
+  const ends = left < notice ? new Date(x.now.getTime() + notice) : x.ends;
+  if (ends !== x.ends) await db.update(tickets).set({ watchUntil: ends }).where(eq(tickets.id, t.id));
+  const moved = ends !== x.ends ? ` It was due at ${x.ends.toISOString()}, less than a day away, so Boss Man moved it to give a day's notice (BOS-2962).` : "";
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Told the assignee this watch ends at ${ends.toISOString()}.${moved}`, detail: { key, criteria: x.numbers, ends: ends.toISOString() }, at: x.now });
   const which = x.numbers.length > 1 ? `criteria ${x.numbers.join(" and ")}` : `criterion ${x.numbers[0]}`;
   const form = x.numbers.map((n) => `"${n} pass: <what you saw>"`).join(", ");
-  await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: EVENT_CHECK_ENDING_REASON, priority: 2, note: `${x.ref} ends at ${x.ends.toISOString()} (${EVENT_WATCH_WARN_HOURS} hours from now or less). If you have a real reading, report ${which} now (${form}, or "N fail: <why>") and close the ticket. If not, do nothing: Boss Man then writes "${x.line}", which is not a fail and reopens nothing.` }).catch(() => null);
-  return true;
+  await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: EVENT_CHECK_ENDING_REASON, priority: 2, note: `${x.ref} ends at ${ends.toISOString()} (${EVENT_WATCH_WARN_HOURS} hours from now or less). If you have a real reading, report ${which} now (${form}, or "N fail: <why>") and close the ticket. If not, do nothing: Boss Man then writes "${x.line}", which is not a fail and reopens nothing.` }).catch(() => null);
+  return { ends, warned: true };
 }
 
 export type EventCheckDeps = {
@@ -128,8 +153,8 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     const n = check.checksCriterion!;
     const criterion = readCriteria(parent.acceptanceCriteria)[n - 1];
     if (!criterion || !isAfterMerge(criterion)) continue;
-    // BOS-2934: an old check also ends when the runner could never observe its criterion.
-    const kind = old ? endlessKind(criterionText(criterion), check.createdAt) : isEventCriterion(criterionText(criterion)) ? "event" : null;
+    // BOS-2962: every criterion but a duration watch ends; an old one the runner could never observe has its own line.
+    const kind = endlessKind(criterionText(criterion), check.createdAt);
     if (!kind) continue;
     // A real reading the assignee already wrote on the check is kept and the check is left to them to close.
     const own = readCriteria(check.acceptanceCriteria);
@@ -150,10 +175,9 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     if (!ends) continue;
     const line = !old ? EVENT_WATCH_NOT_OBSERVED : kind === "blind" ? RUNNER_BLIND_CLOSED : OLD_WATCH_NOT_OBSERVED;
     const ref = ticketRef(prefix, check.number) ?? check.id.slice(0, 8);
-    if (ends.getTime() > now.getTime()) {
-      if (await warnOnce(db, deps, check, { ref, ends, now, numbers: [n], line })) warned++;
-      continue;
-    }
+    const w = await warnOnce(db, deps, check, { ref, ends, now, numbers: [n], legacy: [n], line });
+    if (w.warned) warned++;
+    if (w.ends.getTime() > now.getTime()) continue;
     // Past its end and still unreported: the line is the check's result (criterion 1 of the check ticket is the event's own).
     // BOS-2855: every criterion of the check (a folded one too) gets the line, so each build reads its own pass.
     const lines = (own.length ? own : [null]).map((_, i) => `${i + 1} pass: ${line}`).join("\n");
@@ -202,8 +226,8 @@ export async function fillCheckAssignees(db: Db, deps: Pick<EventCheckDeps, "not
 }
 
 /**
- * BOS-2934: one pass over merged, live build tickets still in the lane. An event criterion (or, from before BOS-2864, a
- * runner-blind one) the build watches itself gets the end date rule, a warning a day before and, at the end, its
+ * BOS-2934: one pass over merged, live build tickets still in the lane. An after-merge criterion the build watches itself
+ * (any but a duration watch since BOS-2962, see endlessKind) gets the end date rule, a warning a day before and, at the end, its
  * "not observed" line. Then a build whose only unreported after-merge criteria are tied to open check tickets closes,
  * its watch moving to the checks, as a person's close does (BOS-2417). A build with a failed live check, or an open
  * owner card (the owner's answer is its reading), is left to its assignee.
@@ -232,17 +256,17 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
       // A fact or page clause is read by Boss Man itself, so it has its own way to finish.
       if (factClauses(text).length || pageClauses(text).length) return [];
       const kind = endlessKind(text, t.createdAt);
-      return kind ? [{ n: i + 1, kind }] : [];
+      return kind ? [{ n: i + 1, kind, text }] : [];
     });
     const from = t.liveAt ?? t.mergedAt;
     if (targets.length && from) {
-      const ends = t.createdAt < EVENT_CHECK_END_FROM ? await backfillEnd(db, t, from, now) : eventWatchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt })!;
       const old = t.createdAt < EVENT_CHECK_END_FROM;
+      const due = old ? await backfillEnd(db, t, from, now) : eventWatchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt })!;
       const lineOf = (kind: "event" | "blind") => (kind === "blind" ? RUNNER_BLIND_CLOSED : old ? OLD_WATCH_NOT_OBSERVED : EVENT_WATCH_NOT_OBSERVED.replace(";", " and"));
-      if (ends.getTime() > now.getTime()) {
-        if (await warnOnce(db, deps, t, { ref, ends, now, numbers: targets.map((x) => x.n), line: lineOf(targets[0]!.kind) })) warned++;
-        continue;
-      }
+      const legacy = targets.filter((x) => endedBefore2962(x.text, x.kind)).map((x) => x.n);
+      const w = await warnOnce(db, deps, t, { ref, ends: due, now, numbers: targets.map((x) => x.n), legacy, line: lineOf(targets[0]!.kind) });
+      if (w.warned) warned++;
+      if (w.ends.getTime() > now.getTime()) continue;
       for (const x of targets) note = appendLine(note, `${x.n} pass: ${lineOf(x.kind)}`);
       await db.update(tickets).set({ stateNote: note, stateNoteAt: now }).where(eq(tickets.id, t.id));
       await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended with nothing reported on ${targets.map((x) => `criterion ${x.n}`).join(" and ")}: Boss Man wrote ${targets.map((x) => `"${x.n} pass: ${lineOf(x.kind)}"`).join(", ")} (BOS-2934). Not a fail.`, detail: { key: `watch-ended:${t.id}`, criteria: targets.map((x) => x.n) }, at: now });
