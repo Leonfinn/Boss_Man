@@ -1245,6 +1245,28 @@ pushc deploy/prometheus.toml "x$RANDOM" >/dev/null; handed "$live" deploy/promet
 pushc deploy/cfg/app.xml "x$RANDOM" >/dev/null; handed "$live" deploy/cfg/app.xml ""
 # a build-only change next to a hand-only one lists only the hand-only file
 pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; [[ $(hand_of "$live") != *Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
+# BOS-2901: phoneTip is the newest commit before the first hand change whose net change from what runs needs no hand.
+pL="$(pushc .npmrc "x$RANDOM")"
+pS1="$(pushc .npmrc "x$RANDOM")"
+pushc docs/phone-tip-note.md "x$RANDOM" >/dev/null
+pS2="$(pushc .npmrc "x$RANDOM")"
+pH="$(pushc deploy/caddy/Caddyfile "x$RANDOM")"
+pushc .npmrc "x$RANDOM" >/dev/null
+handed "$pL" deploy/caddy/Caddyfile ""
+[[ $(jget "$D/outbox/available.json" phoneTip) == "$pS2" ]] || fail "phoneTip should be the newest safe commit before the hand change: $(cat "$D/outbox/available.json")"
+has "$D/outbox/available.json" '"phonePaths": ['
+has "$D/outbox/available.json" 'docs/phone-tip-note.md'
+has "$D/outbox/available.json" '"infraPaths": ["deploy/caddy/Caddyfile"]' # the tip's own hand files still publish
+[[ $(jget "$D/outbox/available.json" phonePaths) != *Caddyfile* ]] || fail "the phone range must hold no hand file"
+# the first commit after what runs is already a hand change: no phoneTip
+pB="$(pushc .npmrc "x$RANDOM")"; pushc deploy/caddy/Caddyfile "y$RANDOM" >/dev/null; pL2="$(pushc .npmrc "x$RANDOM")"
+handed "$pB" deploy/caddy/Caddyfile ""
+! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip: $(cat "$D/outbox/available.json")"
+# the tip is itself safe: nothing to split, no phoneTip, no hand list
+pT="$(pushc .npmrc "x$RANDOM")"; pushc .npmrc "x$RANDOM" >/dev/null
+auto "$pT" "a safe tip"
+! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip on a safe tip: $(cat "$D/outbox/available.json")"
+: "$pS1$pL2"
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)
