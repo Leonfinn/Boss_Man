@@ -179,7 +179,7 @@ rm "$S/state/rev_ghcr.io_vc_boss-man-launcher_0.1.0-beta.2"
 if vc 0.1.0-beta.2 >/dev/null 2>"$S/err"; then fail "a tagged image with no revision label must fail, not guess"; fi
 grep -q "no org.opencontainers.image.revision label" "$S/err" || fail "the missing label must be named"
 # release.yml resolves the commit after the registry login (private images), and a blank box uses version-commit.
-awk '/registry: ghcr.io/{l=NR} /version-commit/{v=NR} END{exit !(l && v && l < v)}' .github/workflows/release.yml || fail "release.yml must call version-commit after the ghcr login"
+awk '/registry: ghcr.io/{if(!l)l=NR} /scripts\/publish-images.sh version-commit/{if(!v)v=NR} END{exit !(l && v && l < v)}' .github/workflows/release.yml || fail "release.yml must call version-commit after the ghcr login"
 # Every refusal before tagging is an annotation (the job log is not readable by agents).
 if grep -nE 'echo "[^"]*Pick a new version[^"]*"; exit 1' .github/workflows/release.yml >/dev/null; then fail "a release.yml refusal is printed to the log only"; fi
 # release.yml must take its commit from resolve-commit, never trust the raw input or use GITHUB_SHA past it.
