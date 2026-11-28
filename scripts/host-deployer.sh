@@ -478,11 +478,14 @@ refresh_available() {
 # server updates by itself, so a change to it must not become code that runs as root unvetted. When this run is root,
 # root reads the only two facts that need it (the repo probe and the docker chain, below), then runs the reporter as
 # the checkout's owner on the facts it hands over. That reporter is a fresh copy root makes each tick in a folder root
-# owns, and the report itself is written straight into root-opened files under `state/` that the other user never sees
-# through: the reporter writes nothing to disk and holds nothing of root's (plan §1).
+# owns. The reporter writes the report into its own work folder (it has nowhere of root's to write); root then takes
+# one capped copy of that file, checks and publishes that copy, and the report never passes through a file the user can
+# still swap: the reporter holds nothing of root's (plan §1).
 #   - New files matter: outbox is root:root 755 and state is root:root 700 (docs/09), so that user can write neither.
-#     Root opens `state/report.out.<pid>` and `state/report.err.<pid>` (mode 644) and the reporter's stdout and stderr
-#     go straight there, through no pipe and no folder the user can swap; the run gets no writable folder at all.
+#     The run gets one folder under the deployer folder (root:root 755), mode 711 so the owner can reach in but not list
+#     it; it cannot sit under state/ (700), or the owner could not open its own copy of the reporter. The reporter's
+#     stdout and stderr go to root-open `stdout`/`stderr` files (mode 644) in that folder, through no pipe and no folder
+#     the user can swap.
 #   - The deploy lock (fd 9) and every other inherited fd are closed before the drop, so a process the reporter leaves
 #     behind can neither keep the lock (which would stop every later tick and the rollback) nor write into the next
 #     report (Jane's blocking 1). Root never waits for the reporter's output to end: it reads the files after the run.
@@ -670,19 +673,19 @@ report_publish() { # a whole report file
 # The reporter as root's own copy: taken from the checkout (which root just deployed) each tick into a fresh folder
 # ROOT owns, files root 755, so that user only reads and runs them and nothing root writes passes through a folder the
 # user could change, and a folder they could have swapped is never used. Returns its path; empty with a line on error.
-report_make_copy() { # uid
-  local uid=$1 src stage
+report_make_copy() { # uid base: writes <base>/copy/host-report.sh (root 755), traversable to the run's owner
+  local uid=$1 base=$2 src stage
   src="$(report_script)"
   [[ -f $src ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$src" >&2; return 1; }
-  stage="$(mktemp -d "$STATE/report.XXXXXX")" || { printf 'host reporting skipped: could not make a work folder under %s.\n' "$STATE" >&2; return 1; }
-  if ! cp "$src" "$stage/host-report.sh" || ! chmod 755 "$stage/host-report.sh" || ! chown -R 0:0 "$stage" 2>/dev/null; then
+  stage="$base/copy"
+  if ! mkdir "$stage" 2>/dev/null || ! cp "$src" "$stage/host-report.sh" || ! chmod 755 "$stage/host-report.sh" || ! chown -R 0:0 "$stage" 2>/dev/null; then
     rm -rf "$stage"; printf 'host reporting skipped: could not copy %s.\n' "$src" >&2; return 1
   fi
   chmod 755 "$stage" 2>/dev/null || true
   printf '%s' "$stage"
 }
 write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
-  local src s rc=0 uid="" gid="" warn="" stage="" out_file="" err_file="" pgid="" work=""
+  local src s rc=0 uid="" gid="" warn="" stage="" out_file="" pgid="" work="" run="" so_file="" se_file=""
   if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $(report_script)"; return 0; fi
   src="$(report_script)" s="$src"
   # The facts root reads for it: the repo probe (the same hour-long cache, in state/) and the docker chain (under the
@@ -712,16 +715,16 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       printf 'host reporting skipped: the checkout %s is owned by uid %s, who is in the docker group, so the report would reach the docker socket.\n' "$REPO" "$uid" >&2
       report_stale "the checkout's owner is in the docker group; the report is not taken"; return 1
     fi
-    stage="$(report_make_copy "$uid")" || { report_stale "root could not make its copy of the reporter"; return 1; }
+    # One folder for this run under the deployer folder (root:root 755 on every host), mode 711 so the checkout's owner
+    # can reach in but not list it. It cannot sit under state/: that is root:root 700 by docs/09, so a run dropped to the
+    # owner could not even open its own copy of the reporter. Removed after the run.
+    run="$(mktemp -d "$D/.report-run.XXXXXX" 2>/dev/null)" || { report_stale "root could not make a report folder in $D"; return 1; }
+    chmod 711 "$run" 2>/dev/null || true
+    stage="$(report_make_copy "$uid" "$run")" || { rm -rf "$run"; report_stale "root could not make its copy of the reporter"; return 1; }
     s="$stage/host-report.sh"
-    out_file="$STATE/report.out.$$" err_file="$STATE/report.err.$$"
-    # Root opens both files itself, mode 644, so the reporter writes them through its own stdout and stderr: never a
-    # pipe root waits on, and never a folder the user can swap. Cleared first, so an old one is never read as this
-    # tick's. The reporter's name for the report is `host.json`, in a private work folder of its own it makes from
-    # BOSSMAN_REPORT_WORK; root reads the result back from the file it opened, not from anything the user named.
-    work="$STATE/report-work.$$"
+    work="$run/work"
     if ! mkdir -p "$work" 2>/dev/null || ! chown "$uid:$gid" "$work" 2>/dev/null || ! chmod 700 "$work" 2>/dev/null; then
-      rm -rf "$stage" "$work"; printf 'host reporting skipped: could not make %s for the report.\n' "$work" >&2
+      rm -rf "$run"; printf 'host reporting skipped: could not make %s for the report.\n' "$work" >&2
       report_stale "root could not make the report's work folder"; return 1
     fi
     # The docker reads root made live in the root-700 state/report-docker, which the reporter (run as the checkout's
@@ -732,8 +735,12 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       chown -R "$uid:$gid" "$work/docker" 2>/dev/null && chmod -R 700 "$work/docker" 2>/dev/null; then
       BOSSMAN_REPORT_DOCKER_DIR="$work/docker"
     fi
-    if ! : >"$out_file" || ! : >"$err_file" || ! chmod 644 "$out_file" "$err_file"; then
-      rm -rf "$stage" "$work"; printf 'host reporting skipped: could not open %s.\n' "$out_file" >&2
+    # The reporter writes the report itself (atomically, beside-and-rename) into its own work folder, at the file root
+    # names below; root takes one capped copy of that file and reads only its own copy. Its stdout and stderr go to
+    # root's own files, through no pipe and no folder the user can swap.
+    so_file="$run/stdout" se_file="$run/stderr"
+    if ! : >"$so_file" || ! : >"$se_file" || ! chmod 644 "$so_file" "$se_file"; then
+      rm -rf "$run"; printf 'host reporting skipped: could not open %s.\n' "$so_file" >&2
       report_stale "root could not open the report's files"; return 1
     fi
     # A hard 300-second limit in the reporter's own session: `setsid` makes the run a session and process group of its
@@ -747,7 +754,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     setsid bash -c '
       exec 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-
       exec "$@" 1>"$0" 2>"$1"
-    ' "$out_file" "$err_file" \
+    ' "$so_file" "$se_file" \
       report_env /usr/bin/prlimit --fsize=2097152 -- /usr/bin/timeout -s KILL 300 \
       /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- /usr/bin/env -u HOME -u GIT_SSH_COMMAND \
       BOSSMAN_REPORT_WORK="$work" BOSSMAN_REPORT_OUT="$work/host.json" /usr/bin/env bash "$s" &
@@ -755,18 +762,27 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     wait "$pgid" || rc=$?
     # Whatever the reporter left behind in its session is stopped now, so nothing of it outlives the tick.
     kill -- -"$pgid" 2>/dev/null || true
-    rm -rf "$stage" "$work" 2>/dev/null || true
-    warn="$(head -c 65536 "$err_file" 2>/dev/null || true)"
+    # The report the reporter wrote is in the owner's work folder; take ONE capped copy of it into a file root names, and
+    # check and publish that copy, so what is read is what is published (Jane's condition 2). A cut-off copy fails the
+    # size check below and the last report is kept.
+    out_file="$run/report.json"
+    head -c 2097153 "$work/host.json" >"$out_file" 2>/dev/null || : >"$out_file"
+    chmod 644 "$out_file" 2>/dev/null || true
+    warn="$(cat "$so_file" "$se_file" 2>/dev/null | head -c 65536 || true)"
     [[ -z $warn ]] || log "Host report: $warn"
     # Read the report ONCE, with a size cap, and check and publish that same copy (Jane's condition 2): a file that is
-    # not a whole report keeps the last one and says why. Never the user's file by name: root's own opened file.
+    # not a whole report keeps the last one and says why. Never the user's file by name: root's own copy of it.
     if ! report_check "$out_file"; then
-      rm -f "$out_file" "$err_file" 2>/dev/null || true
+      rm -rf "$run" 2>/dev/null || true
       printf 'host reporting failed (exit %s): no usable report was written.\n' "$rc" >&2
       report_stale "the report run wrote no usable report (exit $rc)"; return 1
     fi
-    report_publish "$out_file" || { rm -f "$out_file" "$err_file" 2>/dev/null || true; printf 'host reporting failed: could not publish the report into %s.\n' "$OUTBOX" >&2; report_stale "root could not publish the report"; return 1; }
-    rm -f "$out_file" "$err_file" 2>/dev/null || true
+    if ! report_publish "$out_file"; then
+      rm -rf "$run" 2>/dev/null || true
+      printf 'host reporting failed: could not publish the report into %s.\n' "$OUTBOX" >&2
+      report_stale "root could not publish the report"; return 1
+    fi
+    rm -rf "$run" 2>/dev/null || true
     return 0
   fi
   # Not root (a by-hand run): the checkout's own reporter as this user, writing outbox/host.json directly.

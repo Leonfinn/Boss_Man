@@ -576,7 +576,7 @@ if [[ $(id -u) == 0 ]]; then
   [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 0 ]] || fail "the report in outbox is not root's (BOS-2890)"
   [[ $(stat -c %a "$RO/deployer/outbox/host.json") == 644 ]] || fail "the report is not mode 644 (BOS-2890)"
   # shellcheck disable=SC2144 # the glob has no match when the run is clean, which is what this checks
-  [[ ! -e $RO/deployer/state/report.* ]] || fail "root left its copy of the reporter behind (BOS-2890)"
+  [[ ! -e $RO/deployer/state/report.* && ! -e $RO/deployer/.report-run.* ]] || fail "root left its copy of the reporter behind (BOS-2890)"
   [[ $(stat -c %a "$RO/deployer/state") == "$state_mode" ]] || fail "the state folder's mode changed during the report (BOS-2890)"
   # A root-owned 600 host.conf (docs/09), which the reporter run as the owner cannot read, must not stop the report.
   printf 'REPO=%s\nSOAK_SECONDS=120\n' "$RO/src" >"$RO/deployer/host.conf"; chmod 600 "$RO/deployer/host.conf"
