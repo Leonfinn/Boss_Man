@@ -54,6 +54,8 @@ export const HELPER_CFG = {
 export class FakeDaemon {
   containers = new Map<string, Fc>();
   images = new Set<string>();
+  /** Image pulls whose reference contains one of these answer "manifest unknown" (BOS-2935: the add-ons image cannot be pulled). */
+  pullFails: string[] = [];
   calls: Call[] = [];
   signals: string[] = [];
   nextId = 1;
@@ -249,6 +251,8 @@ export class FakeDaemon {
     }
     if (method === "GET" && /^\/exec\/[0-9a-f]{64}\/json$/.test(path)) return j(200, { ExitCode: this.execExit });
     if (method === "POST" && path.startsWith("/images/create")) {
+      const want = decodeURIComponent(path.split("fromImage=")[1]!);
+      if (this.pullFails.some((f) => want.includes(f))) return j(404, { message: "manifest unknown" });
       this.images.add(decodeURIComponent(path.split("fromImage=")[1]!));
       return { status: 200, body: Buffer.from("{}\n") };
     }

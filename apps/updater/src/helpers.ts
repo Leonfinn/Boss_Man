@@ -14,7 +14,7 @@ import { UpdaterError, type Config } from "./config.js";
 import type { ContainerInfo, Docker } from "./docker.js";
 import type { MoveDeps } from "./move.js";
 import { imageRef } from "./pull.js";
-import type { Release } from "./schema.js";
+import { ADDONS_IMAGE, type Release } from "./schema.js";
 import { guardCheckSpec, LABEL_HELPER, launcherSpec, RELEASE_FILE_NAME, type HelperRelease } from "./spec.js";
 import { bareName, isSwap, realClock, type SwapDeps } from "./swap.js";
 
@@ -70,20 +70,25 @@ export function readReleaseCurrent(cfg: Config): ReleaseCurrent | null {
 }
 
 /** Atomic: a temp file in the same folder, then a rename, so the launcher never reads half a file. */
-export function writeReleaseCurrent(cfg: Config, release: Release, now: () => string = () => new Date().toISOString()): void {
-  const runner = release.images["boss-man-runner"];
+export function writeReleaseCurrent(cfg: Config, release: Release, now: () => string = () => new Date().toISOString(), addons = false): void {
+  const name = runnerNameOf(release, addons);
+  const runner = release.images[name];
   const guard = release.images["boss-man-netguard"];
   if (!runner || !guard) throw new UpdaterError("incomplete_release", "The release does not list the runner and guard images.");
   mkdirSync(cfg.stateDir, { recursive: true });
   const file = releasePath(cfg);
-  const body: ReleaseCurrent = { version: release.version, runner: imageRef(cfg.registry, "boss-man-runner", runner.digest), netguard: imageRef(cfg.registry, "boss-man-netguard", guard.digest), at: now() };
+  const body: ReleaseCurrent = { version: release.version, runner: imageRef(cfg.registry, name, runner.digest), netguard: imageRef(cfg.registry, "boss-man-netguard", guard.digest), at: now() };
   writeFileSync(`${file}.tmp`, JSON.stringify(body, null, 2), { mode: 0o644 });
   renameSync(`${file}.tmp`, file);
 }
 
-export const helperRelease = (release: Release): HelperRelease => {
+/** BOS-2935: the runner image the launcher is given: the add-ons one only when asked for AND this release lists it, else the plain runner. */
+export const runnerNameOf = (release: Release, addons: boolean) => (addons && release.images[ADDONS_IMAGE] ? ADDONS_IMAGE : "boss-man-runner");
+
+export const helperRelease = (release: Release, addons = false): HelperRelease => {
   const d = (n: string) => release.images[n]!.digest;
-  return { version: release.version, launcher: d("boss-man-launcher"), runner: d("boss-man-runner"), netguard: d("boss-man-netguard") };
+  const runnerName = runnerNameOf(release, addons);
+  return { version: release.version, launcher: d("boss-man-launcher"), runner: d(runnerName), netguard: d("boss-man-netguard"), runnerName };
 };
 
 /** Runs the new guard image once: it must start and print its ruleset. */
@@ -178,9 +183,12 @@ export async function recreateLauncher(d: SwapDeps, r: HelperRelease): Promise<"
 /** Removes the previous release's runner and guard images (and launcher image) that no container uses: Docker refuses the others. */
 export async function removeOldImages(d: SwapDeps, previous: { launcher: string | null; runner: string | null; netguard: string | null }, keep: HelperRelease): Promise<string[]> {
   const removed: string[] = [];
+  // The previous runner may have been either runner image (BOS-2935): only its digest is recorded, so both names are tried; Docker
+  // refuses a name/digest pair it doesn't hold, and one a container uses.
   const pairs: [string, string | null, string][] = [
     ["boss-man-launcher", previous.launcher, keep.launcher],
     ["boss-man-runner", previous.runner, keep.runner],
+    [ADDONS_IMAGE, previous.runner, keep.runner],
     ["boss-man-netguard", previous.netguard, keep.netguard],
   ];
   for (const [n, digest, kept] of pairs) {
@@ -223,7 +231,8 @@ const moving = new WeakSet<object>();
 
 async function moveHelpersOnce(d: SwapDeps, release: Release): Promise<"moved" | "pending" | "skipped"> {
   const { state, docker } = d;
-  const r = helperRelease(release);
+  const addons = state.get().runnerImage === "addons";
+  const r = helperRelease(release, addons);
   const before = readReleaseCurrent(d.cfg);
   const old = (await findLaunchers(docker)).current;
   const previous = previousOf(old, before);
@@ -235,7 +244,7 @@ async function moveHelpersOnce(d: SwapDeps, release: Release): Promise<"moved" |
     // The guard is checked first: release-current names the guard every later runner start uses, so a guard that failed its check
     // must never be written there (guards fail closed, those runners would be removed).
     await checkGuard(d, r);
-    writeReleaseCurrent(d.cfg, release);
+    writeReleaseCurrent(d.cfg, release, undefined, addons);
     if (!(await waitLauncherIdle(d))) return pending("A run was starting for ten minutes, so the launcher was not replaced yet. It is tried again by itself; runners made now already use the new release.");
     const out = await recreateLauncher(d, r);
     if (out === "failed") return pending("The new launcher did not become healthy, so the previous launcher was started again. It is tried again by itself.");

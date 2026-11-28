@@ -22,13 +22,26 @@ function gateWaitsOn(wf: Workflow): boolean {
   return branches.some((b) => b === "bossman-ci/**" || b === "**" || b === "*");
 }
 
+/**
+ * A job's limit in minutes. A plain number is itself. A `${{ ... }}` expression (publish.yml picks 60 for a Release call
+ * and 20 otherwise) counts as the largest whole number written in it, so a limit that can be long is still held to the
+ * ceiling. Anything else, or a decimal, gives NaN and fails the checks below.
+ */
+function limitOf(job: Job): number {
+  const t = job["timeout-minutes"];
+  if (typeof t === "number") return t;
+  if (typeof t !== "string" || !/^\$\{\{[^}]*\}\}$/.test(t.trim()) || /\d\.\d/.test(t)) return NaN;
+  const nums = (t.match(/\b\d+\b/g) ?? []).map(Number);
+  return nums.length ? Math.max(...nums) : NaN;
+}
+
 /** The longest sum of time limits along any `needs` chain ending at `name`. */
 function chainMinutes(jobs: Record<string, Job>, name: string, seen = new Set<string>()): number {
   if (seen.has(name)) throw new Error(`needs cycle at ${name}`);
   const job = jobs[name]!;
   const needs = job.needs === undefined ? [] : Array.isArray(job.needs) ? job.needs : [job.needs];
   const before = Math.max(0, ...needs.map((n) => chainMinutes(jobs, n, new Set([...seen, name]))));
-  return before + Number(job["timeout-minutes"]);
+  return before + limitOf(job);
 }
 
 describe("GitHub workflow time limits (BOS-2097)", () => {
@@ -41,8 +54,12 @@ describe("GitHub workflow time limits (BOS-2097)", () => {
     const missing: string[] = [];
     for (const f of files) {
       for (const [name, job] of Object.entries(load(f).jobs ?? {})) {
+        // A job that calls a reusable workflow (`uses:`) cannot carry timeout-minutes; the called file's own jobs do,
+        // and this test checks that file too.
+        if (typeof (job as { uses?: unknown }).uses === "string") continue;
         const t = job["timeout-minutes"];
-        if (typeof t !== "number" || !Number.isInteger(t) || t <= 0) missing.push(`${f}: job ${name} (timeout-minutes: ${String(t)})`);
+        const n = limitOf(job);
+        if (!Number.isInteger(n) || n <= 0) missing.push(`${f}: job ${name} (timeout-minutes: ${String(t)})`);
       }
     }
     expect(missing, "add timeout-minutes: about 1.5x the job's longest green run (see the comment above jobs: in ci.yml)").toEqual([]);
@@ -55,7 +72,7 @@ describe("GitHub workflow time limits (BOS-2097)", () => {
       if (!gateWaitsOn(wf)) continue;
       const jobs = wf.jobs ?? {};
       for (const name of Object.keys(jobs)) {
-        const own = Number(jobs[name]!["timeout-minutes"]);
+        const own = limitOf(jobs[name]!);
         if (!(own < ceilingMin)) over.push(`${f}: job ${name} has ${own} min, the gate waits ${ceilingMin}`);
         const chain = chainMinutes(jobs, name);
         if (!(chain < ceilingMin)) over.push(`${f}: the needs chain ending at ${name} adds up to ${chain} min, the gate waits ${ceilingMin}`);

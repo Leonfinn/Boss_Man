@@ -206,6 +206,23 @@ Runners keep their company data (it is in volumes); the new launcher picks them 
 
 Back up `config` (the master key) and `db-secret` (the database password) after the first install, and keep the copies somewhere other than this machine. They are small. Keep them together with the database volume's backup: if you lose only `db-secret`, `setup` would make a new password, which the existing database refuses, and the server could not start. If that happens, restore `db-secret` from your backup. Without a backup the database password cannot be recovered, and the database volume would have to be recreated, which loses its data.
 
+### Runner add-ons: the browser tools (optional)
+
+The browser add-ons (agent-browser and WebKit, see [docs/12-runner-add-ons.md](12-runner-add-ons.md)) need no source checkout and no command on the machine. Each release also publishes a second runner image, `boss-man-runner-addons`, with both add-ons built in. It is much bigger than the plain runner, so it is downloaded only when you ask for it. *Confirmed on: nothing yet. Not yet confirmed on a real image install on any host kind, including arm64.*
+
+1. Open Settings → Server and runner → Runner → Add-ons and tick an add-on. The choice is all or nothing: ticking one ticks both, because there is one image with both in it. Clearing them goes back to the plain runner.
+2. Press Save add-ons. Nothing is downloaded yet.
+3. Install the next release as usual (Settings → Server and runner → Updates → Install). The updater downloads the add-ons image together with the rest, checks it by its digest from the signed release file, and gives it to the launcher. Runners that are working keep running; each one moves to the new image when it next restarts, as with any runner update.
+
+What to expect later:
+
+- **Every later release keeps it.** The choice is stored by the server and sent with each Install, so restarts and updates need no repeat.
+- **If a release has no add-ons image, or it cannot be downloaded,** the update still goes ahead on the plain runner and the update report says so in plain words. Nothing is lost; the next release that has the image picks it up by itself.
+- **Turning it off** (clear the ticks, Save, install the next release) goes back to the plain runner and the old add-ons image is removed once no container uses it.
+- **The tick boxes take effect at the next installed release, not at once.** The Build and update runners button does not apply here (there is no source to build from).
+
+Boss Man builds this image only for a release (not for every change), on both amd64 and arm64, and signs it like the others, with an SBOM and provenance. If its build fails, the release goes out without it.
+
 ### Daily database backup, copy-off and restore (BOS-2817)
 
 Compose runs a small `backup` service (the database's own image). Every 15 minutes it checks the newest `daily-*.sql.gz` file in the `backups` volume and, when that is over 24 hours old, makes a new one. It keeps the newest 14 (`BOSSMAN_BACKUP_KEEP` in `images.env` changes that), writes the time to Settings → Server, and so the "backup overdue" card closes by itself once the first backup exists (within about 15 minutes of the first start). The updater's own pre-update dumps (`bossman-*.sql.gz`, the last 3) live in the same volume and are never deleted by it. The files stay on this machine, so a disk that fails takes them too: copy them off.
@@ -269,10 +286,6 @@ Pushes to your phone through your own ntfy server come as one more release file,
 ### Penpot and the public portal (optional add-ons)
 
 Penpot (a design tool) comes as the release file `penpot.yml`, and the feedback portal on a public address through a Cloudflare tunnel as `docker-compose.cloudflared.images.yml`. Each is its own Compose project (`boss-man-penpot`, `boss-man-portal`), off until you start it, and untouched by updates and "Start again from nothing". Steps to start, update, stop and back up: [docs/15, "Image install"](15-penpot.md) and [docs/33, "Image install"](33-public-portal-cloudflare.md). Not yet confirmed on a real host (28 Nov 2026).
-
-### Runner add-ons (browsers for agents)
-
-The runner add-ons (`agent-browser`, `webkit`; [docs/12](12-runner-add-ons.md)) are tools built into the runner image when it is built from the source code. An image install pulls one ready-made runner image without them, and Boss Man cannot build one for you here, so the add-ons are **not available on an image install yet**. If you need them, install from the source code instead ([docs/00](00-first-time-install.md)).
 
 ### Settings
 

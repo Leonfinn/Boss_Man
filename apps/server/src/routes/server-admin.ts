@@ -196,9 +196,15 @@ export function serverAdminRoutes(
 
   // BOS-1583: the runner add-on tick boxes. GET says what the owner saved and what the last build held; PUT saves the
   // ticked ids for the next "Build and update runners" (the host script reads the file; nothing is rebuilt now).
-  owner.get("/api/self-deploy/runner-addons", async () => selfDeploy.runnerAddons());
+  // BOS-2935: an image install has no deployer folder; there the choice is kept by the release watch and sent to the updater with
+  // each install, which fetches the runner image with the add-ons (docs/35).
+  owner.get("/api/self-deploy/runner-addons", async () => {
+    const r = await selfDeploy.runnerAddons();
+    return !r.enabled && releaseWatch.active ? releaseWatch.runnerAddonsChoice() : r;
+  });
   owner.put("/api/self-deploy/runner-addons", async (req, reply) => {
     const body = z.object({ ids: z.array(z.string().max(40)).max(50) }).parse(req.body);
+    if (!(await selfDeploy.runnerAddons()).enabled && releaseWatch.active) return releaseWatch.setRunnerAddons(body.ids.filter((id) => RUNNER_ADDONS.some((a) => a.id === id)));
     const r = await selfDeploy.setRunnerAddons(body.ids, RUNNER_ADDONS.map((a) => a.id));
     return "error" in r ? reply.code(409).send({ error: "cannot_save_addons", message: r.error }) : r;
   });
