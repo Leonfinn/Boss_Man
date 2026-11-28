@@ -61,9 +61,6 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
   return {
     async request(input: { companyId: string; agentId: string; ticketId: string; scope?: CheckScope; ciNotApplicable?: string }): Promise<string> {
       const scope = input.scope ?? "quick";
-      if ((await queue.mode()) !== "server") {
-        throw new CheckRequestError("The check queue is not switched on yet, so run scripts/check-quick.sh yourself, from the repo root, as before.");
-      }
       const [t] = await db.select().from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
       if (!t) throw new CheckRequestError("No such ticket.");
       if (t.assigneeAgentId !== input.agentId) throw new CheckRequestError("Only the ticket's assignee can ask for a check.");
@@ -119,14 +116,14 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
 
     /**
      * BOS-1906: an agent hands a ticket in to review. With no passing quick check on its head, the check is queued here and the
-     * ticket is to wait in review as "Being checked" (held: true; `where` says its place). A same-code pass, a queue that is off,
+     * ticket is to wait in review as "Being checked" (held: true; `where` says its place). A same-code pass
      * or anything that can't be read leaves held false, so the move to review opens the reviews as it always did. The job carries no
      * requestedBy: a pass opens the review slots (no agent run in between); a failure wakes the agent from the hold sweep.
      */
     async holdForReview(input: { companyId: string; agentId: string | null; ticketId: string }): Promise<{ held: false } | { held: true; where: string }> {
       const no = { held: false } as const;
       try {
-        if (!input.agentId || (await queue.mode()) !== "server") return no;
+        if (!input.agentId) return no;
         const [t] = await db.select().from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
         if (!t || t.assigneeAgentId !== input.agentId || t.noCode || t.systemState !== "in_progress") return no;
         const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, input.companyId));
@@ -161,8 +158,6 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
 
     /** BOS-1664: the move to review is refused while GitHub's CI jobs for a CI or image change haven't passed (or been marked not applicable). */
     async reviewRefusal(companyId: string, ticketId: string, mover?: string | null): Promise<string | null> {
-      // With the queue off, request_check refuses, so a hold on it could never be lifted: no hold.
-      if ((await queue.mode()) !== "server") return null;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
       if (!runner) return null;
       const head = new Map<string, Promise<Pick<WorkspaceDiff, "head" | "files">>>();

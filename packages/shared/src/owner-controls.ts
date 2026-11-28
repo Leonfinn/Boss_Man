@@ -396,8 +396,8 @@ export const OWNER_FIELDS = {
     "Hold new starts while this many merges are waiting (leave empty for off)",
     "Hold new starts while this many quick checks are queued (leave empty for off)",
     "Hold new starts when this many need you (leave empty for off)",
-    // Settings → Checks: who runs the quick check, and how many at once (BOS-798).
-    "Each agent runs its own", "Boss Man runs them", "Checks at once (1 to",
+    // Settings → Checks: how many checks run at once (BOS-798; the choice of who runs them went with BOS-1503).
+    "Checks at once (1 to",
     // Settings → Checks: hold each merge until GitHub CI passes on it (BOS-1070).
     "Wait for GitHub CI before merging",
     // Settings → Checks: the merge train switch (BOS-1366).

@@ -45,8 +45,8 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
   const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, refuseIfHeld, turnWaits, pushing } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks, checkMerged, ci } = a;
-  const { publishAndWait, ciVerdict, alongsideCi, legacyChecks, ciCovered, stopWhy } = c;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks, ci } = a;
+  const { publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
   const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase) : null;
   // The runner does one git job per repo at a time, so a merge can queue behind other agents' fetches and
@@ -418,9 +418,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     }
     return { status: "main_moved" };
   };
-  // Legacy mode with CI gating (BOS-1070): the same split merge, with the branch's own checks beside the CI wait. Legacy
-  // checks test the branch, not the merge, so a rebuilt merge (main moved) doesn't run them again.
-  const legacyCiMerge = async (): Promise<MergeResult | Early | { status: "left_review" } | { status: "handed_over" }> => {
+  // CI gating (BOS-1070) on a merge the check queue doesn't take (the project names no checks): the same split merge, with
+  // the branch's own checks (none, today) beside the CI wait. They test the branch, not the merge, so a rebuilt merge (main
+  // moved) doesn't run them again.
+  const unqueuedCiMerge = async (): Promise<MergeResult | Early | { status: "left_review" } | { status: "handed_over" }> => {
     for (let round = 0; roundsLeft(round); round++) {
       const w = await beforeRebuild(round);
       if (w) return w;
@@ -428,7 +429,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       if (prep.status !== "prepared") return prep;
       const r = await alongsideCi(prep, async (stop): Promise<Early | null> => {
         if (round > 0) return null;
-        const own = await legacyChecks(stop);
+        const own = await unqueuedChecks(stop);
         return own ? { status: "early", result: own } : null;
       });
       if (r) return r;
@@ -439,28 +440,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     }
     return { status: "main_moved" };
   };
-  // "Check merged result" without the queue: the runner checks inside one merge call, so CI goes first, then the merge
-  // may push only the tree CI passed (expectTree). One after the other here; the parallel case is the server queue.
-  const ciThenChecked = async (): Promise<MergeResult | Early> => {
-    const prep = await prepare();
-    if (prep.status !== "prepared") return prep;
-    const v = await ciVerdict(await publishAndWait(prep, { stopped: false }), prep);
-    if (v) return { status: "early", result: v };
-    return plainOrChecked(prep.tree);
-  };
-  function plainOrChecked(expectTree?: string) {
-    return whileActive(() =>
-      (checkMerged
-        ? (w: () => Promise<MergeResult>) =>
-            timedCheck(checks.map(named).join(" && "), "merged", (x) => gate.run(checkPrio, false, x), (r) => (r.status === "merged" ? true : r.status === "check_failed" ? checkVerdict(r.result) : null), w)
-        : (w: () => Promise<MergeResult>) => w())(() => whilePushing(() => askMerge(
-        (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: gateMergeMessage(t.title, ticketId), ...(checkMerged ? { checks } : {}), ...(expectTree ? { expectTree } : {}) }),
-        // The runner may check up to three merged results, one after another.
-        checkMerged ? MERGE_WAIT_MS + 3 * checks.length * VERIFY_ASK_TIMEOUT_MS : MERGE_WAIT_MS,
-        // BOS-2479: one call that checks (when asked) and pushes. It starts only once the gate gave it a check slot, which
-        // an update hold doesn't, so it is runner work under way, never a wait the hold itself causes.
-      ))),
-    );
+  // A merge with no checks of its own (the project names none): the runner merges and pushes in one call. BOS-1503 removed
+  // the "check merged result" variant (the runner checking inside this call): with the server queue always on, a merge
+  // that has checks goes through serverMerge or the train.
+  function plainMerge() {
+    return whileActive(() => whilePushing(() => askMerge(
+      (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: gateMergeMessage(t.title, ticketId) }),
+      MERGE_WAIT_MS,
+    )));
   }
   /**
    * Merge train (BOS-1366, DR-059): seated in line order with up to one member per check slot, prepared on main plus the
@@ -865,10 +852,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     ? await whileActive(trainMode ? trainMerge : () => withTurn(serverMerge()))
     : pr
     ? await whileActive(() => askMerge<PushResult>((requestId) => ({ type: "workspace.push", requestId, projectId: t.projectId, ticketId, target: defaultBranch }), MERGE_WAIT_MS))
-    : ci && checkMerged
-    ? await whileActive(ciThenChecked)
     : ci
-    ? await whileActive(() => withTurn(legacyCiMerge()))
-    : await plainOrChecked();
+    ? await whileActive(() => withTurn(unqueuedCiMerge()))
+    : await plainMerge();
   return { m1, pr };
 }

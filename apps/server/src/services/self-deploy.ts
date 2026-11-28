@@ -13,7 +13,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { priorityGroup } from "./priority-group.js";
-import { AnswerError, APPROVE_HAND_APPLY, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
+import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { currentHold, endHold, FAILED_UPDATE_REASON, heldFor, holdCardLead, holdMinutes, holdStamp, linkNewDiagnosis, markWoken, openHold, pickupOf, pickupWords, PICKUP_CHASE_MS, timeOutHolds, type HoldSubject, type OwnerHold } from "./owner-holds.js";
 import { leaveClosedNotice, liveNotice, newerNotice, replacedNotice, NOTICE_MS, type ClosedNotice } from "./closed-notice.js";
@@ -884,9 +884,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (migrations) risks.push(`${migrations} database migration${migrations === 1 ? "" : "s"} ${migrations === 1 ? "is" : "are"} included. Boss Man backs the database up first.`);
     for (const s of ownerChanged) risks.push(`This update changes the ${SERVICE_WORDS[s]}'s settings. Applying the update does not restart it; a separate card follows${s === "db" ? ", with a backup first" : ""}.`);
     if (hostDeployerChanged) risks.push("It changes host-deployer.sh, the script that runs deploys on your server. The hand steps include copying it into place.");
-    if (launcherChanged) risks.push("It changes the launcher. The hand steps include rebuilding it.");
+    // BOS-2887: the runner update rebuilds the launcher too (scripts/update-runner.sh, BOS-335), and launcher code is
+    // runner code (RUNNER_PATHS), so the combined answer below covers it: the hand step is never the only way.
+    if (launcherChanged) risks.push(`It changes the launcher. The hand steps include rebuilding it.${infra && a?.runnerChanged ? ` The runner update rebuilds it too, so with "${APPROVE_HAND_APPLY_AND_RUNNERS}" you can skip that step.` : ""}`);
     // BOS-835: the merge gate runs in the runner, so it keeps the old code until the runners are rebuilt.
-    if (a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial.`);
+    if (a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial.${infra ? ` Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.` : ""}`);
     const infraCount = a?.infraPaths.length ?? 0;
     // What a hand-apply touches, in plain words (BOS-218): the deployer script, the server itself, or both.
     const handPaths = new Set([...(a?.infraPaths ?? []), ...(hostDeployerChanged ? ["scripts/host-deployer.sh"] : [])]);
@@ -956,7 +958,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
           : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
-    const options = infra ? [APPROVE_HAND_APPLY, NOT_NOW] : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : a?.runnerChanged ? [DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW] : [DEPLOY, NOT_NOW];
+    // BOS-2887: a hand card that changes the runner offers the same "then the runners" answer as the one-click card.
+    const options = infra ? (a?.runnerChanged ? [APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, NOT_NOW] : [APPROVE_HAND_APPLY, NOT_NOW]) : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : a?.runnerChanged ? [DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW] : [DEPLOY, NOT_NOW];
     // BOS-2783: a server card raised while the last by-hand update's steps are still to do names them (the remaining
     // card is also in its "do first" list, through doAfter above), so a newer card never drops them. Before the staging
     // line, which stagingTick rewrites at the end of the question.
@@ -1078,7 +1081,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   const RUNNER_DUE = "self_deploy_runner_due";
   const LAST_SERVER = "self_deploy_last_server";
   /** `offer`: the runner needs updating once the window is over; without it the hold only blocks (a row from before BOS-401 is an offer). */
-  type RunnerDue = { commit: string; fromCommit: string; after: string; offer?: boolean; /** BOS-2616: the retry of a runner update that failed, kept while its hold is diagnosed. The host just tried to build from `commit`, and it builds only from what the server runs, so the last server deploy's record (stale after a hand-apply) doesn't decide whether it is still for the live version. */ retry?: boolean; /** The newest commit that carried a runner change (BOS-764): the offer is dropped when the live runner image already has it. */ needs?: string; /** BOS-1086: when the owner pressed Build and update runners (or the combined deploy button) and it was queued: the update then starts by itself, with no card, once nothing blocks it. */ pressed?: string; /** The `offer` the hold had before the press, restored if the owner cancels the queued update. */ priorOffer?: boolean };
+  type RunnerDue = { commit: string; fromCommit: string; after: string; offer?: boolean; /** BOS-2616: the retry of a runner update that failed, kept while its hold is diagnosed. The host just tried to build from `commit`, and it builds only from what the server runs, so the last server deploy's record (stale after a hand-apply) doesn't decide whether it is still for the live version. */ retry?: boolean; /** The newest commit that carried a runner change (BOS-764): the offer is dropped when the live runner image already has it. */ needs?: string; /** BOS-1086: when the owner pressed Build and update runners (or the combined deploy button) and it was queued: the update then starts by itself, with no card, once nothing blocks it. */ pressed?: string; /** The `offer` the hold had before the press, restored if the owner cancels the queued update. */ priorOffer?: boolean; /** BOS-2887: queued by a hand-applied update's combined approval. A hand-apply never writes the deployer's status, so the last deploy record names an older version: the host's deployed commit decides whether it is still for what runs. */ hand?: boolean };
   /** BOS-1086: the one server deploy approved while a runner update was queued or under way; sent once the runner update is with the host. */
   const HELD_SERVER = "self_deploy_held_server";
   type HeldServer = { id: string; commit: string; since: string };
@@ -1338,7 +1341,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // runner card, so this path can't leave a stale one beside the new one. Only a deploy that ended well speaks for
     // the live version: a refused or failed one (or none at all) says nothing about it, and the host's `deployed`
     // commit decides, so the card can't be dropped for a running state the status file never wrote.
-    const live = last?.result === "deployed" ? last.to : a?.deployed;
+    // BOS-2887: a press queued by a hand-applied update is judged by what the host runs (see RunnerDue.hand).
+    const live = due.hand ? a?.deployed : last?.result === "deployed" ? last.to : a?.deployed;
     // BOS-2701: nothing says what runs (no deploy record, and available.json is gone until the host's next tick): wait
     // for that report rather than drop the press as "no longer on that version".
     if (!live && !due.retry) return;
@@ -1699,12 +1703,44 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
 
   /**
+   * BOS-2887: a hand to-do approved with APPROVE_HAND_APPLY_AND_RUNNERS queues the runner update once the host runs its
+   * commit, the same queued press the combined deploy button leaves when its deploy lands (finished()): it starts by
+   * itself once the trial is over and nothing blocks it (releaseRunnerDue), and update-runner.sh drains the runners and
+   * rebuilds the launcher. Once per to-do (runnersQueued), so a press the owner cancels is never put back.
+   */
+  async function queueHandRunners(a: Available, live: string) {
+    const todos = await db
+      .select({ id: decisions.id, context: decisions.context })
+      .from(decisions)
+      // Answered too: the owner may press "Done, it's applied" before the host reports the new commit.
+      .where(and(inArray(decisions.status, ["open", "answered"]), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`, sql`${decisions.context}->>'thenRunners' = 'true'`, sql`${decisions.context}->>'runnersQueued' is null`));
+    for (const t of todos) {
+      const c = t.context as TodoCtx;
+      const caughtUp = c.fromCommit ? live !== c.fromCommit : c.commit === live;
+      if (!caughtUp || c.runnersQueued) continue;
+      const old = await getSetting<RunnerDue>(RUNNER_DUE);
+      if (!old?.pressed) {
+        // A hand-apply writes no deploy status, so there is no window of its own: the trial runs from the pass that first
+        // sees the host on the applied commit (a standby already stopped ends it early, trialState). An automatic
+        // deploy's window for the same commit is kept.
+        const after = old && old.commit === live ? old.after : new Date(Date.now() + trialMs(a)).toISOString();
+        await putSetting(RUNNER_DUE, { commit: live, fromCommit: c.fromCommit ?? live, after, offer: true, needs: old?.needs ?? live, pressed: new Date().toISOString(), priorOffer: old?.offer ?? false, hand: true } satisfies RunnerDue);
+        await putSetting(QUEUE_CANCELLED, null);
+        deps.log?.(`self-deploy: the by-hand update to ${short(live)} is applied; the runner update the owner approved with it is queued`);
+      }
+      await db.update(decisions).set({ context: sql`${decisions.context} || '{"runnersQueued": true}'::jsonb` }).where(eq(decisions.id, t.id));
+    }
+  }
+
+  /**
    * BOS-2783: raises, trims or closes the one remaining-steps card. Hand cards the host has reached hand over the steps
    * they needed; each pass drops the steps the host now confirms, and the card closes once none is left. Returns the
    * steps still to do and the evidence, so a closing hand card's notice can say the same.
    */
   async function syncHandLeft(a: Available | null): Promise<{ left: HandLeft; e: HandEvidence } | null> {
     if (!a?.deployed) return null;
+    // First, so a runner update queued here covers the runner step below (runnerCovered) instead of listing it.
+    await queueHandRunners(a, a.deployed);
     const [open] = await db.select({ id: decisions.id, question: decisions.question, options: decisions.options, context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open")));
     const reached = await reachedHandCards(a);
     if (!open && !reached.length) return null;

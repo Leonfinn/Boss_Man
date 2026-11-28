@@ -30,7 +30,13 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
-  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
+  built.runners.connect(reg.runnerId, (c) => {
+    sent.push(c);
+    // BOS-1503: a move to review always asks the runner for the branch's diff now; refuse it at once instead of waiting 60 s.
+    const requestId = (c as { requestId?: string }).requestId;
+    if (requestId !== undefined && c.type !== "permission.decide") queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error: "no reply in this test" }));
+    return true;
+  });
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
   const starts = () => sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start");

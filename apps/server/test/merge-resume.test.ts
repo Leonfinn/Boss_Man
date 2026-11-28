@@ -72,8 +72,7 @@ describe("a server that takes charge keeps live merge checks and caps the restar
     const c = await setup({ resumeRestartsAtOnce: 1 });
     c.connect();
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
-    await c.db.insert(settings).values({ key: "check_queue_mode", value: "server" });
-    const tickets3 = [await c.approved(10 * MIN), await c.approved(9 * MIN), await c.approved(8 * MIN)];
+    const tickets3= [await c.approved(10 * MIN), await c.approved(9 * MIN), await c.approved(8 * MIN)];
     const jobs = [];
     for (const [i, t] of tickets3.entries()) {
       const [j] = await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: String(i + 1).repeat(40), tree: String(i + 4).repeat(40), command: "pnpm test", state: i === 0 ? "queued" : "running", startedAt: i === 0 ? null : new Date() }).returning();
@@ -97,7 +96,6 @@ describe("a server that takes charge keeps live merge checks and caps the restar
     const c = await setup();
     c.connect();
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
-    await c.db.insert(settings).values({ key: "check_queue_mode", value: "server" });
     const t = await c.approved(10 * MIN);
     const [job] = await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: "1".repeat(40), tree: "2".repeat(40), command: "pnpm test", state: "passed", exitCode: 0, endedAt: new Date() }).returning();
     // The job is passed, so it is not "alive": it restarts normally and reuses the passed job when prepare gives its tree.

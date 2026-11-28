@@ -211,7 +211,6 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
 
   /** Start whatever the free slots allow. Safe to call any time: a job is never claimed twice. */
   async function pump(): Promise<void> {
-    if ((await queue.mode()) !== "server") return;
     // The runner is about to be swapped: a job started now would be killed by it, so the runner takes nothing new.
     // BOS-2108: a check worker follows the drain's row in WAIT_RULES, which does not block "quick-check-worker". The swap
     // does not touch the worker's container, and the drain does not wait for worker jobs (runner-busy counts runner jobs
