@@ -12,6 +12,7 @@ echo "docker $*" >>"$FAKE_LOG"
 case "$*" in
   "run --rm"*) exit "${CANARY_RC:-0}" ;;
   "builder prune"*) echo "Total: 1GB"; exit "${PRUNE_RC:-0}" ;;
+  "image prune"*) echo "Total reclaimed space: 1GB"; exit "${IMAGE_PRUNE_RC:-0}" ;;
   "image inspect --format"*) echo sha256:oldguard ;;
   "image inspect boss-man-runner:current") [[ ${HAVE_CURRENT:-1} == 1 ]] || exit 1 ;;
   "ps -q"*) [[ ${HAVE_LAUNCHER:-1} == 1 ]] && echo launcher-1 || true ;;
@@ -19,7 +20,7 @@ esac
 FAKE
 chmod +x "$T/bin/docker"
 cp "$here/update-runner.sh" "$T/repo/"
-mkdir -p "$T/repo/scripts"; cp "$here/prune-build-cache.sh" "$T/repo/scripts/"
+mkdir -p "$T/repo/scripts"; cp "$here/prune-build-cache.sh" "$here/prune-images.sh" "$T/repo/scripts/"
 export PATH="$T/bin:$PATH" FAKE_LOG="$T/docker.log" BOSSMAN_DEPLOYER="$T/deployer" COMPOSE_PROFILES=launcher
 cd "$T/repo"
 run() { : >"$FAKE_LOG"; rm -f "$T/deployer/inbox/drain.json" "$T/deployer/inbox/drain-cancel.json"; ./update-runner.sh "$@" >"$T/out" 2>&1; }
@@ -45,6 +46,19 @@ PRUNE_RC=1 run || fail "a failing build cache prune failed the update"
 logged "docker builder prune" || fail "the failing prune was not tried"
 logged "docker tag boss-man-runner:candidate boss-man-runner:current" || fail "image not promoted after a failing prune"
 logged "docker compose build launcher" || fail "launcher not rebuilt after a failing prune"
+# BOS-2925: old untagged images are pruned once, after :current and :previous are tagged (so both are tagged, never
+# dangling), and never with --all, so neither can be removed.
+[[ $(grep -c "docker image prune --force --filter until=72h" "$FAKE_LOG") == 1 ]] || fail "didn't prune images once"
+! grep -Eq "image prune.* (-a|--all)( |$)" "$FAKE_LOG" || fail "the image prune removes tagged images"
+t1=$(grep -n "docker tag boss-man-runner:candidate boss-man-runner:current" "$FAKE_LOG" | head -1 | cut -d: -f1); ip=$(grep -n "docker image prune" "$FAKE_LOG" | head -1 | cut -d: -f1)
+((t1 < ip)) || fail "the image prune ran before the new image was tagged current ($t1, $ip)"
+# A failed canary keeps the old image and prunes no images (the update did not finish).
+CANARY_RC=1 run || true
+logged "docker image prune" && fail "pruned images after a failed canary (BOS-2925)"
+# An image prune that fails changes nothing about the result.
+IMAGE_PRUNE_RC=1 run || fail "a failing image prune failed the update"
+logged "docker image prune" || fail "the failing image prune was not tried"
+logged "docker compose build launcher" || fail "launcher not rebuilt after a failing image prune"
 run
 [[ -s $T/deployer/inbox/drain.json ]] || fail "no drain request written"
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "$T/deployer/inbox/drain.json" || fail "drain.json is not JSON"

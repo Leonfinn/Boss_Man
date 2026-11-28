@@ -34,6 +34,7 @@ cat >"$T/w/scripts/update-runner.sh" <<'STUB'
 echo "update-runner.sh $*" >>"$STUB_LOG"
 exit "${STUB_RC:-0}"
 STUB
+cp "$(dirname "$0")/prune-images.sh" "$T/w/scripts/" # the real one: BOS-2925 checks the swap calls it once it has finished
 cp "$(dirname "$0")/prune-build-cache.sh" "$T/w/scripts/" # the real one: BOS-2924 checks the blue/green swap calls it
 chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
@@ -748,6 +749,7 @@ W="$T/world"; DL="$T/docker.log"
 cat >"$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 # A tiny pretend Docker: a world of two colours, a proxy, and files for their state.
+if [[ $1 == image && $2 == prune ]]; then echo "image $*" >>"$DL"; echo "Total reclaimed space: 1GB"; exit "${FAKE_IMAGE_PRUNE_RC:-0}"; fi # BOS-2925
 if [[ $1 == image ]]; then # image inspect boss-man-server:<colour>
   [[ -z ${FAKE_NO_IMAGE:-} ]]; exit
 fi
@@ -885,6 +887,14 @@ order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h"
 live_is green
 git -C "$T/src" reset -q --hard "$P"
 
+# 14c. BOS-2925: an image prune that fails changes nothing about the swap's result.
+reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
+bgreq "$b1"; FAKE_IMAGE_PRUNE_RC=1 bg
+[[ $(status result) == deployed && $(status to_commit) == "$b1" ]] || fail "a failing image prune changed the swap result: $(cat "$D/outbox/status.json")"
+has "$DL" "image image prune --force --filter until=72h"
+live_is green
+git -C "$T/src" reset -q --hard "$P"
+
 # 15. Happy path: backup, build idle at the commit, migrate, start, smoke, demote, promote, flip, verify.
 reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
 bgreq "$b1"; bg
@@ -896,6 +906,10 @@ hasnt "$DL" "build blue" # only the idle colour is built
 # BOS-2924: the build cache is pruned once, after the build finished and before the migration.
 order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h" "migrate tag=green"
 [[ $(grep -c "builder prune" "$DL") == 1 ]] || fail "expected one build cache prune in a swap"
+# BOS-2925: old untagged images are pruned once, after the hand-over to the new colour, and never with --all.
+order "$DL" "signal USR2 green" "image image prune --force --filter until=72h"
+[[ $(grep -c "image prune" "$DL") == 1 ]] || fail "expected one image prune in a swap"
+! grep -Eq "image prune.* (-a|--all)( |$)" "$DL" || fail "the image prune removes tagged images"
 order "$DL" "daily folder ready" "ensure backup service" # BOS-2221: folder exists before the service starts
 [[ $(stat -c %u "$BOSSMAN_BACKUP_DIR/daily") == "$(stat -c %u "$BOSSMAN_BACKUP_DIR")" ]] || fail "daily folder owner differs from the backup folder"
 ls "$BOSSMAN_BACKUP_DIR"/bossman-*.sql.gz >/dev/null 2>&1 || fail "no backup written"
@@ -1035,6 +1049,7 @@ FAKE_BUILD_CODE_ERR=1 BG_BUILD_RETRY_PAUSE=0 bg
 [[ $(wc -l <"$W/code-attempts") == 1 ]] || fail "code error was retried"
 hasnt "$D/deployer.log" "Trying once more"
 hasnt "$DL" "builder prune" # BOS-2924: no prune after a failed build
+hasnt "$DL" "image prune" # BOS-2925: no image prune after a failed build
 # A proxy that is not running changes nothing.
 reset_world blue "$cur"; rm "$W/running.proxy"; bgreq "$b4"; bg
 has "$D/outbox/status.json" "proxy container is not running"; hasnt "$DL" "pg_dump"

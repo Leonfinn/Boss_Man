@@ -277,6 +277,7 @@ if [[ -n "$NETGUARD_PREV" ]]; then
 fi
 docker tag "$IMAGE:candidate" "$IMAGE:current"
 docker rmi "$IMAGE:candidate" >/dev/null
+bash scripts/prune-images.sh || true # BOS-2925: :current and :previous are tagged, so only older untagged builds go
 # BOS-1583: tell the server which add-ons this image holds (outbox/runner-addons.built, one line, may be empty), so the tick boxes
 # start from what is really built, including add-ons that were only ever set by hand in .env. Written in the root-only state
 # folder, then renamed in, like the drain request.

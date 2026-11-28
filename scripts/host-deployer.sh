@@ -1611,6 +1611,9 @@ do_deploy_bluegreen() {
     return 1
   fi
   mem_sample after-handover
+  # BOS-2925: the swap is finished and the old colour stays up as the standby (its image is in use, so it stays). Drop old
+  # untagged images; never fails the deploy.
+  [[ ! -f $REPO/scripts/prune-images.sh ]] || (cd "$REPO" && timeout 300 bash scripts/prune-images.sh) >>"$LOG" 2>&1 || true
 
   printf 'old=%s new=%s deadline=%s commit=%s prev=%s\n' "$BG_LIVE" "$BG_IDLE" "$(($(date +%s) + SOAK_SECONDS))" "$COMMIT" "$BG_PREV" >"$STATE/soak"
   BG_RESULT=deployed
