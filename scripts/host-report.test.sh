@@ -55,8 +55,9 @@ hasnt "$I/deployer/outbox/host.json" '"embeddedCredentials": true'
 # 3b. BOS-2890 review: host.conf is root-owned (mode 600), so the deployer's run as the checkout's owner cannot read it.
 # That is passed over with one warning line, never an error, and the report is still written: a host with a
 # host.conf (webhook, SOAK_SECONDS, STAGING_DIR) keeps its report after every update. A folder named host.conf reaches
-# the same "not a plain file this user can read" branch as a 600 file does for that owner.
-mv "$I/deployer/host.conf" "$I/deployer/host.conf.keep" 2>/dev/null || true
+# the same "not a plain file this user can read" branch as a 600 file does for that owner. Both moves are guarded by
+# the existence check, so nothing is hidden: a missing file stops the test instead of being passed over.
+[[ ! -e $I/deployer/host.conf ]] || mv "$I/deployer/host.conf" "$I/deployer/host.conf.keep"
 mkdir "$I/deployer/host.conf"
 rm -f "$I/deployer/outbox/host.json"
 out="$(cd "$I/src" && bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail "an unreadable host.conf made the report fail (BOS-2890)"; }
@@ -64,7 +65,7 @@ out="$(cd "$I/src" && bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail 
 [[ -f $I/deployer/outbox/host.json ]] || fail "an unreadable host.conf stopped the report being written (BOS-2890)"
 has "$I/deployer/outbox/host.json" '"container_status"'
 rmdir "$I/deployer/host.conf"
-mv "$I/deployer/host.conf.keep" "$I/deployer/host.conf" 2>/dev/null || true
+[[ ! -e $I/deployer/host.conf.keep ]] || mv "$I/deployer/host.conf.keep" "$I/deployer/host.conf"
 
 # 4. --dry-run changes nothing; a missing outbox is an error, not a half-written file.
 before="$(cat "$I/deployer/outbox/host.json")"
