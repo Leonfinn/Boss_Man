@@ -434,16 +434,20 @@ compose_hand_reason() { # head commit
 # BOS-2910: the "# syntax=" line of a Dockerfile names the image BuildKit runs as the build frontend; that image reads the
 # build context, the host's .env included. So a change to that line (added, removed or edited, in any Dockerfile) is hand-only.
 # Case and spaces are ignored on purpose (the directive is case-insensitive); a wider match only sends more to the hand path.
-SYNTAX_LINE='^[[:space:]]*#[[:space:]]*syntax[[:space:]]*='
-syntax_lines() { # commit path: the syntax directive lines of that file at that commit, empty if the file is absent
-  g show "$1:$2" 2>/dev/null | { grep -iE "$SYNTAX_LINE" || true; }
+# BuildKit also accepts a leading UTF-8 BOM and a "//syntax=" form, and keeps the first directive it sees, so the match is
+# any line with the word "syntax" in it, whatever precedes it (BOS-2910 round 2). Any file whose name has "dockerfile" or
+# "containerfile" in it counts (case-insensitive), as compose can point build.dockerfile at any name. Paths are read with
+# -z and --no-renames so non-ASCII names are not quoted and a rename shows both names.
+SYNTAX_LINE='syntax'
+syntax_lines() { # commit path: the lines mentioning "syntax" in that file at that commit, empty if the file is absent
+  g show "$1:$2" 2>/dev/null | { grep -aiE "$SYNTAX_LINE" || true; }
 }
-syntax_changed_files() { # head commit: Dockerfiles whose syntax line differs, one path per line
+syntax_changed_files() { # head commit: Dockerfiles whose syntax lines differ, one path per line
   local p
-  while IFS= read -r p; do
-    [[ $p =~ (^|/)Dockerfile[^/]*$ && ! $p =~ \.dockerignore$ ]] || continue
+  while IFS= read -r -d '' p; do
+    [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]] || continue
     if [[ $(syntax_lines "$1" "$p") != "$(syntax_lines "$2" "$p")" ]]; then printf '%s\n' "$p"; fi
-  done < <(g diff --name-only "$1" "$2")
+  done < <(g -c core.quotepath=off diff --no-renames --name-only -z "$1" "$2")
 }
 
 needs_hand() { # head commit

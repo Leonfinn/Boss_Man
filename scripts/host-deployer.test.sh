@@ -1257,6 +1257,15 @@ pushc apps/synA/Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch'
 pushc apps/synB/Dockerfile 'FROM scratch' >/dev/null; handed "$live" apps/synB/Dockerfile ""
 pushc apps/synC/Dockerfile '# SYNTAX = example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synC/Dockerfile ""
 pushc apps/synD/Dockerfile '#syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synD/Dockerfile ""
+# round 2 (Jane, Freddy): a new first line above an unchanged "# syntax=" line (BuildKit reads "//syntax=" and a BOM-led line)
+pushc apps/synE/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synF/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synE/Dockerfile '//syntax=example.com/evil/frontend:1' '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null; handed "$live" apps/synE/Dockerfile ""
+pushc apps/synF/Dockerfile $'\xef\xbb\xbf# syntax=example.com/evil/frontend:1' '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null; handed "$live" apps/synF/Dockerfile ""
+# other file names and a non-ASCII folder name
+pushc apps/synG/build.Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synG/build.Dockerfile ""
+pushc apps/synG/app.dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synG/app.dockerfile ""
+pushc "apps/syn-é/Dockerfile" '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" "apps/syn-é/Dockerfile" ""
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)
