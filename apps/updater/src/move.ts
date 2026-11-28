@@ -83,7 +83,7 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
             await tagCurrentImages(docker, cfg.registry, [{ name: ADDONS_IMAGE, digest: addons.digest }]);
             runnerImage = "addons";
           } catch {
-            addonsNote = "Runner add-ons are on, but the runner image with them could not be downloaded, so the runners use the plain image without the browser tools. Install again later to retry.";
+            addonsNote = "Runner add-ons are on, but the runner image with them could not be prepared, so the runners use the plain image without the browser tools. Install again later to retry.";
           }
         }
       }

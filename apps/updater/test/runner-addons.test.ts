@@ -61,6 +61,20 @@ describe("a move with the flag", () => {
     expect(readReleaseCurrent(s.cfg)!.runner).toBe(`${reg}/boss-man-runner-addons@${ADDONS}`);
     expect(s.state.get().runnerImage).toBe("addons");
     expect(s.state.get().addonsNote).toBeNull();
+    // BOS-2925: the :current tag is what keeps the after-update prune from deleting the live add-ons runner image.
+    expect(s.daemon.images.has(`${reg}/boss-man-runner-addons@${ADDONS}`)).toBe(true);
+    expect(s.daemon.tagged.some((t) => t.includes("boss-man-runner-addons"))).toBe(true);
+  });
+
+  test("flag on, the add-ons image pulls but cannot be tagged: the plain runner, and the warning says it could not be prepared", async () => {
+    const s = await setup({ cfg: HELPER_CFG, release: withAddons() });
+    s.daemon.addLauncher("0.0.9");
+    s.daemon.failCall = (c) => (c.method === "POST" && c.path.includes("boss-man-runner-addons") && c.path.includes("/tag?") ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
+    await runMove(s.deps, ins({ runnerAddons: true }));
+    expect(s.state.get().stage).toBe("done");
+    expect(launcherEnv(s)).toContain(`BOSSMAN_RUNNER_IMAGE=${reg}/boss-man-runner@${PLAIN}`);
+    expect(s.state.get().runnerImage).toBe("plain");
+    expect(s.state.get().report?.text).toMatch(/could not be prepared/);
   });
 
   test("flag on, release has no add-ons image: the update goes ahead on the plain runner and the report says so", async () => {
@@ -80,7 +94,7 @@ describe("a move with the flag", () => {
     await runMove(s.deps, ins({ runnerAddons: true }));
     expect(s.state.get().stage).toBe("done");
     expect(launcherEnv(s)).toContain(`BOSSMAN_RUNNER_IMAGE=${reg}/boss-man-runner@${PLAIN}`);
-    expect(s.state.get().report?.text).toMatch(/could not be downloaded/);
+    expect(s.state.get().report?.text).toMatch(/could not be prepared/);
   });
 
   test("flag off (or absent) with the image listed: the plain runner, and the add-ons image is not pulled", async () => {
