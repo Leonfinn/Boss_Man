@@ -68,6 +68,11 @@ p { margin: 0; }
 .mono { font-family: var(--mono); }
 .muted { color: var(--muted); overflow-wrap: anywhere; }
 .label { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+/* "What's this?" guide links (BOS-2832): 14 px in the link colour, right after the line they explain.
+   On touch the row is at least 44 px tall, so it is easy to hit. */
+.guide-link { display: inline-block; font-size: 14px; color: var(--link); }
+.guide-link:hover { color: var(--link-hover); }
+@media (pointer: coarse) { .guide-link { min-height: 44px; padding: 12px 0; } }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* ---------- Buttons ---------- */
@@ -169,6 +174,9 @@ p { margin: 0; }
 .state p { color: var(--muted); max-width: 46ch; }
 @media (max-width: 640px) { .state img { max-height: 160px; } }
 .banner { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-radius: 8px; background: var(--amber-soft); color: var(--amber-ink); font-size: 14px; }
+/* BOS-2814: "Your agents can't start yet" and a task's "Not started" line: red, text beside a button, wrapping on a phone. */
+.banner.start-block { background: var(--red-soft); color: var(--red-ink); flex-wrap: wrap; justify-content: space-between; margin: 0 0 12px; }
+.banner.start-block .btn { flex: none; }
 .error { color: var(--red-ink); font-size: 14px; }
 .bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .bar > span { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
@@ -363,12 +371,16 @@ p { margin: 0; }
 .stuck-line { color: var(--amber-ink); }
 .standing-item.inProgress .standing-icon { animation: pulse 1.6s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .standing-item.inProgress .standing-icon { animation: none; } }
-.standing-quiet { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 0 6px 0 12px; border: 1px dashed var(--line-strong); border-radius: 999px; }
-.standing-quiet-title { font-size: 12px; color: var(--muted); }
-.standing-quiet .standing-item { color: var(--muted); padding: 0 8px; }
-.standing-item:hover { text-decoration: underline; }
+/* BOS-2879: the dashed box takes its own full row, so its label and items sit on one grid (same left indent, even gaps, no empty band). */
+.standing-item.working { background: var(--green-soft); color: var(--green-ink); }
+.standing-item.working .standing-icon { animation: pulse 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .standing-item.working .standing-icon { animation: none; } }
+.standing-item.inProgress:not(:has(.standing-icon)) { background: var(--panel-soft, rgba(127, 127, 127, 0.12)); color: var(--head); }
+.standing-quiet { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; padding: 0 12px; border: 1px dashed var(--line-strong); border-radius: 20px; }
+.standing-quiet-title { font-size: 12px; color: var(--muted); margin-right: 8px; }
+.standing-quiet .standing-item { color: var(--muted); padding: 0 8px; }.standing-item:hover { text-decoration: underline; }
 @media (pointer: coarse) { .standing-item { min-height: 44px; } }
-@media (max-width: 640px) { .standing-item { min-height: 44px; } .standing-quiet { border-radius: 14px; padding: 4px 6px 4px 12px; } }
+@media (max-width: 640px) { .standing-item { min-height: 44px; } .standing-quiet { padding: 4px 12px; } }
 .icon-btn { margin-left: auto; width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; }
 .icon-btn:hover { background: var(--card); color: var(--head); }
 .rename { display: flex; flex-direction: column; gap: 6px; padding: 2px; }
@@ -717,6 +729,8 @@ details > summary { cursor: pointer; font-size: 14px; }
 .chat-log { display: flex; flex-direction: column; gap: 10px; padding: 18px 20px; max-height: 60vh; min-height: 240px; overflow-y: auto; }
 .chat-msg { max-width: min(640px, 90%); display: flex; flex-direction: column; gap: 3px; }
 .chat-msg p { padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+/* A reply with a fenced command (BOS-2853): the bubble is a div so the code box may sit inside it. */
+.chat-msg .msg-text { padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; max-width: 100%; box-sizing: border-box; }
 .chat-msg small { font-size: 12px; color: var(--muted); padding: 0 4px; }
 .chat-msg.owner { align-self: flex-end; align-items: flex-end; }
 .chat-msg .msg-link-btn { font-size: 12px; padding: 0 4px; align-self: inherit; }
@@ -729,9 +743,13 @@ details > summary { cursor: pointer; font-size: 14px; }
 .chat-msg .remember-box textarea { width: 100%; box-sizing: border-box; font: inherit; }
 .chat-msg .remember-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .chat-msg.owner p { background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+.chat-msg.owner .msg-text { background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
 .chat-msg.owner p a { color: #fff; }
+.chat-msg.owner .msg-text a { color: #fff; }
 .chat-msg.assistant p { background: var(--ground); border-bottom-left-radius: 4px; }
+.chat-msg.assistant .msg-text { background: var(--ground); border-bottom-left-radius: 4px; }
 .chat-msg.system p { background: var(--amber-soft); color: var(--amber-ink); }
+.chat-msg.system .msg-text { background: var(--amber-soft); color: var(--amber-ink); }
 .chat-state { font-size: 14px; }
 .chat-form { display: flex; gap: 10px; align-items: flex-end; padding: 0 20px 18px; }
 .chat-form textarea { flex: 1; min-height: 64px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; resize: vertical; background: var(--field); color: var(--ink); }
@@ -1386,6 +1404,10 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .host-facts-list dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 /* A last resort: a comma list breaks after its commas, and a single over-long word breaks anywhere. */
 .host-fact-value { overflow-wrap: anywhere; word-break: break-word; }
+/* BOS-2828: the "More options" fold on the task page, and the sideways-scroll hint over the board. */
+.more-options > summary { cursor: pointer; color: var(--muted); font-size: 14px; padding: 4px 0; }
+.more-options[open] > summary { margin-bottom: 6px; }
+.board-more { margin: 0 0 4px; font-size: 13px; text-align: right; }
 .fold { padding: 0; }
 .fold > summary { display: flex; gap: 10px; align-items: flex-start; padding: 14px 18px; cursor: pointer; list-style: none; }
 .fold > summary::-webkit-details-marker { display: none; }
@@ -1561,6 +1583,13 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .checklist li.done { color: var(--muted); }
 .checklist li.done > span[aria-hidden] { color: var(--green-ink); }
 .setup-nav { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; border-top: 1px solid var(--line); padding-top: 16px; }
+.setup-card:focus { outline: none; }
+.setup-bar { display: block; width: 100%; max-width: 360px; height: 8px; margin: 6px 0 10px; accent-color: var(--accent); }
+/* The bar already shows where you are, so on a phone it replaces the 4-row step list. */
+@media (max-width: 600px) { .stepper { display: none; } }
+@media (pointer: coarse) {
+  .stepper li .linkish, .setup-nav .btn, .setup-nav .linkish { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; }
+}
 
 /* Label/value rows, e.g. Settings > Server and Runner. */
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; margin: 0; font-size: 14px; align-items: baseline; }
@@ -2027,7 +2056,7 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .search-list a { display: flex; flex-direction: column; gap: 2px; padding: 8px 4px; min-height: 44px; justify-content: center; color: var(--ink); text-decoration: none; }
 .search-list a:hover, .search-list a:focus-visible { background: var(--accent-soft); }
 .search-more { margin: 8px 0 0; }
-.chat-msg.found p { outline: 2px solid var(--badge); outline-offset: 2px; }
+.chat-msg.found p, .chat-msg.found .msg-text { outline: 2px solid var(--badge); outline-offset: 2px; }
 /* Find in this conversation (BOS-2411): the box, its count and buttons sit above the log; matches are marked. */
 .chat-find { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 20px; border-bottom: 1px solid var(--border); }
 .chat-find input[type="search"] { flex: 1 1 200px; min-width: 0; }
@@ -2085,3 +2114,21 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .pin-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 14px; max-width: min(520px, calc(100vw - 24px)); padding: 10px 16px; border-radius: 10px; background: var(--raise); color: var(--head); border: 1px solid var(--line-strong); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4); font-size: 14px; }
 .pin-toast-undo { flex: none; min-height: 36px; padding: 4px 12px; border: 0; border-radius: 8px; background: none; color: var(--link); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
 @media (max-width: 640px) { .pin-toast-undo { min-height: 44px; } }
+
+/* ---------- Setup wizard: "How do you want to connect your first agent?" (BOS-2815) ---------- */
+/* Every option is one row of the same size and style; none is marked or picked for the owner (the owner's card).
+   The pick's min-height is that of the tallest meta on a phone (cost plus "One command on a computer" wraps to two
+   lines), so a two-line cost doesn't make its row taller than the rest. */
+.connect-list { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
+.connect-row { border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.connect-pick { all: unset; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 56px; padding: 10px 14px; border-radius: 10px; cursor: pointer; color: var(--ink); }
+.connect-pick:hover { border-color: var(--line-strong); }
+.connect-pick:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.connect-pick[aria-expanded="true"] { border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0; }
+.connect-name { font-size: 15px; font-weight: 600; }
+.connect-meta { font-size: 13px; color: var(--muted); }
+.connect-detail { padding: 12px 14px 14px; }
+.connect-detail li code { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+/* The line's two parts on a phone are its own tap targets, as every other button is on touch (BOS-2811's bar). */
+.banner .linkish { align-self: center; }
+@media (max-width: 640px) { .connect-pick { min-height: 84px; } .connect-detail { padding: 12px; } .banner { flex-wrap: wrap; } .banner .linkish { min-height: 44px; padding: 4px 6px; } }
