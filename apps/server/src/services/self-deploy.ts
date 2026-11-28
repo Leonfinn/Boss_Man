@@ -2071,7 +2071,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         .from(decisions)
         .where(and(sql`${decisions.context}->>'type' = 'self_deploy'`, sql`${decisions.context}->>'target' = 'server'`, sql`lower(${decisions.context}->>'commit') = ${live.toLowerCase()}`, sql`(${decisions.context}->>'infra' = 'true' or ${decisions.context}->>'ownerOpenedAt' is not null)`))
         .limit(1)).length > 0;
-      const how: ReleaseHow = !s ? "restarted" : s.result === "rolled_back" ? "rolled-back" : handCard ? "hand-applied" : "deployed";
+      // BOS-2898: a hand rebuild with no card (scripts/rebuild-live.sh alone) leaves no card, but it never writes the deployer's
+      // status either, so the live commit is a newer one than that status's last server deploy. A "deployed" status for another
+      // version is not the deployer's work on this one.
+      const notDeployers = !!s && s.target === "server" && s.result === "deployed" && s.to_commit.toLowerCase() !== live.toLowerCase();
+      const how: ReleaseHow = !s ? "restarted" : s.result === "rolled_back" ? "rolled-back" : handCard || notDeployers ? "hand-applied" : "deployed";
       return deps.releaseLog.releaseManagerWakes(how);
     },
 

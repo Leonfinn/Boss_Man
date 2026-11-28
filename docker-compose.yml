@@ -121,6 +121,14 @@ services:
     security_opt: ["no-new-privileges:true"]
     volumes:
       - claude-pack:/opt/bossman-claude
+    # The runner image declares VOLUME lines for these four folders; a container that mounts none of them gets a new
+    # anonymous Docker volume per folder on every recreate, and nothing ever removes them (BOS-2926). A tiny tmpfs each
+    # takes their place: the installer writes nothing there, and nothing is left on disk.
+    tmpfs:
+      - /home/node/workspaces:size=1m
+      - /home/node/runner-data:size=1m
+      - /home/node/.claude:size=1m
+      - /home/node/.local/share/opencode:size=1m
     mem_limit: ${BOSSMAN_CLAUDE_PACK_MEMORY:-2g}
     pids_limit: 512
 

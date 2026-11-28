@@ -22,6 +22,7 @@ import path from "node:path";
 import { dropToUnprivileged, hostPathOfMount, noteSocketGroup } from "./startup.js";
 import { allowedThreads, formatCpuList, parseReservedThreads, planReserve, siblingsFromSysfs } from "./cpu-layout.js";
 import { dockerClient } from "./docker.js";
+import { sweepOwnVolumes } from "./volume-sweep.js";
 import { watchGuardEvents } from "./guard-events.js";
 import { CHECKS_FILE, launcher, launcherServer } from "./launcher.js";
 import { releaseReader } from "./release-current.js";
@@ -183,6 +184,19 @@ const heal = () =>
     (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "could not make runner again; will retry", error: String((err as Error)?.message ?? err) })),
   );
 setInterval(() => void heal(), 5_000).unref();
+// BOS-2926: once at start, then hourly, remove this stack's own unused anonymous volumes (see volume-sweep.ts for how ownership is proved).
+const sweepVolumes = async () => {
+  try {
+    const self = await docker.inspect(os.hostname());
+    const owner = { composeProject: self?.Config.Labels?.["com.docker.compose.project"] || undefined, stack: cfg.stack };
+    const removed = await sweepOwnVolumes(docker, owner);
+    if (removed.length) console.log(JSON.stringify({ at: new Date().toISOString(), msg: "removed unused anonymous volumes", count: removed.length }));
+  } catch (err) {
+    console.error(JSON.stringify({ at: new Date().toISOString(), msg: "unused volume sweep failed; will retry", error: String((err as Error)?.message ?? err) }));
+  }
+};
+void sweepVolumes();
+setInterval(() => void sweepVolumes(), 3_600_000).unref();
 const stop = () => {
   guardWatch.stop();
   server.close(() => process.exit(0));
