@@ -4,6 +4,9 @@
 //   2. anonymous (its name is Docker's 64-character hex id, so a named volume such as the database or the Claude pack never matches), and
 //   3. labelled as this stack's: the compose project this launcher runs in, or this stack's `boss-man.stack` label.
 // Another app's volumes carry neither label and are left alone. Docker refuses to remove one a container uses.
+// This is a safety net, not the fix. The real fix is `v=1` on container removal and the tmpfs mounts on the pack installer.
+// Docker does not copy a container's labels onto the anonymous volumes an image's VOLUME lines create, so volumes made
+// before that fix usually carry no label and this sweep will not match them; clearing those is a separate ticket.
 import type { dockerClient } from "./docker.js";
 
 type Docker = Pick<ReturnType<typeof dockerClient>, "unusedVolumes" | "removeVolume">;
