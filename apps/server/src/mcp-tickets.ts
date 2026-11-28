@@ -16,7 +16,7 @@ import { HOST_TOKEN_HELP, type OwnerSetupFacts, SETUP_LINE_MAX, ownerSetupFacts,
 import { loadCompanyFacts } from "./services/company-facts.js";
 import { splitSteps } from "./services/runner-image.js";
 import { EngagementError } from "./services/engagements.js";
-import { baselineRefusal, criterionCarryRefusal, FOLLOW_UP_HELP, followUpsSchema, handOffRefusal, openFollowUps, resolveFollowUpAssignees } from "./services/hand-offs.js";
+import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_UP_HELP, followUpCriteria, followUpNotReadyRefusal, followUpsSchema, handOffRefusal, openFollowUps, resolveFollowUpAssignees } from "./services/hand-offs.js";
 import { getHold, WRAP_UP } from "./services/maintenance.js";
 import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
 import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem } from "./services/render-check-gate.js";
@@ -113,7 +113,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
     "assign_ticket",
     {
       description:
-        "For CEOs and managers: hand one of your company's tickets to a colleague by name (ticketId, agent, note up to 240 characters saying why and what you expect). The colleague is woken to work on it and reads your note on the ticket. Pass expected_version (the ticket's version as you last saw it) so the move is refused if the ticket has changed since. In a project with a repo, a ticket becomes done by review and merge; the CEO or a manager can also set done on one with no changes of its own, when its change shipped on another ticket (name that ticket in the summary).",
+        "For CEOs and managers: hand one of your company's tickets to a colleague by name (ticketId, agent, note up to 240 characters saying why and what you expect). The colleague is woken to work on it and reads your note on the ticket. Pass expected_version (the ticket's version as you last saw it) so the move is refused if the ticket has changed since. A ticket Boss Man opened from a followUps entry with no criteria of its own (only the usability gate) or no size is refused until it has both (BOS-2927). In a project with a repo, a ticket becomes done by review and merge; the CEO or a manager can also set done on one with no changes of its own, when its change shipped on another ticket (name that ticket in the summary).",
       inputSchema: { ticketId: z.string().uuid(), agent: z.string().min(1), note: z.string().min(1).max(240), expected_version: z.number().int().optional() },
     },
     async ({ ticketId, agent, note, expected_version }) => {
@@ -128,6 +128,9 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       // An early answer only: updateTicket checks the version again inside the write (BOS-897).
       if (expected_version !== undefined && t.version !== expected_version) return fail(await staleVersionMessage(db, scope.companyId, ticketId, expected_version));
       if (t.assignee === to.id) return fail(`That ticket is already assigned to ${agent}.`);
+      // BOS-2927: a follow-up Boss Man opened without criteria of its own or a size isn't ready to build, so nobody is woken for it.
+      const notReady = await followUpNotReadyRefusal(db, ticketId);
+      if (notReady) return fail(notReady);
       try {
         const u = await work.updateTicket(ticketId, { assigneeAgentId: to.id, stateNote: note.trim(), byAgentId: scope.agentId, expectedVersion: expected_version });
         return text(`Ticket ${ticketId} is now assigned to ${agent} (version ${u.version}); they are woken with your note.${await wipQueuedNote(db, ticketId)}`);
@@ -678,8 +681,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         if (followUps?.length) {
           const carryBad = criterionCarryRefusal(withCriteria.criteria, withCriteria.current, followUps);
           if (carryBad) return fail(carryBad);
+          // BOS-2927: every handed-on criterion goes to exactly one follow-up (or to each with its own share).
+          const assignBad = carryAssignmentRefusal(withCriteria.criteria, withCriteria.current, followUps, state);
+          if (assignBad) return fail(assignBad);
           // BOS-2864: the follow-up would carry the criterion as its own, so it is refused the same way (reword it on this ticket first).
-          const blindCarry = runnerBlindRefusal(followUps.flatMap((f) => criteriaToCarry(withCriteria.criteria, withCriteria.current, f.criterion !== undefined ? [f.criterion] : undefined) ?? []));
+          const blindCarry = runnerBlindRefusal(followUps.flatMap((_, i) => followUpCriteria(withCriteria.criteria, withCriteria.current, followUps, i)));
           if (blindCarry) return fail(`A follow-up would carry a criterion nobody can observe from the runner. Reword it on this ticket (update_ticket acceptanceCriteria), then hand it on.\n${blindCarry}`);
         }
       }

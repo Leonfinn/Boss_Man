@@ -446,6 +446,13 @@ export const longWatchIndexes = (criteria: readonly Criterion[]): number[] => cr
 const LIVE = /\b(after (the )?merg(?:e|ing)|once (it'?s |it is )?(merged|live|deployed|in production)|post-?merge|standby window|live deploy|on a real host|on the (real|production) host|on your (own )?(host|machine|server)|on the (owner'?s )?(host|machine|server))\b/i;
 
 /**
+ * BOS-2927: a criterion that can only be settled on live work: marked after merge, or worded as a watch, a future event
+ * or a live-host check. A follow-up carrying one gets it as an after-merge criterion tied to a check ticket, never as a
+ * before-merge criterion of its own.
+ */
+export const needsLiveCheck = (c: Criterion): boolean => isAfterMerge(c) || !!watchPhrase(criterionText(c)) || LIVE.test(criterionText(c));
+
+/**
  * The warning the author sees when a criterion reads like a live check but isn't marked after merge:
  * it doesn't refuse anything, so an old ticket is never held up. Empty means nothing to warn about.
  */
