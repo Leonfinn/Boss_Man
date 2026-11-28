@@ -518,6 +518,13 @@ logged "vitest related --run src/mcp.ts" "forced"
 run 0 "merge check runs broad tests" env BOSSMAN_MERGE_CHECK=1
 logged "vitest related --run src/mcp.ts" "merge check"
 ! grep -q "SKIP related" "$t/out" || fail "merge check skipped: $(cat "$t/out")"
+# BOS-2977: a queued pre-review check has both marks: it skips the broad list like a hand run (the merge job runs it).
+run 0 "pre-review check skips broad tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP related tests: too broad for a hand run or a pre-review check, the merge gate runs them" "$t/out" || fail "pre-review: no SKIP line: $(cat "$t/out")"
+notlogged "vitest related" "pre-review broad skip"
+logged "pnpm --filter @boss-man/server typecheck" "pre-review broad skip keeps typecheck"
+run 0 "pre-review check, forced" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_FORCE_RELATED=1
+logged "vitest related --run src/mcp.ts" "pre-review forced"
 g checkout -q -B many origin/main
 many=(); for i in $(seq 1 16); do many+=("apps/server/src/m$i.ts"); done; commit "${many[@]}"
 run 0 "16 files is broad" env

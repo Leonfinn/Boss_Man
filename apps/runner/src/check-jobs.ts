@@ -7,7 +7,18 @@ import type { Workspaces } from "./workspace.js";
 import type { DiskGuard } from "./disk-guard.js";
 
 /** What a job needs from check.run (tests pass only some of it). */
-export type CheckRunCommand = { jobId: string; projectId: string; commit: string; command: string; timeoutMs?: number; scanList?: string; limits?: CheckLimits; bundle?: CheckBundleInfo };
+export type CheckRunCommand = { jobId: string; projectId: string; commit: string; command: string; timeoutMs?: number; scanList?: string; limits?: CheckLimits; bundle?: CheckBundleInfo; kind?: "merge" | "pre_review" };
+
+/**
+ * BOS-2977: the runner sets BOSSMAN_MERGE_CHECK on every check (spawnCheck), which also gives queued pre-review checks the
+ * whole-repo and shell tests and the slot priority. But it made check-quick's broad() run a broad related-test list too, so
+ * a large server branch ran most of the server suite (~18 min) and its pre-review check passed the 30-minute cap (BOS-2890).
+ * A pre-review job alone gets this mark, which lets broad() skip that list again; the ticket's merge job (scope full, 90 min)
+ * never gets it and still runs every related test. Anything else (a merge job, a server that sends no kind) gets nothing.
+ */
+export function kindEnv(kind: unknown): Record<string, string> {
+  return kind === "pre_review" ? { BOSSMAN_PRE_REVIEW_CHECK: "1" } : {};
+}
 
 type Done = Extract<RunnerMessage, { type: "check.done" }>;
 const PROGRESS_EVERY_MS = 30_000;
@@ -109,7 +120,7 @@ export class CheckJobs {
       .runCommitCheck({ projectId: cmd.projectId, jobId: cmd.jobId, commit: cmd.commit }, cmd.command, cmd.timeoutMs ?? VERIFY_TIMEOUT_MS, {
         scanList: cmd.scanList,
         // BOS-2603: the job's real run limit, so check-quick's report-only squeeze can stay inside it.
-        limitsEnv: { ...checkLimitsEnv(cmd.limits), BOSSMAN_CHECK_TIME_LIMIT_SECONDS: String(Math.floor((cmd.timeoutMs ?? VERIFY_TIMEOUT_MS) / 1000)) },
+        limitsEnv: { ...checkLimitsEnv(cmd.limits), ...kindEnv(cmd.kind), BOSSMAN_CHECK_TIME_LIMIT_SECONDS: String(Math.floor((cmd.timeoutMs ?? VERIFY_TIMEOUT_MS) / 1000)) },
         onStart: (kill) => {
           this.cancels.set(cmd.jobId, () => {
             cancelled = true;

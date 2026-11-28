@@ -196,6 +196,9 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       timeoutMs: deps.timeoutMs ?? (job.scope === "full" ? FULL_TIMEOUT : DEFAULT_TIMEOUT),
       ...(sendList ? { scanList: list } : {}),
       ...(limits ? { limits } : {}),
+      // BOS-2977: read from the row at dispatch, so a queued pre-review job lifted to merge (enqueueIn) goes out as merge.
+      // Any kind but pre_review is sent as merge: the strict side.
+      kind: job.kind === "pre_review" ? ("pre_review" as const) : ("merge" as const),
     };
   };
 

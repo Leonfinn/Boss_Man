@@ -10,7 +10,7 @@
 # Typecheck and vitest are heavy (1-1.5 GB, up to an hour), so they run only while holding the merge gate's one-slot check lock
 # (scripts/check-all.sh does the waiting and prints "waiting for a free check slot (place N ...)"); the gate keeps priority.
 # BOSSMAN_FULL_CHECK_NEXT (set by the merge gate when check-all.sh runs next): only the merge check, migration lint and script tests run.
-# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, or app.ts/main.ts/mcp.ts) is skipped unless CHECK_QUICK_FORCE_RELATED=1.
+# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, or app.ts/main.ts/mcp.ts) is skipped unless CHECK_QUICK_FORCE_RELATED=1.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 base="${BASE:-origin/main}"
@@ -406,7 +406,10 @@ related_list() { # related_list <dir>
 }
 broad() { # broad <files>: too many files, or one that most of the suite imports
   # The merge gate runs this script as its check (BOSSMAN_MERGE_CHECK=1): it must never skip tests, or merges go in untested.
-  [ -z "${CHECK_QUICK_FORCE_RELATED:-}" ] && [ -z "${BOSSMAN_MERGE_CHECK:-}" ] || return 1
+  # BOS-2977: the runner sets BOSSMAN_MERGE_CHECK on every queued check; a pre-review one also has BOSSMAN_PRE_REVIEW_CHECK=1
+  # and skips like a hand run, since its pass never stands in for the merge job, which runs them (with 90 minutes, not 30).
+  [ -z "${CHECK_QUICK_FORCE_RELATED:-}" ] || return 1
+  [ -z "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || return 1
   [ "$(grep -c . <<<"$1")" -gt "${CHECK_QUICK_BROAD_FILES:-15}" ] || grep -Eq '(^|/)(app|main|mcp)\.ts$' <<<"$1"
 }
 
@@ -543,7 +546,7 @@ need_slot=0
 for d in "${pkgs[@]}" apps/site; do
   files="$(related_list "$d")"
   [ -n "$files" ] || continue
-  if broad "$files"; then echo "SKIP related tests: too broad for a hand run, the merge gate runs them ($d; CHECK_QUICK_FORCE_RELATED=1 runs them anyway)"; partial=1
+  if broad "$files"; then echo "SKIP related tests: too broad for a hand run$([ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || echo " or a pre-review check"), the merge gate runs them ($d; CHECK_QUICK_FORCE_RELATED=1 runs them anyway)"; partial=1
   else need_slot=1; fi
 done
 # BOS-2386: name each test picked for a removed string, and the string that picked it; they run in the slot.
