@@ -52,7 +52,7 @@ describe("handing in: holdForReview", () => {
     expect(jobs[0]).toMatchObject({ kind: "pre_review", scope: "quick", commit: "headcommit1", requestedBy: null, state: "queued" });
   });
 
-  it("is not held when the same code already passed, the queue is off, or the ticket has no code", async () => {
+  it("is not held when the same code already passed or the ticket has no code; a stored legacy setting still holds (BOS-1503)", async () => {
     const s = await setup();
     const t = await s.ticket("in_progress");
     await checkQueue(s.db).enqueue({ companyId: s.co, projectId: s.project, ticketId: t.id, kind: "pre_review", scope: "quick", commit: "headcommit1", tree: "tree1" });
@@ -61,9 +61,11 @@ describe("handing in: holdForReview", () => {
     const noCode = await s.ticket("in_progress", { noCode: true });
     expect(await s.svc.holdForReview({ companyId: s.co, agentId: s.agent, ticketId: noCode.id })).toEqual({ held: false });
     const other = await s.ticket("in_progress");
+    // Without the first ticket's pass on the same tree, which the hold would reuse.
+    await s.db.delete(checkJobs);
     await s.db.update(settings).set({ value: "legacy" }).where(eq(settings.key, CHECK_QUEUE_MODE_KEY));
-    expect(await s.svc.holdForReview({ companyId: s.co, agentId: s.agent, ticketId: other.id })).toEqual({ held: false });
-    expect(await s.db.select().from(checkJobs).where(eq(checkJobs.ticketId, other.id))).toHaveLength(0);
+    expect(await s.svc.holdForReview({ companyId: s.co, agentId: s.agent, ticketId: other.id })).toMatchObject({ held: true });
+    expect(await s.db.select().from(checkJobs).where(eq(checkJobs.ticketId, other.id))).toHaveLength(1);
   });
 });
 

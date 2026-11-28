@@ -14,7 +14,7 @@ import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } f
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
-import { CHECK_MERGED_KEY, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
+import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { LANDING_END_MS, landingsThatCount } from "./update-waits.js";
@@ -569,12 +569,6 @@ export async function syncPullRequests(this: ReviewSelf, ctx: ReviewCtx) {
     else if (r) await this.notifyChecks(w.id).catch(() => undefined);
   }
   return { checked: waiting.length, merged };
-}
-
-export async function setCheckMergedResult(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {
-  const { db } = ctx;
-  await db.insert(settings).values({ key: CHECK_MERGED_KEY, value: on }).onConflictDoUpdate({ target: settings.key, set: { value: on } });
-  return on;
 }
 
 /**

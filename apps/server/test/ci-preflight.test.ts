@@ -257,10 +257,11 @@ describe("GitHub CI before review (BOS-1664)", () => {
     await s.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, s.ticket));
   });
 
-  it("with the check queue off the move to review is not held (request_check would refuse)", async () => {
+  // BOS-1503: the queue has no "off" any more, so a server with no setting row (or one still saying legacy) holds too.
+  it("with no check-queue setting saved the move to review is still held", async () => {
     const s = await setup({ files: [wf] });
     await s.db.delete(settings);
-    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
+    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toMatch(/request_check/);
   });
 
   it("a not-applicable mark covers that commit only; a new commit re-arms the hold", async () => {

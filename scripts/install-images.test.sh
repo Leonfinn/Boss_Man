@@ -4,6 +4,8 @@
 # Without INSTALL_RELEASE_JSON (the merge check, scripts/test-shell.sh): the compose file is read, never started. It checks what makes
 # the install "pull only": every image named by digest, nothing built, no host folder bound but the Docker socket, nothing
 # on the host (openssl, chown, sudo) mentioned in the steps. Needs the docker CLI and compose plugin; skips with a message without them.
+# The UPDATER_SPEC_ENV check (BOS-2921) runs before that skip: it reads the compose file and the updater's settings parser alone,
+# with Node 22.6+ (node --experimental-strip-types) and no installed package, so it needs neither the docker CLI nor a pnpm install.
 #
 # With INSTALL_RELEASE_JSON=<release.json> (CI, on x86 and arm64 runners, and by hand on a host with Docker): the real install.
 # It pulls the published images by digest, runs setup twice (the second run must change nothing), starts the stack under its own
@@ -44,7 +46,7 @@ EOF
 # ---- Static checks: always run ----
 cfg="$(docker compose --env-file "$T/images.env" --profile '*' -f docker-compose.images.yml config --format json 2>&1)" || { echo "$cfg"; bad "compose file is valid"; exit 1; }
 # Every service made by Boss Man is a digest; the one outside image (the database) is a pinned tag.
-unpinned="$(echo "$cfg" | jq -r '.services | to_entries[] | select(.key != "db") | select(.value.image | test("@sha256:[0-9a-f]{64}$") | not) | .key')"
+unpinned="$(echo "$cfg" | jq -r '.services | to_entries[] | select(.key != "db" and .key != "backup") | select(.value.image | test("@sha256:[0-9a-f]{64}$") | not) | .key')"
 [ -z "$unpinned" ] && ok "every Boss Man image is pulled by digest" || bad "not pinned by digest: $unpinned"
 echo "$cfg" | jq -e '.services.db.image | test(":[0-9]")' >/dev/null && ok "the database image is pinned to a version" || bad "database image not pinned"
 echo "$cfg" | jq -e '[.services[] | has("build")] | any | not' >/dev/null && ok "nothing is built" || bad "a service has a build section"
@@ -59,7 +61,7 @@ echo "$cfg" | jq -e '.services.updater.cap_add == ["SETGID","SETUID"] or .servic
 # BOS-1227 (941c): compose owns the database, the proxy, the updater and setup, and nothing else. A server or launcher service here
 # would let `docker compose up` bring an old one back beside the updater's, which is the fight the design rules out.
 svcs="$(echo "$cfg" | jq -r '.services | keys | join(" ")')"
-[ "$svcs" = "db proxy setup updater" ] && ok "compose runs only the database, the proxy, the updater and setup" || bad "services in compose: $svcs"
+[ "$svcs" = "backup db proxy setup updater" ] && ok "compose runs only the database, its backup, the proxy, the updater and setup" || bad "services in compose: $svcs"
 echo "$cfg" | jq -e '(.services.proxy.ports | length) == 2 and (.services.proxy.networks.front.ipv4_address != null)' >/dev/null && ok "the proxy owns the ports" || bad "proxy ports"
 # The updater builds the first server colour and the launcher from its own settings: they must name the release's digests, and the
 # runner and guard images must not be in the launcher's environment list (the updater sets them from the release).
@@ -77,6 +79,11 @@ echo "$cfg2" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep
 echo "$cfg2" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -Eq '^BOSSMAN_CLAUDE_PACK_VOLUME=' && bad "UPDATER_LAUNCHER_ENV sets the pack volume (the updater sets it)" || ok "the pack volume is the updater's to set"
 # No host tools in the compose file's own steps (comments excluded).
 if grep -v '^[[:space:]]*#' docker-compose.images.yml | grep -Eq '\b(openssl|sudo|chown|stat -c)\b'; then bad "compose file uses host tools"; else ok "no host openssl, chown, stat or sudo"; fi
+# BOS-2817: the image install runs its own daily backup (the server's "backup overdue" card needs it), into the backups volume, and writes
+# the settings rows the server reads. The loop is inline: the install has no scripts folder.
+echo "$cfg" | jq -e '.services.backup.volumes | map(.source) | contains(["backups"])' >/dev/null && ok "the backup service writes to the backups volume" || bad "backup service volume"
+echo "$cfg" | jq -r '.services.backup.command[0]' | grep -q 'daily_backup_last' && ok "the backup service records daily_backup_last" || bad "backup service does not record daily_backup_last"
+echo "$cfg" | jq -r '.services.backup.command[0]' | sed 's/\$\$/$/g' | bash -n && ok "the backup loop is valid shell" || bad "backup loop has a shell syntax error"
 [ -f docs/35-install-from-images.md ] && ok "the install guide exists" || bad "docs/35-install-from-images.md is missing"
 # BOS-2803: the guide's removal steps, in order (the real half's cleanup runs the same commands for its own project).
 # BOS-2851: the runners and guards are found by the install label; for older unlabelled ones (made before BOS-2803) the guide lists
@@ -145,6 +152,28 @@ else
     bad "scripts/render-image-env.sh refuses a release.json built like the CI install step: $(tr '\n' ' ' < "$T/ci-render.err")"
   fi
 fi
+
+# BOS-2921: the compose file's UPDATER_SPEC_ENV block is a contract with the updater, which refuses some keys there because it sets
+# them for each colour from the release. BOS-2817 added BOSSMAN_IMAGE_INSTALL to the block; the updater then refused to start, and
+# only the real-install half (a Docker daemon) noticed, so GitHub run 46003749123 was the first to see it. Checked here, with no
+# daemon or Docker CLI, by running the updater's real config parser (apps/updater/src/config.ts) on the block: no second copy of the
+# refused keys can drift. apps/updater/scripts/spec-env-refused.mjs does that; this only runs it on the compose file and a broken copy.
+# It needs no installed package (BOS-2921's own GitHub red: the images job has no node_modules, so the updater's tsx was missing):
+# Node 22.6+ loads config.ts itself with --experimental-strip-types. A Node older than that says so and the check says it could not run.
+# GitHub CI runs this test's no-daemon half on every branch; that is what the fix asks for, and the full check runs the tip's copy.
+spec_env() { node --experimental-strip-types apps/updater/scripts/spec-env-refused.mjs "$@"; }
+if [ -x "$(command -v node)" ]; then
+  rrc=0; rout="$(spec_env docker-compose.images.yml 2>&1)" || rrc=$?
+  if [ "$rrc" -eq 0 ]; then ok "the updater accepts docker-compose.images.yml's UPDATER_SPEC_ENV block"
+  elif [ "$rrc" -eq 1 ]; then bad "the updater refuses docker-compose.images.yml's UPDATER_SPEC_ENV block: ${rout#REFUSED }"
+  else bad "could not check docker-compose.images.yml's UPDATER_SPEC_ENV block against the updater: $rout"; fi
+  # The check must catch a refused key; a copy that has one more line it must refuse proves it does, not just says ok.
+  awk '/^[[:space:]]*UPDATER_SPEC_ENV: *\|/ { print; print "        BOSSMAN_IMAGE_INSTALL=1"; next } { print }' \
+    docker-compose.images.yml > "$T/spec-env-bad.yml"
+  rrc=0; rout="$(spec_env "$T/spec-env-bad.yml" 2>&1)" || rrc=$?
+  if [ "$rrc" -eq 1 ] && [[ "$rout" == *BOSSMAN_IMAGE_INSTALL* ]]; then ok "the UPDATER_SPEC_ENV check names BOSSMAN_IMAGE_INSTALL on a copy with it set"
+  else bad "the UPDATER_SPEC_ENV check missed BOSSMAN_IMAGE_INSTALL on a copy with it set (exit $rrc): $rout"; fi
+else bad "no node to check docker-compose.images.yml's UPDATER_SPEC_ENV block against the updater"; fi
 
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then

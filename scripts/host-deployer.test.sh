@@ -34,6 +34,7 @@ cat >"$T/w/scripts/update-runner.sh" <<'STUB'
 echo "update-runner.sh $*" >>"$STUB_LOG"
 exit "${STUB_RC:-0}"
 STUB
+cp "$(dirname "$0")/prune-build-cache.sh" "$T/w/scripts/" # the real one: BOS-2924 checks the blue/green swap calls it
 chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main
@@ -763,6 +764,7 @@ if [[ $1 == inspect ]]; then # inspect -f <format> cid<service>: id, start, rest
   r=false; [[ -e $W/running.$s ]] && r=true
   echo "cid$s $(f start 2026-11-07T08:00:00Z) $(f restarts 0) $(f oom false) $r $(f exit 0)"; exit
 fi
+if [[ $1 == builder ]]; then echo "builder $*" >>"$DL"; echo "Total: 1GB"; exit "${FAKE_PRUNE_RC:-0}"; fi # BOS-2924
 [[ $1 == compose ]] || exit 99
 shift; a="$*"; echo "docker $a" >>"$DL"
 role() { cat "$W/role.$1" 2>/dev/null || echo down; }
@@ -875,6 +877,14 @@ bgreq "$b1"; bg --dry-run; has "$T/out" "would run: a blue/green swap"; rm -f "$
 export COMPOSE_FILE="docker-compose.yml:deploy/truenas.yml:deploy/truenas-bluegreen.yml"
 before="$(calls)"
 
+# 14b. BOS-2924: a build cache prune that fails changes nothing about the swap's result.
+reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
+bgreq "$b1"; FAKE_PRUNE_RC=1 bg
+[[ $(status result) == deployed && $(status to_commit) == "$b1" ]] || fail "a failing prune changed the swap result: $(cat "$D/outbox/status.json")"
+order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h" "migrate tag=green"
+live_is green
+git -C "$T/src" reset -q --hard "$P"
+
 # 15. Happy path: backup, build idle at the commit, migrate, start, smoke, demote, promote, flip, verify.
 reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
 bgreq "$b1"; bg
@@ -883,6 +893,9 @@ has "$D/outbox/status.json" "green is live"
 has "$D/outbox/status.json" '"soak_seconds": "900"' # the host's own window rides in the status file (BOS-401)
 order "$DL" "pg_dump" "ensure backup service" "build green commit=$b1" "migrate tag=green" "up -d --no-deps --force-recreate server-green" "exec -T server-green" "signal USR1 blue" "signal USR2 green" "validate sees green" "reload now green" "exec -T proxy wget"
 hasnt "$DL" "build blue" # only the idle colour is built
+# BOS-2924: the build cache is pruned once, after the build finished and before the migration.
+order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h" "migrate tag=green"
+[[ $(grep -c "builder prune" "$DL") == 1 ]] || fail "expected one build cache prune in a swap"
 order "$DL" "daily folder ready" "ensure backup service" # BOS-2221: folder exists before the service starts
 [[ $(stat -c %u "$BOSSMAN_BACKUP_DIR/daily") == "$(stat -c %u "$BOSSMAN_BACKUP_DIR")" ]] || fail "daily folder owner differs from the backup folder"
 ls "$BOSSMAN_BACKUP_DIR"/bossman-*.sql.gz >/dev/null 2>&1 || fail "no backup written"
@@ -1021,6 +1034,7 @@ FAKE_BUILD_CODE_ERR=1 BG_BUILD_RETRY_PAUSE=0 bg
 [[ $(status result) == failed ]] || fail "code error: $(cat "$D/outbox/status.json")"
 [[ $(wc -l <"$W/code-attempts") == 1 ]] || fail "code error was retried"
 hasnt "$D/deployer.log" "Trying once more"
+hasnt "$DL" "builder prune" # BOS-2924: no prune after a failed build
 # A proxy that is not running changes nothing.
 reset_world blue "$cur"; rm "$W/running.proxy"; bgreq "$b4"; bg
 has "$D/outbox/status.json" "proxy container is not running"; hasnt "$DL" "pg_dump"
@@ -1210,12 +1224,19 @@ handed() { # live-commit what reason
 # every section that deploys from main.
 hand_cases() {
 nl=$'\n'
+# BOS-2910: Dockerfiles that already name a build frontend are part of what runs
+pushc apps/synA/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' 'RUN echo a' >/dev/null
+pushc apps/synB/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synC/Dockerfile 'FROM scratch' >/dev/null
 sBase="$(pushc svc-server '#yaml' 'image: srv' 'environment:' '  A: one')"
 # a compose file nothing renders from, an updater Dockerfile and an unloaded overlay: automatic
 live="$sBase"; pushc docker-compose.images.yml "x$RANDOM" >/dev/null; auto "$live" "an unloaded compose file"
 pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; auto "$live" "a Dockerfile"
 pushc deploy/check-worker/compose.yaml "x$RANDOM" >/dev/null; auto "$live" "an unloaded overlay"
 pushc .npmrc "x$RANDOM" >/dev/null; auto "$live" ".npmrc"
+# BOS-2910: a Dockerfile change that keeps its syntax line (or has none) stays automatic
+pushc apps/synA/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' 'RUN echo b' >/dev/null; auto "$live" "a RUN edit that keeps the syntax line"
+pushc apps/synC/Dockerfile 'FROM scratch' 'RUN echo c' >/dev/null; auto "$live" "a Dockerfile with no syntax line"
 # an ordinary server setting (its environment) changes: automatic
 pushc2 svc-server $'#yaml\nimage: srv\nenvironment:\n  A: two' docker-compose.yml >/dev/null; auto "$live" "an ordinary server setting"
 # db or proxy settings change: their own card, so hand, with the reason
@@ -1244,7 +1265,6 @@ hasnt "$D/outbox/available.json" handReason
 pushc deploy/prometheus.toml "x$RANDOM" >/dev/null; handed "$live" deploy/prometheus.toml ""
 pushc deploy/cfg/app.xml "x$RANDOM" >/dev/null; handed "$live" deploy/cfg/app.xml ""
 # a build-only change next to a hand-only one lists only the hand-only file
-pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; [[ $(hand_of "$live") != *Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
 # BOS-2901: phoneTip is the newest commit before the first hand change whose net change from what runs needs no hand.
 pL="$(pushc .npmrc "x$RANDOM")"
 pS1="$(pushc .npmrc "x$RANDOM")"
@@ -1274,6 +1294,34 @@ pushc .npmrc "x$RANDOM" >/dev/null
 auto "$pR" "a reverted hand change"
 ! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip on a revert pair: $(cat "$D/outbox/available.json")"
 : "$pS1$pL2"
+pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; [[ $(hand_of "$live") != *updater/Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
+# BOS-2910: a change to a "# syntax=" line picks the build frontend, which can read the host's .env: hand
+pushc apps/synA/Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' 'RUN echo b' >/dev/null; handed "$live" apps/synA/Dockerfile ""
+pushc apps/synB/Dockerfile 'FROM scratch' >/dev/null; handed "$live" apps/synB/Dockerfile ""
+pushc apps/synC/Dockerfile '# SYNTAX = example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synC/Dockerfile ""
+pushc apps/synD/Dockerfile '#syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synD/Dockerfile ""
+# round 2 (Jane, Freddy): a new first line above an unchanged "# syntax=" line (BuildKit reads "//syntax=" and a BOM-led line)
+pushc apps/synE/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synF/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synE/Dockerfile '//syntax=example.com/evil/frontend:1' '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null; handed "$live" apps/synE/Dockerfile ""
+pushc apps/synF/Dockerfile $'\xef\xbb\xbf# syntax=example.com/evil/frontend:1' '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null; handed "$live" apps/synF/Dockerfile ""
+# other file names and a non-ASCII folder name
+pushc apps/synG/build.Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synG/build.Dockerfile ""
+pushc apps/synG/app.dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synG/app.dockerfile ""
+pushc "apps/syn-é/Dockerfile" '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" "apps/syn-é/Dockerfile" ""
+# round 3 (Freddy): a Dockerfile that becomes a symlink to a file with a syntax line (git show prints only the link text)
+pushc apps/synH/evil.txt '# syntax=example.com/evil/frontend:1' >/dev/null
+pushc apps/synH/Dockerfile 'FROM scratch' >/dev/null
+rm -f "$T/w/apps/synH/Dockerfile"; ln -s evil.txt "$T/w/apps/synH/Dockerfile"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "synH Dockerfile becomes a symlink"; gpush "$T/w" origin HEAD:main
+handed "$live" apps/synH/Dockerfile ""
+# a brand-new Dockerfile symlink is hand too (the earlier symlink stays, so this shows it at the new commit)
+ln -s evil.txt "$T/w/apps/synH/app.Dockerfile"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "synH second symlink"; gpush "$T/w" origin HEAD:main
+handed "$live" apps/synH/app.Dockerfile ""
+# take the symlinks out again so later sections start clean
+git -C "$T/w" rm -qf apps/synH/Dockerfile apps/synH/app.Dockerfile apps/synH/evil.txt
+git -C "$T/w" commit -qm "synH removed"; gpush "$T/w" origin HEAD:main
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)

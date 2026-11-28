@@ -25,6 +25,7 @@ import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { holdView } from "../src/services/review-holds.js";
 import { conversationLines } from "../src/services/ticket-chat.js";
 import { approveAndWait } from "./helpers.js";
+import { CHECK_JOBS, playQueue } from "./helpers/queue-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -140,7 +141,12 @@ function fakeGitHub() {
   return { fetch, calls, state, reads };
 }
 
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean } = {}) {
+/**
+ * queue: the fake runner plays the check queue (helpers/queue-runner.ts): it takes check jobs and ends each with the gate's
+ * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
+ * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
+ */
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
@@ -167,10 +173,13 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const sent: RunnerCommand[] = [];
   const held: Array<() => void> = [];
   const reply = (c: { requestId: string }, data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
+  const ownCheck = () => (opts.verifyRed ? { ok: false, exitCode: 1, timedOut: false, output: "1 test failed in the gate's own check" } : { ok: true, exitCode: 0, timedOut: false, output: "ok" });
+  const queue = opts.queue ? playQueue(built.checks, reg.runnerId, ownCheck, opts.holdVerify ? held : undefined) : null;
   built.runners.connect(
     reg.runnerId,
     (c) => {
       sent.push(c);
+      if (c.type === "check.run") queue?.run(c);
       if (c.type === "workspace.diff") reply(c, { baseCommit: MAIN, head: "b".repeat(40), commits: [{ sha: "b".repeat(40), subject: "Work" }], files: (opts.changed ?? ["src/a.ts"]).map((path) => ({ path, added: 1, removed: 0 })), diff: "", truncated: false });
       if (c.type === "workspace.carried") reply(c, { carried: [] });
       if (c.type === "workspace.migrations") reply(c, { needed: false, reason: "No other branch uses this ticket's migration numbers." });
@@ -194,7 +203,7 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
       }
       return true;
     },
-    opts.features ?? ["carried-check", "ci-publish"],
+    [...(opts.features ?? ["carried-check", "ci-publish"]), ...(opts.queue ? [CHECK_JOBS] : [])],
   );
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   await db.update(tickets).set({ branch: `bossman/${ticket.id}` }).where(eq(tickets.id, ticket.id));
@@ -203,7 +212,7 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const merges = () => sent.filter((c): c is Extract<RunnerCommand, { type: "workspace.merge" }> => c.type === "workspace.merge").map((c) => c.phase ?? "plain");
   const events = async () => (await db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, ticket.id))).filter((e) => e.kind === "merge_ci").map((e) => e.summary);
   const release = () => held.splice(0).forEach((r) => r());
-  return { ...built, db, close, req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead };
+  return { ...built, db, close: async () => (queue?.stop(), await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead };
 }
 
 describe("the sweep of leftover CI branches (BOS-1749)", () => {
@@ -230,14 +239,14 @@ const ciWaitRows = async (c: Awaited<ReturnType<typeof setup>>) =>
 
 describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   it("BOS-2285: with no second account's token the gate raises one CI identity card and still merges", async () => {
-    const c = (ctx = await setup({ noCiToken: true }));
+    const c = (ctx = await setup({ noCiToken: true, queue: true }));
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     const open = await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"));
     expect(open).toEqual([{ dedupeKey: expect.stringContaining("owner-todo:ci-identity:") }]);
   });
 
   it("publishes the merge commit, merges once CI passes on it, records the pass and deletes the CI branch", async () => {
-    const c = (ctx = await setup());
+    const c = (ctx = await setup({ queue: true }));
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     expect(c.merges()).toEqual(["prepare", "publish", "finish", "unpublish"]);
     expect(c.sent.find((x) => x.type === "workspace.merge" && x.phase === "publish")).toMatchObject({ commit: MERGE });
@@ -310,14 +319,14 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   it("only the newest run of a workflow counts: an older red run replaced by a green re-run merges", async () => {
-    const c = (ctx = await setup());
+    const c = (ctx = await setup({ queue: true }));
     c.gh.state.ci = (sha) =>
       sha === MERGE ? { runs: [run("completed", "success", [job("check", "success", 1)], { id: 11, created_at: "2026-11-16T10:05:00Z" }), run("completed", "failure", [job("check", "failure", 2, "Run tests")], { id: 10 })] } : green();
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
   });
 
   it("doesn't merge a red CI: with Checks readable too, the ticket goes back naming the failing job and test", async () => {
-    const c = (ctx = await setup());
+    const c = (ctx = await setup({ queue: true }));
     c.gh.state.checks = true;
     c.gh.state.ci = (sha) => (sha === MERGE ? red([job("check", "success", 1), { ...job("images (arm64)", "failure", 7, "Run tests"), html_url: "https://github.com/leon/site/actions/runs/9/job/7" }]) : green());
     c.gh.state.annotations.set(7, [
@@ -328,8 +337,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(res).toMatchObject({ outcome: "verify_failed" });
     expect(res.message).toMatch(/GitHub CI failed .*images \(arm64\)/);
     expect(c.merges()).toEqual(["prepare", "publish", "unpublish"]);
-    // BOS-1733: legacy check mode has no gate re-run, so no GitHub retry either: today's send-back.
-    expect(c.gh.state.failedReruns).toEqual([]);
+    // BOS-1733: the gate's own check passed, so GitHub was asked once to re-run the failed jobs; still red, it goes back.
+    expect(c.gh.state.failedReruns).toEqual([`${API}/actions/runs/9/rerun-failed-jobs`]);
     expect(await c.state()).toMatchObject({ systemState: "in_progress", mergeCommit: null });
     const [wake] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
     expect(wake!.note).toContain("images (arm64) (https://github.com/leon/site/actions/runs/9/job/7)");
@@ -373,7 +382,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   describe("a failure that is only main's known GitHub-only red (R40)", () => {
     const FENCE = { annotation_level: "failure", path: "apps/server/test/fence.test.ts", start_line: 42, title: "fence > blocks a write", message: "AssertionError: expected 0 to be 1" };
     const knownRed = async (o: Parameters<typeof setup>[0] = {}, annotations: unknown[] = [FENCE], failing = job("check", "failure", 7, "Run tests")) => {
-      const c = (ctx = await setup({ changed: ["apps/web/src/page.tsx"], ...o }));
+      const c = (ctx = await setup({ changed: ["apps/web/src/page.tsx"], queue: true, ...o }));
       const fix = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Main's CI is failing: CI / check / Run tests", state: "in_progress" })).json() as { id: string };
       await c.db.insert(settings).values({ key: `main_ci:${c.project.id}`, value: { status: { state: "failing", detail: "", at: "" }, seen: {}, open: { "ci / check / run tests": { ticketId: fix.id, workflow: "CI", runs: [], job: "check", step: "Run tests", named: ["test/fence.test.ts"], scope: [".github/workflows/ci.yml", "apps/server/"] } } } });
       c.gh.state.checks = true;
@@ -422,7 +431,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   it("waits while CI runs, says so on the merge queue, and runs its own check at the same time", async () => {
-    const c = (ctx = await setup({ holdVerify: true }));
+    const c = (ctx = await setup({ holdVerify: true, queue: true }));
     let done = false;
     c.gh.state.ci = (sha) => (sha === MERGE && !done ? running() : green());
     const approved = approveAndWait(c.req, c.ticket.id);
@@ -535,7 +544,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   it("a run cancelled with no newer run is run once more, and merges when that passes", async () => {
-    const c = (ctx = await setup());
+    const c = (ctx = await setup({ queue: true }));
     c.gh.state.ci = (sha, nth) => (sha === MERGE ? (nth < 2 ? cancelledRun() : green()) : green());
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     expect(c.gh.state.reruns).toEqual([`${API}/actions/runs/9/rerun`]);
@@ -554,7 +563,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   it("a failing test whose name or message mentions billing still goes back to the assignee, with no owner card", async () => {
-    const c = (ctx = await setup());
+    const c = (ctx = await setup({ queue: true }));
     c.gh.state.checks = true;
     c.gh.state.ci = (sha) => (sha === MERGE ? red([job("check", "failure", 7, "Run tests")]) : green());
     c.gh.state.annotations.set(7, [
@@ -568,14 +577,14 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   it("no CI run at all after the grace period: merges on its own check and says so", async () => {
-    const c = (ctx = await setup());
+    const c = (ctx = await setup({ queue: true }));
     c.gh.state.ci = (sha) => (sha === MERGE ? { runs: [] } : green());
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     expect((await c.events()).some((e) => /didn't start for this push.*own check only/.test(e))).toBe(true);
   });
 
   it("a merge with no workflows waits for nothing", async () => {
-    const c = (ctx = await setup({ workflows: false }));
+    const c = (ctx = await setup({ workflows: false, queue: true }));
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     expect(c.gh.reads.get(MERGE)).toBeUndefined();
     expect((await c.events()).some((e) => /no GitHub workflows/.test(e))).toBe(true);
@@ -597,10 +606,11 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   it("switch off: today's merge, nothing pushed for CI and nothing read from GitHub", async () => {
-    const c = (ctx = await setup({ switchOn: false }));
+    const c = (ctx = await setup({ switchOn: false, queue: true }));
     expect((await c.req("GET", "/api/settings/wait-for-ci")).json()).toEqual({ on: false });
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
-    expect(c.merges()).toEqual(["plain"]);
+    // Prepared, checked as a queued job, then pushed: nothing published for CI.
+    expect(c.merges()).toEqual(["prepare", "finish"]);
     expect(c.gh.calls.filter((u) => /check-|\/actions\//.test(u))).toEqual([]);
   });
 
@@ -1796,9 +1806,10 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   it("a runner too old to publish merges as before and says why", async () => {
-    const c = (ctx = await setup({ features: ["carried-check"] }));
+    const c = (ctx = await setup({ features: ["carried-check"], queue: true }));
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
-    expect(c.merges()).toEqual(["plain"]);
+    // No publish step: the queued check's merge goes ahead without waiting for CI.
+    expect(c.merges()).toEqual(["prepare", "finish"]);
     expect((await c.events()).some((e) => /runner is too old/.test(e))).toBe(true);
   });
 });
