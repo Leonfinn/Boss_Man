@@ -5,6 +5,7 @@ import { OWNER_MESSAGE_MAX } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Board } from "../src/pages/Board";
 import { Features } from "../src/pages/Features";
+import { phrasesWithTwoNumbers } from "./one-phrase-one-number";
 
 afterEach(() => {
   cleanup();
@@ -207,7 +208,13 @@ describe("board lanes", () => {
     columns.push({ id: "c2", name: "In progress", systemState: "in_progress", wipLimit: null, tickets: [card({ id: "t26", title: "Old merged row", systemState: "in_progress", mergeCommit: "e".repeat(40), watchEndsAt: "2026-12-03T00:00:00.000Z" })] });
     withColumns([]);
     render(<Board companies={[{ ...company, agents: [dev] } as unknown as Company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
-    const lane = await screen.findByRole("region", { name: "Merged, watching" });
+    // BOS-2965: the lane is "Merged", its number the two counts under it added up.
+    const lane = await screen.findByRole("region", { name: "Merged" });
+    expect(within(lane).getByTestId("lane-merged-total").textContent).toBe("6");
+    expect(within(lane).getByTestId("lane-watch-counts").textContent).toBe("0 waiting for go-live · 6 watching");
+    // The strip at the top counts the same lane: one phrase, one number on the page.
+    expect(screen.getByTestId("standing-watching").textContent).toBe("👁6 watching");
+    expect(phrasesWithTwoNumbers(document.body.textContent ?? "")).toEqual([]);
     // BOS-1909: a parked lane shows 4 cards, then "Show N more" (6 cards here).
     fireEvent.click(within(lane).getByRole("button", { name: "Show 2 more" }));
     expect(within(lane).getByText("Check ticket")).toBeTruthy();

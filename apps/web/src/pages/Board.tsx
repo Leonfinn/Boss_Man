@@ -29,14 +29,14 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
-import { WatchLaneCounts, WatchLaneHint } from "../components/WatchLaneCounts";
+import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
 import { HeldBehindFixLine, heldSummary, type MergeLine } from "../components/MergesStuckBanner";
 
 const DONE_SHOWN = 8;
 const PARKED_SHOWN = 4;
-/** A merged ticket whose watch has run past its end date (the agent's date, or the 14-day default): it sorts first in Merged, watching. */
+/** A merged ticket whose watch has run past its end date (the agent's date, or the 14-day default): it sorts first in the Merged lane. */
 const watchPastEnd = (t: { watchEndsAt?: string | null }) => !!t.watchEndsAt && Date.parse(t.watchEndsAt) < Date.now();
 /** Past the 14-day default with no date from the agent: the amber "No date" tag; whole days since the watch began. */
 const watchNoDateDays = (t: { watchEndsAt?: string | null; watchUntil?: string | null }) => (t.watchEndsAt && !t.watchUntil && watchPastEnd(t) ? 14 + Math.floor((Date.now() - Date.parse(t.watchEndsAt)) / 86_400_000) : null);
@@ -1023,7 +1023,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const laneList = (board.data?.columns ?? []).flatMap((col): Array<{ col: typeof col; tickets: typeof col.tickets; mine: boolean; merging?: boolean; held?: boolean; liveCheck?: boolean; checking?: boolean }> => {
     const open = col.tickets.filter((t) => !t.waitingOnOwner);
     // BOS-1636: merged work in Blocked that only waits for its after-merge check is not stuck: its own lane, shown only when there is some.
-    // BOS-1907: the lane is "Merged, watching". A merged ticket still in In progress (merged before the change) shows here too.
+    // BOS-1907: the lane is "Merged" (BOS-2965). A merged ticket still in In progress (merged before the change) shows here too.
     if (col.systemState === "blocked") {
       const live = [...open.filter(isLiveCheckWait), ...(board.data?.columns ?? []).filter((c) => c.systemState === "in_progress").flatMap((c) => c.tickets.filter((t) => !t.waitingOnOwner && isLiveCheckWait(t)))];
       return [{ col, tickets: open.filter((t) => !isLiveCheckWait(t)), mine: false }, ...(live.length ? [{ col, tickets: live, mine: false, liveCheck: true }] : [])];
@@ -1434,7 +1434,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             const done = col.systemState === "done";
             const rows = done ? [...shown].sort((x, y) => (y.lastActivityAt ?? "").localeCompare(x.lastActivityAt ?? "")) : shown;
             const visible = done && !allDone && !words.length ? rows.slice(0, DONE_SHOWN) : rows;
-            // BOS-1909: parked lanes show 4 cards then "Show N more"; in Merged, watching a watch past its end sorts first.
+            // BOS-1909: parked lanes show 4 cards then "Show N more"; in the Merged lane a watch past its end sorts first.
             const parked = !!liveCheck || !!checking;
             const parkedKey = liveCheck ? "live-check" : "being-checked";
             const parkedRows = liveCheck ? [...shown].sort((x, y) => Number(watchPastEnd(y)) - Number(watchPastEnd(x))) : shown;
@@ -1475,14 +1475,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     <span className="lane-hint">Handed in. Boss Man is running each quick check, and nobody is asked to review until it passes. If it fails, the task goes back to its agent. Nothing is stuck.</span>
                   </header>
                 ) : liveCheck ? (
-                  <header className="lane-head">
-                    <div className="lane-title">
-                      <h2 id="lane-live-check" tabIndex={-1}>Merged, watching</h2>
-                      <span className="mono">{shown.length}</span>
-                    </div>
-                    <WatchLaneCounts tickets={shown} />
-                    <WatchLaneHint />
-                  </header>
+                  <WatchLaneHead tickets={shown} />
                 ) : renaming === col.id ? (
                   <RenameColumn col={col} onCancel={() => setRenaming(null)} onSave={async (name) => { await rename(col.id, name); setRenaming(null); }} />
                 ) : (

@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import { GO_LIVE_EXPLAINED } from "@boss-man/shared";
-import { WatchLaneCounts, WatchLaneHint } from "../src/components/WatchLaneCounts";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED } from "@boss-man/shared";
+import { WatchLaneCounts, WatchLaneHead, WatchLaneHint } from "../src/components/WatchLaneCounts";
 import { WorkStands } from "../src/components/WorkStands";
+import { phrasesWithTwoNumbers } from "./one-phrase-one-number";
 
 // BOS-2934: the owner saw "Merged, watching" keep growing while an update was held for 20 hours: every merge waiting
 // for go-live read as one more watch. The Dashboard's "Moving by itself" box and the Board's Merged, watching lane now
@@ -63,14 +64,7 @@ const otherLane = (name: string) => `<section class="lane"><header class="lane-h
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
   <WorkStands working={2} counts={{ inProgress: 6, nextUp: 5, beingChecked: 6, waitingGoLive: 21, watching: 29 }} hrefFor="#/board" />,
 )}<div class="board-scroll"><div class="board">${["Backlog", "Ready", "In progress", "Review"].map(otherLane).join("")}<section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
-  <header className="lane-head">
-    <div className="lane-title">
-      <h2 id="lane-live-check">Merged, watching</h2>
-      <span className="mono">{lane.length}</span>
-    </div>
-    <WatchLaneCounts tickets={lane} />
-    <WatchLaneHint />
-  </header>,
+  <WatchLaneHead tickets={lane} />,
 )}</section>${["Blocked", "Done"].map(otherLane).join("")}</div></div></main></body></html>`;
 
 describe("watch counts (BOS-2934)", () => {
@@ -84,7 +78,9 @@ describe("watch counts (BOS-2934)", () => {
   it("the strip hides waiting for go-live at 0 and shows it apart when there is one", () => {
     const none = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 0, watching: 4 }} />);
     expect(none).not.toContain("waiting for go-live");
-    expect(none).toContain("merged, watching");
+    expect(none).toContain("watching");
+    expect(none).not.toContain("merged");
+    expect(none).toContain(`title="${WATCHING_EXPLAINED}"`);
     const some = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 3, watching: 4 }} />);
     expect(some).toContain('data-testid="standing-waitingGoLive"');
     expect(some).toContain(`title="${GO_LIVE_EXPLAINED}"`);
@@ -92,6 +88,18 @@ describe("watch counts (BOS-2934)", () => {
 
   it("says what waiting for go-live means in the lane hint, from the owner terms list (BOS-2709)", () => {
     expect(renderToStaticMarkup(<WatchLaneHint />)).toContain(`Waiting for go-live: ${GO_LIVE_EXPLAINED}`);
+    expect(renderToStaticMarkup(<WatchLaneHint />)).toContain(`Watching: ${WATCHING_EXPLAINED}`);
+  });
+
+  // BOS-2965: the heading said "Merged, watching" with the total (60) while the strip said "58 merged, watching".
+  it("heads the lane \"Merged\" with the two counts added up, so no phrase names two numbers", () => {
+    const head = renderToStaticMarkup(<WatchLaneHead tickets={lane} />).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+    expect(head).toContain("Merged 5 ");
+    expect(head).not.toMatch(/merged, watching/i);
+    // The page the owner saw, as text: the helper names the clash; the new words have none.
+    expect(phrasesWithTwoNumbers("2 waiting for go-live · 58 merged, watching … Merged, watching60 2 waiting for go-live · 58 watching")).toEqual(['"watching" shows 58 and 60']);
+    const strip = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 2, watching: 3 }} />).replace(/<[^>]+>/g, " ");
+    expect(phrasesWithTwoNumbers(`${strip} ${head}`)).toEqual([]);
   });
 });
 
@@ -115,6 +123,7 @@ const read = () => {
     watching: box(document.querySelector('[data-testid="lane-watching"]')),
     line: lineHeight(document.querySelector('[data-testid="lane-go-live"]')),
     title: box(laneEl?.querySelector("h2") ?? null),
+    titleText: (laneEl?.querySelector(".lane-title")?.textContent ?? "").replace(/(\D)(\d)/, "$1 $2"),
   };
 };
 
@@ -138,7 +147,9 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
         const g = await page.evaluate(read);
         // Dashboard strip: two items, each inside the dashed box, go-live first.
         expect(g.stripText).toContain("21 waiting for go-live");
-        expect(g.stripText).toContain("29 merged, watching");
+        expect(g.stripText).toContain("29 watching");
+        expect(g.stripText).not.toMatch(/merged/i);
+        expect(g.titleText).toBe("Merged 5");
         for (const it of [g.goLiveItem!, g.watchingItem!]) {
           expect(it.left).toBeGreaterThanOrEqual(g.quiet!.left);
           expect(it.right).toBeLessThanOrEqual(g.quiet!.right + 1);

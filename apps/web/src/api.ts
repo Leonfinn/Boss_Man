@@ -349,7 +349,7 @@ export type Ticket = {
   goLiveWaiting?: boolean;
   /** BOS-2934: a check ticket whose build is itself still in the lane; the build's card counts the watch. */
   countedWithParent?: boolean;
-  /** The merge commit, set once merged; with systemState "blocked" or "in_progress" it puts the card in the "Merged, watching" lane (BOS-1636, BOS-1907). */
+  /** The merge commit, set once merged; with systemState "blocked" or "in_progress" it puts the card in the "Merged" lane (BOS-1636, BOS-1907, BOS-2965). */
   mergeCommit?: string | null;
   /** In review and not the owner's to act on: still with its reviewers, or approved by all of them and only merging (BOS-667). */
   reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null;

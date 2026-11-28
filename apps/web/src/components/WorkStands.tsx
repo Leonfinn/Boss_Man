@@ -1,9 +1,9 @@
 // The "Where work stands" strip (BOS-1909, from the BOS-1905 mock-ups): how many tickets are being worked, then a lighter
 // dashed group for the kinds that move by themselves and count toward no limit. An item at 0 is hidden; with all of them
-// at 0 only "N in progress" shows. Each item links to its lane. BOS-2934: "waiting for go-live" is apart from "merged,
-// watching", so a held update reads as a held update and not as watches piling up.
+// at 0 only "N in progress" shows. Each item links to its lane. BOS-2934: "waiting for go-live" is apart from
+// "watching", so a held update reads as a held update and not as watches piling up.
 import type { MouseEvent } from "react";
-import { GO_LIVE_EXPLAINED } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
 
 /** BOS-2934: waitingGoLive (merged, waiting for the update) is counted apart from watching (live, check running); missing from an older server. */
 export type WorkStandsCounts = { inProgress: number; nextUp: number; beingChecked: number; waitingGoLive?: number; watching: number };
@@ -23,8 +23,9 @@ type Item = { key: keyof WorkStandsCounts; icon: string; words: string; /** Its 
 const QUIET: Item[] = [
   { key: "nextUp", icon: "→", words: "next up" },
   { key: "beingChecked", icon: "⧗", words: "being checked" },
-  { key: "waitingGoLive", icon: "⏸", words: "waiting for go-live", title: GO_LIVE_EXPLAINED },
-  { key: "watching", icon: "👁", words: "merged, watching" },
+  { key: "waitingGoLive", icon: "⏸", words: WATCH_WORDS.goLive, title: GO_LIVE_EXPLAINED },
+  // BOS-2965: "watching" alone, the same words and number as the lane's "N watching" (the lane heading "Merged" is the total).
+  { key: "watching", icon: "👁", words: WATCH_WORDS.watching, title: WATCHING_EXPLAINED },
 ];
 
 /** Moves the view to a card (BOS-1910) and puts keyboard focus on its title link. */

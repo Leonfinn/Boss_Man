@@ -1,7 +1,7 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
-import { GO_LIVE_EXPLAINED } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
 import { NoCompany } from "../components/NoCompany";
@@ -270,8 +270,8 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
           <strong>{s.inProgressCounted ?? s.inProgress}</strong>
           <span>Tasks in progress</span>
           {s.inProgressCounted != null && (
-            <small className="muted" data-testid="dash-uncounted" title={s.waitingGoLive ? `Waiting for go-live: ${GO_LIVE_EXPLAINED}` : undefined}>
-              {[s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.waitingGoLive ? `${s.waitingGoLive} waiting for go-live` : "", s.watching ? `${s.watching} merged, watching` : ""].filter(Boolean).join(" · ") || "Nothing else is waiting"}
+            <small className="muted" data-testid="dash-uncounted" title={[s.waitingGoLive ? `Waiting for go-live: ${GO_LIVE_EXPLAINED}` : "", s.watching ? `Watching: ${WATCHING_EXPLAINED}` : ""].filter(Boolean).join(" ") || undefined}>
+              {[s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.waitingGoLive ? `${s.waitingGoLive} ${WATCH_WORDS.goLive}` : "", s.watching ? `${s.watching} ${WATCH_WORDS.watching}` : ""].filter(Boolean).join(" · ") || "Nothing else is waiting"}
               {" · none counted"}
             </small>
           )}
