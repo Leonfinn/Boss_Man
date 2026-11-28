@@ -34,6 +34,7 @@ cat >"$T/w/scripts/update-runner.sh" <<'STUB'
 echo "update-runner.sh $*" >>"$STUB_LOG"
 exit "${STUB_RC:-0}"
 STUB
+cp "$(dirname "$0")/prune-images.sh" "$T/w/scripts/" # the real one: BOS-2925 checks the swap calls it once it has finished
 cp "$(dirname "$0")/prune-build-cache.sh" "$T/w/scripts/" # the real one: BOS-2924 checks the blue/green swap calls it
 chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
@@ -748,6 +749,7 @@ W="$T/world"; DL="$T/docker.log"
 cat >"$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 # A tiny pretend Docker: a world of two colours, a proxy, and files for their state.
+if [[ $1 == image && $2 == prune ]]; then echo "image $*" >>"$DL"; echo "Total reclaimed space: 1GB"; exit "${FAKE_IMAGE_PRUNE_RC:-0}"; fi # BOS-2925
 if [[ $1 == image ]]; then # image inspect boss-man-server:<colour>
   [[ -z ${FAKE_NO_IMAGE:-} ]]; exit
 fi
@@ -885,6 +887,14 @@ order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h"
 live_is green
 git -C "$T/src" reset -q --hard "$P"
 
+# 14c. BOS-2925: an image prune that fails changes nothing about the swap's result.
+reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
+bgreq "$b1"; FAKE_IMAGE_PRUNE_RC=1 bg
+[[ $(status result) == deployed && $(status to_commit) == "$b1" ]] || fail "a failing image prune changed the swap result: $(cat "$D/outbox/status.json")"
+has "$DL" "image image prune --force --filter until=72h"
+live_is green
+git -C "$T/src" reset -q --hard "$P"
+
 # 15. Happy path: backup, build idle at the commit, migrate, start, smoke, demote, promote, flip, verify.
 reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
 bgreq "$b1"; bg
@@ -896,6 +906,10 @@ hasnt "$DL" "build blue" # only the idle colour is built
 # BOS-2924: the build cache is pruned once, after the build finished and before the migration.
 order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h" "migrate tag=green"
 [[ $(grep -c "builder prune" "$DL") == 1 ]] || fail "expected one build cache prune in a swap"
+# BOS-2925: old untagged images are pruned once, after the hand-over to the new colour, and never with --all.
+order "$DL" "signal USR2 green" "image image prune --force --filter until=72h"
+[[ $(grep -c "image prune" "$DL") == 1 ]] || fail "expected one image prune in a swap"
+! grep -Eq "image prune.* (-a|--all)( |$)" "$DL" || fail "the image prune removes tagged images"
 order "$DL" "daily folder ready" "ensure backup service" # BOS-2221: folder exists before the service starts
 [[ $(stat -c %u "$BOSSMAN_BACKUP_DIR/daily") == "$(stat -c %u "$BOSSMAN_BACKUP_DIR")" ]] || fail "daily folder owner differs from the backup folder"
 ls "$BOSSMAN_BACKUP_DIR"/bossman-*.sql.gz >/dev/null 2>&1 || fail "no backup written"
@@ -1035,6 +1049,7 @@ FAKE_BUILD_CODE_ERR=1 BG_BUILD_RETRY_PAUSE=0 bg
 [[ $(wc -l <"$W/code-attempts") == 1 ]] || fail "code error was retried"
 hasnt "$D/deployer.log" "Trying once more"
 hasnt "$DL" "builder prune" # BOS-2924: no prune after a failed build
+hasnt "$DL" "image prune" # BOS-2925: no image prune after a failed build
 # A proxy that is not running changes nothing.
 reset_world blue "$cur"; rm "$W/running.proxy"; bgreq "$b4"; bg
 has "$D/outbox/status.json" "proxy container is not running"; hasnt "$DL" "pg_dump"
@@ -1265,6 +1280,35 @@ hasnt "$D/outbox/available.json" handReason
 pushc deploy/prometheus.toml "x$RANDOM" >/dev/null; handed "$live" deploy/prometheus.toml ""
 pushc deploy/cfg/app.xml "x$RANDOM" >/dev/null; handed "$live" deploy/cfg/app.xml ""
 # a build-only change next to a hand-only one lists only the hand-only file
+# BOS-2901: phoneTip is the newest commit before the first hand change whose net change from what runs needs no hand.
+pL="$(pushc .npmrc "x$RANDOM")"
+pS1="$(pushc .npmrc "x$RANDOM")"
+pushc docs/phone-tip-note.md "x$RANDOM" >/dev/null
+pS2="$(pushc .npmrc "x$RANDOM")"
+pushc deploy/caddy/Caddyfile "x$RANDOM" >/dev/null
+pushc .npmrc "x$RANDOM" >/dev/null
+handed "$pL" deploy/caddy/Caddyfile ""
+[[ $(jget "$D/outbox/available.json" phoneTip) == "$pS2" ]] || fail "phoneTip should be the newest safe commit before the hand change: $(cat "$D/outbox/available.json")"
+has "$D/outbox/available.json" '"phonePaths": ['
+has "$D/outbox/available.json" 'docs/phone-tip-note.md'
+has "$D/outbox/available.json" '"infraPaths": ["deploy/caddy/Caddyfile"]' # the tip's own hand files still publish
+[[ $(jget "$D/outbox/available.json" phonePaths) != *Caddyfile* ]] || fail "the phone range must hold no hand file"
+# the first commit after what runs is already a hand change: no phoneTip
+pB="$(pushc .npmrc "x$RANDOM")"; pushc deploy/caddy/Caddyfile "y$RANDOM" >/dev/null; pL2="$(pushc .npmrc "x$RANDOM")"
+handed "$pB" deploy/caddy/Caddyfile ""
+! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip: $(cat "$D/outbox/available.json")"
+# the tip is itself safe: nothing to split, no phoneTip, no hand list
+pT="$(pushc .npmrc "x$RANDOM")"; pushc .npmrc "x$RANDOM" >/dev/null
+auto "$pT" "a safe tip"
+! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip on a safe tip: $(cat "$D/outbox/available.json")"
+# a hand file changed and put back: the net change from what runs is clean, so the tip itself goes from the phone (no phoneTip)
+pR="$(pushc .npmrc "x$RANDOM")"
+pushc deploy/caddy/Caddyfile "z$RANDOM" >/dev/null
+git -C "$T/w" checkout -q "$pR" -- deploy/caddy/Caddyfile; git -C "$T/w" commit -qm "revert caddy"; gpush "$T/w" origin HEAD:main
+pushc .npmrc "x$RANDOM" >/dev/null
+auto "$pR" "a reverted hand change"
+! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip on a revert pair: $(cat "$D/outbox/available.json")"
+: "$pS1$pL2"
 pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; [[ $(hand_of "$live") != *updater/Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
 # BOS-2910: a change to a "# syntax=" line picks the build frontend, which can read the host's .env: hand
 pushc apps/synA/Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' 'RUN echo b' >/dev/null; handed "$live" apps/synA/Dockerfile ""
@@ -1741,7 +1785,8 @@ for i in $(seq 2 150); do git -C "$LR/w" commit -q --allow-empty -m "commit $i";
 gpush "$LR/w" origin HEAD:main
 printf 'REPO=%s\nAVAILABLE_REFRESH_SECONDS=0\n' "$LR/src" >"$LR/deployer/host.conf"; chmod 600 "$LR/deployer/host.conf"
 BOSSMAN_DEPLOYER="$LR/deployer" "$here/host-deployer.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-deployer exited non-zero (long range)"; }
-lr="$(node -e 'const o=require(process.argv[1]);process.stdout.write([o.commits.length,o.paths.length,o.infraPaths.join(","),o.commits.at(-1).subject].join(" "))' "$LR/deployer/outbox/available.json")"
+lr="$(node -e 'const o=require(process.argv[1]);process.stdout.write([o.commits.length,o.paths.length,o.rootPaths.join(","),o.commits.at(-1).subject].join(" "))' "$LR/deployer/outbox/available.json")"
+# BOS-2884: with ROOT_SCRIPTS=approve (the default) the deployer script is a root-run path, not an infra path.
 [[ $lr == "150 311 scripts/host-deployer.sh add 311 files" ]] || fail "long range: wanted 150 commits, 311 paths and host-deployer.sh, got: $lr"
 
 conf 0; reset_world blue "$cur"; hand_cases # BOS-2885

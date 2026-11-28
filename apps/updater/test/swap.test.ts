@@ -5,7 +5,7 @@ import { ALLOWED_CALLS } from "../src/docker.js";
 import { currentVersion, recover, runMove } from "../src/move.js";
 import { colourNetworks, colourSpec, migrateSpec, type SwapReady } from "../src/spec.js";
 import { stateStore, type State } from "../src/state.js";
-import { FakeDaemon, LABEL, NEW_COMMIT, OLD_COMMIT, swapConfig } from "./fake-daemon.js";
+import { FakeDaemon, HELPER_CFG, LABEL, NEW_COMMIT, OLD_COMMIT, swapConfig } from "./fake-daemon.js";
 import { closeAll, D_SERVER, ins, rel, setup } from "./swap-helpers.js";
 
 afterEach(closeAll);
@@ -39,10 +39,13 @@ describe("test 5: the swap's order, and nothing outside the allow-list", () => {
       "POST /networks/test_front/disconnect",
       "POST /networks/test_front/connect",
       "POST /containers/server-blue/stop?t=60",
+      // BOS-2925: the last write, after the old colour stopped.
+      'POST /images/prune?filters={"dangling":["true"],"until":["72h"]}',
     ]);
     // Before the backup: only the pulls and the pack installer, nothing on a colour.
     expect(w.slice(0, from).some((x) => x.includes("server-") || x.includes("/networks/") || x.includes("kill"))).toBe(false);
     expect(w.slice(0, from).filter((x) => x.startsWith("POST /images/create"))).toHaveLength(5);
+    expect(w.slice(0, from).filter((x) => /^POST \/images\/.+\/tag\?repo=.*boss-man-[a-z]+&tag=current$/.test(x))).toHaveLength(5);
   });
 
   test("every call that reached Docker is on the allow-list", async () => {
@@ -87,6 +90,88 @@ describe("test 5: the swap's order, and nothing outside the allow-list", () => {
     expect(second.daemon.names().sort()).toEqual(["server-blue", "server-green"]);
     expect(second.daemon.find("server-blue")!.labels["com.bossman.release"]).toBe("0.3.0");
     expect(second.daemon.calls.some((c) => c.method === "DELETE" && c.path.startsWith("/images/"))).toBe(true);
+  });
+});
+
+describe("BOS-2925: old untagged images are pruned after a finished swap", () => {
+  const pruneCalls = (d: FakeDaemon) => d.calls.filter((c) => c.path.startsWith("/images/prune"));
+
+  test("removes an old unused image, keeps the images the live and standby colours use, and the swap is done", async () => {
+    const s = await setup();
+    const liveImage = s.daemon.find("server-blue")!.image;
+    s.daemon.danglingImages.add("old-unused");
+    s.daemon.danglingImages.add(liveImage); // the standby (old) colour still uses this one: Docker keeps it
+    await runMove(s.deps, ins());
+    expect(s.state.get().stage).toBe("done");
+    expect(pruneCalls(s.daemon)).toHaveLength(1);
+    expect(s.daemon.pruned).toEqual(["old-unused"]);
+    expect(s.daemon.danglingImages.has(liveImage)).toBe(true);
+    // The prune never names an image and never asks for tagged ones too.
+    expect(decodeURIComponent(pruneCalls(s.daemon)[0]!.path)).not.toContain('"dangling":["false"]');
+  });
+
+  test("a failing prune is ignored: the swap still ends done", async () => {
+    const s = await setup();
+    s.daemon.pruneStatus = 500;
+    await runMove(s.deps, ins());
+    expect(pruneCalls(s.daemon)).toHaveLength(1);
+    expect(s.state.get().stage).toBe("done");
+    expect(s.state.get().error).toBeNull();
+    expect(s.state.get().currentVersion).toBe("0.2.0");
+  });
+
+  test("the new release's five images are tagged before anything else changes, so a release built long ago keeps them", async () => {
+    const s = await setup({ cfg: HELPER_CFG });
+    s.daemon.addLauncher("0.0.9");
+    await runMove(s.deps, ins());
+    expect(s.state.get().stage).toBe("done");
+    const pulled = [...s.daemon.images].filter((i) => i.includes("/boss-man-") && i.includes("@sha256:"));
+    // Every pulled image was untagged and "old" at pull time (the fake's worst case); the tag took it out of the prune's reach.
+    expect(s.daemon.tagged.sort()).toEqual(pulled.filter((i) => s.daemon.tagged.includes(i)).sort());
+    expect(s.daemon.tagged).toHaveLength(5);
+    expect(s.daemon.pruned).toEqual([]);
+    for (const i of s.daemon.tagged) expect(s.daemon.images.has(i), i).toBe(true);
+    // The launcher and the updater could be made from them afterwards.
+    expect(s.daemon.find("launcher")!.running).toBe(true);
+  });
+
+  test("the prune is the very last write, after the helpers moved and the updater was handled", async () => {
+    const s = await setup({ cfg: HELPER_CFG });
+    s.daemon.addLauncher("0.0.9");
+    await runMove(s.deps, ins());
+    const w = writes(s.daemon);
+    const prune = w.findIndex((x) => x.startsWith("POST /images/prune"));
+    expect(prune).toBe(w.length - 1);
+    expect(prune).toBeGreaterThan(w.findIndex((x) => x.includes("create?name=launcher-next")));
+  });
+
+  test("a runner image no container uses right now is kept: it is tagged, not just unused", async () => {
+    const s = await setup({ cfg: HELPER_CFG });
+    s.daemon.addLauncher("0.0.9");
+    await runMove(s.deps, ins());
+    const runner = [...s.daemon.images].find((i) => i.includes("/boss-man-runner@"))!;
+    expect([...s.daemon.containers.values()].some((c) => c.image === runner)).toBe(false);
+    s.daemon.danglingImages.add("older-untagged");
+    await s.docker.pruneImages(72);
+    expect(s.daemon.images.has(runner)).toBe(true);
+    expect(s.daemon.pruned).toEqual(["older-untagged"]);
+  });
+
+  test("when marking an image to keep fails, the move stops before anything live changes and prunes nothing", async () => {
+    const s = await setup();
+    s.daemon.tagStatus = 500;
+    await runMove(s.deps, ins());
+    expect(s.state.get().stage).not.toBe("done");
+    expect(s.daemon.calls.some((c) => c.path.startsWith("/images/prune") || c.path.includes("/exec") || c.path.includes("create?name=server-"))).toBe(false);
+    expect(s.daemon.find("server-blue")).toMatchObject({ running: true });
+  });
+
+  test("a move that ends before the swap finished prunes nothing", async () => {
+    const s = await setup();
+    s.daemon.newBootsHealthy = false;
+    await runMove(s.deps, ins());
+    expect(s.state.get().stage).not.toBe("done");
+    expect(pruneCalls(s.daemon)).toHaveLength(0);
   });
 });
 

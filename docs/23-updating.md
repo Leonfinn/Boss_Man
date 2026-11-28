@@ -48,7 +48,7 @@ If the health check fails, the script changes nothing by itself and prints the c
 
 Skip this step if you do not use the host deployer.
 
-The host deployer runs from its own copy of `scripts/host-deployer.sh`. A change to that script is never deployed from the panel (it is what root runs), so you apply it by hand with `scripts/deploy.sh` as the card says. That deploy refreshes the copy by itself with `scripts/install-deployer.sh`: it writes the new file beside the old one, keeps the owner and mode, and renames it over, so the new version is used from the deployer's next run. You do not need to copy anything.
+The host deployer runs from its own copy of `scripts/host-deployer.sh`. By default (`ROOT_SCRIPTS=approve` in the deployer's `host.conf`, docs/09) a change to that script, or to another script root runs, goes in with the ordinary Deploy card, which names the files and says they run as administrator. The deployer then swaps in the copy from the deployed commit with `scripts/install-deployer.sh`: it keeps the old one as `host-deployer.sh.prev`, and the run wrapper `deployer-run.sh` puts it back if the new one fails twice. With `ROOT_SCRIPTS=hand` the panel refuses such a change and you apply it by hand with `scripts/deploy.sh` as the card says. You do not need to copy anything either way.
 
 If the deploy output says "the deployer copy was not refreshed", or this is the first update that brings this feature in, the host's copy stays behind. Boss Man then puts a card on Decisions with the copy command for your folders, a check and an undo, and Settings → Server and runner → This server says "Deployer script: behind". Read the new script, then run the card's commands. The card closes by itself once the host runs the new copy.
 

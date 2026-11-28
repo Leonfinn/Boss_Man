@@ -68,7 +68,7 @@ export async function mergedAwaitingChecks(db: Db, ticketId: string): Promise<bo
   return !!t?.mergeCommit && unreportedAfterMerge(t.criteria, t.note).length > 0;
 }
 
-export type BlockedHold = { kind: "date" | "blocker" | "card" | "go_live" | "merged_watch" };
+export type BlockedHold = { kind: "date" | "blocker" | "card" | "go_live" | "merged_watch" | "check_watch" };
 
 /**
  * DR-061 Q2a, the one answer to "is this ticket held in Blocked?" (BOS-1532): what Blocked accepts on the way in
@@ -80,9 +80,9 @@ export type BlockedHold = { kind: "date" | "blocker" | "card" | "go_live" | "mer
  * the stored one. A date that has passed holds nothing. A state note that says "parked" is not a hold here: the
  * scheduler's release tells the assignee about it and leaves the ticket where it is (BOS-742).
  */
-export async function blockedHolds(db: Db, ticketId: string, opts: { now?: Date; blockedUntil?: Date | null } = {}): Promise<BlockedHold[]> {
+export async function blockedHolds(db: Db, ticketId: string, opts: { now?: Date; blockedUntil?: Date | null; watching?: boolean } = {}): Promise<BlockedHold[]> {
   const at = opts.now ?? new Date();
-  const [t] = await db.select({ blockedUntil: tickets.blockedUntil, goLiveWait: tickets.goLiveWait, mergeCommit: tickets.mergeCommit, criteria: tickets.acceptanceCriteria, note: tickets.stateNote }).from(tickets).where(eq(tickets.id, ticketId));
+  const [t] = await db.select({ blockedUntil: tickets.blockedUntil, goLiveWait: tickets.goLiveWait, mergeCommit: tickets.mergeCommit, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, checksTicketId: tickets.checksTicketId, watchingFor: tickets.watchingFor }).from(tickets).where(eq(tickets.id, ticketId));
   const until = opts.blockedUntil !== undefined ? opts.blockedUntil : (t?.blockedUntil ?? null);
   const holds: BlockedHold[] = [];
   if (until && until.getTime() > at.getTime()) holds.push({ kind: "date" });
@@ -94,6 +94,14 @@ export async function blockedHolds(db: Db, ticketId: string, opts: { now?: Date;
   // BOS-1907: BOS-1905 group 2. A merged ticket with after-merge criteria still unreported is held ("Merged, watching"):
   // it waits for its live check or watch, so Blocked needs no made-up date, link or card for it (R36 no longer refuses it).
   if (t?.mergeCommit && unreportedAfterMerge(t.criteria, t.note).length > 0) holds.push({ kind: "merged_watch" });
+  // BOS-2967: a check ticket never merges, so its watch (set_ticket_state watching_for, allowed once the build it checks
+  // has merged) is its hold: the trigger, the daily re-read or the end sweep (event-check-end.ts) moves it on. So a
+  // watching check is not "parked by date" either.
+  const watching = opts.watching ?? !!t?.watchingFor;
+  if (t && !t.mergeCommit && t.checksTicketId && watching) {
+    const [p] = await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, t.checksTicketId));
+    if (p?.mergeCommit) holds.push({ kind: "check_watch" });
+  }
   return holds;
 }
 

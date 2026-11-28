@@ -23,6 +23,8 @@ export const ALLOWED_CALLS: readonly Allowed[] = [
   { method: "POST", pattern: new RegExp(`^/images/create\\?fromImage=${IMAGE_REF}$`), what: "pull an image by digest" },
   { method: "GET", pattern: new RegExp(`^/images/${IMAGE_REF}/json$`), what: "read back a pulled image's digest" },
   { method: "DELETE", pattern: new RegExp(`^/images/${IMAGE_REF}$`), what: "delete an image whose digest did not match" },
+  { method: "POST", pattern: /^\/images\/prune\?filters=%7B%22dangling%22%3A%5B%22true%22%5D%2C%22until%22%3A%5B%22[0-9]{1,5}h%22%5D%7D$/, what: "remove old untagged images no container uses, after a finished swap (BOS-2925)" },
+  { method: "POST", pattern: new RegExp(`^/images/${IMAGE_REF}/tag\\?repo=[A-Za-z0-9._%-]{1,300}boss-man-(server|launcher|netguard|runner|runner-addons|updater)&tag=current$`), what: "tag a pulled release image `:current` so the prune keeps it (BOS-2925)" },
   // 941b: the swap.
   { method: "GET", pattern: /^\/containers\/json\?all=1&filters=[A-Za-z0-9%._=-]{1,300}$/, what: "list this install's containers by label (colours, standby)" },
   { method: "POST", pattern: new RegExp(`^/containers/${ID}/stop\\?t=[0-9]{1,4}$`), what: "stop a container of this install (the old colour becomes the standby)" },
@@ -313,6 +315,22 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
       if (r.status === 409) return false;
       if (r.status !== 200 && r.status !== 404) fail(r, "Removing the image failed");
       return true;
+    },
+    /** BOS-2925: gives a pulled image the tag `<repo>:<tag>` (the allow-list pins both to this release's image names and `current`). */
+    async tagImage(ref: string, repo: string, tag: string): Promise<void> {
+      const r = await call("POST", `/images/${encodeURIComponent(ref)}/tag?repo=${encodeURIComponent(repo)}&tag=${encodeURIComponent(tag)}`);
+      if (r.status !== 201) fail(r, "Tagging the image failed");
+    },
+    /**
+     * BOS-2925: removes untagged images older than `hours` that no container (running or stopped, so the standby colour's too)
+     * uses. Docker decides what is in use; the filters never include tagged images (no `dangling=false`). Returns the bytes freed.
+     */
+    async pruneImages(hours: number): Promise<number> {
+      const h = Math.min(Math.max(Math.trunc(hours), 1), 99999);
+      const filters = encodeURIComponent(JSON.stringify({ dangling: ["true"], until: [`${h}h`] }));
+      const r = await call("POST", `/images/prune?filters=${filters}`);
+      if (r.status !== 200) fail(r, "Pruning old images failed");
+      return json<{ SpaceReclaimed?: number }>(r)?.SpaceReclaimed ?? 0;
     },
   };
 }

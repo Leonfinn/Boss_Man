@@ -403,7 +403,15 @@ remove_second
 left2="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P2}_"; docker volume ls -q --filter "label=com.bossman.install=$P2")"
 [ -z "$left2" ] && ok "removing the second install left nothing of it behind" || bad "second install left: ${left2//$'\n'/ }"
 p_after="$(docker ps -aq --filter "label=com.bossman.install=$P" | sort | tr '\n' ' ')"
-[ "$p_before" = "$p_after" ] && ok "the first install's containers are the same after the second was removed" || bad "the first install's containers changed: before [$p_before] after [$p_after]"
+# The first install is live the whole time: its own updater may start a container of its own (a check or standby container) between the two
+# reads (BOS-2979). So the proof is that every container the first install had is still there with the same id (none removed or recreated by
+# removing the second); a container that only appears is listed, with its name, but is not a fault of the second's removal.
+p_lost=""
+for id in $p_before; do case " $p_after" in *" $id "*) ;; *) p_lost="$p_lost $id" ;; esac; done
+p_new=""
+for id in $p_after; do case " $p_before" in *" $id "*) ;; *) p_new="$p_new $id" ;; esac; done
+[ -z "$p_new" ] || echo "note: new container(s) of the first install since before the second: $(for id in $p_new; do docker ps -a --filter "id=$id" --format '{{.ID}} {{.Names}} {{.Status}}'; done | tr '\n' ';')"
+[ -z "$p_lost" ] && ok "none of the first install's containers was removed or recreated when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
 [ "$(docker inspect --format '{{.State.Running}}' boss-man-runner-smoke)" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"

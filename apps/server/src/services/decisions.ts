@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
 import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, recheckBackBy as backByAt, recheckLine, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
 import type { NotifyInput } from "./notifications.js";
+import { answerWakeTarget } from "./answer-wake-target.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
@@ -95,6 +96,7 @@ import { LESSONS_CAP, LESSON_DONT_ADD, LESSON_EDIT, LESSON_DROP, LESSON_MAX, les
 import { agents, budgetPolicies, companies, decisions, deploys, engagementMessages, engagements, keyResults, milestones, notifications, objectives, policyRules, projects, runnerEvents, runners, runs, ticketArtifacts, ticketDependencies, ticketImages, ticketMessages, tickets, wakes, watchdogActions, wikiPages } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
+import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
 import { openAlertsLine } from "./go-live-card.js";
 import { askedQuestion, decisionTicketIds, ownerActed, recentOwnerAnswer, quotedAnswer, similarQuestion } from "./stale-requests.js";
 import { infoAskOf, ownContentOf, reportBackNote, startedInfoAnswer } from "./owner-result.js";
@@ -297,7 +299,7 @@ export type DecisionContext =
    */
   | { type: "owner_setup"; ticketId: string; tickets?: { ticketId: string; title: string; why?: string | null; ifSkipped?: string | null }[]; steps: string[]; commit: string }
   /** Boss Man updating itself through the host deployer; `infra` ones are only an alert (the owner deploys those by hand on the host). */
-  | { type: "self_deploy"; target: "server" | "runner"; commit: string; fromCommit: string; runnerChanged?: boolean; /** Runner card only (DR-042 point 5): the live tickets whose only setup step is the runner update and whose merge the runners lack, named when the card was raised. */ tickets?: { ticketId: string; title: string }[]; /** Runner card only: raised by the owner's Build and update runners button, so it is never closed under them. */ requested?: boolean; infra?: boolean; /** Commit subjects, so the "updated" note says what changed. */ changes?: string[]; /** For an infra change the owner applies by hand: numbered steps, how to check it worked, and how to roll back. */ handSteps?: string[]; check?: string; rollback?: string; /** What the update contains, in plain words (BOS-213). */ update?: DeployUpdate; /** It carries the fix for a live problem (BOS-639): headed, paged once and sorted first. */ urgent?: DeployUrgent; result?: { result: string; message: string; at: string; /** R59: on a "replaced" end, the id of the card that replaced this one. */ by?: string }; /** Owner cards to do first, because this update restarts Boss Man (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its hand-apply steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** BOS-2554 (DR-076 A): the owner hold (id and state) the card was raised under after a failed update; a card whose hold has moved on is replaced. */ holdStamp?: string }
+  | { type: "self_deploy"; target: "server" | "runner"; commit: string; fromCommit: string; runnerChanged?: boolean; /** Runner card only (DR-042 point 5): the live tickets whose only setup step is the runner update and whose merge the runners lack, named when the card was raised. */ tickets?: { ticketId: string; title: string }[]; /** Runner card only: raised by the owner's Build and update runners button, so it is never closed under them. */ requested?: boolean; infra?: boolean; /** Commit subjects, so the "updated" note says what changed. */ changes?: string[]; /** For an infra change the owner applies by hand: numbered steps, how to check it worked, and how to roll back. */ handSteps?: string[]; check?: string; rollback?: string; /** What the update contains, in plain words (BOS-213). */ update?: DeployUpdate; /** It carries the fix for a live problem (BOS-639): headed, paged once and sorted first. */ urgent?: DeployUrgent; result?: { result: string; message: string; at: string; /** R59: on a "replaced" end, the id of the card that replaced this one. */ by?: string }; /** Owner cards to do first, because this update restarts Boss Man (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its hand-apply steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** BOS-2554 (DR-076 A): the owner hold (id and state) the card was raised under after a failed update; a card whose hold has moved on is replaced. */ holdStamp?: string; /** BOS-2901: a hand card that follows a phone Deploy card for this commit ("after the phone update"); the two cards are kept side by side. */ afterPhone?: string }
   /** The runner update's deadline question (services/maintenance.ts): stop the rest, wait more, or cancel. */
   | { type: "maintenance"; since: string; /** BOS-1377: the runs the card listed; "Stop these" touches no others. Absent on an older card. */ runIds?: string[] }
   /** An approved server update still waiting for a quiet machine (services/deploy-wait.ts, BOS-420): keep waiting, update now, or cancel. */
@@ -1239,7 +1241,7 @@ export async function releasedNote(db: Db, ticketId: string, answered?: { questi
  */
 export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }) {
   const blockers = await db
-    .select({ id: tickets.id, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
+    .select({ id: tickets.id, number: tickets.number, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
     .from(ticketDependencies)
     .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
@@ -1260,7 +1262,11 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
         .where(inArray(ticketArtifacts.ticketId, ids))
     : [];
   const asked = (question: string) => `${question.replace(/\s+/g, " ").trim().slice(0, UNBLOCKED_QUESTION_MAX)}${question.length > UNBLOCKED_QUESTION_MAX ? "…" : ""}`;
+  // BOS-2968: blockers an overlap hold waited on before review say what to do now, not only that they finished.
+  const overlap = ids.length ? await overlapHoldBlockers(db, ticketId) : new Set<string>();
+  const [co] = overlap.size ? await db.select({ prefix: companies.ticketPrefix }).from(companies).innerJoin(tickets, eq(tickets.companyId, companies.id)).where(eq(tickets.id, ticketId)) : [];
   const lines = blockers.flatMap((b) => {
+    if (b.id && overlap.has(b.id)) return [overlapReleasedLine([{ ref: ticketRef(co?.prefix, b.number), title: b.title ?? "" }])];
     if (b.id) {
       const outs = made.filter((m) => m.ticketId === b.id).map((m) => m.slug ?? m.title);
       return [`- "${b.title}" is done.${b.note ? ` Its note: ${b.note}` : ""}${outs.length ? ` It produced: ${outs.join(", ")}.` : ""}`];
@@ -4006,13 +4012,16 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // the ticket's work, so its current assignee hears it; the raiser is woken only while still the assignee. A card with
         // no ticket, the CEO's own card, and a ticket in review or done (the raiser may be its reviewer) wake the raiser as before.
         const [assignedNow] = onTicket?.id ? await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState, number: tickets.number }).from(tickets).where(eq(tickets.id, onTicket.id)) : [];
-        const [raisedBy] = await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, d.raisedByAgentId));
-        // Handed over means the raiser worked the ticket before (a run of theirs on it): an architect, PM or QA agent asking
-        // about a peer's ticket never owned it, and still hears its answer.
-        const couldHaveMoved = !!assignedNow?.assignee && !!d.raisedByAgentId && assignedNow.assignee !== d.raisedByAgentId && raisedBy?.role !== "ceo" && assignedNow.state !== "review" && assignedNow.state !== "done";
-        const [workedIt] = couldHaveMoved && onTicket?.id ? await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, onTicket.id), eq(runs.agentId, d.raisedByAgentId!))).limit(1) : [];
-        const moved = couldHaveMoved && !!workedIt;
-        if (moved && onTicket) {
+        const [raisedBy] = await db.select({ role: agents.role, name: agents.name, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.id, d.raisedByAgentId));
+        // BOS-2738: the ordered table in answer-wake-target.ts decides. "Worked it" is a run of the raiser's on the ticket.
+        const mightHandOver = !!assignedNow?.assignee && assignedNow.assignee !== d.raisedByAgentId && raisedBy?.role !== "ceo" && assignedNow.state !== "review" && assignedNow.state !== "done";
+        const [workedIt] = mightHandOver && onTicket?.id ? await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, onTicket.id), eq(runs.agentId, d.raisedByAgentId!))).limit(1) : [];
+        const target = answerWakeTarget({ hasTicket: !!onTicket?.id, raiserActive: !!raisedBy && !raisedBy.retiredAt, raiserIsCeo: raisedBy?.role === "ceo", ticketState: assignedNow?.state ?? null, assigneeIsRaiser: assignedNow?.assignee === d.raisedByAgentId, hasAssignee: !!assignedNow?.assignee, raiserWorkedTicket: !!workedIt });
+        const moved = target.wake === "assignee";
+        if (target.wake === "ceo") {
+          const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+          if (ceo) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket?.id ?? null, note: `${answerNote}\n(${raisedBy?.name ?? "The agent that raised card " + id} has left the company, so the answer comes to you.)` });
+        } else if (moved && onTicket) {
           // A released or kept ticket's assignee is already woken below ("unblocked" / "Not your card"); wake only when neither applies.
           if (![...unblocked, ...kept].some((t) => t.id === onTicket!.id)) await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}` });
           try {

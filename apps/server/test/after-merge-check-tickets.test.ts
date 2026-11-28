@@ -653,8 +653,8 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
       // Day 5: nothing yet.
       expect(await sweep(c, new Date(liveAt.getTime() + 5 * DAY), woken)).toEqual({ warned: 0, closed: 0 });
-      // 23 hours before the end: one warning, never repeated.
-      const warnAt = new Date(liveAt.getTime() + 7 * DAY - 23 * 3_600_000);
+      // A day before the end: one warning, never repeated. (A first warning later than that moves the end, BOS-2962.)
+      const warnAt = new Date(liveAt.getTime() + 6 * DAY);
       expect(await sweep(c, warnAt, woken)).toEqual({ warned: 1, closed: 0 });
       expect(await sweep(c, warnAt, woken)).toEqual({ warned: 0, closed: 0 });
       expect(woken).toEqual([{ agentId: c.dev.id, reason: "event check ending", ticketId: check!.id }]);
@@ -684,26 +684,33 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       expect((await c.row(checks.find((x) => x.checksCriterion === 3)!.id)).systemState).toBe("blocked");
     });
 
-    it("a check stored before the change, with or without a watch date, is never closed or warned by it", async () => {
+    // BOS-2934 changed this: a check from before BOS-2863 now gets an end too (it was never closed or warned before).
+    it("a check stored before the change, past its 7 days, gets a day's notice and is warned before it closes", async () => {
       const c = await setup();
       const { made, liveAt } = await mergedBuild(c, [EVENT]);
       const [check] = await checksOf(c, made.id!);
       const old = new Date(EVENT_CHECK_END_FROM.getTime() - 3_600_000);
-      for (const watchUntil of [null, new Date(liveAt.getTime() + 2 * DAY)]) {
-        await c.db.update(tickets).set({ systemState: "blocked", createdAt: old, watchUntil }).where(eq(tickets.id, check!.id));
-        const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
-        expect(await sweep(c, new Date(liveAt.getTime() + 30 * DAY), woken)).toEqual({ warned: 0, closed: 0 });
-        expect(woken).toEqual([]);
-      }
-      expect((await c.row(check!.id)).systemState).toBe("blocked");
+      await c.db.update(tickets).set({ systemState: "blocked", createdAt: old, watchUntil: new Date(liveAt.getTime() + 2 * DAY) }).where(eq(tickets.id, check!.id));
+      const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
+      const at = new Date(liveAt.getTime() + 30 * DAY);
+      expect(await sweep(c, at, woken)).toEqual({ warned: 1, closed: 0 });
+      expect(woken.map((w) => w.ticketId)).toEqual([check!.id]);
+      expect((await c.row(check!.id)).watchUntil?.toISOString()).toBe(new Date(at.getTime() + DAY).toISOString());
+      expect(await sweep(c, new Date(at.getTime() + DAY + 60_000), woken)).toEqual({ warned: 0, closed: 1 });
+      expect((await c.row(check!.id)).systemState).toBe("done");
     });
 
+    // BOS-2962: a date passed with no warning first gets a day's notice instead of closing on the spot.
     it("an author's earlier end date wins, and a build not yet live has no end", async () => {
       const c = await setup();
       const { made, liveAt } = await mergedBuild(c, [EVENT]);
       const [check] = await checksOf(c, made.id!);
       await c.db.update(tickets).set({ systemState: "blocked", watchUntil: new Date(liveAt.getTime() + 2 * DAY) }).where(eq(tickets.id, check!.id));
-      expect(await sweep(c, new Date(liveAt.getTime() + 3 * DAY), [])).toEqual({ warned: 0, closed: 1 });
+      // First seen a day after its date: warned, the end moved a day on, then closed.
+      const seen = new Date(liveAt.getTime() + 3 * DAY);
+      expect(await sweep(c, seen, [])).toEqual({ warned: 1, closed: 0 });
+      expect((await c.row(check!.id)).watchUntil?.toISOString()).toBe(new Date(seen.getTime() + DAY).toISOString());
+      expect(await sweep(c, new Date(seen.getTime() + DAY + 60_000), [])).toEqual({ warned: 0, closed: 1 });
       const c2 = await setup();
       const made2 = await c2.create(c2.co.ceo.id, { title: "Not merged", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, EVENT] });
       const farFuture = new Date(liveAt.getTime() + 30 * DAY);
@@ -726,6 +733,8 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       const liveB = new Date(liveAt.getTime() + 3 * DAY);
       await c.db.update(tickets).set({ mergeCommit: "e".repeat(40), mergedAt: liveB, liveAt: liveB, systemState: "done" }).where(eq(tickets.id, second.id!));
       expect(await sweep(c, firstEnd, [])).toEqual({ warned: 0, closed: 0 });
+      // BOS-2962: nothing closes unwarned: warned a day before (a full day's notice, so the end stays put), then closed.
+      expect(await sweep(c, new Date(liveB.getTime() + 6 * DAY), [])).toEqual({ warned: 1, closed: 0 });
       expect(await sweep(c, new Date(liveB.getTime() + 7 * DAY + 60_000), [])).toEqual({ warned: 0, closed: 1 });
       for (const id of [made.id!, second.id!]) {
         const b = await c.row(id);

@@ -39,7 +39,7 @@ sections:
   - Being checked
   - Costliest tasks
   - Filter tasks
-  - Merged, watching
+  - Merged
   - Month by month
   - On your subscriptions
   - Passed, held

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { BULK_TICKET_MAX, isLiveCheckWait, POINTS_EXPLAINED, ticketRef, type Criterion } from "@boss-man/shared";
+import { BULK_TICKET_MAX, GO_LIVE_EXPLAINED, isLiveCheckWait, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -29,13 +29,14 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
 import { HeldBehindFixLine, heldSummary, type MergeLine } from "../components/MergesStuckBanner";
 
 const DONE_SHOWN = 8;
 const PARKED_SHOWN = 4;
-/** A merged ticket whose watch has run past its end date (the agent's date, or the 14-day default): it sorts first in Merged, watching. */
+/** A merged ticket whose watch has run past its end date (the agent's date, or the 14-day default): it sorts first in the Merged lane. */
 const watchPastEnd = (t: { watchEndsAt?: string | null }) => !!t.watchEndsAt && Date.parse(t.watchEndsAt) < Date.now();
 /** Past the 14-day default with no date from the agent: the amber "No date" tag; whole days since the watch began. */
 const watchNoDateDays = (t: { watchEndsAt?: string | null; watchUntil?: string | null }) => (t.watchEndsAt && !t.watchUntil && watchPastEnd(t) ? 14 + Math.floor((Date.now() - Date.parse(t.watchEndsAt)) / 86_400_000) : null);
@@ -721,6 +722,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
           </span>
         )}
         {isLiveCheckWait(t) && <span className="tag green">Merged</span>}
+        {isLiveCheckWait(t) && t.goLiveWaiting && <span className="tag" title={GO_LIVE_EXPLAINED}>Waiting for go-live</span>}
         {isLiveCheckWait(t) && watchNoDateDays(t) !== null && <span className="tag amber">No date · {watchNoDateDays(t)} days</span>}
         {t.wipExempt === "busy" && !isLiveCheckWait(t) && <span className="tag">Agent busy</span>}
         {t.hold && (
@@ -1021,7 +1023,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const laneList = (board.data?.columns ?? []).flatMap((col): Array<{ col: typeof col; tickets: typeof col.tickets; mine: boolean; merging?: boolean; held?: boolean; liveCheck?: boolean; checking?: boolean }> => {
     const open = col.tickets.filter((t) => !t.waitingOnOwner);
     // BOS-1636: merged work in Blocked that only waits for its after-merge check is not stuck: its own lane, shown only when there is some.
-    // BOS-1907: the lane is "Merged, watching". A merged ticket still in In progress (merged before the change) shows here too.
+    // BOS-1907: the lane is "Merged" (BOS-2965). A merged ticket still in In progress (merged before the change) shows here too.
     if (col.systemState === "blocked") {
       const live = [...open.filter(isLiveCheckWait), ...(board.data?.columns ?? []).filter((c) => c.systemState === "in_progress").flatMap((c) => c.tickets.filter((t) => !t.waitingOnOwner && isLiveCheckWait(t)))];
       return [{ col, tickets: open.filter((t) => !isLiveCheckWait(t)), mine: false }, ...(live.length ? [{ col, tickets: live, mine: false, liveCheck: true }] : [])];
@@ -1067,11 +1069,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     inProgress: (progressCol?.tickets ?? []).filter((t) => !t.waitingOnOwner && !t.wipExempt && !t.recurring && !t.ownCheck && passes(t)).length,
     nextUp: (readyCol?.tickets ?? []).filter((t) => t.nextUp && passes(t)).length,
     beingChecked: (lanes.find((l) => l.checking)?.tickets.filter(passes).length ?? 0) + (progressCol?.tickets ?? []).filter((t) => !t.waitingOnOwner && !t.wipExempt && !t.recurring && t.ownCheck && passes(t)).length,
-    watching: lanes.find((l) => l.liveCheck)?.tickets.filter(passes).length ?? 0,
+    // BOS-2934: the lane in two counts, each watch once (a check ticket counts with its build while that is in the lane too).
+    waitingGoLive: lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "go-live").length ?? 0,
+    watching: lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "watching").length ?? 0,
   };
   // BOS-1910: every shown card the watchdog has handed on, in lane order; the strip links to the first.
   const stuckCards = lanes.flatMap((l) => l.tickets.filter((t) => t.looksStuck && passes(t)));
-  const standingTargets = { inProgress: progressCol ? `lane-${progressCol.id}` : undefined, nextUp: readyCol ? `lane-${readyCol.id}` : undefined, beingChecked: "lane-being-checked", watching: "lane-live-check" };
+  const standingTargets = { inProgress: progressCol ? `lane-${progressCol.id}` : undefined, nextUp: readyCol ? `lane-${readyCol.id}` : undefined, beingChecked: "lane-being-checked", waitingGoLive: "lane-live-check", watching: "lane-live-check" };
   const rename = async (columnId: string, name: string) => {
     // The columns endpoint takes the whole list, so send every column with only this one renamed.
     await api(`/api/projects/${current!.id}/columns`, { method: "PUT", body: board.data!.columns.map((c) => ({ name: c.id === columnId ? name : c.name, systemState: c.systemState, wipLimit: c.wipLimit })) });
@@ -1430,7 +1434,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             const done = col.systemState === "done";
             const rows = done ? [...shown].sort((x, y) => (y.lastActivityAt ?? "").localeCompare(x.lastActivityAt ?? "")) : shown;
             const visible = done && !allDone && !words.length ? rows.slice(0, DONE_SHOWN) : rows;
-            // BOS-1909: parked lanes show 4 cards then "Show N more"; in Merged, watching a watch past its end sorts first.
+            // BOS-1909: parked lanes show 4 cards then "Show N more"; in the Merged lane a watch past its end sorts first.
             const parked = !!liveCheck || !!checking;
             const parkedKey = liveCheck ? "live-check" : "being-checked";
             const parkedRows = liveCheck ? [...shown].sort((x, y) => Number(watchPastEnd(y)) - Number(watchPastEnd(x))) : shown;
@@ -1471,13 +1475,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     <span className="lane-hint">Handed in. Boss Man is running each quick check, and nobody is asked to review until it passes. If it fails, the task goes back to its agent. Nothing is stuck.</span>
                   </header>
                 ) : liveCheck ? (
-                  <header className="lane-head">
-                    <div className="lane-title">
-                      <h2 id="lane-live-check" tabIndex={-1}>Merged, watching</h2>
-                      <span className="mono">{shown.length}</span>
-                    </div>
-                    <span className="lane-hint">Already merged. Each card says what it waits for. Nothing is stuck and none of these count as blocked.</span>
-                  </header>
+                  <WatchLaneHead tickets={shown} />
                 ) : renaming === col.id ? (
                   <RenameColumn col={col} onCancel={() => setRenaming(null)} onSave={async (name) => { await rename(col.id, name); setRenaming(null); }} />
                 ) : (

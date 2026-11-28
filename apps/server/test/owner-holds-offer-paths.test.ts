@@ -52,7 +52,8 @@ const SENDS: Record<string, string> = {
 
 describe("every update offer path asks the owner hold (DR-076 A)", () => {
   it("lists each call site that raises a server or runner card", () => {
-    expect(sites(/\braise\("server",/).sort()).toEqual(Object.keys(RAISE_SERVER).sort());
+    // sync raises up to three cards (BOS-2901: phone card, hand card, plain card), all behind its one heldFor check
+    expect([...new Set(sites(/\braise\("server",/))].sort()).toEqual(Object.keys(RAISE_SERVER).sort());
     expect(sites(/\braise\("runner",/).sort()).toEqual(Object.keys(RAISE_RUNNER).sort());
     expect([...new Set(sites(/\braiseRunner\(/))].sort()).toEqual(Object.keys(RAISE_RUNNER_CALLERS).sort());
   });

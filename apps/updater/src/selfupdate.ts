@@ -32,7 +32,7 @@ export type Next = { version: string; digest: string };
  * process should exit; the server route does it after the answer is sent) or "failed" (the old updater keeps running).
  * `pending` is a move the new updater must carry on with (layout-first update).
  */
-export async function selfUpdate(d: SwapDeps, release: Release, pending: { version: string; serverDigest: string } | null): Promise<"skipped" | "handed-over" | "failed"> {
+export async function selfUpdate(d: SwapDeps, release: Release, pending: { version: string; serverDigest: string; runnerAddons?: boolean } | null): Promise<"skipped" | "handed-over" | "failed"> {
   const { cfg, docker, state } = d;
   const entry = release.images["boss-man-updater"];
   const gate = d.gate;

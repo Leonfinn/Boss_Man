@@ -7,7 +7,7 @@
 
 The add-on shows as Working once the runners are on the new image. To remove one, take its id out of the line and update again.
 
-An install made from ready-made images ([docs/35](35-install-from-images.md)) pulls one runner image without add-ons and cannot build one, so add-ons are not available there yet (28 Nov 2026). Use an install from the source code if you need them.
+**On an install from published images** (no source checkout) there is no `.env` line and no build: tick the add-ons in Settings and install the next release, which downloads a ready-made runner image with both add-ons in it. See "Runner add-ons" in [docs/35-install-from-images.md](35-install-from-images.md).
 
 The rest of this page is the design.
 

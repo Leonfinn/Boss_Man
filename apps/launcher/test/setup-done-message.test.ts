@@ -8,7 +8,8 @@ describe("setup's closing message (BOS-2846)", () => {
     expect(m).toContain("master.key is in the Docker volume boss-man_config");
     expect(m).toContain("boss-man_db-secret");
     expect(m).toContain("-v boss-man_config:/from/config:ro -v boss-man_db-secret:/from/db-secret:ro");
-    expect(m).toContain("tar czf /to/boss-man-keys.tgz -C /from .");
+    expect(m).toContain("(umask 077;");
+    expect(m).toContain("tar czf - -C /from . > boss-man-keys.tgz)");
     expect(m).toMatch(/another machine/);
   });
 

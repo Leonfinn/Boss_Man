@@ -42,7 +42,38 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bpace\b/i,
     glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
+  {
+    // BOS-2934: the Board's "Merged" lane, its card tag and the Dashboard strip count these apart from "watching".
+    id: "waiting-for-go-live",
+    term: "Waiting for go-live",
+    meaning: "Merged, but the update that carries it is not on the server or the runners yet.",
+    pattern: /\bwaiting for go-live\b/i,
+  },
+  {
+    // BOS-2965: "watching" is only the live half of the Board's "Merged" lane, never the lane's total.
+    id: "watching",
+    term: "Watching",
+    meaning: "Merged and live, and its after-merge check is still being made. It moves on by itself.",
+    pattern: /\bwatching\b/i,
+  },
 ];
+
+/** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
+export const GO_LIVE_EXPLAINED = OWNER_TERMS.find((t) => t.id === "waiting-for-go-live")!.meaning;
+/** BOS-2965: the meaning of "watching", for the screens that show the word. */
+export const WATCHING_EXPLAINED = OWNER_TERMS.find((t) => t.id === "watching")!.meaning;
+
+/**
+ * BOS-2965: the words for the merged-work counts, one phrase per count. The owner read "Merged, watching 60" on the
+ * lane heading (go-live + watching) and "58 merged, watching" on the strip (watching alone) as a fault. The Board
+ * strip, the lane heading and counts, and the Dashboard all take their words from here, so a phrase names one count.
+ */
+export const WATCH_WORDS = {
+  /** The lane heading; its number is goLive + watching. */
+  lane: "Merged",
+  goLive: "waiting for go-live",
+  watching: "watching",
+} as const;
 
 const norm = (s: string): string => s.trim().toLowerCase().replace(/[\s_]+/g, "-");
 

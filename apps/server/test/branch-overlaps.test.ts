@@ -47,7 +47,7 @@ describe("one note per pair (BOS-2179)", () => {
     expect(onA).toBe(overlapNoteText({ ref: `BOS-${b.number}`, title: b.title, state: "in_progress" }, ["src/merge.ts"]));
     expect(onB).toContain(`Changes the same files as BOS-${a.number} "Change the review page" (in review): src/merge.ts.`);
     expect(onB).not.toContain("pnpm-lock.yaml");
-    expect(onB).toContain("Advisory only: nothing is held");
+    expect(onB).toContain("Nothing is held yet. Once one is approved, the other waits for it to merge before its reviews open.");
 
     // Recorded again with the same shared file (a second move to review, an approval, a merge attempt, a restart): no repeat.
     await recordBranchFiles(db, b.id, ["src/merge.ts", "src/other.ts"]);

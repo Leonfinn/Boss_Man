@@ -41,7 +41,11 @@ export type State = {
   /** The digest of the new updater, when the updater's own hand-over is in progress. */
   nextUpdater: string | null;
   /** A move the new updater carries on with after the updater updated itself first (a release that needs a newer layout). */
-  pending: { version: string; serverDigest: string } | null;
+  pending: { version: string; serverDigest: string; runnerAddons?: boolean } | null;
+  /** BOS-2935: which runner image the last move chose. "addons" only when the owner's flag was on AND the release's add-ons image was pulled. */
+  runnerImage: "plain" | "addons";
+  /** One plain sentence when the flag was on but the plain runner was used instead; null otherwise. Shown with the move's report. */
+  addonsNote: string | null;
   /** The commit the new colour must report (from the signed release), kept so a restart can still judge the new colour. */
   commit: string | null;
   /** BOS-1227: the release the launcher was last moved to ("moved"), or the one still waiting to move ("pending": runs were starting, or it failed). */
@@ -50,7 +54,7 @@ export type State = {
   reconcile: { at: string; notes: string[] } | null;
 };
 
-export const emptyState = (now: string): State => ({ stage: "idle", version: null, serverDigest: null, startedAt: null, updatedAt: now, error: null, report: null, live: null, idle: null, soakUntil: null, backup: null, restore: false, currentVersion: null, nextUpdater: null, pending: null, commit: null, helpers: { release: null, status: "none", note: null }, reconcile: null });
+export const emptyState = (now: string): State => ({ stage: "idle", version: null, serverDigest: null, startedAt: null, updatedAt: now, error: null, report: null, live: null, idle: null, soakUntil: null, backup: null, restore: false, currentVersion: null, nextUpdater: null, pending: null, runnerImage: "plain", addonsNote: null, commit: null, helpers: { release: null, status: "none", note: null }, reconcile: null });
 
 export function stateStore(dir: string, now: () => string = () => new Date().toISOString()) {
   const file = path.join(dir, "state.json");
