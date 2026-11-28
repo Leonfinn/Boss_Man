@@ -724,6 +724,14 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       rm -rf "$stage" "$work"; printf 'host reporting skipped: could not make %s for the report.\n' "$work" >&2
       report_stale "root could not make the report's work folder"; return 1
     fi
+    # The docker reads root made live in the root-700 state/report-docker, which the reporter (run as the checkout's
+    # owner) could not open; hand their text over in a folder inside the run's own work folder instead, so the report
+    # still carries the containers. Only root's recorded text goes across: the reporter never reaches state/.
+    if [[ -d $STATE/report-docker ]] &&
+      mkdir -p "$work/docker" 2>/dev/null && cp -f "$STATE/report-docker"/*.txt "$work/docker/" 2>/dev/null &&
+      chown -R "$uid:$gid" "$work/docker" 2>/dev/null && chmod -R 700 "$work/docker" 2>/dev/null; then
+      BOSSMAN_REPORT_DOCKER_DIR="$work/docker"
+    fi
     if ! : >"$out_file" || ! : >"$err_file" || ! chmod 644 "$out_file" "$err_file"; then
       rm -rf "$stage" "$work"; printf 'host reporting skipped: could not open %s.\n' "$out_file" >&2
       report_stale "root could not open the report's files"; return 1

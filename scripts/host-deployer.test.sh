@@ -4,6 +4,17 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'kill "${hook_pid:-0}" 2>/dev/null || true; rm -rf "$T"' EXIT
+# BOS-2890: CI runs this suite as root (SHELL_TEST_AS_ROOT=1, .github/workflows/ci.yml). On a real host root runs the
+# deployer from the owner's checkout, never a root-owned one, and the report runs as that owner. So when this runs as
+# root the shared checkout is given to an unprivileged user here too, and the temp root is made traversable (not
+# listable) so that user can reach it; otherwise every ordinary tick/--report would be refused as "owned by root" and
+# the cases would no longer model a real host. BOSSMAN_TEST_OWNER names the account (default nobody).
+TEST_OWNER=""
+if [[ $(id -u) == 0 ]]; then
+  TEST_OWNER="${BOSSMAN_TEST_OWNER:-nobody}"
+  id -u "$TEST_OWNER" >/dev/null 2>&1 || fail "root run: the test owner account '$TEST_OWNER' does not exist (set BOSSMAN_TEST_OWNER)"
+  chmod 711 "$T" # traversable, not listable: the owner can reach its checkout, not read the whole temp root
+fi
 fail() { echo "FAIL: $*"; [[ -z ${DEBUG:-} ]] || { cat "${DL:-/dev/null}" "$D/deployer.log"; }; exit 1; }
 # gpush <repo> <push args...>: git push with git's stderr kept; a failed push ends the whole test, naming the helper
 # and printing git's message (BOS-1835). Used inside $(...) too, where exit ends only the subshell, so signal $$.
@@ -39,6 +50,8 @@ echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main
 base="$(git -C "$T/w" rev-parse HEAD)"
 git clone -q "$T/origin.git" "$T/src"
+# BOS-2890: as root, the checkout is the unprivileged owner's, as on a real host (see TEST_OWNER above).
+[[ -z $TEST_OWNER ]] || chown -R "$TEST_OWNER" "$T/src"
 push() { # file: change a file and push main; prints the new sha
   mkdir -p "$(dirname "$T/w/$1")"; echo "$RANDOM" >"$T/w/$1"
   git -C "$T/w" add -A; git -C "$T/w" commit -qm "change $1"; gpush "$T/w" origin HEAD:main
@@ -504,6 +517,10 @@ rm -f "$D/outbox/host.json"; : >"$STUB_LOG"
 cp "$here/host-report.sh" "$T/src/scripts/host-report.sh"
 "$T/fd/hd.sh" --facts >"$T/out" 2>&1 || { cat "$T/out"; fail "host-deployer --facts exited non-zero"; }
 has "$D/outbox/host.json" '"container_status"'
+# BOS-2890: the docker reads are root's, so a run as root must hand them to the reporter (run as the checkout's owner)
+# through a folder that owner can read. If they were left in the root-700 state folder the report would come back with
+# no containers at all, so this checks the fake docker's world actually reached the report, not just the key.
+node -e 'const c=require(process.argv[1]).checks.container_status;if(!c||!(c.total>0))process.exit(1)' "$D/outbox/host.json" || fail "--facts lost the docker facts: $(cat "$D/outbox/host.json")"
 [[ -e $D/inbox/request.json ]] || fail "--facts took the request"
 [[ ! -s $STUB_LOG ]] || fail "--facts ran a deploy: $(cat "$STUB_LOG")"
 rm -f "$D/inbox/request.json"
