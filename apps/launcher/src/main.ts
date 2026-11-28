@@ -23,11 +23,12 @@ import { dropToUnprivileged, hostPathOfMount, noteSocketGroup } from "./startup.
 import { allowedThreads, formatCpuList, parseReservedThreads, planReserve, siblingsFromSysfs } from "./cpu-layout.js";
 import { dockerClient } from "./docker.js";
 import { sweepOwnVolumes } from "./volume-sweep.js";
+import { clearLegacyVolumes, renderResult } from "./legacy-volumes.js";
 import { watchGuardEvents } from "./guard-events.js";
 import { CHECKS_FILE, launcher, launcherServer } from "./launcher.js";
 import { releaseReader } from "./release-current.js";
 import { checkSetup, explainError } from "./selfcheck.js";
-import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parsePackVolume, parsePids, parsePnpmStoreDir, parseStack, type LauncherConfig } from "./spec.js";
+import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parsePackVolume, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, type LauncherConfig } from "./spec.js";
 
 const env = process.env;
 // The image install (BOS-974) starts as root with SETUID/SETGID only; this joins the Docker socket's group and drops to uid 1000 before anything else.
@@ -118,6 +119,19 @@ const api = launcher(cfg, docker);
 if (process.argv[2] === "recreate-all") {
   const done = await api.recreateAll();
   console.log(done.length ? `Recreated: ${done.join(", ")}` : "No runners to recreate.");
+  process.exit(0);
+}
+
+// BOS-2936: `node dist/main.js clear-old-volumes` is a dry run that lists the old unlabelled orphan volumes it can prove are Boss Man's;
+// `... clear-old-volumes --approve <plan id>` removes exactly that approved list (legacy-volumes.ts).
+if (process.argv[2] === "clear-old-volumes") {
+  const flag = process.argv[3];
+  const approved = flag === "--approve" ? process.argv[4] : undefined;
+  if (flag && (flag !== "--approve" || !approved || !/^[0-9a-f]{16}$/.test(approved))) {
+    console.error("Usage: clear-old-volumes [--approve <16-character plan id from the dry run>]");
+    process.exit(2);
+  }
+  console.log(renderResult(await clearLegacyVolumes(docker, runnerImageOf(cfg), approved)));
   process.exit(0);
 }
 

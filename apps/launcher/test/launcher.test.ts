@@ -40,6 +40,9 @@ function fakeDocker() {
     async unusedVolumes() {
       return [];
     },
+    async volumeSizes() {
+      return {};
+    },
     async removeVolume() {
       return true;
     },
