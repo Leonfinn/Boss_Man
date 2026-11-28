@@ -1,5 +1,5 @@
 // Settings and limits (R30, R61, BOS-798, BOS-313, BOS-1029), owner only. Moved out of app.ts unchanged
-// (BOS-298 step 15): the risk-tier help, the run and WIP limits, and the check-queue and merged-result settings.
+// (BOS-298 step 15): the risk-tier help, the run and WIP limits, and the check-queue settings (the merged-result switch went with legacy check mode, BOS-1503).
 // The caller passes its owner scope, so requireOwner and the app's error handler still apply: this registers
 // routes on that instance rather than through app.register, which would add a new scope.
 import type { FastifyInstance } from "fastify";
@@ -144,7 +144,6 @@ export function settingsLimitsRoutes(
     const reported = live.map((r) => checks.runnerSlots(r.id)).filter((n): n is number => typeof n === "number");
     const effectiveSlots = reported.length ? Math.min(slots, ...reported) : slots;
     return {
-      mode: await checkQueueSvc.mode(),
       slots,
       effectiveSlots,
       runnerSlotsReported: reported.length ? Math.min(...reported) : null,
@@ -169,29 +168,23 @@ export function settingsLimitsRoutes(
   owner.put("/api/settings/check-queue", async (req) => {
     // `train` is optional, so an older page that doesn't send it leaves the switch as it was.
     // BOS-1602: `runnerPolicy` is optional too (an older page leaves it as it was); kept for merges can't exceed the slots.
+    // BOS-1503: the server queue is the only mode. A page from before still sends `mode: "server"`, which is accepted and
+    // ignored; "legacy" is refused with the reason rather than quietly not applied.
     const b = z
-      .object({ mode: z.enum(["legacy", "server"]), slots: z.number().int().min(1).max(MAX_CHECK_SLOTS), train: z.boolean().optional(), runnerPolicy: Policy.optional(), laneAgeMinutes: z.number().int().min(0).max(MAX_BACKGROUND_LANE_AGE_MINUTES).optional() })
+      .object({ mode: z.literal("server", { error: "The legacy check mode was removed (BOS-1503): checks always go through the server queue." }).optional(), slots: z.number().int().min(1).max(MAX_CHECK_SLOTS), train: z.boolean().optional(), runnerPolicy: Policy.optional(), laneAgeMinutes: z.number().int().min(0).max(MAX_BACKGROUND_LANE_AGE_MINUTES).optional() })
       .refine((v) => !v.runnerPolicy || v.runnerPolicy.mergeKept <= v.slots, { message: "Kept for merges can't be more than the runner's check slots." })
       .parse(req.body);
-    const was = await checkQueueSvc.mode();
     const slotsWere = await checkQueueSvc.slots();
     await checkQueueSvc.setSlots(b.slots);
     if (b.runnerPolicy) await checkQueueSvc.setRunnerPolicy(b.runnerPolicy);
-    await checkQueueSvc.setMode(b.mode);
     if (b.train !== undefined) await checkQueueSvc.setTrain(b.train);
     // Optional too: an older page leaves the background-lane wait as it was.
     if (b.laneAgeMinutes !== undefined) await checkQueueSvc.setLaneAge(b.laneAgeMinutes);
     // BOS-993: no .env edit. The launcher is told the new number and the runners are recreated through the same drain a
     // setting change uses (each as its company goes idle, agents woken afterwards), but only when a runner would really change.
     const applying = launch.enabled && b.slots !== slotsWere ? await pushToRunners() : false;
-    // Back to legacy: nothing starts queued jobs any more, so each is cancelled with its reason and whoever asked is told
-    // (an agent is woken to run check-quick.sh itself; a merge waiting on one gets the usual "check stopped" card). Running jobs finish.
-    let cancelled = 0;
-    if (was === "server" && b.mode === "legacy")
-      for (const id of await checkQueueSvc.queuedIds())
-        if (await checks.cancel(id, "The owner switched the check queue off (back to legacy), so this queued check will not run. Run scripts/check-quick.sh yourself, as before.")) cancelled++;
-    if (b.mode === "server") await checks.pump();
-    return { ...(await checkQueueView()), cancelled, applying };
+    await checks.pump();
+    return { ...(await checkQueueView()), applying };
   });
   // BOS-1072: the main-CI watcher's switch and the plain line it keeps for each project.
   const mainCiView = async () => ({ on: await mainCi.isOn(), projects: await mainCi.statuses() });
@@ -282,9 +275,6 @@ export function settingsLimitsRoutes(
     const q = z.object({ companyId: Uuid.optional(), tz: z.string().max(64).optional() }).parse(req.query);
     return checkLineStats(db, { companyId: q.companyId, timeZone: q.tz });
   });
-  // BOS-313: check the merged result before pushing it (off by default while it rolls out).
-  owner.get("/api/settings/check-merged-result", async () => ({ on: await review.checkMergedResult() }));
-  owner.put("/api/settings/check-merged-result", async (req) => ({ on: await review.setCheckMergedResult(z.object({ on: z.boolean() }).parse(req.body).on) }));
   // BOS-1070: the merge gate waits for GitHub CI on the merge commit before it merges.
   owner.get("/api/settings/wait-for-ci", async () => ({ on: await review.waitForCi() }));
   owner.put("/api/settings/wait-for-ci", async (req) => ({ on: await review.setWaitForCi(z.object({ on: z.boolean() }).parse(req.body).on) }));

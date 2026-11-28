@@ -28,7 +28,7 @@ export const COVERED_WHY = "is covered by";
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, checkMerged } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
   // Everything here sits behind the switch: off, the flow below is unchanged.
@@ -369,7 +369,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         return null;
       case "known_red":
         // R40: no "ci" pass row on purpose: this tree never passed GitHub CI, so no later run may reuse it as green.
-        // The gate's own check still decides: alongsideCi waits for it (known_red isn't in ciStops), ciThenChecked runs it next.
+        // The gate's own check still decides: alongsideCi waits for it (known_red isn't in ciStops).
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI failed only in ${o.jobs.join(", ")}, which also fails on main (${o.refs.join(", ")}) and which this branch doesn't touch, so it merges on Boss Man's own check. Nothing to do.` });
         startCiWaiters();
         return null;
@@ -420,7 +420,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
           : "- the workflow failed before any job ran; open the commit's checks on GitHub";
         // As for the gate's own check (checkFailed, BOS-1173): a merge-check fix marked, or a waits-on link added, while
         // CI ran means the failure is main's until that fix is in force (BOS-1643). The throw ends the attempt held, the
-        // way checkFailed's does: ciVerdict is awaited inside alongsideCi / ciThenChecked, so it reaches the landing.
+        // way checkFailed's does: ciVerdict is awaited inside alongsideCi, so it reaches the landing.
         const waiting = await holdForWaits(ticketId);
         if (waiting) throw waiting;
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: prep.commit, kind: "ci", passed: false, detail: (jobs.join(", ") || "workflow failed").slice(0, 500) });
@@ -542,10 +542,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     return v ? { status: "early", result: v } : null;
   };
 
-  // The project's checks on the branch, through the gate (legacy mode). Without CI they run here, before the merge, as
-  // always; with CI they run inside the split merge below, beside the CI wait.
-  const legacyChecks = async (stop: CiStop): Promise<LandOnceResult | null> => {
-  for (const command of checkMerged || serverChecks ? [] : checks) {
+  // The project's checks on the branch, through the in-process gate, for a merge the check queue doesn't take: a pull-request
+  // landing (BOS-1503 retired legacy check mode, so every other merge with checks is a queued job). Without CI they run here,
+  // before the merge; with CI they run inside the split merge, beside the CI wait.
+  const unqueuedChecks = async (stop: CiStop): Promise<LandOnceResult | null> => {
+  for (const command of serverChecks ? [] : checks) {
     await touch();
     // Through the gate: at most N checks run at once. A runner that doesn't answer counts as an infra failure too.
     const runCheck = (alone: boolean) =>
@@ -585,7 +586,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   return null;
   };
   a.ci = ci;
-  return { publishAndWait, ciVerdict, alongsideCi, legacyChecks, ciCovered, stopWhy };
+  return { publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
 }
 
 export type CiStepParts = Awaited<ReturnType<typeof ciStep>>;

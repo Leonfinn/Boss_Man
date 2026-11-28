@@ -63,14 +63,13 @@ export type MergeAttempt = {
   checkFailed: (command: string, v: VerifyResult) => Promise<{ outcome: "verify_failed" | "check_stuck" | "lock_wait"; delivered: string | null; detail: unknown }>;
   checkPrio: number;
   serverChecks: boolean;
-  checkMerged: boolean;
   ci: { cfg: GitHostConfig; token: string } | null;
   // Merge train: the check that failed once, then passed its one re-run (a flaky test), named on the landing's result.
   flakyCheck: string | null;
 };
 
 export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown }> {
-  const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, afterMergeLeft, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, checkMergedResult, templates, holdForWaits, refuseIfHeld } = ctx;
+  const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, afterMergeLeft, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, refuseIfHeld } = ctx;
   const { t, repoUrl, defaultBranch, verifyCommand, deepVerifyCommand, landing, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
   // An answer to an older "merge stuck" ask can arrive after the ticket merged: nothing to do again.
   if (t.systemState === "done") return { outcome: "done", delivered: null, detail: { note: "It was already finished, so nothing ran again." } };
@@ -372,29 +371,28 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     const delivered = await sendBack(`The review was approved, but the check \`${command}\` ${why}, so the ticket can't be merged yet. Fix it, then move the ticket back to review. If the failure isn't caused by your branch (the same step fails on main, or the check itself is broken), don't change your code: tell the CEO, who marks the ticket fixing the check (update_ticket fixesMergeCheck), then move this ticket back to review on the same commit; its approvals and sign-off are kept and it waits, held, for that fix.${facts ? `\n\nWhat failed: ${facts}.` : ""}\n\nLast output:\n${v.output.slice(-4000)}${v.keptLog ? `\n\n${fullLogPointer(v.keptLog.jobId, v.keptLog.ticketId, v.keptLog.chars)}` : ""}${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`, "verify failed", `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`);
     return { outcome: "verify_failed", delivered, detail: v };
   };
-  // BOS-313 (F6): with the setting on, the checks run on the merge commit that will be pushed, inside the merge itself.
-  // BOS-316 (DR-003): in server mode the merged result is checked by a job in the check queue, not inside the merge request.
+  // BOS-316 (DR-003): the merged result is checked by a job in the check queue, not inside the merge request. Since BOS-1503
+  // that is the only way for a merge with checks; a pull-request landing still runs them on the branch (unqueuedChecks).
   const checkPrio = await ticketCheckPriority(db, t); // BOS-1403: urgent/arch fix 0, ordinary 1, background lane 2
-  const serverChecks = landing !== "pull_request" && checks.length > 0 && (await queue.mode()) === "server";
-  const checkMerged = !serverChecks && landing !== "pull_request" && checks.length > 0 && (await checkMergedResult());
+  const serverChecks = landing !== "pull_request" && checks.length > 0;
 
-  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, checkMerged, ci: null, flakyCheck: null };
+  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.
   const ciParts = await ciStep.call(this, ctx, attempt);
   const { ci } = attempt;
-  const { legacyChecks } = ciParts;
+  const { unqueuedChecks } = ciParts;
   if (!ci) {
-    const r = await legacyChecks({ stopped: false });
+    const r = await unqueuedChecks({ stopped: false });
     if (r) return r;
   }
 
   // BOS-1540: no migration-number send-back here. The runner's merge renumbers a clashing branch itself
   // (BOS-690) and records migration_renamed; a clash it refuses comes back below as conflicts or migration_journal.
 
-  // The merge itself: server merge, legacy and CI-gated merges, the plain merge or the merge train (merge-rounds.ts).
+  // The merge itself: server merge, CI-gated merges, the plain merge or the merge train (merge-rounds.ts).
   const { m1, pr } = await mergeRounds.call(this, ctx, attempt, ciParts);
   const { flakyCheck } = attempt;
-  // The attempt ended inside the split merge (BOS-1070): CI failed or couldn't be read, or the legacy check failed.
+  // The attempt ended inside the split merge (BOS-1070): CI failed or couldn't be read, or the branch's unqueued check failed.
   if (m1.status === "early") return m1.result;
   // The ticket left review while its merge waited (in or for the train, on its check job: BOS-1757, BOS-1769, or for the
   // landing turn: BOS-1762); nothing was pushed.

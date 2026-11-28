@@ -17,7 +17,6 @@ const isoBefore = (minutes: number, at: Date = AT) => new Date(at.getTime() - mi
 function view(over: Partial<MergeQueueView> = {}): MergeQueueView {
   return {
     companyId: "c1",
-    mode: "server",
     slots: 3,
     running: [],
     waiting: [],

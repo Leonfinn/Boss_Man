@@ -1373,6 +1373,13 @@
       "when": 1795860870134,
       "tag": "0214_disk_readings",
       "breakpoints": true
+    },
+    {
+      "idx": 215,
+      "version": "7",
+      "when": 1795868100696,
+      "tag": "0215_retire_legacy_check_mode",
+      "breakpoints": true
     }
   ]
 }

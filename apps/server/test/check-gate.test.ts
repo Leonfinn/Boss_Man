@@ -11,6 +11,7 @@ import {
 import { eq } from "drizzle-orm";
 import { settings } from "../src/db/schema.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
+import { MAINTENANCE_KEY } from "../src/services/maintenance.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 20));
 
@@ -43,6 +44,26 @@ describe("check gate", () => {
     expect(order).toEqual(["a", "b"]);
     release.b!();
     await b;
+    await close();
+  });
+
+  it("parks new checks while a runner update drains, as the check dispatcher does (BOS-1503, gap found on BOS-2861)", async () => {
+    const { gate, close, db } = await gateWith();
+    const order: string[] = [];
+    const release: Record<string, () => void> = {};
+    const job = (name: string) => gate.run(1, false, () => new Promise<void>((resolve) => { order.push(name); release[name] = resolve; }));
+    const now = Date.now();
+    await db.insert(settings).values({ key: MAINTENANCE_KEY, value: { reason: "runner image update", kind: "update", since: new Date(now).toISOString(), deadline: new Date(now + 30 * 60_000).toISOString(), minutes: 30 } });
+    const a = job("a");
+    await tick();
+    expect(order).toEqual([]); // a free slot, but the runner is about to be swapped
+    expect(gate.state()).toEqual({ running: 0, waiting: 1 });
+    await db.delete(settings).where(eq(settings.key, MAINTENANCE_KEY));
+    await gate.pump();
+    await tick();
+    expect(order).toEqual(["a"]);
+    release.a!();
+    await a;
     await close();
   });
 
