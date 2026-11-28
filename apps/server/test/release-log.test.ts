@@ -119,6 +119,25 @@ describe("release log: the Release Manager is woken when the live commit changes
     expect(w!.note).not.toContain("the host deployer");
   });
 
+  it("BOS-2898: a hand rebuild with no card at all is a hand-apply: the live commit is not the deployer's last deploy", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, rm } = await withReleaseManager(c);
+    await c.releaseLog.note(companyId, A);
+    // The deployer last deployed B (long before this process started); the owner then rebuilt by hand onto C: no card, no deployer status.
+    await deployResult(c, { from: A, to: B, ended: "2026-10-31T12:05:00Z" });
+    const before = process.env.BOSSMAN_COMMIT;
+    process.env.BOSSMAN_COMMIT = C;
+    try {
+      await c.selfDeploy.sync();
+    } finally {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    }
+    const [w] = await c.db.select().from(wakes).where(eq(wakes.agentId, rm!.id));
+    expect(w!.note).toContain("a hand-apply");
+    expect(w!.note).not.toContain("the host deployer");
+  });
+
   it("does NOT wake for a restart on the same commit", async () => {
     const c = (ctx = await setupApp());
     const { companyId } = await withReleaseManager(c);
