@@ -1250,7 +1250,7 @@ pL="$(pushc .npmrc "x$RANDOM")"
 pS1="$(pushc .npmrc "x$RANDOM")"
 pushc docs/phone-tip-note.md "x$RANDOM" >/dev/null
 pS2="$(pushc .npmrc "x$RANDOM")"
-pH="$(pushc deploy/caddy/Caddyfile "x$RANDOM")"
+pushc deploy/caddy/Caddyfile "x$RANDOM" >/dev/null
 pushc .npmrc "x$RANDOM" >/dev/null
 handed "$pL" deploy/caddy/Caddyfile ""
 [[ $(jget "$D/outbox/available.json" phoneTip) == "$pS2" ]] || fail "phoneTip should be the newest safe commit before the hand change: $(cat "$D/outbox/available.json")"
