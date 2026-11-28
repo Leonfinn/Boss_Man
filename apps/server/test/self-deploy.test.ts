@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { DEPLOY_UNCHANGED_REASON, selfDeployService } from "../src/services/self-deploy.js";
@@ -2734,6 +2734,52 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
     await c.selfDeploy.sync();
     expect((await c.todos()).filter((d) => d.dedupeKey === "self-deploy:deployer-script")).toHaveLength(0);
     expect(await handLeft(c)).toHaveLength(1);
+  });
+
+  // 28 Nov (48bc09aa): the card's step 1 pins the source checkout, and the host's `deployed` is that checkout's HEAD. The
+  // card closed then, mid-way, while the server (blue, started 10:36) still ran the old build. What runs is the build.
+  describe("the checkout pinned ahead of the running server (28 Nov)", () => {
+    let before: string | undefined;
+    beforeEach(() => (before = process.env.BOSSMAN_COMMIT));
+    afterEach(() => {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    });
+    const serverCards = async (c: Awaited<ReturnType<typeof setup>>) => (await c.open()).filter((d) => (d.context as { target?: string }).target === "server");
+
+    it("an approved hand to-do stays open until the server itself runs the commit, then hands over what is left", async () => {
+      const { c, card } = await handCard();
+      await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      // Step 1 done: the checkout is at B. The server still runs its A build (rebuild-live.sh not run yet).
+      process.env.BOSSMAN_COMMIT = A;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("open");
+      expect(await handLeft(c)).toHaveLength(0);
+      expect(await serverCards(c)).toHaveLength(0);
+      // rebuild-live.sh finished: the process in charge is the B build. Now the to-do closes and the rest moves on.
+      process.env.BOSSMAN_COMMIT = B;
+      await c.available({ ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      const closed = await byId(c, todo!.id);
+      expect(closed.status).toBe("answered");
+      expect(notice(closed)!.text).toContain("still to do: copy the deployer script into the deployer folder; and rebuild the runners");
+      const [left] = await handLeft(c);
+      expect(left!.question).toContain("Finish the by-hand update: the server already runs bbbbbbbb");
+    });
+
+    it("a hand card not yet approved is not withdrawn as live, and no newer card replaces it, while the server runs the old build", async () => {
+      const { c, card } = await handCard();
+      process.env.BOSSMAN_COMMIT = A;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, card.id)).status).toBe("open");
+      // main moves on while the owner is part-way: still the one card, not a new one counted from the checkout.
+      await deployer(c, OLD, { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
+      await c.selfDeploy.sync();
+      expect((await serverCards(c)).map((d) => d.id)).toEqual([card.id]);
+    });
   });
 
   it("drops each step the host confirms and closes once none is left, saying what was confirmed", async () => {
