@@ -3,13 +3,13 @@
 // soak (nothing is serving yet). Reconcile runs at every start and after that: it finishes a half-done launcher replacement, retries a
 // helper move that was deferred, and moves this updater to the release the state records when compose started an older one.
 import { UpdaterError } from "./config.js";
-import { healthy, moveHelpers, NEXT, recreateLauncher } from "./helpers.js";
+import { findLaunchers, healthy, moveHelpers, recreateLauncher } from "./helpers.js";
 import { imageRef, pullByDigest } from "./pull.js";
 import { getVerifiedRelease } from "./release.js";
 import { compareVersions } from "./schema.js";
 import { selfUpdate } from "./selfupdate.js";
-import { colourNetworks, colourSpec, frontAlias, LABEL_RELEASE } from "./spec.js";
-import { findColours, isSwap, liveColour, realClock, releaseOf, waitReady, type SwapDeps } from "./swap.js";
+import { colourName, colourNetworks, colourSpec, frontAlias, LABEL_RELEASE, LIVE_ALIAS, updaterLink } from "./spec.js";
+import { bareName, digestOf, findColours, httpProbe, isSwap, liveColour, realClock, releaseOf, runSwap, waitReady, type SwapDeps } from "./swap.js";
 import type { MoveDeps } from "./move.js";
 
 async function ensureImage(d: SwapDeps, name: string, digest: string) {
@@ -41,21 +41,22 @@ export async function firstStart(d: MoveDeps): Promise<string[]> {
   // A launcher replacement the previous updater did not finish. If the old launcher is still there, the half-made one goes and the
   // old one runs again. If the old one is gone and the new one is healthy (the move died between the removal and the rename), the
   // new one is kept: it takes the name.
-  const next = `${h.launcherName}${NEXT}`;
-  const nextC = await docker.inspectOurs(next).catch(() => null);
+  // BOS-2804: found by label, under whatever name they have (the old fixed one or the project's).
+  const found = await findLaunchers(docker);
+  const nextC = found.next;
   if (nextC) {
-    const oldC = await docker.inspectOurs(h.launcherName).catch(() => null);
+    const oldC = found.current;
     if (!oldC && healthy(nextC)) {
-      await docker.rename(next, h.launcherName);
+      await docker.rename(bareName(nextC), h.launcherName);
       await docker.disconnect(d.cfg.swap.launcherNetwork, h.launcherName).catch(() => undefined);
-      await docker.connect(d.cfg.swap.launcherNetwork, h.launcherName, [h.launcherName]);
+      await docker.connect(d.cfg.swap.launcherNetwork, h.launcherName, [...new Set([h.launcherName, h.launcherAlias])]);
       notes.push("A launcher left half-way by an interrupted update was healthy, so it was kept.");
     } else {
-      await docker.remove(next).catch(() => undefined);
+      await docker.remove(bareName(nextC)).catch(() => undefined);
     }
   }
-  const launcher = await docker.inspectOurs(h.launcherName).catch(() => null);
-  if (launcher && !launcher.State.Running) await docker.start(h.launcherName).catch(() => undefined);
+  const launcher = (await findLaunchers(docker)).current;
+  if (launcher && !launcher.State.Running) await docker.start(bareName(launcher)).catch(() => undefined);
   const cols = await findColours(docker);
   const haveColour = !!(cols.blue || cols.green);
   if (launcher && haveColour) return notes;
@@ -85,9 +86,10 @@ export async function firstStart(d: MoveDeps): Promise<string[]> {
     if (!haveColour) {
       await ensureImage(d, "boss-man-server", first.server);
       const sw = d.cfg.swap;
-      await docker.createServer("server-blue", colourSpec(d.cfg, { colour: "blue", image: imageRef(d.cfg.registry, "boss-man-server", first.server), version, digest: first.server, role: "auto" }), "colour");
-      for (const n of colourNetworks(d.cfg, "blue", true)) await docker.connect(n.network, "server-blue", n.aliases);
-      await docker.start("server-blue");
+      const blue = colourName("blue", sw.nameProject);
+      await docker.createServer(blue, colourSpec(d.cfg, { colour: "blue", image: imageRef(d.cfg.registry, "boss-man-server", first.server), version, digest: first.server, role: "auto" }), "colour");
+      for (const n of colourNetworks(d.cfg, "blue", true)) await docker.connect(n.network, blue, n.aliases);
+      await docker.start(blue);
       const ok = await waitReady(d, frontAlias("blue"), "leader", null, sw.readySeconds);
       notes.push(ok ? "The first server was made at first start." : "The first server did not answer in time; it keeps trying and the next start of the updater checks it again.");
       state.update({ currentVersion: version, live: "blue", idle: "green" });
@@ -112,7 +114,7 @@ export async function reconcile(d: MoveDeps): Promise<string[]> {
   if (live && liveRelease && liveRelease !== current) notes.push(`The serving server is release ${liveRelease} but the updater records ${current}.`);
   const h = cfg.swap.helpers;
   if (h) {
-    const l = await docker.inspectOurs(h.launcherName).catch(() => null);
+    const l = (await findLaunchers(docker)).current;
     const lr = l?.Config.Labels?.[LABEL_RELEASE];
     if (l && lr && lr !== current) {
       notes.push(`The launcher is release ${lr}, not ${current}; it is moved when no run is starting.`);
@@ -122,6 +124,64 @@ export async function reconcile(d: MoveDeps): Promise<string[]> {
   }
   state.update({ reconcile: { at: new Date().toISOString(), notes } });
   return notes;
+}
+
+/** Env name the server reads its updater link from (spec.ts updaterLink). */
+const LINK_ENV = "BOSSMAN_UPDATER_URL=";
+
+/**
+ * BOS-2717: a server colour made before the Install button existed has no link to this updater. When the install can give one
+ * (its key folder is mounted by the updater) the serving release is made again beside the old one with the link and switched to,
+ * with no backup or migration (same release, same data). Quiet: no owner report, a note in the log. A "not leader yet" answer is
+ * retried at the next check; a real swap attempt is made once per updater start, so a failure is not repeated every five minutes. Never runs during another move.
+ */
+export async function relinkServer(d: MoveDeps, tried: { done: boolean }): Promise<string[]> {
+  if (!isSwap(d) || tried.done || !updaterLink(d.cfg)) return [];
+  const st = d.state.get();
+  if (st.stage !== "idle" && st.stage !== "done" && st.stage !== "failed" && st.stage !== "rolled-back") return [];
+  // BOS-2900: the stage is checked before the awaits below (the Docker list and the leader probe), and begin is synchronous straight
+  // after them, so the owner's Install can start in that gap; a busy from begin then returns a note and never writes over that move.
+  // Only a move this call began reaches the failure-writing catch.
+  let version: string;
+  let digest: string;
+  let probeCommit: string;
+  try {
+    const cols = await findColours(d.docker);
+    const live = liveColour(cols, d.cfg.swap.frontNetwork);
+    const c = live ? cols[live] : undefined;
+    const env = c?.Config.Env ?? [];
+    const v = releaseOf(c);
+    const dg = digestOf(c);
+    // Only a server this updater made for an image install (it carries the release labels and the image-install flag).
+    if (!c || !v || !dg || !env.includes("BOSSMAN_IMAGE_INSTALL=1") || env.some((e) => e.startsWith(LINK_ENV))) return [];
+    version = v;
+    digest = dg;
+    const probe = await (d.probe ?? httpProbe)(LIVE_ALIAS);
+    // Not leader yet (just started): do not mark tried, the next five-minute tick checks again.
+    if (!probe?.ok || probe.role !== "leader" || !probe.commit) return ["The serving server has no link to the updater, but it is not answering as leader right now, so the link was not added. It is tried again at the next check."];
+    probeCommit = probe.commit;
+    // A move that began (an Install by the owner) after the stage check above: leave it alone and try again on the next start.
+    try {
+      d.state.begin(version, digest);
+    } catch (e) {
+      if (e instanceof UpdaterError && e.code === "busy") return ["The serving server has no link to the updater, but another update had just started, so the link was not added. It is tried again at the next start of the updater."];
+      throw e;
+    }
+  } catch (e) {
+    return [`Adding the updater link to the serving server did not work (${e instanceof UpdaterError ? e.message : "unexpected problem"}). The serving server is unchanged; it is tried again at the next start of the updater.`];
+  }
+  tried.done = true;
+  try {
+    d.state.update({ stage: "starting-colour" });
+    await runSwap(d, { commit: probeCommit }, { version, serverDigest: digest }, false, true);
+  } catch (e) {
+    d.state.update({ stage: "failed", error: null, report: null });
+    return [`Adding the updater link to the serving server did not work (${e instanceof UpdaterError ? e.message : "unexpected problem"}). The serving server is unchanged; it is tried again at the next start of the updater.`];
+  }
+  const after = d.state.get().stage;
+  // The owner is not told about this move: it is a repair, not a release.
+  d.state.update({ report: null });
+  return [after === "done" ? "The serving server was made again with a link to the updater, so the Install button works." : "Adding the updater link to the serving server was rolled back by itself; the previous server serves."];
 }
 
 /**

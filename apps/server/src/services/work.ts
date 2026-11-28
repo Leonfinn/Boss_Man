@@ -29,8 +29,8 @@ import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
-import { cantMoveSql, isWorkingRun, wipExemptKind } from "./agent-wip.js";
-import { agents, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
+import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
+import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
 import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
@@ -420,6 +420,14 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         for (const j of q.queued) if (beingChecked.has(j.ticketId) && j.kind === "pre_review" && !checkLines.has(j.ticketId)) checkLines.set(j.ticketId, `no. ${j.place} in line`);
         for (const j of q.held) if (beingChecked.has(j.ticketId) && !checkLines.has(j.ticketId)) checkLines.set(j.ticketId, "waiting (the line is held)");
       }
+      // BOS-2879: an In progress ticket whose own quick check is queued or running waits on the check line, not on an agent:
+      // the strip counts it under "being checked", not "in progress".
+      const ownCheck = new Set<string>();
+      const inProgressIds = new Set(rows.filter((r) => r.t.systemState === "in_progress").map((r) => r.t.id));
+      if (inProgressIds.size) {
+        const q = await checkQueue(db).status(p.companyId);
+        for (const j of [...q.running, ...q.queued]) if (inProgressIds.has(j.ticketId) && j.kind === "pre_review") ownCheck.add(j.ticketId);
+      }
       for (const id of inReview) if (!beingChecked.has(id) && !pendingAny.has(id) && !withPr.has(id) && !signoffWaiting.has(id) && !deps.some((d) => d.blockedTicketId === id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))) unreviewed.add(id);
       // Who is running on each ticket right now, so a card can show live work. A run counts for a
       // ticket when it is on it, was about it without being on it (a nudge that named it), or a
@@ -510,6 +518,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const hoursNotes = await workingHoursNotes(db, rows.filter((r) => r.t.systemState === "backlog" || r.t.systemState === "ready" || r.t.systemState === "in_progress").map((r) => ({ id: r.t.id, assigneeAgentId: r.t.assigneeAgentId })), now());
       const blocker = (id: string | null) => (id ? byId.get(id) : undefined);
       const doneIds = new Set([...byId.values()].filter((t) => t.systemState === "done").map((t) => t.id));
+      // BOS-2911: a Ready ticket whose assignee is at their in-progress limit says which tickets it is queued behind (the same rule the watchdog uses).
+      const readyRows = rows.filter((r) => r.t.systemState === "ready" && r.t.assigneeAgentId).map((r) => r.t);
+      const [prefixRow] = readyRows.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
+      const queuedBehind = readyRows.length ? await queuedBehindByTicket(db, readyRows, prefixRow?.prefix, (await readWipLimits(db)).agent) : new Map<string, string[]>();
       const updateCards = rows.some((r) => r.t.goLiveWait && r.t.systemState !== "done") ? await openUpdateCards(db, p.companyId) : { server: null, runner: null };
       const cards = rows.map(({ t, milestoneTarget }) => {
         const waitingDecisionId = t.systemState === "review" ? (deps.find((d) => d.blockedTicketId === t.id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))?.blockerDecisionId ?? null) : null;
@@ -553,9 +565,11 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // Why an in-progress ticket doesn't count towards a WIP limit (BOS-1172); null when it counts.
         wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && !!d.blockerTicketId && !doneIds.has(d.blockerTicketId) && !(d.until === "merged" && !!blocker(d.blockerTicketId)?.mergeCommit)), busyOn(t)?.id ?? null) : null,
         // BOS-1908: the ticket this one's agent is running instead ("Agent busy on BOS-N"), and the one marked Next up in Ready.
+        ownCheck: ownCheck.has(t.id),
         busyOnTicketId: t.systemState === "in_progress" ? (busyOn(t)?.id ?? null) : null,
         busyOnNumber: t.systemState === "in_progress" ? (busyOn(t)?.number ?? null) : null,
         nextUp: t.systemState === "ready" && !!t.nextUpAt,
+        queuedBehind: queuedBehind.get(t.id) ?? null,
         quotaHeldUntil: heldFor(t)?.until?.toISOString() ?? null,
         quotaHeldReason: heldFor(t)?.reason ?? null,
         quotaHeldAgent: heldByAgent(t),

@@ -20,7 +20,7 @@ import { recentOwnerAnswer } from "./stale-requests.js";
 import { checkOwnerAsk } from "./owner-answers.js";
 import type { Embedder } from "./wiki-semantic.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
-import { busyAgentIds } from "./agent-wip.js";
+import { busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
 import { heldTicketIds } from "./review-holds.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
@@ -456,7 +456,11 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         if (Date.now() - s.at.getTime() < PREFLIGHT_MAX_WAIT_MS) checks.set(ticketId, [...(checks.get(ticketId) ?? []), { from: s.at, to: null }]);
       }
     }
+    // BOS-2875: a ready ticket whose assignee is at their in-progress limit is queued behind the tickets that fill it (the WIP
+    // counting rule: in progress and able to move). Computed only for the ready tickets the "unstarted" rule can look at.
+    const queuedBehind = await queuedBehindByTicket(db, rows.filter((r) => r.systemState === "ready" && r.assigneeAgentId && releasedAt(r)), c?.prefix, (await readWipLimits(db)).agent);
     const snapTickets: SnapTicket[] = rows.map((r) => ({
+      queuedBehind: queuedBehind.get(r.id),
       id: r.id,
       state: r.systemState,
       assigneeAgentId: r.assigneeAgentId,
