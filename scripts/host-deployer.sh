@@ -476,10 +476,18 @@ refresh_available() {
 # runs it every tick; a host whose checkout does not have it yet keeps reporting nothing until the next update.
 # The reporter runs WITHOUT root (BOS-2890 review): this script runs as root, and the reporter is an app file the
 # server updates by itself, so a change to it must not become code that runs as root unvetted. When this run is root,
-# the reporter is run as the checkout's owner (read with `stat`, never guessed) against that user's private copy of
-# it inside the deployer's state folder (written by root, owned by that user, mode 700), with a run timeout. No other
-# user can read or change that copy, so a change to the reporter reaches this host only through the normal, checked
-# server update, and then runs as that user, never as root.
+# the reporter is run as the checkout's owner (read with `stat`, never guessed) from a copy root keeps, and with a run
+# timeout. That copy, and the guard that names it, live in a folder ROOT owns (mode 755, files root-owned and
+# read-only to that user), never in a folder the user owns: there, the user could plant a `*.tmp` symlink to a root file
+# and have root's cp/printf overwrite it and its chown re-own it (BOS-2890 review, item 3). The user only needs to read
+# and run them, so a root 755 folder is enough and nothing root writes goes through a folder another user can change.
+# No other user can read or change that copy, so a change to the reporter reaches this host only through the normal,
+# checked server update, and then runs as that user, never as root.
+# The user cannot write `outbox/` either (docs/09: root:root 755), so the reporter writes the report into the one
+# folder it can write (its own private work folder under the state folder, BOSSMAN_REPORT_OUT) and root moves the
+# finished file into outbox (a regular, non-symlink file that parses as JSON, mode 644, renamed over the old one).
+# And because `state/` is root:root 700, the reporter is given a traversable path to that folder (o+x on state, so
+# other logins can reach `state/report/` by name but still cannot list `state/`), so the repo probe's cache works.
 # It is given a short environment, not this script's whole one (root's cron may have filled it with secrets): PATH,
 # the settings it reads, and the checkout's own git ssh command. Its one warning line goes to this script's log.
 # Exit 0 when the report ran; 1 with one line on stderr when it could not (the caller logs it and goes on).
@@ -490,11 +498,38 @@ report_env() { # $@ = a command; runs it with the reporter's environment: PATH a
     BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT; do
     [[ -n ${!k:-} ]] && vars+=("$k=${!k}")
   done
+  # BOS-2890 review, item 1: as root the reporter writes the report into the one folder it can write (its own work
+  # folder) and root moves it into outbox; by hand it writes outbox/host.json itself, as before.
+  [[ -n ${REPORT_OUT:-} ]] && vars+=("BOSSMAN_REPORT_OUT=$REPORT_OUT")
   # The checkout's own ssh command, as a deploy's git would use it (the reporter starts from it, BOS-1584); the
   # environment's own (root's) is not passed on.
   vars+=("GIT_SSH_COMMAND=$(g config --get core.sshCommand 2>/dev/null || printf 'ssh')")
   env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
     BOSSMAN_REPORT_OUTBOX="$OUTBOX" BOSSMAN_REPORT_DEPLOYER_SHA="$(deployer_sha)" "${vars[@]}" "$@"
+}
+# BOS-2890 review, item 1: the reporter writes its report to a file of its own (a plain relative name inside the
+# folder it can write, BOSSMAN_REPORT_OUT), and root moves that file into outbox. Only a plain file is ever moved: a
+# symlink, a folder or anything that isn't JSON is refused (a user could otherwise plant a link to a root file and have
+# root's rename and chmod land on it). Returns 0 when it moved a report, 1 with one line on stderr when there was none
+# to move or it wasn't a report (the caller logs it).
+report_pickup() { # from-file: the reporter's file in its own folder
+  local from=$1 to="$OUTBOX/host.json" tmp
+  if [[ -L $from || ! -f $from ]]; then
+    printf 'host reporting: %s is not a plain file; not moving it into the outbox.\n' "$from" >&2
+    return 1
+  fi
+  # Parseable, non-empty JSON: the report is a flat object, so the first and last bytes say enough, and the version
+  # field is the same one the server reads. A half-written file never parses, and a broken one is never published.
+  if [[ ! -s $from ]] || ! LC_ALL=C head -c 1 "$from" | grep -q '^{' || ! LC_ALL=C tail -c 1 "$from" | grep -q '}$' \
+    || ! grep -q '"version": 1' "$from"; then
+    printf 'host reporting: %s is not a whole report (empty, not JSON, or cut off); not moving it into the outbox.\n' "$from" >&2
+    return 1
+  fi
+  # Written beside and renamed over, as this script writes its own outbox files, so the server never reads half a report.
+  tmp="$OUTBOX/.host.json.$$"
+  cp "$from" "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$to" || { rm -f "$tmp" 2>/dev/null || true; printf 'host reporting: could not put the report in %s.\n' "$OUTBOX" >&2; return 1; }
+  rm -f "$from" 2>/dev/null || true
+  return 0
 }
 report_as() { # $@ = a command; runs it as $RUN_AS (setpriv/runuser), or as this user when that is empty
   if [[ -z $RUN_AS ]]; then "$@"; return; fi
@@ -510,7 +545,7 @@ report_as() { # $@ = a command; runs it as $RUN_AS (setpriv/runuser), or as this
   fi
 }
 write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
-  local src s rc=0 err mode="" dir owner="" warn=""
+  local src s rc=0 mode="" dir out owner="" warn=""
   if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $(report_script)"; return 0; fi
   src="$(report_script)" s="$(report_script)" RUN_AS=""
   if ((EUID == 0)); then
@@ -522,41 +557,57 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       printf 'host reporting skipped: the checkout %s has no owner this script can name as a plain login.\n' "$REPO" >&2
       return 1
     fi
-    # Root keeps what that user may only run: its own copy of the reporter (taken from the checkout, which root just
-    # deployed) and a guard that names it, in a folder private to that user (mode 700, never shared). Renamed over,
-    # so a run never reads a half-written copy; the copy goes first, so the guard never names a stale one.
-    dir="$STATE/report"
-    mkdir -p "$dir" || { printf 'host reporting skipped: could not make %s.\n' "$dir" >&2; return 1; }
-    [[ ! -L $dir && -d $dir ]] || { printf 'host reporting skipped: %s is not a plain folder.\n' "$dir" >&2; return 1; }
-    [[ $(stat -c %u "$dir" 2>/dev/null) == "$(id -u "$RUN_AS" 2>/dev/null)" ]] || chown -R "$RUN_AS" "$dir" 2>/dev/null || true
-    [[ $(stat -c %a "$dir" 2>/dev/null) == 700 ]] || chmod -R u+rwX,go-rwx "$dir" 2>/dev/null || true
     [[ -f $src ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$src" >&2; return 1; }
-    cp "$src" "$dir/host-report.sh.tmp" || { printf 'host reporting skipped: could not copy %s.\n' "$src" >&2; return 1; }
+    # Root keeps what that user may only run: its own copy of the reporter (taken from the checkout, which root just
+    # deployed) and a guard that names it, in a folder ROOT owns (mode 755, files root-owned and readable only by that
+    # user). Made in a fresh temp folder and renamed into place, so a folder the user could have swapped is never used
+    # and `*.tmp` inside it is always root's (BOS-2890 review, item 3). The copy goes first, so the guard never names a
+    # stale one.
+    dir="$STATE/report"
+    local stage
+    stage="$(mktemp -d "$STATE/report.XXXXXX")" || { printf 'host reporting skipped: could not make a work folder under %s.\n' "$STATE" >&2; return 1; }
+    cp "$src" "$stage/host-report.sh" || { rm -rf "$stage"; printf 'host reporting skipped: could not copy %s.\n' "$src" >&2; return 1; }
     printf '#!/usr/bin/env bash\n# BOS-2890: written by host-deployer.sh from its checkout, which root updates. Do not edit:\n# the next tick replaces it. It is run as %s, never as root, with a hard 300-second limit.\nexec timeout -s KILL 300 bash %s\n' \
-      "$RUN_AS" "$dir/host-report.sh" >"$dir/host-report-run.sh.tmp" || return 1
-    chown "$RUN_AS" "$dir/host-report.sh.tmp" "$dir/host-report-run.sh.tmp" 2>/dev/null || true
-    chmod 700 "$dir/host-report.sh.tmp" "$dir/host-report-run.sh.tmp" 2>/dev/null || true
-    mv -f "$dir/host-report.sh.tmp" "$dir/host-report.sh" || { printf 'host reporting skipped: could not place its copy.\n' >&2; return 1; }
-    mv -f "$dir/host-report-run.sh.tmp" "$dir/host-report-run.sh" || { printf 'host reporting skipped: could not place its run guard.\n' >&2; return 1; }
+      "$RUN_AS" "$dir/host-report.sh" >"$stage/host-report-run.sh" || { rm -rf "$stage"; return 1; }
+    chmod 755 "$stage" && chmod 755 "$stage/host-report.sh" "$stage/host-report-run.sh" || { rm -rf "$stage"; return 1; }
+    chown -R root:root "$stage" 2>/dev/null || true
+    if [[ -e $dir || -L $dir ]]; then
+      # An older folder (from a run before this change) is the user's; drop it whole, so nothing of theirs stays in the
+      # place root's copy now lives.
+      rm -rf "$dir" 2>/dev/null || true
+    fi
+    mv -T "$stage" "$dir" || { rm -rf "$stage"; printf 'host reporting skipped: could not place its folder %s.\n' "$dir" >&2; return 1; }
+    chmod 755 "$dir" 2>/dev/null || true
     s="$dir/host-report-run.sh"
-    # The one place the reporter writes inside the deployer's state folder is the repo probe's hour cache (and its one
-    # short line): root makes that folder writable for this run, and the reporter puts the mode back at its start. A
-    # run killed before it does is put back by the next tick, which reads the mode again before it runs.
+    # The reporter writes its report here (a folder it owns, under its own private report folder), not into outbox:
+    # root moves the finished file in afterwards (report_pickup). It is cleared first, so a file left by a killed run
+    # can't be picked up as this tick's.
+    out="$dir/out"
+    rm -rf "$out" 2>/dev/null || true
+    mkdir -p "$out" && chown "$RUN_AS" "$out" || { printf 'host reporting skipped: could not make %s.\n' "$out" >&2; return 1; }
+    chmod 700 "$out" 2>/dev/null || true
+    # `state/` is root:root 700 (docs/09), so the user cannot even enter it. o+x lets another login reach
+    # `state/report/` by its exact name (it still cannot list `state/`), which is all the reporter needs. Put back as it
+    # was after the run; a run killed before it is put back by the next tick, which reads the mode again before it runs.
     mode="$(stat -c %a "$STATE" 2>/dev/null)" || mode=""
     [[ $mode =~ ^[0-7]{3,4}$ ]] || mode=""
   else
     # Not root (a by-hand run): the checkout's own reporter, as this user, is all there is; no copy is made.
     [[ -f $s ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$s" >&2; return 1; }
+    out=""
   fi
   if [[ -n $RUN_AS ]]; then
-    [[ -n $mode ]] && chmod u+w "$STATE" 2>/dev/null || true
-    warn="$(report_env report_as bash "$s" 2>&1 >/dev/null)" || rc=$?
+    [[ -n $mode ]] && chmod o+x "$STATE" 2>/dev/null || true
+    warn="$(REPORT_OUT="$out/host.json" report_env report_as bash "$s" 2>&1 >/dev/null)" || rc=$?
     [[ -n $mode ]] && chmod "$mode" "$STATE" 2>/dev/null || true
   else
     warn="$(report_env timeout 300 bash "$s" 2>&1 >/dev/null)" || rc=$?
   fi
   [[ -z $warn ]] || log "Host report: $warn"
   if ((rc != 0)); then printf 'host reporting failed (exit %s).\n' "$rc" >&2; return 1; fi
+  if [[ -n $out ]]; then
+    warn="$(report_pickup "$out/host.json" 2>&1)" || { [[ -z $warn ]] || log "Host report: $warn"; printf 'host reporting failed: no report to move into %s.\n' "$OUTBOX" >&2; return 1; }
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------------

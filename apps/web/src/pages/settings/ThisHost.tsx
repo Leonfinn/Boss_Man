@@ -80,6 +80,13 @@ export function deployerScriptLine(s: { state: string; since?: string }): string
   return "unknown: this host's deployer is too old to report its version. A card in your queue has the copy steps.";
 }
 
+/** A report that has gone quiet, in plain words (BOS-2890): the owner should know the panel is no longer changing. */
+export function reportStaleLine(r: { ageMs: number; reportedAt: string }): string {
+  const mins = Math.floor(r.ageMs / 60_000);
+  const age = mins < 120 ? `${mins} minutes` : `${Math.floor(mins / 60)} hours`;
+  return `The host stopped updating this report ${age} ago (last at ${when(r.reportedAt)}). It should update every minute, so the panel may be out of date. A server update that is running pauses it until it finishes; if none is running, Check for updates now usually wakes it, and otherwise the update service on the host needs looking at.`;
+}
+
 /** Settings → This host (BOS-419): what the host deployer reported, and the facts only the owner can confirm. */
 export function ThisHost() {
   const facts = usePoll((signal) => api<HostFactsView>("/api/host-facts", { signal }), 30_000, "host-facts");
@@ -118,6 +125,11 @@ export function ThisHost() {
           ? `What the host${d.hostName ? ` ${d.hostName}` : ""} last told Boss Man about itself, ${when(d.reportedAt)}. Agents' cards use these facts, so a card can't be raised while one it needs is missing.`
           : "The host hasn't reported yet. Once its deployer runs, its facts show up here."}
       </p>
+      {d.reportAge?.stale && (
+        <p className="muted" data-testid="host-report-stale" role="status" style={{ fontSize: 14 }}>
+          <strong>Worth a look:</strong> {reportStaleLine(d.reportAge)}
+        </p>
+      )}
       {d.deployerScript && d.deployerScript.state !== "none" && (
         <p data-testid="deployer-script" style={{ fontSize: 14 }}>
           <strong>Deployer script:</strong> {deployerScriptLine(d.deployerScript)}
@@ -138,6 +150,11 @@ export function ThisHost() {
             {trouble && (
               <span className="tag amber" data-testid="host-facts-problems">
                 {trouble}
+              </span>
+            )}
+            {d.reportAge?.stale && (
+              <span className="tag amber" data-testid="host-report-stale-tag">
+                Not updating
               </span>
             )}
           </button>

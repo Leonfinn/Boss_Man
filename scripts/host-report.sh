@@ -17,7 +17,9 @@
 # Called by the deployer every tick, which runs it as the checkout's owner (never as root) with a short environment:
 # BOSSMAN_DEPLOYER, BOSSMAN_REPORT_LOG (its log, where one warning line goes), BOSSMAN_REPORT_STATE (its state folder,
 # for the repo probe's hour-long cache), BOSSMAN_REPORT_OUTBOX and BOSSMAN_REPORT_DEPLOYER_SHA (the sha of the deployer
-# copy that runs, which this reports as deployer.scriptSha). Run it by hand with:
+# copy that runs, which this reports as deployer.scriptSha). BOSSMAN_REPORT_OUT, when the deployer sets it, is the file
+# the report is written to instead of outbox/host.json: outbox is root-owned (docs/09), so the deployer's owner can't
+# write it, and root moves the finished file in afterwards (BOS-2890 review). Run it by hand with:
 #   bash scripts/host-report.sh
 # By hand the sha is the checkout's host-deployer.sh when the user can read it (what that host would run), and the
 # reporter's own file when not; empty only when neither can be read, which the server reads as "unknown", not "behind".
@@ -40,6 +42,12 @@ REPO="$_here/.." REPO="$(cd "$REPO" && pwd)"
 STATE="${BOSSMAN_REPORT_STATE:-$D/state}"
 OUTBOX="${BOSSMAN_REPORT_OUTBOX:-$D/outbox}"
 [[ -d $OUTBOX ]] || { echo "host-report: no outbox folder at $OUTBOX." >&2; exit 1; }
+# BOS-2890 review, item 1: where the report goes. Outbox is root-owned (docs/09) and the deployer runs this as the
+# checkout's owner, so outbox/host.json is not writable there; the deployer then hands over a file in a folder this user
+# owns (BOSSMAN_REPORT_OUT) and moves the finished one into outbox itself. A path with a folder that isn't there is an
+# error, so the report is never silently dropped.
+REPORT_OUT="${BOSSMAN_REPORT_OUT:-$OUTBOX/host.json}"
+[[ -d ${REPORT_OUT%/*} ]] || { echo "host-report: the folder for $REPORT_OUT does not exist." >&2; exit 1; }
 LOG="${BOSSMAN_REPORT_LOG:-$OUTBOX/host-report.log}"
 CONF="$D/host.conf"
 if [[ -e $CONF ]]; then
@@ -549,7 +557,7 @@ ownership_facts() { # sets OWNERSHIP_ROWS
 }
 
 main() {
-  local f="$OUTBOX/host.json"
+  local f="$REPORT_OUT"
   if ((DRY)); then echo "[dry-run] would write $f from $REPO"; exit 0; fi
   local name; name="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo localhost)"
   name="${name%%[[:space:]]*}"

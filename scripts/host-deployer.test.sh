@@ -471,30 +471,48 @@ if [[ $(id -u) == 0 ]]; then
   RO="$T/root-install"; mkdir -p "$RO/src/scripts" "$RO/deployer/inbox" "$RO/deployer/outbox" "$RO/deployer/state"
   cp "$here/host-report.sh" "$here/host-deployer.sh" "$RO/src/scripts/"
   printf '#!/usr/bin/env bash\n' >"$RO/src/scripts/deploy.sh"
-  chown -R nobody "$RO/src" "$RO/deployer/outbox" # the checkout and the report folder are nobody's; the deployer is root's
-  chmod 755 "$RO/deployer" "$RO/deployer/state"
+  # The layout docs/09 really has (BOS-2890 review, items 1-2): the checkout is the owner's, but outbox is root:root 755
+  # and state is root:root 700, neither writable by that owner. The old test chowned outbox and widened state, which
+  # masked the very bugs the fix is for, so nothing here does.
+  chown -R nobody "$RO/src" # the checkout is nobody's; the deployer, its outbox and its state are root's
+  chown root:root "$RO/deployer/outbox" "$RO/deployer/state"
+  chmod 755 "$RO/deployer" "$RO/deployer/outbox"
+  chmod 700 "$RO/deployer/state"
   state_mode="$(stat -c %a "$RO/deployer/state")"
+  # A root file the owner could only reach by planting a symlink for root to follow (item 3): it must be untouched.
+  printf 'root-only\n' >"$RO/root-secret"; chmod 600 "$RO/root-secret"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root, --report failed (BOS-2890)"; }
-  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 65534 ]] || fail "the report was written by root, not the checkout's owner (BOS-2890)"
-  [[ $(stat -c %a "$RO/deployer/outbox/host.json") == 644 ]] || fail "the report is not mode 644 when written as the owner"
+  # item 1: root moved the owner's finished report into the root-owned outbox, whole and readable by the server.
+  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 0 ]] || fail "the report in outbox is not root's (BOS-2890)"
+  [[ $(stat -c %a "$RO/deployer/outbox/host.json") == 644 ]] || fail "the report is not mode 644 (BOS-2890)"
+  [[ $(stat -c %Y "$RO/deployer/outbox/host.json") -gt $(($(date +%s) - 300)) ]] || fail "the report in outbox is stale, not this run's (BOS-2890)"
   has "$RO/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$RO/src/scripts/host-deployer.sh" | cut -d' ' -f1)\", \"repoSha\": \"$(sha256sum "$RO/src/scripts/host-deployer.sh" | cut -d' ' -f1)\"}"
-  # The copy and its guard are the owner's to run, and no one else's to read: a login could not use root's copy.
+  # item 3: root's copy and its folder belong to root, so the owner can only read and run them, never plant a *.tmp in them.
+  [[ $(stat -c %u "$RO/deployer/state/report") == 0 && $(stat -c %a "$RO/deployer/state/report") == 755 ]] || fail "the reporter's folder is not root's 755 one (BOS-2890)"
   for f in host-report.sh host-report-run.sh; do
-    [[ $(stat -c %u "$RO/deployer/state/report/$f") == 65534 ]] || fail "the reporter's $f is not the owner's"
-    [[ $(stat -c %a "$RO/deployer/state/report/$f") =~ ^[0-7][0-7]0$ ]] || fail "another user could read the reporter's $f"
+    [[ $(stat -c %u "$RO/deployer/state/report/$f") == 0 ]] || fail "the reporter's $f is not root's (BOS-2890)"
+    [[ $(stat -c %a "$RO/deployer/state/report/$f") == 755 ]] || fail "the reporter's $f is not root's 755 (BOS-2890)"
   done
-  [[ $(stat -c %u "$RO/deployer/state/report/host-report.sh") == 65534 && $(stat -c %a "$RO/deployer/state/report") == 700 ]] || fail "the reporter's folder is not the owner's private (700) one"
-  [[ $(stat -c %a "$RO/deployer/state") == "$state_mode" ]] || fail "the state folder's mode was not put back after the report"
+  # item 2: the state folder is root 700 again after the run, and o+x alone let the user reach state/report/ (no listing).
+  [[ $(stat -c %a "$RO/deployer/state") == "$state_mode" ]] || fail "the state folder's mode was not put back after the report (BOS-2890)"
   # BOS-2890 review: a real host has a root-owned 600 host.conf (webhook, SOAK_SECONDS, STAGING_DIR in docs/09), which
-  # the reporter, run as the checkout's owner, cannot read. That must not stop the report: the deployer hands over the
-  # settings it needs, so host.conf is passed over and host.json is still written for its owner.
+  # the reporter, run as the checkout's owner, cannot read. That must not stop the report.
   printf 'REPO=%s\nSOAK_SECONDS=120\n' "$RO/src" >"$RO/deployer/host.conf"; chmod 600 "$RO/deployer/host.conf"
   [[ $(stat -c %u "$RO/deployer/host.conf") == 0 ]] || fail "the test's host.conf is not root's"
   rm -f "$RO/deployer/outbox/host.json"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root with a root-only host.conf, --report failed (BOS-2890)"; }
   [[ -s $RO/deployer/outbox/host.json ]] || fail "a root-only host.conf stopped the report being written (BOS-2890)"
-  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 65534 ]] || fail "the report beside a root-only host.conf was written by root, not the checkout's owner (BOS-2890)"
+  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 0 && $(stat -c %a "$RO/deployer/outbox/host.json") == 644 ]] || fail "the report beside a root-only host.conf is not root's 644 (BOS-2890)"
   has "$RO/deployer/outbox/host.json" '"container_status"'
+  # item 3, the attack: the owner plants a symlink where root's copy and work folder go, pointing at a root file. Root
+  # must not write through it: its copy is made in a fresh folder of root's and the planted links are dropped whole.
+  rm -f "$RO/deployer/outbox/host.json"
+  rm -rf "$RO/deployer/state/report"
+  ln -s "$RO" "$RO/deployer/state/report" # the whole folder root's copy would live in is a link to the install folder
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root, --report failed with a planted folder link (BOS-2890)"; }
+  [[ $(cat "$RO/root-secret") == root-only ]] || fail "root wrote through a planted symlink (BOS-2890 review, item 3)"
+  [[ ! -L $RO/deployer/state/report && $(stat -c %u "$RO/deployer/state/report") == 0 ]] || fail "root kept the planted folder link (BOS-2890)"
+  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 0 ]] || fail "the report after a planted link is not root's (BOS-2890)"
 fi
 
 # 2. A good server request runs the fixed action, writes status and history, and stays quiet on success.

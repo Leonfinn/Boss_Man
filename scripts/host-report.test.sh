@@ -52,6 +52,19 @@ has "$I/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum 
 has "$I/deployer/outbox/host.json" '"probe": "failed"'
 hasnt "$I/deployer/outbox/host.json" '"embeddedCredentials": true'
 
+# 3a. BOS-2890 review, item 1: run as the deployer runs it, the reporter writes to the file BOSSMAN_REPORT_OUT names (a
+# folder the checkout's owner can write; outbox is root's), not into outbox, and says nothing when it has nothing to say.
+rm -f "$I/deployer/outbox/host.json"
+mkdir -p "$I/deployer/state/report/out"
+out="$(cd "$I/src" && BOSSMAN_REPORT_OUT="$I/deployer/state/report/out/host.json" bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail "BOSSMAN_REPORT_OUT made the report fail (BOS-2890)"; }
+[[ -z $out ]] || fail "host-report spoke with BOSSMAN_REPORT_OUT: $out"
+[[ -s $I/deployer/state/report/out/host.json ]] || fail "the report was not written where BOSSMAN_REPORT_OUT said (BOS-2890)"
+[[ ! -e $I/deployer/outbox/host.json ]] || fail "the report also landed in outbox when BOSSMAN_REPORT_OUT was set (BOS-2890)"
+# Its folder missing is an error, never a silent drop.
+if (cd "$I/src" && BOSSMAN_REPORT_OUT="$I/deployer/state/report/nope/host.json" bash scripts/host-report.sh) >"$T/out" 2>&1; then fail "a report path under a missing folder must fail"; fi
+has "$T/out" "the folder for"
+rm -rf "$I/deployer/state/report"
+
 # 3b. BOS-2890 review: host.conf is root-owned (mode 600), so the deployer's run as the checkout's owner cannot read it.
 # That is passed over with one warning line, never an error, and the report is still written: a host with a
 # host.conf (webhook, SOAK_SECONDS, STAGING_DIR) keeps its report after every update. A folder named host.conf reaches
