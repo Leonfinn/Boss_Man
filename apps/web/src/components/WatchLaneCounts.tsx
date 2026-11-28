@@ -39,10 +39,12 @@ export function WatchLaneCounts({ tickets }: { tickets: ReadonlyArray<LaneTicket
  */
 export function WatchLaneHead({ tickets }: { tickets: ReadonlyArray<LaneTicket> }) {
   const c = counts(tickets);
+  // The heading is literal text, not WATCH_WORDS.lane, so the screen inventory (test/screen-scan.ts, which lists only
+  // literal headings) still shows the lane; watch-counts-render.test.tsx checks it equals WATCH_WORDS.lane.
   return (
     <header className="lane-head">
       <div className="lane-title">
-        <h2 id="lane-live-check" tabIndex={-1}>{WATCH_WORDS.lane}</h2>
+        <h2 id="lane-live-check" tabIndex={-1}>Merged</h2>
         <span className="mono" data-testid="lane-merged-total">{c.goLive + c.watching}</span>
       </div>
       <WatchLaneCounts tickets={tickets} />

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
 import { WatchLaneCounts, WatchLaneHead, WatchLaneHint } from "../src/components/WatchLaneCounts";
 import { WorkStands } from "../src/components/WorkStands";
 import { uncountedLine } from "../src/pages/Dashboard";
@@ -111,6 +111,8 @@ describe("watch counts (BOS-2934)", () => {
   it("heads the lane \"Merged\" with the two counts added up, so no phrase names two numbers", () => {
     const head = renderToStaticMarkup(<WatchLaneHead tickets={lane} />).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
     expect(head).toContain("Merged 5 ");
+    // The heading is literal text (so the screen inventory lists it); it must stay the table's word.
+    expect(head).toContain(`${WATCH_WORDS.lane} 5 `);
     expect(head).not.toMatch(/merged, watching/i);
     // The page the owner saw, as text: the helper names the clash; the new words have none.
     const old = "2 waiting for go-live · 58 merged, watching … 2 waiting for go-live · 58 watching";
