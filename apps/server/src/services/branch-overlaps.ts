@@ -2,7 +2,7 @@
 // is approved or attempts a merge (`tickets.diffFiles`), and compared with every other open ticket of the same project
 // that has recorded files. A shared file (lock and generated files left out) shows on both ticket pages and gives each
 // ticket one note per pair, posted again only when a new shared file appears. Advisory only: nothing here blocks,
-// links, holds or wakes anything.
+// links, holds or wakes anything. The hold once one of the pair is approved is overlap-hold.ts (BOS-2968).
 //
 // Repeat notes are stopped from the database, never memory: each note writes an activity row on the ticket it is posted
 // to (kind "branch_overlap", detail { otherTicketId, files }), and a new note needs a file that row doesn't list. So a
@@ -87,7 +87,7 @@ const stateWords = (s: string) => (s === "review" ? "in review" : s === "blocked
 
 export function overlapNoteText(other: { ref: string | null; title: string; state: string }, files: string[]): string {
   const name = other.ref ? `${other.ref} "${other.title}"` : `"${other.title}"`;
-  return `Changes the same files as ${name} (${stateWords(other.state)}): ${namedFiles(files)}. Advisory only: nothing is held. If one should land first, agree the order with the CEO and add a waits-on link.`;
+  return `Changes the same files as ${name} (${stateWords(other.state)}): ${namedFiles(files)}. Nothing is held yet. Once one is approved, the other waits for it to merge before its reviews open. If one should land first sooner, agree the order with the CEO and add a waits-on link.`;
 }
 
 /** The files already noted on `ticketId` about `otherId`: the newest branch_overlap row's list. */
