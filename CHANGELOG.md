@@ -87,6 +87,12 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 688f2bc5a6c5f50810649a7cfa7af9e4bcec5d37 -->
 
+## 28 November 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- If you installed with the ready-made Docker images, Boss Man now backs up its database every day by itself, and keeps the newest 14. The "backup overdue" card closes on its own once the first backup is made. A copy stays on this machine, so copy it off now and then; the install guide now has copy-and-paste commands to copy the backups and the keys off, and to restore onto a fresh install. An install made before this change gets it by downloading the new `docker-compose.images.yml` from the release page and running the start command again.
+
 ## 27 November 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
