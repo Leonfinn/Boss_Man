@@ -12,8 +12,9 @@ import { when } from "../Runs";
 import { DraftTextarea } from "../../components/DraftTextarea";
 import { SaveButton } from "../../components/SaveButton";
 import { Section, useAction } from "./shared";
+import { GuideLink } from "../../guide-links";
 import { CheckWorkers, type CheckWorkerView } from "./CheckWorkers";
-import { ReleaseNotice } from "./ReleaseNotice";
+import { ReleaseNotice, type ReleaseWatchView } from "./ReleaseNotice";
 import { DEFAULT_POLICY, policyLine, policyValid, SlotSplitFields, type SlotPolicy } from "./SlotSplit";
 import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyTag, historyWaitingOn, historyWhat, inAbout, runnerProgress, updateStatus, type RunnerProgress, type DeployWaitView, type HistoryRow, type MaintenanceView, type Report, type SelfDeployView, type UpdateStatus, type WrapUpRun, type WrapUpStatus } from "./updates";
 
@@ -77,6 +78,8 @@ type ServerHealthView = {
   disk: { freeBytes: number; totalBytes: number; freePercent: number } | null;
   database: { bytes: number | null; dayAgoBytes: number | null; weekAgoBytes: number | null; growthPercent7d: number | null };
   history?: { day: string; bytes: number }[];
+  diskHistory?: { day: string; usedBytes: number; totalBytes: number }[];
+  diskTrend?: { perDayBytes: number; growthPercent7d: number; daysToFull: number | null } | null;
   limits: { statementTimeouts: number; poolFull: number };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -93,6 +96,7 @@ export function DbHistory({ history }: { history: { day: string; bytes: number }
     <details data-testid="health-db-history" style={{ fontSize: 14, marginTop: 6 }}>
       <summary>Database size, last 14 days</summary>
       {rows.length < 14 && <p className="muted" style={{ margin: "4px 0" }}>{rows.length === 1 ? "1 day recorded so far" : `${rows.length} days recorded so far`}</p>}
+      <div style={{ overflowX: "auto" }}>
       <table style={{ borderCollapse: "collapse" }}>
         <tbody>
           {rows.map((r, i) => {
@@ -110,6 +114,42 @@ export function DbHistory({ history }: { history: { day: string; bytes: number }
           })}
         </tbody>
       </table>
+      </div>
+    </details>
+  );
+}
+
+/** BOS-2918: the same table for the data disk's used space, with the 7-day trend line above it when a week-old reading exists. */
+export function DiskHistory({ history, trend }: { history: { day: string; usedBytes: number; totalBytes: number }[] | undefined; trend: { perDayBytes: number; growthPercent7d: number; daysToFull: number | null } | null | undefined }) {
+  const rows = history ?? [];
+  if (!rows.length) return null;
+  return (
+    <details data-testid="health-disk-history" style={{ fontSize: 14, marginTop: 6 }}>
+      <summary>Disk used, last 14 days</summary>
+      {trend && (
+        <p className="muted" style={{ margin: "4px 0" }} data-testid="health-disk-trend">
+          7-day rate: {healthChange(trend.perDayBytes)} a day ({trend.growthPercent7d}% of the disk){trend.daysToFull !== null ? `, full in about ${trend.daysToFull} days at that rate` : ", not filling"}.
+        </p>
+      )}
+      {rows.length < 14 && <p className="muted" style={{ margin: "4px 0" }}>{rows.length === 1 ? "1 day recorded so far" : `${rows.length} days recorded so far`}</p>}
+      <div style={{ overflowX: "auto" }}>
+      <table style={{ borderCollapse: "collapse" }}>
+        <tbody>
+          {rows.map((r, i) => {
+            const prev = rows[i - 1];
+            const consecutive = prev && Date.parse(r.day) - Date.parse(prev.day) === DAY_MS;
+            const diff = consecutive ? r.usedBytes - prev.usedBytes : null;
+            return (
+              <tr key={r.day}>
+                <td style={{ paddingRight: 16 }}>{r.day}</td>
+                <td style={{ paddingRight: 16 }}>{healthGb(r.usedBytes)} of {healthGb(r.totalBytes)}</td>
+                <td className="muted">{diff === null ? "" : healthChange(diff)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      </div>
     </details>
   );
 }
@@ -122,15 +162,15 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, or the database grows more than 50% in 7 days. Nothing is stopped by it.
+        Free space on the disk holding the server's data, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days). Nothing is stopped by it.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
           {(v.warnings ?? []).map((w) => (
             <p key={w} className="error" role="alert">{w}</p>
           ))}
-          <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18 }}>
-            <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}</li>
+          <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
+            <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
             <li data-testid="health-db">
               Database: {healthGb(v.database.bytes)}. 1 day ago {healthGb(v.database.dayAgoBytes)}, 7 days ago {healthGb(v.database.weekAgoBytes)}
               {v.database.growthPercent7d !== null ? ` (growth: ${v.database.growthPercent7d > 0 ? "+" : ""}${v.database.growthPercent7d}% in 7 days)` : " (growth: not enough history yet)"}. Earlier days fill in as the server keeps one reading a day.
@@ -251,6 +291,9 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
 /** What the host deployer last did, and a button to ask for the newest main (docs/09-self-deploy.md). Hidden when self-deploy is off. */
 export function SelfDeploy({ go }: { go: (to: string) => void }) {
   const view = usePoll((signal) => api<SelfDeployView>("/api/self-deploy", { signal }), 10_000, "self-deploy");
+  // BOS-2821: an image install (the updater is present) has no host deployer, so the no-deployer text does not apply; tell
+  // it apart from a build-from-source install by the release watch, which only runs on an image install.
+  const releaseWatch = usePoll((signal) => api<ReleaseWatchView>("/api/release-watch", { signal }), 10_000, "release-watch");
   const wait = usePoll((signal) => api<DeployWaitView>("/api/self-deploy/wait", { signal }), 10_000, "self-deploy-wait");
   const maint = usePoll((signal) => api<MaintenanceView>("/api/maintenance", { signal }), 5_000, "maintenance-updates");
   const report = usePoll((signal) => api<Report>("/api/runner-report", { signal }), 5_000, "runner-report");
@@ -263,7 +306,31 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
   const now = useNow();
   const v = view.data;
   if (v && !v.enabled) {
-    // BOS-1486: with no host deployer there is no Build and update runners button, but a hand-built image still needs the drain.
+    const rw = releaseWatch.data;
+    // BOS-2821 (F27): on an image install the updater delivers releases, so there is no deployer, no scripts/update-runner.sh
+    // and nothing to press here. The release notice above already says what is new; one plain line says whether to act.
+    if (rw?.active === true) {
+      return (
+        <Section id="deploy-h" title="Updates">
+          <ReleaseNotice />
+          <p className="muted" style={{ fontSize: 14 }} data-testid="updates-image-line">
+            You run {rw.current}. New releases appear here; nothing to do now.
+          </p>
+          <p style={{ fontSize: 14 }}>
+            <GuideLink slug="how-updates-work">What happens in an update?</GuideLink>
+          </p>
+        </Section>
+      );
+    }
+    // While the release watch loads, show only the release notice: never flash the host-deployer words on an image install.
+    if (!rw) {
+      return (
+        <Section id="deploy-h" title="Updates">
+          <ReleaseNotice />
+        </Section>
+      );
+    }
+    // BOS-1486: a build-from-source install with no host deployer keeps the hand-built image steps (no updater here).
     return (
       <Section id="deploy-h" title="Updates">
         <ReleaseNotice />
@@ -390,6 +457,9 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
           )}
         </div>
       </div>
+      <p style={{ margin: 0 }}>
+        <GuideLink slug="how-updates-work">What happens in an update?</GuideLink>
+      </p>
       {(st.primary || st.normal.length > 0) && (
         <div className="upd-main">
           {st.primary && (

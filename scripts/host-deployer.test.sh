@@ -34,6 +34,7 @@ cat >"$T/w/scripts/update-runner.sh" <<'STUB'
 echo "update-runner.sh $*" >>"$STUB_LOG"
 exit "${STUB_RC:-0}"
 STUB
+cp "$(dirname "$0")/prune-build-cache.sh" "$T/w/scripts/" # the real one: BOS-2924 checks the blue/green swap calls it
 chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main
@@ -483,16 +484,28 @@ rm -f "$D/inbox/checked"
 c3="$(push docker-compose.yml)"
 req server "$c3"
 host
-has "$D/outbox/status.json" "deployment files (docker-compose.yml)"
+has "$D/outbox/status.json" "deployment files (docker-compose.yml"
+has "$D/outbox/status.json" "could not compare" # no Compose here to render the settings: hand, with the reason (BOS-2885)
 [[ $(calls) == 1 ]] || fail "infra change was deployed"
 infra_re="$(grep -o "^INFRA='[^']*'" "$here/host-deployer.sh" | sed "s/^INFRA='//; s/'\$//")"
+compose_re="$(grep -o "^COMPOSE_FILES='[^']*'" "$here/host-deployer.sh" | sed "s/^COMPOSE_FILES='//; s/'\$//")"
 not_re="$(grep -o "^NOT_INFRA='[^']*'" "$here/host-deployer.sh" | sed "s/^NOT_INFRA='//; s/'\$//")"
-for p in deploy/x.yml scripts/deploy.sh scripts/rebuild-live.sh scripts/update-runner.sh scripts/host-deployer.sh scripts/install-deployer.sh scripts/daily-backup.sh apps/server/Dockerfile .env.example; do # daily-backup.sh runs as root in the backup container (BOS-2176)
-  if ! echo "$p" | grep -Eq "$infra_re" || echo "$p" | grep -Eq "$not_re"; then fail "$p should count as infra"; fi
+# Hand-only whatever the host's settings say: deploy scripts, .env*, and the files under deploy/ that are not Compose files.
+for p in scripts/deploy.sh scripts/rebuild-live.sh scripts/update-runner.sh scripts/host-deployer.sh scripts/install-deployer.sh scripts/daily-backup.sh .env.example .dockerignore apps/runner/Dockerfile.dockerignore apps/server/Dockerfile.dockerignore deploy/caddy/Caddyfile deploy/tailscale/serve.json deploy/x.toml deploy/cfg/app.xml deploy/index.html deploy/l; do # daily-backup.sh runs as root in the backup container (BOS-2176)
+  if ! echo "$p" | grep -Eq "$infra_re" || echo "$p" | grep -Eq "$compose_re" || echo "$p" | grep -Eq "$not_re"; then fail "$p should count as infra"; fi
 done
-# CI files and the Penpot and ntfy add-ons don't touch Boss Man's containers.
-for p in .github/workflows/ci.yml deploy/penpot.yml scripts/make-app-icons.mjs scripts/check-all.sh scripts/lint-migrations.mjs scripts/restore-test.sh deploy/ntfy.yml deploy/ntfy-bluegreen.yml; do
-  if echo "$p" | grep -Eq "$infra_re" && ! echo "$p" | grep -Eq "$not_re"; then fail "$p should not count as infra"; fi
+# Compose files are candidates: hand only when the rendered settings say so (BOS-2885). needs_hand takes them out of INFRA's deploy/ clause.
+for p in docker-compose.yml docker-compose.images.yml deploy/x.yml deploy/truenas-bluegreen.yml deploy/check-worker/compose.yaml; do
+  if ! echo "$p" | grep -Eq "$compose_re"; then fail "$p should be a compose candidate"; fi
+done
+# CI files, build inputs (Dockerfiles, .npmrc) and the Penpot and ntfy add-ons don't touch Boss Man's containers.
+for p in .github/workflows/ci.yml deploy/penpot.yml scripts/make-app-icons.mjs scripts/check-all.sh scripts/lint-migrations.mjs scripts/restore-test.sh deploy/ntfy.yml deploy/ntfy-bluegreen.yml apps/server/Dockerfile apps/updater/Dockerfile .npmrc; do
+  if { echo "$p" | grep -Eq "$infra_re" && ! echo "$p" | grep -Eq "$compose_re" || echo "$p" | grep -Eq "$compose_re"; } && ! echo "$p" | grep -Eq "$not_re"; then fail "$p should not count as infra"; fi
+done
+
+# The host's .env must stay out of every image (BOS-2908): .dockerignore excludes it, at the top and in any folder.
+for pat in '.env' '.env.*' '**/.env' '**/.env.*'; do
+  grep -Fxq -- "$pat" "$here/../.dockerignore" || fail ".dockerignore does not exclude $pat"
 done
 
 # 7. Bad files: garbage, shell syntax in a field, a symlink, an oversized file. None run anything.
@@ -751,6 +764,7 @@ if [[ $1 == inspect ]]; then # inspect -f <format> cid<service>: id, start, rest
   r=false; [[ -e $W/running.$s ]] && r=true
   echo "cid$s $(f start 2026-11-07T08:00:00Z) $(f restarts 0) $(f oom false) $r $(f exit 0)"; exit
 fi
+if [[ $1 == builder ]]; then echo "builder $*" >>"$DL"; echo "Total: 1GB"; exit "${FAKE_PRUNE_RC:-0}"; fi # BOS-2924
 [[ $1 == compose ]] || exit 99
 shift; a="$*"; echo "docker $a" >>"$DL"
 role() { cat "$W/role.$1" 2>/dev/null || echo down; }
@@ -768,7 +782,7 @@ case "$a" in
     echo "render $PWD" >>"$DL"; for f in svc-*; do [[ ! -f $f ]] || echo "${f#svc-} $(sha256sum <"$f" | cut -d' ' -f1)"; done ;;
   "--project-name "*" config") # the same settings as a rendered file, for a Compose without --hash
     [[ -z ${FAKE_NO_RENDER:-} ]] || exit 1
-    echo "name: p"; echo "services:"; for f in svc-*; do [[ ! -f $f ]] || { echo "  ${f#svc-}:"; echo "    image: $(cat "$f")"; }; done; echo "volumes:"; echo "  data: {}" ;;
+    echo "name: p"; echo "services:"; for f in svc-*; do [[ ! -f $f ]] || { echo "  ${f#svc-}:"; if [[ $(head -n 1 "$f") == "#yaml" ]]; then tail -n +2 "$f" | sed 's/^/    /'; else echo "    image: $(cat "$f")"; fi; }; done; echo "volumes:"; echo "  data: {}" ;;
   "exec -T db pg_dump"*) echo dump ;;
   "up -d --no-deps backup") # BOS-2176; BOS-2221: the daily folder must already exist (made by the host user, not by Docker)
     [[ -d $BOSSMAN_BACKUP_DIR/daily ]] && echo "daily folder ready" >>"$DL"; echo "ensure backup service" >>"$DL" ;;
@@ -863,6 +877,14 @@ bgreq "$b1"; bg --dry-run; has "$T/out" "would run: a blue/green swap"; rm -f "$
 export COMPOSE_FILE="docker-compose.yml:deploy/truenas.yml:deploy/truenas-bluegreen.yml"
 before="$(calls)"
 
+# 14b. BOS-2924: a build cache prune that fails changes nothing about the swap's result.
+reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
+bgreq "$b1"; FAKE_PRUNE_RC=1 bg
+[[ $(status result) == deployed && $(status to_commit) == "$b1" ]] || fail "a failing prune changed the swap result: $(cat "$D/outbox/status.json")"
+order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h" "migrate tag=green"
+live_is green
+git -C "$T/src" reset -q --hard "$P"
+
 # 15. Happy path: backup, build idle at the commit, migrate, start, smoke, demote, promote, flip, verify.
 reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
 bgreq "$b1"; bg
@@ -871,6 +893,9 @@ has "$D/outbox/status.json" "green is live"
 has "$D/outbox/status.json" '"soak_seconds": "900"' # the host's own window rides in the status file (BOS-401)
 order "$DL" "pg_dump" "ensure backup service" "build green commit=$b1" "migrate tag=green" "up -d --no-deps --force-recreate server-green" "exec -T server-green" "signal USR1 blue" "signal USR2 green" "validate sees green" "reload now green" "exec -T proxy wget"
 hasnt "$DL" "build blue" # only the idle colour is built
+# BOS-2924: the build cache is pruned once, after the build finished and before the migration.
+order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h" "migrate tag=green"
+[[ $(grep -c "builder prune" "$DL") == 1 ]] || fail "expected one build cache prune in a swap"
 order "$DL" "daily folder ready" "ensure backup service" # BOS-2221: folder exists before the service starts
 [[ $(stat -c %u "$BOSSMAN_BACKUP_DIR/daily") == "$(stat -c %u "$BOSSMAN_BACKUP_DIR")" ]] || fail "daily folder owner differs from the backup folder"
 ls "$BOSSMAN_BACKUP_DIR"/bossman-*.sql.gz >/dev/null 2>&1 || fail "no backup written"
@@ -1009,6 +1034,7 @@ FAKE_BUILD_CODE_ERR=1 BG_BUILD_RETRY_PAUSE=0 bg
 [[ $(status result) == failed ]] || fail "code error: $(cat "$D/outbox/status.json")"
 [[ $(wc -l <"$W/code-attempts") == 1 ]] || fail "code error was retried"
 hasnt "$D/deployer.log" "Trying once more"
+hasnt "$DL" "builder prune" # BOS-2924: no prune after a failed build
 # A proxy that is not running changes nothing.
 reset_world blue "$cur"; rm "$W/running.proxy"; bgreq "$b4"; bg
 has "$D/outbox/status.json" "proxy container is not running"; hasnt "$DL" "pg_dump"
@@ -1176,6 +1202,65 @@ echo cid2 >"$W/cid.db"; svc_check; has "$D/outbox/available.json" '"pendingServi
 has "$D/outbox/available.json" '"dbContainerId": "cid2"'
 at "$sF"; svc_check; has "$D/outbox/available.json" '"pendingServices": ["proxy"]'
 svc_check; has "$D/outbox/available.json" '"pendingServices": ["proxy"]' # and stays so until the proxy is recreated
+# 32b. BOS-2885: Compose and deploy/ files send an update to the hand path only when THIS host's rendered settings change in a
+# way the swap can't apply. infraPaths in available.json is the same verdict the refusal and pick_newest_checked use.
+pushc() { # file content...: change a file to exactly this content (one line per argument) and push main; prints the sha
+  mkdir -p "$(dirname "$T/w/$1")"; printf '%s\n' "${@:2}" >"$T/w/$1"
+  git -C "$T/w" add -A; git -C "$T/w" commit -qm "set $1"; gpush "$T/w" origin HEAD:main; git -C "$T/w" rev-parse HEAD
+}
+pushc2() { # two files in one commit: file1 content1 file2 (a random line)
+  mkdir -p "$(dirname "$T/w/$1")" "$(dirname "$T/w/$3")"; printf '%s\n' "$2" >"$T/w/$1"; echo "$RANDOM" >"$T/w/$3"
+  git -C "$T/w" add -A; git -C "$T/w" commit -qm "set $1 and $3"; gpush "$T/w" origin HEAD:main; git -C "$T/w" rev-parse HEAD
+}
+hand_of() { # live-commit: what the host reports for the tip now on main
+  at "$1"; svc_check; jget "$D/outbox/available.json" infraPaths
+}
+auto() { [[ $(hand_of "$1") == "" ]] || fail "$2 should be automatic: $(cat "$D/outbox/available.json")"; hasnt "$D/outbox/available.json" handReason; }
+handed() { # live-commit what reason
+  [[ $(hand_of "$1") == *"$2"* ]] || fail "$2 should be hand: $(cat "$D/outbox/available.json")"
+  has "$D/outbox/available.json" "$3"
+}
+# The cases push Compose changes to main and leave them there, so they run at the end of the file (hand_cases), after
+# every section that deploys from main.
+hand_cases() {
+nl=$'\n'
+sBase="$(pushc svc-server '#yaml' 'image: srv' 'environment:' '  A: one')"
+# a compose file nothing renders from, an updater Dockerfile and an unloaded overlay: automatic
+live="$sBase"; pushc docker-compose.images.yml "x$RANDOM" >/dev/null; auto "$live" "an unloaded compose file"
+pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; auto "$live" "a Dockerfile"
+pushc deploy/check-worker/compose.yaml "x$RANDOM" >/dev/null; auto "$live" "an unloaded overlay"
+pushc .npmrc "x$RANDOM" >/dev/null; auto "$live" ".npmrc"
+# an ordinary server setting (its environment) changes: automatic
+pushc2 svc-server $'#yaml\nimage: srv\nenvironment:\n  A: two' docker-compose.yml >/dev/null; auto "$live" "an ordinary server setting"
+# db or proxy settings change: their own card, so hand, with the reason
+sDb="$(pushc2 svc-db $'#yaml\nimage: pg2' docker-compose.yml)"; handed "$live" docker-compose.yml "it changes the db service"
+live="$sDb" # the db change is part of what runs from here on
+# a server service gains host reach: each one is hand
+for reach in $'volumes:\n  - type: bind\n    source: /host/x\n    target: /x' $'privileged: true' $'cap_add:\n  - NET_ADMIN' $'devices:\n  - /dev/x:/dev/x' $'network_mode: host' $'pid: host' $'security_opt:\n  - seccomp:unconfined'; do
+  pushc2 svc-server "#yaml${nl}image: srv${nl}environment:${nl}  A: one${nl}$reach" docker-compose.yml >/dev/null
+  handed "$live" docker-compose.yml "the server gains access to the host"
+done
+# keys outside the server allow-list (BOS-2885 security review): volumes_from, group_add, build, env_file, cgroup, uts, user: hand
+for odd in $'volumes_from:\n  - launcher' $'group_add:\n  - "998"' $'build:\n  context: /' $'env_file:\n  - /host/secrets.env' $'cgroup: host' $'uts: host' $'user: root'; do
+  pushc2 svc-server "#yaml${nl}image: srv${nl}environment:${nl}  A: one${nl}$odd" docker-compose.yml >/dev/null
+  handed "$live" docker-compose.yml "setting, which the host does not apply by itself"
+done
+# a named volume is not host reach; a bind that was already there is not gained
+pushc2 svc-server $'#yaml\nimage: srv\nvolumes:\n  - type: volume\n    source: data\n    target: /data' docker-compose.yml >/dev/null; auto "$live" "a named volume"
+live="$(pushc svc-server '#yaml' 'image: srv' 'privileged: true')"
+pushc2 svc-server $'#yaml\nimage: srv2\nprivileged: true' docker-compose.yml >/dev/null; auto "$live" "a reach that was already there"
+# a render that fails: hand, and the reason says so
+pushc docker-compose.yml "x$RANDOM" >/dev/null
+FAKE_NO_RENDER=1 handed "$live" docker-compose.yml "could not compare"
+# files that are not Compose settings stay hand-only: the Caddyfile is mounted, so a render can't see it change
+pushc deploy/caddy/Caddyfile "x$RANDOM" >/dev/null; handed "$live" deploy/caddy/Caddyfile ""
+hasnt "$D/outbox/available.json" handReason
+pushc deploy/prometheus.toml "x$RANDOM" >/dev/null; handed "$live" deploy/prometheus.toml ""
+pushc deploy/cfg/app.xml "x$RANDOM" >/dev/null; handed "$live" deploy/cfg/app.xml ""
+# a build-only change next to a hand-only one lists only the hand-only file
+pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; [[ $(hand_of "$live") != *Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
+}
+
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)
 for f in host-deployer.sh rebuild-live.sh deploy.sh; do
   # Any compose up/run/restart/stop/kill/rm/create/down (also in the hint text) must name only the server colours,
@@ -1609,6 +1694,8 @@ printf 'REPO=%s\nAVAILABLE_REFRESH_SECONDS=0\n' "$LR/src" >"$LR/deployer/host.co
 BOSSMAN_DEPLOYER="$LR/deployer" "$here/host-deployer.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-deployer exited non-zero (long range)"; }
 lr="$(node -e 'const o=require(process.argv[1]);process.stdout.write([o.commits.length,o.paths.length,o.infraPaths.join(","),o.commits.at(-1).subject].join(" "))' "$LR/deployer/outbox/available.json")"
 [[ $lr == "150 311 scripts/host-deployer.sh add 311 files" ]] || fail "long range: wanted 150 commits, 311 paths and host-deployer.sh, got: $lr"
+
+conf 0; reset_world blue "$cur"; hand_cases # BOS-2885
 
 # With no BOSSMAN_DEPLOYER, the copy uses the folder it sits in.
 own="$(mktemp -d)"; mkdir -p "$own/deployer"; cp "$here/host-deployer.sh" "$own/deployer/"

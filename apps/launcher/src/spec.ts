@@ -23,6 +23,18 @@ export const MOUNTS = [
  */
 export const CLAUDE_PACK_TARGET = "/opt/bossman-claude";
 export const claudePackVolume = (stack?: string) => `${stack ? `boss-man-${stack}` : "boss-man"}-claude-pack`;
+/**
+ * BOS-2804: an image install tells the launcher which volume holds its pack (BOSSMAN_CLAUDE_PACK_VOLUME, the one the updater fills
+ * and compose owns), so there is one pack volume, not a second `boss-man-claude-pack` the updater never reads. Unset = the names above.
+ */
+export const claudePackVolumeOf = (cfg: { stack?: string; packVolume?: string }) => cfg.packVolume ?? claudePackVolume(cfg.stack);
+const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+export function parsePackVolume(v: string | undefined): string | undefined {
+  const s = (v ?? "").trim();
+  if (!s) return undefined;
+  if (!VOLUME_NAME.test(s)) throw new Error(`BOSSMAN_CLAUDE_PACK_VOLUME is not a volume name: ${v}`);
+  return s;
+}
 export const TOKEN_TARGET = "/run/secrets/runner_token";
 /** Docker's default weight is 1024; runners get half, so the server and database win on a busy host. */
 export const DEFAULT_CPU_SHARES = 512;
@@ -34,6 +46,10 @@ export type LauncherConfig = {
   dataRoot: string;
   /** BOSSMAN_STACK: names a second stack on this host (BOS-69). Unset = today's names, labels and images. */
   stack?: string;
+  /** BOSSMAN_CLAUDE_PACK_VOLUME (BOS-2804): the pack volume an image install owns. Unset = the stack's own name. */
+  packVolume?: string;
+  /** BOSSMAN_INSTALL_LABEL (BOS-2803): "key=value" stamped on runners, guards, the pack installer and the pack volume. Unset = no label. */
+  installLabel?: string;
   /** The compose network the server is on, e.g. boss-man_default. Never host. */
   network: string;
   /** Where runners dial the server. */
@@ -149,6 +165,20 @@ export const guardImage = (stack?: string) => `${prefix(stack)}-netguard:current
 /** What the launcher asks Docker to list: a named stack lists only its own containers; the default lists as before. */
 export const listLabel = (stack?: string) => (stack ? `${STACK_LABEL}=${stack}` : `${LABEL}=1`);
 const stackLabels = (stack?: string): Record<string, string> => (stack ? { [STACK_LABEL]: stack } : {});
+/**
+ * BOS-2803: the image install's label (BOSSMAN_INSTALL_LABEL, "com.bossman.install=<project>", given by the compose file through the
+ * updater). Put on every runner, network guard and the pack volume, so one label filter finds everything an install owns. Unset = none.
+ */
+export const installLabels = (cfg: { installLabel?: string }): Record<string, string> => {
+  const [k, ...rest] = (cfg.installLabel ?? "").split("=");
+  return k && rest.length ? { [k]: rest.join("=") } : {};
+};
+export function parseInstallLabel(v: string | undefined): string | undefined {
+  const s = (v ?? "").trim();
+  if (!s) return undefined;
+  if (!/^[a-z0-9][a-z0-9.-]{0,100}=[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(s)) throw new Error(`BOSSMAN_INSTALL_LABEL should be key=value, like com.bossman.install=boss-man, not ${v}`);
+  return s;
+}
 export const companyDir = (cfg: LauncherConfig, slug: string) => path.join(cfg.dataRoot, "companies", slug);
 /** The same folder as the Docker host sees it: what goes into a runner's Binds (BOS-974). */
 const hostCompanyDir = (cfg: LauncherConfig, slug: string) => path.join(cfg.hostDataRoot ?? cfg.dataRoot, "companies", slug);
@@ -279,9 +309,9 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       // The runner has no Docker socket; it reports these with its kernel as the platform fingerprint (DR-049 point 1).
       ...(host ? [`BOSSMAN_HOST_DOCKER=${host.dockerVersion}`, `BOSSMAN_HOST_OS=${host.osType}`] : []),
     ],
-    Labels: { [LABEL]: "1", [COMPANY_LABEL]: slug, ...stackLabels(cfg.stack) },
+    Labels: { [LABEL]: "1", [COMPANY_LABEL]: slug, ...stackLabels(cfg.stack), ...installLabels(cfg) },
     HostConfig: {
-      Binds: [...MOUNTS.map(([sub, target]) => `${path.join(dir, sub)}:${target}`), `${path.join(dir, "runner.token")}:${TOKEN_TARGET}:ro`, `${claudePackVolume(cfg.stack)}:${CLAUDE_PACK_TARGET}:ro`],
+      Binds: [...MOUNTS.map(([sub, target]) => `${path.join(dir, sub)}:${target}`), `${path.join(dir, "runner.token")}:${TOKEN_TARGET}:ro`, `${claudePackVolumeOf(cfg)}:${CLAUDE_PACK_TARGET}:ro`],
       NetworkMode: cfg.network,
       CapDrop: ["ALL"],
       CapAdd: [],
@@ -393,7 +423,7 @@ export function netguardSpec(cfg: LauncherConfig, slug: string, runnerId: string
     Env: [`NETGUARD_ALLOW=${serverAddress(cfg.serverUrl)}`, ...(cfg.guardAllow?.length ? [`NETGUARD_EXTRA=${cfg.guardAllow.join(" ")}`] : [])],
     // Healthy once the table is loaded: the launcher waits for it before it counts the runner as guarded.
     Healthcheck: { Test: ["CMD", "nft", "list", "table", "inet", "bossman_netguard"], Interval: 1_000_000_000, Timeout: 3_000_000_000, Retries: 3 },
-    Labels: { [NETGUARD_LABEL]: "1", [COMPANY_LABEL]: slug, ...stackLabels(cfg.stack) },
+    Labels: { [NETGUARD_LABEL]: "1", [COMPANY_LABEL]: slug, ...stackLabels(cfg.stack), ...installLabels(cfg) },
     HostConfig: {
       Binds: [`${path.join(hostCompanyDir(cfg, slug), "netguard")}:/etc/netguard:ro`],
       NetworkMode: `container:${runnerId}`,

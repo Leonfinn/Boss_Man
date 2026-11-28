@@ -452,7 +452,9 @@ describe("OWNER_CONTROLS matches the web app", () => {
     expect([...screensOf("pages/Funding.tsx#Funding")]).toEqual(["Funding"]);
     // A funding source is added on Funding (and in Setup), the place for it since BOS-1019.
     expect([...screensOf("pages/settings/Funding.tsx#Funding")].sort()).toEqual(["Funding", "Setup"]);
-    expect([...screensOf("pages/settings/Credentials.tsx#Credentials")].sort()).toEqual(["Secrets", "Setup"]);
+    // Since BOS-2815 the connect step sets up the CEO's account with its own rows, so the shared Credentials panel is
+    // no longer shown on Setup; it stays on Secrets.
+    expect([...screensOf("pages/settings/Credentials.tsx#Credentials")].sort()).toEqual(["Secrets"]);
     // Each override still names a real component, and each tab override a file that renders it.
     for (const id of Object.keys(PAGE_SCREEN)) expect(defined.has(id), id).toBe(true);
     for (const site of Object.keys(SITE_SCREEN)) {
@@ -462,7 +464,10 @@ describe("OWNER_CONTROLS matches the web app", () => {
   });
 
   it("has no entry the app no longer shows", () => {
-    expect(readFileSync(join(WEB, "pages/Decisions.tsx"), "utf8")).toMatch(/Copy this command/);
+    // The command block's Copy button moved to components/CommandBlock.tsx (BOS-2853): the label lives there,
+    // and Decisions.tsx still renders it for its steps.
+    expect(readFileSync(join(WEB, "components/CommandBlock.tsx"), "utf8")).toMatch(/Copy this command/);
+    expect(readFileSync(join(WEB, "pages/Decisions.tsx"), "utf8")).toMatch(/<CommandBlock[\s/>]/);
     expect(tsx.some((f) => /\bconfirm\(/.test(readFileSync(f, "utf8")))).toBe(true);
     const approveLabel = readFileSync(join(WEB, "pages/Ticket.tsx"), "utf8").match(/const approveLabel = (.*);/)?.[1] ?? "";
     expect(shown(approveLabel).sort()).toEqual([...NOT_FROM_BUTTONS.Ticket!].sort());

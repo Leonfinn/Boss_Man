@@ -58,6 +58,12 @@ jobs:
       IMAGE_PREFIXES: ${{ vars.IMAGE_PREFIXES }}
       PUBLISH_IMAGES: ${{ vars.PUBLISH_IMAGES }}
       DOCKERHUB_PUBLISH: ${{ vars.DOCKERHUB_PUBLISH }}
+      # BOS-2903: the release notes' pointer line needs the site's address. The website publish reads it from the `site`
+      # environment, which this job (environment: publish) cannot see, so it comes from the repository variable instead
+      # (Settings > Secrets and variables > Actions > Variables). This job-level env takes precedence over any SITE_URL
+      # on the `publish` environment, so set the repository variable. Empty on a fork with no website:
+      # scripts/release-notes.sh then leaves the pointer line out.
+      SITE_URL: ${{ vars.SITE_URL }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
       GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
@@ -294,7 +300,7 @@ jobs:
           set -euo pipefail
           # A scheduled run may release a commit older than main's head, which is what is checked out: take the compose
           # file as it was at the released commit, so it matches that release's images. (A pressed run is unchanged.)
-          if [ "$GITHUB_EVENT_NAME" = schedule ]; then git checkout "$RELEASE_SHA" -- docker-compose.images.yml; fi
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml; fi
           # The image install needs all four images. Until the runner image is published (BOS-972) a release has no images.env;
           # say so and carry on, so the existing beta release is not held up.
           # BOS-1227: the updater is in the default stack, so the install files need it too.
@@ -305,7 +311,9 @@ jobs:
           # images.env is only release.json's digests in the form docker-compose.images.yml reads.
           scripts/render-image-env.sh release.json > images.env
           # The compose file is the one checked out at this commit, signed as it is.
-          for f in images.env docker-compose.images.yml; do
+          # BOS-2912: docker-compose.ntfy.images.yml (phone notifications for an image install) has no image digests of ours, so it
+          # is signed as it is, like the compose file.
+          for f in images.env docker-compose.images.yml docker-compose.ntfy.images.yml; do
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
             cosign verify-blob --bundle "$f.sigstore.json" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -325,7 +333,7 @@ jobs:
           flags=(--prerelease)
           [ "$(scripts/release-docs-gate.sh stage-of "$VERSION")" != stable ] || flags=()
           assets=(release.json release.json.sigstore.json)
-          if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json); fi
+          if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json); fi
           # BOS-2601: this step failed in 1 s on release #3 and the job log is not readable by agents. Name any missing
           # file, and put GitHub's own error text in an annotation (annotations are readable without the log).
           for f in "${assets[@]}"; do
