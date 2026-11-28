@@ -4,18 +4,14 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'kill "${hook_pid:-0}" 2>/dev/null || true; rm -rf "$T"' EXIT
-# BOS-2890: CI runs this suite as root (SHELL_TEST_AS_ROOT=1, .github/workflows/ci.yml). On a real host root runs the
-# deployer from the owner's checkout, never a root-owned one, and the report runs as that owner. So when this runs as
-# root the shared checkout is given to an unprivileged user here too, and the temp root is made traversable (not
-# listable) so that user can reach it; otherwise every ordinary tick/--report would be refused as "owned by root" and
-# the cases would no longer model a real host. BOSSMAN_TEST_OWNER names the account (default nobody).
-TEST_OWNER=""
-if [[ $(id -u) == 0 ]]; then
-  TEST_OWNER="${BOSSMAN_TEST_OWNER:-nobody}"
-  id -u "$TEST_OWNER" >/dev/null 2>&1 || fail "root run: the test owner account '$TEST_OWNER' does not exist (set BOSSMAN_TEST_OWNER)"
-  chmod 711 "$T" # traversable, not listable: the owner can reach its checkout, not read the whole temp root
-fi
 fail() { echo "FAIL: $*"; [[ -z ${DEBUG:-} ]] || { cat "${DL:-/dev/null}" "$D/deployer.log"; }; exit 1; }
+# BOS-2890: CI runs this suite as root too (SHELL_TEST_AS_ROOT=1, .github/workflows/ci.yml). A real host finds the
+# deployer folder at its default beside the checkout, both root-owned and at mode 755, and root runs the deployer there:
+# the deployer file, its config and folders are its neighbours. The temp root jumps around, so here the deployer has
+# to be told where it is. The only way this suite sets it for every run is that variable, and it has to be in this
+# file: test-shell.sh runs with `env -i`, and CI's `sudo -E` drops a variable set on the command line. BOSSMAN_TEST_OWNER
+# names the unprivileged account the root-only cases run the report as (default nobody).
+TEST_OWNER="${BOSSMAN_TEST_OWNER:-nobody}" BOSSMAN_DEPLOYER="$T/deployer"
 # gpush <repo> <push args...>: git push with git's stderr kept; a failed push ends the whole test, naming the helper
 # and printing git's message (BOS-1835). Used inside $(...) too, where exit ends only the subshell, so signal $$.
 gpush() {
@@ -50,8 +46,6 @@ echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main
 base="$(git -C "$T/w" rev-parse HEAD)"
 git clone -q "$T/origin.git" "$T/src"
-# BOS-2890: as root, the checkout is the unprivileged owner's, as on a real host (see TEST_OWNER above).
-[[ -z $TEST_OWNER ]] || chown -R "$TEST_OWNER" "$T/src"
 push() { # file: change a file and push main; prints the new sha
   mkdir -p "$(dirname "$T/w/$1")"; echo "$RANDOM" >"$T/w/$1"
   git -C "$T/w" add -A; git -C "$T/w" commit -qm "change $1"; gpush "$T/w" origin HEAD:main
@@ -560,10 +554,13 @@ node -e 'const h=require(process.argv[1]);const p=process.argv[2];const r=h.owne
 # checkout owned by root or by a docker-group user is refused; and only fds 0, 1 and 2 reach the reporter. Nothing here
 # widens a folder or chowns the outbox to hide a bug: outbox is root 755 and state is root 700, as docs/09 has it.
 if [[ $(id -u) == 0 ]]; then
+  # BOS-2890: the root cases read the deployer folder from the variable the suite starts every run with (the file's
+  # top), unlike the cases above it, which name it each time.
+  export BOSSMAN_DEPLOYER="$T/deployer"
   RO="$T/root-install"; mkdir -p "$RO/src/scripts" "$RO/deployer/inbox" "$RO/deployer/outbox" "$RO/deployer/state"
   cp "$here/host-report.sh" "$here/host-deployer.sh" "$RO/src/scripts/"
   printf '#!/usr/bin/env bash\n' >"$RO/src/scripts/deploy.sh"
-  chown -R nobody "$RO/src" # the checkout is nobody's; the deployer, its outbox and its state are root's
+  chown -R "$TEST_OWNER" "$RO/src" # the checkout is the report owner's; the deployer, its outbox and its state are root's
   chown root:root "$RO/deployer/outbox" "$RO/deployer/state"
   chmod 755 "$RO/deployer" "$RO/deployer/outbox"
   chmod 700 "$RO/deployer/state"
@@ -588,42 +585,42 @@ if [[ $(id -u) == 0 ]]; then
   # tick: the next tick's flock -n must succeed, and this one must finish within its limit.
   cp "$RO/src/scripts/host-report.sh" "$T/fd-report.keep"
   printf '#!/usr/bin/env bash\nsetsid sleep 600 &\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": []}\\n"\n' >"$RO/src/scripts/host-report.sh"
-  chown nobody "$RO/src/scripts/host-report.sh"
+  chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   t0="$(date +%s)"
   "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true # a tick takes the lock first
   took=$(($(date +%s) - t0))
   flock -n "$RO/deployer/lock" true || fail "a leftover reporter child kept the deploy lock (BOS-2890, Jane's blocking 1)"
   ((took < 120)) || fail "a leftover reporter child stretched the tick past its limit ($took s) (BOS-2890)"
   pkill -f 'sleep 600' 2>/dev/null || true
-  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown nobody "$RO/src/scripts/host-report.sh"
+  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane's blocking 2: a checkout owned by root, and one owned by a docker-group user, publish nothing and say why.
   rm -f "$RO/deployer/outbox/host.json"
   chown -R root "$RO/src"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a root-owned checkout still published a report (BOS-2890)"
   has "$T/out" "owned by root"
-  chown -R nobody "$RO/src"
+  chown -R "$TEST_OWNER" "$RO/src"
   if ! getent group docker >/dev/null 2>&1; then groupadd -g 99 docker 2>/dev/null || true; fi
-  usermod -aG docker nobody 2>/dev/null || true
+  usermod -aG docker "$TEST_OWNER" 2>/dev/null || true
   rm -f "$RO/deployer/outbox/host.json"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
-  if id -nG nobody 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+  if id -nG "$TEST_OWNER" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
     [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a docker-group checkout owner still published a report (BOS-2890)"
     has "$T/out" "docker group"
-    gpasswd -d nobody docker >/dev/null 2>&1 || true
+    gpasswd -d "$TEST_OWNER" docker >/dev/null 2>&1 || true
   fi
   # Jane's condition 3: only fds 0, 1 and 2 reach the reporter. Root keeps a lock (fd 9) and a test fd (fd 4); the
   # reporter lists its own /proc/self/fd into its report, and root's report must never name 4 or 9.
   # shellcheck disable=SC2016 # this text is the fake reporter's own script body: its "$(...)" expands when it runs
   printf '#!/usr/bin/env bash\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": [], \\"fdlist\\": \\"%%s\\"}\\n" "$(ls /proc/self/fd | tr "\\n" " ")"\n' >"$RO/src/scripts/host-report.sh"
-  chown nobody "$RO/src/scripts/host-report.sh"
+  chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   rm -f "$RO/deployer/outbox/host.json"
   # shellcheck disable=SC2016 # this tiny shell is the one run by bash -c: its $1 is for it to expand
   env BOSSMAN_DEPLOYER="$RO/deployer" bash -c 'exec 4>/dev/null; exec "$1" --report' _ "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true
   if [[ -s $RO/deployer/outbox/host.json ]]; then
     node -e 'const h=require(process.argv[1]);const f=" "+(h.fdlist||"")+" ";if(/ 4 | 9 /.test(f)){console.error("fds: "+f);process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "a fd other than 0/1/2 reached the reporter (BOS-2890, Jane's condition 3)"
   fi
-  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown nobody "$RO/src/scripts/host-report.sh"
+  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
 fi
 
 # 2. A good server request runs the fixed action, writes status and history, and stays quiet on success.
