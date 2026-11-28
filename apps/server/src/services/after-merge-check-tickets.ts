@@ -6,7 +6,7 @@
 // BOS-2417: a merged parent whose only unreported criteria are tied to open check tickets may close at go-live (the
 // tie is not a reason to sit Blocked for a week); its watch moves to the check tickets, and the result still lands here.
 import { and, asc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
-import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, isAfterMerge, longWatchIndexes, longWatchPhrase, readCriteria, readVerdicts, ticketRef, unreportedAfterMerge, watchPhrase, type Criterion } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, isAfterMerge, longWatchIndexes, longWatchPhrase, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, watchPhrase, type Criterion } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkTicketLinks, companies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -224,10 +224,20 @@ export function checkTicketDoneRefusal(criteriaRaw: unknown, note: string | null
   const criteria = readCriteria(criteriaRaw);
   const read = readVerdicts(criteria, note);
   const missing = read.filter((r) => r.verdict === null).map((r) => r.criterion);
-  if (criteria.length && !missing.length) return null;
+  // BOS-2942: a verdict Boss Man only guessed from words ("Criterion 4 passed. Two red main runs ... ticket" read as fail)
+  // is not a verdict: each criterion needs its own stated number, and a stated pass that other sentences read as a fail is refused, never defaulted.
+  const numbered = readNumberedVerdicts(criteria.length, note);
+  const unstated = criteria.flatMap((_, i) => (numbered[i] === null && !missing.includes(read[i]!.criterion) ? [read[i]!.criterion] : []));
+  const clash = criteria.flatMap((_, i) => (numbered[i] === "pass" && read[i]!.verdict === "fail" ? [read[i]!.criterion] : []));
+  if (criteria.length && !missing.length && !unstated.length && !clash.length) return null;
   const form = criteria.length ? criteria.map((_, i) => `${i + 1} pass: <what you saw>`).join("; ") : "1 pass: <what you saw>";
+  const q = (l: string[]) => l.map((m) => `"${m}"`).join(", ");
   const what = criteria.length
-    ? `Not reported: ${missing.map((m) => `"${m}"`).join(", ")}.`
+    ? [
+        missing.length ? `Not reported: ${q(missing)}.` : "",
+        unstated.length ? `Only guessed from other words, with no "N pass" or "N fail": ${q(unstated)}.` : "",
+        clash.length ? `Stated pass, but another sentence of the summary reads as a fail for: ${q(clash)}. Reword that sentence so it does not repeat the criterion's words with a fail word (red, failed, broken).` : "",
+      ].filter(Boolean).join(" ")
     : "This ticket has no criteria of its own, so there is nothing to read a result from: add them with update_ticket.";
   return `This ticket is the check for criterion ${checksCriterion} of another ticket. Boss Man copies its result there only from a numbered pass or fail for each of this ticket's own criteria, and closing it now would record nothing. ${what} Write the summary in this form, in criteria order: "${form}" (use "N fail: <why>" for a fail). A bare "Pass: …" is not read. To close it with no result, use outcome cancelled.`;
 }
