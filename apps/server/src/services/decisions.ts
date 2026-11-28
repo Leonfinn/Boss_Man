@@ -96,6 +96,7 @@ import { LESSONS_CAP, LESSON_DONT_ADD, LESSON_EDIT, LESSON_DROP, LESSON_MAX, les
 import { agents, budgetPolicies, companies, decisions, deploys, engagementMessages, engagements, keyResults, milestones, notifications, objectives, policyRules, projects, runnerEvents, runners, runs, ticketArtifacts, ticketDependencies, ticketImages, ticketMessages, tickets, wakes, watchdogActions, wikiPages } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
+import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
 import { openAlertsLine } from "./go-live-card.js";
 import { askedQuestion, decisionTicketIds, ownerActed, recentOwnerAnswer, quotedAnswer, similarQuestion } from "./stale-requests.js";
 import { infoAskOf, ownContentOf, reportBackNote, startedInfoAnswer } from "./owner-result.js";
@@ -1240,7 +1241,7 @@ export async function releasedNote(db: Db, ticketId: string, answered?: { questi
  */
 export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }) {
   const blockers = await db
-    .select({ id: tickets.id, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
+    .select({ id: tickets.id, number: tickets.number, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
     .from(ticketDependencies)
     .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
@@ -1261,7 +1262,11 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
         .where(inArray(ticketArtifacts.ticketId, ids))
     : [];
   const asked = (question: string) => `${question.replace(/\s+/g, " ").trim().slice(0, UNBLOCKED_QUESTION_MAX)}${question.length > UNBLOCKED_QUESTION_MAX ? "…" : ""}`;
+  // BOS-2968: blockers an overlap hold waited on before review say what to do now, not only that they finished.
+  const overlap = ids.length ? await overlapHoldBlockers(db, ticketId) : new Set<string>();
+  const [co] = overlap.size ? await db.select({ prefix: companies.ticketPrefix }).from(companies).innerJoin(tickets, eq(tickets.companyId, companies.id)).where(eq(tickets.id, ticketId)) : [];
   const lines = blockers.flatMap((b) => {
+    if (b.id && overlap.has(b.id)) return [overlapReleasedLine([{ ref: ticketRef(co?.prefix, b.number), title: b.title ?? "" }])];
     if (b.id) {
       const outs = made.filter((m) => m.ticketId === b.id).map((m) => m.slug ?? m.title);
       return [`- "${b.title}" is done.${b.note ? ` Its note: ${b.note}` : ""}${outs.length ? ` It produced: ${outs.join(", ")}.` : ""}`];

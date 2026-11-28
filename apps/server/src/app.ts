@@ -580,6 +580,8 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now,
     // BOS-2780: runsSvc is built further down; this only runs when a held Ready ticket ends an idle run.
     cancelRun: (runId, reason) => runsSvc.cancel(runId, undefined, reason),
+    // BOS-2968: `review` is built further down; this only runs when a ticket's reviews are about to open.
+    recordFiles: (ticketId) => review.recordFiles(ticketId),
     quietHours: async () => (await notes.getSettings()).quietHours,
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     tickOnWake: opts.tickOnWake,
