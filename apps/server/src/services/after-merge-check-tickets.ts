@@ -6,7 +6,7 @@
 // BOS-2417: a merged parent whose only unreported criteria are tied to open check tickets may close at go-live (the
 // tie is not a reason to sit Blocked for a week); its watch moves to the check tickets, and the result still lands here.
 import { and, asc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
-import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, isAfterMerge, longWatchIndexes, longWatchPhrase, readCriteria, readVerdicts, ticketRef, unreportedAfterMerge, watchPhrase, type Criterion } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, isAfterMerge, longWatchIndexes, longWatchPhrase, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, watchPhrase, type Criterion } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkTicketLinks, companies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -46,13 +46,14 @@ const fitTitle = (s: string) => (s.length > TITLE_MAX ? `${s.slice(0, TITLE_MAX 
  * The check is created unassigned and the assignee is written after it is Blocked, so the assignee isn't woken for a
  * ticket that can't start; the waits-on release wakes them when the build merges.
  */
-export async function openLongWatchChecks(db: Db, work: Work, buildId: string, opts: { byAgentId: string | null; assigneeAgentId?: string | null; suggested?: string | null }): Promise<LongWatchCheck[]> {
+export async function openLongWatchChecks(db: Db, work: Work, buildId: string, opts: { byAgentId: string | null; assigneeAgentId?: string | null; suggested?: string | null; allAfterMerge?: boolean }): Promise<LongWatchCheck[]> {
   const [row] = await db.select({ t: tickets, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, buildId));
   if (!row) return [];
   const { t, prefix } = row;
   if (t.noCode || t.checksTicketId || t.mergeCommit || t.systemState === "done" || t.createdAt < LONG_WATCH_FROM) return [];
   const criteria = readCriteria(t.acceptanceCriteria);
-  const wanted = longWatchIndexes(criteria);
+  // BOS-2927: a follow-up opened from a closing ticket's followUps splits every after-merge criterion it carries, not only watches.
+  const wanted = opts.allAfterMerge ? criteria.flatMap((c, i) => (isAfterMerge(c) ? [i] : [])) : longWatchIndexes(criteria);
   if (!wanted.length) return [];
   const have = new Set((await openTies(db, t.id)).map((o) => o.criterion));
   const ref = ticketRef(prefix, t.number) ?? `"${t.title}"`;
@@ -61,7 +62,7 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
     const n = i + 1;
     if (have.has(n)) continue;
     const text = criterionText(criteria[i]!);
-    const phrase = watchPhrase(text)!;
+    const phrase = watchPhrase(text) ?? "checked after merge";
     // BOS-2855: an open check for the same event takes this criterion too, so one reading isn't paid for twice.
     const key = eventKey(text);
     const joined = key ? await foldIntoEventCheck(db, work, { build: t, ref, criterion: n, text, key, byAgentId: opts.byAgentId }) : null;
@@ -69,7 +70,7 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
       made.push({ id: joined.id, ref: joined.ref, criterion: n, phrase, joined: true });
       continue;
     }
-    const why = longWatchPhrase(text) ? "needs a watch of a day or more" : "waits on a future event";
+    const why = longWatchPhrase(text) ? "needs a watch of a day or more" : eventWatchPhrase(text) ? "waits on a future event" : "can only be checked on live work";
     const body = [
       `**Why:** criterion ${n} of ${ref} ("${t.title}") ${why} ("${phrase}"), so Boss Man opened it as this check ticket when ${ref} was opened (BOS-2643, BOS-2797). ${ref} can then close once it is live, and this ticket keeps the watch.`,
       "",
@@ -224,10 +225,20 @@ export function checkTicketDoneRefusal(criteriaRaw: unknown, note: string | null
   const criteria = readCriteria(criteriaRaw);
   const read = readVerdicts(criteria, note);
   const missing = read.filter((r) => r.verdict === null).map((r) => r.criterion);
-  if (criteria.length && !missing.length) return null;
+  // BOS-2942: a verdict Boss Man only guessed from words ("Criterion 4 passed. Two red main runs ... ticket" read as fail)
+  // is not a verdict: each criterion needs its own stated number, and a stated pass that other sentences read as a fail is refused, never defaulted.
+  const numbered = readNumberedVerdicts(criteria.length, note);
+  const unstated = criteria.flatMap((_, i) => (numbered[i] === null && !missing.includes(read[i]!.criterion) ? [read[i]!.criterion] : []));
+  const clash = criteria.flatMap((_, i) => (numbered[i] === "pass" && read[i]!.verdict === "fail" ? [read[i]!.criterion] : []));
+  if (criteria.length && !missing.length && !unstated.length && !clash.length) return null;
   const form = criteria.length ? criteria.map((_, i) => `${i + 1} pass: <what you saw>`).join("; ") : "1 pass: <what you saw>";
+  const q = (l: string[]) => l.map((m) => `"${m}"`).join(", ");
   const what = criteria.length
-    ? `Not reported: ${missing.map((m) => `"${m}"`).join(", ")}.`
+    ? [
+        missing.length ? `Not reported: ${q(missing)}.` : "",
+        unstated.length ? `Only guessed from other words, with no "N pass" or "N fail": ${q(unstated)}.` : "",
+        clash.length ? `Stated pass, but another sentence of the summary reads as a fail for: ${q(clash)}. Reword that sentence so it does not repeat the criterion's words with a fail word (red, failed, broken).` : "",
+      ].filter(Boolean).join(" ")
     : "This ticket has no criteria of its own, so there is nothing to read a result from: add them with update_ticket.";
   return `This ticket is the check for criterion ${checksCriterion} of another ticket. Boss Man copies its result there only from a numbered pass or fail for each of this ticket's own criteria, and closing it now would record nothing. ${what} Write the summary in this form, in criteria order: "${form}" (use "N fail: <why>" for a fail). A bare "Pass: …" is not read. To close it with no result, use outcome cancelled.`;
 }

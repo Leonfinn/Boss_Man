@@ -56,6 +56,14 @@ describe("check ticket results: the rules", () => {
     expect(checkTicketDoneRefusal(crit, "1 pass: 79 runs", 2)).toContain('Not reported: "Wording matches"');
     expect(checkTicketDoneRefusal(crit, "1 pass: 79 runs; 2 fail: old text", 2)).toBeNull();
     expect(checkTicketDoneRefusal(["Banner waits"], "1 pass: 79 GitHub runs", 1)).toBeNull();
+    // BOS-2942: "Criterion 4 passed" is read as a numbered pass; a unnumbered word guess is refused, never read as fail.
+    const red = ["Each red main run has its own fix ticket"];
+    expect(checkTicketDoneRefusal(red, "Criterion 1 passed", 1)).toBeNull();
+    expect(checkTicketDoneRefusal(red, "1 passed: two runs", 1)).toBeNull();
+    expect(checkTicketDoneRefusal(red, "Each red main run has its own fix ticket, ok", 1)).toContain("Only guessed from other words");
+    const clash = checkTicketDoneRefusal(red, "Criterion 1 passed. Two red main runs each opened their own fix ticket", 1);
+    expect(clash).toContain("another sentence of the summary reads as a fail");
+    expect(clash).toContain('"1 pass: <what you saw>"');
     // No criteria: checkTicketVerdict can never pass, so the close is refused too.
     expect(checkTicketDoneRefusal([], "1 pass", 1)).toContain("no criteria of its own");
   });
