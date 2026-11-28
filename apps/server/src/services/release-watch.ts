@@ -57,8 +57,10 @@ type Stored = {
   latest: FoundRelease | null;
   /** The newest version the owner was told about, so a version is announced once. */
   notified: string | null;
+  /** BOS-2935: the runner add-ons the owner ticked on an image install (null = never chosen). Any id means "the runner with the add-ons". */
+  runnerAddons: string[] | null;
 };
-const EMPTY: Stored = { enabled: true, ntfy: false, checkedAt: null, couldntCheck: false, latest: null, notified: null };
+const EMPTY: Stored = { enabled: true, ntfy: false, checkedAt: null, couldntCheck: false, latest: null, notified: null, runnerAddons: null };
 
 /** What the updater says it is doing (its GET /status, trimmed to what the owner reads). */
 export type UpdaterProgress = { stage: string; version: string | null; error: { code: string; message: string } | null; report: { level: "info" | "problem"; text: string; acknowledged: boolean } | null };
@@ -274,7 +276,16 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     const rel = s.latest && compareVersions(s.latest.version, current) > 0 ? s.latest : null;
     if (!rel || rel.version !== version) throw new InstallError("That release is not the one on offer any more. Reload the page.", 409);
     const serverDigest = await serverDigestOf(rel.version);
-    const r = await callUpdater("POST", "/move", { version: rel.version, serverDigest });
+    // BOS-2935: the add-ons choice is read here, at each install, so it is always the owner's latest and survives restarts.
+    const addons = (s.runnerAddons ?? []).length > 0;
+    // Sent only when on: an updater from before this field refuses a request with a third key, and "off" is what it does anyway. If
+    // such an updater refuses the "on" request, the install goes ahead without it (the updater updates itself at the end of this
+    // install, so the next one carries the choice).
+    let r = await callUpdater("POST", "/move", addons ? { version: rel.version, serverDigest, runnerAddons: true } : { version: rel.version, serverDigest });
+    if (addons && r.status === 400) {
+      deps.log?.("release install: the updater does not know runner add-ons yet, installing without them this time");
+      r = await callUpdater("POST", "/move", { version: rel.version, serverDigest });
+    }
     if (r.status === 409) throw new InstallError("An update is already running. Its progress is shown here.", 409);
     if (r.status !== 202) throw new InstallError(typeof r.json.message === "string" ? r.json.message : "The updater refused the request. Nothing was changed.", 502);
     deps.log?.(`release install: asked the updater to move to ${rel.version}`);
@@ -296,6 +307,17 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     const s = { ...(await load()), ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}), ...(patch.ntfy !== undefined ? { ntfy: patch.ntfy } : {}) };
     await save(s);
     return view(s);
+  }
+
+  /** BOS-2935: what the add-ons tick boxes show on an image install (the same shape as the source install's, plus `imageInstall`). */
+  async function runnerAddonsChoice() {
+    return { enabled: true as const, imageInstall: true as const, saved: (await load()).runnerAddons, built: null as string[] | null };
+  }
+
+  /** Saves the owner's ticked add-ons. They reach the runner at the next installed release (the updater is told with each install). */
+  async function setRunnerAddons(ids: string[]) {
+    await save({ ...(await load()), runnerAddons: [...new Set(ids)].sort() });
+    return { saved: (await load()).runnerAddons ?? [] };
   }
 
   /** Whether a check is due: never checked, a day since the last good one, or an hour since a failed one. */
@@ -322,5 +344,5 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     };
   }
 
-  return { active, channel, check, status, setOptions, start, due, install, acknowledge };
+  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons };
 }

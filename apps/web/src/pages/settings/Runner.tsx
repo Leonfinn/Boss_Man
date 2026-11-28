@@ -21,7 +21,7 @@ const liveTag = (l: CompanyReport["live"]) => (l.state === "updating" ? "tag amb
 type RunnerStatus = ({ registered: false; report?: CompanyReport | null } | { registered: true; runnerId: string; connected: boolean; connection?: ConnectionHistory; lastSeenAt: string | null; imageVersion: string | null; diskUsedBytes: number | null; addons: AddonReport[] | null; sandbox?: { guard?: { state: "on" | "absent"; reason: string } } | null; safety?: Safety; report?: CompanyReport | null }) & { launcher?: Launched };
 
 /** BOS-1583: what the host knows of the add-on choice: the owner's saved ticks, and what the last build held (null = no file). */
-type AddonSelection = { enabled: boolean; saved: string[] | null; built: string[] | null };
+type AddonSelection = { enabled: boolean; saved: string[] | null; built: string[] | null; /** BOS-2935: an install from published images, where the choice is all or nothing and applies at the next installed release. */ imageInstall?: boolean };
 const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
 
 function RunnerAddons({ report }: { report: AddonReport[] | null }) {
@@ -38,16 +38,19 @@ function RunnerAddons({ report }: { report: AddonReport[] | null }) {
   const enabled = choice?.enabled === true;
   // No saved choice, no build record and no runner report (offline): the starting set is unknown, and a save would store
   // an empty choice that drops add-ons set by hand in .env. Hold the boxes and Save until it is known (BOS-1656).
-  const unknownStart = enabled && choice?.saved == null && choice?.built == null && report == null;
+  const unknownStart = enabled && choice?.imageInstall !== true && choice?.saved == null && choice?.built == null && report == null;
   const dirty = edit !== null && !sameSet(edit, start);
   // The choice differs from what the runner has now: it takes effect at the next Build and update runners.
   const waiting = !dirty && enabled && choice?.saved != null && !sameSet(choice.saved.filter((id) => known.includes(id)), installed);
-  const toggle = (id: string, on: boolean) => setEdit((on ? [...ticked, id] : ticked.filter((x) => x !== id)).filter((x, i, all) => all.indexOf(x) === i));
+  const image = choice?.imageInstall === true;
+  // An image install gets one runner image with every add-on in it, or the plain one: ticking one ticks them all.
+  const toggle = (id: string, on: boolean) => setEdit(image ? (on ? known : []) : (on ? [...ticked, id] : ticked.filter((x) => x !== id)).filter((x, i, all) => all.indexOf(x) === i));
   const save = () =>
     act.run(async () => {
       await api("/api/self-deploy/runner-addons", { method: "PUT", body: { ids: ticked } });
       setEdit(null);
       sel.reload();
+      if (image) return "Saved. The next release you install (Settings → Server and runner → Updates) downloads the runner with the add-ons, and every release after that keeps it. Nothing else to do.";
       return "Saved. The next Build and update runners (Settings → Server and runner → Updates) builds the runner with exactly these add-ons, and keeps them on every update after that.";
     });
   return (
@@ -85,7 +88,7 @@ function RunnerAddons({ report }: { report: AddonReport[] | null }) {
             Save add-ons
           </button>
           <span className="muted" style={{ fontSize: 13 }}>
-            {unknownStart ? "Can't tell which add-ons are on yet: the runner is offline and nothing has been built or saved. Saving now could drop add-ons you set in .env. This unlocks when the runner connects." : waiting ? "Saved. Not on the runner yet: press Build and update runners (Settings → Server and runner → Updates)." : "Tick the add-ons you want, then save. They are built in the next time you press Build and update runners, and stay on every update after."}
+            {image ? "All or nothing: the add-ons come as one much bigger runner image to download, so ticking one ticks them all, and clearing them goes back to the plain runner. It takes effect when you install the next release." : unknownStart ?"Can't tell which add-ons are on yet: the runner is offline and nothing has been built or saved. Saving now could drop add-ons you set in .env. This unlocks when the runner connects." : waiting ? "Saved. Not on the runner yet: press Build and update runners (Settings → Server and runner → Updates)." : "Tick the add-ons you want, then save. They are built in the next time you press Build and update runners, and stay on every update after."}
           </span>
         </div>
       ) : (

@@ -121,11 +121,12 @@ echo "$json" | jq -e --arg d "$D1" --arg a "$DA" --arg b "$DB" '.schema == 1 and
 # only when it exists for the tag (the Release workflow builds it and may fail without stopping the release).
 [ "$(run $P dockerfile boss-man-runner-addons)" = apps/runner/Dockerfile ] || fail "add-ons dockerfile path"
 run $P images | grep -qx boss-man-runner-addons && fail "the add-ons image must never be in the merge-time list"
-run "$V" $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons && fail "no add-ons image for the tag: it must not be listed"
+run "$V" RELEASE_ADDONS=1 $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons && fail "no add-ons image for the tag: it must not be listed"
 echo "$json" | jq -e '[.images[].name] | index("boss-man-runner-addons") == null' >/dev/null || fail "a release without the add-ons build must not list it"
 for r in ghcr.io_me docker.io_me2; do echo "$D1" >"$S/state/${r}_boss-man-runner-addons_sha-0123456789ab"; done
-run "$V" $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons || fail "the add-ons image must be listed once it exists for the tag"
-json2=$(run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P release-json 0.1.0-beta.1 "$REAL_COMMIT" sha-0123456789ab)
+run "$V" $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons && fail "an add-ons image the workflow did not vouch for (RELEASE_ADDONS=1) must not be listed"
+run "$V" RELEASE_ADDONS=1 $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons || fail "the add-ons image must be listed once it exists for the tag"
+json2=$(run "$V" RELEASE_ADDONS=1 DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P release-json 0.1.0-beta.1 "$REAL_COMMIT" sha-0123456789ab)
 echo "$json2" | jq -e --arg d "$D1" '(.images | length) == 4 and .images[3].name == "boss-man-runner-addons" and .images[3].digest == $d and (.images[3].platforms | length) == 2' >/dev/null || fail "release.json with the add-ons image: $json2"
 rm "$S/state/ghcr.io_me_boss-man-runner-addons_sha-0123456789ab" "$S/state/docker.io_me2_boss-man-runner-addons_sha-0123456789ab"
 echo "$D2" >"$S/state/docker.io_me2_boss-man-launcher_sha-0123456789ab"

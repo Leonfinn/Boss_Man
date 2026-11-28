@@ -85,10 +85,13 @@ cmd_dockerfile() {
   esac
 }
 
-# <tag>: the images a release holds: every PUBLISH_IMAGES one, plus the add-ons image when it exists for the tag in the first registry.
+# <tag>: the images a release holds: every PUBLISH_IMAGES one, plus the add-ons image when RELEASE_ADDONS=1 (the Release workflow
+# sets it only when the add-ons build and its checks all passed) and it exists for the tag in the first registry. A half-built one
+# (tagged, then a signature check failed) is therefore never put in a release.
 cmd_release_images() {
   local tag="${1:?tag}" first
   cmd_images
+  [ "${RELEASE_ADDONS:-}" = 1 ] || return 0
   load_prefixes
   first="${prefixes[0]}"
   if docker buildx imagetools inspect "$first/$ADDONS_IMAGE:$tag" --format '{{json .Manifest}}' >/dev/null 2>&1; then echo "$ADDONS_IMAGE"; fi
