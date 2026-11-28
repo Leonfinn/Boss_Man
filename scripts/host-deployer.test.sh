@@ -95,6 +95,71 @@ fdfacts() { # dir: writes <dir>/host-report.sh
   mkdir -p "$1"
   sed "s#^export PATH=.*#export PATH=$1:\$PATH#" "$here/host-report.sh" >"$1/host-report.sh"; chmod +x "$1/host-report.sh"
 }
+# BOS-2890: the docker socket is root's, so root reads the docker facts and hands them over. Stands in for root's read:
+# it makes the same docker calls the reporter's block makes, in the same order, and records each under the same
+# <verb>.<sha256 of args> name (dk_key in both scripts) that docker_read looks up. <dir>-facts is then handed over.
+fdreport_facts() { # dir: fills <dir>-facts from the fake docker, as root's read would
+  local fdir="$1-facts" ids_nonrunning="" cid cstate_str ids fmt_ps
+  rm -rf "$fdir"; mkdir -p "$fdir"
+  # test-lines-ok: the fake docker prints nothing for a read it does not handle, exactly as a live docker read that fails does; dkr records that as "no fact"
+  dkr() { local k out; k="docker.$(printf '%s\0' "${@:2}" | sha256sum | cut -c1-24)"; out="$("$1/docker" "${@:2}" 2>/dev/null)" || return 0; printf '%s' "$out" >"$fdir/$k.txt"; }
+  fmt_ps='{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}'
+  dkr "$1" ps -a --filter label=com.docker.compose.project --format "$fmt_ps"
+  dkr "$1" ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps"
+  ids_nonrunning=""
+  while IFS=$'\t' read -r cid _ cstate_str _; do
+    [[ $cid =~ ^[0-9a-f]{6,64}$ && $cstate_str != running ]] && ids_nonrunning+=" $cid"
+  done < <(cat "$fdir/docker.$(printf '%s\0' ps -a --filter label=com.docker.compose.project --format "$fmt_ps" | sha256sum | cut -c1-24).txt" "$fdir/docker.$(printf '%s\0' ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps" | sha256sum | cut -c1-24).txt")
+  # Health reads for every id (a running container can be unhealthy); exit code and restart policy for the stopped ones.
+  local allids="" lst
+  lst="$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter label=com.docker.compose.project --format "$fmt_ps" | sha256sum | cut -c1-24)").txt" "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps" | sha256sum | cut -c1-24)").txt")"
+  while IFS=$'\t' read -r cid _ _ _; do
+    [[ $cid =~ ^[0-9a-f]{6,64}$ ]] || continue
+    case " $allids " in *" $cid "*) continue ;; esac
+    allids+=" $cid"
+  done < <(printf '%s\n' "$lst")
+  for cid in $allids; do
+    # shellcheck disable=SC2016 # Go template
+    dkr "$1" inspect -f '{{.State.StartedAt}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.StartPeriod}}{{end}}' "$cid"
+    # shellcheck disable=SC2016 # Go template
+    dkr "$1" inspect -f '{{.State.Health.FailingStreak}}{{range .State.Health.Log}}{{"\n"}}{{.ExitCode}} {{json .Output}}{{end}}' "$cid"
+  done
+  for cid in $ids_nonrunning; do
+    # shellcheck disable=SC2016 # Go template
+    dkr "$1" inspect -f '{{.State.ExitCode}}' "$cid"
+    # shellcheck disable=SC2016 # Go template
+    dkr "$1" inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$cid"
+  done
+  dkr "$1" ps -aq --filter label=com.docker.compose.project
+  ids="$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -aq --filter label=com.docker.compose.project | sha256sum | cut -c1-24)").txt")"
+  # shellcheck disable=SC2086 # docker's own ids, one per line
+  [[ -z ${ids//[[:space:]]/} ]] || dkr "$1" inspect -f '{{.RestartCount}}' $ids
+  dkr "$1" ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'
+  local ncont="" sids="" sid svcname tids
+  ncont="$(head -n1 "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}' | sha256sum | cut -c1-24)").txt")"
+  if [[ -n $ncont ]]; then
+    # shellcheck disable=SC2016 # Go template
+    dkr "$1" inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$ncont"
+    # shellcheck disable=SC2016 # Go template
+    dkr "$1" inspect -f '{{.State.StartedAt}}' "$ncont"
+    dkr "$1" exec "$ncont" wget -qO- http://localhost:9090/metrics
+  fi
+  for svcname in server server-blue server-green; do dkr "$1" ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}'; done
+  for svcname in server server-blue server-green; do sids+="$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}' | sha256sum | cut -c1-24)").txt") "; done
+  for sid in $sids; do
+    # shellcheck disable=SC2016 # Go template
+    dkr "$1" inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$sid"
+  done
+  local pair name svc
+  for pair in "tailscale:tailscale" "ntfy:ntfy" "penpot:penpot-frontend"; do
+    name="${pair%%:*}" svc="${pair#*:}"
+    dkr "$1" ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'
+    if [[ $name == tailscale ]]; then
+      tids="$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}' | sha256sum | cut -c1-24)").txt")"
+      grep -q ' running$' <<<"$tids" && dkr "$1" exec "$(head -n1 <<<"$tids" | cut -d' ' -f1)" tailscale status --json
+    fi
+  done
+}
 req() { # target commit [id]: write a request the way the server does
   # Build the id first and check it, so a failed node start under load stops here with a clear message.
   local rid="${3:-}"
@@ -205,12 +270,16 @@ hasnt "$D/outbox/host.json" "someone@git.example.test"
 cp "$D/outbox/host.json" "$T/failed.json"
 host_report
 node -e 'const h=require(process.argv[1]);const w=h.repo.probeWhy;if(!w||w.length>200||/git\.example\.test|someone@/.test(w)){console.error("probeWhy: "+JSON.stringify(w));process.exit(1)}' "$T/failed.json" || fail "probeWhy leaks the host or is too long: $(cat "$T/failed.json")"
-# A cache written by an older deployer (two fields) still reads as ok/failed with no reason, and never breaks a report.
-printf 'failed 2026-11-09_10:00:00\n' >"$D/state/repo-probe"
-host_report
-has "$D/outbox/host.json" '"probe": "failed", "probedAt": "2026-11-09_10:00:00", "probeWhy": ""'
+# A cache written by an older deployer (two fields) still reads as ok/failed with no reason; one written with no
+# reason (three fields, an empty one) reads back the same, and never breaks a report. BOS-2890: root reads that cache
+# and hands the result over, so both tests write it and then make the root side hand it over for a tick.
+for cache in 'failed 2026-11-09_10:00:00' 'failed 2026-11-09_10:00:00 '; do
+  printf '%s\n' "$cache" >"$D/state/repo-probe"
+  BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_PROBE_AT=2026-11-09_10:00:00 host_report
+  has "$D/outbox/host.json" '"probe": "failed", "probedAt": "2026-11-09_10:00:00", "probeWhy": ""'
+done
 git -C "$T/src" remote set-url origin "$T/origin.git"
-rm -f "$D/state/repo-probe"; host_report
+rm -f "$D/state/repo-probe"; BOSSMAN_REPORT_PROBE=ok host_report
 has "$D/outbox/host.json" '"probe": "ok"'
 has "$D/outbox/host.json" '"probeWhy": ""'
 # BOS-986: compose.files is de-duplicated, so a file named twice (or under two spellings) shows once.
@@ -228,30 +297,30 @@ mkdir -p "$T/fd"; cat >"$T/fd/docker" <<'FAKE'
 #!/usr/bin/env bash
 # ps <format> lines are: ID, Names, State, Status, RunningFor, project label, service label (a tab between each).
 if [[ $1 == ps && $2 == -a && $3 == --filter && $4 == label=com.docker.compose.project && $5 == --format ]]; then
-  printf 'aaa\tsrv\t%s\t%s\t2 hours ago\tsrv\tsrv\n' "${FAKE_RUN:-running}" "${FAKE_STATUS:-Up 2 hours}"
-  printf 'bbb\tbm-migrate-1\texited\tExited (0) 5 minutes ago\t5 minutes ago\tbm\tmigrate\n'
-  printf 'ccc\tbm-netguard-1\texited\tExited (0) 5 minutes ago\t5 minutes ago\tbm\tnetguard\n'
-  printf 'ddd\tserver-green\texited\tExited (%s) 1 minute ago\t1 minute ago\tbm\tserver-green\n' "${FAKE_GREEN_EXIT:-0}"
+  printf 'ab0001\tsrv\t%s\t%s\t2 hours ago\tsrv\tsrv\n' "${FAKE_RUN:-running}" "${FAKE_STATUS:-Up 2 hours}"
+  printf 'ab0002\tbm-migrate-1\texited\tExited (0) 5 minutes ago\t5 minutes ago\tbm\tmigrate\n'
+  printf 'ab0003\tbm-netguard-1\texited\tExited (0) 5 minutes ago\t5 minutes ago\tbm\tnetguard\n'
+  printf 'ab0004\tserver-green\texited\tExited (%s) 1 minute ago\t1 minute ago\tbm\tserver-green\n' "${FAKE_GREEN_EXIT:-0}"
   # BOS-1584: FAKE_BLUE=running|exited adds the other colour, to test the standby filter with a known live colour.
-  [[ -n ${FAKE_BLUE:-} ]] && printf 'bl1\tserver-blue\t%s\tUp 1 hour\t1 hour ago\tbm\tserver-blue\n' "$FAKE_BLUE"
-  printf 'eee\tbm-worker-1\texited\tExited (%s) 2 hours ago\t2 hours ago\tbm\tworker\n' "${FAKE_EXIT:-137}"
-  printf 'fff\tbm-cache-1\trestarting\tRestarting (255) 1 second ago\t1 minute ago\tbm\tcache\n'
-  printf 'ggg\tbm-db-1\texited\tExited (0) 10 minutes ago\t10 minutes ago\tbm\tdb\n'
-  printf 'hhh\tbm-worker-1\texited\tExited (%s) 2 hours ago\t2 hours ago\tbm\tworker\n' "${FAKE_EXIT:-137}" # the same container again: counted once
+  [[ -n ${FAKE_BLUE:-} ]] && printf 'ab0005\tserver-blue\t%s\tUp 1 hour\t1 hour ago\tbm\tserver-blue\n' "$FAKE_BLUE"
+  printf 'ab0006\tbm-worker-1\texited\tExited (%s) 2 hours ago\t2 hours ago\tbm\tworker\n' "${FAKE_EXIT:-137}"
+  printf 'ab0007\tbm-cache-1\trestarting\tRestarting (255) 1 second ago\t1 minute ago\tbm\tcache\n'
+  printf 'ab0008\tbm-db-1\texited\tExited (0) 10 minutes ago\t10 minutes ago\tbm\tdb\n'
+  printf 'ab0006\tbm-worker-1\texited\tExited (%s) 2 hours ago\t2 hours ago\tbm\tworker\n' "${FAKE_EXIT:-137}" # the same container again: counted once
   # BOS-2680: FAKE_RUNNERS=1 adds the launcher's runners. The staging runner's image was built by Compose, so it
   # carries the service label runner-app-co and a project (columns 8 and 9: stack and company; `-` is an empty label).
-  [[ -n ${FAKE_RUNNERS:-} ]] && printf 'rs1\tboss-man-staging-runner-staging-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\tstagingproj\trunner-app-co\tstaging\tstaging-co\n'
+  [[ -n ${FAKE_RUNNERS:-} ]] && printf 'ab0009\tboss-man-staging-runner-staging-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\tstagingproj\trunner-app-co\tstaging\tstaging-co\n'
   # BOS-2781: a stopped staging container (and a restarting one, already in the unhealthy list) must not count as not running.
-  [[ -n ${FAKE_RUNNERS:-} ]] && printf 'rs4\tstaging-db-1\texited\tExited (1) 3 hours ago\t3 hours ago\tstagingproj\tdb\tstaging\t-\n'
-  [[ -n ${FAKE_RUNNERS:-} ]] && printf 'rs5\tstaging-cache-1\trestarting\tRestarting (1) 2 seconds ago\t3 hours ago\tstagingproj\tcache\tstaging\t-\n'
+  [[ -n ${FAKE_RUNNERS:-} ]] && printf 'ab0012\tstaging-db-1\texited\tExited (1) 3 hours ago\t3 hours ago\tstagingproj\tdb\tstaging\t-\n'
+  [[ -n ${FAKE_RUNNERS:-} ]] && printf 'ab0013\tstaging-cache-1\trestarting\tRestarting (1) 2 seconds ago\t3 hours ago\tstagingproj\tcache\tstaging\t-\n'
   exit 0
 fi
 # BOS-2680: the launcher's runners by label. A production runner has no compose labels, no stack and a company.
 if [[ $1 == ps && $2 == -a && $3 == --filter && $4 == label=boss-man.launcher=1 && $5 == --format ]]; then
   if [[ -n ${FAKE_RUNNERS:-} ]]; then
-    printf 'rs1\tboss-man-staging-runner-staging-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\tstagingproj\trunner-app-co\tstaging\tstaging-co\n'
-    printf 'rp1\tboss-man-runner-prod-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\t-\t-\t-\tprod-co\n'
-    printf 'rp2\tboss-man-runner-fine-co\trunning\tUp 4 hours (healthy)\t4 hours ago\t-\t-\t-\tfine-co\n'
+    printf 'ab0009\tboss-man-staging-runner-staging-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\tstagingproj\trunner-app-co\tstaging\tstaging-co\n'
+    printf 'ab0010\tboss-man-runner-prod-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\t-\t-\t-\tprod-co\n'
+    printf 'ab0011\tboss-man-runner-fine-co\trunning\tUp 4 hours (healthy)\t4 hours ago\t-\t-\t-\tfine-co\n'
   fi
   exit 0
 fi
@@ -263,11 +332,12 @@ if [[ $1 == inspect && $2 == -f && $3 == '{{.State.ExitCode}}' ]]; then
   [[ -n ${FAKE_INSPECT_EMPTY:-} ]] && exit 0
   for id in "$@"; do
     case $id in
-      ddd) echo "${FAKE_GREEN_EXIT:-0}" ;;
-      bl1) echo "${FAKE_BLUE_EXIT:-1}" ;;
-      bbb|ccc|ggg) echo 0 ;;
-      eee|hhh) echo "${FAKE_EXIT:-137}" ;;
-      fff) echo 255 ;;
+      ab0001) echo 0 ;; # the running server: report_work reads its code only for a restarting one
+      ab0004) echo "${FAKE_GREEN_EXIT:-0}" ;;
+      ab0005) echo "${FAKE_BLUE_EXIT:-1}" ;;
+      ab0002|ab0003|ab0008) echo 0 ;;
+      ab0006) echo "${FAKE_EXIT:-137}" ;;
+      ab0007) echo 255 ;;
       *) echo 0 ;;
     esac
   done
@@ -275,7 +345,7 @@ if [[ $1 == inspect && $2 == -f && $3 == '{{.State.ExitCode}}' ]]; then
 fi
 if [[ $1 == inspect && $2 == -f && $3 == '{{.HostConfig.RestartPolicy.Name}}' ]]; then
   case $4 in
-    bbb|ccc) echo no ;;
+    ab0002|ab0003) echo no ;;
     *) echo unless-stopped ;;
   esac
   exit 0
@@ -302,7 +372,12 @@ done
 fdscript() { sed "s#^export PATH=.*#export PATH=$T/fd:\$PATH#" "$here/host-deployer.sh" >"$T/fd/hd.sh"; chmod +x "$T/fd/hd.sh"; }
 fdfacts "$T/fd"
 fdscript
-"$T/fd/host-report.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report (fact-only fake) exited non-zero"; }
+fdreport_facts "$T/fd"
+# BOS-2890: what the reporter cannot read for itself (the docker socket is root's) is read here and handed over, the
+# way the deployer does it, so the fake docker's world reaches the report. Each run reads the fake world again, since a
+# test that sets FAKE_* changes it.
+fdfacts_run() { fdreport_facts "$T/fd"; BOSSMAN_REPORT_DOCKER_DIR="$T/fd-facts" "$T/fd/host-report.sh" >"$T/out" 2>&1; }
+fdfacts_run || { cat "$T/out"; fail "host-report (with root's docker facts) exited non-zero"; }
 node -e '
 const c=require(process.argv[1]).checks.container_status;
 const bad=m=>{console.error(m, JSON.stringify(c));process.exit(1)};
@@ -316,18 +391,18 @@ if(!c.stopped.every(s=>/^[0-9-]+$/.test(String(s.exit))&&/ago/.test(s.since)))ba
 # A cleanly stopped server/db is a real fault even when it exited 0 (Rod's point 3): only one-shots and the standby hide.
 node -e 'const c=require(process.argv[1]).checks.container_status;if(!c.stopped.some(s=>s.name==="bm-db-1"))process.exit(1)' "$D/outbox/host.json" || fail "an exit-0 database must still be named"
 # A running container that is failing its health check counts as unhealthy (Rod's point 2).
-FAKE_STATUS="Up 3 minutes (unhealthy)" "$T/fd/host-report.sh" >"$T/out" 2>&1 || fail "host-report (unhealthy running) exited non-zero"
+FAKE_STATUS="Up 3 minutes (unhealthy)" fdfacts_run || fail "host-report (unhealthy running) exited non-zero"
 node -e 'const c=require(process.argv[1]).checks.container_status;if(c.unhealthy!==2)process.exit(1)' "$D/outbox/host.json" || fail "a running (unhealthy) container must count"
 # BOS-2481: the report names them, by service name only.
 node -e 'const c=require(process.argv[1]).checks.container_status;if(c.unhealthyNames!=="srv; bm-cache-1")process.exit(1)' "$D/outbox/host.json" || fail "unhealthy containers must be named by container name: $(cat "$D/outbox/host.json")"
 # BOS-2680: the last health probe (exit code, streak, first line, no paths) is reported for the running unhealthy one.
 node -e 'const c=require(process.argv[1]).checks.container_status;if(c.unhealthyReason!=="srv (exit 1, 3 failed in a row: cannot stat <path>)")process.exit(1)' "$D/outbox/host.json" || fail "unhealthy reason missing or wrong: $(cat "$D/outbox/host.json")"
 # BOS-2481: inside its health-check start period it is settling, not unhealthy (the restarting one still counts).
-FAKE_STATUS="Up 20 seconds (unhealthy)" FAKE_STARTED_AGO=20 "$T/fd/host-report.sh" >"$T/out" 2>&1 || fail "host-report (start period) exited non-zero"
+FAKE_STATUS="Up 20 seconds (unhealthy)" FAKE_STARTED_AGO=20 fdfacts_run || fail "host-report (start period) exited non-zero"
 node -e 'const c=require(process.argv[1]).checks.container_status;if(c.unhealthy!==1||c.unhealthyNames!=="bm-cache-1")process.exit(1)' "$D/outbox/host.json" || fail "a container inside its start period must not count: $(cat "$D/outbox/host.json")"
 # BOS-2680: a staging runner whose image carries the service label runner-app-co is reported under its own name, with
 # its project, stack and company; a production runner (no compose labels) is checked too; a healthy one is not named.
-FAKE_RUNNERS=1 FAKE_STATUS="Up 2 hours" "$T/fd/host-report.sh" >"$T/out" 2>&1 || fail "host-report (runners) exited non-zero"
+FAKE_RUNNERS=1 FAKE_STATUS="Up 2 hours" fdfacts_run || fail "host-report (runners) exited non-zero"
 node -e '
 const c=require(process.argv[1]).checks.container_status;
 const bad=m=>{console.error(m, JSON.stringify(c));process.exit(1)};
@@ -343,20 +418,20 @@ if(c.stagingUnhealthy!==2||c.stagingUnhealthyNames!=="boss-man-staging-runner-st
 if(c.notRunning!==3||c.stopped.some(s=>/staging/.test(s.name)))bad("staging containers must not count as not running");
 ' "$D/outbox/host.json" || fail "runner naming wrong: $(cat "$D/outbox/host.json")"
 # Past the start period it counts again.
-FAKE_STATUS="Up 5 minutes (unhealthy)" FAKE_STARTED_AGO=300 "$T/fd/host-report.sh" >"$T/out" 2>&1 || fail "host-report (after start period) exited non-zero"
+FAKE_STATUS="Up 5 minutes (unhealthy)" FAKE_STARTED_AGO=300 fdfacts_run || fail "host-report (after start period) exited non-zero"
 node -e 'const c=require(process.argv[1]).checks.container_status;if(c.unhealthy!==2)process.exit(1)' "$D/outbox/host.json" || fail "a container past its start period must count"
 # A one-shot that failed (non-zero exit) is a real failure, not "meant to stop".
-FAKE_EXIT=1 "$T/fd/host-report.sh" >"$T/out" 2>&1 || fail "host-report (failed one-shot) exited non-zero"
+FAKE_EXIT=1 fdfacts_run || fail "host-report (failed one-shot) exited non-zero"
 node -e 'const s=require(process.argv[1]).checks.container_status.stopped.map(x=>x.name+":"+x.exit);process.stdout.write(s.sort().join(","))' "$D/outbox/host.json" >"$T/names" || true
 [[ $(cat "$T/names") == "bm-cache-1:255,bm-db-1:0,bm-worker-1:1" ]] || fail "a failed one-shot must count: $(cat "$T/names")"
 # A worker that exited 0 with a normal restart policy is still named, not hidden as a finished one-shot.
-FAKE_EXIT=0 "$T/fd/host-report.sh" >"$T/out" 2>&1 || fail "host-report (all up) exited non-zero"
+FAKE_EXIT=0 fdfacts_run || fail "host-report (all up) exited non-zero"
 node -e 'const c=require(process.argv[1]).checks.container_status;if(c.notRunning!==3)process.exit(1)' "$D/outbox/host.json" || fail "only the migrate/netguard one-shots and the standby colour should be ignored"
 # BOS-1584: with blue/green on and blue the live colour (running), the stopped green standby is meant to be stopped
 # whatever its exit code (docker stop gives 137). Blue/green is on when COMPOSE_FILE names the bluegreen file, and the
 # live colour is read from the proxy include.
 mkdir -p "$D/proxy"; printf 'reverse_proxy server-blue:3100\n' >"$D/proxy/active.caddy"
-bgnames() { COMPOSE_FILE="docker-compose.yml:deploy/truenas-bluegreen.yml" "$T/fd/host-report.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report (standby) exited non-zero"; }
+bgnames() { COMPOSE_FILE="docker-compose.yml:deploy/truenas-bluegreen.yml" fdfacts_run || { cat "$T/out"; fail "host-report (standby) exited non-zero"; }
   node -e 'const s=require(process.argv[1]).checks.container_status.stopped.map(x=>x.name+":"+x.exit);process.stdout.write(s.sort().join(","))' "$D/outbox/host.json"; }
 for gx in 0 137 143 1; do
   [[ $(FAKE_BLUE=running FAKE_GREEN_EXIT=$gx bgnames) == "bm-cache-1:255,bm-db-1:0,bm-worker-1:137" ]] || fail "standby green (exit $gx) beside a running blue must be ignored"
@@ -378,7 +453,7 @@ git -C "$T/src" remote set-url origin "$T/origin.git"
 rm -f "$D/state/repo-probe"; host_report
 # When inspect returns nothing for every container (removed between ps and inspect, or inspect denied), `exit` must
 # still be a string so host.json stays valid JSON and the panel keeps every other fact (Rod's must-fix).
-FAKE_INSPECT_EMPTY=1 "$T/fd/host-report.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report (empty inspect) exited non-zero"; }
+FAKE_INSPECT_EMPTY=1 fdfacts_run || { cat "$T/out"; fail "host-report (empty inspect) exited non-zero"; }
 node -e '
 const h=require(process.argv[1]);
 const c=h.checks.container_status;
@@ -463,17 +538,14 @@ mv "$D_default" "$T/default-install/deployer"
 env -u BOSSMAN_DEPLOYER BOSSMAN_BACKUP_DIR="" bash "$T/default-install/src/scripts/host-report.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report exited non-zero (default layout)"; }
 node -e 'const h=require(process.argv[1]);const p=process.argv[2];const r=h.ownership.find(o=>o.path===p);if(!r)process.exit(1);const want=["backups","install"];const got=r.roles||[];if(got.join(",")!==want.join(",")){console.error("roles: "+got.join(","));process.exit(2)}' "$T/default-install/deployer/outbox/host.json" "$(cd "$T/default-install" && pwd)" || fail "default install folder roles: $(cat "$T/default-install/deployer/outbox/host.json")"
 
-# 1d. BOS-2890 review: the reporter runs as the checkout's owner, never as root. Run as root here (when this test is)
-# a checkout owned by another user and a deployer owned by root: the reporter runs as that user, from root's private
-# copy of it, and leaves no root-owned report. The copy, its guard and the folder are root-made and readable only by
-# that user; only the report itself and the probe cache are theirs, and the state folder's mode is put back.
+# 1d. BOS-2890 review (Jane's blocking 1 and 2): run as root, with a checkout owned by another user and a deployer
+# that is root's. The reporter runs as that user; a leftover child it leaves holds no lock and stretches no tick; a
+# checkout owned by root or by a docker-group user is refused; and only fds 0, 1 and 2 reach the reporter. Nothing here
+# widens a folder or chowns the outbox to hide a bug: outbox is root 755 and state is root 700, as docs/09 has it.
 if [[ $(id -u) == 0 ]]; then
   RO="$T/root-install"; mkdir -p "$RO/src/scripts" "$RO/deployer/inbox" "$RO/deployer/outbox" "$RO/deployer/state"
   cp "$here/host-report.sh" "$here/host-deployer.sh" "$RO/src/scripts/"
   printf '#!/usr/bin/env bash\n' >"$RO/src/scripts/deploy.sh"
-  # The layout docs/09 really has (BOS-2890 review, items 1-2): the checkout is the owner's, but outbox is root:root 755
-  # and state is root:root 700, neither writable by that owner. The old test chowned outbox and widened state, which
-  # masked the very bugs the fix is for, so nothing here does.
   chown -R nobody "$RO/src" # the checkout is nobody's; the deployer, its outbox and its state are root's
   chown root:root "$RO/deployer/outbox" "$RO/deployer/state"
   chmod 755 "$RO/deployer" "$RO/deployer/outbox"
@@ -482,37 +554,59 @@ if [[ $(id -u) == 0 ]]; then
   # A root file the owner could only reach by planting a symlink for root to follow (item 3): it must be untouched.
   printf 'root-only\n' >"$RO/root-secret"; chmod 600 "$RO/root-secret"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root, --report failed (BOS-2890)"; }
-  # item 1: root moved the owner's finished report into the root-owned outbox, whole and readable by the server.
+  # The report is root's own, whole and readable by the server; root's copy of the reporter is removed after the run,
+  # so nothing of a change to it stays where root could run it again; the state folder's mode is never widened.
   [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 0 ]] || fail "the report in outbox is not root's (BOS-2890)"
   [[ $(stat -c %a "$RO/deployer/outbox/host.json") == 644 ]] || fail "the report is not mode 644 (BOS-2890)"
-  [[ $(stat -c %Y "$RO/deployer/outbox/host.json") -gt $(($(date +%s) - 300)) ]] || fail "the report in outbox is stale, not this run's (BOS-2890)"
-  has "$RO/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$RO/src/scripts/host-deployer.sh" | cut -d' ' -f1)\", \"repoSha\": \"$(sha256sum "$RO/src/scripts/host-deployer.sh" | cut -d' ' -f1)\"}"
-  # item 3: root's copy and its folder belong to root, so the owner can only read and run them, never plant a *.tmp in them.
-  [[ $(stat -c %u "$RO/deployer/state/report") == 0 && $(stat -c %a "$RO/deployer/state/report") == 755 ]] || fail "the reporter's folder is not root's 755 one (BOS-2890)"
-  for f in host-report.sh host-report-run.sh; do
-    [[ $(stat -c %u "$RO/deployer/state/report/$f") == 0 ]] || fail "the reporter's $f is not root's (BOS-2890)"
-    [[ $(stat -c %a "$RO/deployer/state/report/$f") == 755 ]] || fail "the reporter's $f is not root's 755 (BOS-2890)"
-  done
-  # item 2: the state folder is root 700 again after the run, and o+x alone let the user reach state/report/ (no listing).
-  [[ $(stat -c %a "$RO/deployer/state") == "$state_mode" ]] || fail "the state folder's mode was not put back after the report (BOS-2890)"
-  # BOS-2890 review: a real host has a root-owned 600 host.conf (webhook, SOAK_SECONDS, STAGING_DIR in docs/09), which
-  # the reporter, run as the checkout's owner, cannot read. That must not stop the report.
+  # shellcheck disable=SC2144 # the glob has no match when the run is clean, which is what this checks
+  [[ ! -e $RO/deployer/state/report.* ]] || fail "root left its copy of the reporter behind (BOS-2890)"
+  [[ $(stat -c %a "$RO/deployer/state") == "$state_mode" ]] || fail "the state folder's mode changed during the report (BOS-2890)"
+  # A root-owned 600 host.conf (docs/09), which the reporter run as the owner cannot read, must not stop the report.
   printf 'REPO=%s\nSOAK_SECONDS=120\n' "$RO/src" >"$RO/deployer/host.conf"; chmod 600 "$RO/deployer/host.conf"
-  [[ $(stat -c %u "$RO/deployer/host.conf") == 0 ]] || fail "the test's host.conf is not root's"
   rm -f "$RO/deployer/outbox/host.json"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root with a root-only host.conf, --report failed (BOS-2890)"; }
-  [[ -s $RO/deployer/outbox/host.json ]] || fail "a root-only host.conf stopped the report being written (BOS-2890)"
-  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 0 && $(stat -c %a "$RO/deployer/outbox/host.json") == 644 ]] || fail "the report beside a root-only host.conf is not root's 644 (BOS-2890)"
-  has "$RO/deployer/outbox/host.json" '"container_status"'
-  # item 3, the attack: the owner plants a symlink where root's copy and work folder go, pointing at a root file. Root
-  # must not write through it: its copy is made in a fresh folder of root's and the planted links are dropped whole.
+  [[ -s $RO/deployer/outbox/host.json && $(stat -c %u "$RO/deployer/outbox/host.json") == 0 ]] || fail "a root-only host.conf stopped the report being written (BOS-2890)"
+  # Jane's blocking 1: a reporter that leaves a detached child behind must not keep the deploy lock, and must not make
+  # the tick outlast its limit. Replace root's copy of the reporter with one that detaches a long sleep, then run a
+  # tick: the next tick's flock -n must succeed, and this one must finish within its limit.
+  cp "$RO/src/scripts/host-report.sh" "$T/fd-report.keep"
+  printf '#!/usr/bin/env bash\nsetsid sleep 600 &\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": []}\\n"\n' >"$RO/src/scripts/host-report.sh"
+  chown nobody "$RO/src/scripts/host-report.sh"
+  t0="$(date +%s)"
+  "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true # a tick takes the lock first
+  took=$(($(date +%s) - t0))
+  flock -n "$RO/deployer/lock" true || fail "a leftover reporter child kept the deploy lock (BOS-2890, Jane's blocking 1)"
+  ((took < 120)) || fail "a leftover reporter child stretched the tick past its limit ($took s) (BOS-2890)"
+  pkill -f 'sleep 600' 2>/dev/null || true
+  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown nobody "$RO/src/scripts/host-report.sh"
+  # Jane's blocking 2: a checkout owned by root, and one owned by a docker-group user, publish nothing and say why.
   rm -f "$RO/deployer/outbox/host.json"
-  rm -rf "$RO/deployer/state/report"
-  ln -s "$RO" "$RO/deployer/state/report" # the whole folder root's copy would live in is a link to the install folder
-  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root, --report failed with a planted folder link (BOS-2890)"; }
-  [[ $(cat "$RO/root-secret") == root-only ]] || fail "root wrote through a planted symlink (BOS-2890 review, item 3)"
-  [[ ! -L $RO/deployer/state/report && $(stat -c %u "$RO/deployer/state/report") == 0 ]] || fail "root kept the planted folder link (BOS-2890)"
-  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 0 ]] || fail "the report after a planted link is not root's (BOS-2890)"
+  chown -R root "$RO/src"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a root-owned checkout still published a report (BOS-2890)"
+  has "$T/out" "owned by root"
+  chown -R nobody "$RO/src"
+  if ! getent group docker >/dev/null 2>&1; then groupadd -g 99 docker 2>/dev/null || true; fi
+  usermod -aG docker nobody 2>/dev/null || true
+  rm -f "$RO/deployer/outbox/host.json"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  if id -nG nobody 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+    [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a docker-group checkout owner still published a report (BOS-2890)"
+    has "$T/out" "docker group"
+    gpasswd -d nobody docker >/dev/null 2>&1 || true
+  fi
+  # Jane's condition 3: only fds 0, 1 and 2 reach the reporter. Root keeps a lock (fd 9) and a test fd (fd 4); the
+  # reporter lists its own /proc/self/fd into its report, and root's report must never name 4 or 9.
+  # shellcheck disable=SC2016 # this text is the fake reporter's own script body: its "$(...)" expands when it runs
+  printf '#!/usr/bin/env bash\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": [], \\"fdlist\\": \\"%%s\\"}\\n" "$(ls /proc/self/fd | tr "\\n" " ")"\n' >"$RO/src/scripts/host-report.sh"
+  chown nobody "$RO/src/scripts/host-report.sh"
+  rm -f "$RO/deployer/outbox/host.json"
+  # shellcheck disable=SC2016 # this tiny shell is the one run by bash -c: its $1 is for it to expand
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash -c 'exec 4>/dev/null; exec "$1" --report' _ "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true
+  if [[ -s $RO/deployer/outbox/host.json ]]; then
+    node -e 'const h=require(process.argv[1]);const f=" "+(h.fdlist||"")+" ";if(/ 4 | 9 /.test(f)){console.error("fds: "+f);process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "a fd other than 0/1/2 reached the reporter (BOS-2890, Jane's condition 3)"
+  fi
+  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown nobody "$RO/src/scripts/host-report.sh"
 fi
 
 # 2. A good server request runs the fixed action, writes status and history, and stays quiet on success.

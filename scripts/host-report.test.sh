@@ -28,13 +28,22 @@ grep -nE '(deploy|rebuild-live|update-runner)\.sh' "$here/host-report.sh" | grep
 
 # --- a checkout shaped like a real install: <install>/src/scripts and <install>/deployer ---
 I="$T/install"; mkdir -p "$I/src/scripts" "$I/src/apps/server" "$I/deployer/inbox" "$I/deployer/outbox" "$I/deployer/state"
-cp "$here/host-report.sh" "$I/src/scripts/"
+mkdir -p "$T/bin"
+# BOS-2890: the reporter sets a fixed PATH of its own, and only the first executable on a PATH is run, so the tests
+# point that one line at a fake-docker folder (fakes for docker, ssh and tailscale live there) instead of the system.
+sed "s#^export PATH=.*#export PATH=$T/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report.sh"
+chmod +x "$I/src/scripts/host-report.sh"
 printf '#!/usr/bin/env bash\n' >"$I/src/scripts/deploy.sh"
 cp "$here/host-deployer.sh" "$I/src/scripts/host-deployer.sh"
 printf 'a\n' >"$I/src/apps/server/a"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 git init -q -b main "$I/src"; git -C "$I/src" add -A; git -C "$I/src" commit -qm base
-git -C "$I/src" remote add origin "$T/origin.git" # unreachable on purpose: the probe only says "failed", never hides it
+# BOS-2890: the probe says "failed" for any origin it can reach but not read, an ssh one OR a plain path (a local
+# folder, as a test uses). Give it a real-looking ssh origin so the failed-read case is what is exercised, and
+# reassign a file origin further down for the "other" case.
+printf 'mine\n' >"$I/secret.key"
+git -C "$I/src" remote add origin "ssh://git@git.example.test/repo.git"
+git -C "$I/src" config core.sshCommand "ssh -i $I/secret.key -o BatchMode=yes -o ConnectTimeout=2"
 unset BOSSMAN_DEPLOYER BOSSMAN_BACKUP_DIR BOSSMAN_DATA
 
 # 3. Run by hand, with nothing set: it writes the report, says nothing, and leaves a file Boss Man can read.

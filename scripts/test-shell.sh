@@ -23,6 +23,9 @@ for t in "${tests[@]}"; do
   [ -z "${INSTALL_REGISTRY:-}" ] || extra+=("INSTALL_REGISTRY=$INSTALL_REGISTRY")
   # BOS-2528: also run the helper move (launcher recreated, failing guard check) on the live stack.
   [ -z "${INSTALL_HELPER_MOVE:-}" ] || extra+=("INSTALL_HELPER_MOVE=$INSTALL_HELPER_MOVE")
+  # BOS-2890: run the tests as root, so the root-only cases (the reporter's drop of privileges, the deploy lock and the
+  # fds) really run. CI runs one test under sudo with this set; without it they print "skipped: not root".
+  [ -z "${SHELL_TEST_AS_ROOT:-}" ] || extra+=("SHELL_TEST_AS_ROOT=$SHELL_TEST_AS_ROOT")
   began=$SECONDS; rc=0
   out=$(mktemp)
   env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 "${extra[@]}" "$t" >"$out" 2>&1 || rc=$?

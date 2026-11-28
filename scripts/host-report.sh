@@ -13,13 +13,22 @@
 # report reads the same folders a deploy uses. Nothing here reads a key, token or the contents of .env.
 # host.conf is root-owned (mode 600), so the deployer's own run as the checkout's owner cannot read it: that is
 # passed over with one warning line, never an error, and the settings the report needs arrive in the environment
-# the deployer hands over (report_env) instead. The report always gets written.
-# Called by the deployer every tick, which runs it as the checkout's owner (never as root) with a short environment:
-# BOSSMAN_DEPLOYER, BOSSMAN_REPORT_LOG (its log, where one warning line goes), BOSSMAN_REPORT_STATE (its state folder,
-# for the repo probe's hour-long cache), BOSSMAN_REPORT_OUTBOX and BOSSMAN_REPORT_DEPLOYER_SHA (the sha of the deployer
-# copy that runs, which this reports as deployer.scriptSha). BOSSMAN_REPORT_OUT, when the deployer sets it, is the file
-# the report is written to instead of outbox/host.json: outbox is root-owned (docs/09), so the deployer's owner can't
-# write it, and root moves the finished file in afterwards (BOS-2890 review). Run it by hand with:
+# the deployer hands over instead. The report always gets written.
+#
+# BOS-2890: the deployer runs this as the checkout's owner (never as root) with a short environment: PATH,
+# BOSSMAN_DEPLOYER, BOSSMAN_REPORT_LOG (its log, where one warning line goes), BOSSMAN_REPORT_STATE, BOSSMAN_REPORT_OUTBOX,
+# BOSSMAN_REPORT_DEPLOYER_SHA (the sha of the deployer copy that runs, which this reports as deployer.scriptSha) and
+# BOSSMAN_REPORT_ENV: one NUL-separated block of KEY=value holding the rest (REPO, the backup/data folders, the ports,
+# and the facts root read for it). The reporter WRITES NOTHING except the one report: root opened its stdout, so it
+# prints the report there to the file named by BOSSMAN_REPORT_OUT when that is set (the reporter's own private work
+# folder, which root reads back), and writes outbox/host.json directly only when run by hand with no deployer.
+#   - The repo probe and the docker reads need root (the state folder is root 700, the docker socket is root's), so
+#     root does them and hands over `BOSSMAN_REPORT_PROBE` (ok|failed), `BOSSMAN_REPORT_PROBE_AT` and
+#     `BOSSMAN_REPORT_DOCKER_DIR` (a root 700 folder of the exact text each `docker` call printed). With none of them
+#     (run by hand) this probes and reads docker itself, as it always did, into its own temporary folder that it
+#     removes; it never opens the deployer's state folder.
+#   - It asks for no privilege and runs no deploy, build or check script.
+# Run it by hand with:
 #   bash scripts/host-report.sh
 # By hand the sha is the checkout's host-deployer.sh when the user can read it (what that host would run), and the
 # reporter's own file when not; empty only when neither can be read, which the server reads as "unknown", not "behind".
@@ -33,19 +42,36 @@ for a in "$@"; do case $a in --dry-run) DRY=1 ;; *) echo "Usage: $0 [--dry-run]"
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin # cron's PATH is minimal
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_TERMINAL_PROMPT=0
 
+# The settings the deployer hands over: one NUL-separated block of KEY=value, so a value with a space or `:` in it (a
+# COMPOSE_FILE list) round-trips. Only the keys it names are set, and the environment already had wins for none of
+# them: the deployer built the block from what a deploy uses.
+_report_env_keys=""
+if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
+  while IFS= read -r -d '' _kv; do
+    case ${_kv%%=*} in
+      REPO | BOSSMAN_BACKUP_DIR | BOSSMAN_DATA | DOCKER_HOST | NTFY_BASE_URL | REPO_PROBE_SECONDS | COMPOSE_FILE | \
+        BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
+        NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT)
+        export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
+    esac
+  done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
+  unset BOSSMAN_REPORT_ENV
+fi
+
 # The deployer folder: BOSSMAN_DEPLOYER, else beside the install folder this copy sits in (a real install has the
 # checkout in <install>/src and the deployer in <install>/deployer), the same rule as install-deployer.sh.
 _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 D="${BOSSMAN_DEPLOYER:-$_here/../../deployer}"
 D="$(cd "$D" 2>/dev/null && pwd)" || { echo "host-report: no deployer folder at ${BOSSMAN_DEPLOYER:-$_here/../../deployer}." >&2; exit 1; }
-REPO="$_here/.." REPO="$(cd "$REPO" && pwd)"
-STATE="${BOSSMAN_REPORT_STATE:-$D/state}"
+REPO="${REPO:-$_here/..}" REPO="$(cd "$REPO" && pwd)"
+# REPORT state/ folder: BOS-2890, the reporter no longer opens it. Root keeps the probe cache there and hands its
+# result over as BOSSMAN_REPORT_PROBE; nothing here hands it a state folder, so there is no STATE of its own.
 OUTBOX="${BOSSMAN_REPORT_OUTBOX:-$D/outbox}"
 [[ -d $OUTBOX ]] || { echo "host-report: no outbox folder at $OUTBOX." >&2; exit 1; }
-# BOS-2890 review, item 1: where the report goes. Outbox is root-owned (docs/09) and the deployer runs this as the
-# checkout's owner, so outbox/host.json is not writable there; the deployer then hands over a file in a folder this user
-# owns (BOSSMAN_REPORT_OUT) and moves the finished one into outbox itself. A path with a folder that isn't there is an
-# error, so the report is never silently dropped.
+# BOS-2890: where the report goes. Outbox is root-owned (docs/09) and the deployer runs this as the checkout's owner,
+# so it cannot write outbox/host.json there. The deployer then names a file in the reporter's own private work folder
+# (BOSSMAN_REPORT_OUT) and reads the result back from the file IT opened; by hand, or with no deployer, that file is
+# outbox/host.json. A path with a folder that isn't there is refused, so the report is never silently dropped.
 REPORT_OUT="${BOSSMAN_REPORT_OUT:-$OUTBOX/host.json}"
 [[ -d ${REPORT_OUT%/*} ]] || { echo "host-report: the folder for $REPORT_OUT does not exist." >&2; exit 1; }
 LOG="${BOSSMAN_REPORT_LOG:-$OUTBOX/host-report.log}"
@@ -53,8 +79,8 @@ CONF="$D/host.conf"
 if [[ -e $CONF ]]; then
   # BOS-2890 review: host.conf is root-owned (docs/09), so the deployer's run as the checkout's owner cannot read it.
   # A file this user cannot read, or one that is not a plain file, is passed over with one warning line: its settings
-  # are the deployer's, and it hands the reporter everything a report needs through report_env. Never an error, or a
-  # host with a host.conf (a webhook, SOAK_SECONDS, STAGING_DIR) would lose its report after the first update.
+  # are the deployer's, and it hands the reporter everything a report needs. Never an error, or a host with a
+  # host.conf (a webhook, SOAK_SECONDS, STAGING_DIR) would lose its report after the first update.
   if [[ ! -L $CONF && -f $CONF && -r $CONF ]]; then
     # shellcheck disable=SC1090
     source "$CONF"
@@ -63,7 +89,8 @@ if [[ -e $CONF ]]; then
   fi
 fi
 if [[ -f "$REPO/.env" ]]; then
-  # The keys this report is allowed to take from .env (never the rest: no secret is ever read here).
+  # The keys this report is allowed to take from .env (never the rest: no secret is ever read here). A key the
+  # deployer already handed over in BOSSMAN_REPORT_ENV is not read from .env: it is what a deploy uses.
   while IFS= read -r _l; do
     _k="${_l%%=*}"; _v="${_l#*=}"
     _k="${_k#"${_k%%[![:space:]]*}"}"; _k="${_k%"${_k##*[![:space:]]}"}"
@@ -72,8 +99,20 @@ if [[ -f "$REPO/.env" ]]; then
   done < <(grep -E '^[[:space:]]*(export[[:space:]]+)?(REPO|BOSSMAN_BACKUP_DIR|BOSSMAN_DATA)[[:space:]]*=' "$REPO/.env" || true)
 fi
 REPO="${REPO:-$_here/..}" REPO="$(cd "$REPO" 2>/dev/null && pwd)" || { echo "host-report: no checkout at $REPO." >&2; exit 1; }
-mkdir -p "$STATE" 2>/dev/null || true
+# BOS-2890: this reporter never makes a folder of its own under the deployer's state folder (root 700, and the whole
+# point is that it writes nothing). When run by hand with no docker facts handed over, the docker reads and the probe
+# cache need a folder: one it makes and removes, under its own temporary area. Root's run passes its own.
+_own_tmp=""
+_report_cleanup() { [[ -z $_own_tmp ]] || rm -rf "$_own_tmp" 2>/dev/null || true; }
+trap _report_cleanup EXIT
+# BOS-2890: a by-hand run (nothing handed over) makes one private temporary folder for its probe cache and docker read
+# files, under TMPDIR or /tmp, and removes it at the end. The deployer's run is handed every fact it needs and writes
+# nothing but the report, so it makes none.
 REPORT_NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+if [[ -z ${BOSSMAN_REPORT_DOCKER_DIR:-} || -z ${BOSSMAN_REPORT_PROBE:-} ]] && ! ((DRY)); then
+  _own_tmp="$(mktemp -d "${TMPDIR:-/tmp}/host-report.XXXXXX" 2>/dev/null)" || _own_tmp=""
+  [[ -n $_own_tmp ]] || { echo "host-report: could not make a temporary folder for the probe and docker facts." >&2; exit 1; }
+fi
 # BOS-990, BOS-2890: the deployer's sha goes in the facts, handed over by the deployer (the copy root runs, which may
 # differ from the checkout's); this only stands in when it is run by hand, so there is a real value to compare.
 [[ -n ${BOSSMAN_REPORT_DEPLOYER_SHA:-} ]] || BOSSMAN_REPORT_DEPLOYER_SHA="$(sha256sum "$REPO/scripts/host-deployer.sh" 2>/dev/null | cut -d' ' -f1)" || BOSSMAN_REPORT_DEPLOYER_SHA=""
@@ -131,7 +170,23 @@ PORT_KEYS="BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOS
 REPO_PROBE_SECONDS="${REPO_PROBE_SECONDS:-3600}"
 ADDON_SERVICES="tailscale:tailscale ntfy:ntfy penpot:penpot-frontend" # add-on name:Compose service label
 have_docker() { command -v docker >/dev/null 2>&1; }
-dk() { timeout 10 docker "$@" 2>/dev/null; }
+# BOS-2890: the docker reads are root's, done once per tick into files (report_docker_facts) and handed over as
+# BOSSMAN_REPORT_DOCKER_DIR; this block only reads them back. Run by hand with none handed over, it does the reads
+# itself. `docker_read` prints a handed-over read's text (empty when it failed or was not made).
+# BOS-2890: the reporter cannot read the docker socket (it runs as the checkout's owner), so root runs each read the
+# block makes and writes its output to a file named by the read's own arguments, and this prints that file back when it
+# was handed over. By hand (no folder handed over) it runs docker, as this block always did.
+docker_read() { # docker args...
+  local key
+  key="docker.$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"
+  if [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]]; then
+    [[ -f $BOSSMAN_REPORT_DOCKER_DIR/$key.txt ]] || return 0
+    cat "$BOSSMAN_REPORT_DOCKER_DIR/$key.txt" 2>/dev/null || true
+    return 0
+  fi
+  timeout 10 docker "$@" 2>/dev/null || true
+}
+dk_key() { printf 'docker.%s' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"; }
 env_value() { # key: the value of KEY in the checkout's .env (environment first); only called for keys on PORT_KEYS
   local v="${!1:-}"
   [[ -n $v ]] || v="$(grep -s "^$1=" "$REPO/.env" | tail -1 | cut -d= -f2- || true)"
@@ -164,22 +219,19 @@ host_extra_facts() {
     [[ $ohost =~ ^[A-Za-z0-9_.-]{1,255}$ ]] || ohost=""
   fi
   local why=""
-  if [[ $kind != none ]]; then
-    local cache="$STATE/repo-probe" now_s; now_s="$(date +%s)"
-    if [[ -f $cache && $(stat -c %Y "$cache" 2>/dev/null || echo 0) -gt $((now_s - REPO_PROBE_SECONDS)) ]]; then
-      # The cache is three fields: what the probe found, when, and (BOS-986) why it failed, base64 so a line with
-      # spaces in it round-trips. An older cache with two fields leaves the reason empty.
-      local b64=""
-      read -r probe probed b64 <"$cache" || true
-      [[ -n $b64 ]] && why="$(printf '%s' "$b64" | base64 -d 2>/dev/null || true)"
-    else
-      # A read over whatever origin uses: anonymous for https (no credential helper, no prompt), the host's own key for ssh
+  if [[ -n ${BOSSMAN_REPORT_PROBE:-} ]]; then
+    # BOS-2890: root read origin for us (state/ is root 700, so we cannot reach the cache) and handed over what it
+    # found and, when it failed, why, already one secret-free line. Never re-probe here.
+    probe="${BOSSMAN_REPORT_PROBE}" probed="${BOSSMAN_REPORT_PROBE_AT:-}" why="$(printf '%s' "${BOSSMAN_REPORT_PROBE_ENC:-}" | base64 -d 2>/dev/null || true)"
+  elif [[ $kind != none && $kind != other ]]; then
+    # A read over whatever origin uses: anonymous for https (no credential helper, no prompt), the host's own key for ssh
       # (BatchMode: never asks). Only ok/failed, when, and one redacted error line are kept (BOS-986).
       # BOS-986: ask for the ref a deploy actually needs (`refs/heads/main`), not `HEAD`. A read-only deploy key on
       # GitHub can refuse the `HEAD` symref while `refs/heads/main` reads fine, which made the probe say "failed" on a
       # host whose deploys all work. `HEAD` is kept as a fallback for a repo whose default branch is not main (the
       # deployer reads main itself, so a failed main read is only a probe failure when HEAD fails too).
-      local errf="$STATE/repo-probe.err" rc=0 ok=0
+      local errf rc=0 ok=0
+      if [[ -n $_own_tmp ]]; then errf="$_own_tmp/repo-probe.err"; else errf="/dev/null"; fi
       : >"$errf" 2>/dev/null || true
       # BOS-1584: the probe must reach origin exactly as a deploy's `g fetch` does. Git ranks GIT_SSH_COMMAND above the
       # checkout's `core.sshCommand` (where the docs put the deploy key, `-i key -o IdentitiesOnly=yes`), so setting
@@ -209,9 +261,10 @@ host_extra_facts() {
           | sed -E "${sedh}s#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]+#<address>#g; s/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<user>@<host>/g; s/[A-Za-z0-9_-]{20,}/<key>/g" || true)"
         [[ -n $why ]] || why="git ls-remote exited with status $rc"
       fi
-      rm -f "$errf" 2>/dev/null || true
-      printf '%s %s %s\n' "$probe" "$probed" "$(printf '%s' "$why" | base64 -w0 2>/dev/null || printf '%s' "$why" | base64 | tr -d '\n')" >"$cache" 2>/dev/null || true
-    fi
+      # A by-hand run caches its own probe for the hour in the temporary folder it made; removed with it.
+      if [[ -n $_own_tmp ]]; then
+        printf '%s %s %s\n' "$probe" "$probed" "$(printf '%s' "$why" | base64 -w0 2>/dev/null || printf '%s' "$why" | base64 | tr -d '\n')" >"$_own_tmp/repo-probe" 2>/dev/null || true
+      fi
     [[ $probe =~ ^(ok|failed)$ ]] || probe=failed
     [[ $probe == ok ]] && why=""
   fi
@@ -266,8 +319,8 @@ host_extra_facts() {
   # `docker exec` command that fits this host. Only a plain container name is kept.
   local nparts="" ncont=""
   [[ $nbase =~ ^https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,100})?$ ]] && nparts="\"baseUrl\": $(jstr "$nbase")"
-  if have_docker; then
-    ncont="$(dk ps --filter "label=com.docker.compose.service=ntfy" --format '{{.Names}}' | head -n1)" || ncont=""
+  if [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]] || have_docker; then
+    ncont="$(docker_read ps --filter "label=com.docker.compose.service=ntfy" --format '{{.Names}}' | head -n1)" || ncont=""
     [[ $ncont =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || ncont=""
   fi
   [[ -n $ncont ]] && nparts+="${nparts:+, }\"container\": $(jstr "$ncont")"
@@ -278,14 +331,14 @@ host_extra_facts() {
   if [[ -n $ncont ]]; then
     local sids="" sid snets nnets reach=false n svcname
     # shellcheck disable=SC2016 # the braces are a Go template for docker, not shell expansion
-    nnets="$(dk inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$ncont")" || nnets=""
+    nnets="$(docker_read inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$ncont")" || nnets=""
     for svcname in server server-blue server-green; do # label filters are ANDed, so one call each
-      sids+="$(dk ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}' || true) "
+      sids+="$(docker_read ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}' || true) "
     done
     if [[ -n $nnets && -n $sids ]]; then
       for sid in $sids; do
         # shellcheck disable=SC2016 # Go template for docker
-        snets="$(dk inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$sid")" || snets=""
+        snets="$(docker_read inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$sid")" || snets=""
         for n in $snets; do
           [[ " $nnets " == *" $n "* ]] && reach=true
         done
@@ -300,9 +353,9 @@ host_extra_facts() {
   if [[ -n $ncont ]]; then
     local nstart nsubs
     # shellcheck disable=SC2016 # Go template for docker
-    nstart="$(dk inspect -f '{{.State.StartedAt}}' "$ncont")" || nstart=""
+    nstart="$(docker_read inspect -f '{{.State.StartedAt}}' "$ncont")" || nstart=""
     [[ $nstart =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$ ]] && nparts+="${nparts:+, }\"startedAt\": $(jstr "$nstart")"
-    nsubs="$(dk exec "$ncont" wget -qO- http://localhost:9090/metrics </dev/null | sed -n 's/^ntfy_subscribers_total \([0-9][0-9]*\).*/\1/p' | head -n1)" || nsubs=""
+    nsubs="$(docker_read exec "$ncont" wget -qO- http://localhost:9090/metrics </dev/null | sed -n 's/^ntfy_subscribers_total \([0-9][0-9]*\).*/\1/p' | head -n1)" || nsubs=""
     [[ $nsubs =~ ^[0-9]{1,9}$ ]] && nparts+="${nparts:+, }\"subscribers\": $nsubs"
   fi
   [[ -n $nparts ]] && out+="$sep\"ntfy\": {$nparts}"
@@ -333,7 +386,7 @@ host_extra_facts() {
   for pair in $ADDON_SERVICES; do
     name="${pair%%:*}" svc="${pair#*:}" state=not_set_up
     if have_docker; then
-      ids="$(dk ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}')" || ids=""
+      ids="$(docker_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}')" || ids=""
       if [[ -n $ids ]]; then
         if grep -q ' running$' <<<"$ids"; then state=running; else state=stopped; fi
       fi
@@ -342,7 +395,7 @@ host_extra_facts() {
       ts=""
       if command -v tailscale >/dev/null 2>&1; then ts="$(timeout 10 tailscale status --json 2>/dev/null | jfield BackendState)" || ts=""
       elif [[ $state == running ]]; then
-        ts="$(dk exec "$(head -n1 <<<"$ids" | cut -d' ' -f1)" tailscale status --json | jfield BackendState)" || ts=""
+        ts="$(docker_read exec "$(head -n1 <<<"$ids" | cut -d' ' -f1)" tailscale status --json | jfield BackendState)" || ts=""
       fi
       case $ts in
         Running) state=running ;;
@@ -368,7 +421,7 @@ host_extra_facts() {
   # unreadable (no health check, inspect denied) means "not in a start period", so a real fault is never hidden.
   in_start_period() { # cid
     local out started period start_s now_s
-    out="$(dk inspect -f '{{.State.StartedAt}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.StartPeriod}}{{end}}' "$1" 2>/dev/null || true)"
+    out="$(docker_read inspect -f '{{.State.StartedAt}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.StartPeriod}}{{end}}' "$1" || true)"
     started="${out%%|*}"; period="${out#*|}"
     [[ $out == *"|"* && $period =~ ^[0-9]+$ && $period -gt 0 && -n $started ]] || return 1
     start_s="$(date -d "$started" +%s 2>/dev/null)" || return 1
@@ -380,7 +433,7 @@ host_extra_facts() {
   # why and not only which. Empty when inspect is denied or the container has no health log.
   probe_reason() { # cid
     local out last code streak text
-    out="$(dk inspect -f '{{.State.Health.FailingStreak}}{{range .State.Health.Log}}{{"\n"}}{{.ExitCode}} {{json .Output}}{{end}}' "$1" 2>/dev/null || true)"
+    out="$(docker_read inspect -f '{{.State.Health.FailingStreak}}{{range .State.Health.Log}}{{"\n"}}{{.ExitCode}} {{json .Output}}{{end}}' "$1" || true)"
     last="$(printf '%s\n' "$out" | tail -n 1)"
     streak="$(printf '%s\n' "$out" | head -n 1)"
     [[ $last =~ ^(-?[0-9]+)\ (.*)$ ]] || return 0
@@ -417,36 +470,30 @@ host_extra_facts() {
     [[ -n $probe ]] && { unh_why+="$why_sep$2 ($probe)"; why_sep="; "; }
     return 0
   }
-  if have_docker; then
+  if [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]] || have_docker; then
     local cid cname cstate_str cstatus csince csvc cproj cstack ccompany
     local -A exit_code=()
-    # Read the stack once. `docker ps` has no exit-code field (`ExitCode` is not one of the names it accepts, and
-    # asking for it makes real Docker fail), so `docker inspect` is asked afterwards for the containers that aren't
-    # up. The listing is kept in a temp file so the loop can read it and the ids can be inspected before it starts.
-    local listing="$STATE/containers.tsv"
-    # BOS-2680: the launcher's runners (label boss-man.launcher=1) are listed too: production runners are built without
-    # Compose, so the compose-project filter alone never saw them. A container in both lists is counted once (by name).
-    local fmt='{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}'
-    : >"$listing"
-    dk ps -a --filter label=com.docker.compose.project --format "$fmt" >>"$listing" 2>/dev/null || true
-    dk ps -a --filter label=boss-man.launcher=1 --format "$fmt" >>"$listing" 2>/dev/null || true
+    # BOS-2890: every docker read in this block goes through docker_read, which reads back what root recorded when a
+    # folder was handed over and runs docker itself by hand. The exit codes are read per id (the ids are only known
+    # after the listing), `docker ps` has no exit code of its own, so they come from `docker inspect`.
+    local listing=""
+    listing="$(docker_read ps -a --filter label=com.docker.compose.project --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}')$(docker_read ps -a --filter label=boss-man.launcher=1 --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}')"
     local ids_nonrunning=""
     while IFS=$'\t' read -r cid _ cstate_str _; do
       [[ -n $cid && $cstate_str != running ]] && ids_nonrunning+=" $cid"
-    done <"$listing"
+    done < <(printf '%s\n' "$listing")
     if [[ -n ${ids_nonrunning// /} ]]; then
-      local -a idsarr=() ecodes=()
+      local -a idsarr=()
       read -r -a idsarr <<<"${ids_nonrunning# }"
-      mapfile -t ecodes < <(dk inspect -f '{{.State.ExitCode}}' "${idsarr[@]}" 2>/dev/null || true)
-      local i
-      for i in "${!idsarr[@]}"; do exit_code["${idsarr[i]}"]="${ecodes[i]:-}"; done
+      local c
+      for c in "${idsarr[@]}"; do exit_code["$c"]="$(docker_read inspect -f '{{.State.ExitCode}}' "$c")"; done
     fi
     # Is the live colour's server container running? (BOS-1584: the standby filter below needs it.)
     local live_up=false
     if [[ -n $colour ]]; then
       while IFS=$'\t' read -r _ _ cstate_str _ _ _ csvc _; do
         [[ $csvc == "server-$colour" && $cstate_str == running ]] && live_up=true
-      done <"$listing"
+      done < <(printf '%s\n' "$listing")
     fi
     while IFS=$'\t' read -r cid cname cstate_str cstatus csince cproj csvc cstack ccompany; do
       [[ -n $cstate_str ]] || continue
@@ -476,7 +523,7 @@ host_extra_facts() {
       local one_shot=false
       if [[ $cname == *-migrate-* || $cname == *-netguard-* || $csvc == migrate || $csvc == netguard ]]; then one_shot=true; fi
       local rp
-      rp="$(dk inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$cid" 2>/dev/null || true)"
+      rp="$(docker_read inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$cid" || true)"
       [[ $rp == no ]] && one_shot=true
       [[ $one_shot == true && $cexit == 0 ]] && continue
       # The blue/green standby: a server colour that is stopped (exit 0) is the colour the proxy isn't sending traffic
@@ -503,18 +550,25 @@ host_extra_facts() {
       # host.json. The server accepts a string and the flatten step skips an empty one.
       local cexit_s="${cexit//[^0-9-]/}"
       stopping+="$ssep2{\"name\": $(jstr "$cname"), \"status\": $(jstr "$cstate_str"), \"exit\": $(jstr "$cexit_s"), \"since\": $(jstr "$csince")}"; ssep2=", "
-    done <"$listing"
-    rm -f "$listing" 2>/dev/null || true
+    done < <(printf '%s\n' "$listing")
     checks+="$csep\"container_status\": {\"total\": $total, \"notRunning\": $notrun, \"unhealthy\": $unhealthy, \"unhealthyNames\": $(jstr "${unh_names:0:450}"), \"unhealthyWhere\": $(jstr "${unh_where:0:450}"), \"unhealthyReason\": $(jstr "${unh_why:0:450}"), \"stagingUnhealthy\": $stg_unhealthy, \"stagingUnhealthyNames\": $(jstr "${stg_names:0:450}"), \"stagingStopped\": $stg_stopped, \"stagingStoppedNames\": $(jstr "${stg_stopped_names:0:450}"), \"stopped\": [$stopping]}"; csep=", "
     maxrestart=0
-    while read -r r; do [[ $r =~ ^[0-9]+$ ]] && ((r > maxrestart)) && maxrestart=$r; done < <(dk ps -aq --filter label=com.docker.compose.project | xargs -r docker inspect -f '{{.RestartCount}}' 2>/dev/null || true)
+    local rids
+    rids="$(docker_read ps -aq --filter label=com.docker.compose.project)"
+    # shellcheck disable=SC2086 # docker's own ids, one per line, are meant to split
+    while read -r r; do [[ $r =~ ^[0-9]+$ ]] && ((r > maxrestart)) && maxrestart=$r; done < <(docker_read inspect -f '{{.RestartCount}}' $rids)
     checks+="$csep\"restart_counts\": {\"max\": $maxrestart}"; csep=", "
   fi
   local sizes="" ssep="" sf sz
-  for sf in "$OUTBOX/history.jsonl" "$LOG" "$STATE/hold"; do
+  # BOS-2890: the reporter no longer opens the deployer's `state/` (root 700) for anything, so it does not stat
+  # `state/hold` either; root hands over its size when there is one.
+  for sf in "$OUTBOX/history.jsonl" "$LOG"; do
     sz="$(stat -c %s "$sf" 2>/dev/null)" || continue
     sizes+="$ssep$(jstr "$(basename "$sf")"): $sz"; ssep=", "
   done
+  if [[ -n ${BOSSMAN_REPORT_HOLD_SIZE:-} && $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]]; then
+    sizes+="$ssep\"hold\": $BOSSMAN_REPORT_HOLD_SIZE"; ssep=", "
+  fi
   checks+="$csep\"state_file_sizes\": {$sizes}"
   out+="$sep\"checks\": {$checks}"
   printf '%s' "$out"
@@ -564,9 +618,14 @@ main() {
   [[ $name =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || name="localhost"
   ownership_facts
   local extra; extra="$(host_extra_facts 2>/dev/null)" || extra=""
-  # Written beside, given the mode Boss Man can read and renamed over the old one, so a half-written file is never read.
-  printf '{"version": 1, "name": %s, "writtenAt": %s, "ownership": [%s]%s}\n' "$(jstr "$name")" "$(jstr "$REPORT_NOW")" "$OWNERSHIP_ROWS" "$extra" >"$f.tmp"
-  chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
+  # BOS-2890: the report is built whole in memory and written ONCE, to the file the deployer named (its own private
+  # folder, read back by root) or to outbox/host.json when run by hand. Written beside and renamed over, so whoever
+  # reads it always sees a whole report and never a half-written one. No `.tmp` is made when there is nowhere to put it.
+  local report
+  report="$(printf '{"version": 1, "name": %s, "writtenAt": %s, "ownership": [%s]%s}\n' "$(jstr "$name")" "$(jstr "$REPORT_NOW")" "$OWNERSHIP_ROWS" "$extra")"
+  printf '%s\n' "$report" >"$f.tmp"
+  chmod 644 "$f.tmp" 2>/dev/null || true
+  mv "$f.tmp" "$f"
 }
 
 main
