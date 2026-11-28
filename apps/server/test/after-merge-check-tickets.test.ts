@@ -733,6 +733,8 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       const liveB = new Date(liveAt.getTime() + 3 * DAY);
       await c.db.update(tickets).set({ mergeCommit: "e".repeat(40), mergedAt: liveB, liveAt: liveB, systemState: "done" }).where(eq(tickets.id, second.id!));
       expect(await sweep(c, firstEnd, [])).toEqual({ warned: 0, closed: 0 });
+      // BOS-2962: nothing closes unwarned: warned a day before (a full day's notice, so the end stays put), then closed.
+      expect(await sweep(c, new Date(liveB.getTime() + 6 * DAY), [])).toEqual({ warned: 1, closed: 0 });
       expect(await sweep(c, new Date(liveB.getTime() + 7 * DAY + 60_000), [])).toEqual({ warned: 0, closed: 1 });
       for (const id of [made.id!, second.id!]) {
         const b = await c.row(id);

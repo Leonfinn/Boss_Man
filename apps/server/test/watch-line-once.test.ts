@@ -103,6 +103,10 @@ describe("BOS-2934: old watches get an end date and close by themselves", () => 
     const parent = await c.row(b1.id);
     expect(readVerdicts(parent.acceptanceCriteria as never, parent.stateNote).map((r) => r.verdict)).toEqual(["pass", "pass"]);
     expect((await c.row(k2.id)).systemState).toBe("blocked");
+    // BOS-2962: nothing closes unwarned, so a pass a day before the end warns first (as the minute sweep always does;
+    // a day's notice in full leaves the end where it was), then the end closes it.
+    expect((await c.sweep(new Date(at.getTime() + 4 * DAY))).checks).toEqual({ warned: 1, closed: 0 });
+    expect((await c.row(k2.id)).watchUntil?.toISOString()).toBe(new Date(at.getTime() + 5 * DAY).toISOString());
     expect((await c.sweep(new Date(at.getTime() + 5 * DAY + 60_000))).checks).toEqual({ warned: 0, closed: 1 });
   });
 
