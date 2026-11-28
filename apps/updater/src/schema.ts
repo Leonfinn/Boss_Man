@@ -6,20 +6,26 @@ export const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
 export const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 /** The Claude pack folder name: the first 24 hex characters of the lockfile's sha256 (apps/runner/src/claude-pack.ts). */
 export const PACK_HASH_RE = /^[0-9a-f]{24}$/;
-export const IMAGE_NAMES = ["boss-man-server", "boss-man-launcher", "boss-man-netguard", "boss-man-runner", "boss-man-updater"] as const;
+/** BOS-2935: the runner image with the browser add-ons built in. Optional: a release without it is complete, and an old updater never lists it. */
+export const ADDONS_IMAGE = "boss-man-runner-addons";
+export const REQUIRED_IMAGE_NAMES = ["boss-man-server", "boss-man-launcher", "boss-man-netguard", "boss-man-runner", "boss-man-updater"] as const;
+export const IMAGE_NAMES = [...REQUIRED_IMAGE_NAMES, ADDONS_IMAGE] as const;
 export type ImageName = (typeof IMAGE_NAMES)[number];
 
-export type Instruction = { version: string; serverDigest: string };
+/** `runnerAddons` (BOS-2935): the owner's "runner add-ons on" choice, sent with each move so it is read fresh at every release. Absent = off. */
+export type Instruction = { version: string; serverDigest: string; runnerAddons?: boolean };
 
-/** The whole instruction: exactly `version` and `serverDigest`, nothing else (no image, registry, URL, env, mount or command). */
+/** The whole instruction: `version` and `serverDigest`, and optionally `runnerAddons` (no image, registry, URL, env, mount or command). */
 export function parseInstruction(body: unknown): Instruction {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new UpdaterError("bad_request", "The instruction must be a JSON object.");
   const keys = Object.keys(body);
-  if (keys.length !== 2 || !keys.includes("version") || !keys.includes("serverDigest")) throw new UpdaterError("bad_request", "The instruction must have exactly version and serverDigest.");
-  const { version, serverDigest } = body as Record<string, unknown>;
+  const hasAddons = keys.includes("runnerAddons");
+  if (keys.length !== (hasAddons ? 3 : 2) || !keys.includes("version") || !keys.includes("serverDigest")) throw new UpdaterError("bad_request", "The instruction must have exactly version and serverDigest, and optionally runnerAddons.");
+  const { version, serverDigest, runnerAddons } = body as Record<string, unknown>;
   if (typeof version !== "string" || !VERSION_RE.test(version)) throw new UpdaterError("bad_request", "version is not a release number like 0.1.0 or 0.1.0-beta.2.");
   if (typeof serverDigest !== "string" || !DIGEST_RE.test(serverDigest)) throw new UpdaterError("bad_request", "serverDigest must be sha256: followed by 64 lower-case hex characters.");
-  return { version, serverDigest };
+  if (hasAddons && typeof runnerAddons !== "boolean") throw new UpdaterError("bad_request", "runnerAddons must be true or false.");
+  return hasAddons ? { version, serverDigest, runnerAddons: runnerAddons as boolean } : { version, serverDigest };
 }
 
 /** Compares two release numbers; a pre-release is older than its release (0.1.0-beta.1 < 0.1.0). */
@@ -90,9 +96,12 @@ export function parseRelease(json: unknown, expect: { version: string; registry:
     const name = e["name"];
     if (typeof name !== "string" || !(IMAGE_NAMES as readonly string[]).includes(name)) return bad(`it lists an image this updater does not know (${JSON.stringify(name)}).`);
     if (images[name]) return bad(`${name} is listed twice.`);
-    if (typeof e["digest"] !== "string" || !DIGEST_RE.test(e["digest"])) return bad(`${name} has no valid digest.`);
     const platforms = e["platforms"];
     const pd = platforms && typeof platforms === "object" ? (platforms as Record<string, unknown>)[`linux/${expect.arch}`] : undefined;
+    // The optional add-ons image never makes a release unusable: one that is damaged or lacks this machine's architecture is left
+    // out, and the move goes ahead on the plain runner with a warning (BOS-2935).
+    if (name === ADDONS_IMAGE && (typeof e["digest"] !== "string" || !DIGEST_RE.test(e["digest"]) || typeof pd !== "string" || !DIGEST_RE.test(pd))) continue;
+    if (typeof e["digest"] !== "string" || !DIGEST_RE.test(e["digest"])) return bad(`${name} has no valid digest.`);
     if (typeof pd !== "string" || !DIGEST_RE.test(pd)) return bad(`${name} has no image for this machine's architecture (linux/${expect.arch}).`);
     images[name] = { name: name as ImageName, digest: e["digest"], platformDigest: pd };
   }
@@ -105,7 +114,7 @@ export function parseRelease(json: unknown, expect: { version: string; registry:
     commit: r["commit"],
     registries: registries as string[],
     images,
-    missing: IMAGE_NAMES.filter((n) => !images[n]),
+    missing: REQUIRED_IMAGE_NAMES.filter((n) => !images[n]),
     packHash: (packHash as string | undefined) ?? null,
     installLayout: (layout as number | undefined) ?? null,
   };
