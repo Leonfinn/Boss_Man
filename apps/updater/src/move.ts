@@ -6,13 +6,13 @@ import { UpdaterError, type Config } from "./config.js";
 import type { Docker } from "./docker.js";
 import { moveHelpers } from "./helpers.js";
 import { installPack, type PackOptions } from "./pack.js";
-import { imageRef, pullByDigest, type PullOptions } from "./pull.js";
+import { imageRef, pullByDigest, tagCurrentImages, type PullOptions } from "./pull.js";
 import { getVerifiedRelease, type ReleaseDeps } from "./release.js";
 import { compareVersions, IMAGE_NAMES, type Instruction } from "./schema.js";
 import { NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
-import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
 
 export type MoveDeps = {
   cfg: Config;
@@ -68,6 +68,8 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
         const img = release.images[name]!;
         await pullByDigest(docker, cfg.registry, name, img.digest, { arch: cfg.arch, ...deps.pull });
       }
+      // BOS-2925: tag this release's images so a later prune (which never takes tagged images) cannot remove them.
+      await tagCurrentImages(docker, cfg.registry, IMAGE_NAMES.map((name) => ({ name, digest: release.images[name]!.digest })));
     }
     if (isSwap(deps) && release.installLayout !== null && release.installLayout > LAYOUT) {
       // A newer layout than this updater builds: update the updater first, which carries the move on (section 8), else refuse.
@@ -92,6 +94,8 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
       const moved = await moveHelpers(deps, release);
       if (moved === "pending") state.update({ report: { level: "problem", text: `Updated to ${ins.version}. ${state.get().helpers.note ?? ""}`.trim(), at: new Date().toISOString(), acknowledged: false } });
       await selfUpdate(deps, release, null);
+      // BOS-2925: last of all, and only when the whole move is done (a move that stopped earlier prunes nothing).
+      if (state.get().stage === "done") await pruneAfterSwap(deps);
     }
   } catch (e) {
     const err = e instanceof UpdaterError ? e : new UpdaterError("move_failed", "The update stopped because of an unexpected problem. The version that was serving keeps serving.");

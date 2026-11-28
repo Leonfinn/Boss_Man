@@ -33,6 +33,7 @@ test("the allow-list is exactly these calls (941a)", () => {
     "GET read back a pulled image's digest",
     "DELETE delete an image whose digest did not match",
     "POST remove old untagged images no container uses, after a finished swap (BOS-2925)",
+    "POST tag a pulled release image `:current` so the prune keeps it (BOS-2925)",
     "GET list this install's containers by label (colours, standby)",
     "POST stop a container of this install (the old colour becomes the standby)",
     "POST demote (USR1) or promote (USR2) a server colour, as the host deployer does",
@@ -51,7 +52,7 @@ describe("calls outside the list never reach the socket", () => {
   const docker = dockerClient(transport, opts);
   test("every kind of reach the swap or an attacker would want is refused by the guard itself", async () => {
     // The guard function is not exposed: only these named methods exist, each of which goes through it.
-    expect(Object.keys(docker).sort()).toEqual(["arch", "connect", "create", "createServer", "disconnect", "exec", "imageInfo", "inspectOurs", "listByLabel", "logs", "pruneImages", "pull", "remove", "removeImage", "rename", "setRestartNever", "setRestartUnlessStopped", "signal", "start", "stop", "wait"]);
+    expect(Object.keys(docker).sort()).toEqual(["arch", "connect", "create", "createServer", "disconnect", "exec", "imageInfo", "inspectOurs", "listByLabel", "logs", "pruneImages", "pull", "remove", "removeImage", "rename", "setRestartNever", "setRestartUnlessStopped", "signal", "start", "stop", "tagImage", "wait"]);
     for (const [m, p] of [
       ["POST", "/containers/abc/kill"],
       ["POST", "/containers/abc/kill?signal=SIGKILL"],
@@ -209,5 +210,20 @@ describe("what a server colour, the migrate one-shot or the next updater may ask
       expect((await refuse(fn())).code).toBe("docker_refused");
     }
     expect(calls.every((c) => c.method === "GET")).toBe(true);
+  });
+});
+
+describe("BOS-2925: the tag call is pinned to this release's image names and the tag `current`", () => {
+  const allowed = (path: string) => ALLOWED_CALLS.some((a) => a.method === "POST" && a.pattern.test(path));
+  const ref = encodeURIComponent(`ghcr.io/example/boss-man-runner@sha256:${"a".repeat(64)}`);
+  const repo = (name: string) => encodeURIComponent(`ghcr.io/example/${name}`);
+  test("one of the five names with tag=current is allowed", () => {
+    for (const n of ["server", "launcher", "netguard", "runner", "updater"]) expect(allowed(`/images/${ref}/tag?repo=${repo(`boss-man-${n}`)}&tag=current`), n).toBe(true);
+  });
+  test("any other name, any other tag, or extra parameters are refused", () => {
+    expect(allowed(`/images/${ref}/tag?repo=${repo("postgres")}&tag=current`)).toBe(false);
+    expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-runner")}&tag=latest`)).toBe(false);
+    expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-runner")}&tag=current&force=1`)).toBe(false);
+    expect(allowed(`/images/${ref}/tag?repo=${repo("boss-man-other")}&tag=current`)).toBe(false);
   });
 });

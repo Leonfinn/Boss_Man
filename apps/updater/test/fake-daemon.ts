@@ -66,6 +66,9 @@ export class FakeDaemon {
   danglingImages = new Set<string>();
   pruned: string[] = [];
   pruneStatus = 200;
+  /** Images given a tag (a tagged image is never pruned), and the status the tag call answers. */
+  tagged: string[] = [];
+  tagStatus = 201;
   /** A colour started from a new image answers ready at this commit. */
   newBootsHealthy = true;
   /** Called with the container name when it starts. */
@@ -253,8 +256,19 @@ export class FakeDaemon {
     }
     if (method === "GET" && /^\/exec\/[0-9a-f]{64}\/json$/.test(path)) return j(200, { ExitCode: this.execExit });
     if (method === "POST" && path.startsWith("/images/create")) {
-      this.images.add(decodeURIComponent(path.split("fromImage=")[1]!));
+      // A pulled-by-digest image is untagged and, as the worst case, old enough for the prune until the updater tags it (BOS-2925).
+      const pulled = decodeURIComponent(path.split("fromImage=")[1]!);
+      this.images.add(pulled);
+      this.danglingImages.add(pulled);
       return { status: 200, body: Buffer.from("{}\n") };
+    }
+    if (method === "POST" && /^\/images\/[^?]+\/tag\?/.test(path)) {
+      if (this.tagStatus !== 201) return j(this.tagStatus, { message: "tag failed" });
+      const ref = decodeURIComponent(path.slice("/images/".length, path.indexOf("/tag?")));
+      if (!this.images.has(ref)) return j(404, { message: "no such image" });
+      this.danglingImages.delete(ref);
+      this.tagged.push(ref);
+      return { status: 201, body: Buffer.alloc(0) };
     }
     if (method === "GET" && path.startsWith("/images/")) {
       const ref = decodeURIComponent(path.slice("/images/".length, -"/json".length));
@@ -264,7 +278,10 @@ export class FakeDaemon {
       if (this.pruneStatus !== 200) return j(this.pruneStatus, { message: "prune failed" });
       const used = new Set([...this.containers.values()].map((c) => c.image));
       const gone = [...this.danglingImages].filter((i) => !used.has(i));
-      for (const i of gone) this.danglingImages.delete(i);
+      for (const i of gone) {
+        this.danglingImages.delete(i);
+        this.images.delete(i);
+      }
       this.pruned.push(...gone);
       return j(200, { ImagesDeleted: gone.map((Deleted) => ({ Deleted })), SpaceReclaimed: gone.length * 1000 });
     }

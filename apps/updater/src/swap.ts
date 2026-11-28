@@ -264,7 +264,6 @@ export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, com
   state.update({ stage: "stopping-old" });
   const stopped = await d.docker.stop(await colourRefOf(d, live), sw(d).stopGraceSeconds).then(() => true, () => false);
   state.finish("done", stopped ? `Updated to ${version}. The previous version is kept stopped, ready to go back to.` : `Updated to ${version}. The previous version could not be stopped; it no longer serves and the next update will remove it.`, "info", { currentVersion: version, soakUntil: null, live: idle, idle: live });
-  await pruneAfterSwap(d);
   return "done";
 }
 
@@ -272,10 +271,13 @@ export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, com
 export const IMAGE_KEEP_HOURS = 72;
 
 /**
- * After a finished swap: remove old untagged images no container uses. Docker keeps the live colour's and the standby (rollback)
- * colour's images, since containers still use them. A failure is only logged: the swap is done and is never undone for this.
+ * Called once at the very end of a move, after the helpers and the updater have moved too (the release's launcher, runner, netguard
+ * and updater images are not used by any container before that). Even then the current release's images are tagged `:current`
+ * when pulled (tagCurrentImages), so this prune, which never takes tagged images, cannot remove them. Docker keeps the live
+ * colour's and the standby (rollback) colour's images, since containers still use them. A failure is only logged: the swap is
+ * done and is never undone for this.
  */
-async function pruneAfterSwap(d: SwapDeps): Promise<void> {
+export async function pruneAfterSwap(d: SwapDeps): Promise<void> {
   try {
     await d.docker.pruneImages(IMAGE_KEEP_HOURS);
   } catch (e) {
