@@ -74,6 +74,16 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin # cron'
 # The copy lives in the deployer folder, which sits beside the checkout (src) in the install folder.
 D="${BOSSMAN_DEPLOYER:-$(cd "$(dirname "$0")" && pwd)}"
 REPO="$D/../src"
+# BOS-990, BOS-2890: the sha256 of the script this run is, worked out from the path it was started by. The reporter
+# writes it as host.json's deployer.scriptSha: the server compares that with the checkout's copy to know whether this
+# host runs the live deployer, so it must be THIS file's sha, never the reporter's own. It is worked out when the
+# report runs, from $0, which is this file's path: the file that runs is the one that is read.
+deployer_sha() {
+  local s=""
+  if [[ -r $0 ]]; then s="$(sha256sum "$0" 2>/dev/null | cut -d' ' -f1)" || s=""; fi
+  [[ $s =~ ^[0-9a-f]{64}$ ]] || s=""
+  printf '%s' "$s"
+}
 WEBHOOK_URL="" WEBHOOK_ON_SUCCESS=0 RATE_LIMIT_SECONDS=600 AVAILABLE_REFRESH_SECONDS=300
 STAGING_DIR="" STAGING_RATE_LIMIT_SECONDS=300 STAGING_TIMEOUT_SECONDS=1800 # the staging lane (BOS-1472); off while STAGING_DIR is empty
 BG_STOP_SECONDS="${BG_STOP_SECONDS:-60}" # a planned stop's grace before Docker sends SIGKILL (BOS-794); the server's shutdown drains work
@@ -464,15 +474,88 @@ refresh_available() {
 # three updates in four said "this changes scripts that run as administrator" for report fixes alone.
 # This script still hands it the settings and log it has (the report must read the same folders a deploy uses), and
 # runs it every tick; a host whose checkout does not have it yet keeps reporting nothing until the next update.
+# The reporter runs WITHOUT root (BOS-2890 review): this script runs as root, and the reporter is an app file the
+# server updates by itself, so a change to it must not become code that runs as root unvetted. When this run is root,
+# the reporter is run as the checkout's owner (read with `stat`, never guessed) against that user's private copy of
+# it inside the deployer's state folder (written by root, owned by that user, mode 700), with a run timeout. No other
+# user can read or change that copy, so a change to the reporter reaches this host only through the normal, checked
+# server update, and then runs as that user, never as root.
+# It is given a short environment, not this script's whole one (root's cron may have filled it with secrets): PATH,
+# the settings it reads, and the checkout's own git ssh command. Its one warning line goes to this script's log.
 # Exit 0 when the report ran; 1 with one line on stderr when it could not (the caller logs it and goes on).
 report_script() { printf '%s/scripts/host-report.sh' "$REPO"; }
+report_env() { # $@ = a command; runs it with the reporter's environment: PATH and the settings it reads, nothing else
+  local k; local -a vars=()
+  for k in REPO BOSSMAN_BACKUP_DIR BOSSMAN_DATA DOCKER_HOST NTFY_BASE_URL REPO_PROBE_SECONDS COMPOSE_FILE \
+    BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT; do
+    [[ -n ${!k:-} ]] && vars+=("$k=${!k}")
+  done
+  # The checkout's own ssh command, as a deploy's git would use it (the reporter starts from it, BOS-1584); the
+  # environment's own (root's) is not passed on.
+  vars+=("GIT_SSH_COMMAND=$(g config --get core.sshCommand 2>/dev/null || printf 'ssh')")
+  env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
+    BOSSMAN_REPORT_OUTBOX="$OUTBOX" BOSSMAN_REPORT_DEPLOYER_SHA="$(deployer_sha)" "${vars[@]}" "$@"
+}
+report_as() { # $@ = a command; runs it as $RUN_AS (setpriv/runuser), or as this user when that is empty
+  if [[ -z $RUN_AS ]]; then "$@"; return; fi
+  # The environment is kept exactly as report_env made it; HOME is dropped, so git uses the checkout's ssh command
+  # (passed above), never root's home. setpriv needs no login shell; runuser is the older tool.
+  if command -v setpriv >/dev/null 2>&1; then
+    env -u HOME setpriv --reuid="$RUN_AS" --regid="$RUN_AS" --init-groups -- "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    runuser -u "$RUN_AS" -- "$@"
+  else
+    printf 'host reporting skipped: this host has neither setpriv nor runuser, so the report cannot be run as %s.\n' "$RUN_AS" >&2
+    return 1
+  fi
+}
 write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
-  local s rc=0 err
-  s="$(report_script)"
-  if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $s"; return 0; fi
-  [[ -f $s ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$s" >&2; return 1; }
-  err="$(BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" timeout 300 bash "$s" 2>&1 >/dev/null)" || rc=$?
-  [[ -z $err ]] || log "Host report: $err"
+  local src s rc=0 err mode="" dir owner="" warn=""
+  if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $(report_script)"; return 0; fi
+  src="$(report_script)" s="$(report_script)" RUN_AS=""
+  if ((EUID == 0)); then
+    # As root: the checkout's owner (read, never guessed) runs it; a login that can't be named is one line and no run.
+    owner="$(stat -c %U "$REPO" 2>/dev/null || stat -c %u "$REPO" 2>/dev/null)" || owner=""
+    if [[ $owner =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$ ]]; then
+      RUN_AS="$owner"
+    else
+      printf 'host reporting skipped: the checkout %s has no owner this script can name as a plain login.\n' "$REPO" >&2
+      return 1
+    fi
+    # Root keeps what that user may only run: its own copy of the reporter (taken from the checkout, which root just
+    # deployed) and a guard that names it, in a folder private to that user (mode 700, never shared). Renamed over,
+    # so a run never reads a half-written copy; the copy goes first, so the guard never names a stale one.
+    dir="$STATE/report"
+    mkdir -p "$dir" || { printf 'host reporting skipped: could not make %s.\n' "$dir" >&2; return 1; }
+    [[ ! -L $dir && -d $dir ]] || { printf 'host reporting skipped: %s is not a plain folder.\n' "$dir" >&2; return 1; }
+    [[ $(stat -c %u "$dir" 2>/dev/null) == "$(id -u "$RUN_AS" 2>/dev/null)" ]] || chown -R "$RUN_AS" "$dir" 2>/dev/null || true
+    [[ $(stat -c %a "$dir" 2>/dev/null) == 700 ]] || chmod -R u+rwX,go-rwx "$dir" 2>/dev/null || true
+    [[ -f $src ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$src" >&2; return 1; }
+    cp "$src" "$dir/host-report.sh.tmp" || { printf 'host reporting skipped: could not copy %s.\n' "$src" >&2; return 1; }
+    printf '#!/usr/bin/env bash\n# BOS-2890: written by host-deployer.sh from its checkout, which root updates. Do not edit:\n# the next tick replaces it. It is run as %s, never as root, with a hard 300-second limit.\nexec timeout -s KILL 300 bash %s\n' \
+      "$RUN_AS" "$dir/host-report.sh" >"$dir/host-report-run.sh.tmp" || return 1
+    chown "$RUN_AS" "$dir/host-report.sh.tmp" "$dir/host-report-run.sh.tmp" 2>/dev/null || true
+    chmod 700 "$dir/host-report.sh.tmp" "$dir/host-report-run.sh.tmp" 2>/dev/null || true
+    mv -f "$dir/host-report.sh.tmp" "$dir/host-report.sh" || { printf 'host reporting skipped: could not place its copy.\n' >&2; return 1; }
+    mv -f "$dir/host-report-run.sh.tmp" "$dir/host-report-run.sh" || { printf 'host reporting skipped: could not place its run guard.\n' >&2; return 1; }
+    s="$dir/host-report-run.sh"
+    # The one place the reporter writes inside the deployer's state folder is the repo probe's hour cache (and its one
+    # short line): root makes that folder writable for this run, and the reporter puts the mode back at its start. A
+    # run killed before it does is put back by the next tick, which reads the mode again before it runs.
+    mode="$(stat -c %a "$STATE" 2>/dev/null)" || mode=""
+    [[ $mode =~ ^[0-7]{3,4}$ ]] || mode=""
+  else
+    # Not root (a by-hand run): the checkout's own reporter, as this user, is all there is; no copy is made.
+    [[ -f $s ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$s" >&2; return 1; }
+  fi
+  if [[ -n $RUN_AS ]]; then
+    [[ -n $mode ]] && chmod u+w "$STATE" 2>/dev/null || true
+    warn="$(report_env report_as bash "$s" 2>&1 >/dev/null)" || rc=$?
+    [[ -n $mode ]] && chmod "$mode" "$STATE" 2>/dev/null || true
+  else
+    warn="$(report_env timeout 300 bash "$s" 2>&1 >/dev/null)" || rc=$?
+  fi
+  [[ -z $warn ]] || log "Host report: $warn"
   if ((rc != 0)); then printf 'host reporting failed (exit %s).\n' "$rc" >&2; return 1; fi
 }
 
@@ -754,7 +837,10 @@ host_extra_facts() {
   [[ $envfile =~ ^/[A-Za-z0-9_./-]{1,300}$ ]] && out+="$sep\"env\": {\"file\": $(jstr "$envfile")}"
   # --- BOS-990: the fingerprint (sha256) of the script this deployer is running from, and of the copy in the checkout
   # (the version that is live). The server compares them: different means the host's copy needs the owner's copy step.
-  out+="$sep\"deployer\": {\"scriptSha\": $(jstr "$(file_sha256 "${BASH_SOURCE[0]:-$0}")"), \"repoSha\": $(jstr "$(file_sha256 "$REPO/scripts/host-deployer.sh")")}"
+  # BOS-2890: scriptSha is the DEPLOYER's sha, handed over by it as BOSSMAN_REPORT_DEPLOYER_SHA (this block runs as
+  # the reporter now, so it is never the reporter's own sha). Run by hand with no deployer, there is nothing to
+  # compare with: empty, which the server reads as "unknown", not as "behind".
+  out+="$sep\"deployer\": {\"scriptSha\": $(jstr "${BOSSMAN_REPORT_DEPLOYER_SHA:-}"), \"repoSha\": $(jstr "$(file_sha256 "$REPO/scripts/host-deployer.sh")")}"
   # --- addresses and ports
   local addrs="" asep="" a n=0 ports="" psep="" k v
   while IFS= read -r a; do

@@ -86,7 +86,9 @@ host() { "$here/host-deployer.sh" "$@" >"$T/out" 2>&1 || { cat "$T/out"; fail "h
 # output is never printed (a suggested update would land in cron's mail).
 host_report() {
   [[ -f $here/host-report.sh ]] || fail "the reporter scripts/host-report.sh is missing"
-  env BOSSMAN_DEPLOYER="${BOSSMAN_DEPLOYER:-$D}" BOSSMAN_REPORT_LOG="$D/deployer.log" BOSSMAN_REPORT_STATE="$D/state" bash "$here/host-report.sh" >"$T/report.out" 2>&1
+  # BOS-990, BOS-2890: the deployer always hands over its own sha (BOSSMAN_REPORT_DEPLOYER_SHA, worked out from the
+  # path it runs by); this calls it the same way, with the sha of the deployer the test's ticks start.
+  env BOSSMAN_REPORT_DEPLOYER_SHA="$(sha256sum "$here/host-deployer.sh" | cut -d' ' -f1)" BOSSMAN_DEPLOYER="${BOSSMAN_DEPLOYER:-$D}" BOSSMAN_REPORT_LOG="$D/deployer.log" BOSSMAN_REPORT_STATE="$D/state" bash "$here/host-report.sh" >"$T/report.out" 2>&1
 }
 # A copy of the reporter whose PATH starts with a fake docker, the same way fdscript rewrites the deployer's.
 fdfacts() { # dir: writes <dir>/host-report.sh
@@ -115,7 +117,7 @@ has "$D/outbox/available.json" '"bluegreen": false, "liveColour": ""'
 hasnt "$D/outbox/available.json" '"soakSeconds"' # a single server has no standby window to report
 has "$D/outbox/available.json" 'change apps/server/a'
 [[ ! -e $D/outbox/status.json ]] || fail "status written with no request"
-# The tick writes the report through scripts/host-report.sh (BOS-2890); here it is run the same way.
+# The tick writes the report through scripts/host-report.sh (BOS-2890).
 host_report
 # 1a. Host facts (BOS-427): the machine's name, and the ownership of the folders it knows, read with stat only.
 has "$D/outbox/host.json" '{"version": 1, "name":'
@@ -124,10 +126,11 @@ has "$D/outbox/host.json" "\"path\": \"$(cd "$D" && pwd)\""
 has "$D/outbox/host.json" '"mode": "'
 hasnt "$D/outbox/host.json" '"login"' # the reporter doesn't guess the owner's account
 [[ $(stat -c %a "$D/outbox/host.json") == 644 ]] || fail "host.json is not mode 644"
-# BOS-990: the host reports the sha256 of the script file it runs from (BOS-2890: the reporter now, not the
-# deployer), and of the deployer copy in the checkout (empty when the checkout has none).
-has "$D/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$here/host-report.sh" | cut -d' ' -f1)\", \"repoSha\": \""
+# BOS-990, BOS-2890: scriptSha must be the DEPLOYER's sha (the script root runs, started here from the checkout's copy),
+# never the reporter's own, or the server can never see the host as current.
+has "$D/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$here/host-deployer.sh" | cut -d' ' -f1)\", \"repoSha\": \""
 [[ $(node -e 'const h=require(process.argv[1]);process.stdout.write(/^([0-9a-f]{64})?$/.test(h.deployer.repoSha)?"ok":"bad")' "$D/outbox/host.json") == ok ]] || fail "deployer.repoSha is malformed: $(cat "$D/outbox/host.json")"
+[[ $(node -e 'const h=require(process.argv[1]);process.stdout.write(h.deployer.scriptSha)' "$D/outbox/host.json") == "$(sha256sum "$here/host-deployer.sh" | cut -d' ' -f1)" ]] || fail "deployer.scriptSha must be the running deployer's sha, got: $(node -e 'const h=require(process.argv[1]);process.stdout.write(String(h.deployer.scriptSha))' "$D/outbox/host.json")"
 node -e 'const h=require(process.argv[1]);if(!Array.isArray(h.ownership)||!h.ownership.length)process.exit(1);for(const o of h.ownership)if(!/^\/[^"]*$/.test(o.path)||!/^[0-7]{3,4}$/.test(o.mode)||!o.owner||!o.group)process.exit(2)' "$D/outbox/host.json" || fail "host.json ownership is malformed: $(cat "$D/outbox/host.json")"
 # 1a2. Roles (BOS-541): each known folder says what it is for. The deployer folder is "deployer"; the install
 # folder is "install", and the backups folder is "backups" (here a separate folder; the default layout, below,
@@ -188,8 +191,9 @@ rm -f "$T/src/.env"
 host_report
 has "$D/outbox/host.json" '"netguardEnv": {"envFound": false, "lines": []}'
 hasnt "$D/outbox/host.json" '"env": {'
-# The repo probe is cached for an hour: a second run does not repeat it.
-cp "$D/state/repo-probe" "$T/probe1"; sleep 1.1; host; cmp -s "$D/state/repo-probe" "$T/probe1" || fail "repo probe was repeated within the hour"
+# The repo probe is cached for an hour: a second run does not repeat it. The cached file must be the same after a
+# tick, whatever else that tick wrote.
+cp "$D/state/repo-probe" "$T/probe1"; host; cmp -s "$D/state/repo-probe" "$T/probe1" || fail "repo probe was repeated within the hour"
 # BOS-986: a probe that fails reports one short, secret-free line saying why, and it is cached with the result.
 # The error is what git printed, never a URL, an address with a user, or a long key.
 rm -f "$D/state/repo-probe"
@@ -298,7 +302,6 @@ done
 fdscript() { sed "s#^export PATH=.*#export PATH=$T/fd:\$PATH#" "$here/host-deployer.sh" >"$T/fd/hd.sh"; chmod +x "$T/fd/hd.sh"; }
 fdfacts "$T/fd"
 fdscript
-"$T/fd/host-report.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-deployer (fact-only fake) exited non-zero"; }
 "$T/fd/host-report.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report (fact-only fake) exited non-zero"; }
 node -e '
 const c=require(process.argv[1]).checks.container_status;
@@ -459,6 +462,30 @@ cp "$here/host-report.sh" "$T/default-install/src/scripts/"
 mv "$D_default" "$T/default-install/deployer"
 env -u BOSSMAN_DEPLOYER BOSSMAN_BACKUP_DIR="" bash "$T/default-install/src/scripts/host-report.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report exited non-zero (default layout)"; }
 node -e 'const h=require(process.argv[1]);const p=process.argv[2];const r=h.ownership.find(o=>o.path===p);if(!r)process.exit(1);const want=["backups","install"];const got=r.roles||[];if(got.join(",")!==want.join(",")){console.error("roles: "+got.join(","));process.exit(2)}' "$T/default-install/deployer/outbox/host.json" "$(cd "$T/default-install" && pwd)" || fail "default install folder roles: $(cat "$T/default-install/deployer/outbox/host.json")"
+
+# 1d. BOS-2890 review: the reporter runs as the checkout's owner, never as root. Run as root here (when this test is)
+# a checkout owned by another user and a deployer owned by root: the reporter runs as that user, from root's private
+# copy of it, and leaves no root-owned report. The copy, its guard and the folder are root-made and readable only by
+# that user; only the report itself and the probe cache are theirs, and the state folder's mode is put back.
+if [[ $(id -u) == 0 ]]; then
+  RO="$T/root-install"; mkdir -p "$RO/src/scripts" "$RO/deployer/inbox" "$RO/deployer/outbox" "$RO/deployer/state"
+  cp "$here/host-report.sh" "$here/host-deployer.sh" "$RO/src/scripts/"
+  printf '#!/usr/bin/env bash\n' >"$RO/src/scripts/deploy.sh"
+  chown -R nobody "$RO/src" "$RO/deployer/outbox" # the checkout and the report folder are nobody's; the deployer is root's
+  chmod 755 "$RO/deployer" "$RO/deployer/state"
+  state_mode="$(stat -c %a "$RO/deployer/state")"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root, --report failed (BOS-2890)"; }
+  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 65534 ]] || fail "the report was written by root, not the checkout's owner (BOS-2890)"
+  [[ $(stat -c %a "$RO/deployer/outbox/host.json") == 644 ]] || fail "the report is not mode 644 when written as the owner"
+  has "$RO/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$RO/src/scripts/host-deployer.sh" | cut -d' ' -f1)\", \"repoSha\": \"$(sha256sum "$RO/src/scripts/host-deployer.sh" | cut -d' ' -f1)\"}"
+  # The copy and its guard are the owner's to run, and no one else's to read: a login could not use root's copy.
+  for f in host-report.sh host-report-run.sh; do
+    [[ $(stat -c %u "$RO/deployer/state/report/$f") == 65534 ]] || fail "the reporter's $f is not the owner's"
+    [[ $(stat -c %a "$RO/deployer/state/report/$f") =~ ^[0-7][0-7]0$ ]] || fail "another user could read the reporter's $f"
+  done
+  [[ $(stat -c %u "$RO/deployer/state/report/host-report.sh") == 65534 && $(stat -c %a "$RO/deployer/state/report") == 700 ]] || fail "the reporter's folder is not the owner's private (700) one"
+  [[ $(stat -c %a "$RO/deployer/state") == "$state_mode" ]] || fail "the state folder's mode was not put back after the report"
+fi
 
 # 2. A good server request runs the fixed action, writes status and history, and stays quiet on success.
 req server "$c1" 11111111-1111-1111-1111-111111111111

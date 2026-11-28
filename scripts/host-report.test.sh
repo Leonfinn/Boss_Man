@@ -11,8 +11,12 @@ has() { grep -qF -- "$2" "$1" || fail "$1 lacks: $2 (has: $(cat "$1" 2>/dev/null
 hasnt() { grep -qF -- "$2" "$1" >"$T/got" || true; [[ ! -s $T/got ]] || fail "$1 should not have: $2 (has: $(cat "$T/got"))"; }
 
 # 1. The facts block is ONE piece: the reporter's copy is the deployer's, word for word, and the tool that keeps it
-# so does what it says.
+# so does what it says. Run it twice: a sync that nests a copy inside itself shows up here.
 node "$here/sync-host-report-facts.mjs" --check >"$T/check" 2>&1 || { cat "$T/check"; fail "host-report.sh and host-deployer.sh hold different facts blocks"; }
+# A sync that nests a copy inside itself is what once went wrong: two runs must give the same text. Checked on a copy,
+# so this test never writes to the file it is checking.
+cp "$here/host-report.sh" "$T/report.same"
+node -e 'import(process.argv[1]).then(m=>{const fs=require("fs");const f=process.argv[2];const s=fs.readFileSync(f,"utf8");const b=m.factsBlock(fs.readFileSync(process.argv[3],"utf8"),"d");fs.writeFileSync(f,m.withBlock(s,b));if(fs.readFileSync(f,"utf8")!==s)process.exit(1)})' "$here/sync-host-report-facts.mjs" "$T/report.same" "$here/host-deployer.sh" || fail "a second sync changed host-report.sh (it keeps its place line and writes nothing on a second run)"
 (cd "$here/.." && node --test scripts/sync-host-report-facts.test.mjs) >"$T/check" 2>&1 || { cat "$T/check"; fail "the facts-block tool failed its own tests"; }
 
 # 2. Both files parse, and the reporter needs no root and no docker to be written at all.
@@ -40,8 +44,10 @@ out="$(cd "$I/src" && bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail 
 has "$I/deployer/outbox/host.json" '{"version": 1, "name":'
 has "$I/deployer/outbox/host.json" "\"path\": \"$(cd "$I/deployer" && pwd)\""
 [[ $(stat -c %a "$I/deployer/outbox/host.json") == 644 ]] || fail "the report is not mode 644"
-# It says which script it runs from: the reporter's own sha, and the deployer copy's (the code that runs as root).
-has "$I/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$I/src/scripts/host-report.sh" | cut -d' ' -f1)\", \"repoSha\": \"$(sha256sum "$I/src/scripts/host-deployer.sh" | cut -d' ' -f1)\"}"
+# BOS-990, BOS-2890: scriptSha is the DEPLOYER's sha, never the reporter's (the server compares it with the checkout's
+# deployer copy to say whether this host runs the live deployer). By hand that is the checkout's copy; the deployer
+# hands its own over as BOSSMAN_REPORT_DEPLOYER_SHA, which wins even when it differs from the checkout's.
+has "$I/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$I/src/scripts/host-deployer.sh" | cut -d' ' -f1)\", \"repoSha\": \"$(sha256sum "$I/src/scripts/host-deployer.sh" | cut -d' ' -f1)\"}"
 # A failed read of origin is reported as "failed", with a short reason that keeps the token-shaped values off.
 has "$I/deployer/outbox/host.json" '"probe": "failed"'
 hasnt "$I/deployer/outbox/host.json" '"embeddedCredentials": true'
@@ -65,6 +71,14 @@ sleep 1.1 # writtenAt is to the second: the next runs must differ in it for the 
 [[ -z $(find "$I/deployer/outbox" -name 'host.json.tmp*') ]] || fail "a temp file was left beside host.json"
 (cd "$I/src" && bash scripts/host-report.sh) || fail "the third run failed"
 before2="$(cat "$I/deployer/outbox/host.json")" # the latest report: --self-check must leave exactly this
+
+# BOS-990, BOS-2890: the deployer hands over its OWN sha as deployer.scriptSha (the file that runs), which wins over
+# the checkout's copy; never the reporter's own sha. Its own copy (a separate folder, not the checkout) stands in.
+SH="$T/sha-hand"; mkdir -p "$SH/src/scripts" "$SH/deployer/outbox" "$SH/deployer/state"
+cp "$here/host-report.sh" "$SH/deployer/host-report.sh"
+BOSSMAN_DEPLOYER="$SH/deployer" BOSSMAN_REPORT_OUTBOX="$SH/deployer/outbox" BOSSMAN_REPORT_STATE="$SH/deployer/state" \
+  BOSSMAN_REPORT_DEPLOYER_SHA="$(sha256sum "$SH/deployer/host-report.sh" | cut -d' ' -f1)" bash "$SH/deployer/host-report.sh" || fail "host-report failed when handed a deployer sha"
+has "$SH/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$SH/deployer/host-report.sh" | cut -d' ' -f1)\""
 
 # 6. The deployer hands the report to this script, from the checkout it deploys, and never runs it as a deploy: see
 # scripts/host-deployer.test.sh for the tick itself. Here: the deployer knows the reporter by path and no longer

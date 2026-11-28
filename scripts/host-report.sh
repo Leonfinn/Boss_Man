@@ -3,7 +3,7 @@
 # host really looks like (its name, how its folders are owned, the repo's access, the add-ons, the containers, memory).
 # It used to be written by scripts/host-deployer.sh itself, which runs as root, so every fix to this report changed a
 # script that runs as root and made about three updates in four say "this changes scripts that run as administrator".
-# Now the report is an ordinary script: it runs without root and is deployed and updated like any other app file.
+# Now the report is an ordinary script: it never runs as root and is deployed and updated like any other app file.
 #
 #   host-report.sh            write outbox/host.json once
 #   host-report.sh --dry-run  say what would be written; change nothing
@@ -11,9 +11,13 @@
 # Settings, in this order: the environment, then the deployer folder's host.conf (BOSSMAN_DEPLOYER), then the
 # checkout's .env (REPO, BOSSMAN_BACKUP_DIR, BOSSMAN_DATA). Those are the same files the deployer reads, so the
 # report reads the same folders a deploy uses. Nothing here reads a key, token or the contents of .env.
-# Called by the deployer every tick, which passes BOSSMAN_DEPLOYER, BOSSMAN_REPORT_LOG (its log, where one warning
-# line goes) and BOSSMAN_REPORT_STATE (its state folder, for the repo probe's hour-long cache). Run it by hand with:
+# Called by the deployer every tick, which runs it as the checkout's owner (never as root) with a short environment:
+# BOSSMAN_DEPLOYER, BOSSMAN_REPORT_LOG (its log, where one warning line goes), BOSSMAN_REPORT_STATE (its state folder,
+# for the repo probe's hour-long cache), BOSSMAN_REPORT_OUTBOX and BOSSMAN_REPORT_DEPLOYER_SHA (the sha of the deployer
+# copy that runs, which this reports as deployer.scriptSha). Run it by hand with:
 #   bash scripts/host-report.sh
+# By hand the sha is the checkout's host-deployer.sh when the user can read it (what that host would run), and the
+# reporter's own file when not; empty only when neither can be read, which the server reads as "unknown", not "behind".
 # A failure writes nothing and exits non-zero (the deployer logs it and goes on; a deploy is never held by it).
 set -euo pipefail
 
@@ -36,10 +40,16 @@ OUTBOX="${BOSSMAN_REPORT_OUTBOX:-$D/outbox}"
 LOG="${BOSSMAN_REPORT_LOG:-$OUTBOX/host-report.log}"
 CONF="$D/host.conf"
 if [[ -e $CONF ]]; then
-  # Only a plain file this script's own user can read: the same rule the deployer applies to it.
-  [[ ! -L $CONF && -r $CONF ]] || { echo "host-report: $CONF is not a plain file this user can read." >&2; exit 1; }
-  # shellcheck disable=SC1090
-  source "$CONF"
+  # Only a plain file this script's own user can read: the same rule the deployer applies to it. BOS-2890: by hand (no
+  # BOSSMAN_REPORT_STATE) a file this user cannot read is passed over, not an error: its settings are the deployer's,
+  # and running the report as yourself is not the case they were made for. The deployer always names
+  # BOSSMAN_REPORT_STATE, so its own run still stops on a bad host.conf, exactly as before.
+  if [[ ! -L $CONF && -r $CONF ]]; then
+    # shellcheck disable=SC1090
+    source "$CONF"
+  elif [[ -n ${BOSSMAN_REPORT_STATE:-} ]]; then
+    echo "host-report: $CONF is not a plain file this user can read." >&2; exit 1
+  fi
 fi
 if [[ -f "$REPO/.env" ]]; then
   # The keys this report is allowed to take from .env (never the rest: no secret is ever read here).
@@ -53,6 +63,15 @@ fi
 REPO="${REPO:-$_here/..}" REPO="$(cd "$REPO" 2>/dev/null && pwd)" || { echo "host-report: no checkout at $REPO." >&2; exit 1; }
 mkdir -p "$STATE" 2>/dev/null || true
 REPORT_NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# BOS-990, BOS-2890: the deployer's sha goes in the facts, handed over by the deployer (the copy root runs, which may
+# differ from the checkout's); this only stands in when it is run by hand, so there is a real value to compare.
+[[ -n ${BOSSMAN_REPORT_DEPLOYER_SHA:-} ]] || BOSSMAN_REPORT_DEPLOYER_SHA="$(sha256sum "$REPO/scripts/host-deployer.sh" 2>/dev/null | cut -d' ' -f1)" || BOSSMAN_REPORT_DEPLOYER_SHA=""
+[[ $BOSSMAN_REPORT_DEPLOYER_SHA =~ ^[0-9a-f]{64}$ ]] || BOSSMAN_REPORT_DEPLOYER_SHA="$(sha256sum "${BASH_SOURCE[0]}" 2>/dev/null | cut -d' ' -f1)" || BOSSMAN_REPORT_DEPLOYER_SHA=""
+[[ $BOSSMAN_REPORT_DEPLOYER_SHA =~ ^[0-9a-f]{64}$ ]] || BOSSMAN_REPORT_DEPLOYER_SHA=""
+export BOSSMAN_REPORT_DEPLOYER_SHA
+# The report's own temporary files are made with this umask, so a run as another user still gives the moved host.json
+# a readable mode (the chmod below sets 644), and never one only its writer could read.
+umask 022
 
 g() { (umask 022; git -C "$REPO" "$@"); }
 jstr() {
@@ -83,8 +102,10 @@ live_colour() {
 }
 
 # ---------------------------------------------------------------------------------------------------
-# The facts (BOS-427, BOS-541, BOS-419). Copied word for word from scripts/host-deployer.sh by
-# scripts/sync-host-report-facts.mjs; a test fails when the two copies differ (BOS-2890).
+# The facts (BOS-427, BOS-541, BOS-419). The block from the BOS-419 note to its DEPLOYER_FACTS_END line is copied
+# word for word from scripts/host-deployer.sh by scripts/sync-host-report-facts.mjs; a test fails when the two copies
+# differ (BOS-2890). Everything after it, down to the "ownership" section, is this file's own.
+# POS_LINE (a line the sync replaces with the deployer's block).
 # BOS-419 (DR-008, DR-023, DR-024): more allowlisted host facts, as a JSON fragment that starts with ", " so it can be
 # appended to host.json. host_extra_facts (and the DEPLOYER_FACTS_END line after it) is kept in ONE piece by
 # scripts/host-report.sh, which is this text from here to there (a test keeps the two files equal): the report reads
@@ -211,7 +232,10 @@ host_extra_facts() {
   [[ $envfile =~ ^/[A-Za-z0-9_./-]{1,300}$ ]] && out+="$sep\"env\": {\"file\": $(jstr "$envfile")}"
   # --- BOS-990: the fingerprint (sha256) of the script this deployer is running from, and of the copy in the checkout
   # (the version that is live). The server compares them: different means the host's copy needs the owner's copy step.
-  out+="$sep\"deployer\": {\"scriptSha\": $(jstr "$(file_sha256 "${BASH_SOURCE[0]:-$0}")"), \"repoSha\": $(jstr "$(file_sha256 "$REPO/scripts/host-deployer.sh")")}"
+  # BOS-2890: scriptSha is the DEPLOYER's sha, handed over by it as BOSSMAN_REPORT_DEPLOYER_SHA (this block runs as
+  # the reporter now, so it is never the reporter's own sha). Run by hand with no deployer, there is nothing to
+  # compare with: empty, which the server reads as "unknown", not as "behind".
+  out+="$sep\"deployer\": {\"scriptSha\": $(jstr "${BOSSMAN_REPORT_DEPLOYER_SHA:-}"), \"repoSha\": $(jstr "$(file_sha256 "$REPO/scripts/host-deployer.sh")")}"
   # --- addresses and ports
   local addrs="" asep="" a n=0 ports="" psep="" k v
   while IFS= read -r a; do
@@ -485,18 +509,13 @@ host_extra_facts() {
   printf '%s' "$out"
 }
 # DEPLOYER_FACTS_END (BOS-2890): everything from the BOS-419 note to here is copied into scripts/host-report.sh word
-# for word by scripts/sync-host-report-facts.mjs; a test fails when the two copies differ.
-# ---------------------------------------------------------------------------------------------------
-
 # The machine's own name and, for the folders it knows, their owner, group, mode and role, read with `stat` only
 # (never their contents). The role is what the folder IS on this host, not what its name looks like: the install
 # folder holds the database backups by default, so it carries the "backups" role too. Every folder is optional: one
 # that isn't there is skipped, and a stat that fails is skipped too, so a host on another layout still gets a
 # record. The file is written mode 644 (no secrets in it) and only replaced when it changed (BOS-427, BOS-541).
 ownership_facts() { # sets OWNERSHIP_ROWS
-  OWNERSHIP_ROWS="" sep="" # (BOS-2890: p, d, o, g, m and r follow in a `local` below: they were plain assignments here,
-  # which ran `p`, `d` and the rest as commands when this was a function of the deployer; the reporter writes nothing
-  # in their place, so each must be local.)
+  OWNERSHIP_ROWS="" sep=""
   local p d o g m r
   # The install folder (the deployer's parent), the deployer folder, backups, data and the checkout's secrets.
   # One folder can have more than one role (the install folder holds the backups by default), so paths repeat.

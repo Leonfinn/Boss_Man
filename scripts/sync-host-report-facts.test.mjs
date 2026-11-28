@@ -3,7 +3,7 @@
 // refuses a file whose markers are missing rather than copying something wrong.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { factsBlock } from "./sync-host-report-facts.mjs";
+import { factsBlock, withBlock } from "./sync-host-report-facts.mjs";
 
 const sample = "# a note\n# BOS-419 (DR-008, DR-023, DR-024): more allowlisted host facts, as a JSON fragment\nf() { echo hi; }\n# DEPLOYER_FACTS_END (BOS-2890): copied to the reporter\n# after\n";
 
@@ -24,3 +24,21 @@ test("a file with no start note, no end line, or the end before the start is ref
   assert.throws(() => factsBlock("# BOS-419 (DR-008, DR-023, DR-024): more allowlisted host facts\nf() {\n", "no-end.sh"), /no-end\.sh/);
   assert.throws(() => factsBlock("# DEPLOYER_FACTS_END x\n# BOS-419 (DR-008, DR-023, DR-024): more allowlisted host facts\n", "backwards.sh"), /backwards\.sh/);
 });
+
+const template = "# top\n# POS_LINE (a line the sync replaces with the deployer's block).\n# machine note\nmain\n";
+
+test("the reporter gets the block right after its POS_LINE line, which stays as the place a later sync fills", () => {
+  assert.equal(withBlock(template, "# BOS-419 (DR-008, DR-023, DR-024): x\nf\nthe end"), "# top\n# POS_LINE (a line the sync replaces with the deployer's block).\n# BOS-419 (DR-008, DR-023, DR-024): x\nf\nthe end\n# machine note\nmain\n");
+});
+
+test("running it again on its own output changes nothing: no copy is ever nested inside another", () => {
+  // The reporter's own text starts at its "The machine's own name and, for the folders ..." note; the sync stops there.
+  const rep = `# top\n# POS_LINE (x).\n# The machine's own name and, for the folders is where the reporter's own text starts.\nmain\n`;
+  const once = withBlock(rep, factsBlock(sample, "d"));
+  assert.equal(withBlock(once, factsBlock(sample, "d")), once);
+});
+
+test("a reporter with no POS_LINE line is refused, never guessed at", () => {
+  assert.throws(() => withBlock("# top\nmain\n", "x"), /POS_LINE/);
+});
+
