@@ -37,6 +37,12 @@ function fakeDocker(exitCode = 0) {
     async hostInfo() {
       return { dockerVersion: "27.0.1", osType: "linux" };
     },
+    async unusedVolumes() {
+      return [];
+    },
+    async removeVolume() {
+      return true;
+    },
     async createVolume(name, labels) {
       calls.push(`volume ${name} ${JSON.stringify(labels)}`);
     },
