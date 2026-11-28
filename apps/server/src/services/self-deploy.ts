@@ -904,7 +904,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     else if (hostDeployerChanged) risks.push("It changes host-deployer.sh, the script that runs deploys on your server. The hand steps include copying it into place.");
     // The host says why approve is not in effect yet (the schedule does not run the run wrapper): the one step that turns it on.
     if (!rootRun.length && target === "server" && a?.rootScripts === "hand" && a.rootReason && (a.rootPaths?.length ?? 0) > 0) {
-      risks.push(`Scripts that run as administrator on your server go in by hand on this host for now, because ${a.rootReason}. After this update, change the server's every-minute schedule to run deployer-run.sh in the deployer folder (docs/09-self-deploy.md, "The way back"); from then on they go in with Deploy.`);
+      risks.push(`Scripts that run as administrator on your server go in by hand on this host for now, because ${a.rootReason}. The one step that turns this on, once: change the command of the server's every-minute deployer job to {{host.paths.deployer}}/deployer-run.sh. On TrueNAS: System > Advanced > Cron Jobs, open the Boss Man deployer job, change Command, Save (not yet confirmed on TrueNAS). Servers set up by Boss Man's own setup script switch it by themselves during this update. From then on they go in with Deploy.`);
     }
     // BOS-2887: the runner update rebuilds the launcher too (scripts/update-runner.sh, BOS-335), and launcher code is
     // runner code (RUNNER_PATHS), so the combined answer below covers it: the hand step is never the only way.

@@ -386,7 +386,11 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const [d] = await c.open();
     const ctxd = d!.context as { infra?: boolean; update?: { risks: string[] } };
     expect(ctxd.infra).toBe(true);
-    expect(ctxd.update!.risks.join(" ")).toContain("change the server's every-minute schedule to run deployer-run.sh");
+    const risks = ctxd.update!.risks.join(" ");
+    expect(risks).toContain("change the command of the server's every-minute deployer job to {{host.paths.deployer}}/deployer-run.sh");
+    expect(risks).toContain("System > Advanced > Cron Jobs");
+    expect(risks).toContain("not yet confirmed on TrueNAS");
+    expect(risks).not.toContain("docs/09");
     expect(ctxd.update!.risks.join(" ")).toContain("no way back");
   });
 

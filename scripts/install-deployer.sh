@@ -153,7 +153,7 @@ if [[ -x $WDEST ]]; then
   if ((unit_changed)) && ! ((DRY)); then "$SYSTEMCTL" daemon-reload || echo "install-deployer: systemctl daemon-reload failed; run it by hand." >&2; fi
   if ((SCHED_CHANGED)); then did=1; fi
   if ! grep -qsF -- "$WDEST" "$ETC/systemd/system/boss-man-deployer.service" "$ETC/cron.d/boss-man-deployer"; then
-    echo "install-deployer: no schedule written by setup-host-deployer.sh points at $WDEST. If the schedule is a TrueNAS cron job or your own, change its command to $WDEST (docs/09-self-deploy.md, The way back). Until then deployer script changes still go by hand."
+    echo "install-deployer: no schedule written by setup-host-deployer.sh points at $WDEST. If the schedule is a TrueNAS cron job or your own, change its command to $WDEST (on TrueNAS: System > Advanced > Cron Jobs, edit the deployer job, Command; not yet confirmed on TrueNAS). Until then deployer script changes still go by hand."
   fi
 fi
 ((did)) || true
