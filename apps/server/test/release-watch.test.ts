@@ -198,6 +198,28 @@ describe("install through the updater", () => {
     expect(t.calls.find((c) => c.url.includes("/releases/download/"))!.url).toBe("https://github.com/example-org/boss-man/releases/download/v0.1.0-beta.3/release.json");
   });
 
+  it("BOS-2935: the saved runner add-ons choice rides on each install, read fresh; cleared, the request is the plain two keys", async () => {
+    const t = await linkedSetup();
+    await t.svc.check();
+    await t.svc.setRunnerAddons(["agent-browser", "webkit"]);
+    expect(await t.svc.runnerAddonsChoice()).toMatchObject({ enabled: true, imageInstall: true, saved: ["agent-browser", "webkit"] });
+    await t.svc.install("0.1.0-beta.3");
+    expect(t.calls.filter((c) => c.url.endsWith("/move")).at(-1)!.body).toEqual({ version: "0.1.0-beta.3", serverDigest: SERVER_DIGEST, runnerAddons: true });
+    await t.svc.setRunnerAddons([]);
+    await t.svc.install("0.1.0-beta.3");
+    expect(Object.keys(t.calls.filter((c) => c.url.endsWith("/move")).at(-1)!.body as object).sort()).toEqual(["serverDigest", "version"]);
+  });
+
+  it("BOS-2935: an updater that refuses the add-ons field (older than this release) still gets the install, without it", async () => {
+    const t = await linkedSetup(LINKED, { moveStatus: 400 });
+    await t.svc.check();
+    await t.svc.setRunnerAddons(["webkit"]);
+    await expect(t.svc.install("0.1.0-beta.3")).rejects.toMatchObject({ status: 502 });
+    const moves = t.calls.filter((c) => c.url.endsWith("/move"));
+    expect(moves).toHaveLength(2);
+    expect(Object.keys(moves[1]!.body as object).sort()).toEqual(["serverDigest", "version"]);
+  });
+
   it("refuses a version that is not the one on offer, and does not call the updater", async () => {
     const t = await linkedSetup();
     await t.svc.check();

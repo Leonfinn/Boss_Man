@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { DEPLOY_UNCHANGED_REASON, selfDeployService } from "../src/services/self-deploy.js";
@@ -2806,6 +2806,52 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
     expect(await handLeft(c)).toHaveLength(1);
   });
 
+  // 28 Nov (48bc09aa): the card's step 1 pins the source checkout, and the host's `deployed` is that checkout's HEAD. The
+  // card closed then, mid-way, while the server (blue, started 10:36) still ran the old build. What runs is the build.
+  describe("the checkout pinned ahead of the running server (28 Nov)", () => {
+    let before: string | undefined;
+    beforeEach(() => (before = process.env.BOSSMAN_COMMIT));
+    afterEach(() => {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    });
+    const serverCards = async (c: Awaited<ReturnType<typeof setup>>) => (await c.open()).filter((d) => (d.context as { target?: string }).target === "server");
+
+    it("an approved hand to-do stays open until the server itself runs the commit, then hands over what is left", async () => {
+      const { c, card } = await handCard();
+      await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      // Step 1 done: the checkout is at B. The server still runs its A build (rebuild-live.sh not run yet).
+      process.env.BOSSMAN_COMMIT = A;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("open");
+      expect(await handLeft(c)).toHaveLength(0);
+      expect(await serverCards(c)).toHaveLength(0);
+      // rebuild-live.sh finished: the process in charge is the B build. Now the to-do closes and the rest moves on.
+      process.env.BOSSMAN_COMMIT = B;
+      await c.available({ ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      const closed = await byId(c, todo!.id);
+      expect(closed.status).toBe("answered");
+      expect(notice(closed)!.text).toContain("still to do: copy the deployer script into the deployer folder; and rebuild the runners");
+      const [left] = await handLeft(c);
+      expect(left!.question).toContain("Finish the by-hand update: the server already runs bbbbbbbb");
+    });
+
+    it("a hand card not yet approved is not withdrawn as live, and no newer card replaces it, while the server runs the old build", async () => {
+      const { c, card } = await handCard();
+      process.env.BOSSMAN_COMMIT = A;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, card.id)).status).toBe("open");
+      // main moves on while the owner is part-way: still the one card, not a new one counted from the checkout.
+      await deployer(c, OLD, { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
+      await c.selfDeploy.sync();
+      expect((await serverCards(c)).map((d) => d.id)).toEqual([card.id]);
+    });
+  });
+
   it("drops each step the host confirms and closes once none is left, saying what was confirmed", async () => {
     const { c, co, card } = await handCard();
     await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
@@ -3523,5 +3569,62 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await hostTicks(c, "2026-11-10T17:40:00Z");
     await c.selfDeploy.sync();
     await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+  });
+});
+
+// BOS-2901: a hand update whose first commits need no hands gets a phone Deploy card for those, and a hand card for the rest.
+describe("phone card before a hand card (BOS-2901)", () => {
+  const D = "d".repeat(40);
+  const E = "e".repeat(40);
+  it("raises a phone card for phoneTip with the urgent heading, and a hand card after it, side by side", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [fix] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Sweep fix", number: 2871, fixesLive: "the sweep stops" }).returning();
+    const [later] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Compose change", number: 2803 }).returning();
+    // Newest first: the tip C (a hand change), then phoneTip B (the fix), then an older safe commit D.
+    const commits = [{ sha: C, subject: `Merge "Compose change" (${later!.id})` }, { sha: B, subject: `Merge "Sweep fix" (${fix!.id})` }, { sha: D, subject: "Tidy" }];
+    await c.available({ tip: C, commits, paths: ["docker-compose.images.yml", "apps/server/src/x.ts"], infraPaths: ["docker-compose.images.yml"], phoneTip: B, phonePaths: ["apps/server/src/x.ts"], phoneRunnerChanged: false });
+    await c.selfDeploy.sync();
+    const cards = await c.open();
+    expect(cards).toHaveLength(2);
+    const phone = cards.find((d) => (d.context as { commit: string }).commit === B)!;
+    const hand = cards.find((d) => (d.context as { commit: string }).commit === C)!;
+    const pc = phone.context as { infra?: boolean; urgent?: { heading: string }; update: { total: number; files: number; changes: Array<{ ref: string }> } };
+    expect(pc.infra).toBeUndefined();
+    expect(phone.options).toContain("Deploy");
+    expect(pc.urgent?.heading).toContain("BOS-2871");
+    expect(pc.update.total).toBe(2);
+    expect(pc.update.files).toBe(1);
+    expect(pc.update.changes.map((x) => x.ref)).toEqual(["BOS-2871"]);
+    const hc = hand.context as { infra?: boolean; afterPhone?: string; urgent?: unknown; update: { total: number } };
+    expect(hc.infra).toBe(true);
+    expect(hc.afterPhone).toBe(B);
+    expect(hc.urgent).toBeUndefined();
+    expect(hc.update.total).toBe(1);
+    expect(hand.question).toContain("after the phone update");
+    // A second pass changes nothing: both stay open.
+    await c.selfDeploy.sync();
+    expect((await c.open()).map((d) => d.id).sort()).toEqual([phone.id, hand.id].sort());
+    // Main moves on by another hand change: the phone card stays, the hand card is replaced by one for the new tip.
+    await c.available({ tip: E, commits: [{ sha: E, subject: "More compose" }, ...commits], paths: ["docker-compose.images.yml", "apps/server/src/x.ts"], infraPaths: ["docker-compose.images.yml"], phoneTip: B, phonePaths: ["apps/server/src/x.ts"] });
+    await c.selfDeploy.sync();
+    const after = await c.open();
+    expect(after.map((d) => (d.context as { commit: string }).commit).sort()).toEqual([B, E].sort());
+    expect(after.find((d) => (d.context as { commit: string }).commit === B)!.id).toBe(phone.id);
+  });
+
+  it("raises the one card as before without phoneTip, and ignores a phoneTip that is not listed, is the tip or is live", async () => {
+    const c = (ctx = await setup());
+    const base = { tip: C, commits: [{ sha: C, subject: "Compose" }, { sha: B, subject: "Safe" }], paths: ["docker-compose.images.yml"], infraPaths: ["docker-compose.images.yml"] };
+    for (const phoneTip of [undefined, D, C, A]) {
+      await c.available({ ...base, ...(phoneTip ? { phoneTip, phonePaths: [] } : {}) });
+      await c.selfDeploy.sync();
+      const cards = await c.open();
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.context).toMatchObject({ commit: C });
+      expect((cards[0]!.context as { afterPhone?: string }).afterPhone).toBeUndefined();
+    }
   });
 });

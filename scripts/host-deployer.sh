@@ -604,13 +604,35 @@ refresh_available() {
     if [[ $p =~ $RUNNER_PATHS ]]; then runner=true; fi
   done <"$paths"
   # Only what really sends the update to the hand path (BOS-2885): the same verdict as the refusal and pick_newest_checked.
-  local hreason=""
+  local hreason="" phone="" phonepaths="" pplist=""
   if [[ $tip != "$head" ]] && needs_hand "$head" "$tip"; then
     while IFS= read -r p; do
       [[ -n $p ]] || continue
       ilist+="${ilist:+, }$(jstr "$p")"
     done <<<"$HAND_FILES"
     [[ -z $HAND_REASON ]] || hreason=", \"handReason\": $(jstr "$HAND_REASON")"
+    # BOS-2901: the update needs hands, but the commits before the first hand change may not. Walk main's own history
+    # (first parents) from the tip back, newest first, and publish the newest one whose net change from what runs needs no
+    # hand: the server then offers a phone Deploy card for it and a hand card for the rest. The same needs_hand verdict as
+    # above (no second copy of the rule); the tip's own HAND_FILES/HAND_REASON are put back so they still publish.
+    local keep_files="$HAND_FILES" keep_reason="$HAND_REASON" c
+    while IFS= read -r c; do
+      [[ -n $c && $c != "$tip" ]] || continue
+      grep -q "^$c " "$commits" || continue # only commits the card lists
+      if needs_hand "$head" "$c"; then continue; fi
+      phone="$c"; break
+    done < <(g rev-list --first-parent "$tip" "^$head" 2>/dev/null || true)
+    HAND_FILES="$keep_files" HAND_REASON="$keep_reason"
+    if [[ -n $phone ]]; then
+      phonepaths="$(g diff --name-only "$head" "$phone" 2>/dev/null | while IFS= read -r p; do [[ -n $p ]] && printf '%s\n' "$p"; done || true)"
+      local pr=false
+      while IFS= read -r p; do
+        [[ -n $p ]] || continue
+        pplist+="${pplist:+, }$(jstr "$p")"
+        if [[ $p =~ $RUNNER_PATHS ]]; then pr=true; fi
+      done <<<"$phonepaths"
+      hreason+=", \"phoneTip\": $(jstr "$phone"), \"phonePaths\": [$pplist], \"phoneRunnerChanged\": $pr"
+    fi
   fi
   # What this install really looks like, so the owner's hand-apply steps never guess a folder (BOS-269).
   local srcdir deployerdir bg=false colour="" soak=""

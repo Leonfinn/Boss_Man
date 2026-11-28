@@ -130,7 +130,7 @@ export function doneMessage(project?: string, dbImage?: string): string {
     `  - master.key is in the Docker volume ${p}_config. Without it, the secrets Boss Man stores cannot be read again.`,
     `  - The database password is in the Docker volume ${p}_db-secret. Without it, the server cannot reach its database.`,
     "To copy both into one file (boss-man-keys.tgz) in the folder you are in, paste this:",
-    `  docker run --rm -v ${p}_config:/from/config:ro -v ${p}_db-secret:/from/db-secret:ro -v "$PWD":/to ${image} tar czf /to/boss-man-keys.tgz -C /from .`,
+    `  (umask 077; docker run --rm -v ${p}_config:/from/config:ro -v ${p}_db-secret:/from/db-secret:ro ${image} tar czf - -C /from . > boss-man-keys.tgz)`,
     "Then move boss-man-keys.tgz to another machine or an external disk, not just another folder here: a copy on this machine is lost with it.",
     "Keep it as private as a password manager export. More in docs/35-install-from-images.md, \"Back up two volumes\".",
   ].join("\n");

@@ -60,6 +60,20 @@ describe("runner add-on tick boxes", () => {
     expect(await screen.findByText(/Not on the runner yet: press Build and update runners/)).toBeTruthy();
   });
 
+  it("BOS-2935 image install: ticking one ticks all, the all-or-nothing note shows, the save says it applies at the next release", async () => {
+    const calls = stub({ enabled: true, imageInstall: true, saved: null, built: null }, null);
+    render(<Runner company={company} />);
+    expect(await screen.findByText(/All or nothing/)).toBeTruthy();
+    const browser = (await screen.findByRole("checkbox", { name: "Browser (agent-browser)" })) as HTMLInputElement;
+    // Not held back as "unknown": an image install has no hand-set .env to protect.
+    expect(browser.disabled).toBe(false);
+    fireEvent.click(browser);
+    await vi.waitFor(() => expect((screen.getByRole("checkbox", { name: "WebKit (Playwright)" }) as HTMLInputElement).checked).toBe(true));
+    fireEvent.click(await screen.findByRole("button", { name: "Save add-ons" }));
+    await vi.waitFor(() => expect(calls).toContainEqual({ method: "PUT", url: "/api/self-deploy/runner-addons", body: { ids: ["agent-browser", "webkit"] } }));
+    expect(await screen.findByText(/next release you install/)).toBeTruthy();
+  });
+
   it("holds the boxes and Save when the starting set is unknown (no record, runner offline)", async () => {
     stub({ enabled: true, saved: null, built: null }, null);
     render(<Runner company={company} />);

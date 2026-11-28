@@ -8,7 +8,7 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { companies, decisions } from "../src/db/schema.js";
-import { ENGAGED_MS, leftBehind, liveNotice, markOwnerOpened, newerNotice, NOTICE_MS, reachedOwner, recentClosedNotices, switchedBackNotice, systemClosedNotice } from "../src/services/closed-notice.js";
+import { CLOSED_KEEP_MS, ENGAGED_MS, leftBehind, liveNotice, markOwnerOpened, newerNotice, NOTICE_MS, reachedOwner, recentClosedNotices, switchedBackNotice, systemClosedNotice } from "../src/services/closed-notice.js";
 
 // BOS-739: an owner hand-apply card Boss Man closes by itself leaves a notice where it was.
 const A = "a".repeat(40);
@@ -109,14 +109,21 @@ describe("leaveClosedNotice and the opened beacon (BOS-739)", () => {
     expect((await c.row(todo.id)).context).toMatchObject({ closedNotice: { why: "live" } });
   });
 
-  it("lists only notices still showing, and skips an open or non-owner card", async () => {
+  it("lists cards closed in the last 30 days, newest first, and skips an older, open or non-owner card", async () => {
     const c = (ctx = await setup());
     const now = new Date();
+    const ago = (ms: number) => new Date(now.getTime() - ms);
     const live = await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Live", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: now, context: { type: "self_deploy", target: "server", commit: B, fromCommit: A, handSteps: ["a"], closedNotice: liveNotice({ commit: B, liveAt: now, steps: ["a"], now }) } as never }).returning();
-    await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Old", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: now, context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"], closedNotice: { ...liveNotice({ commit: C, liveAt: now, steps: ["a"], now }), until: new Date(now.getTime() - 1000).toISOString() } } as never }).returning();
+    // BOS-2783 (28 Nov): a by-hand update card closed 7 hours ago, past its 2-hour unfolded notice. The fold is
+    // "Closed in the last 30 days", so its steps must still be there to read; before the fix it was dropped.
+    const morning = await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Morning", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: ago(7 * 3_600_000), context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"], closedNotice: liveNotice({ commit: C, liveAt: ago(7 * 3_600_000), steps: ["a"], now: ago(7 * 3_600_000) }) } as never }).returning();
+    await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Last month", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: ago(CLOSED_KEEP_MS + 60_000), context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"], closedNotice: liveNotice({ commit: C, liveAt: now, steps: ["a"], now: ago(CLOSED_KEEP_MS + 60_000) }) } as never }).returning();
     await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Open", options: ["Done"], recommendedOption: "Done", context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"] } as never }).returning();
-    const shown = await recentClosedNotices(c.db);
-    expect(shown.map((r) => r.id)).toEqual([live![0]!.id]);
+    await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "ceo", question: "CEO's", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: now, context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"], closedNotice: liveNotice({ commit: C, liveAt: now, steps: ["a"], now }) } as never }).returning();
+    const shown = await recentClosedNotices(c.db, now);
+    expect(shown.map((r) => r.id)).toEqual([live![0]!.id, morning![0]!.id]);
+    // The unfolded "Left your list recently" lines still go by `until`: the morning card is past it.
+    expect(shown.map((r) => Date.parse(r.notice.until) > now.getTime())).toEqual([true, false]);
   });
 
   it("shows the notice and its steps to the owner's Decisions page", async () => {

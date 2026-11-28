@@ -2032,12 +2032,17 @@ function RolledTitle({ text }: { text: string }) {
   );
 }
 
-/** The one line a closed card shows while folded: what closed it, and where to follow it. */
-function closedLineFor(n: ClosedNoticeCard): string {
-  const head = n.question.split("\n")[0] ?? "";
-  if (n.notice.why === "newer" && n.notice.newer) return n.notice.newer.label;
-  if (n.notice.commit) return `Main has moved to ${shortSha(n.notice.commit)}`;
-  return head;
+/**
+ * The one line a closed card shows while folded: the card's own title (its first sentence) and the day it closed.
+ * BOS-2783: it used to show the newer card's label, or "Main has moved to" the live commit, so after a day of update
+ * cards every line read like a new one and the owner couldn't find the card whose steps they had been following.
+ * The tag and "covered by a newer card ›" beside it say why it closed; the notice inside says the rest.
+ */
+export function closedLineFor(n: Pick<ClosedNoticeCard, "question" | "notice">): string {
+  const head = (n.question.split("\n")[0] ?? "").trim();
+  const own = (/^.*?[.?!](?=\s|$)/.exec(head)?.[0] ?? head).replace(/\.$/, "");
+  const day = new Date(n.notice.at).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+  return `${own} (closed ${day})`;
 }
 
 /**
