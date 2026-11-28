@@ -141,13 +141,16 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       if (r.status !== 204 && r.status !== 304) fail(r, "Stopping the runner failed");
     },
     /**
-     * Stops (30 s for the runner to finish its journal write) and removes it. Volumes and binds stay.
+     * Stops (30 s for the runner to finish its journal write) and removes it. Named volumes and binds stay.
+     * Its anonymous volumes go with it (`v=1`, BOS-2926): the runner image declares VOLUME lines, so a container that
+     * doesn't mount all of them (the pack installer) gets a fresh anonymous volume per path, orphaned for good when
+     * the container is removed without `v=1`. `v=1` never touches a named volume or a bind.
      * Another removal finishing it ("already in progress") is not a failure: waits for it to be gone, then returns.
      */
     async remove(id: string): Promise<void> {
       const stop = await call("POST", `/containers/${encodeURIComponent(id)}/stop?t=30`);
       if (stop.status !== 204 && stop.status !== 304 && stop.status !== 404) fail(stop, "Stopping the runner failed");
-      const r = await call("DELETE", `/containers/${encodeURIComponent(id)}?force=1`);
+      const r = await call("DELETE", `/containers/${encodeURIComponent(id)}?force=1&v=1`);
       if (r.status === 204 || r.status === 404) return;
       // Another remove (a deploy, compose recreating the container) got there first: Docker answers
       // 409 "removal of container X is already in progress". That is not a failure; wait for the
