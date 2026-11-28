@@ -61,6 +61,16 @@ describe("docker remove", () => {
   });
 });
 
+describe("docker removeVolume", () => {
+  it("removes without force; a volume in use (409) is left and reported false", async () => {
+    const ok = fakeSocket({ deleteStatus: 204 });
+    expect(await dockerClient(ok.sock).removeVolume("v1")).toBe(true);
+    expect(ok.seen).toEqual(["DELETE /volumes/v1"]);
+    const busy = fakeSocket({ deleteStatus: 409, deleteMessage: "volume is in use" });
+    expect(await dockerClient(busy.sock).removeVolume("v1")).toBe(false);
+  });
+});
+
 /** A Docker socket that answers every call with one status and message, and records the calls and bodies. */
 function fixedSocket(status: number, message?: string) {
   const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-net-"));

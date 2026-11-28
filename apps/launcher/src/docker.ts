@@ -81,6 +81,19 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       const r = await call("POST", "/volumes/create", { Name: name, Labels: labels });
       if (r.status !== 201 && r.status !== 200) fail(r, "Creating the volume failed");
     },
+    /** Volumes no container uses (Docker's own "dangling" filter), with their labels (BOS-2926). */
+    async unusedVolumes(): Promise<{ Name: string; Labels: Record<string, string> | null }[]> {
+      const r = await call<{ Volumes: { Name: string; Labels: Record<string, string> | null }[] | null }>("GET", `/volumes?filters=${encodeURIComponent(JSON.stringify({ dangling: ["true"] }))}`);
+      if (r.status !== 200) fail(r, "Listing unused volumes failed");
+      return r.json?.Volumes ?? [];
+    },
+    /** Removes one volume. No force: Docker refuses one a container uses (409), which is the safe answer. Gone already is fine. */
+    async removeVolume(name: string): Promise<boolean> {
+      const r = await call("DELETE", `/volumes/${encodeURIComponent(name)}`);
+      if (r.status === 204 || r.status === 404) return true;
+      if (r.status === 409) return false;
+      return fail(r, "Removing the volume failed");
+    },
     /**
      * Waits for a container to stop and returns how it ended: its exit code, or null when it didn't stop
      * within `timeoutMs` (the caller then kills it). Used for the one-shot Claude pack installer (BOS-972).
