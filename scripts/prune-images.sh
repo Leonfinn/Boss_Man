@@ -7,6 +7,9 @@
 #   - every tagged image, so boss-man-runner:current and :previous (and the netguard pair), and the images of other stacks;
 #   - every image a container uses, running or stopped, so the colour the host deployer keeps as a standby keeps its image;
 #   - any untagged image younger than the keep age, so a build finished a moment ago is never touched.
+# Shared host: there is no label filter, so old untagged images that no container uses are removed whoever built them, other
+# stacks' included. They are unused leftovers, so nothing running is affected; set BOSSMAN_IMAGE_KEEP_HOURS=off to opt out.
+# Image installs (apps/updater) prune through the Docker API instead, after a finished swap (same rules, same 72 h).
 # Containers, volumes, networks and build cache are never touched (build cache has its own script, prune-build-cache.sh).
 #
 #   BOSSMAN_IMAGE_KEEP_HOURS   age to keep, in hours (default 72 = 3 days); 0 or "off" switches pruning off

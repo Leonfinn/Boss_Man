@@ -62,6 +62,10 @@ export class FakeDaemon {
   migrateExit = 0;
   guardExit = 0;
   imageDeletes: string[] = [];
+  /** Untagged images on the host (the prune endpoint removes those no container uses), what it removed, and the status it answers. */
+  danglingImages = new Set<string>();
+  pruned: string[] = [];
+  pruneStatus = 200;
   /** A colour started from a new image answers ready at this commit. */
   newBootsHealthy = true;
   /** Called with the container name when it starts. */
@@ -255,6 +259,14 @@ export class FakeDaemon {
     if (method === "GET" && path.startsWith("/images/")) {
       const ref = decodeURIComponent(path.slice("/images/".length, -"/json".length));
       return this.images.has(ref) ? j(200, { Id: "sha256:i", Architecture: "arm64", RepoDigests: [ref] }) : j(404, { message: "no such image" });
+    }
+    if (method === "POST" && path.startsWith("/images/prune")) {
+      if (this.pruneStatus !== 200) return j(this.pruneStatus, { message: "prune failed" });
+      const used = new Set([...this.containers.values()].map((c) => c.image));
+      const gone = [...this.danglingImages].filter((i) => !used.has(i));
+      for (const i of gone) this.danglingImages.delete(i);
+      this.pruned.push(...gone);
+      return j(200, { ImagesDeleted: gone.map((Deleted) => ({ Deleted })), SpaceReclaimed: gone.length * 1000 });
     }
     if (method === "DELETE" && path.startsWith("/images/")) {
       const ref = decodeURIComponent(path.slice("/images/".length));

@@ -118,7 +118,7 @@ while :; do
   if [[ -n $role ]]; then last_role="$role"; fi
   if [[ $ok == true && $role == leader && $got == "$commit" ]]; then
     echo "server-$colour leads at ${commit:0:7}. Done. Backup: $backup"
-    bash scripts/prune-images.sh || true # BOS-2925: the swap is finished; drop old untagged images
+    timeout 300 bash scripts/prune-images.sh || true # BOS-2925: the swap is finished; drop old untagged images
     exit 0
   fi
   if [[ $role == standby ]] && { ((sent < 0)) || ((SECONDS - sent >= 30)); }; then

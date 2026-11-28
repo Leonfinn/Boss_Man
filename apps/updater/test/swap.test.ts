@@ -39,6 +39,8 @@ describe("test 5: the swap's order, and nothing outside the allow-list", () => {
       "POST /networks/test_front/disconnect",
       "POST /networks/test_front/connect",
       "POST /containers/server-blue/stop?t=60",
+      // BOS-2925: the last write, after the old colour stopped.
+      'POST /images/prune?filters={"dangling":["true"],"until":["72h"]}',
     ]);
     // Before the backup: only the pulls and the pack installer, nothing on a colour.
     expect(w.slice(0, from).some((x) => x.includes("server-") || x.includes("/networks/") || x.includes("kill"))).toBe(false);
@@ -87,6 +89,42 @@ describe("test 5: the swap's order, and nothing outside the allow-list", () => {
     expect(second.daemon.names().sort()).toEqual(["server-blue", "server-green"]);
     expect(second.daemon.find("server-blue")!.labels["com.bossman.release"]).toBe("0.3.0");
     expect(second.daemon.calls.some((c) => c.method === "DELETE" && c.path.startsWith("/images/"))).toBe(true);
+  });
+});
+
+describe("BOS-2925: old untagged images are pruned after a finished swap", () => {
+  const pruneCalls = (d: FakeDaemon) => d.calls.filter((c) => c.path.startsWith("/images/prune"));
+
+  test("removes an old unused image, keeps the images the live and standby colours use, and the swap is done", async () => {
+    const s = await setup();
+    const liveImage = s.daemon.find("server-blue")!.image;
+    s.daemon.danglingImages.add("old-unused");
+    s.daemon.danglingImages.add(liveImage); // the standby (old) colour still uses this one: Docker keeps it
+    await runMove(s.deps, ins());
+    expect(s.state.get().stage).toBe("done");
+    expect(pruneCalls(s.daemon)).toHaveLength(1);
+    expect(s.daemon.pruned).toEqual(["old-unused"]);
+    expect(s.daemon.danglingImages.has(liveImage)).toBe(true);
+    // The prune never names an image and never asks for tagged ones too.
+    expect(decodeURIComponent(pruneCalls(s.daemon)[0]!.path)).not.toContain('"dangling":["false"]');
+  });
+
+  test("a failing prune is ignored: the swap still ends done", async () => {
+    const s = await setup();
+    s.daemon.pruneStatus = 500;
+    await runMove(s.deps, ins());
+    expect(pruneCalls(s.daemon)).toHaveLength(1);
+    expect(s.state.get().stage).toBe("done");
+    expect(s.state.get().error).toBeNull();
+    expect(s.state.get().currentVersion).toBe("0.2.0");
+  });
+
+  test("a move that ends before the swap finished prunes nothing", async () => {
+    const s = await setup();
+    s.daemon.newBootsHealthy = false;
+    await runMove(s.deps, ins());
+    expect(s.state.get().stage).not.toBe("done");
+    expect(pruneCalls(s.daemon)).toHaveLength(0);
   });
 });
 

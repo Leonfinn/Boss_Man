@@ -32,6 +32,7 @@ test("the allow-list is exactly these calls (941a)", () => {
     "POST pull an image by digest",
     "GET read back a pulled image's digest",
     "DELETE delete an image whose digest did not match",
+    "POST remove old untagged images no container uses, after a finished swap (BOS-2925)",
     "GET list this install's containers by label (colours, standby)",
     "POST stop a container of this install (the old colour becomes the standby)",
     "POST demote (USR1) or promote (USR2) a server colour, as the host deployer does",
@@ -50,7 +51,7 @@ describe("calls outside the list never reach the socket", () => {
   const docker = dockerClient(transport, opts);
   test("every kind of reach the swap or an attacker would want is refused by the guard itself", async () => {
     // The guard function is not exposed: only these named methods exist, each of which goes through it.
-    expect(Object.keys(docker).sort()).toEqual(["arch", "connect", "create", "createServer", "disconnect", "exec", "imageInfo", "inspectOurs", "listByLabel", "logs", "pull", "remove", "removeImage", "rename", "setRestartNever", "setRestartUnlessStopped", "signal", "start", "stop", "wait"]);
+    expect(Object.keys(docker).sort()).toEqual(["arch", "connect", "create", "createServer", "disconnect", "exec", "imageInfo", "inspectOurs", "listByLabel", "logs", "pruneImages", "pull", "remove", "removeImage", "rename", "setRestartNever", "setRestartUnlessStopped", "signal", "start", "stop", "wait"]);
     for (const [m, p] of [
       ["POST", "/containers/abc/kill"],
       ["POST", "/containers/abc/kill?signal=SIGKILL"],
