@@ -82,10 +82,18 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       if (r.status !== 201 && r.status !== 200) fail(r, "Creating the volume failed");
     },
     /** Volumes no container uses (Docker's own "dangling" filter), with their labels (BOS-2926). */
-    async unusedVolumes(): Promise<{ Name: string; Labels: Record<string, string> | null }[]> {
-      const r = await call<{ Volumes: { Name: string; Labels: Record<string, string> | null }[] | null }>("GET", `/volumes?filters=${encodeURIComponent(JSON.stringify({ dangling: ["true"] }))}`);
+    async unusedVolumes(): Promise<{ Name: string; Labels: Record<string, string> | null; CreatedAt?: string }[]> {
+      const r = await call<{ Volumes: { Name: string; Labels: Record<string, string> | null; CreatedAt?: string }[] | null }>("GET", `/volumes?filters=${encodeURIComponent(JSON.stringify({ dangling: ["true"] }))}`);
       if (r.status !== 200) fail(r, "Listing unused volumes failed");
       return r.json?.Volumes ?? [];
+    },
+    /** Disk used per volume name in bytes, from Docker's disk-usage report (slow on a big host; the one-off clear-up reads it once). Missing or -1 sizes are left out (BOS-2936). */
+    async volumeSizes(): Promise<Record<string, number>> {
+      const r = await call<{ Volumes: { Name: string; UsageData?: { Size?: number } | null }[] | null }>("GET", "/system/df?type=volume");
+      if (r.status !== 200) fail(r, "Reading volume sizes failed");
+      const out: Record<string, number> = {};
+      for (const v of r.json?.Volumes ?? []) if (typeof v.UsageData?.Size === "number" && v.UsageData.Size >= 0) out[v.Name] = v.UsageData.Size;
+      return out;
     },
     /** Removes one volume. No force: Docker refuses one a container uses (409), which is the safe answer. Gone already is fine. */
     async removeVolume(name: string): Promise<boolean> {
