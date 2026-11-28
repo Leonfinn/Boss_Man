@@ -114,6 +114,7 @@ const spreadOut = (followUps: readonly FollowUpInput[]): boolean => followUps.le
 export function carryAssignmentRefusal(criteriaRaw: unknown, note: string | null | undefined, followUps: readonly FollowUpInput[], state: string): string | null {
   if (!spreadOut(followUps)) return null;
   const criteria = readCriteria(criteriaRaw);
+  // not state: a local built and dropped within this call
   const claims = new Map<number, FollowUpInput[]>();
   for (const f of followUps) if (f.criterion !== undefined) claims.set(f.criterion, [...(claims.get(f.criterion) ?? []), f]);
   for (const [n, who] of claims) {
