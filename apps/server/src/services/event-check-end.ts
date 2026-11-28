@@ -110,6 +110,7 @@ async function warnOnce(db: Db, deps: EventCheckDeps, t: { id: string; companyId
   const left = x.ends.getTime() - x.now.getTime();
   if (left > notice || !t.assigneeAgentId) return { ends: x.ends, warned: false };
   const key = `event-check-warned:${t.id}`;
+  // not state: a local, rebuilt from the activity rows on every call.
   const told = new Set<number>();
   for (const r of await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, t.id), sql`${activity.detail}->>'key' = ${key}`))) {
     const named = r.detail?.criteria;
