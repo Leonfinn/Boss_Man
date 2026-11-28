@@ -6,13 +6,13 @@ import { UpdaterError, type Config } from "./config.js";
 import type { Docker } from "./docker.js";
 import { moveHelpers } from "./helpers.js";
 import { installPack, type PackOptions } from "./pack.js";
-import { imageRef, pullByDigest, type PullOptions } from "./pull.js";
+import { imageRef, pullByDigest, tagCurrentImages, type PullOptions } from "./pull.js";
 import { getVerifiedRelease, type ReleaseDeps } from "./release.js";
 import { ADDONS_IMAGE, compareVersions, REQUIRED_IMAGE_NAMES, type Instruction } from "./schema.js";
 import { NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
-import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
 
 export type MoveDeps = {
   cfg: Config;
@@ -68,6 +68,8 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
         const img = release.images[name]!;
         await pullByDigest(docker, cfg.registry, name, img.digest, { arch: cfg.arch, ...deps.pull });
       }
+      // BOS-2925: tag this release's images so a later prune (which never takes tagged images) cannot remove them.
+      await tagCurrentImages(docker, cfg.registry, REQUIRED_IMAGE_NAMES.map((name) => ({ name, digest: release.images[name]!.digest })));
       // BOS-2935: the add-ons runner is optional and never blocks the update. Flag on and the image pulls: the launcher gets it.
       // Flag on and the release lacks it or the pull fails: the plain runner is used and the report says so. Flag off: plain.
       let runnerImage: "plain" | "addons" = "plain";
@@ -78,6 +80,7 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
         else {
           try {
             await pullByDigest(docker, cfg.registry, ADDONS_IMAGE, addons.digest, { arch: cfg.arch, ...deps.pull });
+            await tagCurrentImages(docker, cfg.registry, [{ name: ADDONS_IMAGE, digest: addons.digest }]);
             runnerImage = "addons";
           } catch {
             addonsNote = "Runner add-ons are on, but the runner image with them could not be downloaded, so the runners use the plain image without the browser tools. Install again later to retry.";
@@ -113,6 +116,8 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
       const rep = state.get().report;
       if (note && rep && !rep.text.includes(note)) state.update({ report: { ...rep, level: "problem", text: `${rep.text} ${note}`.trim(), acknowledged: false } });
       await selfUpdate(deps, release, null);
+      // BOS-2925: last of all, and only when the whole move is done (a move that stopped earlier prunes nothing).
+      if (state.get().stage === "done") await pruneAfterSwap(deps);
     }
   } catch (e) {
     const err = e instanceof UpdaterError ? e : new UpdaterError("move_failed", "The update stopped because of an unexpected problem. The version that was serving keeps serving.");

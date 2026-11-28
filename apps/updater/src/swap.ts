@@ -267,6 +267,24 @@ export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, com
   return "done";
 }
 
+/** BOS-2925: untagged images younger than this stay (a pull or a rollback may still want them). */
+export const IMAGE_KEEP_HOURS = 72;
+
+/**
+ * Called once at the very end of a move, after the helpers and the updater have moved too (the release's launcher, runner, netguard
+ * and updater images are not used by any container before that). Even then the current release's images are tagged `:current`
+ * when pulled (tagCurrentImages), so this prune, which never takes tagged images, cannot remove them. Docker keeps the live
+ * colour's and the standby (rollback) colour's images, since containers still use them. A failure is only logged: the swap is
+ * done and is never undone for this.
+ */
+export async function pruneAfterSwap(d: SwapDeps): Promise<void> {
+  try {
+    await d.docker.pruneImages(IMAGE_KEEP_HOURS);
+  } catch (e) {
+    console.error(`image prune after the update failed (ignored): ${e instanceof Error ? e.message.slice(0, 200) : "unknown"}`);
+  }
+}
+
 /** Steps 2 to 8 for a normal move, or the standby-release move. The caller has verified the release and pulled the images. */
 export async function runSwap(d: SwapDeps, release: Pick<Release, "commit">, ins: { version: string; serverDigest: string }, restore: boolean, sameRelease = false): Promise<void> {
   const { docker, state } = d;

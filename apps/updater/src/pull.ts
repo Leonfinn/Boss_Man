@@ -11,6 +11,20 @@ export const DEFAULT_DELAYS_MS = [2_000, 5_000, 15_000, 30_000];
 
 export const imageRef = (registry: string, name: string, digest: string) => `${registry}/${name}@${digest}`;
 
+/** BOS-2925: the tag every pulled release image gets. A tagged image is never taken by the prune, whatever its build date. */
+export const CURRENT_TAG = "current";
+
+/** Tags each pulled image `<registry>/<name>:current`. The tag moves to the next release's image when it is pulled. */
+export async function tagCurrentImages(docker: Docker, registry: string, images: { name: string; digest: string }[]): Promise<void> {
+  for (const { name, digest } of images) {
+    try {
+      await docker.tagImage(imageRef(registry, name, digest), `${registry}/${name}`, CURRENT_TAG);
+    } catch (e) {
+      throw new UpdaterError("tag_failed", `The updater could not mark the downloaded ${name} image to keep (${e instanceof Error ? e.message.slice(0, 200) : "unknown error"}). Nothing was changed; try again later.`);
+    }
+  }
+}
+
 export async function pullByDigest(docker: Docker, registry: string, name: string, digest: string, opts: PullOptions): Promise<void> {
   if (!DIGEST_RE.test(digest)) throw new UpdaterError("bad_release", `${name} has no valid digest.`);
   const ref = imageRef(registry, name, digest);
