@@ -22,7 +22,7 @@ import { activity, companies, ticketDependencies, ticketMessages, tickets } from
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
-import { addTicketDependency } from "./ticket-links.js";
+import { addTicketDependency, ticketBlockerFinished } from "./ticket-links.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
 export const OVERLAP_HOLD_KIND = "overlap_hold";
@@ -163,13 +163,14 @@ export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string
     const blockers = await overlapHoldBlockers(db, r.ticketId);
     if (!blockers.size) continue;
     const links = await db
-      .select({ id: ticketDependencies.id, blocker: ticketDependencies.blockerTicketId, number: tickets.number, title: tickets.title, mergeCommit: tickets.mergeCommit, state: tickets.systemState })
+      .select({ id: ticketDependencies.id, blocker: ticketDependencies.blockerTicketId, number: tickets.number, title: tickets.title, mergeCommit: tickets.mergeCommit, ticketState: tickets.systemState, until: ticketDependencies.until })
       .from(ticketDependencies)
       .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
       .where(and(eq(ticketDependencies.blockedTicketId, r.ticketId), inArray(ticketDependencies.blockerTicketId, [...blockers])));
     const gone: typeof links = [];
     for (const l of links) {
-      if (l.mergeCommit || l.state === "done" || !l.blocker) continue;
+      // A finished blocker is the normal release's job (onTicketMerged); only one still open but out of the line is removed.
+      if (ticketBlockerFinished(l) || !l.blocker) continue;
       if ((await inMergeLine(db, l.blocker)).inLine) continue;
       await db.delete(ticketDependencies).where(eq(ticketDependencies.id, l.id));
       gone.push(l);

@@ -25,6 +25,7 @@ const KNOWN_JOINS: Record<string, number> = {
   "services/sweeps.ts": 4, // release sweep: two use ticketBlockerOpenSql (incl. the stranded-Blocked prefilter, blockedHolds judges), one reads the finish time; the nothing-startable blocker list (BOS-1662) uses ticketBlockerFinished
   "services/watchdog.ts": 1, // uses ticketBlockerFinished
   "services/agent-wip.ts": 1, // uses ticketBlockerOpenSql
+  "services/overlap-hold.ts": 1, // releaseLeftOverlapHolds (BOS-2968): uses ticketBlockerFinished, then asks inMergeLine
 };
 
 function files(dir: string): string[] {
