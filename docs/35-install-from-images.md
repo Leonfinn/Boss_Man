@@ -214,10 +214,10 @@ An install made before this service existed gets it by downloading the new `dock
 
 These commands use the default project name `boss-man`, so the volumes are `boss-man_config`, `boss-man_db-secret` and `boss-man_backups`. If you set `COMPOSE_PROJECT_NAME`, use that name instead. Run them in the folder with the two files. Not yet confirmed on a real host.
 
-**Copy the two key volumes to a file** (the one-off tool image is the database image, which is already on this machine; if you changed `BOSSMAN_DB_IMAGE`, use that name). The `tar` runs inside the container, which sets its own permissions, so a `umask` on your shell would have no effect. Instead it runs its own `umask 077`, which makes the file owner-only, and then hands it back to you with `chown`, because it holds the master key:
+**Copy the two key volumes to a file** (the one-off tool image is the database image, which is already on this machine; if you changed `BOSSMAN_DB_IMAGE`, use that name). The `tar` inside the container writes the archive to its output, and your own shell saves it under `umask 077`, so `boss-man-keys.tgz` is readable only by you and belongs to you. A `umask` set on your shell alone would have no effect on a file the container writes itself, which is why `tar` writes to the screen here:
 
 ```
-uid=$(id -u) gid=$(id -g) docker run --rm -e uid -e gid -v boss-man_config:/from/config:ro -v boss-man_db-secret:/from/db-secret:ro -v "$PWD":/to pgvector/pgvector:0.8.7-pg17-bookworm sh -c 'umask 077 && tar czf /to/boss-man-keys.tgz -C /from . && chown "$uid:$gid" /to/boss-man-keys.tgz'
+(umask 077 && docker run --rm -v boss-man_config:/from/config:ro -v boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
 ```
 
 **Copy the database backups to a folder** (needs the stack running):
