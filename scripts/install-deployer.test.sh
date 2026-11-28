@@ -16,7 +16,8 @@ out="$("$SCR")"; [[ $out == *"nothing to refresh"* ]] || fail "no copy: $out"
 
 # 2. A stale copy is replaced; its mode is kept and no temp file is left.
 printf '#!/usr/bin/env bash\necho old\n' >"$T/deployer/host-deployer.sh"; chmod 750 "$T/deployer/host-deployer.sh"; chmod 755 "$T/deployer"
-"$SCR" --dry-run | grep -q "would replace" || fail "dry run"
+dry_out="$("$SCR" --dry-run)" || fail "dry run exited non-zero"
+grep -q "would replace" <<<"$dry_out" || fail "dry run"
 cmp -s "$T/src/scripts/host-deployer.sh" "$T/deployer/host-deployer.sh" && fail "dry run changed the copy"
 "$SCR" >/dev/null
 cmp -s "$T/src/scripts/host-deployer.sh" "$T/deployer/host-deployer.sh" || fail "copy not refreshed"
