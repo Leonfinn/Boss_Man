@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import { WatchLaneCounts } from "../src/components/WatchLaneCounts";
+import { GO_LIVE_EXPLAINED } from "@boss-man/shared";
+import { WatchLaneCounts, WatchLaneHint } from "../src/components/WatchLaneCounts";
 import { WorkStands } from "../src/components/WorkStands";
 
 // BOS-2934: the owner saw "Merged, watching" keep growing while an update was held for 20 hours: every merge waiting
@@ -68,7 +69,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</st
       <span className="mono">{lane.length}</span>
     </div>
     <WatchLaneCounts tickets={lane} />
-    <span className="lane-hint">Already merged. Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.</span>
+    <WatchLaneHint />
   </header>,
 )}</section>${["Blocked", "Done"].map(otherLane).join("")}</div></div></main></body></html>`;
 
@@ -86,6 +87,11 @@ describe("watch counts (BOS-2934)", () => {
     expect(none).toContain("merged, watching");
     const some = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 3, watching: 4 }} />);
     expect(some).toContain('data-testid="standing-waitingGoLive"');
+    expect(some).toContain(`title="${GO_LIVE_EXPLAINED}"`);
+  });
+
+  it("says what waiting for go-live means in the lane hint, from the owner terms list (BOS-2709)", () => {
+    expect(renderToStaticMarkup(<WatchLaneHint />)).toContain(`Waiting for go-live: ${GO_LIVE_EXPLAINED}`);
   });
 });
 

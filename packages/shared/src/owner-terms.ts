@@ -42,7 +42,17 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bpace\b/i,
     glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
+  {
+    // BOS-2934: the Board's "Merged, watching" lane, its card tag and the Dashboard strip count these apart from "watching".
+    id: "waiting-for-go-live",
+    term: "Waiting for go-live",
+    meaning: "Merged, but the update that carries it is not on the server or the runners yet.",
+    pattern: /\bwaiting for go-live\b/i,
+  },
 ];
+
+/** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
+export const GO_LIVE_EXPLAINED = OWNER_TERMS.find((t) => t.id === "waiting-for-go-live")!.meaning;
 
 const norm = (s: string): string => s.trim().toLowerCase().replace(/[\s_]+/g, "-");
 

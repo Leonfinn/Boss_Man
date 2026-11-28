@@ -3,6 +3,7 @@
 // at 0 only "N in progress" shows. Each item links to its lane. BOS-2934: "waiting for go-live" is apart from "merged,
 // watching", so a held update reads as a held update and not as watches piling up.
 import type { MouseEvent } from "react";
+import { GO_LIVE_EXPLAINED } from "@boss-man/shared";
 
 /** BOS-2934: waitingGoLive (merged, waiting for the update) is counted apart from watching (live, check running); missing from an older server. */
 export type WorkStandsCounts = { inProgress: number; nextUp: number; beingChecked: number; waitingGoLive?: number; watching: number };
@@ -18,11 +19,11 @@ export function goToLane(id: string) {
   el.focus({ preventScroll: true });
 }
 
-type Item = { key: keyof WorkStandsCounts; icon: string; words: string };
+type Item = { key: keyof WorkStandsCounts; icon: string; words: string; /** Its meaning, from the owner terms list. */ title?: string };
 const QUIET: Item[] = [
   { key: "nextUp", icon: "→", words: "next up" },
   { key: "beingChecked", icon: "⧗", words: "being checked" },
-  { key: "waitingGoLive", icon: "⏸", words: "waiting for go-live" },
+  { key: "waitingGoLive", icon: "⏸", words: "waiting for go-live", title: GO_LIVE_EXPLAINED },
   { key: "watching", icon: "👁", words: "merged, watching" },
 ];
 
@@ -41,7 +42,7 @@ export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId,
     const target = targets?.[key];
     const onClick = target ? (e: MouseEvent) => { e.preventDefault(); goToLane(target); } : undefined;
     return (
-      <a key={key} className={`standing-item ${key}`} href={hrefFor ?? `#lane-${target ?? key}`} onClick={onClick} data-testid={`standing-${key}`}>
+      <a key={key} className={`standing-item ${key}`} title={i === "inProgress" ? undefined : i.title} href={hrefFor ?? `#lane-${target ?? key}`} onClick={onClick} data-testid={`standing-${key}`}>
         {icon && <span aria-hidden="true" className="standing-icon">{icon}</span>}
         <b>{counts[key]}</b> {text}
       </a>

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { BULK_TICKET_MAX, isLiveCheckWait, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { BULK_TICKET_MAX, GO_LIVE_EXPLAINED, isLiveCheckWait, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -29,7 +29,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
-import { WatchLaneCounts } from "../components/WatchLaneCounts";
+import { WatchLaneCounts, WatchLaneHint } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
 import { HeldBehindFixLine, heldSummary, type MergeLine } from "../components/MergesStuckBanner";
@@ -722,7 +722,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
           </span>
         )}
         {isLiveCheckWait(t) && <span className="tag green">Merged</span>}
-        {isLiveCheckWait(t) && t.goLiveWaiting && <span className="tag">Waiting for go-live</span>}
+        {isLiveCheckWait(t) && t.goLiveWaiting && <span className="tag" title={GO_LIVE_EXPLAINED}>Waiting for go-live</span>}
         {isLiveCheckWait(t) && watchNoDateDays(t) !== null && <span className="tag amber">No date · {watchNoDateDays(t)} days</span>}
         {t.wipExempt === "busy" && !isLiveCheckWait(t) && <span className="tag">Agent busy</span>}
         {t.hold && (
@@ -1481,7 +1481,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <span className="mono">{shown.length}</span>
                     </div>
                     <WatchLaneCounts tickets={shown} />
-                    <span className="lane-hint">Already merged. Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.</span>
+                    <WatchLaneHint />
                   </header>
                 ) : renaming === col.id ? (
                   <RenameColumn col={col} onCancel={() => setRenaming(null)} onSave={async (name) => { await rename(col.id, name); setRenaming(null); }} />
