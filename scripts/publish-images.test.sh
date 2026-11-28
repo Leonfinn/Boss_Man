@@ -117,8 +117,19 @@ grep -q "Claude pack" "$S/err" || fail "the missing lockfile must be explained"
 run PUBLISH_IMAGES="boss-man-server boss-man-updater" $P images | grep -qx boss-man-updater || fail "the updater image must be publishable"
 run $P images | grep -qx boss-man-updater && fail "the updater must not be published until PUBLISH_IMAGES lists it"
 echo "$json" | jq -e --arg d "$D1" --arg a "$DA" --arg b "$DB" '.schema == 1 and .version == "0.1.0-beta.1" and (.images | length) == 3 and .images[0].digest == $d and .images[0].platforms["linux/amd64"] == $a and .images[0].platforms["linux/arm64"] == $b and (.images[0].platforms | length) == 2 and (.registries | length) == 2' >/dev/null || fail "release.json shape: $json"
+# BOS-2935: the add-ons runner image is optional. Never in the default list, has the runner's Dockerfile, and a release lists it
+# only when it exists for the tag (the Release workflow builds it and may fail without stopping the release).
+[ "$(run $P dockerfile boss-man-runner-addons)" = apps/runner/Dockerfile ] || fail "add-ons dockerfile path"
+run $P images | grep -qx boss-man-runner-addons && fail "the add-ons image must never be in the merge-time list"
+run "$V" $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons && fail "no add-ons image for the tag: it must not be listed"
+echo "$json" | jq -e '[.images[].name] | index("boss-man-runner-addons") == null' >/dev/null || fail "a release without the add-ons build must not list it"
+for r in ghcr.io_me docker.io_me2; do echo "$D1" >"$S/state/${r}_boss-man-runner-addons_sha-0123456789ab"; done
+run "$V" $P release-images sha-0123456789ab | grep -qx boss-man-runner-addons || fail "the add-ons image must be listed once it exists for the tag"
+json2=$(run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P release-json 0.1.0-beta.1 "$REAL_COMMIT" sha-0123456789ab)
+echo "$json2" | jq -e --arg d "$D1" '(.images | length) == 4 and .images[3].name == "boss-man-runner-addons" and .images[3].digest == $d and (.images[3].platforms | length) == 2' >/dev/null || fail "release.json with the add-ons image: $json2"
+rm "$S/state/ghcr.io_me_boss-man-runner-addons_sha-0123456789ab" "$S/state/docker.io_me2_boss-man-runner-addons_sha-0123456789ab"
 echo "$D2" >"$S/state/docker.io_me2_boss-man-launcher_sha-0123456789ab"
-if run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P release-json 0.1.0 "$REAL_COMMIT" sha-0123456789ab 2>/dev/null; then fail "registries that disagree must fail"; fi
+if run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P release-json 0.1.0"$REAL_COMMIT" sha-0123456789ab 2>/dev/null; then fail "registries that disagree must fail"; fi
 if run "$V" $P release-json latest 0123456789abcdef0123456789abcdef01234567 sha-0123456789ab 2>/dev/null; then fail "a bad version must fail"; fi
 # resolve-commit: blank = main's head; a typed commit must be 40 hex and on main (a branch-only commit is refused).
 G="$S/repo"; mkdir -p "$G"

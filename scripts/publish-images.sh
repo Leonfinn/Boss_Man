@@ -73,8 +73,25 @@ cmd_images() {
   done
 }
 
+# BOS-2935: the runner image with the browser add-ons built in. It is never in PUBLISH_IMAGES (so a merge never builds it): the
+# Release workflow builds it for the commit being released, and a release lists it only if that build succeeded.
+ADDONS_IMAGE=boss-man-runner-addons
+
 cmd_dockerfile() {
-  case "${1:-}" in boss-man-server | boss-man-launcher | boss-man-netguard | boss-man-runner | boss-man-updater) echo "apps/${1#boss-man-}/Dockerfile" ;; *) die "unknown image '${1:-}'" ;; esac
+  case "${1:-}" in
+    boss-man-server | boss-man-launcher | boss-man-netguard | boss-man-runner | boss-man-updater) echo "apps/${1#boss-man-}/Dockerfile" ;;
+    "$ADDONS_IMAGE") echo "apps/runner/Dockerfile" ;;
+    *) die "unknown image '${1:-}'" ;;
+  esac
+}
+
+# <tag>: the images a release holds: every PUBLISH_IMAGES one, plus the add-ons image when it exists for the tag in the first registry.
+cmd_release_images() {
+  local tag="${1:?tag}" first
+  cmd_images
+  load_prefixes
+  first="${prefixes[0]}"
+  if docker buildx imagetools inspect "$first/$ADDONS_IMAGE:$tag" --format '{{json .Manifest}}' >/dev/null 2>&1; then echo "$ADDONS_IMAGE"; fi
 }
 
 cmd_tag() {
@@ -205,7 +222,9 @@ cmd_release_json() {
   packhash="$(pack_hash "$commit")"
   load_prefixes
   first="${prefixes[0]}"
-  load_images
+  local out
+  out="$(cmd_release_images "$tag")"
+  mapfile -t names <<<"$out"
   for name in "${names[@]}"; do
     d="$(digest_of "$first/$name:$tag")"
     for p in "${prefixes[@]:1}"; do
@@ -224,6 +243,7 @@ cmd_release_json() {
 case "${1:-}" in
   prefixes) shift; cmd_prefixes "$@" ;;
   images) shift; cmd_images "$@" ;;
+  release-images) shift; cmd_release_images "$@" ;;
   dockerfile) shift; cmd_dockerfile "$@" ;;
   tag) shift; cmd_tag "$@" ;;
   copy) shift; cmd_copy "$@" ;;
