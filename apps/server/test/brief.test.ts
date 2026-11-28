@@ -32,6 +32,9 @@ async function setup() {
   built.runners.connect(reg.runnerId, (c) => {
     if (!online) return false;
     if (c.type === "run.start") commands.push(c);
+    // BOS-1503: a move to review always asks the runner for the branch's diff now; refuse it at once instead of waiting 60 s.
+    const requestId = (c as { requestId?: string }).requestId;
+    if (requestId !== undefined && c.type !== "permission.decide") queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error: "no reply in this test" }));
     return true;
   });
   let seq = 0;

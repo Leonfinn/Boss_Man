@@ -132,6 +132,16 @@ export const GO_LIVE_WAIT_MAX_MS = 3 * 24 * 60 * 60 * 1000;
 export const isLiveCheckWait = (t: { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null }): boolean =>
   (t.systemState === "blocked" || t.systemState === "in_progress") && (!!t.mergeCommit || !!t.checksParentMerged);
 
+/**
+ * BOS-2934: which count of the "Merged, watching" lane a card is in. "go-live": merged, and it (or, for a check ticket,
+ * its build) still waits for the server update or runner rebuild, so a held update reads as one. "watching": live, its
+ * after-merge check running. Null for a card not in the lane, and for a check ticket whose build is itself still in the
+ * lane (`countedWithParent`): the build's card counts that watch, so one watch is one entry.
+ */
+export type WatchGroup = "go-live" | "watching";
+export const watchGroup = (t: { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null; goLiveWaiting?: boolean | null; countedWithParent?: boolean | null }): WatchGroup | null =>
+  !isLiveCheckWait(t) || t.countedWithParent ? null : t.goLiveWaiting ? "go-live" : "watching";
+
 /** BOS-1907: days a merged ticket is watched when the agent gave no end date for an open-ended event. */
 export const WATCH_DEFAULT_DAYS = 14;
 /** BOS-2863: days an event check (a criterion that waits on a future event, eventWatchPhrase) is watched after go-live, then it closes itself. */

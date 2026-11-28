@@ -1239,12 +1239,19 @@ handed() { # live-commit what reason
 # every section that deploys from main.
 hand_cases() {
 nl=$'\n'
+# BOS-2910: Dockerfiles that already name a build frontend are part of what runs
+pushc apps/synA/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' 'RUN echo a' >/dev/null
+pushc apps/synB/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synC/Dockerfile 'FROM scratch' >/dev/null
 sBase="$(pushc svc-server '#yaml' 'image: srv' 'environment:' '  A: one')"
 # a compose file nothing renders from, an updater Dockerfile and an unloaded overlay: automatic
 live="$sBase"; pushc docker-compose.images.yml "x$RANDOM" >/dev/null; auto "$live" "an unloaded compose file"
 pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; auto "$live" "a Dockerfile"
 pushc deploy/check-worker/compose.yaml "x$RANDOM" >/dev/null; auto "$live" "an unloaded overlay"
 pushc .npmrc "x$RANDOM" >/dev/null; auto "$live" ".npmrc"
+# BOS-2910: a Dockerfile change that keeps its syntax line (or has none) stays automatic
+pushc apps/synA/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' 'RUN echo b' >/dev/null; auto "$live" "a RUN edit that keeps the syntax line"
+pushc apps/synC/Dockerfile 'FROM scratch' 'RUN echo c' >/dev/null; auto "$live" "a Dockerfile with no syntax line"
 # an ordinary server setting (its environment) changes: automatic
 pushc2 svc-server $'#yaml\nimage: srv\nenvironment:\n  A: two' docker-compose.yml >/dev/null; auto "$live" "an ordinary server setting"
 # db or proxy settings change: their own card, so hand, with the reason
@@ -1273,7 +1280,34 @@ hasnt "$D/outbox/available.json" handReason
 pushc deploy/prometheus.toml "x$RANDOM" >/dev/null; handed "$live" deploy/prometheus.toml ""
 pushc deploy/cfg/app.xml "x$RANDOM" >/dev/null; handed "$live" deploy/cfg/app.xml ""
 # a build-only change next to a hand-only one lists only the hand-only file
-pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; [[ $(hand_of "$live") != *Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
+pushc apps/updater/Dockerfile "x$RANDOM" >/dev/null; [[ $(hand_of "$live") != *updater/Dockerfile* ]] || fail "a Dockerfile was listed as a hand file"
+# BOS-2910: a change to a "# syntax=" line picks the build frontend, which can read the host's .env: hand
+pushc apps/synA/Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' 'RUN echo b' >/dev/null; handed "$live" apps/synA/Dockerfile ""
+pushc apps/synB/Dockerfile 'FROM scratch' >/dev/null; handed "$live" apps/synB/Dockerfile ""
+pushc apps/synC/Dockerfile '# SYNTAX = example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synC/Dockerfile ""
+pushc apps/synD/Dockerfile '#syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synD/Dockerfile ""
+# round 2 (Jane, Freddy): a new first line above an unchanged "# syntax=" line (BuildKit reads "//syntax=" and a BOM-led line)
+pushc apps/synE/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synF/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synE/Dockerfile '//syntax=example.com/evil/frontend:1' '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null; handed "$live" apps/synE/Dockerfile ""
+pushc apps/synF/Dockerfile $'\xef\xbb\xbf# syntax=example.com/evil/frontend:1' '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null; handed "$live" apps/synF/Dockerfile ""
+# other file names and a non-ASCII folder name
+pushc apps/synG/build.Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synG/build.Dockerfile ""
+pushc apps/synG/app.dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synG/app.dockerfile ""
+pushc "apps/syn-é/Dockerfile" '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" "apps/syn-é/Dockerfile" ""
+# round 3 (Freddy): a Dockerfile that becomes a symlink to a file with a syntax line (git show prints only the link text)
+pushc apps/synH/evil.txt '# syntax=example.com/evil/frontend:1' >/dev/null
+pushc apps/synH/Dockerfile 'FROM scratch' >/dev/null
+rm -f "$T/w/apps/synH/Dockerfile"; ln -s evil.txt "$T/w/apps/synH/Dockerfile"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "synH Dockerfile becomes a symlink"; gpush "$T/w" origin HEAD:main
+handed "$live" apps/synH/Dockerfile ""
+# a brand-new Dockerfile symlink is hand too (the earlier symlink stays, so this shows it at the new commit)
+ln -s evil.txt "$T/w/apps/synH/app.Dockerfile"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "synH second symlink"; gpush "$T/w" origin HEAD:main
+handed "$live" apps/synH/app.Dockerfile ""
+# take the symlinks out again so later sections start clean
+git -C "$T/w" rm -qf apps/synH/Dockerfile apps/synH/app.Dockerfile apps/synH/evil.txt
+git -C "$T/w" commit -qm "synH removed"; gpush "$T/w" origin HEAD:main
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)

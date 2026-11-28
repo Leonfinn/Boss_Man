@@ -15,7 +15,8 @@ async function setup(d: WorkspaceDiff = diff(), mode: "server" | "legacy" = "ser
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
-  if (mode === "server") await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: "server" });
+  // BOS-1503: the row is no longer read; "legacy" seeds an old install's row to prove it changes nothing.
+  await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: mode });
   const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}` }).returning();
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
   await db.insert(runners).values({ companyId: co!.id, name: "r", tokenHash: `h${Math.random()}` } as never);
@@ -112,9 +113,12 @@ describe("request_check", () => {
     const [job] = await s.db.select().from(checkJobs);
     expect(job).toMatchObject({ scope: "full", command: "pnpm run full-check" });
   });
-  it("refuses while the queue is off, for another agent, and with nothing committed", async () => {
-    const off = await setup(diff(), "legacy");
-    await expect(off.svc.request({ companyId: off.co, agentId: off.agent, ticketId: off.ticket })).rejects.toThrow(/not switched on/);
+  it("queues on an install whose stored setting still says legacy (BOS-1503)", async () => {
+    const old = await setup(diff(), "legacy");
+    expect(await old.svc.request({ companyId: old.co, agentId: old.agent, ticketId: old.ticket })).toMatch(/is queued/);
+    expect(await old.db.select().from(checkJobs)).toHaveLength(1);
+  });
+  it("refuses for another agent, and with nothing committed", async () => {
     const s = await setup();
     await expect(s.svc.request({ companyId: s.co, agentId: "00000000-0000-4000-8000-000000000000", ticketId: s.ticket })).rejects.toBeInstanceOf(CheckRequestError);
     const dirty = await setup(diff({ commits: [], files: [{ path: "a", added: 1, removed: 0 }] }));
@@ -155,9 +159,11 @@ describe("review refusal for the quick check", () => {
     await s.db.update(checkJobs).set({ state: "cancelled" }).where(eq(checkJobs.ticketId, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
   });
-  it("queue switched off: no hold", async () => {
+  it("a stored legacy setting changes nothing: a failed check on the head still refuses (BOS-1503)", async () => {
     const s = await setup(diff(), "legacy");
-    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    await s.db.update(checkJobs).set({ state: "failed" }).where(eq(checkJobs.ticketId, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toMatch(/hasn't passed yet \(failed\)/);
   });
 });
 

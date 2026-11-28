@@ -18,9 +18,18 @@
 FROM node:22-bookworm-slim
 
 # Tools agents expect in a workspace: git for code, ssh for SSH deploy targets, shellcheck for the checks CI runs.
+# gawk, not Debian's default mawk (BOS-2922): GitHub's ubuntu runners resolve `awk` to gawk, and a shell test that is green here
+# must be green there. mawk stays installed but gawk is put first in the awk alternatives, so `awk` is gawk. scripts/runner-awk.test.sh
+# fails if this line stops doing that, and the smoke run below fails if `awk` in the built image is not gawk.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git openssh-client ca-certificates ripgrep curl jq shellcheck \
+ && apt-get install -y --no-install-recommends git openssh-client ca-certificates ripgrep curl jq shellcheck gawk \
+ && update-alternatives --set awk /usr/bin/gawk \
  && rm -rf /var/lib/apt/lists/*
+
+# The image must run shell tests under the same awk as GitHub's ubuntu runners (BOS-2922): gawk, not mawk. This fails the build,
+# not a check, if the install above left `awk` as mawk, so a rebuild can't silently reintroduce the difference.
+RUN test "$(readlink -f "$(command -v awk)")" = /usr/bin/gawk \
+ && awk --version | head -n 1 | grep -q 'GNU Awk'
 
 RUN npm install -g --no-audit --no-fund pnpm@10.28.0
 

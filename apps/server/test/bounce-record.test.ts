@@ -14,6 +14,7 @@ import { checkQueue } from "../src/services/check-queue.js";
 import { BOUNCE_RECORD_MAX, ciBounceRecord, gateBounceRecord } from "../src/services/review.js";
 import { conversationLines } from "../src/services/ticket-chat.js";
 import { approveAndWait } from "./helpers.js";
+import { fakeGitea, landByPullRequest, pushed } from "./helpers/pr-landing.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
@@ -33,16 +34,17 @@ const DIFF: WorkspaceDiff = { baseCommit: "a".repeat(40), head: "b".repeat(40), 
 const FAIL = { ok: false, exitCode: 1, timedOut: false, output: "lint ok\n FAIL  src/limit.test.ts > limits > counts\nAssertionError: expected 1 to be 2\n", ms: 5 };
 const PREPARED = { status: "prepared", commit: "f".repeat(40), tree: "9".repeat(40), targetSha: "1".repeat(40), branchSha: "b".repeat(40) };
 
-async function setup(verify: unknown) {
+async function setup(verify: unknown, opts: { pr?: boolean } = {}) {
   await shared.reset();
   const { db } = shared;
-  const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" }));
+  const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: fakeGitea() }));
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example/customer-app.git", verifyCommand: "pnpm test" });
+  if (opts.pr) await landByPullRequest(req, project.id, company.id);
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   built.runners.connect(reg.runnerId, (c: RunnerCommand) => {
     const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
@@ -51,6 +53,7 @@ async function setup(verify: unknown) {
     if (c.type === "workspace.merge") reply(c.phase === "prepare" ? PREPARED : { status: "merged", commit: PREPARED.commit });
     if (c.type === "workspace.carried") reply({ carried: [] });
     if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
+    if (c.type === "workspace.push") reply(pushed(c.ticketId, DIFF.head));
     return true;
   }, ["carried-check"]);
   const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
@@ -86,7 +89,8 @@ describe("a bounce stays readable on the ticket (BOS-1723)", () => {
   });
 
   it("a check run outside the queue says it has no job id and still keeps the failing lines", async () => {
-    const c = await setup(FAIL);
+    // BOS-1503: with legacy mode gone, only a pull-request landing runs its checks outside the queue (on the branch).
+    const c = await setup(FAIL, { pr: true });
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "verify_failed" });
     const [rec] = await c.records();
     expect(rec).toContain("Merge check bounced: `pnpm test` exited with code 1");

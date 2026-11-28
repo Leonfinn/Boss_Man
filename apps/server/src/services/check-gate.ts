@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, settings } from "../db/schema.js";
 import { softHold } from "./deploy-wait-hold.js";
+import { getHold, holdBlocksStarts } from "./maintenance.js";
 
 export const MERGE_CHECK_LIMIT_KEY = "merge_check_limit";
 export const DEFAULT_MERGE_CHECK_LIMIT = 2;
@@ -99,7 +100,11 @@ export function checkGate(db: Db) {
   async function pump() {
     // A server update waiting for a quiet machine (BOS-420): checks already running finish, no new one starts.
     // One timer looks again every 30 s, so the parked checks start soon after the hold lifts.
-    if (queue.some((w) => !w.cancelled) && (await softHold(db).catch(() => ({ on: false as const }))).on) {
+    // BOS-1503 (gap found on BOS-2861): a runner hold (drain, wrap-up, "update now") parks them too, as the check dispatcher keeps
+    // every check off the company runner then (its `runnerUp = !drain`). Only a pull-request landing still checks through this gate.
+    const held = async () =>
+      (await softHold(db).catch(() => ({ on: false as const }))).on || holdBlocksStarts(await getHold(db).catch(() => null), new Date());
+    if (queue.some((w) => !w.cancelled) && (await held())) {
       parked ??= setTimeout(() => {
         parked = null;
         void pump();

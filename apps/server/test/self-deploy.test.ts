@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { DEPLOY_UNCHANGED_REASON, selfDeployService } from "../src/services/self-deploy.js";
@@ -2736,6 +2736,52 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
     expect(await handLeft(c)).toHaveLength(1);
   });
 
+  // 28 Nov (48bc09aa): the card's step 1 pins the source checkout, and the host's `deployed` is that checkout's HEAD. The
+  // card closed then, mid-way, while the server (blue, started 10:36) still ran the old build. What runs is the build.
+  describe("the checkout pinned ahead of the running server (28 Nov)", () => {
+    let before: string | undefined;
+    beforeEach(() => (before = process.env.BOSSMAN_COMMIT));
+    afterEach(() => {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    });
+    const serverCards = async (c: Awaited<ReturnType<typeof setup>>) => (await c.open()).filter((d) => (d.context as { target?: string }).target === "server");
+
+    it("an approved hand to-do stays open until the server itself runs the commit, then hands over what is left", async () => {
+      const { c, card } = await handCard();
+      await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      // Step 1 done: the checkout is at B. The server still runs its A build (rebuild-live.sh not run yet).
+      process.env.BOSSMAN_COMMIT = A;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("open");
+      expect(await handLeft(c)).toHaveLength(0);
+      expect(await serverCards(c)).toHaveLength(0);
+      // rebuild-live.sh finished: the process in charge is the B build. Now the to-do closes and the rest moves on.
+      process.env.BOSSMAN_COMMIT = B;
+      await c.available({ ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      const closed = await byId(c, todo!.id);
+      expect(closed.status).toBe("answered");
+      expect(notice(closed)!.text).toContain("still to do: copy the deployer script into the deployer folder; and rebuild the runners");
+      const [left] = await handLeft(c);
+      expect(left!.question).toContain("Finish the by-hand update: the server already runs bbbbbbbb");
+    });
+
+    it("a hand card not yet approved is not withdrawn as live, and no newer card replaces it, while the server runs the old build", async () => {
+      const { c, card } = await handCard();
+      process.env.BOSSMAN_COMMIT = A;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, card.id)).status).toBe("open");
+      // main moves on while the owner is part-way: still the one card, not a new one counted from the checkout.
+      await deployer(c, OLD, { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
+      await c.selfDeploy.sync();
+      expect((await serverCards(c)).map((d) => d.id)).toEqual([card.id]);
+    });
+  });
+
   it("drops each step the host confirms and closes once none is left, saying what was confirmed", async () => {
     const { c, co, card } = await handCard();
     await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
@@ -2810,6 +2856,74 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
     const closed = await byId(c, todo!.id);
     expect(notice(closed)!.text).toContain("Nothing else is left to do: the host runs the current deployer script, and the runners are built from the version the server runs.");
     expect(notice(closed)!.stepsLeft).toBeUndefined();
+  });
+
+  // BOS-2887: the hand card's own "then the runners" answer, so the owner never presses Build and update runners after it.
+  describe("approve, then update runners after the trial (BOS-2887)", () => {
+    afterEach(() => vi.useRealTimers());
+    const COMBINED = "Approve, then update runners after the trial";
+    const inbox = (c: Awaited<ReturnType<typeof setup>>) => path.join(c.dir, "inbox", "request.json");
+    /** The host's pass at `at` (its sign of life), with the offer rewritten so the poller runs (BOS-414). */
+    const tick = async (c: Awaited<ReturnType<typeof setup>>, at: string, over: Record<string, unknown>) => {
+      vi.setSystemTime(new Date(at));
+      await writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: at, ownership: [], paths: PATHS, deployer: { scriptSha: NEW, repoSha: NEW } }));
+      await c.available(over);
+      await c.selfDeploy.sync();
+    };
+    const approved = async (answer: string) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-10-20T12:00:10Z"));
+      const { c, card } = await handCard();
+      expect(card.options).toEqual(["Approve", COMBINED, "Not now"]);
+      expect((await c.req("POST", `/api/decisions/${card.id}/answer`, { answer })).statusCode).toBe(200);
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      return { c, todo: todo! };
+    };
+
+    it("leaves the runner step off the to-do, queues the update when the host runs the commit, and starts it after the trial", async () => {
+      const { c, todo } = await approved(COMBINED);
+      // The last deploy the host's deployer reported is an older automatic one to A: a hand-apply never replaces it.
+      const last = { result: "deployed", from: "0".repeat(40), to: A, ended: "2026-10-19T09:00:00Z" };
+      await c.db.insert(settings).values({ key: "self_deploy_last_server", value: last }).onConflictDoUpdate({ target: settings.key, set: { value: last } });
+      expect(todo.context).toMatchObject({ thenRunners: true });
+      const steps = (todo.context as { steps: string[] }).steps.join("\n");
+      expect(steps).not.toContain("Build and update runners");
+      expect(todo.question).toContain("Boss Man updates the runners (and the launcher) by itself after the trial");
+      // Not yet applied: nothing is queued.
+      await tick(c, "2026-10-20T12:01:00Z", HAND);
+      expect((await c.selfDeploy.overview()).runnerQueue).toBeNull();
+      // The owner applied it by hand: the server runs B (a hand-apply writes no deploy status). The runner update is
+      // queued, so the remaining-steps card has nothing to hold, and nothing is sent before the trial is over.
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      expect((await c.selfDeploy.overview()).runnerQueue).toMatchObject({ startsAt: expect.any(String) });
+      expect(await handLeft(c)).toHaveLength(0);
+      expect((await byId(c, todo.id)).status).toBe("answered");
+      await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+      // After the trial it starts by itself, for the version the server runs.
+      await tick(c, "2026-10-20T12:17:30Z", { ...HAND, deployed: B, tip: B });
+      expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+      // Once only: after it went to the host, a later pass queues nothing again.
+      await rm(inbox(c));
+      await tick(c, "2026-10-20T12:40:00Z", { ...HAND, deployed: B, tip: B });
+      await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+      expect((await c.selfDeploy.overview()).runnerQueue).toBeNull();
+    });
+
+    it("still queues it when the owner marked the to-do done before the host reported the new commit", async () => {
+      const { c, todo } = await approved(COMBINED);
+      expect((await c.req("POST", `/api/decisions/${todo.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      expect((await c.selfDeploy.overview()).runnerQueue).toMatchObject({ startsAt: expect.any(String) });
+    });
+
+    it("plain Approve keeps the runner step for the owner and queues nothing", async () => {
+      const { c, todo } = await approved("Approve");
+      expect(todo.context).not.toHaveProperty("thenRunners");
+      expect((todo.context as { steps: string[] }).steps.join("\n")).toContain("Build and update runners");
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      expect((await c.selfDeploy.overview()).runnerQueue).toBeNull();
+      expect((await handLeft(c))[0]!.context).toMatchObject({ handLeft: { runner: true } });
+    });
   });
 });
 

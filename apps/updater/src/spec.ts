@@ -147,7 +147,7 @@ export const LABEL_HELPER = "com.bossman.helper";
 export const RELEASE_FILE_NAME = "release-current.json";
 export const RELEASE_FILE_IN_LAUNCHER = "/run/release/release-current.json";
 
-export type HelperRelease = { version: string; launcher: string; runner: string; netguard: string; /** digests only: sha256:... */ };
+export type HelperRelease = { version: string; launcher: string; runner: string; netguard: string; /** BOS-2935: which image `runner` is a digest of; absent = the plain runner. */ runnerName?: "boss-man-runner" | "boss-man-runner-addons"; /** digests only: sha256:... */ };
 
 /**
  * BOS-2804: what ties the launcher's work to this install. The pack volume is the one compose declares and the updater fills (so a
@@ -169,7 +169,7 @@ export function launcherSpec(cfg: SwapReady, r: HelperRelease) {
   return {
     Image: `${cfg.registry}/boss-man-launcher@${r.launcher}`,
     User: "0:0",
-    Env: [...h.launcherEnv, `BOSSMAN_RUNNER_IMAGE=${cfg.registry}/boss-man-runner@${r.runner}`, `BOSSMAN_NETGUARD_IMAGE=${cfg.registry}/boss-man-netguard@${r.netguard}`, `BOSSMAN_RELEASE_FILE=${RELEASE_FILE_IN_LAUNCHER}`, ...launcherInstallEnv(cfg)],
+    Env: [...h.launcherEnv, `BOSSMAN_RUNNER_IMAGE=${cfg.registry}/${r.runnerName ?? "boss-man-runner"}@${r.runner}`, `BOSSMAN_NETGUARD_IMAGE=${cfg.registry}/boss-man-netguard@${r.netguard}`, `BOSSMAN_RELEASE_FILE=${RELEASE_FILE_IN_LAUNCHER}`, ...launcherInstallEnv(cfg)],
     Labels: { [lk]: lv, [LABEL_HELPER]: "launcher", [LABEL_RELEASE]: r.version, [LABEL_DIGEST]: r.launcher },
     Healthcheck: { Test: ["CMD", "node", "dist/check.js"], Interval: 5_000_000_000, Timeout: 5_000_000_000, Retries: 2, StartPeriod: 5_000_000_000 },
     HostConfig: {

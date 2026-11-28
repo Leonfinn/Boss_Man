@@ -44,6 +44,12 @@ describe("docker remove", () => {
     expect(f.seen.filter((l) => l.startsWith("GET")).length).toBe(3);
   });
 
+  it("removes the container's anonymous volumes with it (v=1) so the image's VOLUME lines don't leak", async () => {
+    const f = fakeSocket({ deleteStatus: 204 });
+    await dockerClient(f.sock).remove("ab23");
+    expect(f.seen.filter((l) => l.startsWith("DELETE"))).toEqual(["DELETE /containers/ab23?force=1&v=1"]);
+  });
+
   it("gives a plain message if the other removal never finishes", async () => {
     const f = fakeSocket({ deleteStatus: 409, deleteMessage: "removal of container ab23 is already in progress" });
     await expect(dockerClient(f.sock, { pollMs: 5, maxMs: 40 }).remove("ab23")).rejects.toThrow(/still removing the old container/);
@@ -52,6 +58,16 @@ describe("docker remove", () => {
   it("still fails on other errors", async () => {
     const f = fakeSocket({ deleteStatus: 500, deleteMessage: "boom" });
     await expect(dockerClient(f.sock).remove("ab23")).rejects.toThrow("Removing the runner failed: boom");
+  });
+});
+
+describe("docker removeVolume", () => {
+  it("removes without force; a volume in use (409) is left and reported false", async () => {
+    const ok = fakeSocket({ deleteStatus: 204 });
+    expect(await dockerClient(ok.sock).removeVolume("v1")).toBe(true);
+    expect(ok.seen).toEqual(["DELETE /volumes/v1"]);
+    const busy = fakeSocket({ deleteStatus: 409, deleteMessage: "volume is in use" });
+    expect(await dockerClient(busy.sock).removeVolume("v1")).toBe(false);
   });
 });
 

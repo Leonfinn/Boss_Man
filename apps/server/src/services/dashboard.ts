@@ -6,7 +6,7 @@ import { agents, costEvents, decisions, fundingSources, notifications, runners a
 import { liveRuns, runOriginQuery } from "./runs.js";
 import { cantMoveSql, isWorkingRun, waitsOnCheckFor } from "./agent-wip.js";
 import { passedReviewTickets } from "./review-kinds.js";
-import { blockedSplit } from "./go-live-note.js";
+import { blockedSplit, watchCounts } from "./go-live-note.js";
 import type { LimitInForce } from "./deploy-wait-hold.js";
 
 export const DAYS = 14;
@@ -128,6 +128,7 @@ export function dashboardService(
         .groupBy(tickets.systemState);
       const count = (s: string) => states.find((x) => x.state === s)?.n ?? 0;
       const blockedCounts = await blockedSplit(db, companyId);
+      const lane = await watchCounts(db, companyId);
       // BOS-1909: "Tasks in progress" is the counted work only (the WIP rule); the three groups that move by themselves are counted apart.
       const [groups] = await db
         .select({
@@ -135,7 +136,6 @@ export function dashboardService(
           counted: sql<number>`(count(*) filter (where ${tickets.systemState} = 'in_progress' and not ${tickets.recurring} and not ${cantMoveSql} and not ${waitsOnCheckFor(tickets)}))::int`,
           nextUp: sql<number>`(count(*) filter (where ${tickets.systemState} = 'ready' and ${tickets.nextUpAt} is not null))::int`,
           beingChecked: sql<number>`(count(*) filter (where (${tickets.systemState} = 'review' and ${tickets.checkHoldAt} is not null) or (${tickets.systemState} = 'in_progress' and not ${tickets.recurring} and not ${cantMoveSql} and ${waitsOnCheckFor(tickets)})))::int`,
-          mergedInProgress: sql<number>`(count(*) filter (where ${tickets.systemState} = 'in_progress' and ${tickets.mergedAt} is not null))::int`,
         })
         .from(tickets)
         .where(eq(tickets.companyId, companyId));
@@ -230,7 +230,9 @@ export function dashboardService(
           inProgressCounted: groups?.counted ?? 0,
           nextUp: groups?.nextUp ?? 0,
           beingChecked: groups?.beingChecked ?? 0,
-          watching: blockedCounts.liveCheck + (groups?.mergedInProgress ?? 0),
+          // BOS-2934: the lane in two counts, each watch once: merged and waiting for go-live, and live with its check running.
+          watching: lane.watching,
+          waitingGoLive: lane.goLive,
           inReview: count("review"),
           // inReview split in two, so the owner sees whether reviewers or the merge line hold work up.
           awaitingReview: count("review") - approved,

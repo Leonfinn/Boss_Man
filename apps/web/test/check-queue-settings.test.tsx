@@ -3,7 +3,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CheckQueueSetting } from "../src/pages/Settings";
 
-// Settings → Server and runner → Checks (BOS-798): the owner's switch for the server-owned check queue and its slots.
+// Settings → Server and runner → Checks (BOS-798): the server-owned check queue's slots and switches. BOS-1503 retired the
+// "legacy" mode, so there is no choice of who runs the checks.
 
 afterEach(() => {
   cleanup();
@@ -11,36 +12,35 @@ afterEach(() => {
 });
 
 const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } });
-const view = { mode: "legacy", slots: 1, maxSlots: 8, defaultSlots: 1, runnersTooOld: [] as string[] };
+const view = { slots: 1, maxSlots: 8, defaultSlots: 1, runnersTooOld: [] as string[] };
 
 describe("Checks in Settings", () => {
-  it("shows both modes with a plain line each, and saves the switch to server with the slots", async () => {
+  it("offers no choice of who runs the checks (BOS-1503), says what the queue does, and saves the slots with no mode", async () => {
     const calls: Array<{ method: string; body: unknown }> = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (_url: string, init?: RequestInit) => {
         calls.push({ method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : null });
-        return json(init?.method === "PUT" ? { ...view, mode: "server", slots: 2, cancelled: 0 } : view);
+        return json(init?.method === "PUT" ? { ...view, slots: 2 } : view);
       }),
     );
     render(<CheckQueueSetting />);
-    const legacy = (await screen.findByRole("radio", { name: /Each agent runs its own/ })) as HTMLInputElement;
-    const server = screen.getByRole("radio", { name: /Boss Man runs them/ }) as HTMLInputElement;
-    expect(legacy.checked).toBe(true);
-    expect(server.parentElement!.textContent).toContain("woken with the result");
-    expect(server.parentElement!.textContent).toContain("merge check");
+    const intro = await screen.findByTestId("check-queue-intro");
+    expect(intro.textContent).toContain("woken with the result");
+    expect(intro.textContent).toContain("merge check");
+    expect(screen.queryAllByRole("radio")).toEqual([]);
+    expect(screen.queryByText(/Each agent runs its own|legacy/i)).toBeNull();
     const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
     expect(save.disabled).toBe(true); // nothing changed yet
-    fireEvent.click(server);
     fireEvent.change(screen.getByLabelText(/Checks at once/), { target: { value: "2" } });
     fireEvent.click(save);
     await vi.waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
-    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ mode: "server", slots: 2, train: false }); // the merge train switch (BOS-1366) is sent as shown: off
+    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ slots: 2, train: false }); // the merge train switch (BOS-1366) is sent as shown: off
   });
 
   it("BOS-1803: the background lane wait shows only when the server knows it, saves 0 to 1440 minutes, and refuses a blank", async () => {
     const calls: Array<{ method: string; body: unknown }> = [];
-    const v = { ...view, mode: "server", laneAgeMinutes: 120, defaultLaneAgeMinutes: 120 };
+    const v = { ...view, laneAgeMinutes: 120, defaultLaneAgeMinutes: 120 };
     vi.stubGlobal(
       "fetch",
       vi.fn(async (_url: string, init?: RequestInit) => {
@@ -59,12 +59,12 @@ describe("Checks in Settings", () => {
     fireEvent.change(field, { target: { value: "0" } });
     fireEvent.click(save);
     await vi.waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
-    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ mode: "server", slots: 1, train: false, laneAgeMinutes: 0 });
+    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ slots: 1, train: false, laneAgeMinutes: 0 });
     cleanup();
     // An older server sends no lane age: no field, and nothing extra is saved.
     vi.stubGlobal("fetch", vi.fn(async () => json(view)));
     render(<CheckQueueSetting />);
-    await screen.findByRole("radio", { name: /Each agent runs its own/ });
+    await screen.findByLabelText(/Checks at once/);
     expect(screen.queryByLabelText(/Background lane gives way for/)).toBeNull();
   });
 
@@ -79,7 +79,7 @@ describe("Checks in Settings", () => {
   it("BOS-1602: the owner sets the company runner's split (2 of 3 kept for merges), and each worker row says what it takes", async () => {
     const calls: Array<{ method: string; body: unknown }> = [];
     const worker = { id: "w1", name: "NAS", enabled: true, connected: true, slots: 2, reportedSlots: null, limit: 2, takes: "checks", mergeKept: 0, checkThreads: null, checkMemoryMb: null, imageCommit: null, toolchain: null, lastSeenAt: null, companies: [], reason: null };
-    const v = { ...view, mode: "server", slots: 3, runnerPolicy: { takes: "both", mergeKept: 0 }, workers: [worker] };
+    const v = { ...view, slots: 3, runnerPolicy: { takes: "both", mergeKept: 0 }, workers: [worker] };
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -96,7 +96,7 @@ describe("Checks in Settings", () => {
     fireEvent.change(kept, { target: { value: "2" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await vi.waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
-    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ mode: "server", slots: 3, train: false, runnerPolicy: { takes: "both", mergeKept: 2 } });
+    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({ slots: 3, train: false, runnerPolicy: { takes: "both", mergeKept: 2 } });
   });
 
   it("BOS-1498: shows what memory the runners are given and why", async () => {

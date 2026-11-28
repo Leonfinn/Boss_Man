@@ -8,7 +8,7 @@ import { moveHelpers } from "./helpers.js";
 import { installPack, type PackOptions } from "./pack.js";
 import { imageRef, pullByDigest, tagCurrentImages, type PullOptions } from "./pull.js";
 import { getVerifiedRelease, type ReleaseDeps } from "./release.js";
-import { compareVersions, IMAGE_NAMES, type Instruction } from "./schema.js";
+import { ADDONS_IMAGE, compareVersions, REQUIRED_IMAGE_NAMES, type Instruction } from "./schema.js";
 import { NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
@@ -64,23 +64,41 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
     if (release.missing.length > 0) throw new UpdaterError("incomplete_release", `This release does not list every image the updater needs (missing: ${release.missing.join(", ")}), so the move was refused.`);
     if (!restore) {
       state.update({ stage: "pulling" });
-      for (const name of IMAGE_NAMES) {
+      for (const name of REQUIRED_IMAGE_NAMES) {
         const img = release.images[name]!;
         await pullByDigest(docker, cfg.registry, name, img.digest, { arch: cfg.arch, ...deps.pull });
       }
       // BOS-2925: tag this release's images so a later prune (which never takes tagged images) cannot remove them.
-      await tagCurrentImages(docker, cfg.registry, IMAGE_NAMES.map((name) => ({ name, digest: release.images[name]!.digest })));
+      await tagCurrentImages(docker, cfg.registry, REQUIRED_IMAGE_NAMES.map((name) => ({ name, digest: release.images[name]!.digest })));
+      // BOS-2935: the add-ons runner is optional and never blocks the update. Flag on and the image pulls: the launcher gets it.
+      // Flag on and the release lacks it or the pull fails: the plain runner is used and the report says so. Flag off: plain.
+      let runnerImage: "plain" | "addons" = "plain";
+      let addonsNote: string | null = null;
+      if (ins.runnerAddons) {
+        const addons = release.images[ADDONS_IMAGE];
+        if (!addons) addonsNote = "Runner add-ons are on, but this release has no runner image with them, so the runners use the plain image without the browser tools. They switch over by themselves at the first release that has one.";
+        else {
+          try {
+            await pullByDigest(docker, cfg.registry, ADDONS_IMAGE, addons.digest, { arch: cfg.arch, ...deps.pull });
+            await tagCurrentImages(docker, cfg.registry, [{ name: ADDONS_IMAGE, digest: addons.digest }]);
+            runnerImage = "addons";
+          } catch {
+            addonsNote = "Runner add-ons are on, but the runner image with them could not be downloaded, so the runners use the plain image without the browser tools. Install again later to retry.";
+          }
+        }
+      }
+      state.update({ runnerImage, addonsNote });
     }
     if (isSwap(deps) && release.installLayout !== null && release.installLayout > LAYOUT) {
       // A newer layout than this updater builds: update the updater first, which carries the move on (section 8), else refuse.
-      if ((await selfUpdate(deps, release, { version: ins.version, serverDigest: ins.serverDigest })) === "handed-over") return;
+      if ((await selfUpdate(deps, release, { version: ins.version, serverDigest: ins.serverDigest, ...(ins.runnerAddons !== undefined ? { runnerAddons: ins.runnerAddons } : {}) })) === "handed-over") return;
       if (state.get().stage !== "failed") checkLayout(release.installLayout);
       return;
     }
     if (isSwap(deps)) checkLayout(release.installLayout);
     if (!restore) {
       state.update({ stage: "installing-pack" });
-      const runner = release.images["boss-man-runner"]!;
+      const runner = release.images[state.get().runnerImage === "addons" ? ADDONS_IMAGE : "boss-man-runner"]!;
       await installPack(docker, cfg, imageRef(cfg.registry, runner.name, runner.digest), release.packHash, { timeoutMs: cfg.packTimeoutMs, ...deps.pack });
     }
     if (!isSwap(deps)) {
@@ -93,6 +111,10 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
     if (state.get().stage === "done" && !restore) {
       const moved = await moveHelpers(deps, release);
       if (moved === "pending") state.update({ report: { level: "problem", text: `Updated to ${ins.version}. ${state.get().helpers.note ?? ""}`.trim(), at: new Date().toISOString(), acknowledged: false } });
+      // BOS-2935: the plain warning when add-ons were asked for and not delivered, in the same report the owner already reads.
+      const note = state.get().addonsNote;
+      const rep = state.get().report;
+      if (note && rep && !rep.text.includes(note)) state.update({ report: { ...rep, level: "problem", text: `${rep.text} ${note}`.trim(), acknowledged: false } });
       await selfUpdate(deps, release, null);
       // BOS-2925: last of all, and only when the whole move is done (a move that stopped earlier prunes nothing).
       if (state.get().stage === "done") await pruneAfterSwap(deps);

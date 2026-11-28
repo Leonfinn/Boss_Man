@@ -30,7 +30,7 @@ import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mergeFacts, recordTicketMerge } from "./ticket-merges.js";
 import { landingTurns } from "./landing-turn.js";
-import { cardHeld, CHECK_MERGED_KEY, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, WAIT_FOR_CI_KEY, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type NotifyHook } from "./review-common.js";
+import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, WAIT_FOR_CI_KEY, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type NotifyHook } from "./review-common.js";
 
 export type ReviewDeps = {
     runners: ReturnType<typeof runnersService>;
@@ -563,12 +563,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     return w.status === "steered" ? "sent to the running agent" : "the assignee will be woken with it";
   }
 
-  /** BOS-313: whether the merge gate checks the merged result it pushes. Off until the owner turns it on; off keeps the old path. */
-  async function checkMergedResult(): Promise<boolean> {
-    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, CHECK_MERGED_KEY));
-    return row?.value === true;
-  }
-
   /** BOS-1070: whether the merge gate waits for the git host's CI on the merge commit. Off until the owner turns it on; off keeps today's path. */
   async function waitForCi(): Promise<boolean> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, WAIT_FOR_CI_KEY));
@@ -741,7 +735,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     setGitNote,
     wait,
     tellAgent,
-    checkMergedResult,
     waitForCi,
     mergeCarry,
     mergeRetarget,

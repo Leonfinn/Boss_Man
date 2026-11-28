@@ -24,7 +24,7 @@ export const ALLOWED_CALLS: readonly Allowed[] = [
   { method: "GET", pattern: new RegExp(`^/images/${IMAGE_REF}/json$`), what: "read back a pulled image's digest" },
   { method: "DELETE", pattern: new RegExp(`^/images/${IMAGE_REF}$`), what: "delete an image whose digest did not match" },
   { method: "POST", pattern: /^\/images\/prune\?filters=%7B%22dangling%22%3A%5B%22true%22%5D%2C%22until%22%3A%5B%22[0-9]{1,5}h%22%5D%7D$/, what: "remove old untagged images no container uses, after a finished swap (BOS-2925)" },
-  { method: "POST", pattern: new RegExp(`^/images/${IMAGE_REF}/tag\\?repo=[A-Za-z0-9._%-]{1,300}boss-man-(server|launcher|netguard|runner|updater)&tag=current$`), what: "tag a pulled release image `:current` so the prune keeps it (BOS-2925)" },
+  { method: "POST", pattern: new RegExp(`^/images/${IMAGE_REF}/tag\\?repo=[A-Za-z0-9._%-]{1,300}boss-man-(server|launcher|netguard|runner|runner-addons|updater)&tag=current$`), what: "tag a pulled release image `:current` so the prune keeps it (BOS-2925)" },
   // 941b: the swap.
   { method: "GET", pattern: /^\/containers\/json\?all=1&filters=[A-Za-z0-9%._=-]{1,300}$/, what: "list this install's containers by label (colours, standby)" },
   { method: "POST", pattern: new RegExp(`^/containers/${ID}/stop\\?t=[0-9]{1,4}$`), what: "stop a container of this install (the old colour becomes the standby)" },

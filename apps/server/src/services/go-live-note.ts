@@ -1,7 +1,8 @@
 // BOS-1546: a merged ticket that only waits to go live says so in plain words on the board card and the ticket page,
 // so it doesn't look stalled in Blocked. Display only: it reads the wait the ticket already stores (goLiveWait) and the
 // owner's open update cards (the Updates waiting list); nothing here changes a state or a merge.
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { ticketRef, type GoLiveWait } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, tickets } from "../db/schema.js";
@@ -31,6 +32,24 @@ export async function blockedSplit(
     .orderBy(asc(tickets.stateChangedAt), asc(tickets.id))
     .limit(1);
   return { blocked: (r?.all ?? 0) - live, liveCheck: live, oldest: o ? { at: o.at, ticketId: o.id, ref: ticketRef(o.prefix, o.number) ?? null } : null };
+}
+
+/**
+ * BOS-2934: the "Merged, watching" lane of a company as two counts, the SQL twin of watchGroup (shared): goLive (merged,
+ * and it or, for a check ticket, its build still waits for the update) and watching (live, after-merge check running).
+ * A check ticket whose build is itself still in the lane counts once, as the build. Blocked and In progress, as the lane.
+ */
+export async function watchCounts(db: Db, companyId: string): Promise<{ goLive: number; watching: number }> {
+  const p = alias(tickets, "p");
+  const inLane = sql`(${tickets.mergeCommit} is not null or (${p.mergeCommit} is not null and not (${p.systemState} = 'done' and ${p.outcome} is not distinct from 'cancelled')))`;
+  const parentInLane = sql`(${p.id} is not null and ${p.systemState} in ('blocked', 'in_progress') and ${p.mergeCommit} is not null)`;
+  const waiting = sql`(case when ${tickets.mergeCommit} is not null then ${tickets.goLiveWait} is not null else ${p.goLiveWait} is not null end)`;
+  const [r] = await db
+    .select({ goLive: sql<number>`count(*) filter (where ${waiting})::int`, watching: sql<number>`count(*) filter (where not ${waiting})::int` })
+    .from(tickets)
+    .leftJoin(p, eq(p.id, tickets.checksTicketId))
+    .where(and(eq(tickets.companyId, companyId), inArray(tickets.systemState, ["blocked", "in_progress"]), inLane, sql`not ${parentInLane}`));
+  return { goLive: r?.goLive ?? 0, watching: r?.watching ?? 0 };
 }
 
 /** The owner's open server-update and runner-update cards of a company, by target (null when there is none). */

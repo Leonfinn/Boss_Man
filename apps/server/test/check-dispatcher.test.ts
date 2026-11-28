@@ -16,7 +16,8 @@ async function setup(
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
-  if (mode === "server") await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: "server" });
+  // BOS-1503: the row is no longer read; "legacy" seeds an old install's row to prove it changes nothing.
+  await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: mode });
   const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}` }).returning();
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
   const [r] = await db.insert(runners).values({ companyId: co!.id, tokenHash: `h${Math.random()}` } as never).returning();
@@ -92,11 +93,11 @@ describe("check dispatcher", () => {
     expect(s.d.idleSlots(s.runner.companyId)).toEqual([]);
   });
 
-  it("does nothing in legacy mode", async () => {
+  it("starts jobs on an install whose stored setting still says legacy (BOS-1503)", async () => {
     const s = await setup("legacy");
     await s.req("t1");
     await s.d.pump();
-    expect(s.sent).toHaveLength(0);
+    expect(s.sent).toHaveLength(1);
   });
 
   it("hands the owner's private-details list to the runner with the job (BOS-979), and still runs without one", async () => {

@@ -9,7 +9,7 @@ import type { Db } from "../db/client.js";
 import { decisions, notifications } from "../db/schema.js";
 import type { NotifyInput } from "./notifications.js";
 
-/** How long Decisions shows the notice: the ticket asks for at least an hour. */
+/** How long Decisions shows the notice unfolded ("Left your list recently"): the ticket asks for at least an hour. The fold keeps it CLOSED_KEEP_MS. */
 export const NOTICE_MS = 2 * 3_600_000;
 /** The owner opened the card's steps, approved it or reported a failed step this recently: they may be mid-way, so the feed is told too. */
 export const ENGAGED_MS = 30 * 60_000;
@@ -261,15 +261,26 @@ export async function leaveClosedNotice(db: Db, id: string, notice: ClosedNotice
 }
 
 /**
- * The owner cards Boss Man closed whose notice is still showing, newest first: what Decisions puts where the
+ * BOS-2783: how long a closed card stays in Decisions' "Closed in the last 30 days" fold, with its steps to read.
+ * `until` (NOTICE_MS) only decides the unfolded "Left your list recently" lines; until 28 Nov it also cut the fold,
+ * so a by-hand update card closed in the morning had no steps left to read by the afternoon.
+ */
+export const CLOSED_KEEP_MS = 30 * 86_400_000;
+/** The most closed cards the fold lists, newest first. */
+export const CLOSED_KEEP_MAX = 50;
+
+/**
+ * The owner cards Boss Man closed in the last CLOSED_KEEP_MS, newest first: what Decisions puts where the
  * card was. The whole context goes back, so the steps the card showed stay readable (and nothing to press).
  */
 export async function recentClosedNotices(db: Db, now = new Date()) {
+  const at = sql`(${decisions.context}->'closedNotice'->>'at')::timestamptz`;
   const rows = await db
     .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, answeredAt: decisions.answeredAt })
     .from(decisions)
-    .where(and(ne(decisions.status, "open"), eq(decisions.tier, "owner"), sql`(${decisions.context}->'closedNotice'->>'until')::timestamptz > ${now.toISOString()}::timestamptz`))
-    .limit(20);
+    .where(and(ne(decisions.status, "open"), eq(decisions.tier, "owner"), sql`${at} > ${new Date(now.getTime() - CLOSED_KEEP_MS).toISOString()}::timestamptz`))
+    .orderBy(desc(at))
+    .limit(CLOSED_KEEP_MAX);
   return rows
     .map((r) => ({ ...r, notice: (r.context as { closedNotice: ClosedNotice }).closedNotice }))
     .sort((x, y) => y.notice.at.localeCompare(x.notice.at));

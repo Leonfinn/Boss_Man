@@ -56,6 +56,14 @@ describe("check ticket results: the rules", () => {
     expect(checkTicketDoneRefusal(crit, "1 pass: 79 runs", 2)).toContain('Not reported: "Wording matches"');
     expect(checkTicketDoneRefusal(crit, "1 pass: 79 runs; 2 fail: old text", 2)).toBeNull();
     expect(checkTicketDoneRefusal(["Banner waits"], "1 pass: 79 GitHub runs", 1)).toBeNull();
+    // BOS-2942: "Criterion 4 passed" is read as a numbered pass; a unnumbered word guess is refused, never read as fail.
+    const red = ["Each red main run has its own fix ticket"];
+    expect(checkTicketDoneRefusal(red, "Criterion 1 passed", 1)).toBeNull();
+    expect(checkTicketDoneRefusal(red, "1 passed: two runs", 1)).toBeNull();
+    expect(checkTicketDoneRefusal(red, "Each red main run has its own fix ticket, ok", 1)).toContain("Only guessed from other words");
+    const clash = checkTicketDoneRefusal(red, "Criterion 1 passed. Two red main runs each opened their own fix ticket", 1);
+    expect(clash).toContain("another sentence of the summary reads as a fail");
+    expect(clash).toContain('"1 pass: <what you saw>"');
     // No criteria: checkTicketVerdict can never pass, so the close is refused too.
     expect(checkTicketDoneRefusal([], "1 pass", 1)).toContain("no criteria of its own");
   });
@@ -676,18 +684,20 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       expect((await c.row(checks.find((x) => x.checksCriterion === 3)!.id)).systemState).toBe("blocked");
     });
 
-    it("a check stored before the change, with or without a watch date, is never closed or warned by it", async () => {
+    // BOS-2934 changed this: a check from before BOS-2863 now gets an end too (it was never closed or warned before).
+    it("a check stored before the change, past its 7 days, gets a day's notice and is warned before it closes", async () => {
       const c = await setup();
       const { made, liveAt } = await mergedBuild(c, [EVENT]);
       const [check] = await checksOf(c, made.id!);
       const old = new Date(EVENT_CHECK_END_FROM.getTime() - 3_600_000);
-      for (const watchUntil of [null, new Date(liveAt.getTime() + 2 * DAY)]) {
-        await c.db.update(tickets).set({ systemState: "blocked", createdAt: old, watchUntil }).where(eq(tickets.id, check!.id));
-        const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
-        expect(await sweep(c, new Date(liveAt.getTime() + 30 * DAY), woken)).toEqual({ warned: 0, closed: 0 });
-        expect(woken).toEqual([]);
-      }
-      expect((await c.row(check!.id)).systemState).toBe("blocked");
+      await c.db.update(tickets).set({ systemState: "blocked", createdAt: old, watchUntil: new Date(liveAt.getTime() + 2 * DAY) }).where(eq(tickets.id, check!.id));
+      const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
+      const at = new Date(liveAt.getTime() + 30 * DAY);
+      expect(await sweep(c, at, woken)).toEqual({ warned: 1, closed: 0 });
+      expect(woken.map((w) => w.ticketId)).toEqual([check!.id]);
+      expect((await c.row(check!.id)).watchUntil?.toISOString()).toBe(new Date(at.getTime() + DAY).toISOString());
+      expect(await sweep(c, new Date(at.getTime() + DAY + 60_000), woken)).toEqual({ warned: 0, closed: 1 });
+      expect((await c.row(check!.id)).systemState).toBe("done");
     });
 
     it("an author's earlier end date wins, and a build not yet live has no end", async () => {

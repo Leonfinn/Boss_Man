@@ -15,6 +15,7 @@ import { MERGE_LINE_KIND, type MergeLineEvent } from "../src/services/merge-line
 import { LOCK_RETRY_ATTEMPTS, setInfraRetryBase, setLockRetryBase } from "../src/services/review.js";
 import { recordFailedAttempt } from "../src/services/merge-failures.js";
 import { approveAndWait } from "./helpers.js";
+import { fakeGitea, landByPullRequest, pushed } from "./helpers/pr-landing.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
@@ -45,17 +46,23 @@ const MERGED = { status: "merged", commit: "c".repeat(40) };
 
 type Answers = { verify?: unknown; merge?: unknown; carried?: unknown };
 
-async function setup(answers: Answers = {}) {
+// The app is built once for the file, so its fetch goes through this; a pull-request setup swaps in a fake Gitea.
+let fetchFake: typeof globalThis.fetch = (...f) => globalThis.fetch(...f);
+
+/** pr: land by pull request (helpers/pr-landing.ts), whose checks still run through the in-process gate (BOS-1503). */
+async function setup(answers: Answers = {}, opts: { pr?: boolean } = {}) {
   const a: Answers = { verify: PASS, merge: MERGED, carried: { carried: [] }, ...answers };
   await shared.reset();
   const { db } = shared;
-  const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" }));
+  fetchFake = opts.pr ? fakeGitea() : (...f) => globalThis.fetch(...f);
+  const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: ((...f: Parameters<typeof globalThis.fetch>) => fetchFake(...f)) as typeof globalThis.fetch }));
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git", verifyCommand: "scripts/check-all.sh" });
+  if (opts.pr) await landByPullRequest(req, project.id, company.id);
+  await req("PATCH", `/api/projects/${project.id}`, { ...(opts.pr ? {} : { repoUrl: "https://github.com/Leonfinn/customer-app.git" }), verifyCommand: "scripts/check-all.sh" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
   let offline = false;
@@ -67,6 +74,7 @@ async function setup(answers: Answers = {}) {
     if (c.type === "workspace.diff") reply(DIFF);
     if (c.type === "workspace.verify") reply(typeof a.verify === "function" ? (a.verify as (c: unknown) => unknown)(c) : a.verify);
     if (c.type === "workspace.merge") reply(typeof a.merge === "function" ? (a.merge as (c: unknown) => unknown)(c) : a.merge);
+    if (c.type === "workspace.push") reply(pushed(c.ticketId, DIFF.head));
     if (c.type === "workspace.carried") {
       if (a.carried === "error") queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: "runner busy" }));
       else reply(a.carried);
@@ -121,7 +129,8 @@ describe("each reason is written by the real merge path (BOS-1461)", () => {
   }, 30_000);
 
   it("lock_timeout: no row on the retries, one when the tries have run out", async () => {
-    const c = await setup({ verify: GAVE_UP });
+    // The lock-wait retries are the in-process gate's, so this lands by pull request.
+    const c = await setup({ verify: GAVE_UP }, { pr: true });
     await approveAndWait(c.req, c.ticket.id);
     expect(c.sent.filter((x) => x.type === "workspace.verify")).toHaveLength(LOCK_RETRY_ATTEMPTS);
     expect(await c.failed()).toMatchObject([{ reason: "lock_timeout" }]);

@@ -29,6 +29,10 @@ export const isGateRerun = (j: Pick<CheckJob, "kind" | "command">) => j.kind ===
 export const CHECK_SLOTS_KEY = "check_slots";
 /** The merge train switch (BOS-1366): approved tickets land in order, each checked on main plus the ones ahead. Off by default. */
 export const MERGE_TRAIN_KEY = "merge_train";
+/**
+ * BOS-1503: the old "legacy or server" switch. The server queue is the only mode now and nothing reads this row; a migration
+ * sets it to "server" so a previous server version switched back in by blue/green still runs the queue. Tests seed it.
+ */
 export const CHECK_QUEUE_MODE_KEY = "check_queue_mode";
 export const DEFAULT_CHECK_SLOTS = 1;
 /** Why a queued job was cancelled when a newer request of the same ticket replaced it: not a failure, the newer job is the live one. */
@@ -48,7 +52,6 @@ export const PLACE_KEEP_MS = 30 * 60_000;
 export type CheckKind = "merge" | "pre_review";
 export type CheckScope = "quick" | "full";
 export type CheckJob = typeof checkJobs.$inferSelect;
-export type CheckQueueMode = "server" | "legacy";
 
 const LIVE = ["queued", "running"] as const;
 const SCOPE_RANK: Record<string, number> = { quick: 0, full: 1 };
@@ -163,22 +166,13 @@ const declineOf = (j: CheckJob, code: CheckDecline["code"], text: string, expect
 export type MachineView = { workerId: string | null; limit: number; policy: SlotPolicy };
 
 export function checkQueue(db: Db) {
-  async function mode(): Promise<CheckQueueMode> {
-    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, CHECK_QUEUE_MODE_KEY));
-    return row?.value === "server" ? "server" : "legacy";
-  }
-
   async function slots(): Promise<number> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, CHECK_SLOTS_KEY));
     const n = Number(row?.value);
     return Number.isInteger(n) && n >= 1 ? Math.min(n, MAX_CHECK_SLOTS) : DEFAULT_CHECK_SLOTS;
   }
 
-  /** The owner's switch (Settings → Server and runner → Limits and checks, BOS-798). Owner-only routes call these; no agent tool does. */
-  async function setMode(value: CheckQueueMode): Promise<void> {
-    await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-  }
-
+  /** The owner's slot count (Settings → Server and runner → Limits and checks, BOS-798). Owner-only routes call this; no agent tool does. */
   async function setSlots(n: number): Promise<void> {
     if (!Number.isInteger(n) || n < 1 || n > MAX_CHECK_SLOTS) throw new Error(`Check slots must be a whole number from 1 to ${MAX_CHECK_SLOTS}.`);
     await db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: n }).onConflictDoUpdate({ target: settings.key, set: { value: n } });
@@ -193,11 +187,6 @@ export function checkQueue(db: Db) {
   async function setRunnerPolicy(p: SlotPolicy): Promise<void> {
     const value = readPolicy(p);
     await db.insert(settings).values({ key: RUNNER_SLOT_POLICY_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-  }
-
-  /** Jobs still waiting to start, in every company: switching back to legacy cancels them, since nothing would start them. */
-  async function queuedIds(): Promise<string[]> {
-    return (await db.select({ id: checkJobs.id }).from(checkJobs).where(eq(checkJobs.state, "queued"))).map((r) => r.id);
   }
 
   /** Queue a check, or hand back the job that already answers the request. */
@@ -764,7 +753,7 @@ export function checkQueue(db: Db) {
       .slice(0, 5)
       .map((j) => ({ id: j.id, ticketId: j.ticketId, kind: j.kind, state: j.state, reason: j.reason }));
     const mains = await db.select({ id: projects.id, name: projects.name, state: projects.mainState, since: projects.mainStateSince, commit: projects.mainStateCommit }).from(projects).where(eq(projects.companyId, companyId));
-    return { mode: await mode(), slots: await slots(), running, queued, held, recent, main: mains.map((m) => ({ projectId: m.id, project: m.name, state: m.state, since: m.since, commit: m.commit })) };
+    return { slots: await slots(), running, queued, held, recent, main: mains.map((m) => ({ projectId: m.id, project: m.name, state: m.state, since: m.since, commit: m.commit })) };
   }
 
   /**
@@ -855,7 +844,7 @@ export function checkQueue(db: Db) {
       at: r.job.endedAt!.toISOString(),
       stageLine: stageLine(r.job, limit),
     }));
-    return { mode: await mode(), slots: limit, running: runningJobs.length, rows, finished };
+    return { slots: limit, running: runningJobs.length, rows, finished };
   }
 
   /**
@@ -906,5 +895,5 @@ export function checkQueue(db: Db) {
 
   const place = (ticketId: string) => mergePlace(db, ticketId);
 
-  return { list, mode, slots, setMode, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, laneAge, setLaneAge, place, liveMergeOrder, queuedIds, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, laneAge, setLaneAge, place, liveMergeOrder, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }
