@@ -121,8 +121,39 @@ if [[ ! -f $WDEST || $WRAPPER == 1 ]]; then
     echo "install-deployer: this version has no scripts/deployer-run.sh; the run wrapper is not installed."
   else
     put scripts/deployer-run.sh "$WDEST" 0 || exit 1
-    echo "install-deployer: the run wrapper is at $WDEST. Point the schedule (cron or the systemd timer) at it instead of host-deployer.sh."
+    echo "install-deployer: the run wrapper is at $WDEST."
     did=1
+  fi
+fi
+
+# BOS-2884: switch the schedule that setup-host-deployer.sh wrote (the systemd service, or the /etc/cron.d file) to the wrapper.
+# Only a file that is still exactly what setup wrote (it runs this host's host-deployer.sh) is rewritten, beside it and renamed
+# (atomic); a schedule the owner changed, or TrueNAS (cron lives in its own database), is left alone and the owner is told.
+# Nothing is touched while the wrapper is missing. Safe to run twice: the second run finds nothing to change.
+ETC="${BOSSMAN_ETC:-/etc}" SYSTEMCTL="${BOSSMAN_SYSTEMCTL:-systemctl}"
+switch_schedule() { # file prefix-that-must-match-the-line
+  local f=$1 line=$2 tmp
+  [[ -f $f && ! -L $f ]] || return 1
+  grep -qF -- "$line$DEST" "$f" || return 1
+  if ((DRY)); then echo "[dry-run] would point $f at $WDEST"; return 0; fi
+  tmp="$(mktemp "$f.XXXXXX")"; TMPS+=("$tmp")
+  while IFS= read -r l || [[ -n $l ]]; do
+    if [[ $l == "$line$DEST"* ]]; then printf '%s\n' "${l/"$line$DEST"/"$line$WDEST"}"; else printf '%s\n' "$l"; fi
+  done <"$f" >"$tmp"
+  chmod --reference="$f" "$tmp"; if [[ $(id -u) == 0 ]]; then chown --reference="$f" "$tmp"; fi
+  mv -f "$tmp" "$f"
+  echo "install-deployer: $f now runs the run wrapper ($WDEST)."
+  SCHED_CHANGED=1
+}
+SCHED_CHANGED=0
+if [[ -x $WDEST ]]; then
+  unit_changed=0
+  if switch_schedule "$ETC/systemd/system/boss-man-deployer.service" "ExecStart="; then unit_changed=1; fi
+  switch_schedule "$ETC/cron.d/boss-man-deployer" "* * * * * root " || true
+  if ((unit_changed)) && ! ((DRY)); then "$SYSTEMCTL" daemon-reload || echo "install-deployer: systemctl daemon-reload failed; run it by hand." >&2; fi
+  if ((SCHED_CHANGED)); then did=1; fi
+  if ! grep -qsF -- "$WDEST" "$ETC/systemd/system/boss-man-deployer.service" "$ETC/cron.d/boss-man-deployer"; then
+    echo "install-deployer: no schedule written by setup-host-deployer.sh points at $WDEST. If the schedule is a TrueNAS cron job or your own, change its command to $WDEST (docs/09-self-deploy.md, The way back). Until then deployer script changes still go by hand."
   fi
 fi
 ((did)) || true

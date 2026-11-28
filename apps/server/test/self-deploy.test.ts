@@ -367,6 +367,27 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(d!.question).toContain("as administrator (root) on your server");
     expect(d!.question).toContain("old copy is put back");
     expect(ctxd.update!.risks.join(" ")).toContain("as administrator (root) on your server");
+    // Every word, so a typo in the owner-facing sentence is caught (the double "in" of round 1).
+    expect(d!.question).toContain("host-deployer.sh and daily-backup.sh. Deploy puts them in with the rest.");
+    expect(d!.question).not.toMatch(/\b(\w+) \1\b/);
+  });
+
+  it("while the host's schedule does not run the run wrapper, the card stays on the by-hand path and says the one step that turns approve on (BOS-2884)", async () => {
+    const c = (ctx = await setup());
+    await c.available({
+      commits: [{ sha: B, subject: "Change the deployer" }],
+      paths: ["scripts/host-deployer.sh"],
+      infraPaths: ["scripts/host-deployer.sh"],
+      rootScripts: "hand",
+      rootReason: "the run wrapper (deployer-run.sh) is not what the schedule runs yet, so a bad new deployer copy would have no way back",
+      rootPaths: ["scripts/host-deployer.sh"],
+    });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    const ctxd = d!.context as { infra?: boolean; update?: { risks: string[] } };
+    expect(ctxd.infra).toBe(true);
+    expect(ctxd.update!.risks.join(" ")).toContain("change the server's every-minute schedule to run deployer-run.sh");
+    expect(ctxd.update!.risks.join(" ")).toContain("no way back");
   });
 
   it("tells the owner once, naming the failed version, when the wrapper put the old deployer copy back (BOS-2884)", async () => {
@@ -379,6 +400,9 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(told).toHaveLength(1);
     expect(told[0]!.body).toContain(B.slice(0, 8));
     expect(told[0]!.body).toContain("exited with 3");
+    // Nothing for the owner to do: a flag, not a page to their phone (the team fixes it).
+    expect(told[0]!.level).toBe("flag");
+    expect(told[0]!.body).not.toContain("Nothing for you to do");
   });
 
   it("an older host (no rootScripts) keeps the by-hand card for a root-run script change (BOS-2884)", async () => {

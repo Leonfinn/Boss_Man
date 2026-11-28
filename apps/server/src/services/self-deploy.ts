@@ -44,7 +44,7 @@ const KEEP_OTHER_COMMITS = 30;
 export function rootRunWords(files: string[]): string {
   const names = files.map((f) => f.replace(/^scripts\//, ""));
   const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0]!;
-  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}`;
+  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}`;
 }
 
 const Available = z.object({
@@ -57,6 +57,8 @@ const Available = z.object({
   // BOS-2884: the host's ROOT_SCRIPTS setting and the root-run scripts this range changes. Absent from an older host script.
   rootScripts: z.string().optional(),
   rootPaths: z.array(z.string()).optional(),
+  /** Why the host treats approve as hand (the run wrapper is not what its schedule runs). Absent or empty when approve is in effect. */
+  rootReason: z.string().optional(),
   runnerChanged: z.boolean().default(false),
   // What the host really looks like (BOS-269). Absent from an older host script: the card then says it can't tell.
   srcDir: z.string().optional(),
@@ -900,6 +902,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const rootRun = target === "server" && !infra && a?.rootScripts === "approve" ? (a?.rootPaths ?? []) : [];
     if (rootRun.length) risks.push(rootRunWords(rootRun));
     else if (hostDeployerChanged) risks.push("It changes host-deployer.sh, the script that runs deploys on your server. The hand steps include copying it into place.");
+    // The host says why approve is not in effect yet (the schedule does not run the run wrapper): the one step that turns it on.
+    if (!rootRun.length && target === "server" && a?.rootScripts === "hand" && a.rootReason && (a.rootPaths?.length ?? 0) > 0) {
+      risks.push(`Scripts that run as administrator on your server go in by hand on this host for now, because ${a.rootReason}. After this update, change the server's every-minute schedule to run deployer-run.sh in the deployer folder (docs/09-self-deploy.md, "The way back"); from then on they go in with Deploy.`);
+    }
     // BOS-2887: the runner update rebuilds the launcher too (scripts/update-runner.sh, BOS-335), and launcher code is
     // runner code (RUNNER_PATHS), so the combined answer below covers it: the hand step is never the only way.
     if (launcherChanged) risks.push(`It changes the launcher. The hand steps include rebuilding it.${infra && a?.runnerChanged ? ` The runner update rebuilds it too, so with "${APPROVE_HAND_APPLY_AND_RUNNERS}" you can skip that step.` : ""}`);
@@ -1806,11 +1812,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (seen?.restoredAt === r.restoredAt) return;
     await deps.notify({
       companyId: null,
-      level: "page",
+      // A flag, not a page: the old copy is back and updates keep working, so there is nothing for the owner to do. The fix is the team's work: the CEO is woken below.
+      level: "flag",
       title: "The deployer's new script failed, the old one is back",
-      body: `The host's deployer script from version ${short(r.failedCommit)} failed on its first two runs (${r.reason}), so the wrapper put the previous copy back at ${r.restoredAt}. Server updates keep working. Nothing for you to do now; the failed version needs a fix before it goes out again.`,
+      body: `The host's deployer script from version ${short(r.failedCommit)} failed on its first two runs (${r.reason}), so the wrapper put the previous copy back at ${r.restoredAt}. Server updates keep working. The team is told and will fix the failed version before it goes out again.`,
       link: "#/settings",
     });
+    await tellCeo(`The host's deployer script from version ${short(r.failedCommit)} failed on its first two runs (${r.reason}), so the run wrapper put the previous copy back at ${r.restoredAt}. Open a fix ticket: that version's scripts/host-deployer.sh must be fixed before it goes out again. Check the host's deployer log for the error.`, FAILED_UPDATE_REASON).catch((err: Error) => deps.log?.(`self-deploy: waking the CEO about the deployer restore failed: ${err.message}`));
     await putSetting(SELF_UPDATE_SEEN_KEY, { restoredAt: r.restoredAt });
   }
 

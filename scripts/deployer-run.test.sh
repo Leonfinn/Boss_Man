@@ -7,7 +7,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 D="$T/deployer"; mkdir -p "$D/outbox" "$D/state"; chmod 755 "$D"
 cp "$here/deployer-run.sh" "$D/deployer-run.sh"; chmod 755 "$D/deployer-run.sh"
 export BOSSMAN_DEPLOYER="$D"
-good() { printf '#!/usr/bin/env bash\necho ok >"%s/outbox/host.json"\n' "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"; }
+good() { printf '#!/usr/bin/env bash\necho ok >"%s/outbox/host.json"\n: >"%s/state/tick"\n' "$D" "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"; }
+# A healthy tick whose report failed: the heartbeat is touched, host.json is not (BOS-2890 moves reporting out of the deployer).
+noreport() { printf '#!/usr/bin/env bash\n: >"%s/state/tick"\n' "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"; }
 bad() { printf '#!/usr/bin/env bash\nexit 3\n' >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"; }
 silent() { printf '#!/usr/bin/env bash\nexit 0\n' >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"; }
 swap() { printf '%s %s\n' "$1" "abc1234def" >"$D/state/self-swap"; rm -f "$D/state/self-fails" "$D/outbox/self-update.json"; }
@@ -28,11 +30,23 @@ grep -q '"failedCommit": "abc1234def"' "$D/outbox/self-update.json" || fail "sta
 grep -q '"result": "restored"' "$D/outbox/self-update.json" || fail "status result"
 [[ ! -e $D/state/self-swap ]] || fail "swap record kept after restore"
 
-# 3. A copy that exits 0 but writes no fresh host.json also counts.
-silent; swap "$(date +%s)"; rm -f "$D/outbox/host.json"
+# 3. A copy that exits 0 but never touches the heartbeat also counts.
+silent; swap "$(date +%s)"; rm -f "$D/outbox/host.json" "$D/state/tick"
 "$D/deployer-run.sh"; "$D/deployer-run.sh"
 cmp -s "$D/host-deployer.sh" "$D/host-deployer.sh.prev" || fail "silent copy not restored"
-grep -q "no fresh host.json" "$D/outbox/self-update.json" || fail "reason for a silent copy"
+grep -q "did not finish a tick" "$D/outbox/self-update.json" || fail "reason for a silent copy"
+
+# 3b. A healthy copy whose report failed (no host.json, heartbeat fresh) is never restored.
+noreport; swap "$(date +%s)"; rm -f "$D/outbox/host.json"
+"$D/deployer-run.sh"; "$D/deployer-run.sh"; "$D/deployer-run.sh"
+[[ ! -e $D/state/self-fails && ! -e $D/outbox/self-update.json ]] || fail "a failing report restored a healthy copy"
+grep -q 'state/tick' "$D/host-deployer.sh" || fail "healthy copy replaced after a failed report"
+
+# 3c. The wrapper tells the deployer it is what runs it.
+# shellcheck disable=SC2016 # the stub copy expands the variable, not this test
+printf '#!/usr/bin/env bash\necho "$BOSSMAN_RUN_WRAPPER" >"%s/wrapper-env"\n' "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"
+rm -f "$D/state/self-swap"; "$D/deployer-run.sh"
+[[ $(cat "$D/wrapper-env") == 1 ]] || fail "BOSSMAN_RUN_WRAPPER not set"
 
 # 4. A healthy copy clears the count and is never restored.
 good; swap "$(date +%s)"; printf '1\n' >"$D/state/self-fails"

@@ -6,7 +6,7 @@
 #   deployer-run.sh [host-deployer.sh arguments]   run the deployer once, as it would be run directly
 #
 # What it adds: when scripts/install-deployer.sh swapped a new deployer copy in within the last hour (state/self-swap holds
-# "<epoch> <commit>"), a run of that copy that exits non-zero, or leaves no fresh outbox/host.json, counts as a failure
+# "<epoch> <commit>"), a run of that copy that exits non-zero, or leaves no fresh state/tick heartbeat, counts as a failure
 # (state/self-fails). The second failure puts host-deployer.sh.prev back (written beside, then renamed: atomic), removes the
 # swap record and writes outbox/self-update.json {"result":"restored","failedCommit":...,"reason":...,"restoredAt":...}
 # for Boss Man, which turns it into a card. A tick that finds another run holding the deployer lock changes nothing.
@@ -16,9 +16,12 @@ set -uo pipefail
 D="${BOSSMAN_DEPLOYER:-$(cd "$(dirname "$0")" && pwd)}"
 MAX_AGE="${DEPLOYER_SWAP_WINDOW_SECONDS:-3600}"
 [[ $MAX_AGE =~ ^[0-9]{1,6}$ ]] || MAX_AGE=3600
-SWAP="$D/state/self-swap" FAILS="$D/state/self-fails" HOST_JSON="$D/outbox/host.json"
+SWAP="$D/state/self-swap" FAILS="$D/state/self-fails" TICK="$D/state/tick"
+# BOSSMAN_RUN_WRAPPER tells the deployer the way back exists: only then does ROOT_SCRIPTS=approve take effect.
+export BOSSMAN_RUN_WRAPPER=1
 
-# Marked before the run: host.json must be written after this moment.
+# Marked before the run: the deployer's heartbeat (state/tick, written only by the deployer when a tick that got the lock
+# ends without an error; reporting such as host.json is not part of it) must be touched after this moment.
 mark="$(mktemp "$D/.run-mark.XXXXXX")" || { exec "$D/host-deployer.sh" "$@"; }
 trap 'rm -f "$mark"' EXIT
 
@@ -37,8 +40,8 @@ if ((rc == 0)) && ! flock -n 8; then exit 0; fi
 flock -u 8 2>/dev/null || true
 
 fresh=0
-# Whole seconds: a copy that writes host.json inside the second the run began still counts as fresh.
-if [[ -f $HOST_JSON ]] && (($(stat -c %Y "$HOST_JSON") >= $(stat -c %Y "$mark"))); then fresh=1; fi
+# Whole seconds: a copy that touches the heartbeat inside the second the run began still counts as fresh.
+if [[ -f $TICK ]] && (($(stat -c %Y "$TICK") >= $(stat -c %Y "$mark"))); then fresh=1; fi
 if ((rc == 0 && fresh)); then rm -f "$FAILS"; exit 0; fi
 
 n=0
@@ -49,7 +52,7 @@ printf '%s\n' "$n" >"$FAILS"
 ((n >= 2)) || exit "$rc"
 
 if [[ -f $D/host-deployer.sh.prev ]]; then
-  reason="the new copy exited with $rc"; ((rc != 0)) || reason="the new copy left no fresh host.json"
+  reason="the new copy exited with $rc"; ((rc != 0)) || reason="the new copy did not finish a tick"
   tmp="$(mktemp "$D/.host-deployer.sh.XXXXXX")" || exit "$rc"
   if ! { cp -p "$D/host-deployer.sh.prev" "$tmp" && mv -f "$tmp" "$D/host-deployer.sh"; }; then rm -f "$tmp"; exit "$rc"; fi
   rm -f "$SWAP" "$FAILS"

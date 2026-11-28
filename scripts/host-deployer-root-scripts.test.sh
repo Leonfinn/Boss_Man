@@ -52,6 +52,17 @@ has "$D/outbox/status.json" "deployment files (scripts/host-deployer.sh)"
 [[ ! -s $STUB_LOG ]] || fail "hand: deployed"
 cmp -s "$D/host-deployer.sh" <(printf '#!/usr/bin/env bash\necho old-deployer\n') || fail "hand: copy changed"
 
+# 1b. approve, but the tick was not started by deployer-run.sh: it acts as hand (no way back exists) and says why.
+conf "ROOT_SCRIPTS=approve"
+unset BOSSMAN_RUN_WRAPPER
+rm -f "$D/outbox/available.json"; host
+has "$D/outbox/available.json" '"rootScripts": "hand"'
+has "$D/outbox/available.json" 'run wrapper (deployer-run.sh) is not what the schedule runs yet'
+req "$c1" 1b; host
+[[ $(jget "$D/outbox/status.json" result) == rejected ]] || fail "approve without the wrapper: not refused: $(cat "$D/outbox/status.json")"
+[[ ! -s $STUB_LOG ]] || fail "approve without the wrapper: deployed"
+export BOSSMAN_RUN_WRAPPER=1 # what deployer-run.sh sets for every later case
+
 # 2. approve: available.json names the root-run file and the mode, then the commit is deployed.
 conf "ROOT_SCRIPTS=approve"
 rm -f "$D/outbox/available.json"; host
@@ -92,4 +103,23 @@ conf "ROOT_SCRIPTS=approve"
 rm -rf "$D/outbox" "$D/state"; mkdir "$D/outbox"
 "$here/host-deployer.sh" --self-check >/dev/null || fail "--self-check failed"
 [[ -z $(ls -A "$D/outbox") && ! -e $D/state ]] || fail "--self-check wrote something"
+
+# 6. The pick after "main moved on" never takes a root-run change the owner's card did not name (security review).
+# R puts a good deployer back and is deployed; A (app code only) is what the owner approves; B (changes deploy.sh) is newer and checked.
+# shellcheck disable=SC2016
+printf '#!/usr/bin/env bash\necho new-deployer\n[[ ${1:-} == --self-check ]] && exit 0\n' >"$T/w/scripts/host-deployer.sh"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "deployer fixed"; gpush "$T/w" origin HEAD:main
+cr="$(git -C "$T/w" rev-parse HEAD)"
+conf "ROOT_SCRIPTS=approve"; rm -rf "$D/state" "$D/outbox/available.json"; req "$cr" 6r; host
+[[ $(jget "$D/outbox/status.json" result) == deployed ]] || fail "pick: R not deployed: $(cat "$D/outbox/status.json")"
+echo a2 >"$T/w/apps/server/a"; git -C "$T/w" add -A; git -C "$T/w" commit -qm "app change"; gpush "$T/w" origin HEAD:main
+ca="$(git -C "$T/w" rev-parse HEAD)"
+printf '#!/usr/bin/env bash\necho changed\n' >>"$T/w/scripts/deploy.sh"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "root change"; gpush "$T/w" origin HEAD:main
+cb="$(git -C "$T/w" rev-parse HEAD)"
+printf '%s\n%s\n' "$ca" "$cb" >"$D/inbox/checked"
+rm -rf "$D/state/last-server"; req "$ca" 6a; host
+[[ $(jget "$D/outbox/status.json" result) == deployed ]] || fail "pick: A not deployed: $(cat "$D/outbox/status.json")"
+[[ $(jget "$D/outbox/status.json" to_commit) == "$ca" ]] || fail "pick: went to $(jget "$D/outbox/status.json" to_commit) instead of A $ca (B $cb)"
+has "$D/outbox/status.json" "the deployer kept to ${ca:0:8}"
 echo "host-deployer-root-scripts.test.sh: ok"

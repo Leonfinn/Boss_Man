@@ -51,4 +51,31 @@ printf 'x\n' >"$T/other/host-deployer.sh"; printf 'x\n' >"$T/viaenv/host-deploye
 BOSSMAN_DEPLOYER="$T/other" "$SCR" >/dev/null; cmp -s "$T/other/host-deployer.sh" "$T/src/scripts/host-deployer.sh" || fail "env folder not used"
 printf 'BOSSMAN_DEPLOYER="%s"  # note\n' "$T/viaenv" >"$T/src/.env"
 "$SCR" >/dev/null; cmp -s "$T/viaenv/host-deployer.sh" "$T/src/scripts/host-deployer.sh" || fail ".env folder not used"
+
+# 7. The schedule that setup-host-deployer.sh wrote is switched to the run wrapper (BOS-2884): the systemd service and the cron.d file,
+# once, atomically, only when the line is still exactly what setup wrote; a schedule of the owner's own is left alone and named.
+cp "$here/deployer-run.sh" "$T/src/scripts/deployer-run.sh"
+S="$T/sched"; mkdir -p "$S/deployer" "$S/etc/systemd/system" "$S/etc/cron.d"; chmod 755 "$S/deployer"
+printf '#!/usr/bin/env bash\necho old\n' >"$S/deployer/host-deployer.sh"; chmod 750 "$S/deployer/host-deployer.sh"
+printf '[Service]\nType=oneshot\nExecStart=%s/host-deployer.sh\nStandardOutput=null\n' "$S/deployer" >"$S/etc/systemd/system/boss-man-deployer.service"
+printf '* * * * * root %s/host-deployer.sh > /dev/null\n' "$S/deployer" >"$S/etc/cron.d/boss-man-deployer"
+printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\n' "$S" >"$S/systemctl"; chmod 755 "$S/systemctl"
+sched() { BOSSMAN_DEPLOYER="$S/deployer" BOSSMAN_ETC="$S/etc" BOSSMAN_SYSTEMCTL="$S/systemctl" "$SCR" "$@"; }
+sched --dry-run >/dev/null
+grep -q 'host-deployer.sh' "$S/etc/cron.d/boss-man-deployer" || fail "dry run changed the cron file"
+sched >"$T/sched.out"
+grep -qF "ExecStart=$S/deployer/deployer-run.sh" "$S/etc/systemd/system/boss-man-deployer.service" || fail "service not switched"
+grep -qF "* * * * * root $S/deployer/deployer-run.sh > /dev/null" "$S/etc/cron.d/boss-man-deployer" || fail "cron file not switched"
+grep -q 'StandardOutput=null' "$S/etc/systemd/system/boss-man-deployer.service" || fail "other service lines lost"
+grep -q 'daemon-reload' "$S/systemctl.log" || fail "no daemon-reload"
+[[ -x $S/deployer/deployer-run.sh ]] || fail "wrapper missing"
+sched >"$T/sched2.out"; [[ $(wc -l <"$S/systemctl.log") == 1 ]] || fail "second run reloaded again"
+grep -qF "ExecStart=$S/deployer/deployer-run.sh" "$S/etc/systemd/system/boss-man-deployer.service" || fail "second run changed the service"
+# An owner's own schedule (another command) is not rewritten; the owner is told what to change.
+rm -f "$S/etc/systemd/system/boss-man-deployer.service" "$S/etc/cron.d/boss-man-deployer"
+printf '* * * * * root /usr/local/bin/mine %s/host-deployer.sh\n' "$S/deployer" >"$S/etc/cron.d/boss-man-deployer"
+sched >"$T/sched3.out"
+grep -q 'mine' "$S/etc/cron.d/boss-man-deployer" || fail "the owner's own schedule was lost"
+if grep -q 'deployer-run.sh' "$S/etc/cron.d/boss-man-deployer"; then fail "a schedule of the owner's own was rewritten"; fi
+grep -q 'no schedule written by setup-host-deployer.sh points at' "$T/sched3.out" || fail "owner not told: $(cat "$T/sched3.out")"
 echo "install-deployer.test.sh: ok"

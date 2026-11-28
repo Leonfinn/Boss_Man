@@ -22,7 +22,8 @@
 #   WEBHOOK_URL        POSTed on failure; empty = off
 #   ROOT_SCRIPTS       approve (default) = a change to the scripts root runs (deploy.sh, rebuild-live.sh, update-runner.sh,
 #                      host-deployer.sh, install-deployer.sh, daily-backup.sh) is deployed after Approve, and this copy replaces
-#                      itself from the deployed commit (BOS-2884); hand = the owner applies those by hand, as before
+#                      itself from the deployed commit (BOS-2884); hand = the owner applies those by hand, as before.
+#                      approve only takes effect when deployer-run.sh started this run (BOSSMAN_RUN_WRAPPER=1): that is the way back.
 #   WEBHOOK_ON_SUCCESS 1 = also POST on success  (0)
 #   RATE_LIMIT_SECONDS min gap between two runs of the same target (600)
 #   AVAILABLE_REFRESH_SECONDS  how often to look for a new commit on main (300); sooner when the server
@@ -100,7 +101,14 @@ NOT_INFRA='^deploy/(penpot|ntfy|ntfy-bluegreen)\.yml$'
 # BOS-2884: the scripts root runs. With ROOT_SCRIPTS=approve (the default; host.conf) they are no longer "by hand": Approve takes
 # them in, and the deployer then swaps its own copy from the deployed commit (self_update). ROOT_RE is also what the card names.
 ROOT_RE='^scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$'
-case $ROOT_SCRIPTS in approve) NOT_INFRA="$NOT_INFRA|$ROOT_RE" ;; hand) ;; *) echo "ERROR: ROOT_SCRIPTS in host.conf must be approve or hand." >&2; exit 1 ;; esac
+ROOT_REASON=""
+case $ROOT_SCRIPTS in approve | hand) ;; *) echo "ERROR: ROOT_SCRIPTS in host.conf must be approve or hand." >&2; exit 1 ;; esac
+# The way back (deployer-run.sh) is what makes approve safe: it puts the old copy back when a new one fails. A tick that
+# deployer-run.sh did not start (it sets BOSSMAN_RUN_WRAPPER=1) has no way back, so it treats approve as hand and says why.
+if [[ $ROOT_SCRIPTS == approve && ${BOSSMAN_RUN_WRAPPER:-0} != 1 ]]; then
+  ROOT_SCRIPTS=hand ROOT_REASON="the run wrapper (deployer-run.sh) is not what the schedule runs yet, so a bad new deployer copy would have no way back"
+fi
+[[ $ROOT_SCRIPTS != approve ]] || NOT_INFRA="$NOT_INFRA|$ROOT_RE"
 # BOS-2884: --self-check reads the settings above (a bad host.conf or ROOT_SCRIPTS already stopped us) and writes nothing.
 # self_update runs the new copy with it before swapping it in.
 if ((SELFCHECK)); then echo "host-deployer: self-check ok (ROOT_SCRIPTS=$ROOT_SCRIPTS)"; exit 0; fi
@@ -167,6 +175,18 @@ mkdir -p "$STATE"
 exec 9>"$D/lock"
 if ((ROLLBACK)); then flock -w 120 9 || { echo "ERROR: another deployer run holds the lock; try again in a minute." >&2; exit 1; }
 else flock -n 9 || exit 0; fi # a run is already going; the next minute tries again
+# BOS-2884: the heartbeat. A tick that got the lock and ended without an error touches state/tick on its way out. Only the
+# deployer writes it, and it is separate from reporting (host.json), so deployer-run.sh judges a new copy by this file and a
+# failing report never counts against it. MINE is the request file a tick took, removed on the way out as before.
+MINE=""
+# shellcheck disable=SC2317 # run by the EXIT trap below
+on_exit() {
+  local rc=$?
+  [[ -z $MINE ]] || rm -f "$MINE"
+  if ((rc == 0 && !DRY)); then : >"$STATE/tick.tmp" && mv -f "$STATE/tick.tmp" "$STATE/tick"; fi
+  return 0
+}
+trap on_exit EXIT
 
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
@@ -232,6 +252,9 @@ pick_newest_checked() { # head approved tip
     [[ -n $c ]] || continue
     if ! grep -qxF "$c" <<<"$checked"; then unchecked=$((unchecked + 1)); continue; fi
     if needs_hand "$head" "$c"; then hand=$((hand + 1)); continue; fi
+    # BOS-2884: with approve the root-run scripts are not "by hand", but the owner's card named only what the approved
+    # range changes. A newer commit that changes a root-run script after it was never shown to the owner: skip it.
+    if [[ $ROOT_SCRIPTS == approve && $c != "$approved" ]] && g diff --name-only "$approved" "$c" | grep -qE "$ROOT_RE"; then hand=$((hand + 1)); continue; fi
     COMMIT=$c
     break
   done < <(g rev-list --first-parent "$tip" "^$approved" "^$head" 2>/dev/null || true)
@@ -570,8 +593,8 @@ refresh_available() {
   svc=", \"changedServices\": $(json_names "$SVC_CHANGED"), \"servicesChecked\": $SVC_CHECKED, \"pendingServices\": $(json_names "$SVC_PENDING")"
   if [[ -n $DB_CID ]]; then svc+=", \"dbContainerId\": $(jstr "$DB_CID"), \"dbStartedAt\": $(jstr "$DB_STARTED")"; fi
   svc+="$hreason"
-  printf '{"version": 1, "checkedAt": %s, "deployed": %s, "tip": %s, "commits": %s, "paths": [%s], "infraPaths": [%s], "rootScripts": %s, "rootPaths": [%s], "runnerChanged": %s, "srcDir": %s, "deployerDir": %s, "bluegreen": %s, "liveColour": %s%s%s}' \
-    "$(jstr "$(now)")" "$(jstr "$head")" "$(jstr "$tip")" "$clist" "$plist" "$ilist" "$(jstr "$ROOT_SCRIPTS")" "$rlist" "$runner" "$(jstr "$srcdir")" "$(jstr "$deployerdir")" "$bg" "$(jstr "$colour")" "$soak" "$svc" >"$f.tmp"
+  printf '{"version": 1, "checkedAt": %s, "deployed": %s, "tip": %s, "commits": %s, "paths": [%s], "infraPaths": [%s], "rootScripts": %s, "rootReason": %s, "rootPaths": [%s], "runnerChanged": %s, "srcDir": %s, "deployerDir": %s, "bluegreen": %s, "liveColour": %s%s%s}' \
+    "$(jstr "$(now)")" "$(jstr "$head")" "$(jstr "$tip")" "$clist" "$plist" "$ilist" "$(jstr "$ROOT_SCRIPTS")" "$(jstr "$ROOT_REASON")" "$rlist" "$runner" "$(jstr "$srcdir")" "$(jstr "$deployerdir")" "$bg" "$(jstr "$colour")" "$soak" "$svc" >"$f.tmp"
   chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
 }
 
@@ -2113,7 +2136,7 @@ main() {
   # moved as a symlink rather than followed.
   local mine="$STATE/request.$$.json"
   if ((DRY)); then cp -P "$req" "$mine"; else mv -T "$req" "$mine"; fi
-  trap 'rm -f "$mine"' EXIT
+  MINE=$mine
   STARTED="$(now)"; FROM="$(g rev-parse HEAD 2>/dev/null || true)"
 
   [[ -f $mine && ! -L $mine && $(stat -c %s "$mine") -le 4096 ]] || finish rejected "Rejected: the request file is not a plain file under 4 KB."
