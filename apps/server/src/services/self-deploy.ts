@@ -63,6 +63,11 @@ const Available = z.object({
   pendingServices: z.array(z.string()).default([]),
   dbStartedAt: z.string().optional(),
   dbContainerId: z.string().optional(),
+  // BOS-2901: when the update needs hands, the newest commit before the first hand change whose net change from what runs
+  // needs none (the phone can deploy it), with its changed paths and runner flag. Absent from an older host script.
+  phoneTip: z.string().optional(),
+  phonePaths: z.array(z.string()).optional(),
+  phoneRunnerChanged: z.boolean().optional(),
 });
 export type Available = z.infer<typeof Available>;
 
@@ -799,7 +804,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
 
   /** Raises the decision for a commit. `again` lets the owner be asked about one they already put off; `requested` marks the button's card (DR-042 point 5). */
-  async function raise(target: "server" | "runner", commit: string, fromCommit: string, a: Available | null, again = false, requested = false) {
+  async function raise(target: "server" | "runner", commit: string, fromCommit: string, a: Available | null, again = false, requested = false, pair: { phone?: boolean; afterPhone?: string } = {}) {
     const companyId = await homeCompany();
     if (!companyId) return null;
     // DR-042 point 5: the runner card names the live tickets whose only step is the runner update, kept as a list.
@@ -974,7 +979,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const held = hold ? holdCardLead(hold, commit, pickupWords(await pickupOf(db, hold), false)) : null;
     const holdLead = held ? `${held.lead}\n\n` : "";
     const stamp = holdStamp(hold);
-    const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...(a?.runnerChanged && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
+    const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...(a?.runnerChanged && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
     const areas = `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}${a?.runnerChanged ? ", runner code changed (separate approval after this)" : ""}`;
     // The heading is the card's first paragraph, so the card, its phone push and the CEO's view all lead with it.
     const lead = urgent ? `${urgent.heading}.\n\n` : "";
@@ -990,7 +995,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       (target === "runner"
         ? `Update the runners to ${short(commit)}?\n\n${alreadyRun}This rebuilds the runner containers from the version Boss Man runs (${short(commit)}); the server itself doesn't change. The new image is built and checked first. Then nothing new starts in any company; runs in progress finish (you are asked after about 30 minutes if some are still going), and each company's runner is swapped as soon as it is idle. Without the launcher the runners restart at once and cut runs off.${runnerTickets.length ? `\n\nIt also carries ${runnerTickets.map((t) => `"${t.title}"`).join("; ")}. Their only setup step is the runner update above, so they have no card of their own.` : ""}`
         : infra
-          ? `Main has moved to ${short(commit)}. This update has to be applied by hand on the machine that runs Boss Man, so the steps stay on your queue until it's applied or you mark it done.${carries}`
+          ? `Main has moved to ${short(commit)}. This update has to be applied by hand on the machine that runs Boss Man, so the steps stay on your queue until it's applied or you mark it done.${pair.afterPhone ? ` This is for after the phone update (${short(pair.afterPhone)}): deploy that card first, from your phone; the changes it lists are not repeated here.` : ""}${carries}`
           : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
@@ -1026,7 +1031,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const label = infra ? `Main has moved to ${short(commit)}` : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}`;
       // BOS-2783: a hand card whose server part is live already isn't covered by the newer card's code alone: its notice
       // says which of its steps outside the server are still to do (they are on their own card), or that none are.
-      const older = (await openFor("server")).filter((d) => d.id !== row.id);
+      // BOS-2901: a phone card and the hand card that follows it are two cards for one stretch of main, kept side by side.
+      const pairedWith = (d: { context: unknown }) => {
+        const c = d.context as SelfDeployContext;
+        return pair.phone ? c.afterPhone === commit : !!pair.afterPhone && c.commit === pair.afterPhone && !c.infra;
+      };
+      const older = (await openFor("server")).filter((d) => d.id !== row.id && !pairedWith(d));
       const reached = (d: (typeof older)[number]) => { const c = d.context as SelfDeployContext; return !!c.infra && !!a?.deployed && a.deployed !== c.fromCommit; };
       const left = older.some(reached) ? await handLeftNote(a) : undefined;
       for (const d of older) await withdrawOpen(d.id, (steps) => newerNotice({ newerId: row.id, label, steps, now: new Date(), ...(left && reached(d) ? { left } : {}) }));
@@ -1045,7 +1055,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const newerLabel = `Main has moved to ${short(commit)}`;
       for (const t of todos) {
         const c = t.context as Extract<DecisionContext, { type: "owner_todo" }>;
-        if (!c.commit || c.commit === commit) continue;
+        // A phone card is for an earlier commit than the hand to-do it sits beside: it does not cover it (BOS-2901).
+        if (!c.commit || c.commit === commit || pair.phone) continue;
         const r = await clearOwnerTodo(db, `owner-todo:self-deploy:${c.commit}`, `Covered by the newer update card ("${newerLabel}"): applying ${short(commit)} brings this in too.${includes} Marked done.`);
         if (r) {
           // BOS-739: leave a notice where the card was, so an owner part-way through its steps knows why
@@ -2077,6 +2088,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const held = await heldFor(db, "server_deploy", a.tip);
       if (held) {
         deps.log?.(`self-deploy: server update for ${short(a.tip)} held; the last update failed and ${held.releasedAt ? "that version is not to be retried" : "is not diagnosed yet"}`);
+        return woken;
+      }
+      // BOS-2901: a hand update whose first commits need no hands: the phone Deploy card for those, then the hand card for the
+      // rest. Only when the host named a phoneTip that is one of the listed commits, ahead of what runs and not the tip itself;
+      // anything else (an older host script, a stale file) raises the one card as before.
+      const at = a.phoneTip ? a.commits.findIndex((c) => c.sha === a.phoneTip) : -1;
+      if (a.infraPaths.length > 0 && a.phoneTip && a.phoneTip !== a.tip && a.phoneTip !== a.deployed && at > 0) {
+        const phoneOffer: Available = { ...a, tip: a.phoneTip, commits: a.commits.slice(at), paths: a.phonePaths ?? [], infraPaths: [], runnerChanged: a.phoneRunnerChanged ?? false, changedServices: [] };
+        const handOffer: Available = { ...a, commits: a.commits.slice(0, at) };
+        const phoneHeld = await heldFor(db, "server_deploy", a.phoneTip);
+        if (!phoneHeld) await raise("server", a.phoneTip, a.deployed, phoneOffer, false, false, { phone: true });
+        await raise("server", a.tip, a.deployed, handOffer, false, false, phoneHeld ? {} : { afterPhone: a.phoneTip });
         return woken;
       }
       await raise("server", a.tip, a.deployed, a);

@@ -3501,3 +3501,60 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
   });
 });
+
+// BOS-2901: a hand update whose first commits need no hands gets a phone Deploy card for those, and a hand card for the rest.
+describe("phone card before a hand card (BOS-2901)", () => {
+  const D = "d".repeat(40);
+  const E = "e".repeat(40);
+  it("raises a phone card for phoneTip with the urgent heading, and a hand card after it, side by side", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [fix] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Sweep fix", number: 2871, fixesLive: "the sweep stops" }).returning();
+    const [later] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Compose change", number: 2803 }).returning();
+    // Newest first: the tip C (a hand change), then phoneTip B (the fix), then an older safe commit D.
+    const commits = [{ sha: C, subject: `Merge "Compose change" (${later!.id})` }, { sha: B, subject: `Merge "Sweep fix" (${fix!.id})` }, { sha: D, subject: "Tidy" }];
+    await c.available({ tip: C, commits, paths: ["docker-compose.images.yml", "apps/server/src/x.ts"], infraPaths: ["docker-compose.images.yml"], phoneTip: B, phonePaths: ["apps/server/src/x.ts"], phoneRunnerChanged: false });
+    await c.selfDeploy.sync();
+    const cards = await c.open();
+    expect(cards).toHaveLength(2);
+    const phone = cards.find((d) => (d.context as { commit: string }).commit === B)!;
+    const hand = cards.find((d) => (d.context as { commit: string }).commit === C)!;
+    const pc = phone.context as { infra?: boolean; urgent?: { heading: string }; update: { total: number; files: number; changes: Array<{ ref: string }> } };
+    expect(pc.infra).toBeUndefined();
+    expect(phone.options).toContain("Deploy");
+    expect(pc.urgent?.heading).toContain("BOS-2871");
+    expect(pc.update.total).toBe(2);
+    expect(pc.update.files).toBe(1);
+    expect(pc.update.changes.map((x) => x.ref)).toEqual(["BOS-2871"]);
+    const hc = hand.context as { infra?: boolean; afterPhone?: string; urgent?: unknown; update: { total: number } };
+    expect(hc.infra).toBe(true);
+    expect(hc.afterPhone).toBe(B);
+    expect(hc.urgent).toBeUndefined();
+    expect(hc.update.total).toBe(1);
+    expect(hand.question).toContain("after the phone update");
+    // A second pass changes nothing: both stay open.
+    await c.selfDeploy.sync();
+    expect((await c.open()).map((d) => d.id).sort()).toEqual([phone.id, hand.id].sort());
+    // Main moves on by another hand change: the phone card stays, the hand card is replaced by one for the new tip.
+    await c.available({ tip: E, commits: [{ sha: E, subject: "More compose" }, ...commits], paths: ["docker-compose.images.yml", "apps/server/src/x.ts"], infraPaths: ["docker-compose.images.yml"], phoneTip: B, phonePaths: ["apps/server/src/x.ts"] });
+    await c.selfDeploy.sync();
+    const after = await c.open();
+    expect(after.map((d) => (d.context as { commit: string }).commit).sort()).toEqual([B, E].sort());
+    expect(after.find((d) => (d.context as { commit: string }).commit === B)!.id).toBe(phone.id);
+  });
+
+  it("raises the one card as before without phoneTip, and ignores a phoneTip that is not listed, is the tip or is live", async () => {
+    const c = (ctx = await setup());
+    const base = { tip: C, commits: [{ sha: C, subject: "Compose" }, { sha: B, subject: "Safe" }], paths: ["docker-compose.images.yml"], infraPaths: ["docker-compose.images.yml"] };
+    for (const phoneTip of [undefined, D, C, A]) {
+      await c.available({ ...base, ...(phoneTip ? { phoneTip, phonePaths: [] } : {}) });
+      await c.selfDeploy.sync();
+      const cards = await c.open();
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.context).toMatchObject({ commit: C });
+      expect((cards[0]!.context as { afterPhone?: string }).afterPhone).toBeUndefined();
+    }
+  });
+});
