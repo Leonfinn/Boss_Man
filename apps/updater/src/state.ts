@@ -52,9 +52,11 @@ export type State = {
   helpers: { release: string | null; status: "moved" | "pending" | "none"; note: string | null };
   /** What reconcile found at the last start: containers whose release label differs from the state's. Report only. */
   reconcile: { at: string; notes: string[] } | null;
+  /** BOS-2896: the pinned release the updater moved the server to by itself (once per release: a failure or a later rollback by the owner is not redone). */
+  autoInstalled: string | null;
 };
 
-export const emptyState = (now: string): State => ({ stage: "idle", version: null, serverDigest: null, startedAt: null, updatedAt: now, error: null, report: null, live: null, idle: null, soakUntil: null, backup: null, restore: false, currentVersion: null, nextUpdater: null, pending: null, runnerImage: "plain", addonsNote: null, commit: null, helpers: { release: null, status: "none", note: null }, reconcile: null });
+export const emptyState = (now: string): State => ({ stage: "idle", version: null, serverDigest: null, startedAt: null, updatedAt: now, error: null, report: null, live: null, idle: null, soakUntil: null, backup: null, restore: false, currentVersion: null, nextUpdater: null, pending: null, runnerImage: "plain", addonsNote: null, commit: null, helpers: { release: null, status: "none", note: null }, reconcile: null, autoInstalled: null });
 
 export function stateStore(dir: string, now: () => string = () => new Date().toISOString()) {
   const file = path.join(dir, "state.json");

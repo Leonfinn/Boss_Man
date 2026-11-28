@@ -1,9 +1,9 @@
 ---
 title: Install a release by hand (older image installs)
-description: Your Updates page says "This server was made before the Install button existed". These steps install the new release from the machine's command line, once. After that the Install button works.
+description: Your Updates page says "This server was made before the Install button existed". Download the new release's two files and start them; the updater then installs the release by itself. After that the Install button works.
 group: Set it up your way
 order: 12
-lead: If you installed Boss Man from the ready-made images before the Install button existed, your first update is done by hand on the machine. You do this once. The server it makes has the button, so later updates are one click.
+lead: If you installed Boss Man from the ready-made images before the Install button existed, your first update is done on the machine. You do this once. The server it makes has the button, so later updates are one click.
 ---
 
 **Not yet confirmed.** These steps are written from the install files and the updater's code. They have not yet been run on a real install. Do them on a quiet day, when no agent is working.
@@ -17,11 +17,11 @@ Follow this guide only if both are true:
 
 If the Updates page shows an **Install** button instead, use it: see [How updates work](/guides/how-updates-work#on-an-image-install). If you built Boss Man from the source code, see [Updating and backups](/guides/updates-and-backups).
 
-## Why it can't be done from the page
+## How it works now
 
-On an image install a small helper called the **updater** installs new versions. It backs up the database, starts the new server beside the old one and switches over. A server made before the Install button has no link to the updater, so the button can't ask it. You ask the updater yourself instead, with one command on the machine.
+On an image install a small helper called the **updater** installs new versions. A server made before the Install button has no link to the updater, so the button can't ask it. Instead, when you start the new files, the new updater sees that the files pin a newer release than the one serving. It then installs that release by itself, the same way the Install button does: it checks the release's signature, backs up the database, starts the new server beside the old one and switches over, with a 15-minute trial and an automatic switch back if anything fails. It never installs a release that is older or the same, or one whose signature does not check, and it tries each pinned release once.
 
-Downloading the new files and running the start command again is not enough on its own. It updates the updater, but the server stays on the old version until the updater is asked to move it.
+You do not run any command inside the updater.
 
 ## What you need
 
@@ -56,69 +56,31 @@ Do not edit the digests in the new `images.env`. To check the files' signatures 
 diff images.env.old images.env
 ```
 
-Lines starting with `<` are only in your old file. Copy each one that is your own setting into the new `images.env`. Leave out `BOSSMAN_VERSION` and the `_DIGEST` lines: the new file has its own. Write each value without quotes (`BOSSMAN_BIND=0.0.0.0`, not `BOSSMAN_BIND="0.0.0.0"`): step 4 reads the file as it is, so quotes would be sent as part of the value.
+Lines starting with `<` are only in your old file. Copy each one that is your own setting into the new `images.env`. Leave out `BOSSMAN_VERSION` and the `_DIGEST` lines: the new file has its own.
 
 **Success:** `grep BOSSMAN_VERSION images.env` shows the new version, for example `BOSSMAN_VERSION=0.2.0`.
 
-## 3. Start the new updater
+## 3. Start the new files
 
 ```sh Run in your Boss Man folder
 docker compose --env-file images.env -f docker-compose.images.yml up -d
 ```
 
-Docker downloads the new updater and starts it. Your server keeps running on the old version, and the pages keep working. If the new release adds a service, such as the daily backup, it starts too.
+Docker downloads the new updater and starts it. Your server keeps running on the old version while the updater checks the release and installs it. If the new release adds a service, such as the daily backup, it starts too. You can close the terminal.
 
-**Success:** after a minute, this shows a line ending in "running release" and your **old** version number:
+## 4. Watch it finish
 
-```sh Run in your Boss Man folder
-docker logs --tail 20 updater
-```
+**Settings → Server and runner → Updates** shows each step, such as "Backing up the database". It can take a few minutes after step 3 before the first step appears, because the updater checks for a pinned release every few minutes.
 
-The old number is expected: the updater counts from the server that is running now.
+**Success:** the page says the server is on the new version. Choose **Got it** to clear the message. From now on the page offers an **Install** button for each new release.
 
-The commands in steps 3 to 5 use the container name `updater`, which the install file sets today. If `docker logs updater` says "No such container", run `docker ps` and use the name in the list that ends in `updater` instead.
-
-## 4. Ask the updater to install the release
-
-This command runs inside the updater. It reads the new version and server digest from your new `images.env`, reads the updater's key from the updater's own folder, and sends the install request. The key never appears on the screen or on the command line.
-
-```sh Run in your Boss Man folder (copy all of it)
-docker exec -i -u 1000 updater node -e '
-const fs = require("fs");
-const env = Object.fromEntries(fs.readFileSync(0, "utf8").split("\n").filter((l) => /^BOSSMAN_[A-Z_]+=/.test(l)).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1).trim()]));
-const key = fs.readFileSync("/run/updater/key", "utf8").trim();
-fetch("http://127.0.0.1:3106/move", { method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" }, body: JSON.stringify({ version: env.BOSSMAN_VERSION, serverDigest: env.BOSSMAN_SERVER_DIGEST }) }).then(async (r) => console.log(r.status, await r.text()));
-' < images.env
-```
-
-**Success:** the answer starts with `202` and contains `"accepted":true`. The install now runs by itself, as if you had pressed the Install button: the updater checks the release's signature, downloads it, backs up the database, starts the new server beside the old one and switches over. You can close the terminal.
-
-The answers you might see instead:
-
-- `400` with a message: the new `images.env` is missing `BOSSMAN_VERSION` or `BOSSMAN_SERVER_DIGEST`, or one was edited. Download it again (step 2).
-- `401`: the command did not read the key. Check that you copied the whole command, including `-u 1000`.
-- `409` with "busy": an install is already running. Wait for it (step 5).
-- "No such container: updater": step 3 did not start the updater. Run `docker compose --env-file images.env -f docker-compose.images.yml ps` and read `docker logs updater`.
-
-## 5. Watch it finish
-
-The Updates page shows each step, such as "Backing up the database". The new server then has a 15-minute trial, and switches back to the old one by itself if anything fails. To follow it from the terminal instead:
-
-```sh Run in your Boss Man folder (shows where the install is)
-docker exec -u 1000 updater node -e '
-const key = require("fs").readFileSync("/run/updater/key", "utf8").trim();
-fetch("http://127.0.0.1:3106/status", { headers: { authorization: "Bearer " + key } }).then(async (r) => console.log(r.status, await r.text()));
-'
-```
-
-The `stage` value moves through steps such as `pulling`, `backing-up`, `starting-colour` and `soaking`. It ends at `done` ("Updated to 0.2.0"), or at `rolled-back` or `failed` with the reason.
-
-**Success:** **Settings → Server and runner → Updates** says the server is on the new version. Choose **Got it** to clear the message. From now on the page offers an **Install** button for each new release.
+To follow it from the terminal instead, `docker logs --tail 20 updater` shows lines such as "The server was moved to the release 0.2.0 the install file pins". The container name `updater` is what the install file sets today; if it says "No such container", run `docker ps` and use the name that ends in `updater`.
 
 ## If something goes wrong
 
-- **It went back by itself** (`rolled-back`, or "went back" on the Updates page). Your server is on the old version and your data is unchanged. Tell the CEO in chat and give them the reason shown.
-- **It failed before switching** (`failed`). Nothing live changed. Read the reason. A download failure can be retried by running step 4 again.
+- **It went back by itself** ("went back" on the Updates page). Your server is on the old version and your data is unchanged. Tell the CEO in chat and give them the reason shown. The updater does not try that release again by itself.
+- **It failed before switching.** Nothing live changed. Read the reason on the Updates page. The updater tries again the next time it starts, so after fixing the cause (for example a download problem) run `docker restart updater`, or ask the CEO for help.
+- **Nothing happens after 15 minutes.** Run `docker logs updater` and tell the CEO in chat what it says. An updater from before this change cannot install by itself; if the log shows no line about the pinned release at all, ask the CEO.
 - **The updater does not start after step 3.** Put your old files back and start again:
 
   ```sh Run in your Boss Man folder
