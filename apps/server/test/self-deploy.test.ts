@@ -381,13 +381,15 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       rootScripts: "hand",
       rootReason: "the run wrapper (deployer-run.sh) is not what the schedule runs yet, so a bad new deployer copy would have no way back",
       rootPaths: ["scripts/host-deployer.sh"],
+      deployerDir: "/srv/example/deployer",
     });
     await c.selfDeploy.sync();
     const [d] = await c.open();
     const ctxd = d!.context as { infra?: boolean; update?: { risks: string[] } };
     expect(ctxd.infra).toBe(true);
     const risks = ctxd.update!.risks.join(" ");
-    expect(risks).toContain("change the command of the server's every-minute deployer job to {{host.paths.deployer}}/deployer-run.sh");
+    expect(risks).toContain("change the command of the server's every-minute deployer job to /srv/example/deployer/deployer-run.sh");
+    expect(risks).not.toContain("{{");
     expect(risks).toContain("System > Advanced > Cron Jobs");
     expect(risks).toContain("not yet confirmed on TrueNAS");
     expect(risks).not.toContain("docs/09");
