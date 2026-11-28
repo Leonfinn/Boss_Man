@@ -1266,6 +1266,13 @@ handed "$pB" deploy/caddy/Caddyfile ""
 pT="$(pushc .npmrc "x$RANDOM")"; pushc .npmrc "x$RANDOM" >/dev/null
 auto "$pT" "a safe tip"
 ! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip on a safe tip: $(cat "$D/outbox/available.json")"
+# a hand file changed and put back: the net change from what runs is clean, so the tip itself goes from the phone (no phoneTip)
+pR="$(pushc .npmrc "x$RANDOM")"
+pushc deploy/caddy/Caddyfile "z$RANDOM" >/dev/null
+git -C "$T/w" checkout -q "$pR" -- deploy/caddy/Caddyfile; git -C "$T/w" commit -qm "revert caddy"; gpush "$T/w" origin HEAD:main
+pushc .npmrc "x$RANDOM" >/dev/null
+auto "$pR" "a reverted hand change"
+! grep -q phoneTip "$D/outbox/available.json" || fail "unexpected phoneTip on a revert pair: $(cat "$D/outbox/available.json")"
 : "$pS1$pL2"
 }
 
