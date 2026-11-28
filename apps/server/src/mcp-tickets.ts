@@ -682,7 +682,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           const carryBad = criterionCarryRefusal(withCriteria.criteria, withCriteria.current, followUps);
           if (carryBad) return fail(carryBad);
           // BOS-2927: every handed-on criterion goes to exactly one follow-up (or to each with its own share).
-          const assignBad = carryAssignmentRefusal(withCriteria.criteria, withCriteria.current, followUps, state);
+          const assignBad = carryAssignmentRefusal(withCriteria.criteria, summary?.trim() ? summary : withCriteria.current, followUps, state);
           if (assignBad) return fail(assignBad);
           // BOS-2864: the follow-up would carry the criterion as its own, so it is refused the same way (reword it on this ticket first).
           const blindCarry = runnerBlindRefusal(followUps.flatMap((_, i) => followUpCriteria(withCriteria.criteria, withCriteria.current, followUps, i)));
