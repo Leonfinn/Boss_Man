@@ -1266,6 +1266,19 @@ pushc apps/synF/Dockerfile $'\xef\xbb\xbf# syntax=example.com/evil/frontend:1' '
 pushc apps/synG/build.Dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synG/build.Dockerfile ""
 pushc apps/synG/app.dockerfile '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" apps/synG/app.dockerfile ""
 pushc "apps/syn-é/Dockerfile" '# syntax=example.com/evil/frontend:1' 'FROM scratch' >/dev/null; handed "$live" "apps/syn-é/Dockerfile" ""
+# round 3 (Freddy): a Dockerfile that becomes a symlink to a file with a syntax line (git show prints only the link text)
+pushc apps/synH/evil.txt '# syntax=example.com/evil/frontend:1' >/dev/null
+pushc apps/synH/Dockerfile 'FROM scratch' >/dev/null
+rm -f "$T/w/apps/synH/Dockerfile"; ln -s evil.txt "$T/w/apps/synH/Dockerfile"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "synH Dockerfile becomes a symlink"; gpush "$T/w" origin HEAD:main
+handed "$live" apps/synH/Dockerfile ""
+# a brand-new Dockerfile symlink is hand too (the earlier symlink stays, so this shows it at the new commit)
+ln -s evil.txt "$T/w/apps/synH/app.Dockerfile"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "synH second symlink"; gpush "$T/w" origin HEAD:main
+handed "$live" apps/synH/app.Dockerfile ""
+# take the symlinks out again so later sections start clean
+git -C "$T/w" rm -qf apps/synH/Dockerfile apps/synH/app.Dockerfile apps/synH/evil.txt
+git -C "$T/w" commit -qm "synH removed"; gpush "$T/w" origin HEAD:main
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)

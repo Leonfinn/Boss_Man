@@ -448,6 +448,20 @@ syntax_changed_files() { # head commit: Dockerfiles whose syntax lines differ, o
     [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]] || continue
     if [[ $(syntax_lines "$1" "$p") != "$(syntax_lines "$2" "$p")" ]]; then printf '%s\n' "$p"; fi
   done < <(g -c core.quotepath=off diff --no-renames --name-only -z "$1" "$2")
+  syntax_symlinks "$1" "$2"
+}
+# Round 3 (Freddy): "git show" of a symlink prints the link's target text, not the file it points at, so a Dockerfile that
+# becomes a symlink to a file holding a syntax line would look unchanged. Any Dockerfile-named symlink (mode 120000) in
+# either commit goes by hand: a wider match only sends more to the hand path, and the repo has none today.
+syntax_symlinks() { # head commit: Dockerfile-named symlinks at either commit, one path per line
+  local c ent p
+  for c in "$1" "$2"; do
+    while IFS= read -r -d '' ent; do
+      [[ $ent == 120000\ * ]] || continue
+      p="${ent#*$'\t'}"
+      if [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]]; then printf '%s\n' "$p"; fi
+    done < <(g ls-tree -r -z "$c")
+  done | sort -u
 }
 
 needs_hand() { # head commit
