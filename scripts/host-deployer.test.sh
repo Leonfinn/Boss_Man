@@ -485,6 +485,16 @@ if [[ $(id -u) == 0 ]]; then
   done
   [[ $(stat -c %u "$RO/deployer/state/report/host-report.sh") == 65534 && $(stat -c %a "$RO/deployer/state/report") == 700 ]] || fail "the reporter's folder is not the owner's private (700) one"
   [[ $(stat -c %a "$RO/deployer/state") == "$state_mode" ]] || fail "the state folder's mode was not put back after the report"
+  # BOS-2890 review: a real host has a root-owned 600 host.conf (webhook, SOAK_SECONDS, STAGING_DIR in docs/09), which
+  # the reporter, run as the checkout's owner, cannot read. That must not stop the report: the deployer hands over the
+  # settings it needs, so host.conf is passed over and host.json is still written for its owner.
+  printf 'REPO=%s\nSOAK_SECONDS=120\n' "$RO/src" >"$RO/deployer/host.conf"; chmod 600 "$RO/deployer/host.conf"
+  [[ $(stat -c %u "$RO/deployer/host.conf") == 0 ]] || fail "the test's host.conf is not root's"
+  rm -f "$RO/deployer/outbox/host.json"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root with a root-only host.conf, --report failed (BOS-2890)"; }
+  [[ -s $RO/deployer/outbox/host.json ]] || fail "a root-only host.conf stopped the report being written (BOS-2890)"
+  [[ $(stat -c %u "$RO/deployer/outbox/host.json") == 65534 ]] || fail "the report beside a root-only host.conf was written by root, not the checkout's owner (BOS-2890)"
+  has "$RO/deployer/outbox/host.json" '"container_status"'
 fi
 
 # 2. A good server request runs the fixed action, writes status and history, and stays quiet on success.

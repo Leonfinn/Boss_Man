@@ -52,6 +52,20 @@ has "$I/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum 
 has "$I/deployer/outbox/host.json" '"probe": "failed"'
 hasnt "$I/deployer/outbox/host.json" '"embeddedCredentials": true'
 
+# 3b. BOS-2890 review: host.conf is root-owned (mode 600), so the deployer's run as the checkout's owner cannot read it.
+# That is passed over with one warning line, never an error, and the report is still written: a host with a
+# host.conf (webhook, SOAK_SECONDS, STAGING_DIR) keeps its report after every update. A folder named host.conf reaches
+# the same "not a plain file this user can read" branch as a 600 file does for that owner.
+mv "$I/deployer/host.conf" "$I/deployer/host.conf.keep" 2>/dev/null || true
+mkdir "$I/deployer/host.conf"
+rm -f "$I/deployer/outbox/host.json"
+out="$(cd "$I/src" && bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail "an unreadable host.conf made the report fail (BOS-2890)"; }
+[[ $out == *"is not a plain file this user can read; using the settings it was given."* ]] || fail "an unreadable host.conf was not passed over with one warning line: $out"
+[[ -f $I/deployer/outbox/host.json ]] || fail "an unreadable host.conf stopped the report being written (BOS-2890)"
+has "$I/deployer/outbox/host.json" '"container_status"'
+rmdir "$I/deployer/host.conf"
+mv "$I/deployer/host.conf.keep" "$I/deployer/host.conf" 2>/dev/null || true
+
 # 4. --dry-run changes nothing; a missing outbox is an error, not a half-written file.
 before="$(cat "$I/deployer/outbox/host.json")"
 (cd "$I/src" && bash scripts/host-report.sh --dry-run) >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report --dry-run failed"; }

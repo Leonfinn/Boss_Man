@@ -11,6 +11,9 @@
 # Settings, in this order: the environment, then the deployer folder's host.conf (BOSSMAN_DEPLOYER), then the
 # checkout's .env (REPO, BOSSMAN_BACKUP_DIR, BOSSMAN_DATA). Those are the same files the deployer reads, so the
 # report reads the same folders a deploy uses. Nothing here reads a key, token or the contents of .env.
+# host.conf is root-owned (mode 600), so the deployer's own run as the checkout's owner cannot read it: that is
+# passed over with one warning line, never an error, and the settings the report needs arrive in the environment
+# the deployer hands over (report_env) instead. The report always gets written.
 # Called by the deployer every tick, which runs it as the checkout's owner (never as root) with a short environment:
 # BOSSMAN_DEPLOYER, BOSSMAN_REPORT_LOG (its log, where one warning line goes), BOSSMAN_REPORT_STATE (its state folder,
 # for the repo probe's hour-long cache), BOSSMAN_REPORT_OUTBOX and BOSSMAN_REPORT_DEPLOYER_SHA (the sha of the deployer
@@ -40,15 +43,15 @@ OUTBOX="${BOSSMAN_REPORT_OUTBOX:-$D/outbox}"
 LOG="${BOSSMAN_REPORT_LOG:-$OUTBOX/host-report.log}"
 CONF="$D/host.conf"
 if [[ -e $CONF ]]; then
-  # Only a plain file this script's own user can read: the same rule the deployer applies to it. BOS-2890: by hand (no
-  # BOSSMAN_REPORT_STATE) a file this user cannot read is passed over, not an error: its settings are the deployer's,
-  # and running the report as yourself is not the case they were made for. The deployer always names
-  # BOSSMAN_REPORT_STATE, so its own run still stops on a bad host.conf, exactly as before.
-  if [[ ! -L $CONF && -r $CONF ]]; then
+  # BOS-2890 review: host.conf is root-owned (docs/09), so the deployer's run as the checkout's owner cannot read it.
+  # A file this user cannot read, or one that is not a plain file, is passed over with one warning line: its settings
+  # are the deployer's, and it hands the reporter everything a report needs through report_env. Never an error, or a
+  # host with a host.conf (a webhook, SOAK_SECONDS, STAGING_DIR) would lose its report after the first update.
+  if [[ ! -L $CONF && -f $CONF && -r $CONF ]]; then
     # shellcheck disable=SC1090
     source "$CONF"
-  elif [[ -n ${BOSSMAN_REPORT_STATE:-} ]]; then
-    echo "host-report: $CONF is not a plain file this user can read." >&2; exit 1
+  else
+    echo "host-report: $CONF is not a plain file this user can read; using the settings it was given." >&2
   fi
 fi
 if [[ -f "$REPO/.env" ]]; then
