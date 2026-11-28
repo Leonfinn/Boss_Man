@@ -15,7 +15,8 @@ const ADDONS = sha("5");
 const PLAIN = sha("3");
 const withAddons = () => {
   const r = rel();
-  (r.images as object[]).push({ name: "boss-man-runner-addons", digest: ADDONS, platforms: { "linux/arm64": sha("2"), "linux/amd64": sha("1") } });
+  // Where publish-images.sh release-json puts it: its own field, so an older updater (which refuses an unknown images[] name) still parses the file.
+  (r as Record<string, unknown>)["addonsImage"] = { name: "boss-man-runner-addons", digest: ADDONS, platforms: { "linux/arm64": sha("2"), "linux/amd64": sha("1") } };
   return r;
 };
 const launcherEnv = (s: Awaited<ReturnType<typeof setup>>) => s.daemon.find("launcher")!.env;
@@ -39,8 +40,14 @@ describe("release.json", () => {
   test("a release.json with the add-ons image lists it; a damaged or wrong-architecture one is left out, not fatal", () => {
     expect(parseRelease(withAddons(), expectFor).images["boss-man-runner-addons"]!.digest).toBe(ADDONS);
     const noArch = rel();
-    (noArch.images as object[]).push({ name: "boss-man-runner-addons", digest: ADDONS, platforms: { "linux/arm64": sha("2") } });
+    (noArch as Record<string, unknown>)["addonsImage"] = { name: "boss-man-runner-addons", digest: ADDONS, platforms: { "linux/arm64": sha("2") } };
     expect(parseRelease(noArch, expectFor).images["boss-man-runner-addons"]).toBeUndefined();
+  });
+  test("rollout: images[] of a release with add-ons names only images an updater from before this change knows", () => {
+    // That older parser refuses any images[] name outside these five; the add-ons image rides in "addonsImage", which it ignores.
+    const old = ["boss-man-server", "boss-man-launcher", "boss-man-netguard", "boss-man-runner", "boss-man-updater"];
+    const names = (withAddons().images as { name: string }[]).map((i) => i.name);
+    expect(names.every((n) => old.includes(n))).toBe(true);
   });
 });
 

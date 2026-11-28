@@ -105,6 +105,17 @@ export function parseRelease(json: unknown, expect: { version: string; registry:
     if (typeof pd !== "string" || !DIGEST_RE.test(pd)) return bad(`${name} has no image for this machine's architecture (linux/${expect.arch}).`);
     images[name] = { name: name as ImageName, digest: e["digest"], platformDigest: pd };
   }
+  // BOS-2935 rollout: the release lists the add-ons image in its own top-level field, not in images[], because an updater from
+  // before this change refuses any images[] name it does not know and would fail the whole update. Old updaters ignore the field.
+  const extra = r["addonsImage"];
+  if (extra && typeof extra === "object" && !Array.isArray(extra) && !images[ADDONS_IMAGE]) {
+    const e = extra as Record<string, unknown>;
+    const platforms = e["platforms"];
+    const pd = platforms && typeof platforms === "object" ? (platforms as Record<string, unknown>)[`linux/${expect.arch}`] : undefined;
+    if (e["name"] === ADDONS_IMAGE && typeof e["digest"] === "string" && DIGEST_RE.test(e["digest"]) && typeof pd === "string" && DIGEST_RE.test(pd)) {
+      images[ADDONS_IMAGE] = { name: ADDONS_IMAGE, digest: e["digest"], platformDigest: pd };
+    }
+  }
   const packHash = r["packHash"];
   if (packHash !== undefined && (typeof packHash !== "string" || !PACK_HASH_RE.test(packHash))) return bad("its packHash is not a 24-character hex hash.");
   const layout = r["installLayout"];

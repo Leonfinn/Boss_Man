@@ -239,8 +239,10 @@ cmd_release_json() {
   done
   prefixes_json="$(printf '%s\n' "${prefixes[@]}" | jq -R . | jq -sc .)"
   # packHash and installLayout are additive: an updater reading an older release.json simply finds them absent.
-  printf '%s\n' "${images[@]}" | jq -s --arg v "$version" --arg c "$commit" --argjson p "$prefixes_json" --arg h "$packhash" --argjson l "$INSTALL_LAYOUT" \
-    '{schema: 1, version: $v, commit: $c, registries: $p, images: ., packHash: $h, installLayout: $l}'
+  # The add-ons image goes in its own field "addonsImage", never in images[]: an updater from before it refuses an images[] name it
+  # does not know, and would fail every update (BOS-2935 infra review). Old updaters ignore the field.
+  printf '%s\n' "${images[@]}" | jq -s --arg v "$version" --arg c "$commit" --argjson p "$prefixes_json" --arg h "$packhash" --argjson l "$INSTALL_LAYOUT" --arg a "$ADDONS_IMAGE" \
+    '{schema: 1, version: $v, commit: $c, registries: $p, images: [.[] | select(.name != $a)], packHash: $h, installLayout: $l} + ((map(select(.name == $a)) | first) as $x | if $x then {addonsImage: $x} else {} end)'
 }
 
 case "${1:-}" in
