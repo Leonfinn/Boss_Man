@@ -112,10 +112,15 @@ const read = () => {
   };
 };
 
+// GitHub's runners have no IBM Plex Sans and fall back to a wider font: there the one-line counts ran 7-13 px past a
+// 200-209 px lane, while they just fitted here. The "wide font" rows widen every glyph so that case fails here too.
+const wideFont = "<style>.lane-watch-counts, .standing-quiet { letter-spacing: 0.12em; }</style>";
 const devices = [
-  { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
-  { name: "brave-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
-  { name: "phone-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+  { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2, extra: "" },
+  { name: "brave-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true, extra: "" },
+  { name: "phone-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, extra: "" },
+  { name: "safari-1550, wide font", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2, extra: wideFont },
+  { name: "phone-380, wide font", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, extra: wideFont },
 ];
 
 describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
@@ -123,7 +128,7 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
     it(`${d.name}: the strip and the lane show waiting for go-live and watching as two counts, each whole`, async () => {
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
-        await page.setContent(html, { waitUntil: "load" });
+        await page.setContent(html.replace("</head>", `${d.extra}</head>`), { waitUntil: "load" });
         const g = await page.evaluate(read);
         // Dashboard strip: two items, each inside the dashed box, go-live first.
         expect(g.stripText).toContain("21 waiting for go-live");
@@ -141,7 +146,7 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
           expect(part.right).toBeLessThanOrEqual(g.lane!.right + 1);
           expect(part.height).toBeLessThanOrEqual(g.line * 1.5);
         }
-        if (scratch) await page.screenshot({ path: `${scratch}/watch-counts-${d.name}.png`, fullPage: true });
+        if (scratch) await page.screenshot({ path: `${scratch}/watch-counts-${d.name.replace(/\W+/g, "-")}.png`, fullPage: true });
       } finally {
         await page.close();
       }

@@ -354,7 +354,9 @@ p { margin: 0; }
 .lane-hint { font-size: 12px; color: var(--muted); }
 .lane-head .lane-oldest { white-space: nowrap; }
 /* BOS-2934: "N waiting for go-live · M watching": each count stays whole on a narrow lane. */
-.lane-watch-counts { color: var(--head); }
+/* A wrapping flex row, not inline text: Chrome took no line break at the space beside a nowrap count, so with a wider
+   fallback font (GitHub's runners) the whole line ran past the lane. Here each count is its own item and wraps whole. */
+.lane-watch-counts { color: var(--head); display: flex; flex-wrap: wrap; column-gap: 0.3em; }
 .lane-watch-counts > span { white-space: nowrap; }
 .lane-title h2 { min-width: 0; overflow-wrap: normal; }
 /* BOS-1909: lanes that move by themselves (Being checked, Merged watching) read as parked: a dashed edge, flat cards. */
