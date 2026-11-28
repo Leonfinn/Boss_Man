@@ -1113,6 +1113,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const tmp = `${inboxFile}.${randomBytes(4).toString("hex")}.tmp`;
     await writeFile(tmp, `${JSON.stringify(body)}\n`, { mode: 0o640 });
     await rename(tmp, inboxFile!);
+    // BOS-2966: a runner update going to the host, by any path (a card, a queued press, a retry), makes an older
+    // "your queued runner update was cancelled" line wrong: it told the owner to press a button they had just pressed.
+    if (target === "runner") await putSetting(QUEUE_CANCELLED, null);
   }
 
   async function saveSeen(key: string) {
@@ -1162,6 +1165,22 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
   /** BOS-1086: why a queued runner update was cancelled, shown in the panel until the next press or deploy. */
   const QUEUE_CANCELLED = "self_deploy_runner_queue_cancelled";
+  /**
+   * BOS-2966: the cancel line only while it belongs to the latest runner update. One written before writeRequest
+   * cleared it (28 Nov: cancelled 19:01, the owner's runner card sent 19:07) is hidden once a runner update was sent
+   * after it: waiting for the host, a host run started after it, or a press queued after it. (update-chain.ts makes
+   * the same time test for its own line.)
+   */
+  async function currentQueueCancel(s: DeployStatus | null) {
+    const c = await getSetting<{ at: string; why: string }>(QUEUE_CANCELLED);
+    if (!c) return null;
+    const at = Date.parse(c.at);
+    const later = (t: string | undefined | null) => !!t && Number.isFinite(Date.parse(t)) && Date.parse(t) > at;
+    if (await pendingRunnerRequest()) return null;
+    if (s?.target === "runner" && later(s.started)) return null;
+    if (later((await getSetting<RunnerDue>(RUNNER_DUE))?.pressed)) return null;
+    return c;
+  }
   /** BOS-1086: set by "Deploy, then update runners after the trial"; becomes a queued press when the deploy lands. */
   const RUNNERS_AFTER = "self_deploy_runners_after";
 
@@ -1383,13 +1402,17 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // rate limit) overwrites the host's last status but changes nothing that runs, so it must not drop the offer
     // (BOS-953). A switch-back or failure clears the hold in finished(), so it never reaches here.
     const last = await getSetting<LastServer>(LAST_SERVER);
-    const switchedBack = last?.result === "rolled_back" || last?.result === "failed";
+    // BOS-2966: a hand-apply writes no deployer record, so an older failed or switched-back deploy there says nothing
+    // about a press a hand update queued; only what runs decides (below).
+    const switchedBack = !due.hand && (last?.result === "rolled_back" || last?.result === "failed");
     // BOS-1010: raiseRunner holds the card while a server update can't be acted on and withdraws every earlier
     // runner card, so this path can't leave a stale one beside the new one. Only a deploy that ended well speaks for
     // the live version: a refused or failed one (or none at all) says nothing about it, and the host's `deployed`
     // commit decides, so the card can't be dropped for a running state the status file never wrote.
     // BOS-2887: a press queued by a hand-applied update is judged by what the host runs (see RunnerDue.hand).
-    const live = due.hand ? a?.deployed : last?.result === "deployed" ? last.to : a?.deployed;
+    // BOS-2966: and by what the server runs (runningServer), not the checkout, which a by-hand card's first step moves
+    // (the BOS-2783 rule). It is queued for runningServer's answer too (queueHandRunners), so both sides match.
+    const live = due.hand ? (runningServer(a, await status()) ?? undefined) : last?.result === "deployed" ? last.to : a?.deployed;
     // BOS-2701: nothing says what runs (no deploy record, and available.json is gone until the host's next tick): wait
     // for that report rather than drop the press as "no longer on that version".
     if (!live && !due.retry) return;
@@ -1398,7 +1421,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // deploy (or a failed one), and the retry was dropped a minute after the failure, long before the hold was
     // released: the "retry card" never came back (25 Nov, 51c5b40a). A later server deploy replaces or clears this
     // entry in finished(), and raiseRunner still refuses a card for a version the server no longer runs.
-    if (!due.retry && (switchedBack || live !== due.commit)) {
+    if (!due.retry && (switchedBack || live?.toLowerCase() !== due.commit.toLowerCase())) {
       await putSetting(RUNNER_DUE, null);
       if (due.pressed) await putSetting(QUEUE_CANCELLED, { at: new Date().toISOString(), why: "The server is no longer on the version the runner update was queued for, so it was cancelled. Press Build and update runners again if you still want it." });
       deps.log?.(`self-deploy: runner update for ${short(due.commit)} dropped; the server is not on it after its trial`);
@@ -1761,11 +1784,23 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       .from(decisions)
       // Answered too: the owner may press "Done, it's applied" before the host reports the new commit.
       .where(and(inArray(decisions.status, ["open", "answered"]), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`, sql`${decisions.context}->>'thenRunners' = 'true'`, sql`${decisions.context}->>'runnersQueued' is null`));
+    const companyId = todos.length ? await homeCompany() : null;
+    const order = companyId ? await allMergeOrder(db, companyId) : [];
     for (const t of todos) {
       const c = t.context as TodoCtx;
-      const caughtUp = c.fromCommit ? live !== c.fromCommit : c.commit === live;
+      // BOS-2966: the server must run the to-do's own commit (or a later merge), not merely "something other than
+      // fromCommit". fromCommit is the checkout when the card was raised, which can differ from what ran then; the old
+      // test then queued the press at once for the pre-update version, and the very update it waited for cancelled it.
+      const caughtUp = c.commit ? serverContains(live.toLowerCase(), c.commit, order) : !!c.fromCommit && live !== c.fromCommit;
       if (!caughtUp || c.runnersQueued) continue;
       const old = await getSetting<RunnerDue>(RUNNER_DUE);
+      // BOS-2966: a press queued before this update (pinned to the version before it) is moved onto what now runs, as
+      // finished() does for an automatic deploy: the owner asked for the runners after this update, so it must not be
+      // cancelled as "no longer on the version". Its trial still runs from here.
+      if (old?.pressed && old.commit.toLowerCase() !== live.toLowerCase() && !old.retry) {
+        await putSetting(RUNNER_DUE, { ...old, commit: live, after: new Date(Date.now() + trialMs(a)).toISOString(), needs: old.needs ?? live, hand: true } satisfies RunnerDue);
+        deps.log?.(`self-deploy: the by-hand update to ${short(live)} is applied; the runner update queued before it now follows it`);
+      }
       if (!old?.pressed) {
         // A hand-apply writes no deploy status, so there is no window of its own: the trial runs from the pass that first
         // sees the host on the applied commit (a standby already stopped ends it early, trialState). An automatic
@@ -2301,7 +2336,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         // plain words, so the panel never shows just a disabled button.
         runnerQueue: await runnerQueueState(a, trial),
         heldDeploy: await getSetting<HeldServer>(HELD_SERVER),
-        queueCancelled: await getSetting<{ at: string; why: string }>(QUEUE_CANCELLED),
+        queueCancelled: await currentQueueCancel(s),
         // BOS-2554 (DR-076 A): a failed update's hold, with the words its card would open with (null when none).
         // BOS-2609 (R59): who is diagnosing it is read from live state on every read: "being looked into" only once a run started.
         failureHolds: await Promise.all((["server_deploy", "runner_update"] as const).map(async (subject) => {

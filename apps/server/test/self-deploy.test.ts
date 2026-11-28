@@ -2924,6 +2924,118 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect((await c.selfDeploy.overview()).runnerQueue).toBeNull();
       expect((await handLeft(c))[0]!.context).toMatchObject({ handLeft: { runner: true } });
     });
+
+    // BOS-2966: 28 Nov. A runs (48bc09aa), card bd8e69cf for B (a4c57da2) answered with the combined option at 18:58,
+    // the server live on B at 19:01. The runner update the owner chose there was cancelled as "no longer on the version
+    // the runner update was queued for", because it stayed pinned to A.
+    const put = async (c: Awaited<ReturnType<typeof setup>>, key: string, value: unknown) =>
+      c.db.insert(settings).values({ key, value: value as never }).onConflictDoUpdate({ target: settings.key, set: { value: value as never } });
+    const due = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(settings).where(eq(settings.key, "self_deploy_runner_due")))[0]?.value as { commit: string; hand?: boolean } | null | undefined;
+    const CANCEL = "no longer on the version the runner update was queued for";
+
+    it("28 Nov replay: a runner update queued for the version before the by-hand update follows it and goes ahead (BOS-2966)", async () => {
+      const { c } = await approved(COMBINED);
+      // The deployer's own record is older than the hand-apply and isn't "deployed to A" (here the host's refusal of a
+      // later request): a hand-apply never replaces it, so it says nothing about what runs.
+      await put(c, "self_deploy_last_server", { result: "rejected", from: A, to: A, ended: "2026-10-20T11:30:00Z" });
+      // A press already queued for A at 18:58, waiting out an earlier trial.
+      await put(c, "self_deploy_runner_due", { commit: A, fromCommit: A, after: "2026-10-20T12:30:00Z", offer: true, needs: A, pressed: "2026-10-20T11:58:00Z", priorOffer: false });
+      await tick(c, "2026-10-20T12:00:30Z", HAND);
+      // 19:01: the server runs B.
+      await tick(c, "2026-10-20T12:01:00Z", { ...HAND, deployed: B, tip: B });
+      expect(await due(c)).toMatchObject({ commit: B, hand: true });
+      // After the trial: sent for B, never cancelled.
+      await tick(c, "2026-10-20T12:31:00Z", { ...HAND, deployed: B, tip: B });
+      expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+      expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
+    });
+
+    it("is not queued while the server still runs the version before, even when the card's starting version was read from a moved checkout (BOS-2966)", async () => {
+      const { c, todo } = await approved(COMBINED);
+      // The card's fromCommit came from the checkout, which named C, not A that ran.
+      await c.db.update(decisions).set({ context: { ...(todo.context as object), fromCommit: C } as never }).where(eq(decisions.id, todo.id));
+      await tick(c, "2026-10-20T12:01:00Z", HAND);
+      expect(await due(c)).toBeFalsy();
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      expect(await due(c)).toMatchObject({ commit: B, hand: true });
+    });
+
+    it("an older failed deployer record does not cancel it: only what runs decides (BOS-2966)", async () => {
+      const { c } = await approved(COMBINED);
+      await put(c, "self_deploy_last_server", { result: "failed", from: A, to: C, ended: "2026-10-20T09:00:00Z" });
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      await tick(c, "2026-10-20T12:17:30Z", { ...HAND, deployed: B, tip: B });
+      expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+    });
+
+    for (const [ends, on] of [["switched back", A], ["another update went in", C]] as const)
+      it(`is still cancelled, with the reason, when the server ends on a different version: ${ends} (BOS-2966)`, async () => {
+        const { c } = await approved(COMBINED);
+        await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+        expect(await due(c)).toMatchObject({ commit: B });
+        await tick(c, "2026-10-20T12:17:30Z", { ...HAND, deployed: on, tip: on });
+        await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+        expect(await due(c)).toBeFalsy();
+        expect((await c.selfDeploy.overview()).queueCancelled?.why).toContain(CANCEL);
+      });
+
+    it("the cancel line goes once a newer runner update starts: a Build and update runners press after it (BOS-2966)", async () => {
+      const { c } = await approved(COMBINED);
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      await tick(c, "2026-10-20T12:17:30Z", { ...HAND, deployed: A, tip: A });
+      expect((await c.selfDeploy.overview()).queueCancelled?.why).toContain(CANCEL);
+      // 19:07: the owner presses Build and update runners; the card it raises is approved, and the update goes to the host.
+      vi.setSystemTime(new Date("2026-10-20T12:20:00Z"));
+      const press = (await c.selfDeploy.updateRunners()) as { decisionId?: string };
+      expect(press.decisionId).toBeTruthy();
+      expect((await c.req("POST", `/api/decisions/${press.decisionId}/answer`, { answer: "Update runners" })).statusCode).toBe(200);
+      expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner" });
+      expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
+      // Still gone once the host has taken the request and is building.
+      await rm(inbox(c));
+      await c.status({ id: press.decisionId, target: "runner", result: "running", message: "Building…", to_commit: A, started: "2026-10-20T12:20:30Z", ended: "" });
+      expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
+    });
+
+    it("a cancel line stored before this fix is hidden once a runner update started after it, and kept otherwise (BOS-2966)", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-10-20T12:30:00Z"));
+      const c = (ctx = await setup());
+      await put(c, "self_deploy_runner_queue_cancelled", { at: "2026-10-20T12:01:00Z", why: `The server is ${CANCEL}, so it was cancelled.` });
+      // The last host run is a server update from before it: the line still belongs to the latest runner update.
+      await c.status({ target: "server", result: "deployed", started: "2026-10-20T11:50:00Z", ended: "2026-10-20T11:52:00Z" });
+      expect((await c.selfDeploy.overview()).queueCancelled?.why).toContain(CANCEL);
+      // A runner update the host started at 19:07, after the cancel: the old line is gone.
+      await c.status({ id: randomUUID(), target: "runner", result: "running", message: "Building…", to_commit: B, started: "2026-10-20T12:07:00Z", ended: "" });
+      expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
+    });
+  });
+});
+
+// BOS-2966 criterion 4: the automatic deployer path keeps moving a press queued before the deploy onto the deployed commit.
+describe("a press queued before an automatic deploy follows it (BOS-2966)", () => {
+  afterEach(() => vi.useRealTimers());
+  it("re-targets the queued press to the deployed commit and sends it after the trial", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-10T17:00:00Z"));
+    const c = (ctx = await setup());
+    const inbox = path.join(c.dir, "inbox", "request.json");
+    const hostTicks = (at: string) => writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: at, ownership: [] }));
+    const pressed = { commit: A, fromCommit: A, after: "2026-11-10T17:05:00Z", offer: true, needs: A, pressed: "2026-11-10T16:59:00Z", priorOffer: false };
+    await c.db.insert(settings).values({ key: "self_deploy_runner_due", value: pressed as never });
+    await c.status({ id: randomUUID(), target: "server", result: "deployed", from_commit: A, to_commit: B, started: "2026-11-10T17:00:30Z", ended: "2026-11-10T17:01:00Z" });
+    await c.available({ deployed: B, tip: B });
+    await hostTicks("2026-11-10T17:01:30Z");
+    await c.selfDeploy.sync();
+    const [row] = await c.db.select().from(settings).where(eq(settings.key, "self_deploy_runner_due"));
+    expect(row!.value).toMatchObject({ commit: B, pressed: "2026-11-10T16:59:00Z" });
+    expect((row!.value as { hand?: boolean }).hand).toBeUndefined();
+    await expect(readFile(inbox, "utf8")).rejects.toThrow();
+    vi.setSystemTime(new Date("2026-11-10T17:16:30Z"));
+    await hostTicks("2026-11-10T17:16:30Z");
+    await c.selfDeploy.sync();
+    expect(JSON.parse(await readFile(inbox, "utf8"))).toMatchObject({ target: "runner", commit: B });
+    expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
   });
 });
 
