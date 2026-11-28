@@ -353,6 +353,9 @@ p { margin: 0; }
 .lane-empty { margin: 0; font-size: 13px; color: var(--muted); }
 .lane-hint { font-size: 12px; color: var(--muted); }
 .lane-head .lane-oldest { white-space: nowrap; }
+/* BOS-2934: "N waiting for go-live · M watching": each count stays whole on a narrow lane. */
+.lane-watch-counts { color: var(--head); }
+.lane-watch-counts > span { white-space: nowrap; }
 .lane-title h2 { min-width: 0; overflow-wrap: normal; }
 /* BOS-1909: lanes that move by themselves (Being checked, Merged watching) read as parked: a dashed edge, flat cards. */
 .lane.parked { background: transparent; border: 1px dashed var(--line-strong); }

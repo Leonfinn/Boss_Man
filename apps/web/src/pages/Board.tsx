@@ -29,6 +29,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { WatchLaneCounts } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
 import { HeldBehindFixLine, heldSummary, type MergeLine } from "../components/MergesStuckBanner";
@@ -1479,12 +1480,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-live-check" tabIndex={-1}>Merged, watching</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    {/* BOS-2934: a held update reads as one: "waiting for go-live" apart from "watching", each watch once. */}
-                    <span className="lane-hint lane-watch-counts" data-testid="lane-watch-counts">
-                      <span data-testid="lane-go-live">{shown.filter((t) => watchGroup(t) === "go-live").length} waiting for go-live</span>
-                      {" · "}
-                      <span data-testid="lane-watching">{shown.filter((t) => watchGroup(t) === "watching").length} watching</span>
-                    </span>
+                    <WatchLaneCounts tickets={shown} />
                     <span className="lane-hint">Already merged. Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.</span>
                   </header>
                 ) : renaming === col.id ? (
