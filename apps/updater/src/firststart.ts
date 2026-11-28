@@ -8,9 +8,9 @@ import { imageRef, pullByDigest } from "./pull.js";
 import { getVerifiedRelease } from "./release.js";
 import { compareVersions } from "./schema.js";
 import { selfUpdate } from "./selfupdate.js";
-import { colourName, colourNetworks, colourSpec, frontAlias, LABEL_RELEASE, LIVE_ALIAS, updaterLink } from "./spec.js";
+import { colourName, otherColour, colourNetworks, colourSpec, frontAlias, LABEL_RELEASE, LIVE_ALIAS, updaterLink } from "./spec.js";
 import { bareName, digestOf, findColours, httpProbe, isSwap, liveColour, realClock, releaseOf, runSwap, waitReady, type SwapDeps } from "./swap.js";
-import type { MoveDeps } from "./move.js";
+import { runMove, type MoveDeps } from "./move.js";
 
 async function ensureImage(d: SwapDeps, name: string, digest: string) {
   if (await d.docker.imageInfo(imageRef(d.cfg.registry, name, digest))) return;
@@ -182,6 +182,58 @@ export async function relinkServer(d: MoveDeps, tried: { done: boolean }): Promi
   // The owner is not told about this move: it is a repair, not a release.
   d.state.update({ report: null });
   return [after === "done" ? "The serving server was made again with a link to the updater, so the Install button works." : "Adding the updater link to the serving server was rolled back by itself; the previous server serves."];
+}
+
+/**
+ * BOS-2896: the install file pins a release newer than the one the serving server runs (the owner downloaded a newer images.env and
+ * ran `up -d`, which only moves the updater). The server is moved to the pinned release by itself, as if Install had been pressed:
+ * signed release, backup, migrate, health check, trial, automatic switch back. The release and digest come from the verified
+ * release.json, never from the install file. Equal, older or unverifiable releases change nothing. One try per pinned release and per
+ * start of the updater (a done or rolled-back try is kept in the state file): a rollback or the owner moving back later is never
+ * redone, a plain failure is tried again at the next start; the owner's Install button still works.
+ * Not run while another move is, nor when the newer pin is the release the standby colour already holds (the owner went back).
+ */
+export async function installPinned(d: MoveDeps, tried: { done: boolean }): Promise<string[]> {
+  if (!isSwap(d) || tried.done) return [];
+  const { cfg, docker, state } = d;
+  const pin = cfg.currentVersion;
+  const st = state.get();
+  if (st.autoInstalled === pin) return [];
+  if (st.stage !== "idle" && st.stage !== "done" && st.stage !== "failed" && st.stage !== "rolled-back") return [];
+  // The recorded release being newer than the pin is converge's case (the updater itself is behind); a pending helper move waits first.
+  if (st.currentVersion && compareVersions(st.currentVersion, pin) >= 0) return [];
+  const cols = await findColours(docker).catch(() => null);
+  if (!cols) return [];
+  const live = liveColour(cols, cfg.swap.frontNetwork);
+  const liveRelease = live ? releaseOf(cols[live]) : null;
+  if (!live || !liveRelease || compareVersions(pin, liveRelease) <= 0) return [];
+  const standby = cols[otherColour(live)];
+  if (standby && releaseOf(standby) === pin) return [];
+  const probe = await (d.probe ?? httpProbe)(LIVE_ALIAS);
+  if (!probe?.ok || probe.role !== "leader") return [`The install file pins release ${pin} but the serving server runs ${liveRelease} and is not answering as leader right now, so it was not moved. It is tried again at the next check.`];
+  let release;
+  try {
+    release = await getVerifiedRelease(cfg, pin, d.release);
+  } catch (e) {
+    return [`The install file pins release ${pin}, newer than the serving ${liveRelease}, but its signed release could not be checked (${e instanceof UpdaterError ? e.message : "unexpected problem"}), so the server was not moved. It is tried again at the next check.`];
+  }
+  const server = release.images["boss-man-server"];
+  if (!server || release.missing.length > 0) return [`The signed release ${pin} does not list every image the updater needs, so the server was not moved.`];
+  try {
+    state.begin(pin, server.digest);
+  } catch (e) {
+    if (e instanceof UpdaterError && e.code === "busy") return ["Another update had just started, so the pinned release was not installed. It is tried again at the next check."];
+    throw e;
+  }
+  tried.done = true;
+  state.update({ autoInstalled: pin });
+  // Keep the owner's runner add-ons choice as the last move made it (the updater has no other record of the flag).
+  const runnerAddons = st.runnerImage === "addons" ? { runnerAddons: true } : {};
+  await runMove(d, { version: pin, serverDigest: server.digest, ...runnerAddons });
+  const after = state.get().stage;
+  // A move that failed before anything live changed (a download problem) may be tried again at the next start of the updater; a rollback is not.
+  if (after === "failed") state.update({ autoInstalled: null });
+  return [after === "done" ? `The server was moved to the release ${pin} the install file pins.` : `Moving the server to the pinned release ${pin} did not finish (${after}); the previous server serves.`];
 }
 
 /**
