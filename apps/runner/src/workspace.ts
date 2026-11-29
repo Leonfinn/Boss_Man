@@ -1170,13 +1170,44 @@ export class Workspaces {
    * back the next time the ticket's workspace is made. The branch and its commits stay.
    */
   async release(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<{ savedPatch: boolean }> {
+    try {
+      const result = await this.releaseCopy(spec);
+      this.releaseFailures.delete(spec.ticketId);
+      return result;
+    } catch (err) {
+      // Kept for the next disk report, so a release that keeps failing shows up there and not only as a warn line (BOS-3062).
+      this.releaseFailures.set(spec.ticketId, String((err as Error)?.message ?? err).slice(0, 300));
+      throw err;
+    }
+  }
+
+  /** Releases that failed and haven't worked since (BOS-3062). */
+  private readonly releaseFailures = new Map<string, string>();
+
+  /**
+   * Removes a worktree-style copy: git first, with the lock a cut-short conversion or an old image leaves on it
+   * overridden (`-f -f`; a single --force refuses a locked worktree, which kept 100+ finished copies for good, BOS-3062).
+   * If git still refuses, only an admin folder that points back at this very folder is removed with it.
+   */
+  private async removeWorktreeCopy(repo: string, dir: string) {
+    try {
+      await this.git(["worktree", "remove", "--force", "--force", dir], { cwd: repo });
+    } catch (err) {
+      const admin = ownAdminDir(repo, dir, readFileSync(path.join(dir, ".git"), "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim());
+      if (!admin) throw err;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(admin, { recursive: true, force: true });
+    }
+  }
+
+  private async releaseCopy(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<{ savedPatch: boolean }> {
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       const dir = this.ticketDir(spec.ticketId);
       // The reviewer's copy goes with the ticket; nothing in it is kept.
       const review = this.reviewDir(spec.ticketId);
       if (isClone(review)) rmSync(review, { recursive: true, force: true });
-      else if (existsSync(path.join(review, ".git"))) await this.git(["worktree", "remove", "--force", review], { cwd: repo });
+      else if (existsSync(path.join(review, ".git"))) await this.removeWorktreeCopy(repo, review);
       await this.gitCode(["update-ref", "-d", this.reviewRef(spec.ticketId)], { cwd: repo });
       if (!existsSync(path.join(dir, ".git"))) return { savedPatch: false };
       const clone = isClone(dir);
@@ -1191,7 +1222,7 @@ export class Workspaces {
         savedPatch = true;
       }
       if (clone) rmSync(dir, { recursive: true, force: true });
-      else await this.git(["worktree", "remove", "--force", dir], { cwd: repo });
+      else await this.removeWorktreeCopy(repo, dir);
       await this.git(["worktree", "prune"], { cwd: repo });
       // The ticket is done with its worktree: its kept scratch goes with it (BOS-592), like the worktree's own files.
       // The server confirms that by itself (a ticket done, or a week past), so a stray release can't remove it first.
@@ -2808,6 +2839,8 @@ export class Workspaces {
       await this.withRepoLock(projectId, () => this.git(["worktree", "prune"], { cwd: this.repoDir(projectId) })).catch(() => undefined);
     }
 
+    const worktreeCopies = await this.convertLeftoverWorktrees(now);
+
     const tickets: DiskReport["tickets"] = [];
     for (const ticketId of list(ticketsDir)) {
       const dir = path.join(ticketsDir, ticketId);
@@ -2883,7 +2916,44 @@ export class Workspaces {
     const patchesBytes = await diskUsage(path.join(this.root, "patches"));
     const scratchBytes = scratch.reduce((a, s) => a + s.bytes, 0);
     const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes;
-    return { usedBytes, tickets, repos, scratch, removed };
+    const releaseFailures = [...this.releaseFailures].map(([ticketId, reason]) => ({ ticketId, reason }));
+    return { usedBytes, tickets, repos, scratch, worktreeCopies, releaseFailures, removed };
+  }
+
+  /**
+   * Turns every ticket copy and review copy whose .git is still a file (the old worktree style) into a clone in place
+   * (BOS-323), so the release a finished ticket gets works on it like on any clone and an open ticket's copy no longer
+   * waits for its next run to convert. A copy used in the last hour is left for a later pass (an agent may be working
+   * in it). One that can't be converted is named with its reason and left as it is: nothing here deletes.
+   */
+  private async convertLeftoverWorktrees(now: number): Promise<NonNullable<DiskReport["worktreeCopies"]>> {
+    const converted: string[] = [];
+    const stuck: NonNullable<DiskReport["worktreeCopies"]>["stuck"] = [];
+    const recent = (p: string) => now - (statSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0) < 3_600_000;
+    for (const [kind, parent] of [["ticket", path.join(this.root, "tickets")], ["review", path.join(this.root, "reviews")]] as const) {
+      for (const ticketId of existsSync(parent) ? readdirSync(parent) : []) {
+        const dir = path.join(parent, ticketId);
+        const gitFile = lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false });
+        if (!gitFile?.isFile()) continue;
+        const projectId = copyProject(dir);
+        if (!projectId) continue; // git no longer knows it: the clean-up below deals with it
+        if (recent(dir) || recent(path.join(dir, ".git"))) continue;
+        const repo = this.repoDir(projectId);
+        try {
+          await this.withRepoLock(projectId, async () => {
+            // A locked entry (left by a cut-short conversion) would only get in the way of the later prune and release.
+            await this.gitCode(["worktree", "unlock", dir], { cwd: repo });
+            await this.convertToClone(repo, dir);
+          });
+          converted.push(ticketId);
+        } catch (err) {
+          const reason = String((err as Error)?.message ?? err).slice(0, 300);
+          stuck.push({ ticketId, kind, reason });
+          console.warn(`[runner] Couldn't turn the ${kind} copy of ticket ${ticketId} into a clone: ${reason}`);
+        }
+      }
+    }
+    return { converted, stuck };
   }
 
   /**
