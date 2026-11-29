@@ -10,7 +10,7 @@ fail() { echo "FAIL: $*"; exit 1; }
 bad="$(grep -nE 'docker compose build( [a-z-]+)* server( |$)' "$repo/docs/00-first-time-install.md" "$repo/apps/site/src/guides/install-boss-man.md" "$repo/scripts/install.sh" "$repo/scripts/deploy.sh" | grep -v 'BOSSMAN_COMMIT=' || true)"
 [[ -z $bad ]] || fail "a single-server build command does not set BOSSMAN_COMMIT: $bad"
 
-if ! docker compose version >/dev/null 2>&1; then echo "compose-server-commit.test.sh: compose render skipped (docker compose not installed)"; exit 0; fi
+if ! command -v docker >/dev/null || ! docker compose version >/dev/null; then echo "compose-server-commit.test.sh: compose render skipped (docker compose not installed)"; exit 0; fi
 sha=0123456789abcdef0123456789abcdef01234567
 render() { (cd "$repo" && env -u BOSSMAN_COMMIT "$@" COMPOSE_FILE=docker-compose.yml POSTGRES_PASSWORD=x docker compose config 2>&1); }
 out="$(render BOSSMAN_COMMIT="$sha")" || fail "compose config failed: $out"
