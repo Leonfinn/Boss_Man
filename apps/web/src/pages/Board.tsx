@@ -764,7 +764,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
           {t.wipExempt === "busy" ? (
             <>
               <span className="ico" aria-hidden="true">⏸</span>
-              <span>{first} is on {t.busyOnNumber ? ticketRef(prefix, t.busyOnNumber) : "another ticket"} right now. Not counted.</span>
+              <span>{first} is on {t.busyOnNumber ? ticketRef(prefix, t.busyOnNumber) : "another ticket"} right now. Not counted in "in progress".</span>
             </>
           ) : (
             <>Not counted: {t.wipExempt === "plan" ? "plan with owner" : `waits on ${blockers.map((b) => refOf(b) ?? b.ticketTitle ?? "a task").join(", ")}`}</>
@@ -1489,6 +1489,11 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                         <svg width="15" height="15" {...iconProps}>{PENCIL}</svg>
                       </button>
                     </div>
+                    {col.systemState === "in_progress" && col.wipLimit == null && shown.some((t) => t.wipExempt === "busy") && (
+                      <span className="lane-hint" data-testid="lane-busy-left-out">
+                        {shown.filter((t) => t.wipExempt === "busy").length} waiting for its agent, so the "in progress" count above leaves it out
+                      </span>
+                    )}
                     {oldestAge(shown) && <span className="lane-hint mono lane-oldest" title="The longest any card here has sat in its state">{oldestAge(shown)}</span>}
                     {col.name !== DEFAULT_LABEL[col.systemState] && (
                       <span className="lane-hint">
