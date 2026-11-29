@@ -1,0 +1,34 @@
+Find the newest release and download its two files:
+
+```sh Run in the boss-man folder
+V=$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4) && echo $V
+curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.images.yml
+curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env
+```
+
+The first line prints the version it found, such as `v0.1.0-beta.3`. The same list is on the [releases page](@repo/releases).
+
+`images.env` holds the registry and the exact digest of every image. Do not edit the digests.
+
+Optional: check the signatures with [cosign](https://docs.sigstore.dev/cosign/installation/). Download the two signature files of the same release into the same folder:
+
+```sh Run in the boss-man folder
+curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env.sigstore.json
+curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.images.yml.sigstore.json
+```
+
+Then run these two commands there, one for each file:
+
+```sh Run in the boss-man folder (checks images.env)
+cosign verify-blob --bundle images.env.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity https://github.com/Leonfinn/Boss_Man/.github/workflows/release.yml@refs/heads/main images.env
+```
+
+```sh Run in the boss-man folder (checks docker-compose.images.yml)
+cosign verify-blob --bundle docker-compose.images.yml.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity https://github.com/Leonfinn/Boss_Man/.github/workflows/release.yml@refs/heads/main docker-compose.images.yml
+```
+
+Each prints `Verified OK` when the file is the one the release signed.
+
+:::worked
+`ls` in the folder shows `docker-compose.images.yml` and `images.env`.
+:::

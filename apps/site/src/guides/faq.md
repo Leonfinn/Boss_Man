@@ -53,7 +53,7 @@ Start with the CEO and one or two agents. All of them share one plan's allowance
 
 A 64-bit Linux machine (x86-64 or arm64) with Docker and Docker Compose v2, and an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. You pay for that account, and Boss Man itself is free. You need a GitHub or Gitea account only if your agents will work on code. You need to be comfortable copying commands into a shell. Plan on 16 GB of memory for one company with the default settings, or 8 GB if fewer agents run at once: see [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
-The main install uses ready-made images: you download two files from a release and run three Docker commands, with nothing built on your machine. See [Install from ready-made images](/guides/install-boss-man#install-from-ready-made-images). You can still build from source instead.
+The main install uses ready-made images: you download two files from a release and run three Docker commands, with nothing built on your machine. See [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on): pick yours and follow its page. You can still build from source instead.
 
 Why Linux? Two safety features use the Linux kernel: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. Settings shows whether each one is working on your machine.
 

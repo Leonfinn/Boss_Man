@@ -20,7 +20,7 @@ If your problem is not here, open an issue on GitHub and say which step of which
 
 ### Docker Compose says "Set POSTGRES_PASSWORD in .env", or that a file is missing.
 
-On an image install, see [If something goes wrong](/guides/install-boss-man#if-something-goes-wrong) in the install guide instead: the usual cause is running a command outside the folder with `images.env`.
+On an image install, see the "If something goes wrong" part of your machine's install page instead (pick it under [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on)): the usual cause is running a command outside the folder with `images.env`.
 
 On a build-from-source install: you are not in `$B/src`, or [Guide 2](/guides/install-boss-man) step 3 or 4 is not finished. Run `cd $B/src && ls -a . secrets`. You need `.env`, `secrets/master.key` and `secrets/runner-app-co.token`. Also check `.env` has a `BOSSMAN_DATA` line: without one, Compose gives no error and uses `/srv/boss-man/data` instead.
 
@@ -50,7 +50,7 @@ From: [Guide 10](/guides/updates-and-backups).
 
 On plain `http://`, Boss Man needs the setting `BOSSMAN_INSECURE_COOKIES=1`.
 
-- **Image install:** check with `grep BOSSMAN_INSECURE_COOKIES images.env`. If it prints nothing, run [step 6 of the install](/guides/install-boss-man#6-let-other-computers-reach-it), then the start command again.
+- **Image install:** check with `grep BOSSMAN_INSECURE_COOKIES images.env`. If it prints nothing, run the "Let other computers reach it" step of your machine's install page (pick it under [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on)), then the start command again.
 - **Build-from-source install:** check with `grep BOSSMAN_INSECURE_COOKIES $B/src/.env`. Add the line to `.env` if it is missing, then run `docker compose up -d`.
 
 On both, open the page with the same address every time, because the login only works on the address you logged in with.
