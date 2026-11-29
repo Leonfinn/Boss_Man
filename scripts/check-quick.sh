@@ -10,7 +10,7 @@
 # Typecheck and vitest are heavy (1-1.5 GB, up to an hour), so they run only while holding the merge gate's one-slot check lock
 # (scripts/check-all.sh does the waiting and prints "waiting for a free check slot (place N ...)"); the gate keeps priority.
 # BOSSMAN_FULL_CHECK_NEXT (set by the merge gate when check-all.sh runs next): only the merge check, migration lint and script tests run.
-# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, or app.ts/main.ts/mcp.ts) is skipped unless CHECK_QUICK_FORCE_RELATED=1.
+# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, or app.ts/main.ts/mcp.ts) is skipped unless CHECK_QUICK_FORCE_RELATED=1.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 base="${BASE:-origin/main}"
@@ -265,6 +265,8 @@ fi
     local mout mrc=0 rout rrc=0
     mout="$(git merge-tree --write-tree "$base" HEAD 2>&1)" || mrc=$?
     if [ "$mrc" -ne 0 ] && [ "$mrc" -ne 1 ]; then printf '%s\n' "$mout"; return "$mrc"; fi
+    # BOS-3007: keep the clean merge's tree for the test-lines ratchet (this runs in step's background shell, so in a file).
+    [ "$mrc" -ne 0 ] || printf '%s\n' "${mout%%$'\n'*}" >"$rebuilt_tree_file.merged"
     if [ "$mrc" -eq 0 ] && ! has '^apps/server/drizzle/'; then return 0; fi
     # rebase-migrations.mjs loads tsx from the runner's packages, which a fresh tree (the queued check job) does not have yet
     # (BOS-1258). Install first, here in the light phase so it never holds a check slot; the later install step then sees
@@ -293,7 +295,12 @@ fi
   # step hides the output of a pass, so the renumbering notes were kept aside: show them.
   [ -s "$rebuilt_tree_file.notes" ] && sed 's/^/      /' "$rebuilt_tree_file.notes"
   rm -f "$rebuilt_tree_file.notes"
+  merged_tree=""
+  [ ! -s "$rebuilt_tree_file.merged" ] || merged_tree="$(tr -d '[:space:]' <"$rebuilt_tree_file.merged")"
+  rm -f "$rebuilt_tree_file.merged"
   if [ -s "$rebuilt_tree_file" ]; then
+    # The renumbered tree is the one the gate will build, so the ratchet reads that one too.
+    merged_tree="$(tr -d '[:space:]' <"$rebuilt_tree_file")"
     tree_id="$(tr -d '[:space:]' <"$rebuilt_tree_file")"
     lint_dir="$(mktemp -d)"
     git archive "$tree_id" apps/server/drizzle | tar -x -C "$lint_dir" && lint_dir="$lint_dir/apps/server/drizzle"
@@ -319,7 +326,20 @@ fi
   # The in-memory-state lint (BOS-460, 492, 516, 702) now runs with the other list guards, first (BOS-1727).
   # BOS-1728: the ratchet for bare sleeps, elapsed-time limits, fresh Date.now() sums and fixed-length reads in test files (CLAUDE.md "Writing tests").
   # BOS-2794: a fifth shape, hidden stderr, and *.test.sh files are scanned too.
-  if has '(^|/)test/|\.(test|spec)\.(ts|tsx|mjs|js)$|\.test\.sh$|^scripts/(check-test-lines|test-lines-baseline)'; then step "test-lines ratchet" node scripts/check-test-lines.mjs; fi
+  if has '(^|/)test/|\.(test|spec)\.(ts|tsx|mjs|js)$|\.test\.sh$|^scripts/(check-test-lines|test-lines-baseline)'; then
+    tl_before=$failed failed=0
+    step "test-lines ratchet" node scripts/check-test-lines.mjs
+    # BOS-3007: GitHub tests the branch merged with main. A branch that lowered a file's baseline while main added hits to the
+    # same file merges cleanly as text but is over the baseline once merged (BOS-2890: 18 against 12), so the ratchet also reads
+    # the merge step's tree. Only when the branch alone passed (a failure there is the branch's own), the merge was clean (a
+    # conflict already failed above), and the merge differs from the branch (a branch up to date with main has nothing to add).
+    if [ "$failed" -eq 0 ] && [ -n "$merged_tree" ] && [ "$merged_tree" != "$(git rev-parse 'HEAD^{tree}' 2>/dev/null)" ]; then
+      t0=$(date +%s%N)
+      step "test-lines ratchet (on your branch merged with $base)" node scripts/check-test-lines.mjs --tree "$merged_tree" --merged-with "$base"
+      echo "      the merged-tree ratchet took $(( ($(date +%s%N) - t0) / 1000000 )) ms"
+    fi
+    failed=$((tl_before | failed))
+  fi
 if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs; fi
   # Compose files and CI workflows (BOS-1036): validated by the Docker CLI's compose plugin (no daemon, no socket) and actionlint.
   # A runner image built before they were added has neither tool: that is a SKIP naming the fix, not a failure.
@@ -406,7 +426,10 @@ related_list() { # related_list <dir>
 }
 broad() { # broad <files>: too many files, or one that most of the suite imports
   # The merge gate runs this script as its check (BOSSMAN_MERGE_CHECK=1): it must never skip tests, or merges go in untested.
-  [ -z "${CHECK_QUICK_FORCE_RELATED:-}" ] && [ -z "${BOSSMAN_MERGE_CHECK:-}" ] || return 1
+  # BOS-2977: the runner sets BOSSMAN_MERGE_CHECK on every queued check; a pre-review one also has BOSSMAN_PRE_REVIEW_CHECK=1
+  # and skips like a hand run, since its pass never stands in for the merge job, which runs them (with 90 minutes, not 30).
+  [ -z "${CHECK_QUICK_FORCE_RELATED:-}" ] || return 1
+  [ -z "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || return 1
   [ "$(grep -c . <<<"$1")" -gt "${CHECK_QUICK_BROAD_FILES:-15}" ] || grep -Eq '(^|/)(app|main|mcp)\.ts$' <<<"$1"
 }
 
@@ -543,7 +566,7 @@ need_slot=0
 for d in "${pkgs[@]}" apps/site; do
   files="$(related_list "$d")"
   [ -n "$files" ] || continue
-  if broad "$files"; then echo "SKIP related tests: too broad for a hand run, the merge gate runs them ($d; CHECK_QUICK_FORCE_RELATED=1 runs them anyway)"; partial=1
+  if broad "$files"; then echo "SKIP related tests: too broad for a hand run$([ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || echo " or a pre-review check"), the merge gate runs them ($d; CHECK_QUICK_FORCE_RELATED=1 runs them anyway)"; partial=1
   else need_slot=1; fi
 done
 # BOS-2386: name each test picked for a removed string, and the string that picked it; they run in the slot.
@@ -607,6 +630,13 @@ if whole_repo_on; then
   shell_tests="$(scripts/shell-tests-for-changes.sh <<<"$changed")"
   # shellcheck disable=SC2086  # one argument per file; tracked shell test paths have no spaces
   [ -z "$shell_tests" ] || step "shell tests ($(grep -c . <<<"$shell_tests"): $(tr '\n' ' ' <<<"$shell_tests" | sed 's/ $//'))" scripts/test-shell.sh $shell_tests
+fi
+# BOS-3008: GitHub runs the shell tests as root; no machine of ours can (the runner and the check-worker image run as uid 1000 with
+# every capability dropped and no-new-privileges, and `unshare -r` is refused), so the root-only cases of the host deployer tests
+# first run on GitHub (BOS-2890: a root-owned test checkout failed GitHub where both merge checks passed). Say so, so the author knows.
+root_only_files="$(grep -E '^scripts/(host-deployer|host-report)(\.test)?\.sh$' <<<"$changed" || true)"
+if [ -n "$root_only_files" ]; then
+  echo "SKIP  root-only cases (first run is GitHub): $(tr '\n' ' ' <<<"$root_only_files" | sed 's/ $//')"
 fi
 # At the gate the heavy phase already built the web app when apps/web has whole-repo tests (web_built_early).
 web_built_early=0

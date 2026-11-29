@@ -30,8 +30,10 @@ REG="$(val BOSSMAN_REGISTRY)"
 LAUNCHER="$REG/boss-man-launcher@$(val BOSSMAN_LAUNCHER_DIGEST)"
 NETGUARD="$REG/boss-man-netguard@$(val BOSSMAN_NETGUARD_DIGEST)"
 RUNNER_DIGEST="$(val BOSSMAN_RUNNER_DIGEST)"
-RUNNER=boss-man-runner-smoke
-GUARD=boss-man-netguard-smoke
+# BOS-2904: a runner and its guard carry the project in their names, plus a hash for some projects, so find them by label (this install's
+# label and company "smoke"), never by a built name.
+find_name() { docker ps -a --filter "label=com.bossman.install=$P" --filter "label=boss-man.company=smoke" --filter "label=$1" --format '{{.Names}}' | head -n1; }
+RUNNER="$(find_name boss-man.launcher=1)"; GUARD="$(find_name boss-man.netguard=1)"
 T="$(mktemp -d)"
 TAGS=""
 noticed=0
@@ -76,6 +78,7 @@ if ! docker inspect "$RUNNER" >/dev/null 2>&1; then
   # A made-up value, built here so no token-shaped string sits in the file for the secret scan to flag.
   fake="$(printf 'x%.0s' $(seq 1 43))"
   call PUT /runners/smoke "{\"token\":\"bmr_$fake\"}" >/dev/null 2>&1
+  RUNNER="$(find_name boss-man.launcher=1)"; GUARD="$(find_name boss-man.netguard=1)"
 fi
 until_running || { docker ps -a --format '{{.Names}} {{.Status}}' | grep -E 'runner|netguard' | cut -c1-200; docker logs --tail 8 "$GUARD" 2>&1 | cut -c1-240; bad "the runner and its guard are not both running"; exit 1; }
 guard_state() { call GET /runners | jq -r '.[] | select(.slug=="smoke") | .guard'; }

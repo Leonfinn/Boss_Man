@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
-import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -390,6 +390,104 @@ describe("the runner launcher (R55)", () => {
       expect(await (await s.call("PUT", "/checks", { slots: 1 })).json()).toMatchObject({ agents: 3 });
       for (const bad of [{ agents: 3 }, { slots: 1, agents: "3" }, { slots: 1, agents: -1 }, { slots: 1, agents: 2.5 }, { slots: 1, agents: 1, extra: 1 }]) expect((await s.call("PUT", "/checks", bad)).status, JSON.stringify(bad)).toBe(400);
       expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ requested: 1, agents: 3, why: expect.stringMatching(/^8 GB: 3 agents at once and 1 check/) });
+    });
+  });
+
+  it("BOS-2904: two installs on one host with a same-named company get their own names and never list or touch each other's runner", async () => {
+    const fake = fakeDocker();
+    const mk = (project: string) => {
+      const installLabel = `com.bossman.install=${project}`;
+      return { ...config(), installLabel, stack: stackFromInstall(installLabel) };
+    };
+    const a = launcher(mk("boss-man"), fake.docker);
+    const b = launcher(mk("other_two"), fake.docker);
+    await a.put("app-co", TOKEN);
+    await b.put("app-co", TOKEN);
+    const s2 = stackFromInstall("com.bossman.install=other_two")!;
+    expect([...fake.containers.keys()].sort()).toEqual(["boss-man-netguard-app-co", `boss-man-${s2}-netguard-app-co`, `boss-man-${s2}-runner-app-co`, "boss-man-runner-app-co"].sort());
+    expect(fake.containers.get(`boss-man-${s2}-runner-app-co`)?.labels["com.bossman.install"]).toBe("other_two");
+    expect((await a.list()).map((r) => r.slug)).toEqual(["app-co"]);
+    expect((await b.list()).map((r) => r.slug)).toEqual(["app-co"]);
+    await b.remove("app-co");
+    expect([...fake.containers.keys()].sort()).toEqual(["boss-man-netguard-app-co", "boss-man-runner-app-co"]);
+    expect((await a.list()).map((r) => r.slug)).toEqual(["app-co"]);
+    // A same-named container stamped by another install is refused, not stopped or replaced.
+    const c = launcher({ ...mk("boss-man"), installLabel: "com.bossman.install=intruder" }, fake.docker);
+    await expect(c.put("app-co", TOKEN)).rejects.toThrow(/didn't make/);
+    expect(await c.list()).toEqual([]);
+    expect(stackFromInstall(undefined)).toBeUndefined();
+    expect(stackFromInstall("com.bossman.install=boss-man")).toBeUndefined();
+  });
+
+  it("BOS-2904: stackFromInstall always gives a name parseStack accepts, and different projects give different names", () => {
+    const of = (p: string) => stackFromInstall(`com.bossman.install=${p}`);
+    expect(of("acme")).toBe("acme");
+    expect(of("")).toBeUndefined();
+    for (const p of ["runner", "netguard", "a_b", "a-b", "x".repeat(60), "Other_Two", "---", "my-very-long-project-name-here"]) {
+      const s = of(p);
+      expect(s, p).toBeDefined();
+      expect(parseStack(s), p).toBe(s);
+    }
+    expect(of("a_b")).not.toBe(of("a-b"));
+    expect(of("runner")).not.toBe("runner");
+    expect(of("netguard")).not.toBe("netguard");
+  });
+
+  describe("BOS-2904: runners from before the change (old names, no stack label)", () => {
+    const label = "com.bossman.install=acme";
+    const mkCfg = (installLabel = label) => ({ ...config(), installLabel, stack: stackFromInstall(installLabel) });
+    const legacy = (fake: ReturnType<typeof fakeDocker>, extra: Record<string, string> = { "com.bossman.install": "acme" }) => {
+      fake.containers.set("boss-man-runner-app-co", { id: "old-r", labels: { "boss-man.launcher": "1", "boss-man.company": "app-co", ...extra }, spec: {}, state: "running", imageId: "x", startedAt: 0, networks: new Set() });
+      fake.containers.set("boss-man-netguard-app-co", { id: "old-g", labels: { "boss-man.netguard": "1", "boss-man.company": "app-co", ...extra }, spec: {}, state: "running", imageId: "x", startedAt: 0, networks: new Set() });
+    };
+    const seedToken = (cfg: LauncherConfig) => {
+      mkdirSync(path.join(cfg.dataRoot, "companies", "app-co"), { recursive: true });
+      writeFileSync(path.join(cfg.dataRoot, "companies", "app-co", "runner.token"), TOKEN);
+    };
+
+    it("the heal timer replaces the old runner and guard with one new-named runner", async () => {
+      const cfg = mkCfg();
+      const fake = fakeDocker();
+      legacy(fake);
+      seedToken(cfg);
+      const api = launcher(cfg, fake.docker);
+      expect(await api.list()).toEqual([]);
+      expect(await api.healMissing(1_000)).toEqual(["app-co"]);
+      const s = cfg.stack!;
+      expect([...fake.containers.keys()].sort()).toEqual([`boss-man-${s}-netguard-app-co`, `boss-man-${s}-runner-app-co`].sort());
+      expect((await api.list()).map((r) => r.slug)).toEqual(["app-co"]);
+    });
+
+    it("Stop removes an old-named runner and guard too", async () => {
+      const cfg = mkCfg();
+      const fake = fakeDocker();
+      legacy(fake);
+      await launcher(cfg, fake.docker).remove("app-co");
+      expect(fake.containers.size).toBe(0);
+    });
+
+    it("an old-named container with another install's label, or none, is left alone", async () => {
+      for (const extra of [{ "com.bossman.install": "other" }, {}] as Record<string, string>[]) {
+        const cfg = mkCfg();
+        const fake = fakeDocker();
+        legacy(fake, extra);
+        seedToken(cfg);
+        const api = launcher(cfg, fake.docker);
+        await api.healMissing(1_000);
+        expect(fake.containers.has("boss-man-runner-app-co")).toBe(true);
+        expect(fake.containers.has("boss-man-netguard-app-co")).toBe(true);
+        await api.remove("app-co");
+        expect(fake.containers.has("boss-man-runner-app-co")).toBe(true);
+      }
+    });
+
+    it("the default project searches for nothing legacy", async () => {
+      const cfg = mkCfg("com.bossman.install=boss-man");
+      expect(cfg.stack).toBeUndefined();
+      const fake = fakeDocker();
+      const api = launcher(cfg, fake.docker);
+      await api.put("app-co", TOKEN);
+      expect(fake.containers.has("boss-man-runner-app-co")).toBe(true);
     });
   });
 

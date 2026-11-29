@@ -333,7 +333,9 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out="$(call PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the launcher started a runner from the published image" || bad "runner start: $out"
-img="$(docker inspect --format '{{.Config.Image}}' boss-man-runner-smoke 2>/dev/null)"
+# BOS-2904: names can carry a hash, so a project's runner and guard are found by label, never by a built name.
+find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "label=boss-man.company=smoke" --filter "label=$2" --format '{{.Names}}' | head -n1; }
+img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
 # BOS-2528 (BOS-1227 criterion 4): with INSTALL_HELPER_MOVE=1 the live stack is used once more, before the runner is removed: the updater's
@@ -385,16 +387,24 @@ for want in "${P2}-updater" "${P2}-launcher" "${P2}-server-blue"; do case " $nam
 shared="$(comm -12 <(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.Names}}' | sort) <(docker ps -a --filter "label=com.bossman.install=$P2" --format '{{.Names}}' | sort))"
 [ -z "$shared" ] && ok "the two installs share no container name" || bad "container names in both installs: $shared"
 # The pack volume is made when something first mounts it: the launcher's pack installer, when a runner is asked for. So a second install
-# that has not started a runner has no pack volume yet, which is not a fault. Ask the second launcher for a runner (own company name,
-# because runner names are not yet project-scoped, BOS-2904) and read which volume the runner mounts: that proves one pack volume per
-# install, and does not depend on a boss-man-claude-pack another step of the same job (the launcher smoke test) may have left behind.
+# that has not started a runner has no pack volume yet, which is not a fault. Ask the second launcher for a runner of the SAME company
+# name as the first install's ("smoke"; runner names carry the project since BOS-2904, so they do not clash) and read which volume each
+# runner mounts: that proves one pack volume per install, and does not depend on a boss-man-claude-pack another step of the same job
+# (the launcher smoke test) may have left behind.
 call2() { docker exec --user 1000:1000 "${P2}-launcher" node -e '
 const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
-out2="$(call2 PUT /runners/smoketwo "{\"token\":\"$tok\"}" 2>&1)" && ok "the second launcher started a runner" || bad "second install runner start: $out2"
-mounts1="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' boss-man-runner-smoke || true)"
-mounts2="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' boss-man-runner-smoketwo || true)"
+out2="$(call2 PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the second launcher started a runner with the same company name as the first install's" || bad "second install runner start: $out2"
+R1="$(find_name "$P" boss-man.launcher=1)"; R2="$(find_name "$P2" boss-man.launcher=1)"; G1="$(find_name "$P" boss-man.netguard=1)"; G2="$(find_name "$P2" boss-man.netguard=1)"
+mounts1="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R1" || true)"
+mounts2="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R2" || true)"
+# BOS-2904 criterion 1: same company, two installs, two runners and two guards, each stamped with its own install label, each launcher
+# listing only its own; stopping and removing the second's leaves the first's alone (checked again after remove_second below).
+[ -n "$R1" ] && [ "$R1" != "$R2" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R1")" = "$P" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R2")" = "$P2" ] && ok "same company in both installs: two runners, each with its own install label" || bad "runner names or labels: $R1 / $R2"
+[ -n "$G1" ] && [ "$G1" != "$G2" ] && [ "$(docker inspect --format '{{.State.Running}}' "$G1" "$G2" 2>&1 | tr '\n' ' ')" = "true true " ] && ok "each runner has its own running guard" || bad "the two guards: $(docker ps -a --format '{{.Names}} {{.Status}}' --filter label=boss-man.netguard=1 | tr '\n' ';')"
+l2="$(call2 GET /runners 2>&1)"; l1="$(call GET /runners 2>&1)"
+{ [ "$(echo "$l1" | grep -o '"slug"' | wc -l)" = 1 ] && [ "$(echo "$l2" | grep -o '"slug"' | wc -l)" = 1 ]; } && ok "each launcher lists exactly one runner (its own)" || bad "launcher listings: first [$l1] second [$l2]"
 case " $mounts1" in *" ${P}_claude-pack "*) ok "the first install's runner mounts ${P}_claude-pack" ;; *) bad "the first install's runner mounts: $mounts1" ;; esac
 case " $mounts2" in *" ${P2}_claude-pack "*) ok "the second install's runner mounts ${P2}_claude-pack" ;; *) bad "the second install's runner mounts: $mounts2 (launcher env: $(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${P2}-launcher" | grep -E '^BOSSMAN_(CLAUDE_PACK_VOLUME|INSTALL_LABEL|STACK)=' | tr '\n' ' '))" ;; esac
 case "$mounts1$mounts2" in *"boss-man-claude-pack"*) bad "a runner mounts the shared boss-man-claude-pack (first: $mounts1; second: $mounts2)" ;; *) ok "no runner mounts a shared boss-man-claude-pack" ;; esac
@@ -417,7 +427,7 @@ if [ -n "$p_new" ]; then
   echo "::notice title=install-images: extra first-install container::$p_new_text"
 fi
 [ -z "$p_lost" ] && ok "none of the first install's containers was removed or recreated when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
-[ "$(docker inspect --format '{{.State.Running}}' boss-man-runner-smoke)" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
+[ "$(docker inspect --format '{{.State.Running}}' "$R1")" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"
 

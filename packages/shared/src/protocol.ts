@@ -171,8 +171,10 @@ export type WorkerRepos = z.infer<typeof WorkerRepos>;
  * Run a queued check job (DR-003, BOS-316) in a process the runner owns, in its own detached worktree of this exact commit.
  * It is not tied to any agent session. Answered with check.progress and check.done messages, not a reply.
  * `bundle` (BOS-1436) goes only to a check worker: the code is waiting on the server for it to download first.
+ * `kind` (BOS-2977): the queue job's kind. Only "pre_review" loosens anything (check-quick may skip a broad related-test
+ * list); absent, as from a server before it, the job runs as strictly as a merge check.
  */
-export const CheckRunCommand = z.object({ type: z.literal("check.run"), jobId: Uuid, projectId: Uuid, ticketId: Uuid, commit: z.string().min(7).max(64), command: z.string().min(1), timeoutMs: z.number().int().positive().optional(), scanList: z.string().max(60_000).optional(), limits: CheckLimits.optional(), bundle: CheckBundleInfo.optional() });
+export const CheckRunCommand = z.object({ type: z.literal("check.run"), jobId: Uuid, projectId: Uuid, ticketId: Uuid, commit: z.string().min(7).max(64), command: z.string().min(1), timeoutMs: z.number().int().positive().optional(), scanList: z.string().max(60_000).optional(), limits: CheckLimits.optional(), bundle: CheckBundleInfo.optional(), kind: z.enum(["merge", "pre_review"]).optional() });
 /** Stop a check job. Only the server sends this; agents have no way to. */
 export const CheckCancelCommand = z.object({ type: z.literal("check.cancel"), jobId: Uuid });
 /** The server has recorded this job’s result; the runner can stop re-sending it. */

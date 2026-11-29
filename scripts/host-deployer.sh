@@ -484,6 +484,19 @@ syntax_changed_files() { # head commit: Dockerfiles whose syntax lines differ, o
     if [[ $(syntax_lines "$1" "$p") != "$(syntax_lines "$2" "$p")" ]]; then printf '%s\n' "$p"; fi
   done < <(g -c core.quotepath=off diff --no-renames --name-only -z "$1" "$2")
   syntax_symlinks "$1" "$2"
+  changed_symlinks "$1" "$2"
+}
+# BOS-2946 (Jane, BOS-2910 round 2): a symlink could point at a file whose name has no "dockerfile" in it, or at another
+# symlink, so the name check above is not enough. Any changed path that is a symlink (mode 120000) at either commit goes by
+# hand, whatever it is called. The repo has no symlinks today, so this costs nothing in normal use.
+changed_symlinks() { # head commit: changed paths that are a symlink at either commit, one path per line
+  local meta modes p
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' p || break
+    modes="${meta%% *}"; modes="${modes#:}"
+    meta="${meta#* }"
+    if [[ $modes == 120000 || ${meta%% *} == 120000 ]]; then printf '%s\n' "$p"; fi
+  done < <(g -c core.quotepath=off diff --raw -z --no-renames "$1" "$2")
 }
 # Round 3 (Freddy): "git show" of a symlink prints the link's target text, not the file it points at, so a Dockerfile that
 # becomes a symlink to a file holding a syntax line would look unchanged. Any Dockerfile-named symlink (mode 120000) in
@@ -521,7 +534,7 @@ needs_hand() { # head commit
   fi
   paths="$(g diff --name-only "$head" "$commit" | { grep -Ev "$NOT_INFRA" || true; })"
   HAND_FILES="$(grep -E "$INFRA" <<<"$paths" | { grep -Ev "$COMPOSE_FILES" || true; } || true)" HAND_REASON=""
-  syn="$(syntax_changed_files "$head" "$commit")"
+  syn="$(syntax_changed_files "$head" "$commit" | sort -u)"
   if [[ -n $syn ]]; then HAND_FILES+="${HAND_FILES:+$'\n'}$syn"; fi
   cand="$(grep -E "$COMPOSE_FILES" <<<"$paths" || true)"
   if [[ -n $cand ]] && compose_hand_reason "$head" "$commit"; then
