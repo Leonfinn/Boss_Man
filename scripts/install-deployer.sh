@@ -75,14 +75,12 @@ if [[ $(id -u) == 0 && ( $(stat -c %u "$D") != 0 || $(stat -c %u "$DEST") != 0 )
   echo "install-deployer: $D or $DEST is not owned by root; not touching it as root." >&2; exit 1
 fi
 
-# in_watch_window: true when state/self-swap holds an epoch within the last DEPLOYER_SWAP_WINDOW_SECONDS (default 3600),
-# the same window deployer-run.sh watches. Both fall back to 3600 for a value that is not a plain number.
-MAX_AGE="${DEPLOYER_SWAP_WINDOW_SECONDS:-3600}"
-[[ $MAX_AGE =~ ^[0-9]{1,6}$ ]] || MAX_AGE=3600
+# in_watch_window: true while state/self-swap holds an epoch: deployer-run.sh deletes the record only when the copy has
+# handled a request successfully (BOS-2982), so until then the running copy is unproven and .prev must be kept.
 in_watch_window() {
   local swapped=""
   [[ -f $D/state/self-swap ]] && read -r swapped _ <"$D/state/self-swap"
-  [[ $swapped =~ ^[0-9]+$ ]] && (($(date +%s) - swapped <= MAX_AGE))
+  [[ $swapped =~ ^[0-9]+$ ]]
 }
 
 # put <repo path> <dest> <label>: write the commit's file beside <dest> with the deployer script's owner and mode, check it, rename it over.
@@ -105,7 +103,7 @@ put() {
     cp -p "$dest" "$dest.prev.new"; TMPS+=("$dest.prev.new")
     mv -f "$dest.prev.new" "$dest.prev"
   elif [[ $keep_prev == 1 ]]; then
-    echo "install-deployer: the running copy was swapped in less than an hour ago; $dest.prev keeps the older copy."
+    echo "install-deployer: the running copy has not handled a request yet; $dest.prev keeps the older copy."
   fi
   mv -f "$tmp" "$dest"
 }
