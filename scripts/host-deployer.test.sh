@@ -118,10 +118,13 @@ fdreport_facts() { # dir: fills <dir>-facts from the fake docker, as root's read
   ids_nonrunning=""
   while IFS=$'\t' read -r cid _ cstate_str _; do
     [[ $cid =~ ^[0-9a-f]{6,64}$ && $cstate_str != running ]] && ids_nonrunning+=" $cid"
-  done < <(cat "$fdir/docker.$(printf '%s\0' ps -a --filter label=com.docker.compose.project --format "$fmt_ps" | sha256sum | cut -c1-24).txt" "$fdir/docker.$(printf '%s\0' ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps" | sha256sum | cut -c1-24).txt")
+  # BOS-2890: the two reads are joined with a newline, exactly as the deployer and the reporter join them. A recorded
+  # read has no trailing newline, so `cat`-ing the files back to back would glue the last Compose row to the first
+  # launcher row, which is the bug Rod's review found.
+  done < <(printf '%s\n' "$(cat "$fdir/docker.$(printf '%s\0' ps -a --filter label=com.docker.compose.project --format "$fmt_ps" | sha256sum | cut -c1-24).txt" 2>/dev/null)" "$(cat "$fdir/docker.$(printf '%s\0' ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps" | sha256sum | cut -c1-24).txt" 2>/dev/null)")
   # Health reads for every id (a running container can be unhealthy); exit code and restart policy for the stopped ones.
   local allids="" lst
-  lst="$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter label=com.docker.compose.project --format "$fmt_ps" | sha256sum | cut -c1-24)").txt" "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps" | sha256sum | cut -c1-24)").txt")"
+  lst="$(printf '%s\n' "$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter label=com.docker.compose.project --format "$fmt_ps" | sha256sum | cut -c1-24)").txt" 2>/dev/null)" "$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps" | sha256sum | cut -c1-24)").txt" 2>/dev/null)")"
   while IFS=$'\t' read -r cid _ _ _; do
     [[ $cid =~ ^[0-9a-f]{6,64}$ ]] || continue
     case " $allids " in *" $cid "*) continue ;; esac
@@ -338,6 +341,10 @@ fi
 # BOS-2680: the launcher's runners by label. A production runner has no compose labels, no stack and a company.
 if [[ $1 == ps && $2 == -a && $3 == --filter && $4 == label=boss-man.launcher=1 && $5 == --format ]]; then
   if [[ -n ${FAKE_RUNNERS:-} ]]; then
+    # BOS-2890: FAKE_LAUNCHER_FIRST=1 puts a launcher-only runner as the FIRST launcher row and gives it no compose
+    # entry, so the join between the two reads is the only thing that keeps it in the listing. If the last Compose row
+    # runs into this row, this runner drops out of the counts. It is unhealthy so the test can see it named.
+    [[ -n ${FAKE_LAUNCHER_FIRST:-} ]] && printf 'ab0014\tboss-man-runner-edge-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\t-\t-\t-\tedge-co\n'
     printf 'ab0009\tboss-man-staging-runner-staging-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\tstagingproj\trunner-app-co\tstaging\tstaging-co\n'
     printf 'ab0010\tboss-man-runner-prod-co\trunning\tUp 4 hours (unhealthy)\t4 hours ago\t-\t-\t-\tprod-co\n'
     printf 'ab0011\tboss-man-runner-fine-co\trunning\tUp 4 hours (healthy)\t4 hours ago\t-\t-\t-\tfine-co\n'
@@ -437,6 +444,16 @@ if(c.stagingStopped!==1||c.stagingStoppedNames!=="staging-db-1")bad("stopped sta
 if(c.stagingUnhealthy!==2||c.stagingUnhealthyNames!=="boss-man-staging-runner-staging-co; staging-cache-1")bad("restarting staging container is staging-unhealthy");
 if(c.notRunning!==3||c.stopped.some(s=>/staging/.test(s.name)))bad("staging containers must not count as not running");
 ' "$D/outbox/host.json" || fail "runner naming wrong: $(cat "$D/outbox/host.json")"
+# BOS-2890: a launcher-only runner that is the FIRST launcher row survives the join of the two docker reads. Before
+# the newline was added, the last Compose row ran into it and this runner was silently dropped from the counts.
+FAKE_RUNNERS=1 FAKE_LAUNCHER_FIRST=1 FAKE_STATUS="Up 2 hours" fdfacts_run || fail "host-report (launcher-first) exited non-zero"
+node -e '
+const c=require(process.argv[1]).checks.container_status;
+const bad=m=>{console.error(m, JSON.stringify(c));process.exit(1)};
+if(!c.unhealthyNames.includes("boss-man-runner-edge-co"))bad("the first launcher runner must be counted and named: "+c.unhealthyNames);
+if(!c.unhealthyWhere.includes("boss-man-runner-edge-co (company edge-co)"))bad("the first launcher runner must show its company: "+c.unhealthyWhere);
+if(c.total!==13)bad("total should count the launcher-only runner too (12 + 1)");
+' "$D/outbox/host.json" || fail "first launcher runner dropped by the join: $(cat "$D/outbox/host.json")"
 # Past the start period it counts again.
 FAKE_STATUS="Up 5 minutes (unhealthy)" FAKE_STARTED_AGO=300 fdfacts_run || fail "host-report (after start period) exited non-zero"
 node -e 'const c=require(process.argv[1]).checks.container_status;if(c.unhealthy!==2)process.exit(1)' "$D/outbox/host.json" || fail "a container past its start period must count"

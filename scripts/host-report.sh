@@ -479,7 +479,9 @@ host_extra_facts() {
     # folder was handed over and runs docker itself by hand. The exit codes are read per id (the ids are only known
     # after the listing), `docker ps` has no exit code of its own, so they come from `docker inspect`.
     local listing=""
-    listing="$(docker_read ps -a --filter label=com.docker.compose.project --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}')$(docker_read ps -a --filter label=boss-man.launcher=1 --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}')"
+    # BOS-2890: the two reads are joined with a newline, so the last Compose row does not run into the first
+    # launcher row (a handed-over read has no trailing newline).
+    listing="$(printf '%s\n' "$(docker_read ps -a --filter label=com.docker.compose.project --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}')" "$(docker_read ps -a --filter label=boss-man.launcher=1 --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}')")"
     local ids_nonrunning=""
     while IFS=$'\t' read -r cid _ cstate_str _; do
       [[ -n $cid && $cstate_str != running ]] && ids_nonrunning+=" $cid"
