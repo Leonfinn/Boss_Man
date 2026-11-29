@@ -52,6 +52,20 @@ describe("ticket in review", () => {
     expect(screen.queryByText("waiting for you")).toBeNull();
   });
 
+  it("BOS-3076: while its quick check is queued, says it is being checked, not waiting for you, and tucks the buttons away", async () => {
+    show({ checkHoldAt: new Date().toISOString() }, []);
+    expect(await screen.findByText("being checked; nobody is asked until it passes")).toBeTruthy();
+    expect(screen.queryByText("waiting for you")).toBeNull();
+    expect(screen.getByText("Decide now instead").closest("details")!.open).toBe(false);
+  });
+
+  it("BOS-3076: approved by every reviewer with no sign-off owed, says Boss Man merges it", async () => {
+    show({}, [review("approved")]);
+    expect(await screen.findByText("approved; Boss Man merges it")).toBeTruthy();
+    expect(screen.queryByText("waiting for you")).toBeNull();
+    expect(screen.getByText("Decide it yourself anyway").closest("details")!.open).toBe(false);
+  });
+
   it("once the agent reviews have approved, it is waiting for you, and says what approving does", async () => {
     show({ risk: "high", ownerSignoff: true }, [review("approved")]);
     expect(await screen.findByText("waiting for you")).toBeTruthy();
