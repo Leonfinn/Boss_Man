@@ -1017,6 +1017,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .innerJoin(companies, eq(companies.id, tickets.companyId))
       .where(and(eq(tickets.systemState, "backlog"), isNotNull(tickets.blockedUntil), lte(tickets.blockedUntil, t), eq(companies.paused, false)));
     let woken = 0;
+    let firstError: unknown;
     for (const r of rows) {
       // BOS-3041: find who to wake before claiming, so a ticket nobody can be woken for keeps its date (the next pass retries).
       const [owner] = r.assigneeAgentId ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, r.assigneeAgentId), eq(agents.paused, false), isNull(agents.retiredAt))) : [];
@@ -1043,10 +1044,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           .update(tickets)
           .set({ blockedUntil: r.blockedUntil, blockedUntilReason: r.reason })
           .where(and(eq(tickets.id, r.id), eq(tickets.systemState, "backlog"), isNull(tickets.blockedUntil)));
+        firstError ??= err;
         continue;
       }
       woken++;
     }
+    // Re-throw after the loop so the step guard (BOS-2997) still names the failed step; other tickets were handled first.
+    if (firstError) throw firstError;
     return woken;
   }
 
