@@ -26,6 +26,8 @@ import { NotFoundBlock } from "../components/NotFoundBlock";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
+import { waitLine } from "../ticket-wait-line";
+import { TicketWaitLine } from "../components/TicketWaitLine";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
 import { when } from "./Runs";
@@ -743,6 +745,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const beingChecked = !!t.checkHoldAt && !open.length;
   const approvedMerging = !beingChecked && !open.length && !heldNotOwner && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing" && !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
   const earlyDecide = beingChecked || approvedMerging;
+  const wait = waitLine(t, open.length > 0);
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
     setBusy(true);
@@ -810,6 +813,8 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
           <CopyLinkButton />
         </div>
       </header>
+
+      {wait && <TicketWaitLine wait={wait} />}
 
       {statusLine.data?.statusLine && (
         <div className="card" role="status" data-ticket-status-line="true" style={{ marginBottom: 16 }}>
