@@ -427,6 +427,9 @@ st scripts/own-temp.test.sh 'T="$(mktemp -d)"; (cd "$T" && git ls-files >/dev/nu
 st scripts/check-x.test.sh 'test -n "check-x.sh"'
 # Only a code line counts as reading the repo: one in a quoted string (a fixture) or a comment does not.
 st scripts/quoted.test.sh "echo 'git ls-files' # git ls-files"
+# A changed file named only on a comment line does not pick the test (BOS-3012), by repo path (sh2) or by file name (sh3).
+st scripts/comment-ntfy.test.sh '  # reads deploy/ntfy.yml'
+st scripts/comment-x.test.sh '# runs x.sh'
 g add -A; g commit -q -m "shell tests"; g update-ref refs/remotes/origin/main HEAD
 marks() { find "$t/marks" -maxdepth 1 -name 'ran-*' -printf '%f\n' | sed 's/^ran-//' | sort | tr '\n' ' '; }
 g checkout -q -B sh1 origin/main; commit scripts/subject.sh

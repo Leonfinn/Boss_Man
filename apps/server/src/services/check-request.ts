@@ -45,15 +45,20 @@ export async function quickCheckRefusal(db: Db, ticketId: string, diff: (t: type
   }
   if (!head) return null;
   const jobs = await db
-    .select({ state: checkJobs.state })
+    .select({ state: checkJobs.state, requestedBy: checkJobs.requestedBy })
     .from(checkJobs)
     .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.commit, head), eq(checkJobs.kind, "pre_review")))
     .orderBy(desc(checkJobs.queuedAt));
   if (!jobs.length || jobs.some((j) => j.state === "passed")) return null;
-  const state = jobs[0]!.state;
+  const { state, requestedBy } = jobs[0]!;
   if (state !== "queued" && state !== "running" && state !== "failed") return null;
   if (state !== "failed" && holdable) return null;
-  return `the quick check on ${head.slice(0, 8)} hasn't passed yet (${state}). It wakes you when it finishes; move to review then.`;
+  const why = `the quick check on ${head.slice(0, 8)} hasn't passed yet (${state}).`;
+  if (state === "failed") return `${why} Fix what it reports, commit, then move to review again (that queues a new check).`;
+  // BOS-3050 (N4b): the dispatcher wakes the job's requester with the result (check-dispatcher.ts ended), nobody else.
+  if (mover && requestedBy === mover) return `${why} It wakes you when it finishes; move to review then.`;
+  // A job with no requester is a review hold's (holdForReview clears it): its result settles the hold, it books no wake.
+  return `${why} Its result ${requestedBy ? "wakes the agent that asked for it" : "goes to the ticket's review hold"}, not you: nothing will wake you, so call schedule_check to look again later.`;
 }
 
 export function checkRequestService(db: Db, deps: CheckRequestDeps) {

@@ -8,6 +8,9 @@
 # A test counts as touched when
 #   - it changed, or it names a changed file by its repo path (deploy/ntfy.yml, docker-compose.yml, .github/workflows/ci.yml),
 #   - or it names a changed file of its own folder by file name (scripts/x.test.sh runs "$here/x.sh" and the helpers beside it),
+#     both on a code line: a line whose first non-space character is # does not count (a trailing "# ..." after code still
+#     does, which can only pick a test too many). A test whose subject is reached indirectly names it on a code line too
+#     (install-images.test.sh checks apps/updater/src/config.ts exists),
 #   - or it reads the whole repo's file list (a `git ls-files` code line with no `cd` into a temp repo: negated-redirect and
 #     shell-tests-needed, 1 and 3 s), whatever changed. host-deployer.test.sh lists files of its own temp repo (cd "$T/src")
 #     and takes 7 minutes, so it counts only for its own subject.
@@ -18,8 +21,11 @@ changed="$(grep -v '^$' || true)"
 git ls-files '*.test.sh' | while IFS= read -r t; do
   # A whole-repo line runs git ls-files as code: not in a comment or a quoted string (check-quick.test.sh writes such lines
   # into its fixtures), and not after a cd into a temp repo.
+  # The path and name rules read code lines only (BOS-3012): caddy-edge.test.sh named scripts/host-deployer.sh in a comment,
+  # so the gate bounced its port flake on a branch that changed host-deployer.sh instead of re-running it.
+  code="$(grep -vE '^[[:space:]]*#' "$t" || true)"
   if grep -qxF -- "$t" <<<"$changed" || { grep -E "^[^'#]*git( -C \"[^\"]*\")? ls-files" "$t" | grep -qv 'cd '; } \
-    || grep -qF -f <(printf '%s\n' "$changed") "$t"; then
+    || grep -qF -f <(printf '%s\n' "$changed") <<<"$code"; then
     echo "$t"
     continue
   fi
@@ -28,7 +34,7 @@ git ls-files '*.test.sh' | while IFS= read -r t; do
     [ "$(dirname "$c")" = "$dir" ] || continue
     base="$(basename "$c")"
     # The file name as a whole word: x.sh must not match check-x.sh.
-    if grep -qE "(^|[^A-Za-z0-9_.-])${base//./\\.}([^A-Za-z0-9_.-]|$)" "$t"; then
+    if grep -qE "(^|[^A-Za-z0-9_.-])${base//./\\.}([^A-Za-z0-9_.-]|$)" <<<"$code"; then
       echo "$t"
       break
     fi
