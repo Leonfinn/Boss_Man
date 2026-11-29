@@ -81,5 +81,8 @@ describe("the judge report route (BOS-3001)", () => {
     expect((outside.json() as { report: { judged: number } }).report.judged).toBe(0);
     const bad = await c.req("GET", `/api/companies/${c.company.id}/judge-report?from=2026-11-20T00:00:00Z&to=2026-11-01T00:00:00Z`);
     expect(bad.statusCode).toBe(400);
+    // A future `from` with no `to` ends after now, so it is the same bad range: computed before it is compared.
+    const loneFuture = await c.req("GET", `/api/companies/${c.company.id}/judge-report?from=2026-12-01T00:00:00Z`);
+    expect(loneFuture.statusCode).toBe(400);
   });
 });
