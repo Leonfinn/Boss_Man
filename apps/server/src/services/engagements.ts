@@ -130,8 +130,10 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
     for (const d of open) await closeCardBySystem(db, d, `the engagement "${e.title}" is ${e.status.replace("_", " ")}`, { release: deps.release, now });
   }
 
-  async function startWork(e: Engagement, causedByRunId?: string | null) {
+  async function startWork(e: Engagement, causedByRunId?: string | null, actorCompanyId?: string) {
     const accepted = await setStatus(e, "accepted");
+    // The requester was promised a wake when the other side responds (BOS-3048); the side that just acted already knows.
+    if (actorCompanyId !== e.requesterCompanyId) await wakeCeo(e.requesterCompanyId, accepted, "accepted, work is starting.", causedByRunId);
     await wakeCeo(
       e.providerCompanyId,
       accepted,
@@ -144,7 +146,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
   /** Both sides agree. The owner approves first if the provider company requires it. */
   async function agree(e: Engagement, actor: Actor) {
     const [provider] = await db.select().from(companies).where(eq(companies.id, e.providerCompanyId));
-    if (!provider?.ownerApprovesEngagements) return { engagement: await startWork(e, actor.runId), note: "Agreed. Work can start." };
+    if (!provider?.ownerApprovesEngagements) return { engagement: await startWork(e, actor.runId, actor.companyId), note: "Agreed. Work can start." };
     const open = await db
       .select({ context: decisions.context })
       .from(decisions)

@@ -128,6 +128,26 @@ describe("engagement lifecycle (R23)", () => {
     expect(await ctx.db.select().from(wakes)).toEqual([expect.objectContaining({ agentId: ctx.appCo.ceo.id, reason: "engagement" })]);
   });
 
+  it("tells the requester when the provider accepts (owner approval off) and when the owner approves (BOS-3048)", async () => {
+    ctx = await setup();
+    await ctx.req("PATCH", `/api/companies/${ctx.homelab.company.id}`, { ownerApprovesEngagements: false });
+    const direct = await ctx.request();
+    await ctx.db.delete(wakes);
+    await ctx.act(direct.id, "provider", { action: "accept" });
+    const requesterWakes = (await ctx.db.select().from(wakes)).filter((w) => w.agentId === ctx.appCo.ceo.id);
+    expect(requesterWakes).toEqual([expect.objectContaining({ reason: "engagement", note: expect.stringMatching(/accepted, work is starting/) })]);
+
+    await ctx.req("PATCH", `/api/companies/${ctx.homelab.company.id}`, { ownerApprovesEngagements: true });
+    const gated = await ctx.request();
+    await ctx.act(gated.id, "provider", { action: "accept" });
+    const [approval] = await ctx.db.select().from(decisions).where(eq(decisions.kind, "engagement"));
+    await ctx.db.delete(wakes);
+    await ctx.req("POST", `/api/decisions/${approval!.id}/answer`, { answer: "Approve" });
+    expect(await ctx.status(gated.id)).toBe("accepted");
+    const afterApprove = (await ctx.db.select().from(wakes)).filter((w) => w.agentId === ctx.appCo.ceo.id);
+    expect(afterApprove).toEqual([expect.objectContaining({ reason: "engagement", note: expect.stringMatching(/accepted, work is starting/) })]);
+  });
+
   it("only lets each side take its own steps, in order", async () => {
     ctx = await setup();
     const e = await ctx.request();
