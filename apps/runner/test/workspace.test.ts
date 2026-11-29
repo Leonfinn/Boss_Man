@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
+import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
 import { branchFor, copiesAreClones, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
@@ -216,6 +216,85 @@ describe("git workspaces (R38)", () => {
     expect((await ws.diff(spec, 50)).truncated).toBe(true);
   });
 
+  // BOS-1647: a push that landed but was never recorded shows in the diff as `mergedInto`, with the commit that brought the head in.
+  it("says which commit on main brought the ticket's head in, and nothing for a branch not on main (BOS-1647)", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    // A ticket with no commit of its own sits on the base, which is on main: that is not a merge.
+    expect((await ws.diff(spec, undefined, "main")).mergedInto).toBeUndefined();
+    writeFileSync(path.join(w.path, "feature.ts"), "export const f = 1;\n");
+    git(w.path, "add", "feature.ts");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add feature");
+    const head = git(w.path, "rev-parse", "HEAD");
+    expect((await ws.diff(spec, undefined, "main")).mergedInto).toBeUndefined();
+    // Main moves on, then the branch lands as a merge commit.
+    r.commit("main moved");
+    git(r.dir, "fetch", "-q", w.path, "HEAD");
+    git(r.dir, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "Merge the ticket", head);
+    const merge = git(r.dir, "rev-parse", "HEAD");
+    r.commit("main moved again");
+    const d = await ws.diff(spec, undefined, "main");
+    expect(d.mergedInto).toEqual({ commit: merge, files: ["feature.ts"] });
+    expect(d.commits).toEqual([]);
+  });
+
+  it("names the head itself when the branch landed by fast-forward (BOS-1647)", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    writeFileSync(path.join(w.path, "feature.ts"), "export const f = 1;\n");
+    git(w.path, "add", "feature.ts");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add feature");
+    const head = git(w.path, "rev-parse", "HEAD");
+    git(r.dir, "fetch", "-q", w.path, "HEAD");
+    git(r.dir, "merge", "-q", "--ff-only", head);
+    r.commit("main moved");
+    expect((await ws.diff(spec, undefined, "main")).mergedInto).toEqual({ commit: head });
+  });
+
+  // BOS-1100: git's rename detection would fold a move into one `old => new` line, and the owner-approval
+  // check matches exact paths, so a moved gate script slipped past it. The file list must name both sides.
+  it("names both sides of a rename in the diff, so a moved check-all.sh is still held (BOS-1100)", async () => {
+    const r = remote();
+    // The gate script is on main already, so the branch's move is a rename git could detect.
+    mkdirSync(path.join(r.dir, "scripts"), { recursive: true });
+    writeFileSync(path.join(r.dir, "scripts", "check-all.sh"), "#!/bin/sh\necho check\n");
+    git(r.dir, "add", "scripts/check-all.sh");
+    git(r.dir, "commit", "-qm", "Add the gate script");
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    git(w.path, "mv", "scripts/check-all.sh", "scripts/x.sh");
+    git(w.path, "commit", "-qm", "Move the gate script");
+
+    const d = await ws.diff(spec, undefined, "main");
+    // The old path is in the list: an exact-path match on it finds the move.
+    expect(d.files.map((f) => f.path).sort()).toEqual(["scripts/check-all.sh", "scripts/x.sh"]);
+  });
+
+  it("names the old path when a file is edited and moved in one commit (BOS-1100)", async () => {
+    const r = remote();
+    mkdirSync(path.join(r.dir, "scripts"), { recursive: true });
+    writeFileSync(path.join(r.dir, "scripts", "check-all.sh"), "#!/bin/sh\necho check\n");
+    git(r.dir, "add", "scripts/check-all.sh");
+    git(r.dir, "commit", "-qm", "Add the gate script");
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    // Move it and add a line in the same commit, so git has to pair them as a rename.
+    git(w.path, "mv", "scripts/check-all.sh", "scripts/x.sh");
+    writeFileSync(path.join(w.path, "scripts", "x.sh"), "#!/bin/sh\necho check\necho more\n");
+    git(w.path, "commit", "-qam", "Move and change the gate script");
+
+    const d = await ws.diff(spec, undefined, "main");
+    expect(d.files.map((f) => f.path).sort()).toEqual(["scripts/check-all.sh", "scripts/x.sh"]);
+    // And the server's exact-path check finds it, which is the point of the list.
+    expect(ownerApprovedFiles(d.files.map((f) => f.path))).toEqual(["scripts/check-all.sh"]);
+  });
+
   it("measures a review diff from the merge-base with current main, so a branch that merged main shows only its own changes (BOS-694)", async () => {
     const r = remote();
     const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
@@ -261,6 +340,43 @@ describe("git workspaces (R38)", () => {
     const d = await ws.diff(spec, undefined, "no-such-branch");
     expect(d.baseCommit).toBe(w.baseCommit);
     expect(d.files.map((f) => f.path)).toEqual(["ticket.txt"]);
+    // BOS-2984: and it says so, so the server never takes this list as the branch's own (overlap notes).
+    expect(d.staleBase).toMatch(/^reading origin\/no-such-branch failed/);
+    // A diff measured against the default branch carries no such mark, nor does one that asked for no base branch.
+    expect((await ws.diff(spec, undefined, "main")).staleBase).toBeUndefined();
+    expect((await ws.diff(spec)).staleBase).toBeUndefined();
+  });
+
+  it("lists only the branch's own file when it was moved onto a newer main, and again after main is merged into it (BOS-2984)", async () => {
+    // BOS-2956 on 29 Nov: the copy was made on an old main, the agent reset it onto the current main, committed one test
+    // file, and main moved again. Measured from the recorded start, main's files in between counted as the branch's.
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const mainFile = (name: string) => (writeFileSync(path.join(r.dir, name), "x\n"), git(r.dir, "add", name), git(r.dir, "commit", "-qm", name));
+    mainFile("main-before.txt");
+    git(w.path, "fetch", "-q", "origin");
+    git(w.path, "reset", "-q", "--hard", "origin/main");
+    writeFileSync(path.join(w.path, "ticket.test.ts"), "ours\n");
+    git(w.path, "add", "ticket.test.ts");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Ticket work");
+    mainFile("main-after.txt");
+
+    const d = await ws.diff(spec, undefined, "main");
+    expect(d.files.map((f) => f.path)).toEqual(["ticket.test.ts"]);
+    expect(d.commits.map((c) => c.subject)).toEqual(["Ticket work"]);
+    expect(d.staleBase).toBeUndefined();
+    // The recorded start is still the old main, which is what a diff with no base branch measures from.
+    expect((await ws.diff(spec)).files.map((f) => f.path).sort()).toEqual(["main-before.txt", "ticket.test.ts"]);
+
+    // Then main is merged into the branch (the shape of Boss Man's pre-review CI merge, 4ff1ceeb): still only its own file.
+    mainFile("main-later.txt");
+    git(w.path, "fetch", "-q", "origin");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-edit", "origin/main");
+    const merged = await ws.diff(spec, undefined, "main");
+    expect(merged.files.map((f) => f.path)).toEqual(["ticket.test.ts"]);
+    expect(merged.staleBase).toBeUndefined();
   });
 
   it("reports the tree of the head it read, even when a commit lands mid-diff", async () => {
@@ -361,7 +477,7 @@ describe("workspace clean-up (R54)", () => {
     const b = await ws.ensure({ projectId: ids.project, ticketId: ids.b, repoUrl: r.dir, baseRef: "main" });
     writeFileSync(path.join(a.path, "big.bin"), Buffer.alloc(256 * 1024, 1));
     // b's folder vanishes behind git's back, then something unrelated appears in tickets/.
-    rmSync(b.path, { recursive: true, force: true });
+    rmSync(b.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     const stray = path.join(root, "tickets", "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
     mkdirSync(stray, { recursive: true });
     writeFileSync(path.join(stray, "leftover.txt"), "x");

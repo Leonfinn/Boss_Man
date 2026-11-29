@@ -15,7 +15,8 @@ async function setup(d: WorkspaceDiff = diff(), mode: "server" | "legacy" = "ser
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
-  if (mode === "server") await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: "server" });
+  // BOS-1503: the row is no longer read; "legacy" seeds an old install's row to prove it changes nothing.
+  await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: mode });
   const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}` }).returning();
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
   await db.insert(runners).values({ companyId: co!.id, name: "r", tokenHash: `h${Math.random()}` } as never);
@@ -112,12 +113,90 @@ describe("request_check", () => {
     const [job] = await s.db.select().from(checkJobs);
     expect(job).toMatchObject({ scope: "full", command: "pnpm run full-check" });
   });
-  it("refuses while the queue is off, for another agent, and with nothing committed", async () => {
-    const off = await setup(diff(), "legacy");
-    await expect(off.svc.request({ companyId: off.co, agentId: off.agent, ticketId: off.ticket })).rejects.toThrow(/not switched on/);
+  it("queues on an install whose stored setting still says legacy (BOS-1503)", async () => {
+    const old = await setup(diff(), "legacy");
+    expect(await old.svc.request({ companyId: old.co, agentId: old.agent, ticketId: old.ticket })).toMatch(/is queued/);
+    expect(await old.db.select().from(checkJobs)).toHaveLength(1);
+  });
+  it("refuses for another agent, and with nothing committed", async () => {
     const s = await setup();
     await expect(s.svc.request({ companyId: s.co, agentId: "00000000-0000-4000-8000-000000000000", ticketId: s.ticket })).rejects.toBeInstanceOf(CheckRequestError);
     const dirty = await setup(diff({ commits: [], files: [{ path: "a", added: 1, removed: 0 }] }));
     await expect(dirty.svc.request({ companyId: dirty.co, agentId: dirty.agent, ticketId: dirty.ticket })).rejects.toThrow(/commit your work first/);
+  });
+
+  it("refuses, queuing nothing, when the runner says head isn't in its shared repo, and passes on why (BOS-1544)", async () => {
+    const s = await setup(diff({ unsynced: "commit headcommit1 isn't in the runner's shared repo: Couldn't bring ticket x's branch over from its copy: fatal: bad object" }));
+    await expect(s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket })).rejects.toThrow(/couldn't copy your branch .*nothing was queued.*fatal: bad object/);
+    expect(await s.db.select().from(checkJobs)).toHaveLength(0);
+  });
+});
+
+// BOS-1922: the move to review waits for the quick check on the current head.
+describe("review refusal for the quick check", () => {
+  it("no check on the head, or a no-code ticket: allowed", async () => {
+    const s = await setup();
+    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    await s.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
+  });
+  it("queued, running and failed refuse with the head and state; passed allows", async () => {
+    const s = await setup();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    for (const state of ["queued", "running", "failed"]) {
+      await s.db.update(checkJobs).set({ state }).where(eq(checkJobs.ticketId, s.ticket));
+      expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBe(`the quick check on headcomm hasn't passed yet (${state}). It wakes you when it finishes; move to review then.`);
+    }
+    await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.ticketId, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
+  });
+  it("a check on an older head does not hold a new head, and a cancelled one is not a hold", async () => {
+    const s = await setup();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    const newer = checkRequestService(s.db, { diff: async () => diff({ head: "headcommit2", tree: "tree2" }) });
+    expect(await newer.reviewRefusal(s.co, s.ticket)).toBeNull();
+    await s.db.update(checkJobs).set({ state: "cancelled" }).where(eq(checkJobs.ticketId, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
+  });
+  it("a stored legacy setting changes nothing: a failed check on the head still refuses (BOS-1503)", async () => {
+    const s = await setup(diff(), "legacy");
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    await s.db.update(checkJobs).set({ state: "failed" }).where(eq(checkJobs.ticketId, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toMatch(/hasn't passed yet \(failed\)/);
+  });
+});
+
+// BOS-2714: finished work whose check is already queued goes to review as "Being checked", not refused and left In progress.
+describe("hand-in while the agent's own quick check is queued or running", () => {
+  for (const state of ["queued", "running"] as const) {
+    it(`${state}: the assignee's move is not refused, and the hold reuses that job with its result going to the hold`, async () => {
+      const s = await setup();
+      await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+      const [asked] = await s.db.select().from(checkJobs);
+      await s.db.update(checkJobs).set({ state }).where(eq(checkJobs.id, asked!.id));
+      expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBeNull();
+      const hold = await s.svc.holdForReview({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+      expect(hold.held).toBe(true);
+      const jobs = await s.db.select().from(checkJobs);
+      // Same job, same place in line: nothing re-queued, nothing cancelled.
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]).toMatchObject({ id: asked!.id, state, queuedAt: asked!.queuedAt });
+      // No "check passed" wake for the agent: a pass opens the reviews, a failure wakes them from the hold's bounce.
+      expect(jobs[0]!.requestedBy).toBeNull();
+    });
+  }
+  it("a failed check on the head is still refused for the assignee", async () => {
+    const s = await setup();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    await s.db.update(checkJobs).set({ state: "failed" });
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBe("the quick check on headcomm hasn't passed yet (failed). It wakes you when it finishes; move to review then.");
+  });
+  it("still refused when the move can't be held: another mover, or a ticket not In progress", async () => {
+    const s = await setup();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, "00000000-0000-4000-8000-000000000000")).toMatch(/hasn't passed yet \(queued\)/);
+    await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toMatch(/hasn't passed yet \(queued\)/);
   });
 });

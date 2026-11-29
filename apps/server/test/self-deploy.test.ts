@@ -2,14 +2,17 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
-import { selfDeployService } from "../src/services/self-deploy.js";
+import { DEPLOY_UNCHANGED_REASON, selfDeployService } from "../src/services/self-deploy.js";
+import { currentHold, FAILED_UPDATE_REASON, linkHold, releaseHold } from "../src/services/owner-holds.js";
+import { wakeWatchers } from "../src/services/watch-triggers.js";
+import { setOwnerTodoFacts } from "../src/services/decisions.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { commandProblem, lintOwnerSteps, parseStep, sh, step } from "../src/services/steps.js";
-import { companies, activity, decisions, notifications, projects, settings, tickets, wakes } from "../src/db/schema.js";
+import { agents, companies, activity, decisions, notifications, ownerHolds, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -38,7 +41,7 @@ async function setup(opts: { deployer?: boolean } = {}) {
   const { db, close } = await openPglite(undefined, logQuery);
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, deployerDir: opts.deployer === false ? undefined : dir });
   const cookie = await signedInOwner(db);
-  const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   await req("POST", "/api/companies", { name: "App Co" });
   // The poller skips a pass when a file keeps its size and mtime (BOS-414), and a file system stamps mtime
   // to a coarse tick: two same-sized writes within one tick looked untouched (BOS-560). Each write gets
@@ -56,15 +59,190 @@ async function setup(opts: { deployer?: boolean } = {}) {
     outbox("status.json", { id: "", target: "server", result: "deployed", message: "Deployed.", from_commit: A, to_commit: B, started: "2026-10-20T12:01:00Z", ended: "2026-10-20T12:03:00Z", backup: "", ...over });
   const open = async () => (await db.select().from(decisions).where(eq(decisions.status, "open"))).filter((d) => (d.context as { type: string }).type === "self_deploy");
   const todos = async () => (await db.select().from(decisions).where(eq(decisions.status, "open"))).filter((d) => (d.context as { type: string }).type === "owner_todo");
-  return { ...built, db, close, dir, req, available, status, open, todos, made };
+  return { ...built, db, close, dir, req, available, status, open, todos, made, outbox };
 }
 
 describe("self-deploy (docs/09-self-deploy.md)", () => {
+  it("saves the ticked runner add-ons for the host script and keeps ids it carries (BOS-1583)", async () => {
+    const c = (ctx = await setup());
+    expect((await c.req("GET", "/api/self-deploy/runner-addons")).json()).toEqual({ enabled: true, saved: null, built: null });
+    // What update-runner.sh recorded after its last build: one add-on, plus one this catalogue does not list.
+    await writeFile(path.join(c.dir, "outbox", "runner-addons.built"), "agent-browser,future-thing\n");
+    expect((await c.req("GET", "/api/self-deploy/runner-addons")).json()).toMatchObject({ saved: null, built: ["agent-browser", "future-thing"] });
+    const put = await c.req("PUT", "/api/self-deploy/runner-addons", { ids: ["webkit", "webkit", "nope"] });
+    // Unknown ids from the owner are dropped; the one already built and unknown here is carried, so nothing is lost.
+    expect(put.json()).toEqual({ saved: ["future-thing", "webkit"] });
+    expect(await readFile(path.join(c.dir, "inbox", "runner-addons"), "utf8")).toBe("future-thing,webkit\n");
+    expect((await readdir(path.join(c.dir, "inbox"))).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    // Unticking everything saves an empty line: the plain image.
+    expect((await c.req("PUT", "/api/self-deploy/runner-addons", { ids: [] })).json()).toEqual({ saved: ["future-thing"] });
+  });
+
+  it("Recent updates pages older rows with `before`, newest first (BOS-2277)", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies);
+    const ids: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      const at = new Date(Date.UTC(2026, 9, 1 + i));
+      const [d] = await c.db
+        .insert(decisions)
+        .values({ companyId: co!.id, kind: "question", tier: "owner", question: `u${i}`, options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: at, context: { type: "self_deploy", target: "server", commit: A, changes: [] } as never })
+        .returning();
+      ids.push(d!.id);
+    }
+    const newest = ids.slice().reverse(); // newest first
+    const first = (await c.req("GET", "/api/self-deploy/history?limit=3")).json() as { id: string }[];
+    expect(first.map((r) => r.id)).toEqual(newest.slice(0, 3));
+    const next = (await c.req("GET", `/api/self-deploy/history?limit=10&before=${first[2]!.id}`)).json() as { id: string }[];
+    expect(next.map((r) => r.id)).toEqual(newest.slice(3));
+    const none = (await c.req("GET", `/api/self-deploy/history?before=${ids[0]}`)).json();
+    expect(none).toEqual([]);
+  });
+
+  it("Recent updates settles old server rows with no result and counts the real changes (BOS-2549)", async () => {
+    const c = (ctx = await setup());
+    await c.available({});
+    const [co] = await c.db.select().from(companies);
+    const named = Array.from({ length: 20 }, (_, i) => ({ ticketId: `t${i}`, ref: `BOS-${i}`, title: `T${i}` }));
+    const add = async (day: number, commit: string, update?: object) =>
+      (await c.db.insert(decisions).values({ companyId: co!.id, kind: "question", tier: "owner", question: `u${day}`, options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: new Date(Date.UTC(2026, 9, day)), context: { type: "self_deploy", target: "server", commit, changes: ["a", "b"], ...(update ? { update } : {}) } as never }).returning())[0]!.id;
+    const replaced = await add(1, "c".repeat(40));
+    const live = await add(2, A, { changes: named, more: 18, total: 90 });
+    const newest = await add(3, "d".repeat(40));
+    const rows = (await c.req("GET", "/api/self-deploy/history?limit=10")).json() as { id: string; result: string | null; changes: number; shown: number; replacedBy: string | null }[];
+    const by = (id: string) => rows.find((r) => r.id === id)!;
+    expect(by(newest).result).toBe("unknown"); // nothing live names it (R59), so it never reads Waiting
+    expect(by(live)).toMatchObject({ result: "deployed", changes: 38, shown: 20 });
+    expect(by(replaced)).toMatchObject({ result: "replaced", replacedBy: A.slice(0, 8), changes: 2, shown: 2 });
+  });
+
+  // R59 (BOS-2571), the agreement test: a server row reads Waiting (result null) exactly when a live record names its id.
+  describe("Recent updates: Waiting only while a live record names the row (R59)", () => {
+    type Row = { id: string; result: string | null; replacedBy: string | null };
+    const rowsOf = async (c: Awaited<ReturnType<typeof setup>>) => (await c.req("GET", "/api/self-deploy/history?limit=10")).json() as Row[];
+    const addCard = async (c: Awaited<ReturnType<typeof setup>>, day: number, commit: string, result?: object) => {
+      const [co] = await c.db.select().from(companies);
+      return (await c.db.insert(decisions).values({ companyId: co!.id, kind: "question", tier: "owner", question: `u${day}`, options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: new Date(Date.UTC(2026, 9, day)), context: { type: "self_deploy", target: "server", commit, changes: [], ...(result ? { result } : {}) } as never }).returning())[0]!.id;
+    };
+    const live = { deploy_wait: "wait row", held: "held row", inbox: "inbox request", host: "host status running" } as const;
+    // The newest card is the only one that can still be waiting; an older one with nothing live is settled, never Waiting.
+    for (const [kind, name] of Object.entries(live)) {
+      it(`${name} names the card: Waiting; the same card without it: unknown`, async () => {
+        const c = (ctx = await setup());
+        await c.available({});
+        const id = await addCard(c, 5, C);
+        expect((await rowsOf(c)).find((r) => r.id === id)!.result).toBe("unknown");
+        if (kind === "deploy_wait") await c.db.insert(settings).values({ key: "deploy_wait", value: { decisionId: id } });
+        if (kind === "held") await c.db.insert(settings).values({ key: "self_deploy_held_server", value: { id, commit: C, since: "2026-10-05T00:00:00Z" } });
+        if (kind === "inbox") await writeFile(path.join(c.dir, "inbox", "request.json"), JSON.stringify({ id, target: "server", commit: C }));
+        if (kind === "host") await c.status({ id, target: "server", result: "running", ended: "" });
+        expect((await rowsOf(c)).find((r) => r.id === id)!.result).toBeNull();
+      });
+    }
+    // Table over every way a server update ends: what the card carries, and what its row must read (never Waiting).
+    // Each stored end is written by a path tested where it happens (deploy-wait.test.ts: cancel, take-back, unsent, replace in
+    // wait; here: replace while held); this table checks that Recent updates reads each one.
+    const endings: { name: string; result?: object; liveCommit?: boolean; want: string }[] = [
+      { name: "cancelled while waiting", result: { result: "cancelled", message: "m", at: "2026-10-05T00:00:00Z" }, want: "cancelled" },
+      { name: "request taken back after send", result: { result: "cancelled", message: "taken back", at: "2026-10-05T00:00:00Z" }, want: "cancelled" },
+      { name: "wait ended unsent", result: { result: "not_sent", message: "m", at: "2026-10-05T00:00:00Z" }, want: "not_sent" },
+      { name: "replaced in the wait", result: { result: "replaced", message: "m", at: "2026-10-05T00:00:00Z", by: "x" }, want: "replaced" },
+      { name: "replaced while held", result: { result: "replaced", message: "m", at: "2026-10-05T00:00:00Z", by: "x" }, want: "replaced" },
+      { name: "host deployed it", liveCommit: true, want: "deployed" },
+      { name: "nothing records an end", want: "unknown" },
+    ];
+    for (const e of endings) {
+      it(`ending '${e.name}' reads ${e.want}, never Waiting`, async () => {
+        const c = (ctx = await setup());
+        await c.available({});
+        if (e.want !== "unknown") await addCard(c, 9, B); // a newer card exists (the row is not the newest), except where the row must read unknown
+        const id = await addCard(c, 5, e.liveCommit ? A : C, e.result);
+        const row = (await rowsOf(c)).find((r) => r.id === id)!;
+        expect(row.result).toBe(e.want);
+      });
+    }
+    it("a host status overwritten by another id (ack-/health-) does not keep a row Waiting", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      const id = await addCard(c, 5, C);
+      await c.status({ id: `ack-${id}`, target: "server", result: "running", ended: "" });
+      expect((await rowsOf(c)).find((r) => r.id === id)!.result).toBe("unknown");
+    });
+    it("stored ends win: cancelled, not sent and replaced read as such, and a replaced row names the newer commit", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      const newer = await addCard(c, 9, B);
+      const cancelled = await addCard(c, 5, C, { result: "cancelled", message: "m", at: "2026-10-05T00:00:00Z" });
+      const notSent = await addCard(c, 6, C, { result: "not_sent", message: "m", at: "2026-10-06T00:00:00Z" });
+      const replaced = await addCard(c, 7, C, { result: "replaced", message: "m", at: "2026-10-07T00:00:00Z", by: newer });
+      const rows = await rowsOf(c);
+      const by = (id: string) => rows.find((r) => r.id === id)!;
+      expect(by(cancelled).result).toBe("cancelled");
+      expect(by(notSent).result).toBe("not_sent");
+      expect(by(replaced)).toMatchObject({ result: "replaced", replacedBy: B.slice(0, 8) });
+    });
+  });
+
+  it("refuses to save add-ons when self-deploy is not set up (BOS-1583)", async () => {
+    const c = (ctx = await setup({ deployer: false }));
+    expect((await c.req("GET", "/api/self-deploy/runner-addons")).json()).toMatchObject({ enabled: false });
+    expect((await c.req("PUT", "/api/self-deploy/runner-addons", { ids: ["webkit"] })).statusCode).toBe(409);
+  });
+
   it("tells the owner a refused runner update is only a note, in plain words (BOS-364)", async () => {
     const c = (ctx = await setup());
     await c.status({ id: randomUUID(), target: "runner", result: "rejected", message: "The runners were not updated. Nothing is broken and nothing needs doing now.", to_commit: B, ended: "2026-10-20T12:03:00Z" });
     await c.selfDeploy.sync();
     expect((await c.db.select().from(notifications))[0]).toMatchObject({ level: "note", title: expect.stringContaining("Runner update not started") });
+  });
+
+  describe("the staging line on a deploy card (BOS-1472)", () => {
+    const stagingResult = (over: Record<string, unknown>) => ({ id: randomUUID(), target: "staging", result: "deployed", message: "Staging runs it.", to_commit: B, started: "2026-10-20T12:00:00Z", ended: "2026-10-20T12:05:00Z", at: "2026-10-20T12:05:00Z", smoke: "passed", ...over });
+    const cardFor = async (c: Awaited<ReturnType<typeof setup>>) => {
+      await c.available();
+      await c.selfDeploy.sync();
+      const [d] = await c.open();
+      return d!.question;
+    };
+
+    it("says not checked when staging has nothing for this commit", async () => {
+      const c = (ctx = await setup());
+      expect(await cardFor(c)).toContain("Staging: not checked.");
+    });
+
+    it("says passed on the commit when staging deployed exactly it and every smoke check passed", async () => {
+      const c = (ctx = await setup());
+      await writeFile(path.join(c.dir, "outbox", "staging-status.json"), JSON.stringify(stagingResult({})));
+      expect(await cardFor(c)).toContain(`Staging: passed on ${B.slice(0, 8)}.`);
+    });
+
+    it("asks staging to check the commit once when a card is open, and keeps the card's line true to the result", async () => {
+      const c = (ctx = await setup());
+      const request = path.join(c.dir, "inbox", "staging-request.json");
+      await c.selfDeploy.stagingTick(); // lane off: nothing is asked
+      await writeFile(path.join(c.dir, "outbox", "staging-lane.json"), JSON.stringify({ configured: "true" }));
+      await cardFor(c);
+      await c.selfDeploy.stagingTick();
+      expect(JSON.parse(await readFile(request, "utf8"))).toMatchObject({ target: "staging", commit: B });
+      expect((await c.open())[0]!.question).toMatch(/Staging: being checked now/);
+      await rm(request); // the host took it
+      await c.selfDeploy.stagingTick(); // asked once per commit
+      await expect(readFile(request, "utf8")).rejects.toThrow();
+      await writeFile(path.join(c.dir, "outbox", "staging-status.json"), JSON.stringify(stagingResult({})));
+      await c.selfDeploy.stagingTick();
+      const q = (await c.open())[0]!.question;
+      expect(q).toContain(`Staging: passed on ${B.slice(0, 8)}.`);
+      expect(q.match(/Staging:/g)).toHaveLength(1);
+    });
+
+    it("names the failed checks, and says not checked on this commit when staging runs another one", async () => {
+      const c = (ctx = await setup());
+      await writeFile(path.join(c.dir, "outbox", "staging-status.json"), JSON.stringify(stagingResult({ smoke: "failed", failed_checks: "board, signin" })));
+      expect(await cardFor(c)).toContain(`Staging: failed on ${B.slice(0, 8)} (board, signin).`);
+      const d = (ctx = await setup());
+      await writeFile(path.join(d.dir, "outbox", "staging-status.json"), JSON.stringify(stagingResult({ to_commit: A })));
+      expect(await cardFor(d)).toContain(`not checked on this commit (staging runs ${A.slice(0, 8)})`);
+    });
   });
 
   it("does not offer again a commit the host just refused as no longer the tip, until the host rewrites the offer", async () => {
@@ -84,6 +262,48 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.available({ checkedAt: "2026-10-20T12:00:00Z" });
     await c.selfDeploy.sync();
     expect(await c.open()).toHaveLength(0);
+  });
+
+  // BOS-2755: on 26 Nov a server update with a wrap-up went in and woke none of the tickets watching for one.
+  it("wakes the server_update watchers once when a server update ends, naming it and the wrap-up pressed for it", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co!.id), eq(agents.role, "ceo")));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
+    const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: ceo!.id, systemState: "blocked", mergeCommit: A, watchingFor, watchTrigger }).returning();
+    const [byTrigger] = await watch(801, "the next server update", "server_update");
+    // A watch set before the trigger existed names the update only in words.
+    const [byWords] = await watch(802, "the next real server update where the owner presses Ask agents to wrap up", null);
+    const [runnerOnly] = await watch(803, "the runner swap", "runner_update");
+    await watch(804, "a week with no new stuck alerts", null);
+    const [onMain] = await watch(805, "a GitHub release", "github_main_failed");
+    // The owner's wrap-up for it had already lifted (it lifts when the server is in) before the host's "ended" is read.
+    await c.db.insert(updateHolds).values({ startedAt: new Date("2026-10-20T12:00:30Z"), kind: "wrapup", reason: "asking agents to wrap up for the server update", endedAt: new Date("2026-10-20T12:02:40Z"), events: [{ at: "2026-10-20T12:00:30Z", text: "Wrap-up tied to: the server update (approved)" }, { at: "2026-10-20T12:00:30Z", text: "Wrap-up banner said: Wrapping up for the server update you approved at 11:58 UTC." }, { at: "2026-10-20T12:02:40Z", text: "Wrap-up lifted (update live): Wrap-up over" }, { at: "2026-10-20T12:00:31Z", text: "Stop-and-update-now chosen: runs still going are stopped" }] });
+    const woken = async () => (await c.db.select().from(wakes)).filter((x) => x.reason === "watch trigger");
+    await c.status({ id: randomUUID(), result: "deployed", to_commit: B });
+    await c.selfDeploy.sync();
+    await c.selfDeploy.sync();
+    const first = await woken();
+    expect(first.map((w) => w.ticketId).sort()).toEqual([byTrigger!.id, byWords!.id].sort());
+    expect(first[0]!.note).toContain('a server update ended (server update to bbbbbbbb ended "deployed" from 12:01 UTC to 12:03 UTC on 2026-10-20; a wrap-up was pressed for it (asked 12:00 UTC) Recorded wrap-up lines:');
+    // BOS-2811: the woken agent is given the recorded lines to quote, and only the wrap-up ones.
+    expect(first[0]!.note).toContain("[12:00 UTC: Wrap-up tied to: the server update (approved)] [12:00 UTC: Wrap-up banner said: Wrapping up for the server update you approved at 11:58 UTC.] [12:02 UTC: Wrap-up lifted (update live): Wrap-up over]");
+    expect(first[0]!.note).not.toContain("Stop-and-update-now");
+    // A failed runner build ends the runner update: its watchers are woken; a refused one is not an update.
+    await c.status({ id: randomUUID(), target: "runner", result: "rejected", to_commit: B, ended: "2026-10-20T13:00:00Z" });
+    await c.selfDeploy.sync();
+    expect((await woken()).some((w) => w.ticketId === runnerOnly!.id)).toBe(false);
+    await c.status({ id: randomUUID(), target: "runner", result: "failed", to_commit: B, started: "2026-10-20T14:00:00Z", ended: "2026-10-20T14:05:00Z" });
+    await c.selfDeploy.sync();
+    const runnerWake = (await woken()).find((w) => w.ticketId === runnerOnly!.id);
+    expect(runnerWake?.note).toContain('runner update to bbbbbbbb ended "failed" from 14:00 UTC to 14:05 UTC on 2026-10-20; no wrap-up was pressed for it');
+    // Neither update woke the ticket watching for something else; its own (older) event still wakes it, and only it.
+    expect((await woken()).some((w) => w.ticketId === onMain!.id)).toBe(false);
+    const before = (await woken()).length;
+    expect(await wakeWatchers(c.db, (agentId, input) => c.scheduler.notify(agentId, input), "github_main_failed", "ci → test on main")).toBe(1);
+    const after = await woken();
+    expect(after).toHaveLength(before + 1);
+    expect(after.some((w) => w.ticketId === onMain!.id)).toBe(true);
   });
 
   it("raises one owner decision when main moves, and approving it writes the request file", async () => {
@@ -128,6 +348,76 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.sync();
     const [d] = await c.open();
     expect((d!.context as { doAfter?: Array<{ decisionId: string; label: string }> }).doAfter).toEqual([{ decisionId: measure!.id, label: "Read the memory figure" }]);
+  });
+
+  it("a root-run script change with ROOT_SCRIPTS=approve is an ordinary Deploy card that names the files and says they run as administrator (BOS-2884)", async () => {
+    const c = (ctx = await setup());
+    await c.available({
+      commits: [{ sha: B, subject: "Change the deployer" }],
+      paths: ["scripts/host-deployer.sh", "scripts/daily-backup.sh"],
+      rootScripts: "approve",
+      rootPaths: ["scripts/host-deployer.sh", "scripts/daily-backup.sh"],
+    });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    const ctxd = d!.context as { infra?: boolean; update?: { risks: string[] } };
+    expect(ctxd.infra).toBeUndefined();
+    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.question).toContain("host-deployer.sh and daily-backup.sh");
+    expect(d!.question).toContain("as administrator (root) on your server");
+    expect(d!.question).toContain("old copy is put back");
+    expect(ctxd.update!.risks.join(" ")).toContain("as administrator (root) on your server");
+    // Every word, so a typo in the owner-facing sentence is caught (the double "in" of round 1).
+    expect(d!.question).toContain("host-deployer.sh and daily-backup.sh. Deploy puts them in with the rest.");
+    expect(d!.question).not.toMatch(/\b(\w+) \1\b/);
+  });
+
+  it("while the host's schedule does not run the run wrapper, the card stays on the by-hand path and says the one step that turns approve on (BOS-2884)", async () => {
+    const c = (ctx = await setup());
+    await c.available({
+      commits: [{ sha: B, subject: "Change the deployer" }],
+      paths: ["scripts/host-deployer.sh"],
+      infraPaths: ["scripts/host-deployer.sh"],
+      rootScripts: "hand",
+      rootReason: "the run wrapper (deployer-run.sh) is not what the schedule runs yet, so a bad new deployer copy would have no way back",
+      rootPaths: ["scripts/host-deployer.sh"],
+      deployerDir: "/srv/example/deployer",
+    });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    const ctxd = d!.context as { infra?: boolean; update?: { risks: string[] } };
+    expect(ctxd.infra).toBe(true);
+    const risks = ctxd.update!.risks.join(" ");
+    expect(risks).toContain("change the command of the server's every-minute deployer job to /srv/example/deployer/deployer-run.sh");
+    expect(risks).not.toContain("{{");
+    expect(risks).toContain("System > Advanced > Cron Jobs");
+    expect(risks).toContain("not yet confirmed on TrueNAS");
+    expect(risks).not.toContain("docs/09");
+    expect(ctxd.update!.risks.join(" ")).toContain("no way back");
+  });
+
+  it("tells the owner once, naming the failed version, when the wrapper put the old deployer copy back (BOS-2884)", async () => {
+    const c = (ctx = await setup());
+    await c.available({});
+    await c.outbox("self-update.json", { result: "restored", failedCommit: B, reason: "the new copy exited with 3", restoredAt: "2026-10-20T12:10:00Z" });
+    await c.selfDeploy.sync();
+    await c.selfDeploy.sync();
+    const told = (await c.db.select().from(notifications)).filter((n) => n.title.includes("old one is back"));
+    expect(told).toHaveLength(1);
+    expect(told[0]!.body).toContain(B.slice(0, 8));
+    expect(told[0]!.body).toContain("exited with 3");
+    // Nothing for the owner to do: a flag, not a page to their phone (the team fixes it).
+    expect(told[0]!.level).toBe("flag");
+    expect(told[0]!.body).not.toContain("Nothing for you to do");
+  });
+
+  it("an older host (no rootScripts) keeps the by-hand card for a root-run script change (BOS-2884)", async () => {
+    const c = (ctx = await setup());
+    await c.available({ commits: [{ sha: B, subject: "Change the deployer" }], paths: ["scripts/host-deployer.sh"], infraPaths: ["scripts/host-deployer.sh"] });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect((d!.context as { infra?: boolean }).infra).toBe(true);
+    expect(d!.question).not.toContain("as administrator");
   });
 
   it("names the merged tickets and what changes the risk, on the card and the to-do (BOS-213)", async () => {
@@ -220,6 +510,51 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(update.more).toBe(1);
   });
 
+  // BOS-1826: the host sent only the newest 30 commits, so the card said "30 changes" however many were waiting, and a
+  // live fix further back lost its urgent heading. The host now sends the whole range; this pins that the server counts
+  // and reads all of it: 120 commits, a live fix at the 45th, and every commit counted once as a ticket or another commit.
+  it("counts and heads a range of 120 commits, a live fix at the 45th still heading the card (BOS-1826)", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const commits: Array<{ sha: string; subject: string }> = [];
+    const sha = () => (commits.length + 1).toString(16).padStart(40, "0");
+    const ids: string[] = [];
+    for (let i = 1; i <= 25; i++) {
+      const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `Change ${i}`, number: 1000 + i, ...(i === 12 ? { fixesLive: "the board is blank" } : {}) }).returning();
+      ids.push(t!.id);
+      commits.push({ sha: sha(), subject: `Merge "Change ${i}" (${t!.id})` });
+      for (let k = 1; k <= 3; k++) commits.push({ sha: sha(), subject: `Step ${k} of change ${i}` });
+    }
+    commits.push({ sha: sha(), subject: `Merge "Change 2" (${ids[1]})` }); // a ticket merged a second time
+    while (commits.length < 120) commits.push({ sha: sha(), subject: `Bump ${commits.length}` });
+    expect(commits.findIndex((x) => x.subject.includes(ids[11]!))).toBe(44);
+    await c.available({ commits, paths: ["scripts/rebuild-live.sh", "apps/server/src/x.ts"], infraPaths: ["scripts/rebuild-live.sh"] });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    type U = { total: number; changes: unknown[]; more: number; otherCommits: string[]; otherMore?: number };
+    const u = (d!.context as { update: U }).update;
+    expect(u.total).toBe(120);
+    expect(u.changes).toHaveLength(20);
+    expect(u.more).toBe(5);
+    expect(u.otherCommits).toHaveLength(30);
+    expect(u.otherMore).toBe(65);
+    // Every commit is counted once: 25 tickets, plus 95 others (75 branch steps, the repeat merge, 19 bumps).
+    expect(u.changes.length + u.more + u.otherCommits.length + u.otherMore!).toBe(u.total);
+    const heading = "Urgent: contains the fix for the board is blank (BOS-1012)";
+    expect(d!.question.split("\n\n")[0]).toBe(`${heading}.`);
+    // The card that clears an older one names 10 tickets and counts the other 15, not only those past the 20th.
+    expect(d!.question).toContain("BOS-1010: Change 10; and 15 more.");
+    // Main moves on by one commit: the fix is still in the range, so the new card is headed again but is a repeat.
+    await c.available({ tip: C, commits: [{ sha: C, subject: "Tidy a comment" }, ...commits], paths: ["scripts/rebuild-live.sh"], infraPaths: ["scripts/rebuild-live.sh"] });
+    await c.selfDeploy.sync();
+    const [d2] = await c.open();
+    expect(d2!.id).not.toBe(d!.id);
+    expect((d2!.context as { urgent?: { heading: string; repeat?: boolean } }).urgent).toMatchObject({ heading, repeat: true });
+    expect((d2!.context as { update: U }).update.total).toBe(121);
+  });
+
   it("will not take a second approval while a deploy is running, and withdraws a question main has outrun", async () => {
     const c = (ctx = await setup());
     await c.available();
@@ -255,8 +590,10 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const [runner] = await c.open();
     expect(runner).toMatchObject({ options: ["Update runners", "Not now"], context: { type: "self_deploy", target: "runner", commit: B } });
     expect(runner!.question).toContain(`This rebuilds the runner containers from the version Boss Man runs (${B.slice(0, 8)}); the server itself doesn't change.`);
-    // The runner card can list the commits too, when the host has reported them.
-    expect((runner!.context as { update: { total: number; otherCommits: string[] } }).update).toMatchObject({ total: 1, otherCommits: ["Add rate limiting"] });
+    // BOS-1805: the host's offer (here still listing "Add rate limiting") is what the next SERVER deploy brings; the runner
+    // image is built from the live commit, so the runner card never lists that range as its own.
+    expect((runner!.context as { update?: unknown; changes?: unknown }).update).toBeUndefined();
+    expect((runner!.context as { changes?: unknown }).changes).toBeUndefined();
     expect((await c.req("POST", `/api/decisions/${runner!.id}/answer`, { answer: "Update runners" })).statusCode).toBe(200);
     expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ target: "runner", commit: B });
     expect((await c.req("GET", "/api/self-deploy")).json()).toMatchObject({ enabled: true, pending: true, status: { result: "deployed" } });
@@ -305,7 +642,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
   it("does not add the 'after this, rebuild the runners' line to the runner update card itself", async () => {
     const c = (ctx = await setup());
     await c.available({ runnerChanged: true });
-    await c.req("POST", "/api/self-deploy/update-runners");
+    await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
     const runnerCards = (await c.open()).filter((d) => (d.context as { target?: string }).target === "runner");
     expect(runnerCards.length).toBeGreaterThan(0);
     for (const d of runnerCards) expect(d.question).not.toContain("the merge gate keeps running the old code");
@@ -335,7 +672,8 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     // The approval clears, and an owner to-do takes its place on the queue.
     expect((await c.db.select().from(decisions).where(eq(decisions.id, d!.id)))[0]!.status).toBe("answered");
     const [todo] = await c.todos();
-    expect(todo).toMatchObject({ kind: "question", tier: "owner", options: ["Done, it's applied", "A step failed"], recommendedOption: "Done, it's applied" });
+    // A server update offers to quiet the machine first (BOS-420).
+    expect(todo).toMatchObject({ kind: "question", tier: "owner", options: ["Quiet the machine first", "Done, it's applied", "A step failed"], recommendedOption: "Quiet the machine first" });
     expect(todo!.context).toMatchObject({ type: "owner_todo", ofDecisionId: d!.id, target: "server", commit: B, fromCommit: A });
     const steps = (todo!.context as { steps: string[] }).steps;
     expect(steps.length).toBeGreaterThan(1);
@@ -352,9 +690,11 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(steps.join("\n")).toContain("host-deployer.sh didn't change; no copy needed.");
     expect(steps.join("\n")).not.toContain("chown root:root");
     expect(steps.join("\n")).not.toContain("docker compose build launcher");
-    // The card still checks that the new server took charge, and how to recover it.
-    expect(steps.join("\n")).toContain("docker compose kill -s SIGUSR2 server-green");
-    expect(todo!.context).toMatchObject({ check: expect.stringContaining("Server: Role reads leader") });
+    // No step names a colour (R31c, BOS-2619): rebuild-live.sh waits for the new copy and tells it to take charge.
+    expect(steps.join("\n")).not.toMatch(/server-(?:blue|green)|SIGUSR2/);
+    expect(todo!.context).toMatchObject({ check: expect.stringContaining("This server: Role reads leader (or single on a server that runs one copy)") });
+    // No fixed claim about the watchdog (a per-company setting an update never changes) or a vague Reviews look.
+    expect((todo!.context as { check: string }).check).not.toMatch(/watchdog|look as expected/i);
     expect(todo!.context).toMatchObject({ rollback: expect.stringContaining("\n(umask 022 && cd /srv/bm/src && git checkout " + A + " && scripts/rebuild-live.sh)\n") });
   });
 
@@ -378,12 +718,12 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       expect(commands([x.rollback!])).toEqual(["(umask 022 && cd /srv/bm/src && scripts/deploy.sh --rollback)"]);
     });
 
-    it("picks rebuild-live.sh on blue/green and uses the reported live colour", async () => {
+    it("picks rebuild-live.sh on blue/green and names no colour in a command (BOS-2619)", async () => {
       const c = (ctx = await setup());
       const x = await stepsOf(c, LAYOUT);
       const cmds = commands(x.handSteps!);
       expect(cmds).toContain("cd /srv/bm/src && scripts/rebuild-live.sh");
-      expect(cmds.some((k) => k.startsWith("cd /srv/bm/src && docker compose exec -T server-green "))).toBe(true);
+      expect(cmds.join("\n")).not.toMatch(/server-(?:blue|green)/);
       expect(cmds.join("\n")).not.toContain("scripts/deploy.sh");
       expect(x.rollback).toContain("scripts/rebuild-live.sh");
     });
@@ -477,6 +817,24 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       expect(lintOwnerSteps(["Boss Man can't tell where it is installed, so no command is shown here. The folder is in docs/06-install-truenas.md; ask us on this ticket for the exact commands."]).refuse).not.toEqual([]);
     });
 
+    // BOS-2619: Boss Man's own owner-card check held the by-hand card (a copy opening the deployer to everyone, and a step
+    // naming the standby colour). Run the real steps through it with the host's facts: blue/green on, each colour live in
+    // turn, the install folder private, and also the case where the colour flipped after the card was written.
+    it("passes the owner-card check with blue/green on, whichever colour is live (BOS-2619)", async () => {
+      const c = (ctx = await setup());
+      const hosts = [{ name: "nas01", ownership: [{ path: "/srv/bm/src", owner: "root", group: "root", mode: "755", role: "backups" as const }, { path: "/srv/bm/deployer", owner: "root", group: "root", mode: "755" }] }];
+      const compose = (liveColour: string) => ({ files: ["docker-compose.yml", "deploy/bluegreen.yml"], bluegreen: true, liveColour });
+      for (const [written, liveNow] of [["blue", "blue"], ["green", "green"], ["green", "blue"], ["blue", "green"]] as const) {
+        await c.db.delete(decisions);
+        const x = (await stepsOf(c, { ...LAYOUT, liveColour: written, infraPaths: ["scripts/host-deployer.sh"], paths: ["scripts/host-deployer.sh"] })) as { handSteps?: string[]; rollback?: string; check?: string };
+        const all = [...x.handSteps!, x.rollback!, ...(x.check ? [x.check] : [])];
+        const where = `written ${written}, live now ${liveNow}`;
+        expect(all.join("\n"), where).toContain("install -v -m 0750 -o root -g root /srv/bm/src/scripts/host-deployer.sh /srv/bm/deployer/host-deployer.sh");
+        expect(all.join("\n"), where).not.toMatch(/server-(?:blue|green)/);
+        expect(lintOwnerSteps(all, { hosts, serverHost: "nas01", compose: compose(liveNow) }).refuse.filter((f) => f.rule !== "R11"), where).toEqual([]);
+      }
+    });
+
     it("renders every command as its own block holding only the command, on the recorded host as root (BOS-427)", async () => {
       const c = (ctx = await setup());
       const x = await stepsOf(c, { ...LAYOUT, infraPaths: ["scripts/host-deployer.sh"], paths: ["scripts/host-deployer.sh", "apps/launcher/src/main.ts"], runnerChanged: true });
@@ -504,7 +862,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const steps = (todo!.context as { steps: string[] }).steps;
     const text = steps.join("\n");
     expect(text).toContain(
-      "cp -v /srv/bm/src/scripts/host-deployer.sh /srv/bm/deployer/host-deployer.sh && chown root:root /srv/bm/deployer/host-deployer.sh && chmod 750 /srv/bm/deployer/host-deployer.sh",
+      "install -v -m 0750 -o root -g root /srv/bm/src/scripts/host-deployer.sh /srv/bm/deployer/host-deployer.sh",
     );
     expect(text).not.toContain("host-deployer.sh didn't change");
     expect(text).toContain("docker compose build launcher && docker compose up -d --no-deps launcher");
@@ -598,24 +956,105 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(await readdir(path.join(c.dir, "inbox"))).toContain("check");
   });
 
-  it("builds the runners from what is deployed, on request", async () => {
+  it("refuses the runner update while a merged fix to the runner update itself is not live, and names the ticket (BOS-1467)", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B });
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    // Merged (C, after the live B) with a change to scripts/update-runner.sh; the server still runs B.
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Fix update-runner.sh", number: 1417, mergeCommit: C, mergedAt: new Date(), touchesRunnerUpdate: true });
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Earlier merge", number: 1400, mergeCommit: B, mergedAt: new Date(Date.now() - 60_000) });
+    await c.db.insert(settings).values({ key: `live_release:${co!.id}`, value: { old: B, new: B } });
+    const r = await c.req("POST", "/api/self-deploy/update-runners");
+    expect(r.statusCode).toBe(409);
+    expect(r.json().message).toBe("Waiting for BOS-1417 to go live: it fixes the runner update itself.");
+    // Refused, not queued, and no card raised.
+    expect(await c.open()).toHaveLength(0);
+    // Once the server runs it, the press goes through.
+    await c.db.update(settings).set({ value: { old: B, new: C } }).where(eq(settings.key, `live_release:${co!.id}`));
+    expect((await c.req("POST", "/api/self-deploy/update-runners")).statusCode).toBe(200);
+  });
+
+  it("goes ahead, and says why it couldn't confirm, when the live commit can't be placed (BOS-1644, R26)", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B });
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Fix update-runner.sh", number: 1417, mergeCommit: C, mergedAt: new Date(), touchesRunnerUpdate: true });
+    // The server runs a commit that is no ticket's recorded merge and nothing places it: "can't tell", not "no".
+    await c.db.insert(settings).values({ key: `live_release:${co!.id}`, value: { old: B, new: B } });
+    const r = await c.req("POST", "/api/self-deploy/update-runners");
+    expect(r.statusCode).toBe(200);
+    expect(r.json().note).toContain("couldn't confirm that BOS-1417");
+  });
+
+  it("does not refuse for a merge that never touched the runner update path (BOS-1467)", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B });
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Other fix", number: 1418, mergeCommit: C, mergedAt: new Date(), touchesRunnerUpdate: false });
+    await c.db.insert(settings).values({ key: `live_release:${co!.id}`, value: { old: B, new: B } });
+    expect((await c.req("POST", "/api/self-deploy/update-runners")).statusCode).toBe(200);
+  });
+
+  it("builds the runners from what is deployed, on request: the press is the approval, no card is left open (BOS-2859)", async () => {
     const c = (ctx = await setup());
     await c.available({ deployed: B });
     const r = await c.req("POST", "/api/self-deploy/update-runners");
     expect(r.statusCode).toBe(200);
-    const [d] = await c.open();
-    expect(d).toMatchObject({ options: ["Update runners", "Not now"], context: { target: "runner", commit: B } });
-    // Pressing it again reuses the open question.
-    expect((await c.req("POST", "/api/self-deploy/update-runners")).json()).toEqual({ decisionId: d!.id });
-    expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Update runners" })).statusCode).toBe(200);
-    expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ target: "runner", commit: B });
+    expect(r.json()).toMatchObject({ approved: true, decisionId: expect.any(String) });
+    // Nothing waits in Decisions: the request is with the host already.
+    expect(await c.open()).toHaveLength(0);
+    expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ id: r.json().decisionId, target: "runner", commit: B });
+    // The card is kept as the record of the approval: answered "Update runners", so Recent updates lists it.
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.id, r.json().decisionId));
+    expect(d).toMatchObject({ status: "answered", answer: "Update runners", context: { target: "runner", commit: B, requested: true } });
+    expect((await c.req("GET", "/api/self-deploy/history")).json()).toEqual(expect.arrayContaining([expect.objectContaining({ id: d!.id })]));
+    // The audit log says who approved it and where.
+    const lines = (await c.db.select().from(activity).where(eq(activity.kind, "decision_answered"))).map((a) => a.summary);
+    expect(lines.some((s) => s.includes("Update runners (approved by owner via Updates panel)"))).toBe(true);
+    // Pressing again while it is with the host is not a second approval.
+    const again = await c.req("POST", "/api/self-deploy/update-runners");
+    expect(again.statusCode).toBe(409);
+    expect(again.json().message).toContain("already under way");
+  });
+
+  it("a press answers the runner card Boss Man already raised for the same commit, so one update has one approval (BOS-2859)", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B });
+    // The card Boss Man raised by itself (not the owner's press): it stays on the queue as before until something answers it.
+    await c.selfDeploy.updateRunners();
+    await c.db.update(decisions).set({ context: sql`${decisions.context} - 'requested'` }).where(eq(decisions.status, "open"));
+    const [auto] = await c.open();
+    expect(auto).toMatchObject({ context: { target: "runner", commit: B } });
+    expect((auto!.context as { requested?: boolean }).requested).toBeUndefined();
+    const r = await c.req("POST", "/api/self-deploy/update-runners");
+    expect(r.json()).toMatchObject({ approved: true, decisionId: auto!.id });
+    expect(await c.open()).toHaveLength(0);
+    const all = (await c.db.select().from(decisions)).filter((d) => (d.context as { type: string; target?: string }).type === "self_deploy" && (d.context as { target?: string }).target === "runner");
+    expect(all.map((d) => [d.id, d.status, d.answer])).toEqual([[auto!.id, "answered", "Update runners"]]);
+    expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ id: auto!.id, target: "runner", commit: B });
+  });
+
+  it("a press the approval path refuses leaves its card open with the reason, and says so (BOS-2859)", async () => {
+    const c = (ctx = await setup());
+    // The server update to C was switched back, but the host still reports C as what runs: answering is refused.
+    await c.status({ id: randomUUID(), result: "rolled_back", message: "Switched back.", to_commit: C });
+    await c.available({ deployed: C });
+    const r = await c.req("POST", "/api/self-deploy/update-runners");
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ approved: false, message: expect.stringContaining("has not succeeded") });
+    expect((await c.open()).map((d) => d.id)).toEqual([r.json().decisionId]);
   });
 
   it("builds runners for what runs after a rolled-back deploy, but not for the commit that failed", async () => {
     const c = (ctx = await setup());
     await c.status({ id: randomUUID(), result: "rolled_back", message: "Switched back.", to_commit: C });
     await c.available({ deployed: B });
-    await c.req("POST", "/api/self-deploy/update-runners");
+    await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
     const [ok] = await c.open();
     expect((await c.req("POST", `/api/decisions/${ok!.id}/answer`, { answer: "Update runners" })).statusCode).toBe(200);
     await c.app.close();
@@ -624,7 +1063,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const d = (ctx = await setup());
     await d.status({ id: randomUUID(), result: "rolled_back", message: "Switched back.", to_commit: C });
     await d.available({ deployed: C });
-    await d.req("POST", "/api/self-deploy/update-runners");
+    await d.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
     const [bad] = await d.open();
     const r = await d.req("POST", `/api/decisions/${bad!.id}/answer`, { answer: "Update runners" });
     expect(r.statusCode).toBeGreaterThanOrEqual(400);
@@ -732,7 +1171,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       const c = (ctx = await setup());
       // A runner card from before the server update, for what ran then.
       await c.available({ deployed: A, tip: A });
-      await c.req("POST", "/api/self-deploy/update-runners");
+      await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
       const [early] = await c.open();
       await c.available({ runnerChanged: true });
       await c.selfDeploy.sync();
@@ -785,7 +1224,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       vi.setSystemTime(new Date("2026-11-03T01:00:00Z"));
       const c = (ctx = await setup());
       await c.available({ deployed: A, tip: A });
-      await c.req("POST", "/api/self-deploy/update-runners");
+      await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
       const [early] = await c.open();
       // The host reports a server update nobody asked for through a decision (empty id).
       await c.status({ id: "", result: "deployed", message: "Switched in.", ended: "2026-11-03T01:01:00Z", soak_seconds: "300" });
@@ -843,7 +1282,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       await c.selfDeploy.sync();
       expect((await c.open()).filter((d) => target(d).target === "runner")).toHaveLength(0);
       // The withdrawn card for A must not block a fresh runner offer for A (Freddy, round 6: dedupe key kept).
-      await c.req("POST", "/api/self-deploy/update-runners");
+      await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
       expect((await c.open()).filter((d) => target(d).target === "runner" && target(d).commit === A)).toHaveLength(1);
     });
 
@@ -968,7 +1407,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       const c = (ctx = await setup());
       // A runner card from before the server update, for what ran then; the switch-back must withdraw it.
       await c.available({ deployed: A, tip: A });
-      await c.req("POST", "/api/self-deploy/update-runners");
+      await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
       expect((await c.open()).filter((d) => target(d).target === "runner")).toHaveLength(1);
       // The owner is told the switch-back happened, but the notify fails: the run dies before the seen mark is saved.
       const notify = c.notes.notify;
@@ -1164,6 +1603,40 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       expect(await svcCards(c)).toHaveLength(1);
     });
 
+    // BOS-2336: each refusal below fails on the old code, which put the owner's card out whatever the host's facts said.
+    it("holds the database card when the host's own name is not the one its steps run on (R6): a CEO card, none for the owner", async () => {
+      const c = (ctx = await setup());
+      const svc = withQuiet(c, async () => true);
+      await deployedAndLater(c, { pendingServices: ["db"] });
+      setOwnerTodoFacts(async () => ({ serverHost: "other-box", hosts: [{ name: "other-box", ownership: [] }] }));
+      try {
+        await svc.sync();
+      } finally {
+        setOwnerTodoFacts(null);
+      }
+      expect(await svcCards(c)).toHaveLength(0);
+      const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("owner-todo-fix:self-deploy:services:db:"));
+      expect(fix).toHaveLength(1);
+      expect(fix[0]!.tier).toBe("ceo");
+      expect(fix[0]!.question).toContain(`but Boss Man runs on "other-box"`); // the R6 host fence
+    });
+
+    it("holds the proxy card when its check names the standby colour (R31c): a CEO card, none for the owner", async () => {
+      const c = (ctx = await setup());
+      const svc = withQuiet(c, async () => true);
+      await deployedAndLater(c, { pendingServices: ["proxy"] });
+      setOwnerTodoFacts(async () => ({ serverHost: "nas01", values: { "compose.files": "docker-compose.yml,deploy/bluegreen.yml", "compose.bluegreen": "true", "compose.liveColour": "blue", "compose.cmd": "cd /srv/bm/src && docker compose -f docker-compose.yml -f deploy/bluegreen.yml", "paths.src": "/srv/bm/src" } }));
+      try {
+        await svc.sync();
+      } finally {
+        setOwnerTodoFacts(null);
+      }
+      expect(await svcCards(c)).toHaveLength(0);
+      const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("owner-todo-fix:self-deploy:services:proxy:"));
+      expect(fix).toHaveLength(1);
+      expect(fix[0]!.question).toContain("R31");
+    });
+
     it("waits for a quiet host: nothing is raised while it is busy, and the next pass raises it", async () => {
       const c = (ctx = await setup());
       let quiet = false;
@@ -1249,6 +1722,66 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       // Unknown blue/green layout: the ready check falls back to words.
       expect(seen[3]!.join("\n")).toContain("can't tell which server copy is live");
     });
+  });
+});
+
+// BOS-420: the Deploy button and the hand-apply to-do go through the quiet-machine wait (deploy-wait.ts).
+describe("self-deploy waits for a quiet machine (BOS-420)", () => {
+  const headroom = (c: Awaited<ReturnType<typeof setup>>, availableMb: number) =>
+    writeFile(path.join(c.dir, "outbox", "headroom.json"), JSON.stringify({ version: 1, writtenAt: new Date().toISOString(), availableMb, needMb: 4096 }));
+  const waitRow = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(settings).where(eq(settings.key, "deploy_wait")))[0]?.value as { phase: string; origin: string; decisionId: string } | undefined;
+
+  it("Deploy on a machine short of memory writes no request; the wait sends it once memory is free", async () => {
+    const c = (ctx = await setup());
+    await headroom(c, 1024);
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" })).statusCode).toBe(200);
+    expect(await readdir(path.join(c.dir, "inbox"))).toEqual([]);
+    expect(await waitRow(c)).toMatchObject({ phase: "waiting", origin: "approve", decisionId: d!.id });
+    expect((await c.req("GET", "/api/self-deploy/wait")).json()).toMatchObject({ on: true, phase: "waiting", quiet: { ready: false } });
+
+    await headroom(c, 8192);
+    await c.deployWait.step();
+    // The request, plus the checked-merges list BOS-753 writes beside every server request.
+    expect((await readdir(path.join(c.dir, "inbox"))).sort()).toEqual(["checked", "request.json"]);
+    expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ id: d!.id, commit: B });
+    expect((await waitRow(c))?.phase).toBe("sent");
+  });
+
+  it("the owner can cancel a waiting update from Settings; nothing reaches the host", async () => {
+    const c = (ctx = await setup());
+    await headroom(c, 1024);
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    expect((await c.req("POST", "/api/self-deploy/wait/cancel")).json()).toEqual({ cancelled: true });
+    expect(await waitRow(c)).toBeUndefined();
+    expect(await readdir(path.join(c.dir, "inbox"))).toEqual([]);
+  });
+
+  it("Quiet the machine first on a hand-apply to-do starts a hand wait, keeps the to-do open and shows how quiet it is", async () => {
+    const c = (ctx = await setup());
+    await headroom(c, 1024);
+    await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml"], ...LAYOUT });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Approve" });
+    const [todo] = await c.todos();
+    expect((await c.req("POST", `/api/decisions/${todo!.id}/answer`, { answer: "Quiet the machine first" })).statusCode).toBe(200);
+    expect(await waitRow(c)).toMatchObject({ phase: "waiting", origin: "hand", decisionId: d!.id });
+    const [still] = await c.todos();
+    expect(still!.id).toBe(todo!.id);
+    expect((still!.context as { quiet?: { ready: boolean; freeMb: number } }).quiet).toMatchObject({ ready: false, freeMb: 1024 });
+    // Nothing is ever sent for a hand-applied update.
+    await headroom(c, 8192);
+    await c.deployWait.step();
+    expect(await readdir(path.join(c.dir, "inbox"))).toEqual([]);
+    const [ready] = await c.todos();
+    expect((ready!.context as { quiet?: { ready: boolean } }).quiet?.ready).toBe(true);
+    expect((await c.db.select().from(notifications)).some((n) => n.title === "Ready: the machine is quiet")).toBe(true);
   });
 });
 
@@ -1341,6 +1874,592 @@ describe("a deploy card carrying the fix for a live problem (BOS-639)", () => {
     expect((await c.db.select().from(notifications)).find((n) => n.decisionId === d!.id)).toMatchObject({ requested: "ask", level: "ask", title: "App Co needs a decision" });
     expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((q) => q.id)).toEqual([newer.id, d!.id]);
   });
+
+  // BOS-1462: a live fix whose only step is the runner update used to get a silent, routine runner card.
+  it("a runner card carries the heading and pages once when a fixes-live ticket only needs the runners rebuilt", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [fix] = await c.db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "Runner fix", number: 410, systemState: "done", mergeCommit: B, ownerSetup: "Build and update runners", fixesLive: "server freezes as memory climbs." })
+      .returning();
+    // The server card carries no marked ticket itself; the fix is only in the runner image.
+    await c.available({ runnerChanged: true, commits: [{ sha: B, subject: "Add rate limiting" }] });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.status({ id: d!.id, result: "deployed", message: "Deployed aaaaaaaa to bbbbbbbb." });
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    const [runner] = await c.open();
+    expect(runner).toMatchObject({ context: { type: "self_deploy", target: "runner", commit: B } });
+    expect(runner!.question.split("\n\n")[0]).toBe(`${HEADING}.`);
+    expect(urgentOf(runner!)).toEqual({ heading: HEADING, fixes: [{ ticketId: fix!.id, ref: "BOS-410", symptom: "server freezes as memory climbs." }] });
+    await c.notes.syncDecisions();
+    const sent = await c.db.select().from(notifications);
+    expect(sent.find((n) => n.decisionId === runner!.id)).toMatchObject({ requested: "page", level: "page", title: HEADING });
+
+    // A second runner card for the same fix (the owner said "Not now", then pressed the button) is a repeat: it
+    // keeps the heading text but is routine again, so the owner is not paged twice for one fix.
+    await c.req("POST", `/api/decisions/${runner!.id}/answer`, { answer: "Not now" });
+    await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
+    const [again] = (await c.open()).filter((d) => (d.context as { target?: string }).target === "runner");
+    expect(again!.id).not.toBe(runner!.id);
+    expect(urgentOf(again!)).toMatchObject({ heading: HEADING, repeat: true });
+    await c.notes.syncDecisions();
+    const all = await c.db.select().from(notifications);
+    expect(all.filter((n) => n.requested === "page")).toHaveLength(1);
+    expect(all.find((n) => n.decisionId === again!.id)).toMatchObject({ requested: "ask", title: HEADING });
+  });
+
+  // BOS-1805 (18 Nov 14:59): a runner card for the live 84aa64cc was headed "Urgent: contains the fix for … (BOS-1762)"
+  // because the heading was read from the host's offer (what the NEXT server deploy brings), and BOS-1762 had only just
+  // reached main as 7704a0c6. The owner rebuilt the runners and nothing changed.
+  it("a runner card is headed only by a fix its image contains, never by the server offer's range (BOS-1805)", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const MERGE_FIX = "Merges keep re-testing every time main moves";
+    // Merged as C (runner code), waiting to go live: not done, and no setup step but the runner update.
+    const [fix] = await c.db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "Merge gate fix", number: 1762, systemState: "blocked", mergeCommit: C, touchesRunner: true, mergedAt: new Date(), fixesLive: MERGE_FIX })
+      .returning();
+    const heading = `Urgent: contains the fix for ${MERGE_FIX} (BOS-1762)`;
+
+    // The server runs A; the fix is in the offer A..C only. The runner card is for A, whose image lacks the fix.
+    await c.available({ deployed: A, tip: C, commits: [{ sha: C, subject: `Merge "Merge gate fix" (${fix!.id})` }] });
+    const r = await c.selfDeploy.updateRunners();
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.id, (r as { decisionId: string }).decisionId));
+    expect(card!.context).toMatchObject({ target: "runner", commit: A });
+    expect(card!.question).not.toContain("Urgent");
+    expect((card!.context as { urgent?: unknown }).urgent).toBeUndefined();
+
+    // Once the server runs C, the runner card for C builds the fix into the image: now it carries the heading.
+    await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Not now" });
+    await c.available({ deployed: C, tip: C, commits: [] });
+    const r2 = await c.selfDeploy.updateRunners();
+    const [card2] = await c.db.select().from(decisions).where(eq(decisions.id, (r2 as { decisionId: string }).decisionId));
+    expect(card2!.context).toMatchObject({ target: "runner", commit: C });
+    expect(card2!.question.split("\n\n")[0]).toBe(`${heading}.`);
+  });
+});
+
+// BOS-1805 (18 Nov 14:37): the owner answered "Deploy" and the live commit never moved, with nobody told why.
+describe("an approved server update that leaves the live commit unchanged (BOS-1805)", () => {
+  it("tells the owner and wakes the CEO with the host's reason", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co!.id), eq(agents.role, "ceo")));
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" })).statusCode).toBe(200);
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.status({ id: d!.id, result: "rejected", message: "Refused: another deploy ran 3 minutes ago. Try again in 7 minute(s).", from_commit: A, to_commit: B });
+    await c.selfDeploy.sync();
+    await c.selfDeploy.sync();
+    expect((await c.db.select().from(notifications)).find((n) => n.title === `Update refused: ${B.slice(0, 8)}`)?.body).toContain("Try again in 7 minute(s)");
+    const told = (await c.db.select().from(wakes)).filter((w) => w.agentId === ceo!.id && w.reason === DEPLOY_UNCHANGED_REASON);
+    expect(told).toHaveLength(1);
+    expect(told[0]!.note).toContain(`card ${d!.id.slice(0, 8)}`);
+    expect(told[0]!.note).toContain('the host reported "rejected": Refused: another deploy ran 3 minutes ago.');
+  });
+
+  it("a deploy that changed the live commit wakes nobody", async () => {
+    const c = (ctx = await setup());
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.status({ id: d!.id, result: "deployed", message: "Deployed aaaaaaaa to bbbbbbbb." });
+    await c.selfDeploy.sync();
+    expect((await c.db.select().from(wakes)).filter((w) => w.reason === DEPLOY_UNCHANGED_REASON)).toHaveLength(0);
+  });
+});
+
+// BOS-2554 (24 Nov 22:25): the update to f30c4e2f failed at "Building green"; Boss Man at once offered a new card with
+// Deploy recommended while an agent's card asked the owner for the deploy log "before you press Deploy again".
+describe("after a failed update the next card is held while it is diagnosed (BOS-2554, DR-076 A)", () => {
+  const ceoWakes = async (c: Awaited<ReturnType<typeof setup>>) => {
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co!.id), eq(agents.role, "ceo")));
+    // BOS-2609: every CEO wake about a broken update has its own reason, which passes every update and wrap-up hold.
+    return (await c.db.select().from(wakes)).filter((w) => w.agentId === ceo!.id && w.reason === FAILED_UPDATE_REASON);
+  };
+  const release =(c: Awaited<ReturnType<typeof setup>>, outcome: "retry_safe" | "do_not_retry", ownerText: string, subject?: "server_deploy" | "runner_update") => releaseHold(c.db, { by: "Dougal", isCeo: true, outcome, ownerText, ...(subject ? { subject } : {}) });
+  const failOnce = async (c: Awaited<ReturnType<typeof setup>>) => {
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" })).statusCode).toBe(200);
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.status({ id: d!.id, result: "failed", message: "Building green failed." });
+    // The host rewrites its offer after the run: main is still ahead of what runs.
+    await c.available();
+    await c.selfDeploy.sync();
+    return d!;
+  };
+  const serverCards = async (c: Awaited<ReturnType<typeof setup>>) => (await c.open()).filter((d) => (d.context as { target?: string }).target === "server");
+
+  it("failed update + open diagnosis: no card by itself, the CEO is told how to release it, and the owner's own press says Held with Not now recommended", async () => {
+    const c = (ctx = await setup());
+    await failOnce(c);
+    expect(await serverCards(c)).toHaveLength(0);
+    // The pass runs every 30 s: still nothing on later passes.
+    await c.available();
+    await c.selfDeploy.sync();
+    expect(await serverCards(c)).toHaveLength(0);
+    const told = await ceoWakes(c);
+    expect(told).toHaveLength(1);
+    expect(told[0]!.note).toContain("action release_hold, outcome retry_safe");
+    expect(told[0]!.note).toContain("within 120 minutes");
+    // Deploy latest (the owner's own press) still gets a card, but it never recommends Deploy.
+    const r = (await c.selfDeploy.deployLatest()) as { decisionId: string };
+    const [held] = await c.db.select().from(decisions).where(eq(decisions.id, r.decisionId));
+    expect(held!.recommendedOption).toBe("Not now");
+    // BOS-2609: no project to open a diagnosis ticket in here, so the card says nobody is assigned, never "being looked into".
+    expect(held!.question).toMatch(/^Held: the last server update \(to bbbbbbbb\) failed at [^.]*\. The CEO was alerted: raised at \d\d:\d\d UTC, nobody has picked it up yet\./);
+    expect(held!.question).not.toContain("being looked into");
+    expect(held!.question).toContain("If a card asks you for the update's log, answer that one first.");
+    const hold = (await currentHold(c.db, "server_deploy"))!;
+    expect(held!.context).toMatchObject({ holdStamp: `${hold.id}:held` });
+    // The Settings overview carries the hold, with the same words.
+    expect((await c.selfDeploy.overview()).failureHolds).toEqual([expect.objectContaining({ subject: "server_deploy", commit: B, outcome: null, words: expect.stringMatching(/^Held: /) })]);
+  });
+
+  it("diagnosis says retry is safe: the owner gets one card with Deploy recommended and the agent's words on it", async () => {
+    const c = (ctx = await setup());
+    await failOnce(c);
+    await c.selfDeploy.deployLatest(); // a held card from an owner's press, which must be replaced, not left beside it
+    const r = await release(c, "retry_safe", "The build ran out of disk space; space is freed, so a retry is safe.");
+    expect(r.ok).toBe(true);
+    await c.available();
+    await c.selfDeploy.sync();
+    const cards = await serverCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.recommendedOption).toBe("Deploy");
+    expect(cards[0]!.question).toMatch(/^The last server update \(to bbbbbbbb\) failed at .*\. Dougal looked into it: The build ran out of disk space; space is freed, so a retry is safe\./);
+    // Releasing twice says so, and changes nothing.
+    expect((await release(c, "retry_safe", "again")).ok).toBe(false);
+  });
+
+  it("only the CEO, or the assignee of the ticket the CEO linked, may release (Brains, DR-076 A)", async () => {
+    const c = (ctx = await setup());
+    await failOnce(c);
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [dougal] = await c.db.insert(agents).values({ companyId: co!.id, name: "Dougal", role: "worker", agentKind: "claude" }).returning();
+    const [rex] = await c.db.insert(agents).values({ companyId: co!.id, name: "Rex", role: "worker", agentKind: "claude" }).returning();
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Update failed at Building green", number: 2550, assigneeAgentId: dougal!.id }).returning();
+    const as = (a: { id: string; name: string }) => releaseHold(c.db, { by: a.name, agentId: a.id, isCeo: false, outcome: "retry_safe", ownerText: "Disk freed." });
+    // Unlinked: nobody but the CEO, and the refusal says how to get it linked.
+    const unlinked = await as(dougal!);
+    expect(unlinked).toMatchObject({ ok: false, text: expect.stringContaining("link_hold") });
+    expect((await currentHold(c.db, "server_deploy"))!.releasedAt).toBeNull();
+    // The CEO links it to Dougal's ticket: Dougal may release, Rex still may not.
+    expect((await linkHold(c.db, { ticketId: t!.id })).ok).toBe(true);
+    expect(await as(rex!)).toMatchObject({ ok: false, text: expect.stringContaining("assignee of the ticket diagnosing") });
+    const r = await as(dougal!);
+    expect(r.ok).toBe(true);
+    expect((await currentHold(c.db, "server_deploy"))).toMatchObject({ releasedBy: "Dougal", outcome: "retry_safe", ticketId: t!.id });
+  });
+
+  it("link_hold with nothing held says so", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "x", number: 1 }).returning();
+    expect(await linkHold(c.db, { ticketId: t!.id })).toEqual({ ok: false, text: expect.stringContaining("Nothing is held") });
+  });
+
+  it("diagnosis says do not retry: the failed version is never offered by itself, a newer one is, with Deploy recommended", async () => {
+    const c = (ctx = await setup());
+    await failOnce(c);
+    await release(c, "do_not_retry", "This version has a broken migration; the fix is merging now.");
+    await c.available();
+    await c.selfDeploy.sync();
+    expect(await serverCards(c)).toHaveLength(0);
+    // The owner's own press for that very version: Not now recommended, with the reason.
+    const r = (await c.selfDeploy.deployLatest()) as { decisionId: string };
+    const [same] = await c.db.select().from(decisions).where(eq(decisions.id, r.decisionId));
+    expect(same!.recommendedOption).toBe("Not now");
+    expect(same!.question).toContain("it should not be tried again. Dougal: This version has a broken migration");
+    // The fix merges: main moves on, and the newer version is offered with Deploy recommended.
+    await c.available({ tip: C, commits: [{ sha: C, subject: "Fix the migration" }, { sha: B, subject: "Add rate limiting" }] });
+    await c.selfDeploy.sync();
+    const cards = await serverCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ recommendedOption: "Deploy", context: { commit: C } });
+    expect(cards[0]!.question).toContain("that version won't be offered again. Dougal: This version has a broken migration");
+  });
+
+  it("no diagnosis: after the hold time the card goes to the owner saying the cause is unknown, Not now recommended, and the CEO is woken", async () => {
+    const c = (ctx = await setup());
+    await failOnce(c);
+    await c.db.update(ownerHolds).set({ releaseBy: new Date(Date.now() - 60_000) });
+    await c.available();
+    await c.selfDeploy.sync();
+    const cards = await serverCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.recommendedOption).toBe("Not now");
+    expect(cards[0]!.question).toMatch(/^The last server update \(to bbbbbbbb\) failed at .*\. Nobody has confirmed the cause yet, so trying again may fail the same way\. Not now is recommended/);
+    expect(await currentHold(c.db, "server_deploy")).toMatchObject({ releasedBy: "timeout", outcome: "unknown" });
+    // A note joins a wake still waiting (the failure's own wake here), so count the notes, not the rows.
+    const timeoutNotes = async () => (await ceoWakes(c)).map((w) => w.note ?? "").join("\n").split("Nobody released the hold on the server update").length - 1;
+    expect(await timeoutNotes()).toBe(1);
+    // Later passes don't tell the CEO again.
+    await c.available();
+    await c.selfDeploy.sync();
+    expect(await timeoutNotes()).toBe(1);
+    // A release after that replaces the "cause unknown" card with the plain one.
+    expect((await release(c, "retry_safe", "A one-off network blip.")).ok).toBe(true);
+    await c.available();
+    await c.selfDeploy.sync();
+    const after = await serverCards(c);
+    expect(after).toHaveLength(1);
+    expect(after[0]!.recommendedOption).toBe("Deploy");
+    expect(after[0]!.question).toContain("Dougal looked into it: A one-off network blip.");
+  });
+
+  it("the hold time is a setting", async () => {
+    const c = (ctx = await setup());
+    await c.db.insert(settings).values({ key: "owner_hold_minutes", value: 30 });
+    await failOnce(c);
+    const h = (await currentHold(c.db, "server_deploy"))!;
+    expect(h.releaseBy.getTime() - h.createdAt.getTime()).toBe(30 * 60_000);
+  });
+
+  it("a later successful deploy ends the hold, and a refusal never starts one", async () => {
+    const c = (ctx = await setup());
+    await failOnce(c);
+    await c.status({ id: randomUUID(), result: "deployed", message: "Deployed by hand.", ended: "2026-10-20T13:03:00Z" });
+    await c.selfDeploy.sync();
+    expect(await currentHold(c.db, "server_deploy")).toBeNull();
+    await c.status({ id: randomUUID(), result: "rejected", message: "Refused: another deploy ran 3 minutes ago.", ended: "2026-10-20T13:05:00Z" });
+    await c.available({ deployed: B, tip: C, commits: [{ sha: C, subject: "More" }] });
+    await c.selfDeploy.sync();
+    expect(await currentHold(c.db, "server_deploy")).toBeNull();
+    const cards = await serverCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.recommendedOption).toBe("Deploy");
+    expect(cards[0]!.context).not.toHaveProperty("holdStamp");
+  });
+
+  it("a failed runner build holds the runner card the same way, and its release brings it back", async () => {
+    const c = (ctx = await setup());
+    await c.available({ runnerChanged: true });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.status({ id: d!.id, result: "deployed", message: "Deployed aaaaaaaa to bbbbbbbb." });
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    const [runner] = await c.open();
+    expect(runner!.context).toMatchObject({ target: "runner" });
+    expect((await c.req("POST", `/api/decisions/${runner!.id}/answer`, { answer: "Update runners" })).statusCode).toBe(200);
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.status({ id: runner!.id, target: "runner", result: "failed", message: "The runner image build failed.", from_commit: B, to_commit: B, ended: "2026-10-20T12:10:00Z" });
+    await c.selfDeploy.sync();
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect(await c.open()).toHaveLength(0);
+    expect(await currentHold(c.db, "runner_update")).toMatchObject({ commit: B, result: "failed", releasedAt: null });
+    expect((await ceoWakes(c)).at(-1)!.note).toContain("A runner update (to bbbbbbbb) ended \"failed\"");
+    expect((await release(c, "retry_safe", "The registry was down for a minute; it is back.")).ok).toBe(true);
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    // Released: the kept offer comes back by itself, recommending the update, with the agent's words.
+    const cards = await c.open();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ recommendedOption: "Update runners", context: { target: "runner", commit: B } });
+    expect(cards[0]!.question).toContain("Dougal looked into it: The registry was down for a minute; it is back.");
+  });
+
+  it("the owner's Build and update runners press while a runner hold is open is queued, and starts once it is released", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B, tip: B });
+    await c.status({ id: randomUUID(), target: "runner", result: "failed", message: "The runner image build failed.", from_commit: B, to_commit: B, ended: "2026-10-20T12:10:00Z" });
+    await c.selfDeploy.sync();
+    expect(await c.selfDeploy.updateRunners()).toMatchObject({ queued: true, message: expect.stringContaining("The last runner update failed and the runners can't be updated until we know a retry is safe. The CEO was alerted: raised at") });
+    await c.selfDeploy.sync();
+    expect(await readdir(path.join(c.dir, "inbox"))).not.toContain("request.json");
+    await release(c, "retry_safe", "Fixed.");
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ target: "runner", commit: B });
+  });
+
+  // BOS-2616 (25 Nov): 51c5b40a went live by hand (rebuild-live.sh writes no deployer status), its runner build failed,
+  // and the kept retry was dropped on the next pass because the last server deploy on record named an older version.
+  // The release then had nothing to bring back, yet said the card would come back.
+  describe("the retry after a failed runner update survives a hand-applied server (BOS-2616)", () => {
+    const failRunnerAfterHandApply = async (c: Awaited<ReturnType<typeof setup>>, last: { result: string; to: string }) => {
+      // The last deploy the host deployer ran; the hand-apply to B since then left no record of its own.
+      await c.db.insert(settings).values({ key: "self_deploy_last_server", value: { result: last.result, from: A, to: last.to, ended: "2026-10-20T11:00:00Z" } });
+      await c.available({ deployed: B, tip: B });
+      await c.status({ id: randomUUID(), target: "runner", result: "failed", message: "The runner action stopped with an error (exit 1).", from_commit: B, to_commit: B, ended: "2026-10-20T12:10:00Z" });
+      await c.selfDeploy.sync();
+      // Later passes while the hold is diagnosed must keep the retry.
+      await c.available({ deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect(await c.open()).toHaveLength(0);
+    };
+
+    it.each([
+      ["an older deploy", { result: "deployed", to: A }],
+      ["a failed deploy", { result: "failed", to: B }],
+    ])("last deployer record is %s: the release puts the card on the queue at once and the reply says so", async (_, last) => {
+      const c = (ctx = await setup());
+      await failRunnerAfterHandApply(c, last);
+      const r = await releaseHold(c.db, { by: "Dougal", isCeo: true, outcome: "retry_safe", ownerText: "Docker's registry was unreachable for a moment; nothing changed." });
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      // The owner-holds reply alone never promises the card.
+      expect(r.text).not.toMatch(/on the owner's queue|Within a minute/);
+      const said = await c.selfDeploy.afterHoldRelease(r.hold);
+      const cards = await c.open();
+      expect(cards).toHaveLength(1);
+      expect(cards[0]).toMatchObject({ recommendedOption: "Update runners", context: { target: "runner", commit: B } });
+      expect(cards[0]!.question).toContain("Dougal looked into it: Docker's registry was unreachable for a moment");
+      expect(said).toBe("The runner update card (bbbbbbbb) is on the owner's queue now, with your words on it, recommending going ahead.");
+    });
+
+    it("a retry lost before this fix is put back by the release", async () => {
+      const c = (ctx = await setup());
+      await failRunnerAfterHandApply(c, { result: "deployed", to: A });
+      await c.db.delete(settings).where(eq(settings.key, "self_deploy_runner_due"));
+      const r = await releaseHold(c.db, { by: "Dougal", isCeo: true, outcome: "retry_safe", ownerText: "A network blip." });
+      expect(await c.selfDeploy.afterHoldRelease(r.ok ? r.hold : (undefined as never))).toContain("is on the owner's queue now");
+      expect(await c.open()).toHaveLength(1);
+    });
+
+    it("released while something still blocks the card: the reply says it is not there yet, and why", async () => {
+      const c = (ctx = await setup());
+      await failRunnerAfterHandApply(c, { result: "deployed", to: A });
+      // A server update waiting for the host blocks the runner card (BOS-1010).
+      await writeFile(path.join(c.dir, "inbox", "request.json"), JSON.stringify({ id: randomUUID(), target: "server", commit: B }));
+      const r = await releaseHold(c.db, { by: "Dougal", isCeo: true, outcome: "retry_safe", ownerText: "A network blip." });
+      const said = await c.selfDeploy.afterHoldRelease(r.ok ? r.hold : (undefined as never));
+      expect(said).toMatch(/^The runner update card is not on the owner's queue yet: a server update is already waiting for the host/);
+      expect(said).not.toContain("is on the owner's queue now");
+      expect(await c.open()).toHaveLength(0);
+      // Once that clears, the next pass raises it.
+      await rm(path.join(c.dir, "inbox", "request.json"));
+      await c.available({ deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await c.open()).map((d) => (d.context as { target: string }).target)).toEqual(["runner"]);
+    });
+
+    it("released when no runner update is needed: no card, and the reply and the Updates panel say why", async () => {
+      const c = (ctx = await setup());
+      // The runners report an image built from the version the server runs: nothing to rebuild.
+      const [co] = await c.db.select().from(companies).limit(1);
+      await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: B });
+      await failRunnerAfterHandApply(c, { result: "deployed", to: A });
+      const r = await releaseHold(c.db, { by: "Dougal", isCeo: true, outcome: "retry_safe", ownerText: "A network blip." });
+      const said = await c.selfDeploy.afterHoldRelease(r.ok ? r.hold : (undefined as never));
+      expect(said).toMatch(/^No runner update card follows, because none is needed: Runners are up to date/);
+      expect(await c.open()).toHaveLength(0);
+      const panel = (await c.selfDeploy.overview()).failureHolds.find((h) => h.subject === "runner_update");
+      expect(panel?.words).toContain("No runner update card follows: Runners are up to date");
+    });
+
+    it("a server hold, or do_not_retry, keeps the tool's own words", async () => {
+      const c = (ctx = await setup());
+      await failRunnerAfterHandApply(c, { result: "deployed", to: A });
+      const r = await releaseHold(c.db, { by: "Dougal", isCeo: true, outcome: "do_not_retry", ownerText: "Broken image." });
+      expect(await c.selfDeploy.afterHoldRelease(r.ok ? r.hold : (undefined as never))).toBeNull();
+    });
+  });
+
+  it("a switch-back withdraws a Deploy card raised during the trial", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B, tip: C, commits: [{ sha: C, subject: "More" }] });
+    await c.selfDeploy.sync();
+    const [trial] = await serverCards(c);
+    expect(trial).toBeDefined();
+    await c.status({ id: randomUUID(), result: "rolled_back", message: "Switched back.", from_commit: B, to_commit: A, ended: "2026-10-20T13:03:00Z" });
+    await c.selfDeploy.sync();
+    expect(await serverCards(c)).toHaveLength(0);
+    expect(await currentHold(c.db, "server_deploy")).toMatchObject({ result: "rolled_back" });
+    // DR-058: the withdrawn card says why and what happens instead, and the owner's feed line says the next card is held.
+    const [gone] = await c.db.select().from(decisions).where(eq(decisions.id, trial!.id));
+    expect(JSON.stringify((gone!.context as { closedNotice?: unknown }).closedNotice)).toContain("Withdrawn by Boss Man: the last update (to aaaaaaaa) failed, so this card is held while we find out why. What happens instead: a new card follows once we know a retry is safe, or in 120 minutes at the latest.");
+    expect((await c.db.select().from(notifications)).map((n) => n.body).join("\n")).toContain("The next update card is held while we find out why.");
+  });
+});
+
+// BOS-2609 (25 Nov 16:02): the panel said the failed runner update was "being looked into" while nobody was assigned or
+// working on it; the owner had to ask. Boss Man now opens and assigns the diagnosis itself, and the panel says who is on
+// it only once their run has started.
+describe("a failed update is picked up by someone, and the panel says who (BOS-2609)", () => {
+  type Ctx = Awaited<ReturnType<typeof setup>>;
+  async function team(c: Ctx, opts: { infra?: boolean } = {}) {
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [ceo] = await c.db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, co!.id), eq(agents.role, "ceo")));
+    const p = (await c.req("POST", `/api/companies/${co!.id}/projects`, { name: "Development" })).json() as { id: string };
+    await c.db.update(projects).set({ repoUrl: "https://example.com/boss-man.git" }).where(eq(projects.id, p.id));
+    const [infra] = opts.infra ? await c.db.insert(agents).values({ companyId: co!.id, name: "Dougal", role: "worker", agentKind: "claude", template: "senior-infra" }).returning() : [];
+    return { co: co!, ceo: ceo!, project: p, infra };
+  }
+  const fail = async (c: Ctx, ended = "2026-10-20T12:03:00Z") => {
+    await c.status({ id: randomUUID(), target: "runner", result: "failed", message: "The runner image build failed: no space left on device.", from_commit: B, to_commit: B, ended });
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+  };
+  const diagnoses = (c: Ctx) => c.db.select().from(tickets);
+  const words = async (c: Ctx) => (await c.selfDeploy.overview()).failureHolds![0]!.words;
+  const refOf = async (c: Ctx, t: { number: number | null }) => {
+    const [co] = await c.db.select().from(companies).limit(1);
+    return `${co!.ticketPrefix || "T"}-${t.number}`;
+  };
+
+  it("failure → an urgent ticket with the failure's facts, assigned to the infrastructure engineer, linked to the hold, and they are woken on it", async () => {
+    const c = (ctx = await setup());
+    const { ceo, project, infra } = await team(c, { infra: true });
+    await fail(c);
+    const [t, ...more] = await diagnoses(c);
+    expect(more).toHaveLength(0);
+    expect(t).toMatchObject({ projectId: project.id, assigneeAgentId: infra!.id, urgent: true, risk: "medium", systemState: "ready" });
+    expect(t!.title).toBe("Diagnose the failed runner update (bbbbbbbb, failed)");
+    expect(t!.body).toContain("no space left on device");
+    expect(t!.body).toContain(B);
+    expect(t!.body).toContain("Host: nas01.");
+    expect(await currentHold(c.db, "runner_update")).toMatchObject({ ticketId: t!.id, wokenAt: expect.any(Date) });
+    const all = await c.db.select().from(wakes);
+    // The board's own "assigned" notice may come too; the wake that passes the holds is the failed-update one.
+    expect(all.filter((w) => w.agentId === infra!.id && w.reason === FAILED_UPDATE_REASON).map((w) => w.ticketId)).toEqual([t!.id]);
+    // The CEO is told too, with the ticket named, on the reason that passes every hold.
+    const told = all.filter((w) => w.agentId === ceo.id && w.reason === FAILED_UPDATE_REASON);
+    expect(told).toHaveLength(1);
+    expect(told[0]!.note).toContain(`the diagnosis ticket ${await refOf(c, t!)}, assigned to Dougal, linked to the hold`);
+    // So Dougal may release it without the CEO linking it first.
+    expect((await releaseHold(c.db, { by: "Dougal", agentId: infra!.id, isCeo: false, outcome: "retry_safe", ownerText: "Disk freed." })).ok).toBe(true);
+  });
+
+  it("with no infrastructure engineer the CEO gets the ticket", async () => {
+    const c = (ctx = await setup());
+    const { ceo } = await team(c);
+    await fail(c);
+    const [t] = await diagnoses(c);
+    expect(t!.assigneeAgentId).toBe(ceo.id);
+    expect((await c.db.select().from(wakes)).some((w) => w.agentId === ceo.id && w.ticketId === t!.id && w.reason === FAILED_UPDATE_REASON)).toBe(true);
+  });
+
+  it("the panel says no run has started until the assignee's run starts, then who and since when", async () => {
+    const c = (ctx = await setup());
+    const { co, infra } = await team(c, { infra: true });
+    await fail(c);
+    const [t] = await diagnoses(c);
+    const ref = await refOf(c, t!);
+    expect(await words(c)).toMatch(new RegExp(`^Held: the last runner update \\(built from bbbbbbbb\\) failed at [^.]*\\. ${ref} is assigned to Dougal, woken at \\d\\d:\\d\\d UTC; no run has started on it yet\\.`));
+    expect(await words(c)).not.toContain("started work");
+    // A chat about the ticket, or a run from before the failure, is not the diagnosis.
+    const hold = (await currentHold(c.db, "runner_update"))!;
+    await c.db.insert(runs).values({ companyId: co.id, agentId: infra!.id, ticketId: t!.id, purpose: "chat", startedAt: new Date(hold.createdAt.getTime() + 60_000) });
+    await c.db.insert(runs).values({ companyId: co.id, agentId: infra!.id, ticketId: t!.id, startedAt: new Date(hold.createdAt.getTime() - 60_000), endedAt: hold.createdAt });
+    expect(await words(c)).toContain("no run has started on it yet");
+    const at = new Date(Date.UTC(2030, 0, 1, 16, 5));
+    await c.db.insert(runs).values({ companyId: co.id, agentId: infra!.id, ticketId: t!.id, startedAt: at });
+    expect(await words(c)).toContain(`Dougal started work on it on ${ref} at 16:05 UTC.`);
+    // The owner's own Build and update runners press says the same, read at that moment.
+    expect(await c.selfDeploy.updateRunners()).toMatchObject({ message: expect.stringContaining(`Dougal started work on it on ${ref} at 16:05 UTC.`) });
+  });
+
+  it("a repeat failure while the ticket is open opens no second ticket; the hold keeps it and the assignee is woken again", async () => {
+    const c = (ctx = await setup());
+    const { infra } = await team(c, { infra: true });
+    await fail(c);
+    const first = (await currentHold(c.db, "runner_update"))!;
+    await fail(c, "2026-10-20T12:30:00Z");
+    const second = (await currentHold(c.db, "runner_update"))!;
+    expect(second.id).not.toBe(first.id);
+    const ts = await diagnoses(c);
+    expect(ts).toHaveLength(1);
+    expect(second.ticketId).toBe(ts[0]!.id);
+    const notes = (await c.db.select().from(wakes)).filter((w) => w.agentId === infra!.id).map((w) => w.note ?? "").join("\n");
+    expect(notes).toContain("failed again while this ticket was diagnosing the last failure");
+    // Once that ticket is done, the next failure gets a fresh one.
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, ts[0]!.id));
+    await fail(c, "2026-10-20T13:00:00Z");
+    expect(await diagnoses(c)).toHaveLength(2);
+  });
+
+  it("the CEO linking the hold to another ticket wakes its assignee on the reason no hold stops, once", async () => {
+    const c = (ctx = await setup());
+    const { co, project } = await team(c, { infra: true });
+    await fail(c);
+    const [rex] = await c.db.insert(agents).values({ companyId: co.id, name: "Rex", role: "worker", agentKind: "claude" }).returning();
+    const other = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Runner build disk", assigneeAgentId: rex!.id })).json() as { id: string; number: number };
+    expect((await linkHold(c.db, { ticketId: other.id })).ok).toBe(true);
+    expect(await currentHold(c.db, "runner_update")).toMatchObject({ ticketId: other.id, wokenAt: null });
+    const rexWakes = async () => (await c.db.select().from(wakes)).filter((w) => w.agentId === rex!.id && w.reason === FAILED_UPDATE_REASON);
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect((await rexWakes()).map((w) => w.ticketId)).toEqual([other.id]);
+    expect(await words(c)).toMatch(new RegExp(`${await refOf(c, other)} is assigned to Rex, woken at \\d\\d:\\d\\d UTC; no run has started on it yet\\.`));
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect(await rexWakes()).toHaveLength(1);
+  });
+
+  it("15 minutes with no run wakes the CEO again, once; a started run stops it; a restart during the hold keeps it all", async () => {
+    const c = (ctx = await setup());
+    const { ceo, co, infra } = await team(c, { infra: true });
+    await fail(c);
+    const [t] = await diagnoses(c);
+    const chases = async () => (await c.db.select().from(wakes)).filter((w) => w.agentId === ceo.id && w.reason === FAILED_UPDATE_REASON).map((w) => w.note ?? "").join("\n").split("Nobody has started on the failed runner update").length - 1;
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect(await chases()).toBe(0); // not 15 minutes yet
+    await c.db.update(ownerHolds).set({ wokenAt: new Date(Date.now() - 16 * 60_000) });
+    // A restart: a fresh service on the same database, with no memory of the last pass.
+    const woken: { agentId: string; reason: string; note: string }[] = [];
+    const fresh = selfDeployService(c.db, { dir: c.dir, notify: async () => undefined, wake: async (agentId, input) => void woken.push({ agentId, ...input }) });
+    await fresh.sync();
+    expect(woken.map((w) => [w.agentId, w.reason])).toEqual([[ceo.id, FAILED_UPDATE_REASON]]);
+    expect(woken[0]!.note).toContain(`${await refOf(c, t!)}, assigned to Dougal`);
+    expect(woken[0]!.note).toContain("says nobody has picked it up");
+    expect(await currentHold(c.db, "runner_update")).toMatchObject({ ticketId: t!.id, releasedAt: null, chasedAt: expect.any(Date) });
+    // Only once.
+    await c.available({ deployed: B, tip: B });
+    await fresh.sync();
+    expect(woken).toHaveLength(1);
+    // A hold whose diagnosis has started is never chased.
+    await c.db.update(ownerHolds).set({ chasedAt: null });
+    await c.db.insert(runs).values({ companyId: co.id, agentId: infra!.id, ticketId: t!.id, startedAt: new Date() });
+    await c.available({ deployed: B, tip: B });
+    await fresh.sync();
+    expect(woken).toHaveLength(1);
+  });
+
+  it("a hold linked to an unassigned ticket with no wake time still chases the CEO after 15 minutes, once (BOS-2624)", async () => {
+    const c = (ctx = await setup());
+    const { ceo, project } = await team(c, { infra: true });
+    await fail(c);
+    const other = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Nobody's ticket" })).json() as { id: string };
+    expect((await linkHold(c.db, { ticketId: other.id })).ok).toBe(true);
+    expect(await currentHold(c.db, "runner_update")).toMatchObject({ ticketId: other.id, wokenAt: null });
+    const woken: { agentId: string; reason: string; note: string }[] = [];
+    const fresh = selfDeployService(c.db, { dir: c.dir, notify: async () => undefined, wake: async (agentId, input) => void woken.push({ agentId, ...input }) });
+    await c.available({ deployed: B, tip: B });
+    await fresh.sync();
+    expect(woken).toHaveLength(0); // not 15 minutes yet
+    await c.db.update(ownerHolds).set({ createdAt: new Date(Date.now() - 16 * 60_000) });
+    await c.available({ deployed: B, tip: B });
+    await fresh.sync();
+    expect(woken.map((w) => [w.agentId, w.reason])).toEqual([[ceo.id, FAILED_UPDATE_REASON]]);
+    await c.available({ deployed: B, tip: B });
+    await fresh.sync();
+    expect(woken).toHaveLength(1);
+  });
 });
 
 describe("an approval when main moves on before the host runs it (BOS-753)", () => {
@@ -1407,6 +2526,37 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
     await c.available({ deployed: C, tip: C });
     await c.selfDeploy.sync();
     expect(await c.open()).toHaveLength(0);
+  });
+
+  // BOS-2561: "Try again" must not raise a second Deploy card for a version already approved and waiting or running.
+  it("deployLatest refuses while an approved server update for the offered commit waits or runs, and raises a card otherwise", async () => {
+    const c = (ctx = await setup());
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    // Approved, request waiting in the inbox: no open card, and the button says why instead of raising one.
+    const waiting = await c.selfDeploy.deployLatest();
+    expect(waiting).toMatchObject({ error: expect.stringContaining("already approved and waiting") });
+    expect(await c.open()).toHaveLength(0);
+    // Running on the host.
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.status({ id: d!.id, result: "running", to_commit: B, started: new Date().toISOString(), ended: "" });
+    expect(await c.selfDeploy.deployLatest()).toMatchObject({ error: expect.stringContaining("already approved and running") });
+    expect(await c.open()).toHaveLength(0);
+    // Nothing approved or running: a card is raised as before.
+    await c.status({ id: d!.id, result: "failed", to_commit: B });
+    expect(await c.selfDeploy.deployLatest()).toMatchObject({ decisionId: expect.any(String) });
+  });
+
+  it("deployLatest still raises a card when the waiting approved update is for an older commit than the offered tip", async () => {
+    const c = (ctx = await setup());
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    await c.available({ tip: C, commits: [{ sha: B, subject: "Add rate limiting" }, { sha: C, subject: "Newer work" }] });
+    expect(await c.selfDeploy.deployLatest()).toMatchObject({ decisionId: expect.any(String) });
   });
 
   describe("the host deployer's report line", () => {
@@ -1483,9 +2633,50 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
       expect(await cards(c)).toHaveLength(1);
       expect(card!.question).toContain("Your host's deployer script is older than the running version");
       const steps = (card!.context as { steps: string[]; rollback: string }).steps.join("\n");
-      expect(steps).toContain("cp -p /srv/bm/deployer/host-deployer.sh /srv/bm/deployer/host-deployer.sh.old && cp -v /srv/bm/src/scripts/host-deployer.sh /srv/bm/deployer/host-deployer.sh");
+      expect(steps).toContain("cp -p /srv/bm/deployer/host-deployer.sh /srv/bm/deployer/host-deployer.sh.old && BOSSMAN_DEPLOYER=/srv/bm/deployer /srv/bm/src/scripts/install-deployer.sh");
       expect(steps).toContain('host="nas01" as="root"');
       expect((card!.context as { rollback: string }).rollback).toContain("cp -p /srv/bm/deployer/host-deployer.sh.old /srv/bm/deployer/host-deployer.sh");
+    });
+
+    // BOS-2336: the deployer-script card is checked when raised and when its steps are refreshed.
+    const fixCards = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey === "owner-todo-fix:self-deploy:deployer-script");
+    // Its steps are a file copy, not a compose command, so R31 has nothing to refuse here (the proxy card above covers R31).
+    it("holds a new deployer-script card on an R6 refusal, and the owner gets none", async () => {
+      const c = (ctx = await setup());
+      await report(c, undefined);
+      setOwnerTodoFacts(async () => ({ serverHost: "other-box", hosts: [{ name: "other-box", ownership: [] }] }));
+      try {
+        await c.selfDeploy.sync();
+      } finally {
+        setOwnerTodoFacts(null);
+      }
+      expect(await cards(c)).toHaveLength(0);
+      const fix = await fixCards(c);
+      expect(fix).toHaveLength(1);
+      expect(fix[0]!.tier).toBe("ceo");
+      expect(fix[0]!.question).toContain(`but Boss Man runs on "other-box"`); // the R6 host fence
+    });
+
+    it("keeps the open deployer-script card's old steps when the refreshed ones are refused, and tells the CEO", async () => {
+      const c = (ctx = await setup());
+      await report(c, undefined);
+      await c.selfDeploy.sync();
+      const [first] = await cards(c);
+      const oldSteps = (first!.context as { steps: string[] }).steps;
+      // The host's folders change, so the steps are rewritten; the facts now say the server runs elsewhere (R6).
+      await writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: "2026-10-20T12:05:00Z", ownership: [], paths: { ...PATHS, deployer: "/srv/bm/deployer2" } }));
+      await c.available();
+      setOwnerTodoFacts(async () => ({ serverHost: "other-box", hosts: [{ name: "other-box", ownership: [] }] }));
+      try {
+        await c.selfDeploy.sync();
+      } finally {
+        setOwnerTodoFacts(null);
+      }
+      const [after] = await cards(c);
+      expect((after!.context as { steps: string[] }).steps).toEqual(oldSteps);
+      const fix = await fixCards(c);
+      expect(fix).toHaveLength(1);
+      expect(fix[0]!.question).toContain(`but Boss Man runs on "other-box"`); // the R6 host fence
     });
 
     it("no report at all raises nothing", async () => {
@@ -1515,6 +2706,28 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
       expect((await c.db.select().from(decisions).where(eq(decisions.dedupeKey, "self-deploy:deployer-script"))).length).toBe(0);
     });
 
+    // BOS-2684: the host script going live wakes the tickets that watch for it, once each, and nobody else.
+    it("wakes the host_script_live watchers when the script catches up, once, and not for other triggers", async () => {
+      const c = (ctx = await setup());
+      const [co] = await c.db.select().from(companies).limit(1);
+      const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co!.id), eq(agents.role, "ceo")));
+      const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
+      const watch = (number: number, trigger: string) => c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: ceo!.id, systemState: "blocked", mergeCommit: "a".repeat(40), watchingFor: "host script live", watchTrigger: trigger }).returning();
+      const [w] = await watch(701, "host_script_live");
+      await watch(702, "gate_ci_failed");
+      const woken = async () => (await c.db.select().from(wakes)).filter((x) => x.reason === "watch trigger");
+      await report(c, { scriptSha: OLD, repoSha: NEW });
+      await c.selfDeploy.sync();
+      expect((await c.selfDeploy.deployerScript()).state).toBe("behind");
+      expect(await woken()).toHaveLength(0);
+      await report(c, { scriptSha: NEW, repoSha: NEW });
+      await c.selfDeploy.sync();
+      await c.selfDeploy.sync();
+      const after = await woken();
+      expect(after).toHaveLength(1);
+      expect(after[0]!.ticketId).toBe(w!.id);
+    });
+
     it("keeps the line (BOS-1057) when host.json is unreadable after a report was recorded", async () => {
       const c = (ctx = await setup());
       await report(c, { scriptSha: OLD, repoSha: NEW });
@@ -1528,6 +2741,371 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
       await report(c, { scriptSha: OLD, repoSha: NEW });
       expect((await c.req("GET", "/api/host-facts")).json()).toMatchObject({ deployerScript: { state: "behind" }, facts: { "deployer.scriptSha": { value: OLD }, "deployer.repoSha": { value: NEW } } });
     });
+  });
+});
+
+// BOS-2783 (27 Nov): the owner applied a by-hand update (pin, rebuild-live.sh, copy host-deployer.sh, Build and update
+// runners). As soon as the server ran its commit the card closed with "You don't need to finish these steps", and a new
+// one-click card said it "brings in everything this one did", while the host still ran the old deployer script and the
+// runners an older image. The steps outside the server now move to one card that closes on the host's own evidence.
+describe("a by-hand update's steps outside the server outlive its live commit (BOS-2783)", () => {
+  const OLD = "1".repeat(64);
+  const NEW = "2".repeat(64);
+  const PATHS = { install: "/srv/bm", src: "/srv/bm/src", deployer: "/srv/bm/deployer" };
+  const HAND = { infraPaths: ["docker-compose.yml", "scripts/host-deployer.sh"], paths: ["docker-compose.yml", "scripts/host-deployer.sh", "apps/runner/x.ts"], runnerChanged: true, ...LAYOUT };
+  // The host's own report of its deployer script; the offer file is rewritten too, so the poller runs its pass (BOS-414).
+  const deployer = async (c: Awaited<ReturnType<typeof setup>>, scriptSha: string, over: Record<string, unknown> = {}) => {
+    await writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: "2026-10-20T12:00:00Z", ownership: [], paths: PATHS, deployer: { scriptSha, repoSha: NEW } }));
+    await c.available(over);
+  };
+  const handLeft = async (c: Awaited<ReturnType<typeof setup>>) => (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:hand-left");
+  const byId = async (c: Awaited<ReturnType<typeof setup>>, id: string) => (await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!;
+  const notice = (d: { context: unknown }) => (d.context as { closedNotice?: { text: string; stepsLeft?: boolean } }).closedNotice;
+  /** A hand card for B (deployer copy + runner rebuild) raised while the live commit is A, the runners built from A. */
+  const handCard = async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
+    await deployer(c, NEW, HAND);
+    await c.selfDeploy.sync();
+    const [card] = await c.open();
+    expect(card!.context).toMatchObject({ infra: true, update: { needsDeployerCopy: true, needsRunnerUpdate: true } });
+    return { c, co: co!, card: card! };
+  };
+
+  it("the server reaching the commit while the deployer script is old leaves one card with only the copy and the rebuild", async () => {
+    const { c, card } = await handCard();
+    await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+    const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+    // The owner ran the pin and rebuild-live.sh: the server runs B. The copy step isn't done (the host still runs OLD).
+    await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    // The hand to-do closes on the live commit, but its notice says what is still to do and where, never "you can stop".
+    const closed = await byId(c, todo!.id);
+    expect(closed.status).toBe("answered");
+    expect(notice(closed)!.text).toContain("still to do: copy the deployer script into the deployer folder; and rebuild the runners");
+    expect(notice(closed)!.text).toContain('on the card "Finish the by-hand update"');
+    expect(notice(closed)!.text).not.toContain("You don't need to finish these steps");
+    expect(notice(closed)!.stepsLeft).toBe(true);
+    // One card holds only those two steps, with the host's own folders.
+    const [left] = await handLeft(c);
+    expect(left).toBeDefined();
+    expect(left!.question).toContain("Finish the by-hand update: the server already runs bbbbbbbb");
+    const steps = (left!.context as { steps: string[] }).steps.join("\n");
+    expect(steps).toContain("BOSSMAN_DEPLOYER=/srv/bm/deployer /srv/bm/src/scripts/install-deployer.sh");
+    expect(steps).toContain("Build and update runners");
+    expect(steps).not.toContain("rebuild-live.sh");
+    expect(steps).not.toContain("git merge --ff-only");
+    expect(left!.context).toMatchObject({ handLeft: { deployer: true, runner: true } });
+    // The separate deployer-script card isn't raised beside it, even after its grace.
+    const value = { state: "behind", since: new Date(Date.now() - 60 * 60_000).toISOString() };
+    await c.db.insert(settings).values({ key: "deployer_script_state", value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    await c.available({ ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect((await c.todos()).filter((d) => d.dedupeKey === "self-deploy:deployer-script")).toHaveLength(0);
+    expect(await handLeft(c)).toHaveLength(1);
+  });
+
+  // 28 Nov (48bc09aa): the card's step 1 pins the source checkout, and the host's `deployed` is that checkout's HEAD. The
+  // card closed then, mid-way, while the server (blue, started 10:36) still ran the old build. What runs is the build.
+  describe("the checkout pinned ahead of the running server (28 Nov)", () => {
+    let before: string | undefined;
+    beforeEach(() => (before = process.env.BOSSMAN_COMMIT));
+    afterEach(() => {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    });
+    const serverCards = async (c: Awaited<ReturnType<typeof setup>>) => (await c.open()).filter((d) => (d.context as { target?: string }).target === "server");
+
+    it("an approved hand to-do stays open until the server itself runs the commit, then hands over what is left", async () => {
+      const { c, card } = await handCard();
+      await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      // Step 1 done: the checkout is at B. The server still runs its A build (rebuild-live.sh not run yet).
+      process.env.BOSSMAN_COMMIT = A;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("open");
+      expect(await handLeft(c)).toHaveLength(0);
+      expect(await serverCards(c)).toHaveLength(0);
+      // rebuild-live.sh finished: the process in charge is the B build. Now the to-do closes and the rest moves on.
+      process.env.BOSSMAN_COMMIT = B;
+      await c.available({ ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      const closed = await byId(c, todo!.id);
+      expect(closed.status).toBe("answered");
+      expect(notice(closed)!.text).toContain("still to do: copy the deployer script into the deployer folder; and rebuild the runners");
+      const [left] = await handLeft(c);
+      expect(left!.question).toContain("Finish the by-hand update: the server already runs bbbbbbbb");
+    });
+
+    it("a hand card not yet approved is not withdrawn as live, and no newer card replaces it, while the server runs the old build", async () => {
+      const { c, card } = await handCard();
+      process.env.BOSSMAN_COMMIT = A;
+      await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+      await c.selfDeploy.sync();
+      expect((await byId(c, card.id)).status).toBe("open");
+      // main moves on while the owner is part-way: still the one card, not a new one counted from the checkout.
+      await deployer(c, OLD, { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
+      await c.selfDeploy.sync();
+      expect((await serverCards(c)).map((d) => d.id)).toEqual([card.id]);
+    });
+  });
+
+  it("drops each step the host confirms and closes once none is left, saying what was confirmed", async () => {
+    const { c, co, card } = await handCard();
+    await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+    await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    const [first] = await handLeft(c);
+    // The owner copies the script: the host now runs NEW. Only the rebuild is left, on the same card.
+    await deployer(c, NEW, { ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    const [second] = await handLeft(c);
+    expect(second!.id).toBe(first!.id);
+    expect(second!.context).toMatchObject({ handLeft: { deployer: false, runner: true } });
+    expect((second!.context as { steps: string[] }).steps.join("\n")).not.toContain("install-deployer.sh");
+    // The runners are rebuilt from B: nothing is left and the card closes by itself.
+    await c.db.update(runners).set({ imageCommit: B }).where(eq(runners.companyId, co.id));
+    await c.available({ ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect(await handLeft(c)).toHaveLength(0);
+    const done = await byId(c, first!.id);
+    expect(done.status).toBe("answered");
+    expect(done.answer).toContain("Nothing else is left to do: the host runs the current deployer script, and the runners are built from the version the server runs");
+  });
+
+  it("a newer one-click card raised while the steps are left names them and lists their card first; the hand card's notice says so", async () => {
+    // The 27 Nov path: the hand card was never approved, and main moved on to C (one click) as the server came up on B.
+    const { c, card } = await handCard();
+    await deployer(c, OLD, { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
+    await c.selfDeploy.sync();
+    const [left] = await handLeft(c);
+    expect(left).toBeDefined();
+    const [newer] = (await c.open()).filter((d) => (d.context as { target: string }).target === "server");
+    expect(newer!.id).not.toBe(card.id);
+    // A good automatic deploy copies the deployer script in by itself (BOS-1588); the runner rebuild it never does.
+    expect(newer!.question).toContain("Left over from the last by-hand update: The host still runs the old deployer script; this deploy copies the new one in by itself once it succeeds.");
+    expect(newer!.question).toContain('The runners still need rebuilding, which this deploy doesn\'t do: see the card "Finish the by-hand update".');
+    expect(left!.question).toContain("The next automatic server update also copies the deployer script in by itself");
+    expect(((newer!.context as { doAfter?: { decisionId: string }[] }).doAfter ?? []).map((l) => l.decisionId)).toContain(left!.id);
+    // The old hand card is withdrawn with a notice that its server part is live and two steps are left, not "everything".
+    const old = await byId(c, card.id);
+    expect(old.status).toBe("withdrawn");
+    expect(notice(old)!.text).toContain("This card's server part is already live.");
+    expect(notice(old)!.text).toContain("two steps are still to do");
+    expect(notice(old)!.text).not.toContain("brings in everything this one did");
+  });
+
+  it("holds the remaining-steps card on an R6 refusal: the owner gets none and the CEO gets the fix card", async () => {
+    const { c, card } = await handCard();
+    await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+    await deployer(c, OLD, { ...HAND, deployed: B, tip: B });
+    setOwnerTodoFacts(async () => ({ serverHost: "other-box", hosts: [{ name: "other-box", ownership: [] }] }));
+    try {
+      await c.selfDeploy.sync();
+    } finally {
+      setOwnerTodoFacts(null);
+    }
+    expect(await handLeft(c)).toHaveLength(0);
+    const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey === "owner-todo-fix:self-deploy:hand-left");
+    expect(fix).toHaveLength(1);
+    expect(fix[0]!.tier).toBe("ceo");
+    expect(fix[0]!.question).toContain(`but Boss Man runs on "other-box"`); // the R6 host fence
+  });
+
+  it("a hand card whose steps outside the server are all confirmed closes saying nothing is left, and leaves no card", async () => {
+    const { c, co, card } = await handCard();
+    await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+    const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+    // Everything was done before Boss Man looked: the host runs NEW and the runners are built from B.
+    await c.db.update(runners).set({ imageCommit: B }).where(eq(runners.companyId, co.id));
+    await deployer(c, NEW, { ...HAND, deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect(await handLeft(c)).toHaveLength(0);
+    const closed = await byId(c, todo!.id);
+    expect(notice(closed)!.text).toContain("Nothing else is left to do: the host runs the current deployer script, and the runners are built from the version the server runs.");
+    expect(notice(closed)!.stepsLeft).toBeUndefined();
+  });
+
+  // BOS-2887: the hand card's own "then the runners" answer, so the owner never presses Build and update runners after it.
+  describe("approve, then update runners after the trial (BOS-2887)", () => {
+    afterEach(() => vi.useRealTimers());
+    const COMBINED = "Approve, then update runners after the trial";
+    const inbox = (c: Awaited<ReturnType<typeof setup>>) => path.join(c.dir, "inbox", "request.json");
+    /** The host's pass at `at` (its sign of life), with the offer rewritten so the poller runs (BOS-414). */
+    const tick = async (c: Awaited<ReturnType<typeof setup>>, at: string, over: Record<string, unknown>) => {
+      vi.setSystemTime(new Date(at));
+      await writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: at, ownership: [], paths: PATHS, deployer: { scriptSha: NEW, repoSha: NEW } }));
+      await c.available(over);
+      await c.selfDeploy.sync();
+    };
+    const approved = async (answer: string) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-10-20T12:00:10Z"));
+      const { c, card } = await handCard();
+      expect(card.options).toEqual(["Approve", COMBINED, "Not now"]);
+      expect((await c.req("POST", `/api/decisions/${card.id}/answer`, { answer })).statusCode).toBe(200);
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      return { c, todo: todo! };
+    };
+
+    it("leaves the runner step off the to-do, queues the update when the host runs the commit, and starts it after the trial", async () => {
+      const { c, todo } = await approved(COMBINED);
+      // The last deploy the host's deployer reported is an older automatic one to A: a hand-apply never replaces it.
+      const last = { result: "deployed", from: "0".repeat(40), to: A, ended: "2026-10-19T09:00:00Z" };
+      await c.db.insert(settings).values({ key: "self_deploy_last_server", value: last }).onConflictDoUpdate({ target: settings.key, set: { value: last } });
+      expect(todo.context).toMatchObject({ thenRunners: true });
+      const steps = (todo.context as { steps: string[] }).steps.join("\n");
+      expect(steps).not.toContain("Build and update runners");
+      expect(todo.question).toContain("Boss Man updates the runners (and the launcher) by itself after the trial");
+      // Not yet applied: nothing is queued.
+      await tick(c, "2026-10-20T12:01:00Z", HAND);
+      expect((await c.selfDeploy.overview()).runnerQueue).toBeNull();
+      // The owner applied it by hand: the server runs B (a hand-apply writes no deploy status). The runner update is
+      // queued, so the remaining-steps card has nothing to hold, and nothing is sent before the trial is over.
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      expect((await c.selfDeploy.overview()).runnerQueue).toMatchObject({ startsAt: expect.any(String) });
+      expect(await handLeft(c)).toHaveLength(0);
+      expect((await byId(c, todo.id)).status).toBe("answered");
+      await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+      // After the trial it starts by itself, for the version the server runs.
+      await tick(c, "2026-10-20T12:17:30Z", { ...HAND, deployed: B, tip: B });
+      expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+      // Once only: after it went to the host, a later pass queues nothing again.
+      await rm(inbox(c));
+      await tick(c, "2026-10-20T12:40:00Z", { ...HAND, deployed: B, tip: B });
+      await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+      expect((await c.selfDeploy.overview()).runnerQueue).toBeNull();
+    });
+
+    it("still queues it when the owner marked the to-do done before the host reported the new commit", async () => {
+      const { c, todo } = await approved(COMBINED);
+      expect((await c.req("POST", `/api/decisions/${todo.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      expect((await c.selfDeploy.overview()).runnerQueue).toMatchObject({ startsAt: expect.any(String) });
+    });
+
+    it("plain Approve keeps the runner step for the owner and queues nothing", async () => {
+      const { c, todo } = await approved("Approve");
+      expect(todo.context).not.toHaveProperty("thenRunners");
+      expect((todo.context as { steps: string[] }).steps.join("\n")).toContain("Build and update runners");
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      expect((await c.selfDeploy.overview()).runnerQueue).toBeNull();
+      expect((await handLeft(c))[0]!.context).toMatchObject({ handLeft: { runner: true } });
+    });
+
+    // BOS-2966: 28 Nov. A runs (48bc09aa), card bd8e69cf for B (a4c57da2) answered with the combined option at 18:58,
+    // the server live on B at 19:01. The runner update the owner chose there was cancelled as "no longer on the version
+    // the runner update was queued for", because it stayed pinned to A.
+    const put = async (c: Awaited<ReturnType<typeof setup>>, key: string, value: unknown) =>
+      c.db.insert(settings).values({ key, value: value as never }).onConflictDoUpdate({ target: settings.key, set: { value: value as never } });
+    const due = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(settings).where(eq(settings.key, "self_deploy_runner_due")))[0]?.value as { commit: string; hand?: boolean } | null | undefined;
+    const CANCEL = "no longer on the version the runner update was queued for";
+
+    it("28 Nov replay: a runner update queued for the version before the by-hand update follows it and goes ahead (BOS-2966)", async () => {
+      const { c } = await approved(COMBINED);
+      // The deployer's own record is older than the hand-apply and isn't "deployed to A" (here the host's refusal of a
+      // later request): a hand-apply never replaces it, so it says nothing about what runs.
+      await put(c, "self_deploy_last_server", { result: "rejected", from: A, to: A, ended: "2026-10-20T11:30:00Z" });
+      // A press already queued for A at 18:58, waiting out an earlier trial.
+      await put(c, "self_deploy_runner_due", { commit: A, fromCommit: A, after: "2026-10-20T12:30:00Z", offer: true, needs: A, pressed: "2026-10-20T11:58:00Z", priorOffer: false });
+      await tick(c, "2026-10-20T12:00:30Z", HAND);
+      // 19:01: the server runs B.
+      await tick(c, "2026-10-20T12:01:00Z", { ...HAND, deployed: B, tip: B });
+      expect(await due(c)).toMatchObject({ commit: B, hand: true });
+      // After the trial: sent for B, never cancelled.
+      await tick(c, "2026-10-20T12:31:00Z", { ...HAND, deployed: B, tip: B });
+      expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+      expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
+    });
+
+    it("is not queued while the server still runs the version before, even when the card's starting version was read from a moved checkout (BOS-2966)", async () => {
+      const { c, todo } = await approved(COMBINED);
+      // The card's fromCommit came from the checkout, which named C, not A that ran.
+      await c.db.update(decisions).set({ context: { ...(todo.context as object), fromCommit: C } as never }).where(eq(decisions.id, todo.id));
+      await tick(c, "2026-10-20T12:01:00Z", HAND);
+      expect(await due(c)).toBeFalsy();
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      expect(await due(c)).toMatchObject({ commit: B, hand: true });
+    });
+
+    it("an older failed deployer record does not cancel it: only what runs decides (BOS-2966)", async () => {
+      const { c } = await approved(COMBINED);
+      await put(c, "self_deploy_last_server", { result: "failed", from: A, to: C, ended: "2026-10-20T09:00:00Z" });
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      await tick(c, "2026-10-20T12:17:30Z", { ...HAND, deployed: B, tip: B });
+      expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+    });
+
+    for (const [ends, on] of [["switched back", A], ["another update went in", C]] as const)
+      it(`is still cancelled, with the reason, when the server ends on a different version: ${ends} (BOS-2966)`, async () => {
+        const { c } = await approved(COMBINED);
+        await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+        expect(await due(c)).toMatchObject({ commit: B });
+        await tick(c, "2026-10-20T12:17:30Z", { ...HAND, deployed: on, tip: on });
+        await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+        expect(await due(c)).toBeFalsy();
+        expect((await c.selfDeploy.overview()).queueCancelled?.why).toContain(CANCEL);
+      });
+
+    it("the cancel line goes once a newer runner update starts: a Build and update runners press after it (BOS-2966)", async () => {
+      const { c } = await approved(COMBINED);
+      await tick(c, "2026-10-20T12:02:00Z", { ...HAND, deployed: B, tip: B });
+      await tick(c, "2026-10-20T12:17:30Z", { ...HAND, deployed: A, tip: A });
+      expect((await c.selfDeploy.overview()).queueCancelled?.why).toContain(CANCEL);
+      // 19:07: the owner presses Build and update runners; the card it raises is approved, and the update goes to the host.
+      vi.setSystemTime(new Date("2026-10-20T12:20:00Z"));
+      const press = (await c.selfDeploy.updateRunners()) as { decisionId?: string };
+      expect(press.decisionId).toBeTruthy();
+      expect((await c.req("POST", `/api/decisions/${press.decisionId}/answer`, { answer: "Update runners" })).statusCode).toBe(200);
+      expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner" });
+      expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
+      // Still gone once the host has taken the request and is building.
+      await rm(inbox(c));
+      await c.status({ id: press.decisionId, target: "runner", result: "running", message: "Building…", to_commit: A, started: "2026-10-20T12:20:30Z", ended: "" });
+      expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
+    });
+
+    it("a cancel line stored before this fix is hidden once a runner update started after it, and kept otherwise (BOS-2966)", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-10-20T12:30:00Z"));
+      const c = (ctx = await setup());
+      await put(c, "self_deploy_runner_queue_cancelled", { at: "2026-10-20T12:01:00Z", why: `The server is ${CANCEL}, so it was cancelled.` });
+      // The last host run is a server update from before it: the line still belongs to the latest runner update.
+      await c.status({ target: "server", result: "deployed", started: "2026-10-20T11:50:00Z", ended: "2026-10-20T11:52:00Z" });
+      expect((await c.selfDeploy.overview()).queueCancelled?.why).toContain(CANCEL);
+      // A runner update the host started at 19:07, after the cancel: the old line is gone.
+      await c.status({ id: randomUUID(), target: "runner", result: "running", message: "Building…", to_commit: B, started: "2026-10-20T12:07:00Z", ended: "" });
+      expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
+    });
+  });
+});
+
+// BOS-2966 criterion 4: the automatic deployer path keeps moving a press queued before the deploy onto the deployed commit.
+describe("a press queued before an automatic deploy follows it (BOS-2966)", () => {
+  afterEach(() => vi.useRealTimers());
+  it("re-targets the queued press to the deployed commit and sends it after the trial", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-10T17:00:00Z"));
+    const c = (ctx = await setup());
+    const inbox = path.join(c.dir, "inbox", "request.json");
+    const hostTicks = (at: string) => writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: at, ownership: [] }));
+    const pressed = { commit: A, fromCommit: A, after: "2026-11-10T17:05:00Z", offer: true, needs: A, pressed: "2026-11-10T16:59:00Z", priorOffer: false };
+    await c.db.insert(settings).values({ key: "self_deploy_runner_due", value: pressed as never });
+    await c.status({ id: randomUUID(), target: "server", result: "deployed", from_commit: A, to_commit: B, started: "2026-11-10T17:00:30Z", ended: "2026-11-10T17:01:00Z" });
+    await c.available({ deployed: B, tip: B });
+    await hostTicks("2026-11-10T17:01:30Z");
+    await c.selfDeploy.sync();
+    const [row] = await c.db.select().from(settings).where(eq(settings.key, "self_deploy_runner_due"));
+    expect(row!.value).toMatchObject({ commit: B, pressed: "2026-11-10T16:59:00Z" });
+    expect((row!.value as { hand?: boolean }).hand).toBeUndefined();
+    await expect(readFile(inbox, "utf8")).rejects.toThrow();
+    vi.setSystemTime(new Date("2026-11-10T17:16:30Z"));
+    await hostTicks("2026-11-10T17:16:30Z");
+    await c.selfDeploy.sync();
+    expect(JSON.parse(await readFile(inbox, "utf8"))).toMatchObject({ target: "runner", commit: B });
+    expect((await c.selfDeploy.overview()).queueCancelled).toBeNull();
   });
 });
 
@@ -1550,7 +3128,8 @@ describe("the runner update card only when it can be acted on, and one at a time
     const c = (ctx = await setup());
     await hostTicks(c, "2026-11-09T18:25:00Z");
     await c.available({ deployed: B, tip: B });
-    expect((await c.req("POST", "/api/self-deploy/update-runners")).json().decisionId).toBeTruthy();
+    // The card the press raises (since BOS-2859 the route then approves it; these tests are about the card itself).
+    expect(((await c.selfDeploy.updateRunners()) as { decisionId?: string }).decisionId).toBeTruthy();
     expect(await runnerCards(c)).toHaveLength(1);
     return c;
   }
@@ -1623,6 +3202,49 @@ describe("the runner update card only when it can be acted on, and one at a time
     expect(r.json().message).toContain("running now");
   });
 
+  it("BOS-1469: a waiting request comes first, the refusal before it is only the previous attempt", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B, tip: B });
+    // The real last run, then a rate-limit refusal the host kept in its own file.
+    await c.status({ id: randomUUID(), target: "runner", result: "deployed", message: "Image built.", to_commit: B, started: "2026-11-14T16:40:00Z", ended: "2026-11-14T16:50:00Z" });
+    await writeFile(path.join(c.dir, "outbox", "refused.json"), JSON.stringify({ id: "", target: "runner", result: "rejected", message: "Rejected: only one runner deploy every 10 minutes. Try again in 2 minute(s).", from_commit: B, to_commit: B, started: "2026-11-14T16:57:00Z", ended: "2026-11-14T16:57:00Z", backup: "" }));
+    let o = await c.selfDeploy.overview();
+    expect(o.status?.result).toBe("rejected");
+    expect(o.previousRun?.message).toBe("Image built.");
+    expect(o.active).toBeNull();
+    // Runner refusals get the "press again at" line too: 16:57 + 2 minutes, for the runner kind only.
+    expect(o.deployWait).toEqual({ until: "2026-11-14T16:59:00.000Z", target: "runner" });
+    // The press is accepted: a request now waits in the inbox. The refusal must not read as its answer.
+    await writeFile(path.join(c.dir, "inbox", "request.json"), JSON.stringify({ id: randomUUID(), target: "runner", commit: B }));
+    o = await c.selfDeploy.overview();
+    expect(o.active).toMatchObject({ phase: "waiting", what: "Build and update runners" });
+    expect(o.status?.message).not.toMatch(/Try again in/);
+    expect(o.previousRun?.message).toBe("Image built.");
+    expect(o.runnerImage).toEqual({ running: null, needed: B });
+    expect(o.deployWait).toBeNull(); // a newer accepted request: no "try again" for the old refusal
+  });
+
+  it("BOS-1469: a refusal older than the real run (left over from before a restart) is not the newest word", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B, tip: B });
+    await c.status({ id: randomUUID(), target: "runner", result: "deployed", message: "Image built.", to_commit: B, started: "2026-11-14T17:00:00Z", ended: "2026-11-14T17:05:00Z" });
+    await writeFile(path.join(c.dir, "outbox", "refused.json"), JSON.stringify({ id: "", target: "runner", result: "rejected", message: "Rejected: only one runner deploy every 10 minutes. Try again in 2 minute(s).", from_commit: B, to_commit: B, started: "2026-11-14T16:57:00Z", ended: "2026-11-14T16:57:00Z", backup: "" }));
+    const o = await c.selfDeploy.overview();
+    expect(o.status?.result).toBe("deployed");
+    expect(o.previousRun).toBeNull();
+    expect(o.deployWait).toBeNull();
+  });
+
+  it("BOS-1469: an approval inside the host's 10-minute limit is told so at once", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-14T17:00:00Z"));
+    const c = (ctx = await setup());
+    await c.status({ id: randomUUID(), target: "runner", result: "deployed", message: "Image built.", to_commit: B, started: "2026-11-14T16:55:00Z", ended: "2026-11-14T16:58:00Z" });
+    await expect(c.selfDeploy.check({ type: "self_deploy", target: "runner", commit: B, fromCommit: B } as never)).rejects.toThrow(/one runner deploy every 10 minutes/);
+    // A different kind of deploy has its own limit.
+    await expect(c.selfDeploy.check({ type: "self_deploy", target: "server", commit: B, fromCommit: A } as never)).resolves.not.toThrow();
+  });
+
   it("raises no runner card while the host's 'try again in N minutes' wait is on", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-09T18:30:00Z"));
@@ -1658,7 +3280,7 @@ describe("the runner update card only when it can be acted on, and one at a time
     await hostTicks(c, "2026-11-03T01:00:00Z");
     // A runner card for A, from what ran before the server update.
     await c.available({ deployed: A, tip: A });
-    await c.req("POST", "/api/self-deploy/update-runners");
+    await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
     const [early] = await runnerCards(c);
     expect(target(early!)).toMatchObject({ commit: A });
     // A server update to B is offered: the open runner card stays (BOS-1086), and, once B's trial is over, the fresh card
@@ -1690,11 +3312,11 @@ describe("the runner update card only when it can be acted on, and one at a time
   it("a retry after 'Not now' still leaves exactly one open runner card", async () => {
     const c = await cardOpenForB();
     const [first] = await runnerCards(c);
-    expect((await c.req("POST", "/api/self-deploy/update-runners")).json()).toEqual({ decisionId: first!.id });
+    expect(await c.selfDeploy.updateRunners()).toEqual({ decisionId: first!.id });
     // An answered card holds the plain key, so the button raises a keyed copy (the retry path): still only one open.
     await c.db.update(decisions).set({ status: "answered", answer: "Not now", dedupeKey: null, answeredAt: new Date() }).where(eq(decisions.id, first!.id));
-    const r = await c.req("POST", "/api/self-deploy/update-runners");
-    expect(r.json().decisionId).toBeTruthy();
+    const r = (await c.selfDeploy.updateRunners()) as { decisionId?: string };
+    expect(r.decisionId).toBeTruthy();
     expect(await runnerCards(c)).toHaveLength(1);
   });
 
@@ -1709,8 +3331,9 @@ describe("the runner update card only when it can be acted on, and one at a time
     await c.db.insert(decisions).values({ companyId: (await c.db.select().from(companies))[0]!.id, kind: "approval", question: "Update the runners to bbbbbbbb?", options: ["Update runners", "Not now"], recommendedOption: "Update runners", dedupeKey: `self-deploy:runner:${B}`, context: { type: "self_deploy", target: "runner", commit: B, fromCommit: A }, createdAt: new Date("2026-11-09T17:00:00Z") });
     expect(await runnerCards(c)).toHaveLength(1);
     // The button raises its own card for the live version (C); the earlier automatic card is withdrawn with the plain reason.
-    const r = await c.req("POST", "/api/self-deploy/update-runners");
-    expect(r.json().decisionId).toBeTruthy();
+    // (The service step; since BOS-2859 the route then approves that card at once.)
+    const r = (await c.selfDeploy.updateRunners()) as { decisionId?: string };
+    expect(r.decisionId).toBeTruthy();
     const cards = await runnerCards(c);
     expect(cards).toHaveLength(1);
     expect(target(cards[0]!)).toMatchObject({ commit: C });
@@ -1799,11 +3422,13 @@ describe("runner updates queue instead of being refused (BOS-1086)", () => {
     expect((await c.open()).filter((d) => target(d).target === "server")).toHaveLength(1);
     const r = await c.req("POST", "/api/self-deploy/update-runners");
     expect(r.statusCode).toBe(200);
-    expect(r.json().decisionId).toBeTruthy();
-    // The next pass leaves that runner card open beside the server card: a deploy waiting never closes it.
+    // BOS-2859: the press is the approval, so the runner update goes to the host for B at once, beside the server card.
+    expect(r.json()).toMatchObject({ approved: true, decisionId: expect.any(String) });
+    expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
     await hostTicks(c, "2026-11-10T17:01:00Z");
     await c.selfDeploy.sync();
-    expect(await runnerCards(c)).toHaveLength(1);
+    expect(await runnerCards(c)).toHaveLength(0);
+    expect((await c.open()).filter((d) => target(d).target === "server")).toHaveLength(1);
   });
 
   it("a press during the trial is kept when something blocks at the trial's end, and the update starts once it clears", async () => {
@@ -1830,6 +3455,82 @@ describe("runner updates queue instead of being refused (BOS-1086)", () => {
     await hostTicks(c, "2026-11-10T17:17:30Z");
     await c.selfDeploy.sync();
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+  });
+});
+
+// BOS-2701 (26 Nov 13:19): the host removes available.json after every deploy and rewrites it on its next tick. The
+// trial banner says "press Build and update runners" in that very minute, and the press was refused with "reading main
+// again... try again in a minute". Every stage now queues the press; only a deployer that never reported or is late refuses.
+describe("Build and update runners just after a server update is queued, not refused (BOS-2701)", () => {
+  afterEach(() => vi.useRealTimers());
+  const inbox = (c: Awaited<ReturnType<typeof setup>>) => path.join(c.dir, "inbox", "request.json");
+  const hostTicks = (c: Awaited<ReturnType<typeof setup>>, at: string) => writeFile(path.join(c.dir, "outbox", "host.json"), JSON.stringify({ version: 1, name: "nas01", writtenAt: at, ownership: [] }));
+  const offerGone = (c: Awaited<ReturnType<typeof setup>>) => rm(path.join(c.dir, "outbox", "available.json"));
+  const deployedB = { id: randomUUID(), target: "server", result: "deployed", from_commit: A, to_commit: B, started: "2026-11-26T13:14:00Z", ended: "2026-11-26T13:18:00Z" };
+
+  it("a press within 2 minutes of the deploy, offer file gone and the poller not yet run, is queued for the trial's end and starts by itself", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-26T13:19:00Z"));
+    const c = (ctx = await setup());
+    await hostTicks(c, "2026-11-26T13:18:30Z");
+    await c.status(deployedB);
+    await offerGone(c).catch(() => undefined);
+    const press = await c.req("POST", "/api/self-deploy/update-runners");
+    expect(press.statusCode).toBe(200);
+    expect(press.json()).toMatchObject({ queued: true, startsAt: "2026-11-26T13:33:00.000Z" });
+    expect(press.json().message).toContain("Runners will update at");
+    expect(JSON.stringify(press.json())).not.toContain("Try again");
+    // The poller then reads the deploy (finished() keeps the press) and the host rewrites its offer: still queued.
+    vi.setSystemTime(new Date("2026-11-26T13:20:00Z"));
+    await c.available({ deployed: B, tip: B, commits: [], checkedAt: "2026-11-26T13:20:00Z" });
+    await hostTicks(c, "2026-11-26T13:20:00Z");
+    await c.selfDeploy.sync();
+    await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+    // After the trial the runner update goes to the host for B, with no card and no second press.
+    vi.setSystemTime(new Date("2026-11-26T13:33:30Z"));
+    await hostTicks(c, "2026-11-26T13:33:30Z");
+    await c.selfDeploy.sync();
+    expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+    expect((await c.open()).filter((d) => (d.context as { target: string }).target === "runner")).toHaveLength(0);
+  });
+
+  it("a press during the trial, after the poller read the deploy and the offer is still gone, is queued for the trial's end", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-26T13:18:30Z"));
+    const c = (ctx = await setup());
+    await hostTicks(c, "2026-11-26T13:18:30Z");
+    await c.status(deployedB);
+    await c.selfDeploy.sync();
+    vi.setSystemTime(new Date("2026-11-26T13:25:00Z"));
+    const press = await c.selfDeploy.updateRunners();
+    expect(press).toMatchObject({ queued: true, startsAt: "2026-11-26T13:33:00.000Z" });
+    expect(press).not.toHaveProperty("error");
+  });
+
+  it("a press after the trial with the offer still gone is queued and sent on the next pass", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-26T13:18:30Z"));
+    const c = (ctx = await setup());
+    await hostTicks(c, "2026-11-26T13:18:30Z");
+    await c.status(deployedB);
+    await c.selfDeploy.sync();
+    vi.setSystemTime(new Date("2026-11-26T13:40:00Z"));
+    await hostTicks(c, "2026-11-26T13:39:30Z");
+    const press = await c.selfDeploy.updateRunners();
+    expect(press).toMatchObject({ queued: true, startsAt: null, message: expect.stringContaining("starts by itself within a minute or two") });
+    vi.setSystemTime(new Date("2026-11-26T13:40:30Z"));
+    await hostTicks(c, "2026-11-26T13:40:30Z");
+    await c.selfDeploy.sync();
+    expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+  });
+
+  it("is still refused, with what to check, when the deployer is late", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-26T14:00:00Z"));
+    const c = (ctx = await setup());
+    await hostTicks(c, "2026-11-26T13:18:30Z");
+    await c.status(deployedB);
+    expect(await c.selfDeploy.updateRunners()).toMatchObject({ error: expect.stringContaining("Check that its cron job is running.") });
   });
 });
 
@@ -1908,6 +3609,32 @@ describe("a queued runner update, its cancel and the deploys behind it (BOS-1086
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ id: server!.id, target: "server", commit: C });
     expect((await c.selfDeploy.overview()).heldDeploy).toBeNull();
   });
+
+  it("R59 (BOS-2571): a newer approval overwriting the held deploy writes 'replaced' on the held card, and its row never reads Waiting", async () => {
+    const c = await queuedInTrial();
+    const D = "d".repeat(40);
+    await c.available({ deployed: B, tip: C, commits: [{ sha: C, subject: "Tidy" }] });
+    await hostTicks(c, "2026-11-10T17:02:00Z");
+    await c.selfDeploy.sync();
+    const serverCards = async () => (await c.open()).filter((d) => (d.context as { target: string }).target === "server");
+    const [first] = await serverCards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Deploy" })).statusCode).toBe(200);
+    expect((await c.selfDeploy.overview()).heldDeploy).toMatchObject({ id: first!.id });
+    // A newer approval for a later commit reaches send() while the first is still held (the card route refuses a second
+    // answer while one waits, so this is the service path itself), and overwrites the held record.
+    const [co] = await c.db.select().from(companies);
+    const [second] = await c.db
+      .insert(decisions)
+      .values({ companyId: co!.id, kind: "question", tier: "owner", question: "newer", options: ["Deploy"], recommendedOption: "Deploy", status: "answered", answeredAt: new Date("2026-11-10T17:03:00Z"), context: { type: "self_deploy", target: "server", commit: D, changes: [] } as never })
+      .returning();
+    await c.selfDeploy.send({ target: "server", commit: D }, second!.id);
+    expect((await c.selfDeploy.overview()).heldDeploy).toMatchObject({ id: second!.id, commit: D });
+    const [row] = await c.db.select().from(decisions).where(eq(decisions.id, first!.id));
+    expect((row!.context as { result?: unknown }).result).toMatchObject({ result: "replaced", by: second!.id });
+    const rows = (await c.req("GET", "/api/self-deploy/history?limit=10")).json() as { id: string; result: string | null }[];
+    expect(rows.find((r) => r.id === first!.id)!.result).toBe("replaced");
+    expect(rows.find((r) => r.id === second!.id)!.result).toBeNull(); // the held id is the live record naming it
+  });
 });
 
 describe("the combined button: deploy, then update runners after the trial (BOS-1086)", () => {
@@ -1954,5 +3681,62 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await hostTicks(c, "2026-11-10T17:40:00Z");
     await c.selfDeploy.sync();
     await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+  });
+});
+
+// BOS-2901: a hand update whose first commits need no hands gets a phone Deploy card for those, and a hand card for the rest.
+describe("phone card before a hand card (BOS-2901)", () => {
+  const D = "d".repeat(40);
+  const E = "e".repeat(40);
+  it("raises a phone card for phoneTip with the urgent heading, and a hand card after it, side by side", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [fix] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Sweep fix", number: 2871, fixesLive: "the sweep stops" }).returning();
+    const [later] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Compose change", number: 2803 }).returning();
+    // Newest first: the tip C (a hand change), then phoneTip B (the fix), then an older safe commit D.
+    const commits = [{ sha: C, subject: `Merge "Compose change" (${later!.id})` }, { sha: B, subject: `Merge "Sweep fix" (${fix!.id})` }, { sha: D, subject: "Tidy" }];
+    await c.available({ tip: C, commits, paths: ["docker-compose.images.yml", "apps/server/src/x.ts"], infraPaths: ["docker-compose.images.yml"], phoneTip: B, phonePaths: ["apps/server/src/x.ts"], phoneRunnerChanged: false });
+    await c.selfDeploy.sync();
+    const cards = await c.open();
+    expect(cards).toHaveLength(2);
+    const phone = cards.find((d) => (d.context as { commit: string }).commit === B)!;
+    const hand = cards.find((d) => (d.context as { commit: string }).commit === C)!;
+    const pc = phone.context as { infra?: boolean; urgent?: { heading: string }; update: { total: number; files: number; changes: Array<{ ref: string }> } };
+    expect(pc.infra).toBeUndefined();
+    expect(phone.options).toContain("Deploy");
+    expect(pc.urgent?.heading).toContain("BOS-2871");
+    expect(pc.update.total).toBe(2);
+    expect(pc.update.files).toBe(1);
+    expect(pc.update.changes.map((x) => x.ref)).toEqual(["BOS-2871"]);
+    const hc = hand.context as { infra?: boolean; afterPhone?: string; urgent?: unknown; update: { total: number } };
+    expect(hc.infra).toBe(true);
+    expect(hc.afterPhone).toBe(B);
+    expect(hc.urgent).toBeUndefined();
+    expect(hc.update.total).toBe(1);
+    expect(hand.question).toContain("after the phone update");
+    // A second pass changes nothing: both stay open.
+    await c.selfDeploy.sync();
+    expect((await c.open()).map((d) => d.id).sort()).toEqual([phone.id, hand.id].sort());
+    // Main moves on by another hand change: the phone card stays, the hand card is replaced by one for the new tip.
+    await c.available({ tip: E, commits: [{ sha: E, subject: "More compose" }, ...commits], paths: ["docker-compose.images.yml", "apps/server/src/x.ts"], infraPaths: ["docker-compose.images.yml"], phoneTip: B, phonePaths: ["apps/server/src/x.ts"] });
+    await c.selfDeploy.sync();
+    const after = await c.open();
+    expect(after.map((d) => (d.context as { commit: string }).commit).sort()).toEqual([B, E].sort());
+    expect(after.find((d) => (d.context as { commit: string }).commit === B)!.id).toBe(phone.id);
+  });
+
+  it("raises the one card as before without phoneTip, and ignores a phoneTip that is not listed, is the tip or is live", async () => {
+    const c = (ctx = await setup());
+    const base = { tip: C, commits: [{ sha: C, subject: "Compose" }, { sha: B, subject: "Safe" }], paths: ["docker-compose.images.yml"], infraPaths: ["docker-compose.images.yml"] };
+    for (const phoneTip of [undefined, D, C, A]) {
+      await c.available({ ...base, ...(phoneTip ? { phoneTip, phonePaths: [] } : {}) });
+      await c.selfDeploy.sync();
+      const cards = await c.open();
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.context).toMatchObject({ commit: C });
+      expect((cards[0]!.context as { afterPhone?: string }).afterPhone).toBeUndefined();
+    }
   });
 });

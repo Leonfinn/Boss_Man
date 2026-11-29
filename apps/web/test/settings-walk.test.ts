@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_WATCHDOG } from "@boss-man/shared";
+import { urlStub } from "./stub-fetch";
 
 const DIST = path.join(path.resolve(fileURLToPath(new URL("..", import.meta.url))), "dist");
 const built = existsSync(path.join(DIST, "index.html"));
@@ -17,39 +18,81 @@ const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, t
 
 const fundingSource = { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic", monthlyGrantMicros: null, cycleAnchor: null };
 
-function answer(p: string): unknown {
-  if (p === "/api/setup") return { needsSetup: false };
-  if (p === "/api/me") return { username: "owner" };
-  if (p === "/api/setup-progress") return { dismissed: true };
-  if (p === "/api/companies") return [company];
-  if (p === "/api/notifications") return { items: [], unread: 0 };
-  if (p === "/api/notifications/unseen") return { count: 0 };
-  if (p === "/api/funding-sources") return [fundingSource];
-  if (p === "/api/funding-sources/f1/status") return { source: fundingSource, credit: null, quota: [{ window: "five_hour", utilization: 0.42, resetsAt: null, status: null }], windowsSeen: ["five_hour"], forecasts: {}, daily: [], totalSpentMicros: 0, coverage: "all" };
-  if (p === "/api/budgets") return [{ policy: { id: "b1", scopeKind: "instance", scopeId: "x", windowKind: "calendar_month", limitMicros: 5_000_000, onLimit: "pause" }, status: { usedMicros: 1_000_000, limitMicros: 5_000_000, fractionUsed: 0.2, state: "ok" } }];
-  if (["/api/runs", "/api/decisions", "/api/decisions/advised", "/api/decisions/with-team", "/api/decisions/closed-notices", "/api/devices"].includes(p)) return [];
-  if (p === "/api/health") return { role: "leader", version: "1.2.0", commit: "aaaaaaaaaaaa", colour: null, startedAt: now() };
-  if (p === "/api/bluegreen") return { enabled: false };
-  if (p === "/api/kill-switch") return { paused: false };
-  if (p === "/api/maintenance") return { on: false, last: null };
-  if (p === "/api/runner-report") return { live: [], update: null };
-  if (p === "/api/self-deploy") return { enabled: true, status: null, available: null };
-  if (p === "/api/run-limits") return { instance: 8, company: 4, background: 2, defaults: { instance: 8, company: 4, background: 2 } };
-  if (p === "/api/settings/check-queue") return { mode: "legacy", slots: 1, maxSlots: 4, defaultSlots: 1, runnersTooOld: [] };
-  if (p === "/api/private-details") return { total: 0, counts: {} };
-  if (p === "/api/netguard-allow") return { report: null };
-  if (p === "/api/host-facts") return { hostName: "host", reportedAt: now(), ownerFacts: [], facts: {} };
-  if (p === "/api/companies/c1/projects") return [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false }];
-  if (p === "/api/policy-rules") return { company: [], global: [], defaults: [], shadowedIds: [] };
-  if (p === "/api/companies/c1/watchdog") return { settings: DEFAULT_WATCHDOG, scrumMaster: null, lastSweepAt: null, trippedAt: null, trippedReason: null, openFlags: 0 };
-  if (p.startsWith("/api/projects/")) return { monthMicros: 0, totalMicros: 0, ticketCostCapMicros: null, monthlyCapMicros: null, monthStart: now(), topTickets: [] };
-  if (p === "/api/companies/c1/review-policy") {
-    const lvl = { planApprover: "ceo", reviewer: "ceo", ownerSignoff: false };
-    return { trivial: lvl, low: lvl, medium: lvl, high: { ...lvl, ownerSignoff: true }, critical: { ...lvl, ownerSignoff: true } };
-  }
-  // Anything else: an empty list, which survives both `.find(...)` and `.field` reads where `{}` would not.
-  return [];
-}
+const lvl = { planApprover: "ceo", reviewer: "ceo", ownerSignoff: false };
+const opinionWindow = { answered: 0, allowed: 0, denied: 0, fellBack: 0, pending: 0, reasons: [], bothVerdicts: 0, agreed: 0, agreement: null, perDay: [] };
+const unset = { set: false, hint: null, secretName: null };
+// Every request the walked pages make, by path (BOS-2451). There is no "anything else" answer: a page that gains a
+// request fails here with "no stub for GET /api/…" instead of reading a wrong shape and erroring only on GitHub.
+const api = urlStub({
+  "/api/setup": { needsSetup: false },
+  "/api/me": { username: "owner" },
+  // The per-login preferences read at sign-in (BOS-2689).
+  "/api/preferences": { singleLetterKeys: true, pinnedPages: [], keyboardTipSeen: true },
+  "/api/setup-progress": { dismissed: true },
+  "/api/companies/c1/setup-checklist": [],
+  "/api/companies": [company],
+  "/api/notifications": { items: [], unread: 0 },
+  "/api/notifications/unseen": { count: 0 },
+  "/api/funding-sources": [fundingSource],
+  "/api/funding-sources/f1/status": { source: fundingSource, credit: null, quota: [{ window: "five_hour", utilization: 0.42, resetsAt: null, status: null }], windowsSeen: ["five_hour"], forecasts: {}, daily: [], totalSpentMicros: 0, coverage: "all" },
+  "/api/budgets": [{ policy: { id: "b1", scopeKind: "instance", scopeId: "x", windowKind: "calendar_month", limitMicros: 5_000_000, onLimit: "pause" }, status: { usedMicros: 1_000_000, limitMicros: 5_000_000, fractionUsed: 0.2, state: "ok" } }],
+  "/api/runs": [],
+  "/api/decisions": [],
+  "/api/decisions/advised": [],
+  "/api/decisions/with-team": [],
+  "/api/decisions/closed-notices": [],
+  "/api/devices": [],
+  "/api/health": () => ({ role: "leader", version: "1.2.0", commit: "aaaaaaaaaaaa", colour: null, startedAt: now() }),
+  "/api/bluegreen": { enabled: false },
+  "/api/kill-switch": { paused: false },
+  "/api/maintenance": { on: false, last: null },
+  "/api/maintenance/history": { holds: [] },
+  "/api/runner-report": { live: [], update: null },
+  "/api/release-watch": { active: false },
+  "/api/self-deploy": { enabled: true, status: null, available: null },
+  "/api/run-limits": { instance: 8, company: 4, background: 2, defaults: { instance: 8, company: 4, background: 2 } },
+  "/api/settings/check-queue": { mode: "legacy", slots: 1, maxSlots: 4, defaultSlots: 1, runnersTooOld: [] },
+  "/api/private-details": { total: 0, counts: {} },
+  // The Network guard section only shows once a runner has reported (the panel hides itself with no report), so the walk gives it one.
+  "/api/netguard-allow": () => ({ report: { mode: "on", entries: [], lineCanGo: false, automatic: [], env: { lines: [], reportedAt: now(), envFound: true }, warnings: [] } }),
+  "/api/host-facts": () => ({ hostName: "host", reportedAt: now(), ownerFacts: [], facts: {} }),
+  "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false }],
+  "/api/policy-rules": { company: [], global: [], defaults: [], shadowedIds: [] },
+  "/api/companies/c1/watchdog": { settings: DEFAULT_WATCHDOG, scrumMaster: null, lastSweepAt: null, trippedAt: null, trippedReason: null, openFlags: 0 },
+  "/api/projects/*": () => ({ monthMicros: 0, totalMicros: 0, ticketCostCapMicros: null, monthlyCapMicros: null, monthStart: now(), topTickets: [] }),
+  "/api/companies/c1/review-policy": { trivial: lvl, low: lvl, medium: lvl, high: { ...lvl, ownerSignoff: true }, critical: { ...lvl, ownerSignoff: true } },
+  // The app shell's own polls, on every page.
+  "/api/feedback/unprocessed": {},
+  "/api/companies/c1/merge-queue": { waitingCount: 0, lineCount: 0, stuckCount: 0 },
+  "/api/decisions/tally": { open: 0, waiting: 0 },
+  // Team.
+  "/api/companies/c1/standing-rules": { text: "", by: null, at: null, max: 4000 },
+  "/api/companies/c1/chapters": [],
+  "/api/companies/c1/agent-approvals": { approvals: "hires" },
+  "/api/companies/c1/retro-settings": { agentId: null, runner: null, last: null, doneSince: 0, history: [] },
+  // Permissions.
+  "/api/policy-rules/usage": { rules: {} },
+  "/api/policy-rules/most-asked": { cards: [] },
+  "/api/companies/c1/second-opinion": { enabled: false, baseUrl: "", model: "", secretId: null },
+  "/api/companies/c1/second-opinion/stats": { last24h: opinionWindow, last7d: opinionWindow, last30d: opinionWindow },
+  "/api/companies/c1/runner": { registered: false },
+  // Funding, Tools, Updates, Limits, Email, This host, Server.
+  "/api/secrets": [],
+  "/api/companies/c1/mcp-servers": [],
+  "/api/companies/c1/deploy-targets": [],
+  "/api/companies/c1/penpot": { configured: false, url: null, urlHint: null, guardAddress: null, guardTrustsPrivate: false, token: unset, email: unset, password: unset, agentIds: [], exportAgentIds: [] },
+  "/api/self-deploy/wait": { on: false },
+  "/api/self-deploy/history": [],
+  "/api/wip-limits": { agent: null, company: null, defaultAgent: 2 },
+  "/api/settings/check-workers/stats": [],
+  "/api/settings/check-workers/line": { days: [], kinds: [], busiestHours: [], waitingNow: 0, oldestWaitSeconds: null, timeZone: "UTC" },
+  "/api/settings/wait-for-ci": { on: false },
+  "/api/settings/merge-carry": { on: false, turnMinutes: 30 },
+  "/api/settings/main-ci": { on: false, projects: [] },
+  "/api/settings/email": { settings: null, configured: false },
+  "/api/daily-backup": { lastAt: null, failed: null, stale: false },
+  "/api/data-health": { disk: null, database: { bytes: null, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [] },
+});
 
 let server: Server | undefined;
 let base = "";
@@ -58,8 +101,9 @@ beforeAll(async () => {
   server = createServer((req, res) => {
     const p = new URL(req.url ?? "/", "http://x").pathname;
     if (p.startsWith("/api/")) {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(answer(p)));
+      const a = api.answer(req.url ?? "/", { method: req.method });
+      res.writeHead(a.found ? 200 : 404, { "content-type": "application/json" });
+      res.end(JSON.stringify(a.found ? a.body : { error: `no stub for ${req.method} ${p}` }));
       return;
     }
     const file = path.join(DIST, p === "/" ? "index.html" : p);
@@ -151,7 +195,13 @@ const MAP: Record<string, string[]> = {
   team: ["Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "Workflow retros", "Ticket references"],
   watchdog: ["Watchdog"],
   permissions: ["Advice on permission cards", "Second opinion from a model (optional)", "Agent fence"],
-  system: ["Stop all work", "Runner update", "Runner", "Workspace disk", "Agents at once", "Tickets in progress", "Checks", "Server", "This host", "Your devices"],
+  // "Server and runner" is six pages (BOS-1492); each of its old panels is on the page the BOS-1491 table gives it.
+  updates: ["Updates", "Stop all work"],
+  limits: ["Agents at once", "Tickets in progress", "Checks"],
+  runner: ["Runner", "Workspace disk"],
+  email: ["Outgoing email"],
+  server: ["Server", "This host", "Network guard"],
+  devices: ["Your devices", "Private details to block"],
   transfer: ["Import a company"],
 };
 const SIZES = [
@@ -161,11 +211,13 @@ const SIZES = [
 ];
 
 describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page", () => {
-  it("shows each mapped section, with no page error, at desktop, foldable and phone sizes", async () => {
+  // One test per size (BOS-1708): the three sizes walked in one test shared a single 90 s budget, which GitHub's
+  // slower runners overran; each size now has its own, and the walk waits for each page's events, not a sleep.
+  for (const vp of SIZES) it(`shows each mapped section, with no page error, at ${vp.name}`, async () => {
     const browser = await launch();
     if (!browser) return;
     try {
-      for (const vp of SIZES) {
+      {
         const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height }, hasTouch: vp.touch });
         const errors: string[] = [];
         const wide: string[] = [];
@@ -175,7 +227,22 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
           await page.waitForSelector(".set-page h2", { timeout: 8000 }).catch(async (e: any) => {
             throw new Error(`${vp.name}: ${id} shows no section: ${String(e).slice(0, 80)}; page says ${JSON.stringify((await page.locator("body").innerText()).slice(-300))}`);
           });
-          await new Promise((r) => setTimeout(r, 500));
+          // Wait for the mapped headings to show (a section that loads its own answer draws them late), with a
+          // deadline; a miss falls through to the assertion below, which names what was found.
+          await page
+            .waitForFunction(
+              (hs: string[]) => {
+                const texts = [...document.querySelectorAll(".set-page h2, .set-page h3")].map((e) => (e.textContent ?? "").trim());
+                return hs.every((h) => texts.some((f) => f === h || f.startsWith(h)));
+              },
+              headings,
+              { timeout: 10_000, polling: 100 },
+            )
+            .catch(() => undefined);
+          if (id === "funding") {
+            await page.waitForSelector(".set-page .source-card", { timeout: 10_000 }).catch(() => undefined);
+            await page.waitForSelector(".set-page table", { timeout: 10_000 }).catch(() => undefined);
+          }
           const found = (await page.locator(".set-page h2, .set-page h3").allInnerTexts()).map((t: string) => t.trim());
           for (const h of headings) {
             expect(found.some((f: string) => f === h || f.startsWith(h)), `${vp.name}: "${h}" on ${id}; found ${JSON.stringify(found)}; errors ${JSON.stringify(errors)}; body ${JSON.stringify((await page.locator("main, body").first().innerText()).split("TypeError")[1]?.slice(0, 200))}`).toBe(true);
@@ -189,6 +256,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
           // No page sideways-scrolls (a phone with a wide table would).
           const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
           if (over > 1) wide.push(`${vp.name}/${id} +${over}px`);
+          expect(api.takeMisses(), `${vp.name}/${id}: requests with no stub`).toEqual([]);
         }
         expect(wide, "pages that scroll sideways").toEqual([]);
         expect(JSON.stringify(errors), `${vp.name} page errors`).toBe("[]");
@@ -200,18 +268,46 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
   }, 90_000);
 
   // BOS-1063: a plain "#id" link replaced the route and sent the owner to the dashboard.
-  it("every 'On this page' link keeps the route and brings its own section into view", async () => {
+  // One test per size (BOS-1708), for the same reason as the walk above.
+  for (const vp of SIZES) it(`every 'On this page' link keeps the route and brings its own section into view at ${vp.name}`, async () => {
     const browser = await launch();
     if (!browser) return;
     try {
-      for (const vp of SIZES) {
+      {
         const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height }, hasTouch: vp.touch });
-        for (const id of ["team", "permissions", "system"]) {
+        for (const id of ["team", "permissions"]) {
+          // A hash change keeps the old page's links on screen for a moment, which the wait below would take for
+          // the new page's; a blank page in between gives each id a clean start.
+          await page.goto("about:blank");
           await page.goto(`${base}/#/settings/c1/${id}`);
-          await page.waitForSelector(".set-jump a", { timeout: 8000 });
-          await new Promise((r) => setTimeout(r, 500));
-          const hrefs: string[] = await page.locator(".set-jump a").evaluateAll((as: any[]) => as.map((a) => a.getAttribute("href").slice(1)));
-          expect(hrefs.length, `${vp.name}/${id} has jump links`).toBeGreaterThan(3);
+          // The links can draw, vanish and draw again while the section loads its answer, so "more than 3 links"
+          // must hold for a moment before they are read (the old 500 ms sleep stood in for this hold). The wait
+          // also returns the links it saw holding, rather than reading them again after it: a separate read is a
+          // later round-trip, and a section reloading its answer in between could empty the list and be read as 0.
+          const held = await page
+            .waitForFunction(
+              () => {
+                const w = window as any;
+                const links = Array.from(document.querySelectorAll(".set-jump a")).map((a) => (a.getAttribute("href") || "").slice(1));
+                if (links.length <= 3) {
+                  w.__jumpSince = 0;
+                  return false;
+                }
+                w.__jumpSince = w.__jumpSince || Date.now();
+                return Date.now() - w.__jumpSince >= 400 ? links : false;
+              },
+              undefined,
+              { timeout: 10_000, polling: 100 },
+            )
+            .catch(() => undefined);
+          const hrefs: string[] = held ? ((await held.jsonValue()) as string[]) : [];
+          // If the hold never held, say what the page actually showed (its jump links and headings), so the next
+          // bounce tells whether the page was still drawing or the section ids were missing.
+          const seen =
+            hrefs.length > 3
+              ? ""
+              : `; saw links ${JSON.stringify(await page.locator(".set-jump a").evaluateAll((as: any[]) => as.map((a) => a.getAttribute("href"))))}, headings ${JSON.stringify(await page.locator(".set-page h2, .set-page h3").allInnerTexts())}`;
+          expect(hrefs.length, `${vp.name}/${id} has jump links${seen}`).toBeGreaterThan(3);
           for (const target of hrefs) {
             // Bring the section into view and confirm it settles there (BOS-1319/BOS-1336). A single click + "is it
             // in view once" is not enough: the page can still be growing (a section above shows "Loading…" until
@@ -244,10 +340,6 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
             }
             expect(await page.evaluate(() => location.hash), `${vp.name}/${id}: route after ${target}`).toBe(`#/settings/c1/${id}`);
             expect(inView, `${vp.name}/${id}: section ${target}`).toBe("ok");
-            // Proof pictures on request: BOSSMAN_SHOT_DIR=<folder> saves the page after the Checks jump.
-            if (process.env.BOSSMAN_SHOT_DIR && id === "system" && target === "check-queue-h") {
-              await page.screenshot({ path: path.join(process.env.BOSSMAN_SHOT_DIR, `after-checks-${vp.name}.png`) });
-            }
           }
         }
         await page.close();
@@ -279,6 +371,8 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
       ["settings/c1/workflow", "settings/c1/reviews"],
       ["rules/c1", "settings/c1/permissions"],
       ["settings/c1/gone", "settings"],
+      // BOS-1492: the one-page "Server and runner" opens Updates, the first of its six pages.
+      ["settings/c1/system", "settings/c1/updates"],
     ]);
   }, 60_000);
 

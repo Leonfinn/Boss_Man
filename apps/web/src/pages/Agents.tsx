@@ -1,20 +1,28 @@
 // Agents (R62): who works for the company, what each is doing and has used this month, and
 // hiring from role templates. Every change is kept with what it was before, and can be undone.
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { AddToShortcuts } from "../pinned-pages";
+import { NoCompany } from "../components/NoCompany";
 import { Star } from "lucide-react";
-import { describeRoles, HARNESSES, isInfiniteModel, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
+import { DAY_NAMES, describeRoles, HARNESSES, isInfiniteModel, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
 import { api, usd, type Company, type FundingSource, type ReviewPolicy } from "../api";
 import { Avatar } from "../components/Avatar";
+import { Loader } from "../components/Loader";
+import { LoadError } from "../components/LoadError";
 import { RowMenu } from "../components/RowMenu";
 import { SaveButton, useSaveState } from "../components/SaveButton";
-import { usePoll } from "../hooks";
+import { hashQuery, usePoll } from "../hooks";
 import { when } from "./Runs";
+import { span } from "./Workflow";
+import { buildCsv, download } from "../csv";
 import { clearDraft, saveDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { MoreAbout } from "../components/MoreAbout";
+import { GuideLink } from "../guide-links";
 
-type Template = { id: string; title: string; role: "manager" | "worker"; modelTier: string; summary: string; instructions: string };
-type AgentRow = {
+type AgentRecord = { days: number; finished: number; runs: number; failedRuns: number; passedFirstTime: number; sendBacks: number; medianMergeMs: number | null; costPerFinishedMicros: number | null; recent: Array<{ id: string; ref: string | null; title: string; size: number | null; finishedAt: string; sendBacks: number; costMicros: number }> };
+type Template = { id: string; title: string; role: "manager" | "worker"; modelTier: string; summary: string; /** BOS-2824: "code" or "any", which group of roles the Hire form shows it in. */ worksOn?: "any" | "code"; instructions: string };
+export type AgentRow = {
   id: string;
   name: string;
   role: "ceo" | "manager" | "worker";
@@ -29,15 +37,21 @@ type AgentRow = {
   fundingKind: string | null;
   paused: boolean;
   starred: boolean;
+  /** BOS-2200: working hours (null: always available), and while outside them, when they open. */
+  workingHours?: { days: number[]; start: string; end: string; timeZone: string } | null;
+  offUntil?: { at: string; label: string } | null;
   duty: string | null;
   avatarAt?: string | null;
   retiredAt: string | null;
   status: "working" | "idle" | "paused" | "retired";
   current: { ticketId: string; title: string | null } | null;
   openTickets: number;
-  /** Tickets in progress, and the owner's limit per agent (null: no limit), for "3 / 2" (BOS-1029). */
+  /** Tickets in progress, and the owner's limit per agent (null: no limit), for "3 of 2 tickets in progress" (BOS-1029). */
   wipCount?: number;
   wipLimit?: number | null;
+  /** BOS-1909: tickets of this agent's that count toward no limit: being checked, and next up in Ready. Missing from an older server. */
+  beingChecked?: number;
+  nextUp?: number;
   pa: { posted: number; escalated: number; wrong: number } | null;
   month: { costMicros: number; runs: number; tokens: number };
 };
@@ -183,23 +197,160 @@ function ThinkingField({ id, value, onChange }: { id: string; value: string; onC
   );
 }
 
-export function StarButton({ agent, onToggle, where = "Chat" }: { agent: { name: string; starred: boolean }; onToggle: () => void; where?: string }) {
+export function StarButton({ agent, onToggle, where = "Chat", disabled }: { agent: { name: string; starred: boolean }; onToggle: () => void; where?: string; disabled?: boolean }) {
   return (
-    <button type="button" className="btn star" aria-pressed={agent.starred} aria-label={`Star ${agent.name}`} title={agent.starred ? `Starred: shown under ${where}` : `Star to show under ${where}`} onClick={onToggle}>
+    <button type="button" className="btn star" disabled={disabled} aria-pressed={agent.starred} aria-label={`Star ${agent.name}`} title={agent.starred ? `Starred: shown under ${where}` : `Star to show under ${where}`} onClick={onToggle}>
       <Star size={16} aria-hidden="true" fill={agent.starred ? "currentColor" : "none"} />
     </button>
   );
 }
 
 const STATUS: Record<AgentRow["status"], [string, string]> = { working: ["Working", "green"], idle: ["Idle", ""], paused: ["Paused", "amber"], retired: ["Retired", ""] };
-const FIELD: Record<string, string> = { hired: "Hired", retired: "Retired", rehired: "Rehired", name: "Name", title: "Job title", instructions: "Instructions", model: "Model", thinking: "Thinking", funding: "Paid from", kind: "Agent kind", paused: "Paused" };
+const FIELD: Record<string, string> = { hired: "Hired", retired: "Retired", rehired: "Rehired", name: "Name", title: "Job title", instructions: "Instructions", model: "Model", thinking: "Thinking", funding: "Paid from", kind: "Agent kind", paused: "Paused", working_hours: "Working hours" };
 const compact = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 const jobOf = (a: Pick<AgentRow, "role" | "title" | "duty">) => (a.role === "ceo" ? "CEO" : (a.title ?? (a.duty === "wiki" ? "Wiki Maintainer" : a.role === "manager" ? "Manager" : "Agent")));
 /** Boolean fields read as plain words, e.g. paused true -> "Paused", false -> "Unpaused", not "yes -> no". */
 const FLIP: Record<string, [string, string]> = { paused: ["Paused", "Unpaused"], starred: ["Starred", "Unstarred"] };
 export const flipWord = (field: string, after: unknown) => (typeof after === "boolean" && FLIP[field] ? FLIP[field]![after ? 0 : 1] : null);
+export type Hours = { days: number[]; start: string; end: string; timeZone: string };
+const isHours = (v: unknown): v is Hours => !!v && typeof v === "object" && Array.isArray((v as Hours).days) && typeof (v as Hours).start === "string";
+export const hoursText = (h: Hours) => `${h.days.map((d) => DAY_NAMES[d]).join(", ")}, ${h.start} to ${h.end} (${h.timeZone})`;
 const show = (v: unknown, sources: FundingSource[]) =>
-  v === null || v === undefined || v === "" ? "none" : typeof v === "boolean" ? (v ? "yes" : "no") : typeof v === "string" ? (sources.find((s) => s.id === v)?.name ?? v) : JSON.stringify(v);
+  isHours(v) ? hoursText(v) : v === null || v === undefined || v === "" ? "none" : typeof v === "boolean" ? (v ? "yes" : "no") : typeof v === "string" ? (sources.find((s) => s.id === v)?.name ?? v) : JSON.stringify(v);
+
+/** "N runs · M failed (P%)" for the record line (BOS-2465). "M failed" links to the Runs page's failed filter. */
+export function RecordRuns({ runs, failedRuns }: { runs: number; failedRuns: number }) {
+  const pct = runs > 0 ? Math.round((failedRuns / runs) * 100) : 0;
+  return (
+    <span data-testid="record-runs">
+      {runs} {runs === 1 ? "run" : "runs"} ·{" "}
+      {failedRuns > 0 ? <a href="#/runs?result=failed">{failedRuns} failed</a> : "0 failed"} ({pct}%)
+    </span>
+  );
+}
+
+export type TeamRecordRow = { agentId: string; name: string; finished: number; runs: number; failedRuns: number; passedFirstTime: number; sendBacks: number; medianMergeMs: number | null; costPerFinishedMicros: number | null };
+export const TEAM_SORTS = [
+  { id: "name", label: "Agent" },
+  { id: "finished", label: "Finished" },
+  { id: "runs", label: "Runs" },
+  { id: "failedShare", label: "Failed" },
+  { id: "passedFirstTime", label: "Passed first time" },
+  { id: "sendBacks", label: "Send-backs" },
+  { id: "medianMergeMs", label: "Median to merge" },
+  { id: "costPerFinished", label: "Cost per finished ticket" },
+] as const;
+export type TeamSort = (typeof TEAM_SORTS)[number]["id"];
+
+/** `?recordSort=failedShare&recordDir=asc`; no sort in the link is the server's name order. Numbers start highest first, names A to Z. */
+export function readTeamSort(q: URLSearchParams): { sort: TeamSort; asc: boolean } {
+  const sort = TEAM_SORTS.find((s) => s.id === q.get("recordSort"))?.id ?? "name";
+  const dir = q.get("recordDir");
+  return { sort, asc: dir === "asc" || (sort === "name" && dir !== "desc") };
+}
+
+const teamKey = (r: TeamRecordRow, sort: TeamSort): number | string | null => {
+  if (sort === "name") return r.name.toLowerCase();
+  if (sort === "failedShare") return r.runs > 0 ? r.failedRuns / r.runs : null;
+  if (sort === "costPerFinished") return r.costPerFinishedMicros;
+  return r[sort];
+};
+
+/** An agent with no figure for the column (no runs, no merge, no cost) goes last whichever way it is sorted. */
+export function sortTeamRecords(list: TeamRecordRow[], sort: TeamSort, asc: boolean): TeamRecordRow[] {
+  return [...list].sort((a, b) => {
+    const x = teamKey(a, sort);
+    const y = teamKey(b, sort);
+    if (x === null || y === null) return x === y ? 0 : x === null ? 1 : -1;
+    const c = typeof x === "string" ? x.localeCompare(y as string) : x - (y as number);
+    return asc ? c : -c;
+  });
+}
+
+function TeamRecord({ companyId }: { companyId: string }) {
+  const initial = readTeamSort(hashQuery());
+  const [opened, setOpened] = useState(hashQuery().has("recordSort"));
+  const [view, setView] = useState(initial);
+  const data = usePoll((signal) => (opened ? api<{ agents: TeamRecordRow[] }>(`/api/companies/${companyId}/agent-records`, { signal }) : Promise.resolve(null)), 120_000, `team-record-${companyId}-${opened}`);
+  const choose = (s: TeamSort) => {
+    const next = s === view.sort ? { sort: s, asc: !view.asc } : { sort: s, asc: s === "name" };
+    setView(next);
+    // In the link without a history entry or a re-route, as Projects does, so a reload or a shared link keeps the order.
+    const q = hashQuery();
+    q.set("recordSort", next.sort);
+    q.set("recordDir", next.asc ? "asc" : "desc");
+    const base = window.location.hash.split("?")[0] || "#/agents";
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${base}?${q.toString()}`);
+  };
+  const rows = data.data ? sortTeamRecords(data.data.agents, view.sort, view.asc) : [];
+  return (
+    <details open={opened || undefined} onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && setOpened(true)}>
+      <summary className="section-label">Team record, last 30 days</summary>
+      {!opened ? null : data.data ? (
+        rows.length === 0 ? (
+          <p className="muted">No agents yet.</p>
+        ) : (
+          <div className="table-wrap">
+            <table data-testid="team-record">
+              <thead>
+                <tr>
+                  {TEAM_SORTS.map((s) => (
+                    <th key={s.id} aria-sort={view.sort === s.id ? (view.asc ? "ascending" : "descending") : "none"}>
+                      <button type="button" className="linkish" onClick={() => choose(s.id)}>
+                        {s.label}
+                        {view.sort === s.id ? (view.asc ? " ▲" : " ▼") : ""}
+                      </button>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.agentId}>
+                    <td>
+                      <a href={`#/agents/${r.agentId}`}>{r.name}</a>
+                    </td>
+                    <td>{r.finished}</td>
+                    <td>{r.runs}</td>
+                    <td>{r.failedRuns > 0 ? <a href="#/runs?result=failed">{r.failedRuns} failed</a> : "0 failed"} ({r.runs > 0 ? Math.round((r.failedRuns / r.runs) * 100) : 0}%)</td>
+                    <td>{r.passedFirstTime}</td>
+                    <td>{r.sendBacks}</td>
+                    <td>{span(r.medianMergeMs)}</td>
+                    <td>{r.costPerFinishedMicros === null ? "–" : usd(r.costPerFinishedMicros)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      ) : data.error ? (
+        <LoadError what="the team record" message={data.error.message} onRetry={data.reload} />
+      ) : (
+        <Loader label="Loading team record" size={16} />
+      )}
+    </details>
+  );
+}
+
+/** The listed agents as a spreadsheet: funding source by name only, working hours as days, times and zone. */
+export function agentsToCsv(rows: AgentRow[]): string {
+  return buildCsv(
+    ["name", "role", "job_title", "model", "thinking", "funding_source", "state", "working_days", "working_from", "working_to", "working_time_zone"],
+    rows.map((a) => [
+      a.name,
+      a.role,
+      jobOf(a),
+      a.model ?? "default",
+      a.thinking ?? "",
+      a.funding ?? "",
+      a.status,
+      a.workingHours ? a.workingHours.days.map((d) => DAY_NAMES[d] ?? d).join(" ") : "",
+      a.workingHours?.start ?? "",
+      a.workingHours?.end ?? "",
+      a.workingHours?.timeZone ?? "",
+    ]),
+  );
+}
 
 function Hire({ companyId, templates, sources, lists, refresh, onDone }: { companyId: string; templates: Template[]; sources: FundingSource[]; lists: ModelLists | null; refresh: () => Promise<string>; onDone: (name: string) => void }) {
   const [tpl, setTpl] = useState<Template | null>(null);
@@ -250,15 +401,31 @@ function Hire({ companyId, templates, sources, lists, refresh, onDone }: { compa
         <legend className="section-label" style={{ marginBottom: 8 }}>
           Start from
         </legend>
+        <p style={{ margin: "0 0 8px" }}>
+          <GuideLink slug="hiring-your-first-team">Which agents do you need? Hiring your first team</GuideLink>
+        </p>
+        {/* BOS-2824: most work is not software, so the roles that suit any work come first. */}
+        {([["any", "For any kind of work"], ["code", "For code"]] as const).map(([group, label]) => {
+          const inGroup = templates.filter((t) => (t.worksOn ?? "any") === group);
+          return inGroup.length ? (
+            <div key={group} style={{ marginBottom: 10 }}>
+              <p className="muted" style={{ fontSize: 13, fontWeight: 600, margin: "0 0 6px" }}>
+                {label}
+              </p>
+              <div className="template-grid">
+                {inGroup.map((t) => (
+                  <label key={t.id} className={`template${tpl?.id === t.id ? " on" : ""}`}>
+                    <input type="radio" name="template" className="sr-only" checked={tpl?.id === t.id} onChange={() => choose(t)} />
+                    <strong>{t.title}</strong>
+                    <span>{t.summary}</span>
+                    <small className="muted">Suggested model: {t.modelTier}</small>
+                  </label>
+                ))}
+              </div>
+            </div>
+          ) : null;
+        })}
         <div className="template-grid">
-          {templates.map((t) => (
-            <label key={t.id} className={`template${tpl?.id === t.id ? " on" : ""}`}>
-              <input type="radio" name="template" className="sr-only" checked={tpl?.id === t.id} onChange={() => choose(t)} />
-              <strong>{t.title}</strong>
-              <span>{t.summary}</span>
-              <small className="muted">Suggested model: {t.modelTier}</small>
-            </label>
-          ))}
           <label className={`template${tpl === null ? " on" : ""}`}>
             <input type="radio" name="template" className="sr-only" checked={tpl === null} onChange={() => choose(null)} />
             <strong>Blank</strong>
@@ -335,7 +502,7 @@ function Picture({ a, run }: { a: AgentRow; run: (fn: () => Promise<unknown>, do
         <input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" aria-label={`Picture for ${a.name}`} onChange={(e) => pick(e.target.files?.[0])} />
       </label>
       {a.avatarAt && (
-        <button type="button" className="btn small" onClick={() => void run(() => api(url, { method: "DELETE" }), "Back to the default picture.")}>
+        <button type="button" className="btn small" onClick={() => window.confirm(`Remove ${a.name}'s picture? You would have to upload it again to get it back.`) && void run(() => api(url, { method: "DELETE" }), "Back to the default picture.")}>
           Use the default
         </button>
       )}
@@ -344,14 +511,67 @@ function Picture({ a, run }: { a: AgentRow; run: (fn: () => Promise<unknown>, do
   );
 }
 
+type HoursForm = { on: boolean; days: number[]; start: string; end: string; timeZone: string };
+const browserZone = () => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+};
+const hoursForm = (h: Hours | null | undefined): HoursForm => (h ? { on: true, ...h } : { on: false, days: [1, 2, 3, 4, 5], start: "08:00", end: "18:00", timeZone: browserZone() });
+
+/** BOS-2200: off by default (always available); when on, days, a from-to time (it may cross midnight) and a time zone. */
+export function WorkingHoursField({ id, name, value, onChange }: { id: string; name: string; value: HoursForm; onChange: (v: HoursForm) => void }) {
+  return (
+    <fieldset className="field" style={{ border: 0, padding: 0, margin: 0 }}>
+      <legend className="label">Working hours</legend>
+      <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <input type="checkbox" checked={value.on} onChange={(e) => onChange({ ...value, on: e.target.checked })} />
+        Only start {name} on new work during set hours
+      </label>
+      {value.on && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+          <div role="group" aria-label="Days" style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            {DAY_NAMES.map((d, i) => (
+              <label key={d} style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                <input type="checkbox" checked={value.days.includes(i)} onChange={(e) => onChange({ ...value, days: e.target.checked ? [...value.days, i] : value.days.filter((x) => x !== i) })} />
+                {d}
+              </label>
+            ))}
+          </div>
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "end" }}>
+            <label htmlFor={`${id}-from`}>
+              From <input id={`${id}-from`} type="time" required value={value.start} onChange={(e) => onChange({ ...value, start: e.target.value })} />
+            </label>
+            <label htmlFor={`${id}-to`}>
+              To <input id={`${id}-to`} type="time" required value={value.end} onChange={(e) => onChange({ ...value, end: e.target.value })} />
+            </label>
+            <label htmlFor={`${id}-zone`}>
+              Time zone <input id={`${id}-zone`} required maxLength={80} value={value.timeZone} onChange={(e) => onChange({ ...value, timeZone: e.target.value })} />
+            </label>
+          </div>
+        </div>
+      )}
+      <small className="muted">
+        {value.on
+          ? `Outside these hours ${name} isn't started on new work; it starts by itself when they open. A run already going finishes, and urgent tickets and your replies still start it. Use a "to" earlier than "from" for a window past midnight (22:00 to 07:00); it belongs to the day it starts on.`
+          : `Off: ${name} is available at any time.`}
+      </small>
+    </fieldset>
+  );
+}
+
 function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: AgentRow; sources: FundingSource[]; lists: ModelLists | null; refresh: () => Promise<string>; onSaved: () => void; template?: { title: string; instructions: string }; policy?: { rules: ReviewPolicy; companyId: string } | null }) {
-  const [form, setForm] = useState({ name: a.name, title: a.title ?? "", instructions: a.instructions ?? "", model: a.model ?? "", thinking: a.thinking ?? "", fundingSourceId: a.fundingSourceId ?? "", agentKind: a.agentKind });
+  const [form, setForm] = useState({ name: a.name, title: a.title ?? "", instructions: a.instructions ?? "", model: a.model ?? "", thinking: a.thinking ?? "", fundingSourceId: a.fundingSourceId ?? "", agentKind: a.agentKind, hours: hoursForm(a.workingHours) });
   // The instructions box is kept in this browser as it is typed (DR-045); it goes once saved.
   const instructionsKey = `agent-instructions/${a.id}`;
   const history = usePoll((signal) => api<Change[]>(`/api/agents/${a.id}/history`, { signal }), 60_000, `history-${a.id}`);
+  const record = usePoll((signal) => api<AgentRecord>(`/api/agents/${a.id}/record`, { signal }), 60_000, `record-${a.id}`);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const sv = useSaveState(form);
   const [busy, setBusy] = useState(false);
+  const [undoing, setUndoing] = useState(false);
   const run = async (fn: () => Promise<unknown>, done: string) => {
     try {
       await fn();
@@ -366,7 +586,11 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   };
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, fundingSourceId: form.fundingSourceId || null, agentKind: form.agentKind };
+    const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, fundingSourceId: form.fundingSourceId || null, agentKind: form.agentKind, workingHours: form.hours.on ? { days: [...form.hours.days].sort(), start: form.hours.start, end: form.hours.end, timeZone: form.hours.timeZone.trim() } : null };
+    if (form.hours.on && !form.hours.days.length) {
+      setNote({ ok: false, text: "Choose at least one day for the working hours." });
+      return;
+    }
     setBusy(true);
     const ok = await run(() => api(`/api/agents/${a.id}`, { method: "PATCH", body }), "Saved.");
     setBusy(false);
@@ -421,6 +645,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
               </select>
             </div>
           </div>
+          <WorkingHoursField id={`hours-${a.id}`} name={a.name} value={form.hours} onChange={(hours) => setForm({ ...form, hours })} />
           <div className="field">
             <label htmlFor={`instructions-${a.id}`}>Instructions</label>
             <DraftTextarea draftKey={instructionsKey} id={`instructions-${a.id}`} rows={6} value={form.instructions} onChange={(text) => setForm({ ...form, instructions: text })} />
@@ -444,6 +669,55 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
           {note.text}
         </p>
       )}
+      <details>
+        <summary className="section-label">Record (last 30 days)</summary>
+        {record.data ? (
+          record.data.finished === 0 ? (
+            <>
+              <p className="muted">Nothing finished in the last 30 days</p>
+              <p>
+                <RecordRuns runs={record.data.runs ?? 0} failedRuns={record.data.failedRuns ?? 0} />
+              </p>
+            </>
+          ) : (
+            <>
+              <p>
+                {record.data.finished} finished · <RecordRuns runs={record.data.runs} failedRuns={record.data.failedRuns} /> · {record.data.passedFirstTime} passed review first time · {record.data.sendBacks} send-backs · median {span(record.data.medianMergeMs)} to merge · {usd(record.data.costPerFinishedMicros ?? 0)} per finished ticket
+              </p>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ticket</th>
+                    <th>Title</th>
+                    <th>Size</th>
+                    <th>Finished</th>
+                    <th>Send-backs</th>
+                    <th>Cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {record.data.recent.map((t) => (
+                    <tr key={t.id}>
+                      <td>
+                        <a href={`#/tickets/${t.id}`}>{t.ref ?? "a task"}</a>
+                      </td>
+                      <td>{t.title}</td>
+                      <td>{t.size ?? "–"}</td>
+                      <td>{when(t.finishedAt)}</td>
+                      <td>{t.sendBacks}</td>
+                      <td>{usd(t.costMicros)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          )
+        ) : record.error ? (
+          <LoadError what="the record" message={record.error.message} onRetry={record.reload} />
+        ) : (
+          <Loader label="Loading record" size={16} />
+        )}
+      </details>
       <h3 className="section-label">History</h3>
       {history.data?.length ? (
         <ol className="history">
@@ -455,7 +729,16 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
                   {c.undoneAt && <span className="tag" style={{ marginLeft: 6 }}>Undone</span>}
                 </span>
                 {!c.undoneAt && c.field !== "hired" && c.field !== "rehired" && (
-                  <button type="button" className="btn" style={{ minHeight: 32, padding: "4px 10px" }} onClick={() => void run(() => api(`/api/agent-changes/${c.id}/undo`, { method: "POST" }), c.field === "retired" ? "Rehired, with their tasks back." : "Undone.")}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ minHeight: 32, padding: "4px 10px" }}
+                    disabled={undoing}
+                    onClick={() => {
+                      setUndoing(true);
+                      void run(() => api(`/api/agent-changes/${c.id}/undo`, { method: "POST" }), c.field === "retired" ? "Rehired, with their tasks back." : "Undone.").finally(() => setUndoing(false));
+                    }}
+                  >
                     {c.field === "retired" ? "Rehire" : "Undo"}
                   </button>
                 )}
@@ -478,8 +761,12 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
             </li>
           ))}
         </ol>
-      ) : (
+      ) : history.data ? (
         <p className="muted">No changes yet.</p>
+      ) : history.error ? (
+        <LoadError what="the history" message={history.error.message} onRetry={history.reload} />
+      ) : (
+        <Loader label="Loading history" size={16} />
       )}
     </div>
   );
@@ -581,7 +868,15 @@ function CeoNotes({ agentId }: { agentId: string }) {
       return false;
     }
   };
-  if (!limits) return null;
+  // Before the first answer the section keeps its heading, with the loader or the error, so a
+  // missing load never reads as "no notes" (BOS-2279). A failed re-poll keeps the last list.
+  if (!limits)
+    return (
+      <div className="agent-notes">
+        <h3 className="section-label">CEO notes</h3>
+        {notes.error ? <LoadError what="the CEO notes" message={notes.error.message} onRetry={notes.reload} /> : <Loader label="Loading CEO notes" size={16} />}
+      </div>
+    );
   return (
     <details className="agent-notes">
       <summary className="section-label">
@@ -652,60 +947,29 @@ function CeoNotes({ agentId }: { agentId: string }) {
   );
 }
 
-/** What the CEO may change about the team without asking (R62). Hires and model setup always wait, so "nothing" (no longer offered) means the same as "hires". */
-const APPROVALS: Array<[string, string]> = [
-  ["hires", "Hires and model changes wait; instructions apply at once"],
-  ["hires_and_edits", "Hires, model and instruction changes wait"],
-];
 
-function CeoApprovals({ companyId }: { companyId: string }) {
-  const current = usePoll((signal) => api<{ approvals: string }>(`/api/companies/${companyId}/agent-approvals`, { signal }), 300_000, `approvals-${companyId}`);
-  // A company still on the retired "nothing" setting behaves like "hires" now.
-  const approval = current.data?.approvals === "hires_and_edits" ? "hires_and_edits" : "hires";
-  const [error, setError] = useState<string | null>(null);
-  const set = async (approvals: string) => {
-    try {
-      await api(`/api/companies/${companyId}/agent-approvals`, { method: "PUT", body: { approvals } });
-      current.reload();
-      setError(null);
-    } catch (err) {
-      setError((err as Error).message);
-    }
-  };
-  return (
-    <div className="field" style={{ maxWidth: 560 }}>
-      <label htmlFor="ceo-approvals">What waits for you from the CEO</label>
-      <select id="ceo-approvals" value={approval} onChange={(e) => void set(e.target.value)}>
-        {APPROVALS.map(([v, label]) => (
-          <option key={v} value={v}>
-            {label}
-          </option>
-        ))}
-      </select>
-      <MoreAbout lead="Choose whether the CEO's changes to an agent's instructions wait for you.">
-        <li>Hires and model changes always wait for you, whichever you choose. Each one is a card in Decisions showing four fields: harness, provider, model and paid from. You can approve, edit or reject it.</li>
-        <li>If instructions apply at once, you get a note each time the CEO changes them. You can see the change, or undo it, in Agents → the agent → History.</li>
-        <li>Any other change is not held for you either: you're told about it, and you can undo it from the agent's history.</li>
-      </MoreAbout>
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
-    </div>
-  );
-}
-
-export function Agents({ company, onChanged }: { company: Company | undefined; onChanged: () => void }) {
+export function Agents({ company, agentId, onChanged }: { company: Company | undefined; agentId?: string; onChanged: () => void }) {
   const list = usePoll((signal) => (company ? api<AgentRow[]>(`/api/companies/${company.id}/agents`, { signal }) : Promise.resolve([])), 15_000, `agents-${company?.id ?? "none"}`);
   const templates = usePoll((signal) => api<{ templates: Template[]; ceo?: Omit<Template, "role"> }>("/api/agent-templates", { signal }), 3_600_000, "agent-templates");
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, "sources");
   const models = usePoll((signal) => (company ? api<ModelLists>(`/api/companies/${company.id}/models`, { signal }) : Promise.resolve(null)), 300_000, `models-${company?.id ?? "none"}`);
   const reviewPolicy = usePoll((signal) => (company ? api<ReviewPolicy>(`/api/companies/${company.id}/review-policy`, { signal }) : Promise.resolve(null)), 60_000, `agent-reviews-${company?.id ?? "none"}`);
   const [hiring, setHiring] = useState(false);
-  const [open, setOpen] = useState<string | null>(null);
+  // #/agents/<id> (the search box, BOS-2347) opens that agent's panel. App remounts the page on every address
+  // change, so the first value is enough; the panel is scrolled into view once the list has drawn it.
+  const [open, setOpen] = useState<string | null>(agentId ?? null);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
-  if (!company) return <p>Create a company on the Kanban first.</p>;
+  const [refreshing, setRefreshing] = useState(false);
+  const [filter, setFilter] = useState("");
+  const shown = useRef(false);
+  useEffect(() => {
+    if (!agentId || shown.current || !list.data) return;
+    const panel = document.getElementById(`agent-panel-${agentId}`);
+    if (!panel) return;
+    shown.current = true;
+    panel.closest("li")?.scrollIntoView?.({ block: "start" });
+  }, [agentId, list.data]);
+  if (!company) return <NoCompany />;
   const refreshModels = async () => {
     const r = await api<{ probed: Record<string, { ok: boolean; error?: string }> }>(`/api/companies/${company!.id}/models/refresh`, { method: "POST" });
     models.reload();
@@ -726,7 +990,12 @@ export function Agents({ company, onChanged }: { company: Company | undefined; o
       setNote({ ok: false, text: (err as Error).message });
     }
   };
-  const rows = list.data ?? [];
+  const rows = (list.data ?? []).filter((a) => {
+    const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return true;
+    const hay = [a.name, a.role, a.title, jobOf(a), a.model].filter(Boolean).join(" ").toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
   const active = rows.filter((a) => !a.retiredAt);
   const retired = rows.filter((a) => a.retiredAt);
   const srcs = sources.data ?? [];
@@ -809,22 +1078,29 @@ export function Agents({ company, onChanged }: { company: Company | undefined; o
                 <>
                   {" · "}
                   <span title="Tickets in progress, against the limit per agent set in Settings" className={a.wipCount > a.wipLimit ? "over-limit" : undefined}>
-                    {a.wipCount} / {a.wipLimit} in progress{a.wipCount > a.wipLimit ? ", over the limit" : ""}
+                    Works on up to {a.wipLimit} task{a.wipLimit === 1 ? "" : "s"} at once{a.wipCount > a.wipLimit ? `, ${a.wipCount} now (over the limit)` : ""}
                   </span>
+                  {!!a.beingChecked && <span title="Handed in, waiting for the quick check. Counts toward no limit."> · {a.beingChecked} being checked</span>}
+                  {!!a.nextUp && <span title="Waiting in Ready; starts by itself when the agent finishes. Counts toward no limit."> · {a.nextUp} next up</span>}
                 </>
               )}
               {isInfiniteModel(a.model) && (
                 <>
                   {" "}
-                  <span className="tag" title="Synthetic Infinite mode: free (doesn't spend the plan's credits) and slow. Runs in the background slots from Settings › Server and runner › Agents at once.">
+                  <span className="tag" title="Synthetic Infinite mode: free (doesn't spend the plan's credits) and slow. Runs in the background slots from Settings › Server and runner › Limits and checks › Agents at once.">
                     Infinite mode · free, slow
                   </span>
                 </>
               )}
             </div>
             <div className="muted agent-stats">
-              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? "no funding set"} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
+              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
             </div>
+            {a.offUntil && !a.retiredAt && (
+              <div className="muted agent-stats" data-testid={`off-until-${a.id}`}>
+                Off until {a.offUntil.label} (working hours)
+              </div>
+            )}
             {a.pa && (
               <div className="muted agent-stats">
                 Answers: {a.pa.posted} posted, {a.pa.escalated} passed to the CEO
@@ -848,6 +1124,7 @@ export function Agents({ company, onChanged }: { company: Company | undefined; o
         <div>
           <p className="label">{company.name}</p>
           <h1>Agents</h1>
+          <AddToShortcuts page="agents" />
           <p className="sub">Who works for {company.name}, what each is doing, and what they've used this month. Hire from a role template and tailor the instructions; every change is kept and can be undone.</p>
         </div>
         <button type="button" className="btn primary" aria-expanded={hiring} onClick={() => setHiring(!hiring)}>
@@ -855,11 +1132,25 @@ export function Agents({ company, onChanged }: { company: Company | undefined; o
         </button>
       </header>
       <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
-        <CeoApprovals companyId={company.id} />
+        <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+          CEO approval rules: change in <a href={`#/settings/${company.id}/team`}>Settings → Team and CEO</a>
+        </p>
         <p className="muted" style={{ fontSize: 13, margin: 0 }}>
           Model lists come from the runner when agents run{models.data?.api.length ? ", and from your API keys" : ""}.{" "}
-          <button type="button" className="linkish" onClick={() => void api<ModelLists>(`/api/companies/${company.id}/models?refresh=1`).then(() => models.reload())}>
-            Refresh
+          <button
+            type="button"
+            className="linkish"
+            disabled={refreshing}
+            onClick={() => {
+              setRefreshing(true);
+              setNote(null);
+              api<ModelLists>(`/api/companies/${company.id}/models?refresh=1`)
+                .then(() => models.reload())
+                .catch((err) => setNote({ ok: false, text: `Couldn't refresh the model lists: ${(err as Error).message}` }))
+                .finally(() => setRefreshing(false));
+            }}
+          >
+            {refreshing ? "Refreshing…" : "Refresh"}
           </button>
         </p>
       </div>
@@ -881,7 +1172,31 @@ export function Agents({ company, onChanged }: { company: Company | undefined; o
           {note.text}
         </p>
       )}
-      <ul className="agent-list">{active.map(row)}</ul>
+      {!list.data && list.error && <LoadError what="agents" message={list.error.message} onRetry={list.reload} />}
+      {!list.data && !list.error && <Loader label="Loading agents" />}
+      {list.data && list.data.length > 0 && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input type="search" placeholder="Filter agents" aria-label="Filter agents" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <button
+            type="button"
+            className="btn"
+            disabled={!rows.length}
+            onClick={() => download(`agents-${company.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "company"}-${new Date().toISOString().slice(0, 10)}.csv`, agentsToCsv(rows))}
+          >
+            Download CSV
+          </button>
+        </div>
+      )}
+      {list.data && filter.trim() && rows.length === 0 && (
+        <p className="muted">
+          No agents match "{filter.trim()}".{" "}
+          <button type="button" className="btn" onClick={() => setFilter("")}>
+            Clear search
+          </button>
+        </p>
+      )}
+      {list.data && list.data.length > 0 && <TeamRecord companyId={company.id} />}
+      {list.data && <ul className="agent-list">{active.map(row)}</ul>}
       {retired.length > 0 && (
         <details>
           <summary className="section-label">Retired ({retired.length})</summary>

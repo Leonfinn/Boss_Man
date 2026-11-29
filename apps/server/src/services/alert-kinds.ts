@@ -28,7 +28,24 @@ export type ClearWhen =
   /** A roadmap feature that had no open ticket now has one (BOS-595, closer in alert-clearing.ts). */
   | { kind: "featureHasTicket"; featureId: string }
   /** Server-health cards (BOS-640): the rule has stayed under its level for 30 minutes. */
-  | { kind: "serverCalm"; rule: "memory" | "freezes" };
+  | { kind: "serverCalm"; rule: "memory" | "freezes" }
+  /** The cost sanity check's card (BOS-1866): the company's latest checked runs are all in band. */
+  | { kind: "costBackInBand"; companyId: string }
+  /** The idle-slots alert (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
+  | { kind: "idleSlotsGone"; companyId: string }
+  /** The daily-backup alert (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
+  | { kind: "backupFresh" }
+  /** The landing-turn-late alert (BOS-2359): the named ticket no longer holds the landing turn. */
+  | { kind: "landingTurnEnded"; companyId: string; ticketId: string }
+  /** A failing sweep step's card (BOS-2160): the step ran without an error in the last pass. */
+  | { kind: "sweepStepOk"; step: string }
+  /** A host warning's alert (BOS-2674): the host no longer reports that failing check or stopped add-on. */
+  | { kind: "hostWarningGone"; key: string }
+  /**
+   * A token-expiry card (BOS-2825): the secret has a newer version than the one the card named, so a new value
+   * was saved. The date closing it would miss a token replaced early but saved without a new date.
+   */
+  | { kind: "secretReplaced"; secretId: string; version: number };
 
 export type AlertRung = "scrum_master" | "ceo" | "owner";
 
@@ -42,8 +59,10 @@ export type AlertCause = {
   /**
    * The funding source the alert is about, for account outages (one card per account, DR-017 B).
    * `auth` is set for a credential/credit failure, which closes only on a clean run (not on "room again").
+   * `resetsAt` is when the account's quota window resets, as the raises that fold into the card report it
+   * last (BOS-1425), so the folded card always names the current reset time.
    */
-  account?: { fundingSourceId: string; name: string; window?: string; auth?: boolean };
+  account?: { fundingSourceId: string; name: string; window?: string; auth?: boolean; resetsAt?: string | null };
   /** The agent ids the card names, for a grouped card's text and its clean-run closer. */
   agents?: Array<string | null | undefined>;
   /** The run a stalled/self/heartbeat alert is about, when its key doesn't carry it. */
@@ -84,6 +103,11 @@ export const ALERT_KINDS = {
   // run-time-limit.ts (BOS-846): a run was stopped for passing the owner's per-run time limit. The limit is the
   // owner's own setting, so the card starts with them. One card per stopped run; it doesn't clear by itself.
   run_time_limit: {
+    topRung: "owner",
+  },
+  // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
+  // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
+  github_watch: {
     topRung: "owner",
   },
   // sweeps.ts missedWork (BOS-1015): a ticket woken again and again with nothing running on it. The Scrum Master
@@ -133,8 +157,11 @@ export const ALERT_KINDS = {
     // The key names the company too (BOS-498): the dedupe key is unique across companies, so without it one
     // company's open card on a shared funding source would swallow another company's raise.
     groupBy: (c) => (c.companyId && c.account ? `account:${c.companyId}:${c.account.fundingSourceId}:account_limit` : null),
-    title: (c, n) =>
-      `${c.account?.name ?? "An account"}: ${n} run${n === 1 ? "" : "s"} failed on ${c.account?.window ?? "a usage limit or auth error"}${c.agents?.length ? ` (${c.agents.length} agent${c.agents.length === 1 ? "" : "s"})` : ""}`,
+    title: (c, n) => {
+      // A refused token (BOS-2825) is not a limit: say what needs replacing, so the owner doesn't wait for room.
+      const why = c.account?.auth ? "Claude refused its token (make a new one)" : `failed on ${c.account?.window ?? "a usage limit or auth error"}`;
+      return `${c.account?.name ?? "An account"}: ${n} run${n === 1 ? "" : "s"} ${why}${c.agents?.length ? ` (${c.agents.length} agent${c.agents.length === 1 ? "" : "s"})` : ""}`;
+    },
     // A usage limit lifts when the account has room again; an auth or credit failure does not, because
     // a revoked key leaves the quota windows empty. That one waits for a clean run on the account.
     clearWhen: (c) => {
@@ -171,10 +198,14 @@ export const ALERT_KINDS = {
     groupBy: (c) => (c.runnerId && c.bootId ? `runner-boot:${c.runnerId}:${c.bootId}` : null),
     title: (_c, n) => `${n} run${n === 1 ? "" : "s"} didn't start after a runner restart`,
   },
-  // watchdog.ts quotaHeldAlerts (BOS-450): a wake held by the subscription usage limit for too long. One card per held wake.
-  // It closes once the account has room again, by the same test the scheduler uses.
+  // watchdog.ts quotaHeldAlerts (BOS-450, BOS-1425): a wake held by the subscription usage limit for too long.
+  // One card per account and limit window, naming every held wake, not one card per wake (which buried the
+  // CEO on the night of 13–14 Nov). It closes once the account has room again, by the same test the scheduler uses.
   quota_held: {
     topRung: "ceo",
+    groupBy: (c) => (c.companyId && c.account ? `quota-held:${c.companyId}:${c.account.fundingSourceId}:${c.account.window ?? "usage"}` : null),
+    title: (c, n) =>
+      `${c.account?.name ?? "An account"} has no room: ${n} wake${n === 1 ? "" : "s"} held by its ${c.account?.window ?? "usage"} limit${c.account?.resetsAt ? `, resets ${c.account.resetsAt}` : ""}`,
     clearWhen: (c) => (c.account ? [{ kind: "limitReset", fundingSourceId: c.account.fundingSourceId }] : []),
   },
   // deploys.ts finishTag / runTag (DR-033): a deploy tag that couldn't be moved after a successful deploy,
@@ -212,6 +243,78 @@ export const ALERT_KINDS = {
   server_freezes: {
     topRung: "owner",
     clearWhen: () => [{ kind: "serverCalm", rule: "freezes" }],
+  },
+  // merge-failures.ts (BOS-1461): three failed merge attempts with the same reason in 30 minutes. Stops at the CEO;
+  // closes by itself (mergeFailuresCalm) after 30 minutes without another of that reason.
+  merge_failures: {
+    topRung: "ceo",
+  },
+  // cost-check.ts (BOS-1866): a run's recorded cost is far from its tokens at list price. Stops at the CEO, never the
+  // owner; one card per company, closes by itself (costBackInBand) once the latest checked runs are in band.
+  cost_out_of_band: {
+    topRung: "ceo",
+  },
+  // idle-slots-alert.ts (BOS-1881): free run slots outnumbered the startable Ready tickets, with an agent idle, for 30
+  // minutes. Stops at the CEO, never the owner; one card per company, closes by itself (idleSlotsGone).
+  // BOS-2358 replaced the rule: no non-chat work run for 15 minutes while a Ready or In-progress ticket of an unpaused
+  // agent waits; the card lists why each isn't running. Still the CEO's card.
+  idle_slots: {
+    topRung: "ceo",
+  },
+  // The same alert 30 minutes after the CEO's card, if still true: an info notice on the owner's queue (BOS-2358).
+  idle_slots_owner: {
+    topRung: "owner",
+  },
+  // landing-turn-eta.ts (BOS-2359): a landing turn held for more than twice the usual GitHub wait. Stops at the CEO,
+  // never the owner; one card per ticket's turn, closes by itself (landingTurnEnded) when that ticket's turn ends.
+  landing_turn_late: {
+    topRung: "ceo",
+  },
+  // daily-backup.ts (BOS-2176): the newest automatic database backup is over 36 hours old. Only the owner can start the
+  // backup service or free the disk on the host, so it starts with them: one card, closed by itself (backupFresh).
+  daily_backup_stale: {
+    topRung: "owner",
+    clearWhen: () => [{ kind: "backupFresh" }],
+  },
+  // host-warnings.ts (BOS-2674): a failing check or stopped add-on in 2 host reports in a row. The CEO looks first and
+  // never hands it to the owner by default; one card per warning, closes by itself (hostWarningGone).
+  host_warning: {
+    topRung: "ceo",
+    clearWhen: () => [],
+  },
+  // The same warning 30 minutes after the CEO's card, if the CEO has not answered it: an info notice on the owner's
+  // queue (BOS-2721), as idle_slots_owner does. Closes by itself with the warning.
+  host_warning_owner: {
+    topRung: "owner",
+    clearWhen: () => [],
+  },
+  // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. Only the owner can fix or
+  // restart the server; one card per step, closes by itself (sweepStepOk) after the step's next success.
+  sweep_step_failing: {
+    topRung: "owner",
+  },
+  // token-expiry.ts (BOS-2825): a GitHub or Claude token's own end date is within 7 days (or already past). Only the
+  // owner can make a new token and paste it in, so it starts with them: one card per secret, closed by itself
+  // (secretReplaced) once a new value is saved. A token saved without a date raises nothing.
+  token_expiry: {
+    topRung: "owner",
+    clearWhen: () => [],
+  },
+  // spend-rate.ts (BOS-2173): a day's spend is over 3 times the usual daily rate. Only the owner can judge whether the
+  // spend is expected; one alert per company per UTC day. A plain notice: it has no cause to close on.
+  spend_rate: {
+    topRung: "owner",
+  },
+  // review-holds.ts chaseReadyHolds (BOS-2870): a reviewer's hold whose waits are all done, still not released two hours
+  // after the holder was first woken. The CEO can release or cancel any hold, so it stops with the CEO; one card per
+  // hold, closed by itself (holdClosed) once the hold is released or cancelled.
+  review_hold_unreleased: {
+    topRung: "ceo",
+  },
+  // The same, when the CEO is the holder (or nobody is): nobody above the CEO but the owner can release it, so the card
+  // starts with the owner and names the hold (BOS-2870). Closed by itself (holdClosed).
+  review_hold_unreleased_owner: {
+    topRung: "owner",
   },
   // A plain raise (the scheduler's add-on notice and any caller that only says where it may go).
   alert: {

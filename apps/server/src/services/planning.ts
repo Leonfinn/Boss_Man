@@ -1,13 +1,18 @@
 // Roadmap and plan views (v1.1). The roadmap is each company's objectives with their milestones
 // on a timeline; the plan is a company's tickets and what they wait on, as a graph with blocked
 // chains and their causes worked out on the server, so the browser only draws.
-import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
-import { layoutPlan, milestoneHorizon, milestoneStatus, ticketRef, type Horizon, type MilestoneStatus } from "@boss-man/shared";
+import { and, asc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
+import { dateIn, layoutPlan, leftGroup, milestoneHorizon, milestoneVerdict, needsCeoPlan, ticketRef, type Horizon, type MilestoneAction, type MilestoneStatus } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, ticketDependencies, tickets } from "../db/schema.js";
+import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, ticketDependencies, tickets, watchdogFlags } from "../db/schema.js";
 import { WorkError } from "./work.js";
+import { record } from "./activity.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
+import { heldReadyTickets } from "./agent-wip.js";
+import { readingsFor } from "./key-result-readings.js";
+import { ticketsOfMilestones } from "./milestone-tickets.js";
+import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
 
 export const OBJECTIVE_STATUSES = ["active", "done", "dropped"] as const;
 
@@ -29,6 +34,130 @@ export type PlanNodeView = {
   holdingUp: number;
 };
 
+export const PACE_DAYS = 28;
+const dayMs = 86_400_000;
+const addDays = (date: string, n: number) => new Date(Date.parse(`${date}T00:00:00Z`) + n * dayMs).toISOString().slice(0, 10);
+
+export type MilestoneForecast = {
+  pointsDone: number;
+  pointsLeft: number;
+  unsized: number;
+  /** Points the company finished per week over the last 28 days. */
+  pace: number;
+  /** today + left / pace; null when there is no pace. Today when nothing is left. */
+  expectedFinish: string | null;
+  /** Whole days the expected finish falls after the target date; 0 when on time or no target. */
+  daysLate: number;
+};
+
+/**
+ * The points of a sized task, as a whole number: 0 for a task with no size. A task whose size reads as 0 (a whole
+ * number that is not one of TASK_SIZES, e.g. saved before the size check) counts as unsized rather than adding
+ * nothing, so "N of M points done" never leaves a sized task's points out of M (BOS-2532, G2).
+ */
+export const effectiveSize = (size: number | null | undefined): number => (typeof size === "number" && Number.isFinite(size) && size >= 1 ? Math.round(size) : 0);
+
+/** Pure forecast for one milestone: sized points done and left, plus the finish date at the recent pace. */
+export function forecastMilestone(rows: Array<{ size: number | null; done: boolean }>, pace: number, targetDate: string | null, today: string): MilestoneForecast {
+  let pointsDone = 0;
+  let pointsLeft = 0;
+  let unsized = 0;
+  for (const r of rows) {
+    const size = effectiveSize(r.size);
+    if (size === 0) {
+      if (!r.done) unsized++;
+    } else if (r.done) pointsDone += size;
+    else pointsLeft += size;
+  }
+  const expectedFinish = pointsLeft === 0 ? today : pace > 0 ? addDays(today, Math.ceil((pointsLeft / pace) * 7)) : null;
+  const daysLate = expectedFinish && targetDate && expectedFinish > targetDate ? Math.round((Date.parse(expectedFinish) - Date.parse(targetDate)) / dayMs) : 0;
+  return { pointsDone, pointsLeft, unsized, pace, expectedFinish, daysLate };
+}
+
+/** Points each company finished per week over the last PACE_DAYS days (companies with none are absent). */
+export async function paceByCompany(db: Db, today: string): Promise<Map<string, number>> {
+  const since = new Date(Date.parse(`${addDays(today, -PACE_DAYS)}T00:00:00Z`));
+  const paceRows = await db
+    .select({ companyId: tickets.companyId, points: sql<number>`coalesce(sum(${tickets.size}), 0)`.mapWith(Number) })
+    .from(tickets)
+    .where(and(eq(tickets.systemState, "done"), sql`${tickets.outcome} is distinct from 'cancelled'`, gte(tickets.stateChangedAt, since)))
+    .groupBy(tickets.companyId);
+  return new Map(paceRows.map((p) => [p.companyId, p.points / (PACE_DAYS / 7)]));
+}
+
+type MilestoneRow = typeof milestones.$inferSelect;
+
+/**
+ * BOS-2579: a merged ticket with no go-live wait left is live, so it counts as delivered, not blocked.
+ */
+const delivered = (t: { state: string; mergeCommit: string | null; goLiveWait: string | null }) => (t.state === "blocked" || t.state === "in_progress") && !!t.mergeCommit && !t.goLiveWait;
+
+/**
+ * BOS-2720: why a milestone's ticket adds nothing to its points left, or null when its size does count. The same rules
+ * as the forecast above (no size; done; merged and live, which counts as done), so an agent's list and the Roadmap agree.
+ */
+export function notInPointsLeft(t: { size: number | null; state: string; mergeCommit: string | null; goLiveWait: string | null }): string | null {
+  if (effectiveSize(t.size) === 0) return "no size";
+  if (t.state === "done") return "done";
+  if (delivered(t)) return "merged and live: counts as done";
+  return null;
+}
+
+const QUIET_DAYS = 3;
+
+/**
+ * One set of tickets per milestone (direct plus its features', cancelled left out): the counts, the status, the forecast
+ * and the burn-up are all worked out from it, so the timeline and the list can't disagree (BOS-2560). Reads tickets only
+ * for the milestones given, so a caller that needs a few (the milestone-at-risk sweep, BOS-2581) pays for a few.
+ */
+async function milestoneFigures(db: Db, ms: MilestoneRow[], today: string) {
+  const msIds = ms.map((m) => m.id);
+  // not state: per-call working data for the milestones given, dropped when this returns.
+  const ticketsOf = new Map<string, Awaited<ReturnType<typeof ticketsOfMilestones>>>();
+  for (const t of await ticketsOfMilestones(db, msIds)) ticketsOf.set(t.milestoneId, [...(ticketsOf.get(t.milestoneId) ?? []), t]);
+  // Whether the unbuilt rest waits on the owner (an open card) or the watchdog flags it stuck is read once for every milestone.
+  const unbuiltIds = [...ticketsOf.values()].flat().filter((t) => t.state !== "done" && !delivered(t)).map((t) => t.id);
+  // not state: locals of this one call, as above.
+  const ownerWaiting = new Set<string>(); // not state
+  const stuckIds = new Set<string>(); // not state
+  if (unbuiltIds.length) {
+    for (const r of await db
+      .select({ id: ticketDependencies.blockedTicketId })
+      .from(ticketDependencies)
+      .innerJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
+      .where(and(inArray(ticketDependencies.blockedTicketId, unbuiltIds), eq(decisions.status, "open")))) ownerWaiting.add(r.id);
+    for (const f of await db
+      .select({ id: watchdogFlags.ticketId })
+      .from(watchdogFlags)
+      .where(and(inArray(watchdogFlags.ticketId, unbuiltIds), eq(watchdogFlags.status, "open"), ne(watchdogFlags.rule, "owner_decision_waiting"), sql`${watchdogFlags.lastFlaggedAt} is not null`))) stuckIds.add(f.id);
+  }
+  return (m: MilestoneRow) => {
+    const rows = ticketsOf.get(m.id) ?? [];
+    const done = rows.filter((t) => t.state === "done");
+    const live = rows.filter(delivered);
+    const burnup = burnupWeeks(rows.map((t) => ({ size: t.size, createdAt: t.createdAt, doneAt: t.state === "done" ? t.changedAt : null })), today);
+    // Its own pace: points of this milestone finished in the last 4 weeks, a week. Delivered tickets are built and live, so they count as done.
+    const forecast = forecastMilestone(rows.map((t) => ({ size: t.size, done: t.state === "done" || delivered(t) })), paceFromBurnup(burnup), m.targetDate, today);
+    const counts = { total: rows.length, done: done.length, blocked: rows.filter((t) => t.state === "blocked" && !delivered(t)).length };
+    const finishedAt = rows.length > 0 && done.length === rows.length ? new Date(Math.max(...done.map((t) => t.changedAt.getTime()))).toISOString() : null;
+    const nowMs = Date.parse(`${today}T00:00:00Z`);
+    const checks = live.map((t) => {
+      // Gone quiet: its watch date has passed with no report, or it has no date of its own and nobody touched it for 3 days.
+      const since = t.watchUntil ? t.watchUntil.getTime() : t.changedAt.getTime();
+      const idle = Math.floor((nowMs - since) / dayMs);
+      const quiet = t.watchUntil ? since < nowMs : idle >= QUIET_DAYS;
+      return { id: t.id, ref: t.ref, assignee: t.assignee, quietDays: quiet ? Math.max(0, idle) : null };
+    });
+    const ends = live.flatMap((t) => (t.watchUntil ? [t.watchUntil.toISOString().slice(0, 10)] : [])).sort().at(-1) ?? null;
+    const needsAction = rows
+      .filter((t) => t.state !== "done" && !delivered(t))
+      .flatMap((t): MilestoneAction[] => (ownerWaiting.has(t.id) ? [{ id: t.id, ref: t.ref, why: "owner" }] : stuckIds.has(t.id) ? [{ id: t.id, ref: t.ref, why: "stuck" }] : []));
+    // One function gives the badge and the line under it, worked out when the page is read, so they can't disagree (R59).
+    const verdict = milestoneVerdict({ ...counts, delivered: live.length, daysLate: forecast.daysLate, noEstimate: forecast.pointsLeft > 0 && forecast.expectedFinish === null, needsAction, checks, lastCheckEnds: ends, expectedFinish: forecast.expectedFinish }, m.targetDate, today);
+    return { counts, active: rows.filter((t) => t.state === "in_progress" || t.state === "review").length, burnup, forecast, finishedAt, status: verdict.status as MilestoneStatus, reason: verdict.reason, reasonTickets: verdict.tickets };
+  };
+}
+
 export function planningService(db: Db, deps: { release: (ticketId: string) => Promise<unknown> }) {
   async function companyOfObjective(id: string) {
     const [o] = await db.select({ companyId: objectives.companyId }).from(objectives).where(eq(objectives.id, id));
@@ -48,21 +177,8 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const ids = objs.map((o) => o.id);
       const ms = ids.length ? await db.select().from(milestones).where(inArray(milestones.objectiveId, ids)).orderBy(sql`${milestones.targetDate} asc nulls last`, asc(milestones.title)) : [];
       const krs = ids.length ? await db.select().from(keyResults).where(inArray(keyResults.objectiveId, ids)) : [];
-      const msIds = ms.map((m) => m.id);
-      const counts = msIds.length
-        ? await db
-            .select({
-              milestoneId: tickets.milestoneId,
-              total: sql<number>`count(*) filter (where ${tickets.outcome} is distinct from 'cancelled')`.mapWith(Number),
-              done: sql<number>`count(*) filter (where ${tickets.systemState} = 'done' and ${tickets.outcome} is distinct from 'cancelled')`.mapWith(Number),
-              blocked: sql<number>`count(*) filter (where ${tickets.systemState} = 'blocked')`.mapWith(Number),
-              active: sql<number>`count(*) filter (where ${tickets.systemState} in ('in_progress', 'review'))`.mapWith(Number),
-            })
-            .from(tickets)
-            .where(inArray(tickets.milestoneId, msIds))
-            .groupBy(tickets.milestoneId)
-        : [];
-      const byMs = new Map(counts.map((c) => [c.milestoneId, c]));
+      const readings = await readingsFor(db, krs.map((k) => k.id));
+      const figures = await milestoneFigures(db, ms, today);
       return cos
         .map((c) => ({
           ...c,
@@ -75,35 +191,109 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
               status: o.status,
               keyResults: krs
                 .filter((k) => k.objectiveId === o.id)
-                .map((k) => ({ id: k.id, title: k.title, current: k.current, target: k.target, unit: k.unit, progress: k.target ? Math.max(0, Math.min(1, (k.current ?? 0) / k.target)) : null })),
+                .map((k) => ({ id: k.id, title: k.title, current: k.current, target: k.target, unit: k.unit, progress: k.target ? Math.max(0, Math.min(1, (k.current ?? 0) / k.target)) : null, readings: readings.get(k.id) ?? [] })),
               milestones: ms
                 .filter((m) => m.objectiveId === o.id)
                 .map((m) => {
-                  const n = byMs.get(m.id) ?? { total: 0, done: 0, blocked: 0, active: 0 };
-                  const counts = { total: n.total, done: n.done, blocked: n.blocked };
+                  const f = figures(m);
                   return {
                     id: m.id,
                     title: m.title,
                     targetDate: m.targetDate,
-                    ...counts,
-                    active: n.active,
-                    status: milestoneStatus(counts, m.targetDate, today) as MilestoneStatus,
+                    ...f.counts,
+                    active: f.active,
+                    status: f.status,
+                    reason: f.reason,
+                    reasonTickets: f.reasonTickets,
+                    forecast: f.forecast,
+                    /** When the last of its tickets was finished (the burn-up's stand-in); null until it is done. */
+                    finishedAt: f.finishedAt,
+                    /** 8 weekly points of points done and planned, oldest first (BOS-2397). */
+                    burnup: f.burnup,
                     pinned: m.horizon,
-                    horizon: milestoneHorizon({ ...counts, active: n.active, targetDate: m.targetDate, horizon: m.horizon }, today),
+                    horizon: milestoneHorizon({ ...f.counts, active: f.active, targetDate: m.targetDate, horizon: m.horizon }, today),
+                    /** BOS-2581: the owner has asked the CEO to plan a remedy when this turns At risk or Late. Off unless turned on. */
+                    ceoManagesRisk: m.ceoManagesRisk,
+                    /** BOS-2627: the CEO's plan line, shown under the reason while it is At risk or Late; null otherwise. */
+                    ceoPlan: needsCeoPlan(f.status) ? m.ceoPlan : null,
                   };
                 }),
             })),
         }));
     },
 
-    /** A milestone's tickets, for the roadmap's detail panel. */
-    async milestoneTickets(milestoneId: string) {
-      return db
-        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name })
-        .from(tickets)
-        .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
-        .where(eq(tickets.milestoneId, milestoneId))
-        .orderBy(asc(tickets.createdAt));
+    /**
+     * BOS-2581: the milestones the owner put in the CEO's hands, each with the same status and reason line the Roadmap
+     * shows. It reads only those milestones and their own tickets, so the sweep that walks them every minute pays for the
+     * milestones that are switched on, not for the whole roadmap (which cost the first version of that sweep its check).
+     */
+    async managedMilestones(today: string) {
+      const rows = await db
+        .select({ m: milestones, companyId: objectives.companyId, companyName: companies.name, objective: objectives.title })
+        .from(milestones)
+        .innerJoin(objectives, eq(objectives.id, milestones.objectiveId))
+        .innerJoin(companies, eq(companies.id, objectives.companyId))
+        .where(eq(milestones.ceoManagesRisk, true));
+      if (!rows.length) return [];
+      const figures = await milestoneFigures(db, rows.map((r) => r.m), today);
+      return rows.map((r) => {
+        const f = figures(r.m);
+        return { id: r.m.id, title: r.m.title, targetDate: r.m.targetDate, companyId: r.companyId, company: r.companyName, objective: r.objective, status: f.status, reason: f.reason };
+      });
+    },
+
+    /** A milestone's tickets, for the roadmap's detail panel: the same set the counts and forecast use, with cancelled ones shown as such. */
+    async milestoneTickets(milestoneId: string, today: string = new Date().toISOString().slice(0, 10)) {
+      const rows = await ticketsOfMilestones(db, [milestoneId], { includeCancelled: true });
+      // BOS-2580 "What's left": every ticket that isn't done or cancelled gets a group and what holds it, all read from
+      // ticket state, the waits-on links, open cards and watchdog flags now (R59). Nothing is typed or stored.
+      const left = rows.filter((t) => t.state !== "done" && t.outcome !== "cancelled");
+      const ids = left.map((t) => t.id);
+      const deps = ids.length
+        ? await db
+            .select({ to: ticketDependencies.blockedTicketId, until: ticketDependencies.until, bId: tickets.id, bState: tickets.systemState, bMerge: tickets.mergeCommit, bNumber: tickets.number, bPrefix: companies.ticketPrefix, eId: engagements.id, eTitle: engagements.title, eStatus: engagements.status, dId: decisions.id, dStatus: decisions.status, dStale: decisions.staleAt, dStage: decisions.recheckStage, dContext: decisions.context })
+            .from(ticketDependencies)
+            .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
+            .leftJoin(companies, eq(companies.id, tickets.companyId))
+            .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
+            .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
+            .where(inArray(ticketDependencies.blockedTicketId, ids))
+        : [];
+      const hidden = await hiddenWhileRechecked(db, deps.flatMap((d) => (d.dId ? [{ id: d.dId, staleAt: d.dStale, recheckStage: d.dStage, context: d.dContext }] : [])));
+      const stuck = new Set(
+        ids.length
+          ? (await db.select({ id: watchdogFlags.ticketId }).from(watchdogFlags).where(and(inArray(watchdogFlags.ticketId, ids), eq(watchdogFlags.status, "open"), ne(watchdogFlags.rule, "owner_decision_waiting"), sql`${watchdogFlags.lastFlaggedAt} is not null`))).map((f) => f.id)
+          : [],
+      );
+      const holds = ids.length ? await db.select({ id: tickets.id, until: tickets.blockedUntil, reason: tickets.blockedUntilReason }).from(tickets).where(inArray(tickets.id, ids)) : [];
+      const nowMs = Date.parse(`${today}T00:00:00Z`);
+      const extra = new Map(
+        left.map((t) => {
+          const delivered = (t.state === "blocked" || t.state === "in_progress") && !!t.mergeCommit && !t.goLiveWait;
+          const mine = deps.filter((d) => d.to === t.id);
+          const waits: Array<{ kind: "ticket" | "card" | "engagement" | "date" | "note"; text: string; id?: string }> = [];
+          let cardId: string | null = null;
+          for (const d of mine) {
+            if (d.bId && !ticketBlockerFinished({ ticketState: d.bState, mergeCommit: d.bMerge, until: d.until })) waits.push({ kind: "ticket", text: `${d.bPrefix}-${d.bNumber}`, id: d.bId });
+            else if (d.eId && d.eStatus !== "signed_off") waits.push({ kind: "engagement", text: d.eTitle ?? "an engagement", id: d.eId });
+            else if (d.dId && d.dStatus === "open") {
+              waits.push({ kind: "card", text: "your card", id: d.dId });
+              if (!hidden.has(d.dId)) cardId ??= d.dId;
+            }
+          }
+          const hold = holds.find((h) => h.id === t.id);
+          if (hold?.until && hold.until.getTime() > Date.now()) waits.push({ kind: "date", text: `${hold.reason ?? "a set date"}, until ${hold.until.toISOString().slice(0, 10)}` });
+          // Blocked with no record of what it waits on: say so, so a wait kept only in its note shows as a gap, not as nothing.
+          if (t.state === "blocked" && !delivered && !waits.length) waits.push({ kind: "note", text: "no link recorded; see its note" });
+          const ownerCard = waits.some((w) => w.kind === "card");
+          const since = t.watchUntil ? t.watchUntil.getTime() : t.changedAt.getTime();
+          const idle = Math.max(0, Math.floor((nowMs - since) / 86_400_000));
+          const quiet = delivered && (t.watchUntil ? since < nowMs : idle >= 3);
+          const group = leftGroup({ delivered, quiet, stuck: stuck.has(t.id), ownerCard, held: waits.length > 0 });
+          return [t.id, { group, waits, cardId, quietDays: quiet ? idle : null, watchUntil: t.watchUntil ? t.watchUntil.toISOString().slice(0, 10) : null, updatedDaysAgo: Math.max(0, Math.floor((nowMs - t.changedAt.getTime()) / 86_400_000)), stuck: stuck.has(t.id) }] as const;
+        }),
+      );
+      return rows.map((t) => ({ id: t.id, ref: t.ref, title: t.title, state: t.state, outcome: t.outcome, assignee: t.assignee, ...(extra.get(t.id) ?? { group: null, waits: [], cardId: null, quietDays: null, watchUntil: null, updatedDaysAgo: null, stuck: false }) }));
     },
 
     async updateObjective(id: string, patch: { title?: string; priority?: number; status?: (typeof OBJECTIVE_STATUSES)[number] }) {
@@ -112,12 +302,37 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       return o;
     },
 
-    async updateMilestone(id: string, patch: { title?: string; targetDate?: string | null; objectiveId?: string; horizon?: Horizon | null }) {
-      const [m] = await db.select({ objectiveId: milestones.objectiveId }).from(milestones).where(eq(milestones.id, id));
+    async updateMilestone(id: string, patch: { title?: string; targetDate?: string | null; objectiveId?: string; horizon?: Horizon | null; ceoManagesRisk?: boolean; ceoPlan?: string | null }) {
+      const [m] = await db.select().from(milestones).where(eq(milestones.id, id));
       if (!m) throw new WorkError(404, "No such milestone.");
       if (patch.objectiveId && (await companyOfObjective(patch.objectiveId)) !== (await companyOfObjective(m.objectiveId))) throw new WorkError(422, "A milestone can only move to an objective of the same company.");
+      // BOS-2627: a plan line only means something on a milestone the CEO manages while it is At risk or Late. Any plan
+      // stored while it leaves those states is cleared by the sweep (milestone-risk.ts), so the page shows none either way.
+      if (patch.ceoPlan) {
+        if (!(patch.ceoManagesRisk ?? m.ceoManagesRisk)) throw new WorkError(422, 'Only a milestone the CEO manages at risk can have a plan. Turn on "CEO manages at risk" for it first.');
+        const planned = { ...m, ...patch };
+        // BOS-2653: the owner's Roadmap works out "today" in their browser's time zone, while this read and the sweep use
+        // UTC, so around midnight the two can be a calendar day apart and the screen can say At risk while a UTC read says
+        // On track. Accept a plan if the milestone is At risk or Late on UTC today or either side of it (which covers every
+        // time zone), so the CEO is never refused a plan the owner's own screen is asking for.
+        const now = new Date();
+        const ok = await Promise.all([0, -dayMs, dayMs].map(async (shift) => needsCeoPlan((await milestoneFigures(db, [planned], dateIn(new Date(now.getTime() + shift), "UTC")))(planned).status)));
+        if (!ok.some(Boolean)) throw new WorkError(422, "A plan is shown under the reason while the milestone is At risk or Late, and this one isn't. Record it once it is.");
+      }
       const [u] = await db.update(milestones).set(patch).where(eq(milestones.id, id)).returning();
       return u!;
+    },
+
+    /**
+     * BOS-2581: turn "CEO manages at risk" on or off for every milestone of a company at once. Off first: turning them back
+     * on later starts each afresh, so one that is At risk now doesn't wake the CEO again. On leaves a milestone already on
+     * exactly as it is (same rule). The page warns that each managed milestone can cost a CEO run before this is pressed.
+     */
+    async setCeoManagesRiskForCompany(companyId: string, on: boolean) {
+      const objs = await db.select({ id: objectives.id }).from(objectives).where(eq(objectives.companyId, companyId));
+      if (!objs.length) return { changed: 0, on };
+      const rows = await db.update(milestones).set({ ceoManagesRisk: on }).where(inArray(milestones.objectiveId, objs.map((o) => o.id))).returning({ id: milestones.id });
+      return { changed: rows.length, on };
     },
 
     /** Deleting a milestone leaves its tickets in place, unscheduled. */
@@ -129,7 +344,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
     /** The company's open tickets, plus everything they wait on, as a laid-out graph. */
     async plan(companyId: string) {
       const edges = await db
-        .select({ id: ticketDependencies.id, to: ticketDependencies.blockedTicketId, ticket: ticketDependencies.blockerTicketId, engagement: ticketDependencies.blockerEngagementId, decision: ticketDependencies.blockerDecisionId })
+        .select({ id: ticketDependencies.id, to: ticketDependencies.blockedTicketId, ticket: ticketDependencies.blockerTicketId, engagement: ticketDependencies.blockerEngagementId, decision: ticketDependencies.blockerDecisionId, until: ticketDependencies.until })
         .from(ticketDependencies)
         .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockedTicketId))
         .where(and(eq(tickets.companyId, companyId), ne(tickets.systemState, "done")));
@@ -137,7 +352,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       for (const e of edges) (ticketIds.add(e.to), e.ticket && ticketIds.add(e.ticket));
       const ts = ticketIds.size
         ? await db
-            .select({ id: tickets.id, number: tickets.number, prefix: companies.ticketPrefix, title: tickets.title, state: tickets.systemState, assignee: agents.name, project: projects.name })
+            .select({ id: tickets.id, number: tickets.number, prefix: companies.ticketPrefix, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit, assignee: agents.name, project: projects.name })
             .from(tickets)
             .innerJoin(projects, eq(projects.id, tickets.projectId))
             .innerJoin(companies, eq(companies.id, tickets.companyId))
@@ -150,14 +365,19 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const ds = decIds.length ? await db.select({ id: decisions.id, question: decisions.question, status: decisions.status }).from(decisions).where(inArray(decisions.id, decIds)) : [];
 
       const base: Array<Omit<PlanNodeView, "layer" | "blocked" | "causes" | "holdingUp">> = [
-        ...ts.map((t) => ({ id: t.id, kind: "ticket" as const, ref: ticketRef(t.prefix, t.number), title: t.title, state: t.state, open: t.state !== "done", link: `#/tickets/${t.id}`, assignee: t.assignee, project: t.project })),
+        ...ts.map((t) => ({ id: t.id, kind: "ticket" as const, ref: ticketRef(t.prefix, t.number), title: t.title, state: t.state, open: !ticketBlockerFinished({ ticketState: t.state, mergeCommit: t.mergeCommit, until: edges.some((e) => e.ticket === t.id && e.until !== "merged") || !edges.some((e) => e.ticket === t.id) ? "done" : "merged" }), link: `#/tickets/${t.id}`, assignee: t.assignee, project: t.project })),
         ...es.map((e) => ({ id: e.id, kind: "engagement" as const, ref: null, title: e.title, state: e.status, open: e.status !== "signed_off", link: `#/engagements/${e.id}`, assignee: null, project: null })),
         ...ds.map((d) => ({ id: d.id, kind: "decision" as const, ref: null, title: d.question, state: d.status, open: d.status === "open", link: "#/decisions", assignee: null, project: null })),
       ];
       const links = edges.map((e) => ({ id: e.id, from: (e.ticket ?? e.engagement ?? e.decision)!, to: e.to }));
       const layout = layoutPlan(base, links);
       const nodes: PlanNodeView[] = base.map((n) => ({ ...n, layer: layout.layer[n.id] ?? 0, blocked: layout.blocked.has(n.id), causes: layout.causes[n.id] ?? [], holdingUp: layout.holdingUp[n.id] ?? 0 }));
-      return { nodes, edges: links, columns: layout.columns };
+      // BOS-1489: Ready tickets the merge line or check queue is holding back, for "What's holding work up".
+      const queueHeld = (await heldReadyTickets(db, companyId)).filter((h) => h.scope === "queue");
+      const startHold = queueHeld.length
+        ? { reason: (queueHeld[0]!.ticket.stateNote ?? "Held while the merge line or check queue is long").replace(/\. It starts by itself.*$/, ""), tickets: queueHeld.map((h) => ({ id: h.ticket.id, title: h.ticket.title, link: `#/tickets/${h.ticket.id}` })) }
+        : null;
+      return { nodes, edges: links, columns: layout.columns, startHold };
     },
 
     /** What a ticket waits on and what waits on it. */
@@ -273,6 +493,21 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       if (!d) throw new WorkError(404, "No such dependency.");
       if (d.blockerDecisionId) throw new WorkError(422, "This ticket waits on a decision. Answer the decision to release it.");
       await db.delete(ticketDependencies).where(eq(ticketDependencies.id, id));
+      // Leave a line in the ticket's history, so it doesn't just start with no sign of why.
+      let what = "a ticket";
+      if (d.blockerTicketId) {
+        const [b] = await db
+          .select({ number: tickets.number, prefix: companies.ticketPrefix, title: tickets.title })
+          .from(tickets)
+          .innerJoin(companies, eq(companies.id, tickets.companyId))
+          .where(eq(tickets.id, d.blockerTicketId));
+        if (b) what = `${ticketRef(b.prefix, b.number)} ${b.title}`;
+      } else if (d.blockerEngagementId) {
+        const [e] = await db.select({ title: engagements.title }).from(engagements).where(eq(engagements.id, d.blockerEngagementId));
+        what = `engagement ${e?.title ?? d.blockerEngagementId}`;
+      }
+      const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, d.blockedTicketId));
+      if (t) await record(db, { companyId: t.companyId, ticketId: d.blockedTicketId, kind: "dependency", summary: `The owner removed the wait on ${what}`, at: new Date() });
       await deps.release(d.blockedTicketId);
     },
 

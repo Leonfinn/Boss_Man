@@ -10,6 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { decisions, tickets } from "../src/db/schema.js";
 import { CHECK_AGAIN, CHECK_SEND_BACK } from "../src/services/decisions.js";
 import { issueRunToken } from "../src/mcp.js";
+import { fakeGitea, landByPullRequest } from "./helpers/pr-landing.js";
 
 // Regression tests for the BOS-149 adversarial review, round 6 (BOS-184). Each one fails on 20d11d2.
 
@@ -31,6 +32,7 @@ async function setup(opts: { repo?: boolean; hold?: boolean } = {}) {
     tickOnWake: false,
     limits: { quickBatchMs: 0 },
     workspaceRoot: "/ws",
+    ...(opts.repo ? { fetch: fakeGitea() } : {}),
   });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
@@ -65,8 +67,9 @@ async function setup(opts: { repo?: boolean; hold?: boolean } = {}) {
     })
   ).json() as { id: string };
   if (opts.repo) {
+    // The killed-check retries are the in-process gate's, which since BOS-1503 only checks a pull-request landing.
+    await landByPullRequest(req, project.id, company.id);
     await req("PATCH", `/api/projects/${project.id}`, {
-      repoUrl: "https://github.com/Leonfinn/customer-app.git",
       verifyCommand: "pnpm test",
     });
     const reg = (

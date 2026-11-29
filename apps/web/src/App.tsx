@@ -1,40 +1,58 @@
 import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { api, ApiError, type ActiveRun, type Company, type Decision, type DecisionTally, type NoticeFeed, type TeamAlert, type AdvisedDecision, type ClosedNoticeCard } from "./api";
 import { art } from "./brand";
-import { Sidebar } from "./components/Sidebar";
+import { companyFigure, Sidebar } from "./components/Sidebar";
 import { State } from "./components/State";
-import { useMediaQuery, usePoll, useRoute } from "./hooks";
+import { HasCodeContext, useMediaQuery, usePoll, useRoute } from "./hooks";
 import { useNewBuild } from "./new-build";
 import { DRAFT_CHANGED, hasAnyDraft } from "./drafts";
 import { setHold, useHold } from "./hold";
 import { checkNow, serverDown, subscribeServer } from "./server-watch";
 import { Auth } from "./pages/Auth";
-import { Board } from "./pages/Board";
-import { Decisions } from "./pages/Decisions";
-import { Engagement, Engagements } from "./pages/Engagements";
-import { Run } from "./pages/Run";
-import { Runs } from "./pages/Runs";
-import { MergeQueue } from "./pages/MergeQueue";
-import { Settings, settingsRedirect } from "./pages/Settings";
-import { ProjectsPage } from "./pages/settings/Projects";
-import { Ticket } from "./pages/Ticket";
-import { Rules } from "./pages/Rules";
-import { Secrets } from "./pages/Secrets";
-import { Notifications } from "./pages/Notifications";
-import { ScrumMaster } from "./pages/ScrumMaster";
-import { Workflow } from "./pages/Workflow";
-import { Plan } from "./pages/Plan";
-import { ChatPage } from "./pages/Chat";
-import { Dashboard } from "./pages/Dashboard";
-import { Skills } from "./pages/Skills";
-import { Agents } from "./pages/Agents";
-import { Features } from "./pages/Features";
-import { Wiki } from "./pages/Wiki";
-import { Feedback } from "./pages/Feedback";
-import { Roadmap } from "./pages/Roadmap";
-import { Setup, SetupChecklist } from "./pages/Setup";
+import { lazyPage, PageSuspense } from "./lazy-page";
+import { settingsRedirect } from "./pages/settings-redirect";
+import { wrapUpWords, type WrapTieView } from "@boss-man/shared";
+import { atTime, drainTiming, updateWaitExtras, waitingFor, wrapUpBannerText, type RunnerCheckView, type WorkerCheckView } from "./pages/settings/updates";
+import { inLineOf, MergesStuckBannerFor } from "./components/MergesStuckBanner";
+import { useStartBlock } from "./components/StartBlock";
+import { SearchPalette } from "./components/SearchPalette";
+import { Shortcuts } from "./components/Shortcuts";
+import { PinnedProvider, ShortcutGone } from "./pinned-pages";
+import { DEFAULT_PREFERENCES, PreferencesContext, type Preferences } from "./preferences";
+import type { OwnerPreferences } from "@boss-man/shared";
 
-type Session = { state: "loading" } | { state: "setup" } | { state: "login" } | { state: "in"; username: string } | { state: "offline" };
+// BOS-1843: every page below loads when it is first opened. Login, the shell and the banners stay in the entry file.
+const Board = lazyPage(() => import("./pages/Board"), "Board");
+const Decisions = lazyPage(() => import("./pages/Decisions"), "Decisions");
+const Engagement = lazyPage(() => import("./pages/Engagements"), "Engagement");
+const Engagements = lazyPage(() => import("./pages/Engagements"), "Engagements");
+const Run = lazyPage(() => import("./pages/Run"), "Run");
+const Runs = lazyPage(() => import("./pages/Runs"), "Runs");
+const MergeQueue = lazyPage(() => import("./pages/MergeQueue"), "MergeQueue");
+const MergeHistory = lazyPage(() => import("./pages/MergeHistory"), "MergeHistory");
+const Settings = lazyPage(() => import("./pages/Settings"), "Settings");
+const ProjectsPage = lazyPage(() => import("./pages/settings/Projects"), "ProjectsPage");
+const Ticket = lazyPage(() => import("./pages/Ticket"), "Ticket");
+const Rules = lazyPage(() => import("./pages/Rules"), "Rules");
+const Secrets = lazyPage(() => import("./pages/Secrets"), "Secrets");
+const Notifications = lazyPage(() => import("./pages/Notifications"), "Notifications");
+const ScrumMaster = lazyPage(() => import("./pages/ScrumMaster"), "ScrumMaster");
+const Workflow = lazyPage(() => import("./pages/Workflow"), "Workflow");
+const Plan = lazyPage(() => import("./pages/Plan"), "Plan");
+const ChatPage = lazyPage(() => import("./pages/Chat"), "ChatPage");
+const Dashboard = lazyPage(() => import("./pages/Dashboard"), "Dashboard");
+const SpendReport = lazyPage(() => import("./pages/SpendReport"), "SpendReport");
+const Skills = lazyPage(() => import("./pages/Skills"), "Skills");
+const Agents = lazyPage(() => import("./pages/Agents"), "Agents");
+const SearchPage = lazyPage(() => import("./pages/Search"), "SearchPage");
+const Features = lazyPage(() => import("./pages/Features"), "Features");
+const Wiki = lazyPage(() => import("./pages/Wiki"), "Wiki");
+const Feedback = lazyPage(() => import("./pages/Feedback"), "Feedback");
+const Roadmap = lazyPage(() => import("./pages/Roadmap"), "Roadmap");
+const Setup = lazyPage(() => import("./pages/Setup"), "Setup");
+const SetupChecklist = lazyPage(() => import("./pages/Setup"), "SetupChecklist");
+
+type Session = { state: "loading" } | { state: "setup" } | { state: "login" } | { state: "in"; username: string; preferences: OwnerPreferences } | { state: "offline" };
 
 const notifySupported = () => typeof window !== "undefined" && "Notification" in window;
 
@@ -66,7 +84,7 @@ function useFeedNotifications(feed: NoticeFeed | null) {
 }
 
 /** Screens whose address names a company, e.g. #/wiki/<company>/… (R72). */
-const COMPANY_SCREENS = new Set(["scrum-master", "workflow", "chat", "wiki", "features", "feedback", "plan", "merge-queue", "rules", "settings", "projects"]);
+const COMPANY_SCREENS = new Set(["scrum-master", "workflow", "chat", "wiki", "features", "feedback", "plan", "merge-queue", "rules", "settings", "projects", "spend"]);
 const CHOSEN = "bm-company";
 const SIDE_COLLAPSED = "bm-side-collapsed";
 function remember(id: string, set: (id: string) => void) {
@@ -97,7 +115,7 @@ function rememberCollapsed(off: boolean, set: (off: boolean) => void) {
   }
 }
 
-type Maintenance = { on: false } | { on: true; kind?: "update" | "settings" | "wrapup"; reason: string; since: string; deadline: string; runs: number; companies: number; /** BOS-349: work runs are still going, so the owner may keep chatting. */ chatOpen: boolean };
+type Maintenance = { on: false } | { on: true; kind?: "update" | "settings" | "wrapup" | "building"; reason: string; since: string; deadline: string; runs: number; companies: number; /** BOS-1600: checks on a runner that the swap waits on. */ checks?: number; checksList?: RunnerCheckView[]; /** BOS-2404: the owner's chat answers; false only while a runner is being swapped, until chatBackBy at the latest. */ chatOpen: boolean; chatBackBy?: string | null; /** BOS-1414: false once the drain is past its deadline and waits on the owner, so nothing is held for it. */ blocking?: boolean; /** BOS-1877: the drain's phase, forecast and whether it ran past it. */ phase?: "waiting" | "swapping"; expectedFinishAt?: string | null; overdue?: boolean; /** BOS-1951: merges being pushed to main (named by ticket), and a wait on nothing Boss Man can name. */ merges?: number; mergesList?: { ticket: string | null }[]; unknownWait?: boolean; /** BOS-2479: checks on a check worker (not waited for) and the latest go-ahead. */ workerChecksList?: WorkerCheckView[]; goAheadAt?: string | null; /** BOS-2056: when the owner's wrap-up was asked and which update it is for. */ wrapSince?: string; wrapForUpdate?: "server" | "runner" | "none"; /** BOS-2672: the update chain the wrap-up is tied to. */ wrapTie?: WrapTieView };
 
 /** On every page while a runner update is draining (docs/09-self-deploy.md): nothing new starts until the runs below finish. */
 function UpdateBanner({ m }: { m: Maintenance | null }) {
@@ -105,13 +123,49 @@ function UpdateBanner({ m }: { m: Maintenance | null }) {
   if (m.kind === "wrapup")
     return (
       <p className="banner" role="status" style={{ margin: "0 0 16px" }}>
-        Agents were asked to wrap up{m.runs > 0 ? `; waiting for ${m.runs} run${m.runs === 1 ? "" : "s"} to finish` : ""}. Nothing new starts until you cancel the wrap-up on Settings → Server and runner.
+        {wrapUpBannerText(m)}
       </p>
     );
-  const waiting = m.runs > 0 ? `waiting for ${m.runs} run${m.runs === 1 ? "" : "s"} in ${m.companies} ${m.companies === 1 ? "company" : "companies"} to finish` : "swapping the runners now";
+  if (m.kind === "building")
+    return (
+      <p className="banner" role="status" style={{ margin: "0 0 16px" }}>
+        A runner update is being built. New runs wait until it has gone in; runs already going carry on. Cancel it on Settings → Server and runner → Updates if you need new work to start now.
+      </p>
+    );
+  const waiting = waitingFor(m);
+  if (m.kind === "settings")
+    return (
+      <p className="banner" role="status" style={{ margin: "0 0 16px" }}>
+        {m.blocking === false
+          ? `Applying a runner setting change (for example Check slots): ${waiting}. This is not a runner update, and new runs are not held while it waits for your answer in Settings → Server and runner → Updates.`
+          : `Applying a runner setting change (for example Check slots): ${waiting}. This is not a runner update: the runner image stays the same. Nothing new starts until it is done.`}
+      </p>
+    );
+  if (m.blocking === false)
+    return (
+      <p className="banner" role="status" style={{ margin: "0 0 16px" }}>
+        Update pending: {waiting}. It is past its deadline and waits for your answer in Settings → Server and runner → Updates. New runs are not held for it.
+      </p>
+    );
+  const timing = drainTiming(m);
+  // BOS-2479: the worker checks it doesn't wait for, and the latest time it goes ahead.
+  const extras = updateWaitExtras(m);
   return (
     <p className="banner" role="status" style={{ margin: "0 0 16px" }}>
-      Update pending: {waiting}. Nothing new starts until it is done. To end the runs sooner, use "Ask agents to wrap up" on Settings → Server and runner.
+      Update pending: {waiting}. {timing ? `${timing} ` : ""}
+      {extras ? `${extras} ` : ""}Nothing new starts until it is done.{" "}
+      {m.overdue && m.phase === "waiting" ? (
+        <>
+          {m.unknownWait ? "It is running late: Boss Man cannot say what it is waiting for. " : "It is past the time given: "}
+          <a href="#/settings/updates">choose in Settings → Server and runner → Updates</a> to stop the checks and update now, keep waiting, or cancel the update. Nothing that has started is stopped unless you choose that. The chat keeps answering meanwhile.{" "}
+        </>
+      ) : null}
+      {m.wrapTie ? `${wrapUpWords(m.wrapTie, 0, atTime).banner} ` : m.wrapSince ? `Wrapping up for this update (asked at ${atTime(m.wrapSince)}): it ends by itself when the update goes in. ` : ""}
+      {m.runs > 0 && !m.wrapSince
+        ? 'To end the runs sooner, use "Ask agents to wrap up" on Settings → Server and runner → Updates.'
+        : (m.checks ?? 0) > 0
+          ? "To go ahead without waiting, use \"Stop the checks and update now\" on Settings → Server and runner → Updates: they restart from the beginning afterwards."
+          : ""}
     </p>
   );
 }
@@ -211,7 +265,16 @@ export function ServerBanner() {
   );
 }
 
-function Signed({ onLogout }: { onLogout: () => void }) {
+function Signed({ onLogout, username, initialPreferences }: { onLogout: () => void; username: string; initialPreferences: OwnerPreferences }) {
+  // The owner's per-login preferences (BOS-2689): they arrive with the sign-in answer, so nothing is drawn
+  // with the wrong choice, and a save on the settings page shows here too. A failed save leaves the old one.
+  const [prefs, setPrefs] = useState<OwnerPreferences>(initialPreferences);
+  const save = useCallback(async (patch: Partial<OwnerPreferences>) => {
+    const saved = await api<OwnerPreferences>("/api/preferences", { method: "PATCH", body: patch });
+    setPrefs(saved);
+    return saved;
+  }, []);
+  const preferences: Preferences = { prefs, save };
   const [rawRoute, go] = useRoute();
   const companies = usePoll((signal) => api<Company[]>("/api/companies", { signal }), 30_000, "companies");
   // The old Settings addresses keep working (BOS-1019): the redirect runs before anything renders, so an old
@@ -280,7 +343,7 @@ function Signed({ onLogout }: { onLogout: () => void }) {
   // the badge and the page share one request. A failure just leaves the badge off. Its stuck count (BOS-767)
   // turns the badge to the warning colour when a jam is there to see.
   const mergeQueue = usePoll(
-    (signal) => (current ? api<{ waitingCount: number; stuckCount?: number }>(`/api/companies/${current.id}/merge-queue`, { signal }).catch(() => null) : Promise.resolve(null)),
+    (signal) => (current ? api<{ waitingCount: number; lineCount?: number; stuckCount?: number }>(`/api/companies/${current.id}/merge-queue`, { signal }).catch(() => null) : Promise.resolve(null)),
     20_000,
     `merge-badge-${current?.id}`,
   );
@@ -290,6 +353,8 @@ function Signed({ onLogout }: { onLogout: () => void }) {
   // The Decisions menu badge (BOS-969): what needs the owner now, from the server's one count (the
   // Decisions page heading asks the same function), so the two can't drift. It follows the chosen
   // company and refreshes on the same poll as the queue, and on every answer.
+  // BOS-2814: what keeps agents from starting, read only while Decisions is open (the Dashboard and a task read it themselves).
+  const startBlock = useStartBlock(page === "decisions" ? current?.id : undefined);
   const decisionsTally = usePoll(
     (signal) =>
       current ? api<DecisionTally>(`/api/decisions/tally?companyId=${current.id}`, { signal }).catch(() => null) : Promise.resolve(null),
@@ -297,6 +362,35 @@ function Signed({ onLogout }: { onLogout: () => void }) {
     `decisions-tally-${current?.id}`,
   );
   useEffect(() => decisionsTally.reload(), [current?.id]);
+  // (BOS-2818) "Setup: 2 of 5" at the top of the menu while setup is open: not dismissed, not all done.
+  const setupOpen = usePoll(
+    (signal) =>
+      current
+        ? api<{ dismissed: boolean }>("/api/setup-progress", { signal })
+            .then((p) =>
+              p.dismissed
+                ? null
+                : api<{ done: boolean }[]>(`/api/companies/${current.id}/setup-checklist`, { signal }).then((items) =>
+                    !items.length || items.every((i) => i.done) ? null : { done: items.filter((i) => i.done).length, total: items.length },
+                  ),
+            )
+            .catch(() => null)
+        : Promise.resolve(null),
+    60_000,
+    `setup-open-${current?.id}`,
+  );
+  // (BOS-1485) The company switcher's figure for every company: the same tally call, once per company.
+  const companyIds = (companies.data ?? []).map((c) => c.id);
+  const companyTallies = usePoll(
+    async (signal) => {
+      const rows = await Promise.all(companyIds.map((id) => api<DecisionTally>(`/api/decisions/tally?companyId=${id}`, { signal }).catch(() => null)));
+      const out: Record<string, DecisionTally> = {};
+      companyIds.forEach((id, i) => { const t = rows[i]; if (t) out[id] = t; });
+      return out;
+    },
+    10_000,
+    `decisions-tally-all-${companyIds.join(",")}`,
+  );
   const pick = (id: string) => {
     remember(id, setChosen);
     if (COMPANY_SCREENS.has(page)) go(`${page}/${id}`);
@@ -316,16 +410,24 @@ function Signed({ onLogout }: { onLogout: () => void }) {
     if (!firstLoad.current || companies.data === null) return;
     firstLoad.current = false;
     if (companies.data.length || page !== "dashboard") return;
-    void api<{ dismissed: boolean }>("/api/setup-progress").then((p) => {
-      if (!p.dismissed) go("setup");
+    void api<{ dismissed: boolean; left?: boolean }>("/api/setup-progress").then((p) => {
+      if (!p.dismissed && !p.left) go("setup");
     }, () => {});
   }, [companies.data, page, go]);
+  // BOS-2819: the same "has a code project" test as the setup wizard (some project has a repo address). Until the
+  // projects load, or if they can't be read, the answer is yes, so a code company never loses a screen.
+  const codeProjects = usePoll((signal) => (companyId ? api<{ repoUrl: string | null }[]>(`/api/companies/${companyId}/projects`, { signal }) : Promise.resolve(null)), 60_000, `has-code-${companyId ?? "none"}`);
+  const hasCode = !Array.isArray(codeProjects.data) || codeProjects.data.some((p) => p.repoUrl);
   return (
+    <HasCodeContext.Provider value={hasCode}>
+    <PreferencesContext.Provider value={preferences}>
+    <PinnedProvider companyId={companyId}>
     <div className={`app${collapsed ? " side-collapsed" : ""}`}>
       <Sidebar
         collapsed={collapsed}
         onToggleCollapsed={() => rememberCollapsed(!collapsed, setCollapsed)}
         narrow={narrow}
+        route={route}
         active={page === "funding" || page === "rules" || page === "secrets" ? "settings" : page}
         activeAgent={route[2]}
         activeProject={route[1]}
@@ -335,30 +437,36 @@ function Signed({ onLogout }: { onLogout: () => void }) {
         onCreateCompany={createCompany}
         decisions={decisions.data ?? []}
         decisionsTally={decisionsTally.data}
+        setupOpen={setupOpen.data}
+        companyTallies={companyTallies.data ?? undefined}
         unread={feed.data?.unread ?? 0}
-        feedback={Object.values(unprocessed.data ?? {}).reduce((a, b) => a + b, 0)}
-        mergeWaiting={mergeQueue.data?.waitingCount ?? 0}
+        feedback={companyFigure(unprocessed.data, current?.id)}
+        hasCode={hasCode}
+        mergeWaiting={mergeQueue.data ? inLineOf(mergeQueue.data) : 0}
         mergeStuck={mergeQueue.data?.stuckCount ?? 0}
         notifications={permission}
         onEnableNotifications={() => void Notification.requestPermission().then(setPermission)}
         onLogout={() => void api("/api/logout", { method: "POST" }).finally(onLogout)}
       />
+      <SearchPalette companyId={companyId} go={go} prefix={current?.ticketPrefix} />
+      <Shortcuts go={go} hasProjects={(current?.projects?.length ?? 0) > 0} singleLetterKeys={prefs.singleLetterKeys} onTurnKeysOn={() => void save({ singleLetterKeys: true })} keyboardTipSeen={prefs.keyboardTipSeen} onTipSeen={() => void save({ keyboardTipSeen: true }).catch(() => {})} />
       <main>
         <UpdateBanner m={maintenance.data} />
         <HoldBanner />
         <ServerBanner />
         <NewBuildBanner newer={newer} />
         <PageGuard key={route.join("/")}>
+        <PageSuspense>
         {redirect ? null : page === "board" ? (
-          <Board companies={mine} projectId={route[1]} subpage={route[2]} go={go} onCompaniesChanged={companies.reload} />
+          <Board companies={mine} projectId={route[1]} subpage={route[2]} go={go} onCompaniesChanged={companies.reload} decisionsOpen={decisionsTally.data?.open} />
         ) : page === "chat" ? (
-          <ChatPage companies={list} companyId={companyId} agentId={route[2]} maintenance={maintenance.data} go={go} onChanged={companies.reload} />
+          <ChatPage companies={list} companyId={companyId} agentId={route[2]} messageId={route[3]} maintenance={maintenance.data} go={go} onChanged={companies.reload} />
         ) : page === "wiki" ? (
           <Wiki companies={list} companyId={companyId} slug={route.slice(2).join("/") || undefined} go={go} />
         ) : page === "agents" ? (
-          <Agents company={current} onChanged={companies.reload} />
+          <Agents company={current} agentId={route[1]} onChanged={companies.reload} />
         ) : page === "skills" ? (
-          <Skills company={current} />
+          <Skills company={current} skillId={route[1]} />
         ) : page === "features" ? (
           <Features companies={list} companyId={companyId} featureId={route[2]} go={go} />
         ) : page === "feedback" ? (
@@ -369,6 +477,10 @@ function Signed({ onLogout }: { onLogout: () => void }) {
           <Plan companies={list} companyId={companyId} go={go} />
         ) : page === "runs" ? (
           route[1] ? <Run key={route[1]} runId={route[1]} companies={list} /> : <Runs companies={list} />
+        ) : page === "merge-history" ? (
+          <MergeHistory companies={list} companyId={companyId} />
+        ) : page === "search" ? (
+          <SearchPage companyId={companyId} go={go} prefix={current?.ticketPrefix} />
         ) : page === "merge-queue" ? (
           <MergeQueue companies={list} companyId={companyId} />
         ) : page === "tickets" && route[1] ? (
@@ -378,7 +490,9 @@ function Signed({ onLogout }: { onLogout: () => void }) {
         ) : page === "workflow" ? (
           <Workflow company={current} />
         ) : page === "notifications" ? (
-          <Notifications feed={feed.data} onChanged={feed.reload} companies={companies.data} />
+          <Notifications feed={feed.data} onChanged={feed.reload} companies={companies.data} browserPermission={permission} onEnableBrowser={() => void Notification.requestPermission().then(setPermission)} />
+        ) : page === "spend" ? (
+          <SpendReport company={current} />
         ) : page === "projects" ? (
           <ProjectsPage companies={list} companyId={companyId} go={go} onChanged={companies.reload} />
         ) : page === "settings" ? (
@@ -387,16 +501,22 @@ function Signed({ onLogout }: { onLogout: () => void }) {
           </Settings>
         ) : page === "engagements" ? (
           route[1] ? <Engagement id={route[1]} /> : <Engagements />
+        ) : page === "shortcut-gone" && route[1] ? (
+          <ShortcutGone id={route[1]} />
         ) : page === "setup" ? (
           <Setup companies={list} go={go} onChanged={companies.reload} />
         ) : page === "decisions" ? (
-          <Decisions decisions={(decisions.data ?? []).filter((d) => !current || d.companyId === current.id)} elsewhere={list.filter((c) => c.id !== current?.id).map((c) => ({ id: c.id, name: c.name, count: (decisions.data ?? []).filter((d) => d.companyId === c.id).length })).filter((c) => c.count)} onPickCompany={pick} companies={mine} loaded={decisions.data !== null} agentsWorking={runs.data?.length ?? 0} advised={(advised.data ?? []).filter((a) => !current || a.companyId === current.id)} withTeam={(teamAlerts.data ?? []).filter((a) => !current || a.companyId === current.id)} closedNotices={(closedNotices.data ?? []).filter((a) => !current || a.companyId === current.id)} onAnswered={() => { decisions.reload(); decisionsTally.reload(); }} tally={decisionsTally.data} banner={<SetupChecklist companyId={current?.id} go={go} />} />
+          <Decisions decisions={(decisions.data ?? []).filter((d) => !current || d.companyId === current.id)} elsewhere={list.filter((c) => c.id !== current?.id).map((c) => ({ id: c.id, name: c.name, count: companyTallies.data?.[c.id]?.open ?? (decisions.data ?? []).filter((d) => d.companyId === c.id && !d.waiting).length })).filter((c) => c.count)} onPickCompany={pick} companies={mine} loaded={decisions.data !== null} loadError={decisions.error !== null} agentsWorking={runs.data?.length ?? 0} advised={(advised.data ?? []).filter((a) => !current || a.companyId === current.id)} withTeam={(teamAlerts.data ?? []).filter((a) => !current || a.companyId === current.id)} closedNotices={(closedNotices.data ?? []).filter((a) => !current || a.companyId === current.id)} onAnswered={() => { decisions.reload(); decisionsTally.reload(); }} tally={decisionsTally.data} startBlock={startBlock} banner={(folded: boolean) => <><MergesStuckBannerFor companyId={current?.id} /><PageSuspense fallback={null}><SetupChecklist companyId={current?.id} go={go} folded={folded} /></PageSuspense></>} />
         ) : (
-          <Dashboard company={current} />
+          <Dashboard company={current} onChanged={companies.reload}decisions={decisions.data === null ? null : decisions.data.filter((d) => !current || d.companyId === current.id)} tally={decisionsTally.data} />
         )}
+        </PageSuspense>
         </PageGuard>
       </main>
     </div>
+    </PinnedProvider>
+    </PreferencesContext.Provider>
+    </HasCodeContext.Provider>
   );
 }
 
@@ -407,7 +527,10 @@ export function App() {
       const { needsSetup } = await api<{ needsSetup: boolean }>("/api/setup");
       if (needsSetup) return setSession({ state: "setup" });
       const me = await api<{ username: string }>("/api/me");
-      setSession({ state: "in", username: me.username });
+      // The per-login preferences (BOS-2689) come with the sign-in answer, so no screen is drawn with the
+      // wrong choice; a server that can't answer reads as every default rather than holding the app up.
+      const prefs = await api<OwnerPreferences>("/api/preferences").catch(() => DEFAULT_PREFERENCES);
+      setSession({ state: "in", username: me.username, preferences: prefs });
     } catch (err) {
       setSession(err instanceof ApiError && err.status === 401 ? { state: "login" } : { state: "offline" });
     }
@@ -439,9 +562,10 @@ export function App() {
       );
     case "setup":
     case "login":
-      return <Auth firstRun={session.state === "setup"} onDone={(username) => setSession({ state: "in", username })} />;
+      // Signing in re-reads the session, and with it this login's preferences (BOS-2689).
+      return <Auth firstRun={session.state === "setup"} onDone={() => check()} />;
     case "in":
-      return <Signed onLogout={loggedOut} />;
+      return <Signed onLogout={loggedOut} username={session.username} initialPreferences={session.preferences} />;
   }
 }
 

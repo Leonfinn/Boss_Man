@@ -53,7 +53,12 @@ const HostRecord = z.object({
     baseUrl: z.string().regex(/^https:\/\/[A-Za-z0-9.-]{1,253}(:\d{1,5})?(\/[A-Za-z0-9._~/-]{0,100})?$/).optional().catch(undefined),
     /** The ntfy container's name on the host, for `docker exec`. */
     container: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/).optional().catch(undefined),
+    /** false: ntfy runs but shares no Docker network with a running server container, so the name "ntfy" can't resolve
+     * for pushes (under blue/green: start ntfy with deploy/ntfy-bluegreen.yml). Absent: not checked. */
+    serverReach: z.boolean().optional().catch(undefined),
   }).optional().catch(undefined),
+  /** BOS-1004: whether the host can seal a phone-login password (it needs openssl). Absent: an older deployer, treated as unknown. */
+  phoneLogin: z.object({ openssl: z.boolean() }).optional().catch(undefined),
   memory: z.object({ totalKb: z.number().int().nonnegative(), availableKb: z.number().int().nonnegative() }).optional().catch(undefined),
   addons: z.record(z.string(), z.string()).optional().catch(undefined),
   // BOS-986: a record of numbers and short strings, or (container_status.stopped) a short list of {name,status,exit,since}.
@@ -140,6 +145,8 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
   }
   if (r.ntfy?.baseUrl) o["ntfy.baseUrl"] = r.ntfy.baseUrl;
   if (r.ntfy?.container) o["ntfy.container"] = r.ntfy.container;
+  if (r.phoneLogin) o["phoneLogin.openssl"] = String(r.phoneLogin.openssl);
+  if (r.ntfy?.serverReach !== undefined) o["ntfy.serverReach"] = String(r.ntfy.serverReach);
   if (r.memory) { o["memory.totalKb"] = String(r.memory.totalKb); o["memory.availableKb"] = String(r.memory.availableKb); }
   for (const [k, v] of Object.entries(r.addons ?? {})) o[`addon.${k}`] = v;
   for (const [check, fields] of Object.entries(r.checks ?? {}))
@@ -155,6 +162,9 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
           o[STOPPED_CONTAINERS_KEY] = v.map((c) => `${c.name} (${c.status}${c.exit ? `, exit ${c.exit}` : ""}${c.since ? `, ${c.since}` : ""})`).join("; ");
         continue;
       }
+      // BOS-2481: no unhealthy containers means no names, and an empty fact reads as "missing" on the panel.
+      // BOS-2680: the same for the last health-probe reason.
+      if (check === "container_status" && (k === "unhealthyNames" || k === "unhealthyWhere" || k === "unhealthyReason" || k === "stagingUnhealthyNames" || k === "stagingStoppedNames") && !String(v).trim()) continue;
       o[`check.${check}.${k}`] = String(v);
     }
   for (const k of Object.keys(o)) if (!/^[A-Za-z0-9_.]{1,80}$/.test(k) || o[k]!.length > 500) delete o[k];
@@ -240,8 +250,9 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
 
   /** Every recorded fact's value, for filling `{{host.…}}` tokens. Undefined when the steps use no host token, so
    * a card without one never waits on the settings record. */
-  async function valuesFor(steps: readonly string[] | undefined): Promise<Record<string, string> | undefined> {
-    if (!steps?.some((s) => s.includes("{{"))) return undefined;
+  async function valuesFor(...fields: Array<readonly string[] | string | undefined>): Promise<Record<string, string> | undefined> {
+    // BOS-1660: every owner-visible field counts (the question, the options, triedFirst, the steps), not only the steps.
+    if (!fields.some((f) => (typeof f === "string" ? [f] : f ?? []).some((s) => s.includes("{{")))) return undefined;
     const rec = await sync();
     return Object.fromEntries(Object.entries(rec.facts).map(([k, f]) => [k, f.value]));
   }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
-import { decisions, features, ticketDependencies, tickets } from "../src/db/schema.js";
+import { eq, inArray } from "drizzle-orm";
+import { activity, decisions, features, ticketDependencies, tickets } from "../src/db/schema.js";
+import { effectiveSize, forecastMilestone } from "../src/services/planning.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp | undefined;
@@ -18,6 +19,117 @@ async function setup() {
   const ticket = async (title: string, fields: Record<string, unknown> = {}) => (await req("POST", `/api/projects/${project.id}/tickets`, { title, ...fields })).json() as { id: string };
   return { req, company, project, ticket, db: t.db };
 }
+
+describe("roadmap badge and reason (BOS-2579)", () => {
+  async function milestone(c: Awaited<ReturnType<typeof setup>>, targetDate: string) {
+    const obj = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Ship it", priority: 1 })).json();
+    return (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Launch", targetDate })).json() as { id: string };
+  }
+  const read = async (c: Awaited<ReturnType<typeof setup>>) => (await c.req("GET", "/api/roadmap?today=2026-10-16")).json()[0].objectives[0].milestones[0];
+
+  it("reads merged, live tickets as delivered: only final checks left means Live, being checked, not Late or At risk", async () => {
+    const c = await setup();
+    const m = await milestone(c, "2026-10-10");
+    const a = await c.ticket("Built and live", { milestoneId: m.id, state: "blocked" });
+    await c.ticket("Done work", { milestoneId: m.id, state: "done" });
+    await c.db.update(tickets).set({ mergeCommit: "abc123", goLiveWait: null }).where(eq(tickets.id, a.id));
+    const got = await read(c);
+    expect(got).toMatchObject({ status: "live_checked", blocked: 0 });
+    expect(got.reason).toContain("1 final check running");
+  });
+
+  it("a merged ticket still waiting to go live is not delivered, so the date still counts", async () => {
+    const c = await setup();
+    const m = await milestone(c, "2026-10-10");
+    const a = await c.ticket("Merged, not live", { milestoneId: m.id, state: "blocked" });
+    await c.db.update(tickets).set({ mergeCommit: "abc123", goLiveWait: "server" }).where(eq(tickets.id, a.id));
+    expect(await read(c)).toMatchObject({ status: "late" });
+  });
+
+  it("names an unbuilt ticket that waits on the owner's card; a blocked ticket with no card is only on track", async () => {
+    const c = await setup();
+    const m = await milestone(c, "2026-11-30");
+    const waiting = await c.ticket("Needs an answer", { milestoneId: m.id, state: "blocked" });
+    await c.ticket("Done work", { milestoneId: m.id, state: "done" });
+    expect(await read(c)).toMatchObject({ status: "on_track", reason: null, blocked: 1 });
+    const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which provider?", options: ["A", "B"], recommendedOption: "A", context: { type: "question" } }).returning();
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerDecisionId: d!.id });
+    const got = await read(c);
+    expect(got.status).toBe("at_risk");
+    expect(got.reason).toMatch(/^At risk: [A-Z]+-\d+ waits on your card\.$/);
+    // The reason names exactly the tickets it links.
+    expect(got.reasonTickets).toEqual([{ ref: expect.stringMatching(/^[A-Z]+-\d+$/), id: waiting.id }]);
+  });
+});
+
+describe("milestone What's left (BOS-2580)", () => {
+  it("puts every unfinished ticket in one group, read from its state, waits-on links and open cards", async () => {
+    const c = await setup();
+    const obj = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Ship it", priority: 1 })).json();
+    const m = (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Launch", targetDate: "2026-12-30" })).json() as { id: string };
+    const mk = (title: string, state: string) => c.ticket(title, { milestoneId: m.id, state });
+    const [card, held, quiet, running, building, note, doneT] = [await mk("Needs card", "blocked"), await mk("Held by ticket", "blocked"), await mk("Quiet check", "blocked"), await mk("Live check", "blocked"), await mk("Being built", "in_progress"), await mk("Note only", "blocked"), await mk("Finished", "done")];
+    const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which provider?", options: ["A", "B"], recommendedOption: "A", context: { type: "question" } }).returning();
+    await c.db.insert(ticketDependencies).values([
+      { blockedTicketId: card.id, blockerDecisionId: d!.id },
+      { blockedTicketId: held.id, blockerTicketId: building.id },
+    ]);
+    const old = new Date(Date.now() - 10 * 86_400_000);
+    await c.db.update(tickets).set({ mergeCommit: "abc123", goLiveWait: null, stateChangedAt: old }).where(eq(tickets.id, quiet.id));
+    await c.db.update(tickets).set({ mergeCommit: "def456", goLiveWait: null, watchUntil: new Date(Date.now() + 5 * 86_400_000) }).where(eq(tickets.id, running.id));
+    const got = (await c.req("GET", `/api/milestones/${m.id}/tickets`)).json() as Array<{ id: string; group: string | null; cardId: string | null; waits: Array<{ kind: string; text: string }> }>;
+    const by = (id: string) => got.find((r) => r.id === id)!;
+    expect(by(card.id)).toMatchObject({ group: "owner", cardId: d!.id });
+    expect(by(held.id).group).toBe("held");
+    expect(by(held.id).waits[0]!.kind).toBe("ticket");
+    expect(by(quiet.id).group).toBe("look");
+    expect(by(running.id).group).toBe("running");
+    expect(by(building.id).group).toBe("building");
+    // A block with no link recorded is held up and says so, rather than showing nothing.
+    expect(by(note.id)).toMatchObject({ group: "held" });
+    expect(by(note.id).waits[0]).toMatchObject({ kind: "note" });
+    expect(by(doneT.id).group).toBeNull();
+    // Answering the card lifts the wait on the next read.
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, d!.id));
+    const after = (await c.req("GET", `/api/milestones/${m.id}/tickets`)).json() as Array<{ id: string; group: string | null; cardId: string | null }>;
+    expect(after.find((r) => r.id === card.id)).toMatchObject({ group: "held", cardId: null });
+  });
+});
+
+describe("milestone badge, reason and What's left agree (BOS-2580)", () => {
+  it("the tickets a reason line names sit in the matching group, and Live, being checked leaves nothing unbuilt", async () => {
+    const c = await setup();
+    const obj = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Ship it", priority: 1 })).json();
+    const mkMs = async (title: string) => (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title, targetDate: "2099-01-01" })).json() as { id: string };
+    // 1. At risk because a ticket waits on the owner's card.
+    const risk = await mkMs("At risk one");
+    const waiting = await c.ticket("Waits on card", { milestoneId: risk.id, state: "blocked" });
+    await c.ticket("Plain work", { milestoneId: risk.id, state: "in_progress" });
+    const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which?", options: ["A", "B"], recommendedOption: "A", context: { type: "question" } }).returning();
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerDecisionId: d!.id });
+    // 2. Live, being checked: every unfinished ticket is merged and live.
+    const live = await mkMs("Live one");
+    const check = await c.ticket("Final check", { milestoneId: live.id, state: "blocked" });
+    await c.ticket("Done work", { milestoneId: live.id, state: "done" });
+    await c.db.update(tickets).set({ mergeCommit: "abc123", goLiveWait: null }).where(eq(tickets.id, check.id));
+
+    const ms = (await c.req("GET", "/api/roadmap?today=2026-10-16")).json()[0].objectives[0].milestones as Array<{ id: string; status: string; reason: string | null; reasonTickets: Array<{ id: string }> }>;
+    for (const m of ms) {
+      const list = (await c.req("GET", `/api/milestones/${m.id}/tickets`)).json() as Array<{ id: string; group: string | null }>;
+      const group = (id: string) => list.find((r) => r.id === id)?.group;
+      if (m.id === risk.id) {
+        expect(m.status).toBe("at_risk");
+        expect(m.reasonTickets.map((t) => t.id)).toEqual([waiting.id]);
+        for (const t of m.reasonTickets) expect(group(t.id)).toBe("owner");
+      } else {
+        expect(m.status).toBe("live_checked");
+        // Nothing unbuilt: no ticket is waiting, held or being built; the check is Running (or Needs a look once quiet).
+        expect(list.filter((r) => r.group && !["running", "look"].includes(r.group))).toEqual([]);
+        expect(group(check.id)).toMatch(/^(running|look)$/);
+      }
+    }
+  });
+});
 
 describe("roadmap", () => {
   it("groups milestones by objective and company with their progress and status", async () => {
@@ -39,7 +151,8 @@ describe("roadmap", () => {
     expect(o.keyResults[0]).toMatchObject({ title: "Beta users", progress: 0.4 });
     expect(o.milestones.map((m: { title: string; status: string; total: number; done: number }) => [m.title, m.status, m.done, m.total])).toEqual([
       ["Alpha", "late", 1, 2],
-      ["Beta", "at_risk", 1, 2],
+      // BOS-2579: a blocked ticket alone no longer turns the badge amber.
+      ["Beta", "on_track", 1, 2],
       ["Later", "no_work", 0, 0],
     ]);
 
@@ -102,6 +215,8 @@ describe("plan", () => {
     expect((await c.req("DELETE", `/api/dependencies/${decisionDep.dependencyId}`)).statusCode).toBe(422);
 
     expect((await c.req("DELETE", `/api/dependencies/${dep1.id}`)).statusCode).toBe(204);
+    const lines = (await c.db.select().from(activity).where(eq(activity.ticketId, api.id))).filter((a) => a.kind === "dependency");
+    expect(lines.map((l) => l.summary)).toContainEqual(expect.stringMatching(/^The owner removed the wait on APP-\d+ Design the API$/));
     expect((await c.db.select().from(tickets).where(eq(tickets.id, api.id)))[0]!.systemState).toBe("ready");
     expect((await c.req("GET", `/api/companies/${c.company.id}/open-tickets`)).json()).toHaveLength(4);
   });
@@ -152,5 +267,155 @@ describe("related tickets", () => {
     await c.db.update(tickets).set({ body: `Came from ${ref}.` }).where(eq(tickets.id, b.id));
     const r = (await c.req("GET", `/api/tickets/${b.id}/related`)).json();
     expect(r.mentioned.map((x: { id: string }) => x.id)).toEqual([a.id]);
+  });
+});
+
+describe("feature forecast (BOS-2396)", () => {
+  it("5+3 done, 8+2 open, one unsized, at 20 points a week: 8 done, 10 left, 1 unsized, finish 4 days out", () => {
+    const rows = [{ size: 5, done: true }, { size: 3, done: true }, { size: 8, done: false }, { size: 2, done: false }, { size: null, done: false }];
+    expect(forecastMilestone(rows, 20, null, "2026-11-23")).toMatchObject({ pointsDone: 8, pointsLeft: 10, unsized: 1, expectedFinish: "2026-11-27" });
+  });
+
+  it("shows points done/left, unsized tasks and a finish on the detail, points on the list, and none for released", async () => {
+    const c = await setup();
+    const feat = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Big one", status: "in_progress" })).json();
+    // BOS-2682: a ticket can't be filed on a released feature through the route, so the tickets are made first and then
+    // put on the feature here (the forecast is what this test is about, not the attach path).
+    const done = await c.ticket("Done 5", { state: "done" });
+    const open = await c.ticket("Open 8", { state: "in_progress" });
+    const unsized = await c.ticket("Open unsized", { state: "in_progress" });
+    const gone = await c.ticket("Cancelled 5", { state: "done", outcome: "cancelled" });
+    await c.db.update(tickets).set({ featureId: feat.id }).where(inArray(tickets.id, [done.id, open.id, unsized.id, gone.id]));
+    await c.db.update(tickets).set({ size: 5 }).where(eq(tickets.id, done.id));
+    await c.db.update(tickets).set({ size: 8 }).where(eq(tickets.id, open.id));
+    await c.db.update(tickets).set({ size: 5 }).where(eq(tickets.id, gone.id));
+    const detail = (await c.req("GET", `/api/features/${feat.id}`)).json();
+    expect(detail.forecast).toMatchObject({ pointsDone: 5, pointsLeft: 8, unsized: 1, pace: 1.25 });
+    expect(detail.forecast.expectedFinish).toBeTruthy();
+    const list = (await c.req("GET", `/api/companies/${c.company.id}/features`)).json();
+    expect(list.features.find((f: { id: string }) => f.id === feat.id)).toMatchObject({ pointsDone: 5, pointsTotal: 13 });
+    await c.req("PATCH", `/api/features/${feat.id}`, { status: "released" });
+    expect((await c.req("GET", `/api/features/${feat.id}`)).json().forecast).toBeNull();
+  });
+});
+
+describe("milestone forecast (points and pace)", () => {
+  it("splits points, reports unsized separately, and forecasts from the last 28 days", async () => {
+    const c = await setup();
+    const obj = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Launch", priority: 1 })).json();
+    const ms = (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Beta", targetDate: "2026-01-01" })).json();
+    const a = await c.ticket("Done 5", { milestoneId: ms.id, state: "done" });
+    const b = await c.ticket("Open 8", { milestoneId: ms.id, state: "in_progress" });
+    await c.ticket("Open unsized", { milestoneId: ms.id, state: "in_progress" });
+    await c.db.update(tickets).set({ size: 5 }).where(eq(tickets.id, a.id));
+    await c.db.update(tickets).set({ size: 8 }).where(eq(tickets.id, b.id));
+    const today = new Date().toISOString().slice(0, 10);
+    const f = (await c.req("GET", `/api/roadmap?today=${today}`)).json()[0].objectives[0].milestones[0].forecast;
+    // 5 points finished in 28 days = 1.25 a week; 8 left = 6.4 weeks = 45 days.
+    expect(f).toMatchObject({ pointsDone: 5, pointsLeft: 8, unsized: 1, pace: 1.25 });
+    expect(f.expectedFinish > today).toBe(true);
+    expect(f.daysLate).toBeGreaterThan(0);
+  });
+
+  it("serves an 8-week burn-up on each milestone (BOS-2397), leaving cancelled work out", async () => {
+    const c = await setup();
+    const obj = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Launch", priority: 1 })).json();
+    const ms = (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Beta" })).json();
+    const a = await c.ticket("Done 5", { milestoneId: ms.id, state: "done" });
+    const b = await c.ticket("Open 8", { milestoneId: ms.id, state: "in_progress" });
+    const x = await c.ticket("Dropped 20", { milestoneId: ms.id, state: "done", outcome: "cancelled" });
+    for (const [t, size] of [[a, 5], [b, 8], [x, 3]] as const) await c.db.update(tickets).set({ size }).where(eq(tickets.id, t.id));
+    const today = new Date().toISOString().slice(0, 10);
+    const burnup = (await c.req("GET", `/api/roadmap?today=${today}`)).json()[0].objectives[0].milestones[0].burnup;
+    expect(burnup).toHaveLength(8);
+    expect(burnup.at(-1)).toMatchObject({ weekEnd: today, done: 5, total: 13 });
+    expect(burnup[0]).toMatchObject({ done: 0, total: 0 });
+  });
+
+  it("sums 5+3 done, 8+2 left, ignores unsized points, and finishes two weeks out at 20 points per 28 days", () => {
+    const rows = [{ size: 5, done: true }, { size: 3, done: true }, { size: 8, done: false }, { size: 2, done: false }, { size: null, done: false }];
+    expect(forecastMilestone(rows, 20 / 4, "2026-12-30", "2026-11-23")).toMatchObject({ pointsDone: 8, pointsLeft: 10, unsized: 1, expectedFinish: "2026-12-07" });
+  });
+
+  // BOS-2532 (G2): on 24 Nov the owner's "N of M points done" left a sized task's points out of M. A task whose size
+  // reads 0 is not on the point scale (the size is refused now), so it counts as unsized, never as "sized, worth nothing".
+  it("BOS-2532: a task whose size reads 0 counts as unsized, so M is the whole of what is sized", () => {
+    const rows = [{ size: 3, done: true }, { size: 0, done: false }, { size: 5, done: false }];
+    expect(forecastMilestone(rows, 20, null, "2026-11-23")).toMatchObject({ pointsDone: 3, pointsLeft: 5, unsized: 1 });
+    // 3 of 8 points done, and the list under it shows two sized tasks: the two numbers now agree.
+    expect(rows.filter((r) => (r.size ?? 0) >= 1).length).toBe(2);
+  });
+
+  it("has no finish date without pace, and none is late without a target", () => {
+    expect(forecastMilestone([{ size: 3, done: false }], 0, "2026-12-01", "2026-11-23")).toMatchObject({ pointsLeft: 3, expectedFinish: null, daysLate: 0 });
+    expect(forecastMilestone([{ size: 7, done: false }], 7, null, "2026-11-23")).toMatchObject({ expectedFinish: "2026-11-30", daysLate: 0 });
+    expect(forecastMilestone([{ size: 7, done: false }], 7, "2026-11-25", "2026-11-23")).toMatchObject({ daysLate: 5 });
+  });
+});
+
+describe("one ticket set per milestone (BOS-2560)", () => {
+  it("a milestone fed only through a feature has the same done/total, status, forecast and ticket list everywhere", async () => {
+    const c = await setup();
+    const obj = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Launch", priority: 1 })).json();
+    const today = new Date().toISOString().slice(0, 10);
+    const due = new Date(Date.now() + 40 * 86_400_000).toISOString().slice(0, 10);
+    const ms = (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Beta", targetDate: due })).json();
+    const [feat] = await c.db.insert(features).values({ companyId: c.company.id, title: "Sign-in", milestoneId: ms.id }).returning();
+    const a = await c.ticket("Done 5", { state: "done" });
+    const b = await c.ticket("Open 8", { state: "in_progress" });
+    const x = await c.ticket("Dropped", { state: "done", outcome: "cancelled" });
+    for (const [t, size] of [[a, 5], [b, 8], [x, 3]] as const) await c.db.update(tickets).set({ size, featureId: feat!.id }).where(eq(tickets.id, t.id));
+
+    const m = (await c.req("GET", `/api/roadmap?today=${today}`)).json()[0].objectives[0].milestones[0];
+    // The counts, the forecast, the burn-up and the ticket list all read the same two tickets (the cancelled one is out).
+    expect([m.done, m.total]).toEqual([1, 2]);
+    expect(m.forecast).toMatchObject({ pointsDone: 5, pointsLeft: 8 });
+    expect(m.burnup.at(-1)).toMatchObject({ done: 5, total: 13 });
+    // 5 points finished in 4 weeks is its own pace, 1.25 a week: 8 left finishes in 45 days, after the date 40 days out.
+    expect(m.forecast.pace).toBe(1.25);
+    expect(m.status).toBe("at_risk");
+    expect(m.forecast.daysLate).toBeGreaterThan(0);
+    const listed = (await c.req("GET", `/api/milestones/${ms.id}/tickets`)).json();
+    expect(listed.map((r: { title: string }) => r.title).sort()).toEqual(["Done 5", "Dropped", "Open 8"]);
+    expect(listed.filter((r: { outcome: string | null }) => r.outcome !== "cancelled")).toHaveLength(m.total);
+  });
+
+  it("uses the milestone's own pace, not the company's: another milestone's finished work doesn't speed it up", async () => {
+    const c = await setup();
+    const obj = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Launch", priority: 1 })).json();
+    const today = new Date().toISOString().slice(0, 10);
+    const due = new Date(Date.now() + 40 * 86_400_000).toISOString().slice(0, 10);
+    const busy = (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Busy", targetDate: due })).json();
+    const idle = (await c.req("POST", `/api/objectives/${obj.id}/milestones`, { title: "Idle", targetDate: due })).json();
+    const d = await c.ticket("Done 8", { milestoneId: busy.id, state: "done" });
+    const o1 = await c.ticket("Open 3", { milestoneId: idle.id, state: "in_progress" });
+    for (const [t, size] of [[d, 8], [o1, 3]] as const) await c.db.update(tickets).set({ size }).where(eq(tickets.id, t.id));
+    const ms = (await c.req("GET", `/api/roadmap?today=${today}`)).json()[0].objectives[0].milestones as Array<{ title: string; status: string; forecast: { pace: number; expectedFinish: string | null } }>;
+    const idleM = ms.find((x) => x.title === "Idle")!;
+    expect(idleM.forecast).toMatchObject({ pace: 0, expectedFinish: null });
+    expect(idleM.status).toBe("on_track"); // nothing finished in 4 weeks, but it is due in 40 days
+  });
+});
+
+describe("effectiveSize (BOS-2532, BOS-2567)", () => {
+  it("gives a sized ticket its whole-number points", () => {
+    expect(effectiveSize(1)).toBe(1);
+    expect(effectiveSize(3)).toBe(3);
+    expect(effectiveSize(8)).toBe(8);
+  });
+
+  it("falls back to 0 when no size is set", () => {
+    expect(effectiveSize(null)).toBe(0);
+    expect(effectiveSize(undefined)).toBe(0);
+  });
+
+  it("counts a size that is not on the point scale as unsized, not as points", () => {
+    expect(effectiveSize(0)).toBe(0);
+    expect(effectiveSize(-2)).toBe(0);
+    expect(effectiveSize(Number.NaN)).toBe(0);
+    expect(effectiveSize(Number.POSITIVE_INFINITY)).toBe(0);
+    // A stored fraction is rounded to whole points, as the comment on the helper promises.
+    expect(effectiveSize(3.4)).toBe(3);
+    expect(effectiveSize(3.6)).toBe(4);
   });
 });

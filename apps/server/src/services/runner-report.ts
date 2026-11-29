@@ -5,7 +5,7 @@
 import { eq, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { companies, runners as runnersTable, settings } from "../db/schema.js";
-import { getHold, SWAP_PUT_BACK, SWAP_PUT_BACK_FAILED, SWAP_PUT_BACK_RUNNING, SWAP_WINDOW_MS, type Hold, type LastUpdate } from "./maintenance.js";
+import { getHold, SWAP_PUT_BACK, SWAP_PUT_BACK_FAILED, SWAP_PUT_BACK_RUNNING, midSwap, type Hold, type LastUpdate } from "./maintenance.js";
 
 /** Whether the runner's image is the one an update installed, or newer (both are date-time stamps, so they sort as strings). */
 export function imageAtLeast(have: string | null | undefined, want: string | null | undefined): boolean | null {
@@ -35,6 +35,8 @@ export type RunnerLive = {
   swapFailed?: string | null;
   /** BOS-382 slice A: the launcher froze this runner because its network guard isn't healthy. */
   guard?: { reason: string; since: string | null } | null;
+  /** BOS-2533: this company's place in the update, in one field (see phaseFor); null when no hold affects it. */
+  phase?: SwapPhase | null;
 };
 
 /** What the panel shows now: drives the tag colour and whether Start runner may be pressed. */
@@ -63,7 +65,7 @@ function historyLines(body: string): Array<{ slug: string; message: string }> {
 }
 
 /** The last update, judged against what each company's runner is doing now. */
-export function judgeUpdate(last: LastUpdate | null, live: Record<string, RunnerLive>): UpdateReport | null {
+export function judgeUpdate(last: LastUpdate | null, live: Record<string, RunnerLive>, launcherOn = true): UpdateReport | null {
   if (!last) return null;
   const base = { at: last.at, title: last.title, body: last.body };
   if (last.ok) return { ...base, state: "ok", todo: null };
@@ -92,13 +94,17 @@ export function judgeUpdate(last: LastUpdate | null, live: Record<string, Runner
     return { ...base, state: "resolved", todo: null };
   }
   // Most specific first: slice C (BOS-382) quotes the launcher error inside its own words.
+  // BOS-1486: every instruction names a button that exists. Start runner, Restart and Stop are on the Runner
+  // panel only when the launcher is on; without it the runner is started on the host.
+  const where = "Settings → Server and runner → Runner";
+  const start = launcherOn ? `press Start runner in ${where}` : "start the runner on your host (without the launcher there is no Start button); it connects by itself";
   const rules: Array<[RegExp, string]> = [
-    [/reach the launcher/i, "The launcher isn't answering: start it, then try Settings → Runner again."],
-    [new RegExp(SWAP_PUT_BACK_FAILED, "i"), "The update failed and the runner couldn't be put back: press Start runner in Settings → Runner."],
+    [/reach the launcher/i, launcherOn ? `The launcher isn't answering: start it on your host, then press Start runner in ${where}.` : "The launcher isn't answering: start the runner on your host; it connects by itself."],
+    [new RegExp(SWAP_PUT_BACK_FAILED, "i"), `The update failed and the runner couldn't be put back: ${start}.`],
     [new RegExp(SWAP_PUT_BACK, "i"), "Nothing to do now: the runner is running its previous version, and the next runner update tries again."],
-    [/network guard/i, "The runner's network guard wouldn't start: press Restart in Settings → Runner."],
-    [/Creating the runner failed|Removing the runner failed/i, "A runner couldn't be replaced: start it again from Settings → Runner."],
-    [/still not connected/i, "A runner hasn't connected since: start it again from Settings → Runner."],
+    [/network guard/i, launcherOn ? `The runner's network guard wouldn't start: press Restart in ${where}.` : "The runner's network guard wouldn't start: restart the runner on your host."],
+    [/Creating the runner failed|Removing the runner failed/i, `A runner couldn't be replaced: ${start}.`],
+    [/still not connected/i, `A runner hasn't connected since: ${start}.`],
   ];
   const todo = rules.find(([re]) => broken.some((b) => re.test(b)))?.[1] ?? "Nothing to do: this was a one-off and runs are starting normally.";
   return { ...base, state: "problem", todo };
@@ -110,7 +116,7 @@ export function clock(iso: string): string {
 }
 
 /** The live state in one line: "Runner connected since 16:23 · image 202611040849", or red "Not connected since …". */
-export function describeLive(r: RunnerLive | null): { ok: boolean; text: string; state: LiveState } {
+export function describeLive(r: RunnerLive | null, launcherOn = true): { ok: boolean; text: string; state: LiveState } {
   if (!r || !r.registered) return { ok: false, text: "No runner is registered for this company yet.", state: "none" };
   if (r.connected) return { ok: true, text: `Runner connected${r.at ? ` since ${clock(r.at)}` : ""}${r.imageVersion ? ` · image ${r.imageVersion}` : ""}`, state: "connected" };
   // BOS-382: away because of a planned swap is not a fault, and pressing Start mid-swap would race it.
@@ -122,11 +128,12 @@ export function describeLive(r: RunnerLive | null): { ok: boolean; text: string;
   if (r.swapFailed && new RegExp(SWAP_PUT_BACK_RUNNING, "i").test(r.swapFailed)) {
     return { ok: true, text: "The update failed, so the runner was put back on its previous version and is starting by itself. No need to press anything.", state: "updating" };
   }
-  if (r.swapFailed) return { ok: false, text: `Update failed: ${r.swapFailed}. Press Start runner below.`, state: "failed" };
-  if (r.guard) return { ok: false, text: `Paused: the network guard isn't working (${r.guard.reason}). Boss Man keeps retrying it and the runner carries on by itself once it works. If this lasts, press Restart below.`, state: "paused" };
+  if (r.swapFailed) return { ok: false, text: `Update failed: ${r.swapFailed}.${launcherOn ? " Press Start runner below." : " Start the runner on your host."}`, state: "failed" };
+  if (r.guard) return { ok: false, text: `Paused: the network guard isn't working (${r.guard.reason}). Boss Man keeps retrying it and the runner carries on by itself once it works. If this lasts, ${launcherOn ? "press Restart below" : "restart the runner on your host"}.`, state: "paused" };
   // A runner that is down always says what to do, whether or not an update problem is also recorded.
   const when = r.at ? ` since ${clock(r.at)}` : "";
-  return { ok: false, text: `Not connected${when} — start it again from Settings → Runner.`, state: "offline" };
+  const todo = launcherOn ? "press Start runner in Settings → Server and runner → Runner" : "start the runner on your host (without the launcher there is no Start button); it connects by itself";
+  return { ok: false, text: `Not connected${when} — ${todo}.`, state: "offline" };
 }
 
 /**
@@ -135,16 +142,30 @@ export function describeLive(r: RunnerLive | null): { ok: boolean; text: string;
  * only waiting for busy agents, a wrap-up hold, or a runner that crashed after it was swapped is not a swap:
  * that runner is just down, and Start runner must stay available.
  */
-export function swapFor(hold: Hold | null, slug: string | undefined, nowMs: number = Date.now()): Pick<RunnerLive, "swap" | "swapFailed"> {
+export function swapFor(hold: Hold | null, slug: string | undefined, nowMs: number = Date.now(), connected = false): Pick<RunnerLive, "swap" | "swapFailed"> {
   const none = { swap: null, swapFailed: null };
-  if (!hold || !slug || hold.kind === "wrapup") return none;
+  if (!hold || !slug || hold.kind === "wrapup" || hold.kind === "building") return none;
   const failed = hold.failed?.[slug];
   if (failed) return { swap: null, swapFailed: failed };
+  // BOS-2533: one rule (midSwap) says whether it is swapping: a runner that is connected again is not.
+  if (!midSwap(hold, slug, nowMs, connected)) return none;
   const t = hold.tries?.[slug];
-  if (t) return { swap: { retryAt: t.next, tries: t.n }, swapFailed: null };
-  const at = hold.swapped?.[slug];
-  if (at && nowMs - new Date(at).getTime() < SWAP_WINDOW_MS) return { swap: { retryAt: null, tries: 0 }, swapFailed: null };
-  return none;
+  return { swap: t ? { retryAt: t.next, tries: t.n } : { retryAt: null, tries: 0 }, swapFailed: null };
+}
+
+/**
+ * BOS-2533: where this company's runner is in the update, in one field so screens need not combine flags.
+ * null: no update hold affects it. "waiting for runs": a hold is on and this runner has not been recreated yet.
+ * "swapping": midSwap. "back on new image": it was recreated and is connected again. "failed": its swap failed.
+ */
+export type SwapPhase = "waiting for runs" | "swapping" | "back on new image" | "failed";
+export function phaseFor(hold: Hold | null, slug: string | undefined, nowMs: number, connected: boolean): SwapPhase | null {
+  if (!hold || !slug || hold.kind === "wrapup") return null;
+  if (hold.failed?.[slug] && !connected) return "failed";
+  if (midSwap(hold, slug, nowMs, connected)) return "swapping";
+  const touched = !!(hold.swapped?.[slug] || hold.tries?.[slug] || hold.failed?.[slug]);
+  if (touched) return connected ? "back on new image" : null; // recreated, away past the window, not failed: just down, no phase
+  return "waiting for runs";
 }
 
 type MaintenanceLike = { status: () => Promise<{ last?: LastUpdate | null }> };
@@ -156,6 +177,8 @@ export type RunnerReportDeps = {
   connectedSince: (runnerId: string) => Date | null;
   /** The launcher's view of a company's container; absent or null when the launcher is off (launcherService.status). */
   launcher?: (companyId: string) => Promise<{ slug: string; container: { state: string; status: string; image: string; guardReason?: string; guardSince?: string } | null; error?: string } | null>;
+  /** BOS-1486: whether the launcher is on. Start runner, Restart and Stop exist only then; absent counts as on. */
+  launcherOn?: () => boolean;
 };
 
 const SLUG_KEY = "runner-slug:";
@@ -180,14 +203,16 @@ export function runnerReportService(db: Db, maintenance: MaintenanceLike, deps: 
     if (!runner) return { registered: false, connected: false, at: null, imageVersion: null, fault };
     const connected = deps.isConnected(runner.id);
     const since = connected ? deps.connectedSince(runner.id) : null;
-    return { registered: true, connected, at: (since ?? runner.lastSeenAt)?.toISOString() ?? null, imageVersion: runner.imageVersion, fault, guard, ...swapFor(hold ?? null, slug, nowMs()) };
+    return { registered: true, connected, at: (since ?? runner.lastSeenAt)?.toISOString() ?? null, imageVersion: runner.imageVersion, fault, guard, ...swapFor(hold ?? null, slug, nowMs(), connected), phase: phaseFor(hold ?? null, slug, nowMs(), connected) };
   }
 
   return {
     /** Whether this company's own runner swap is under way right now (server_status `swapping`). */
     async swappingFor(companyId: string): Promise<boolean> {
       const slug = (await slugs()).get(companyId);
-      return !!swapFor(await getHold(db), slug, nowMs()).swap;
+      const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, companyId));
+      const connected = runner ? deps.isConnected(runner.id) : false;
+      return !!swapFor(await getHold(db), slug, nowMs(), connected).swap;
     },
 
     /** The update panel: every runner's live state first, then the last update as history. */
@@ -208,7 +233,7 @@ export function runnerReportService(db: Db, maintenance: MaintenanceLike, deps: 
         } else now.push({ slug: c.name, name: c.name, ...l });
       }
       const { last } = await maintenance.status();
-      return { live: now, update: judgeUpdate(last ?? null, live) };
+      return { live: now, update: judgeUpdate(last ?? null, live, deps.launcherOn?.() ?? true) };
     },
 
     /** One company's Settings → Runner: the same live-first state, and the same rule for a past problem. */
@@ -221,7 +246,8 @@ export function runnerReportService(db: Db, maintenance: MaintenanceLike, deps: 
       const { last } = await maintenance.status();
       // A company a problem's lines don't name gets no blame for it; a named one is judged by what its runner is doing now.
       const named = !!last && !last.ok && !reportNames(last, slug) && !!slug;
-      return { live: describeLive(live), last: last && !named ? judgeUpdate(last, slug ? { [slug]: live } : {}) : null };
+      const launcherOn = deps.launcherOn?.() ?? true;
+      return { live: describeLive(live, launcherOn), last: last && !named ? judgeUpdate(last, slug ? { [slug]: live } : {}, launcherOn) : null };
     },
   };
 }

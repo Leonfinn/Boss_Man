@@ -1,9 +1,10 @@
 // Steering and stopping agents (R37). The owner, or a CEO for its own company, can send a
 // message into a running agent's session or stop it. A message for a run that has already
 // ended wakes the agent again on the same ticket with the message instead.
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
+import { agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
+import { record } from "./activity.js";
 import type { runnersService } from "./runners.js";
 
 /**
@@ -21,6 +22,8 @@ export function runOriginQuery(alias: string) {
     // A review wake carries its tickets in the note; the card names them from here.
     wakeNote: sql<string | null>`(select w."note" from "wakes" w where w."run_id" = ${table}."id" limit 1)`,
     runTicketId: sql<string | null>`${table}."run_ticket_id"`,
+    /** The account the run was paid from (BOS-1943): the one the scheduler picked at launch, else the agent's own. */
+    account: sql<string | null>`coalesce((select f."name" from "funding_sources" f where f."id" = ${table}."funding_source_id"), (select f."name" from "funding_sources" f join "agents" ag on ag."funding_source_id" = f."id" where ag."id" = ${table}."agent_id"))`,
     /** The ticket's reference (HOL-12), for the "Working on" headline (BOS-254). */
     runTicketRef: sql<string | null>`(select case when t."number" is null then null else coalesce(nullif(c."ticket_prefix", ''), 'T') || '-' || t."number"::text end from "tickets" t left join "companies" c on c."id" = t."company_id" where t."id" = ${table}."ticket_id")`,
   };
@@ -38,6 +41,17 @@ export async function liveRuns(db: Db, companyId: string) {
     .leftJoin(tickets, eq(tickets.id, runs.ticketId))
     .where(and(eq(runs.companyId, companyId), isNull(runs.endedAt)))
     .orderBy(asc(runs.startedAt));
+}
+
+/** The Runs page's result filter. The same split as its Failed / Interrupted / Finished tags (Runs.tsx outcomeTag). */
+export type RunResult = "finished" | "failed" | "interrupted";
+
+export function resultWhere(result: RunResult) {
+  const failed = sql`${runs.outcome} like 'error%'`;
+  if (result === "failed") return failed;
+  if (result === "interrupted") return eq(runs.outcome, "interrupted");
+  // Finished is every other end (the tag's fallback), so a null outcome counts as finished too.
+  return sql`not (coalesce(${runs.outcome}, '') like 'error%' or coalesce(${runs.outcome}, '') in ('interrupted', 'cancelled') or coalesce(${runs.outcome}, '') like 'stopped%' or coalesce(${runs.outcome}, '') like 'lost%')`;
 }
 
 export class RunError extends Error {
@@ -58,6 +72,16 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
   let wake: WakeHook | null = null;
   const now = deps.now ?? (() => new Date());
 
+  /** A queued or deferred wake of this company that has not started; else 404 (another company's wake looks missing). */
+  async function waitingWake(companyId: string, wakeId: string) {
+    const [w] = await db
+      .select({ id: wakes.id, agentId: wakes.agentId, ticketId: wakes.ticketId, reason: wakes.reason })
+      .from(wakes)
+      .where(and(eq(wakes.id, wakeId), eq(wakes.companyId, companyId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)));
+    if (!w) throw new RunError(404, "That agent is not waiting to start any more.");
+    return w;
+  }
+
   async function load(runId: string, companyId?: string) {
     const [r] = await db.select().from(runs).where(eq(runs.id, runId));
     if (!r || (companyId && r.companyId !== companyId)) throw new RunError(404, "No such run.");
@@ -70,8 +94,92 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
       wake = hook;
     },
 
+    /**
+     * Agents woken but not started yet (BOS-2320): the company's queued and deferred wakes in launch
+     * order (priority, then age). The note is left out on purpose: it can hold a decision's answer.
+     */
+    async waiting(companyId: string) {
+      return db
+        .select({
+          id: wakes.id,
+          agentId: wakes.agentId,
+          agent: agents.name,
+          ticketId: wakes.ticketId,
+          ticket: tickets.title,
+          ticketRef: sql<string | null>`case when ${tickets.number} is null then null else coalesce(nullif((select ${companies.ticketPrefix} from ${companies} where ${companies.id} = ${wakes.companyId}), ''), 'T') || '-' || ${tickets.number}::text end`,
+          reason: wakes.reason,
+          status: wakes.status,
+          statusReason: wakes.statusReason,
+          notBefore: wakes.notBefore,
+          createdAt: wakes.createdAt,
+        })
+        .from(wakes)
+        .leftJoin(agents, eq(agents.id, wakes.agentId))
+        .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
+        .where(and(eq(wakes.companyId, companyId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
+        .orderBy(desc(wakes.priority), asc(wakes.createdAt));
+    },
+
+    /**
+     * Start a waiting wake now (BOS-2328): clears its not-before time and deferral so the scheduler's next
+     * pass considers it. It changes no limit: the scheduler still applies run slots and company limits and
+     * may defer it again with its reason. The owner's reason goes to the activity log.
+     */
+    async startWaiting(companyId: string, wakeId: string, reason?: string) {
+      const w = await waitingWake(companyId, wakeId);
+      await db.update(wakes).set({ status: "queued", statusReason: null, notBefore: null }).where(eq(wakes.id, w.id));
+      await record(db, { companyId, kind: "wake_start_now", agentId: null, ticketId: w.ticketId, summary: `The owner started a waiting wake now${reason ? `: ${reason}` : ""}`, detail: { actor: "owner", wakeId: w.id, wakeAgentId: w.agentId, wakeReason: w.reason, why: reason ?? null } });
+      return { id: w.id };
+    },
+
+    /** Remove a waiting wake that is no longer wanted (BOS-2328), with the owner's reason in the activity log. */
+    async cancelWaiting(companyId: string, wakeId: string, reason?: string) {
+      const w = await waitingWake(companyId, wakeId);
+      await db.delete(wakes).where(eq(wakes.id, w.id));
+      await record(db, { companyId, kind: "wake_cancelled", agentId: null, ticketId: w.ticketId, summary: `The owner cancelled a waiting wake${reason ? `: ${reason}` : ""}`, detail: { actor: "owner", wakeId: w.id, wakeAgentId: w.agentId, wakeReason: w.reason, why: reason ?? null } });
+      return { id: w.id };
+    },
+
+    /** Where a waiting wake stands now, for the row after "Start now": still waiting, with why, or started. */
+    async wakeState(companyId: string, wakeId: string) {
+      const [w] = await db.select({ status: wakes.status, statusReason: wakes.statusReason, runId: wakes.runId }).from(wakes).where(and(eq(wakes.id, wakeId), eq(wakes.companyId, companyId)));
+      return w ?? null;
+    },
+
     /** Runs that have finished, newest first, with what they cost. */
-    async recent(limit = 50, companyId?: string) {
+    /** Why runs that ended in the last `days` days started: per wake reason, runs and cost, largest first (BOS-2437). */
+    async reasonSummary(companyId?: string, days = 7, now = new Date()) {
+      const since = new Date(now.getTime() - days * 86_400_000);
+      const where = and(isNotNull(runs.endedAt), gt(runs.endedAt, since), companyId ? eq(runs.companyId, companyId) : undefined);
+      const counts = await db
+        .select({ reason: wakes.reason, runs: sql<number>`count(distinct ${runs.id})::int` })
+        .from(runs)
+        .leftJoin(wakes, eq(wakes.runId, runs.id))
+        .where(where)
+        .groupBy(wakes.reason);
+      const costs = await db
+        .select({ reason: wakes.reason, micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` })
+        .from(runs)
+        .leftJoin(wakes, eq(wakes.runId, runs.id))
+        .innerJoin(costEvents, eq(costEvents.runId, runs.id))
+        .where(where)
+        .groupBy(wakes.reason);
+      const costOf = new Map(costs.map((c) => [c.reason, Number(c.micros)]));
+      const total = counts.reduce((n, r) => n + r.runs, 0);
+      return counts
+        .map((r) => ({ reason: r.reason, runs: r.runs, costMicros: costOf.get(r.reason) ?? 0, share: total ? r.runs / total : 0 }))
+        .sort((a, b) => b.runs - a.runs || b.costMicros - a.costMicros);
+    },
+
+    async recent(limit = 50, companyId?: string, filter: { agentId?: string; result?: RunResult; before?: Date; q?: string; reason?: string } = {}) {
+      // "BOS-2250" (any case) finds the runs on that ticket by its ref; other text matches the ticket title.
+      const text = filter.q?.trim();
+      const ref = text ? /^([a-z][a-z0-9]*)-(\d+)$/i.exec(text) : null;
+      const byTicket = !text
+        ? undefined
+        : ref
+          ? sql`${tickets.number} = ${Number(ref[2])} and upper(coalesce((select ${companies.ticketPrefix} from ${companies} where ${companies.id} = ${tickets.companyId}), 'T')) = ${ref[1]!.toUpperCase()}`
+          : sql`${tickets.title} ilike ${`%${text.replace(/[\\%_]/g, "\\$&")}%`}`;
       const rows = await db
         .select({ id: runs.id, companyId: runs.companyId, agent: agents.name, agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, model: runs.model, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome , purpose: runs.purpose, reason: wakes.reason, note: wakes.note, ...runOriginQuery("runs"), inputTokens: runs.inputTokens, outputTokens: runs.outputTokens, cachedReadTokens: runs.cachedReadTokens, cachedWriteTokens: runs.cachedWriteTokens, fundingKind: fundingSources.kind })
         .from(runs)
@@ -80,7 +188,17 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
         .leftJoin(wakes, eq(wakes.runId, runs.id))
         // How the agent is paid for decides whether the page shows tokens or money (R67).
         .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
-        .where(companyId ? and(isNotNull(runs.endedAt), eq(runs.companyId, companyId)) : isNotNull(runs.endedAt))
+        .where(
+          and(
+            isNotNull(runs.endedAt),
+            companyId ? eq(runs.companyId, companyId) : undefined,
+            filter.agentId ? eq(runs.agentId, filter.agentId) : undefined,
+            filter.before ? lt(runs.endedAt, filter.before) : undefined,
+            filter.result ? resultWhere(filter.result) : undefined,
+            byTicket,
+            filter.reason ? eq(wakes.reason, filter.reason) : undefined,
+          ),
+        )
         .orderBy(desc(runs.endedAt))
         .limit(limit);
       const costs = rows.length
@@ -104,6 +222,10 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
         ? await db.select({ name: agents.name, fundingKind: fundingSources.kind }).from(agents).leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.id, run.agentId))
         : [];
       const [ticket] = run.ticketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, run.ticketId)) : [];
+      // The account the run was paid from (BOS-1943): the one picked at launch, else the agent's own.
+      const [launchAccount] = run.fundingSourceId ? await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId)) : [];
+      const [agentAccount] = !launchAccount && run.agentId ? await db.select({ name: fundingSources.name }).from(agents).innerJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.id, run.agentId)) : [];
+      const account = launchAccount ?? agentAccount;
       const limit = Math.min(Math.max(opts.limit ?? 500, 1), 1000);
       const rows = await db
         .select({ id: runnerEvents.id, seq: runnerEvents.seq, type: runnerEvents.type, payload: runnerEvents.payload, at: runnerEvents.occurredAt })
@@ -119,7 +241,7 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
         .limit(limit);
       const [spent] = await db.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
       return {
-        run: { id: run.id, companyId: run.companyId, agent: agent?.name ?? null, ticketId: run.ticketId, ticket: ticket?.title ?? null, model: run.model, startedAt: run.startedAt, endedAt: run.endedAt, outcome: run.outcome, costMicros: Number(spent?.micros ?? 0), inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens, fundingKind: agent?.fundingKind ?? null },
+        run: { id: run.id, companyId: run.companyId, agent: agent?.name ?? null, account: account?.name ?? null, ticketId: run.ticketId, ticket: ticket?.title ?? null, model: run.model, startedAt: run.startedAt, endedAt: run.endedAt, outcome: run.outcome, costMicros: Number(spent?.micros ?? 0), inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens, fundingKind: agent?.fundingKind ?? null },
         items: rows.map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload })),
         next: rows.at(-1)?.seq ?? opts.after ?? 0,
         more: rows.length === limit,

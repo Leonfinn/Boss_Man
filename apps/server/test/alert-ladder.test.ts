@@ -178,10 +178,10 @@ describe("the alert ladder (BOS-64)", () => {
     expect((await ladderOf(d.id)).ladder.rung).toBe("ceo");
     const noSteps = await ceo.callTool({ name: "decisions", arguments: { action: "escalate", id: d.id, triedFirst: "Parked the ticket and checked both agents' last runs", ownerMustDo: true } });
     expect(textOf(noSteps)).toMatch(/give steps/);
-    const ok = await ceo.callTool({ name: "decisions", arguments: { action: "escalate", id: d.id, triedFirst: "Parked the ticket and checked both agents' last runs; it needs the Penpot login", ownerMustDo: true, steps: ["Open Settings → Secrets", "Add PENPOT_PASSWORD"] } });
+    const ok = await ceo.callTool({ name: "decisions", arguments: { action: "escalate", id: d.id, triedFirst: "Parked the ticket and checked both agents' last runs; it needs the Penpot login", ownerMustDo: true, openingWhy: "Penpot designs can be read again.", minutes: 3, steps: ["Open Settings → Secrets", "In Settings → Secrets, add PENPOT_PASSWORD"] } });
     expect(isError(ok)).toBe(false);
     const c = await ladderOf(d.id);
-    expect(c).toMatchObject({ triedFirst: expect.stringContaining("Penpot login"), steps: ["Open Settings → Secrets", "Add PENPOT_PASSWORD"] });
+    expect(c).toMatchObject({ triedFirst: expect.stringContaining("Penpot login"), steps: ["Open Settings → Secrets", "In Settings → Secrets, add PENPOT_PASSWORD"] });
     expect((await ctx.db.select().from(decisions).where(eq(decisions.id, d.id)))[0]!.tier).toBe("owner");
     expect(await ownerNotified(d.id)).toHaveLength(1);
   });
@@ -380,6 +380,15 @@ describe("the alert ladder (BOS-64)", () => {
     expect((after.context as { ladder: Ladder }).ladder.rung).toBe("scrum_master");
     // A late pass on it is refused.
     expect(isError(await (await client(ctx.sm.id)).callTool({ name: "watchdog", arguments: { action: "pass_alert", alertId: b.id, reason: "too late" } }))).toBe(true);
+  });
+
+  it("raising a host_warning alert queues a CEO wake straight away (BOS-2721)", async () => {
+    await ctx.switchOn();
+    const d = (await ctx.alerts.raise({ companyId: ctx.companyId, kind: "host_warning", from: "ceo", question: "Settings → This host has shown a check", dedupeKey: "alert:host-warning:check.container_status.unhealthy", clearWhen: [{ kind: "hostWarningGone", key: "check.container_status.unhealthy" }] }))!;
+    expect(d.rung).toBe("ceo");
+    const ws = await alertWakes();
+    expect(ws.map((w) => w.agentId)).toEqual([ctx.ceo.id]);
+    expect(ws[0]).toMatchObject({ reason: "ceo reply", status: "queued" });
   });
 
   it("the CEO rung has an hourly cap; past it an owner-ceiling alert goes to the owner", async () => {
@@ -666,7 +675,8 @@ describe("permission cards carry the CEO's advice (BOS-233)", () => {
 describe("a re-asked permission card and the CEO's handover clock (DR-048 #3)", () => {
   // Temp-file cleanup: a destructive command whose only paths are entries directly in /tmp, so the built-in
   // guard sends it to the CEO first (TEMP_CLEANUP_RULE). This is the shape of card DR-048 describes.
-  const CMD = "rm -rf /tmp/kit-0aefe522-export /tmp/kit-0aefe522-export.log";
+  // It re-creates the folder, so it still needs the CEO: a plain delete of /tmp entries is allowed with no card (BOS-1453).
+  const CMD = "rm -rf /tmp/kit-0aefe522-export /tmp/kit-0aefe522-export.log && mkdir /tmp/kit-0aefe522-export";
   // The runners deny a request after 10 minutes (session-manager.ts); the ladder's outer cap is 20 minutes from
   // the raise (CEO_OUTER_CAP_MINUTES), which is the one that must reach the owner when the CEO never settles it.
 

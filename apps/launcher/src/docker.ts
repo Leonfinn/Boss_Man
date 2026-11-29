@@ -12,7 +12,7 @@ export class DockerError extends Error {
 }
 
 export type ContainerSummary = { Id: string; Names: string[]; Image: string; ImageID?: string; State: string; Status: string; Labels: Record<string, string>; Created: number };
-export type ContainerInfo = { Id: string; Name: string; Config: { Labels: Record<string, string> | null; Env?: string[] | null }; HostConfig?: { Memory?: number }; State: { Status: string; StartedAt?: string; ExitCode?: number; Health?: { Status: string } }; NetworkSettings?: { Networks?: Record<string, unknown> | null } };
+export type ContainerInfo = { Id: string; Name: string; Config: { Labels: Record<string, string> | null; Env?: string[] | null }; HostConfig?: { Memory?: number }; Mounts?: { Type?: string; Source?: string; Destination?: string }[]; State: { Status: string; StartedAt?: string; ExitCode?: number; Health?: { Status: string } }; NetworkSettings?: { Networks?: Record<string, unknown> | null } };
 /** One Docker event, as far as the launcher reads it: a container start, a restart or a die (a crash). */
 export type DockerEvent = { Type?: string; Action?: string; Actor?: { ID?: string; Attributes?: Record<string, string> } };
 
@@ -60,6 +60,12 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       if (r.status === 404) return null;
       return r.status === 200 && r.json ? r.json : fail(r, "Inspecting the container failed");
     },
+    /** The daemon's version and OS type, for the runner's platform fingerprint (DR-049); null if it won't say. */
+    async hostInfo(): Promise<{ dockerVersion: string; osType: string } | null> {
+      const r = await call<{ ServerVersion?: string; OSType?: string }>("GET", "/info");
+      if (r.status !== 200 || !r.json) return null;
+      return { dockerVersion: r.json.ServerVersion ?? "unknown", osType: r.json.OSType ?? "unknown" };
+    },
     /** The id an image tag points at now, or null if there is no such image. */
     async imageId(ref: string): Promise<string | null> {
       const r = await call<{ Id: string }>("GET", `/images/${encodeURIComponent(ref)}/json`);
@@ -69,6 +75,52 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
     async create(name: string, spec: unknown): Promise<string> {
       const r = await call<{ Id: string }>("POST", `/containers/create?name=${encodeURIComponent(name)}`, spec);
       return r.status === 201 && r.json ? r.json.Id : fail(r, "Creating the runner failed");
+    },
+    /** Makes a named volume with labels (BOS-2803). Docker answers 201 with the existing volume when the name is taken, so it is safe to repeat. */
+    async createVolume(name: string, labels: Record<string, string>): Promise<void> {
+      const r = await call("POST", "/volumes/create", { Name: name, Labels: labels });
+      if (r.status !== 201 && r.status !== 200) fail(r, "Creating the volume failed");
+    },
+    /** Volumes no container uses (Docker's own "dangling" filter), with their labels (BOS-2926). */
+    async unusedVolumes(): Promise<{ Name: string; Labels: Record<string, string> | null; CreatedAt?: string }[]> {
+      const r = await call<{ Volumes: { Name: string; Labels: Record<string, string> | null; CreatedAt?: string }[] | null }>("GET", `/volumes?filters=${encodeURIComponent(JSON.stringify({ dangling: ["true"] }))}`);
+      if (r.status !== 200) fail(r, "Listing unused volumes failed");
+      return r.json?.Volumes ?? [];
+    },
+    /** Disk used per volume name in bytes, from Docker's disk-usage report (slow on a big host; the one-off clear-up reads it once). Missing or -1 sizes are left out (BOS-2936). */
+    async volumeSizes(): Promise<Record<string, number>> {
+      const r = await call<{ Volumes: { Name: string; UsageData?: { Size?: number } | null }[] | null }>("GET", "/system/df?type=volume");
+      if (r.status !== 200) fail(r, "Reading volume sizes failed");
+      const out: Record<string, number> = {};
+      for (const v of r.json?.Volumes ?? []) if (typeof v.UsageData?.Size === "number" && v.UsageData.Size >= 0) out[v.Name] = v.UsageData.Size;
+      return out;
+    },
+    /** Removes one volume. No force: Docker refuses one a container uses (409), which is the safe answer. Gone already is fine. */
+    async removeVolume(name: string): Promise<boolean> {
+      const r = await call("DELETE", `/volumes/${encodeURIComponent(name)}`);
+      if (r.status === 204 || r.status === 404) return true;
+      if (r.status === 409) return false;
+      return fail(r, "Removing the volume failed");
+    },
+    /**
+     * Waits for a container to stop and returns how it ended: its exit code, or null when it didn't stop
+     * within `timeoutMs` (the caller then kills it). Used for the one-shot Claude pack installer (BOS-972).
+     *
+     * Polls `GET /containers/{id}/json` rather than `POST /wait`: `/wait` blocks with no bytes until the
+     * container stops, and `call`'s FIXED 60 s socket timeout would destroy the request long before a real
+     * `npm ci` (minutes) finished. Polling each returns at once, so the 60 s timeout never bites and the
+     * caller's own (15-minute) budget is what decides. Waits `pollMs` between looks, not a tight loop.
+     */
+    async wait(id: string, timeoutMs: number): Promise<{ stopped: boolean; exitCode: number | null }> {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const r = await call<{ State?: { Running?: boolean; ExitCode?: number } }>("GET", `/containers/${encodeURIComponent(id)}/json`);
+        const state = r.status === 200 ? r.json?.State : undefined;
+        if (state && state.Running === false) return { stopped: true, exitCode: typeof state.ExitCode === "number" ? state.ExitCode : null };
+        const left = deadline - Date.now();
+        if (left <= 0) return { stopped: false, exitCode: null };
+        await new Promise((res) => setTimeout(res, Math.min(pollMs, left)));
+      }
     },
     async start(id: string) {
       const r = await call("POST", `/containers/${encodeURIComponent(id)}/start`);
@@ -110,13 +162,16 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       if (r.status !== 204 && r.status !== 304) fail(r, "Stopping the runner failed");
     },
     /**
-     * Stops (30 s for the runner to finish its journal write) and removes it. Volumes and binds stay.
+     * Stops (30 s for the runner to finish its journal write) and removes it. Named volumes and binds stay.
+     * Its anonymous volumes go with it (`v=1`, BOS-2926): the runner image declares VOLUME lines, so a container that
+     * doesn't mount all of them (the pack installer) gets a fresh anonymous volume per path, orphaned for good when
+     * the container is removed without `v=1`. `v=1` never touches a named volume or a bind.
      * Another removal finishing it ("already in progress") is not a failure: waits for it to be gone, then returns.
      */
     async remove(id: string): Promise<void> {
       const stop = await call("POST", `/containers/${encodeURIComponent(id)}/stop?t=30`);
       if (stop.status !== 204 && stop.status !== 304 && stop.status !== 404) fail(stop, "Stopping the runner failed");
-      const r = await call("DELETE", `/containers/${encodeURIComponent(id)}?force=1`);
+      const r = await call("DELETE", `/containers/${encodeURIComponent(id)}?force=1&v=1`);
       if (r.status === 204 || r.status === 404) return;
       // Another remove (a deploy, compose recreating the container) got there first: Docker answers
       // 409 "removal of container X is already in progress". That is not a failure; wait for the

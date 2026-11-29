@@ -104,7 +104,7 @@ describe.skipIf(!live)("the runner's git in a clone, fenced (BOS-323)", () => {
     git(dir, "--git-dir", evilGit, "config", "filter.planted.clean", `sh -c 'touch ${outside}/filter; cat'`);
     writeFileSync(path.join(evilGit, "info", "attributes"), "* filter=planted\n");
     writeFileSync(path.join(dir, "left.txt"), "uncommitted\n");
-    rmSync(path.join(dir, ".git"), { recursive: true, force: true });
+    rmSync(path.join(dir, ".git"), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     writeFileSync(path.join(dir, ".git"), `gitdir: ${evilGit}\n`);
     await ws.checkpoint(spec, "after a turn").catch(() => undefined);
     await ws.diff(spec).catch(() => undefined);
@@ -125,6 +125,17 @@ describe.skipIf(!live)("the runner's git in a clone, fenced (BOS-323)", () => {
   it("refuses git in a clone without the shared repo to fence it with", async () => {
     const { ws, dir } = await ticket(true);
     await expect((ws as unknown as { git(a: string[], o: object): Promise<string> }).git(["status"], { cwd: dir })).rejects.toThrow(/can't be fenced|only runs in one of its own repos/);
+  });
+
+  // BOS-1470: a failed fenced git used to surface only as "Command failed: perl .../landlock.pl --ro ...", with no reason.
+  it("says why a fenced git failed (its stderr and exit code), not only the fence command line", async () => {
+    const { ws, dir, repo } = await ticket(true);
+    const err = await (ws as unknown as { git(a: string[], o: object): Promise<string> })
+      .git(["rev-parse", "--verify", "refs/heads/no-such-branch-1470"], { cwd: dir, repo })
+      .then(() => null, (e: Error) => e);
+    expect(err).not.toBeNull();
+    expect(err!.message).toMatch(/^fenced git rev-parse failed \(exit \d+\): .*no-such-branch-1470|^fenced git rev-parse failed \(exit \d+\): fatal/);
+    expect(err!.message).not.toMatch(/landlock\.pl/);
   });
 
   it("gives an agent fenced in a clone no write to the shared repo, where a worktree's agent may write objects", async () => {

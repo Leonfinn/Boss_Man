@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { screenExtras, type Package } from "../src/services/company-import.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -111,7 +112,100 @@ describe("company import (docs/11, step 2)", () => {
     expect(pre.warnings.join(" ")).toContain("standing rules");
   });
 
-  // BOS-198: lists of reviewers survive the trip, and an older package's "marked" cells name its marked agent.
+  // BOS-2169: deploy targets and the company's own permission rules travel; Allow comes back as Ask me.
+describe("deploy targets and permission rules in a package (BOS-2169)", () => {
+  it("exports and imports them, keeping order, remapping agents and refusing what isn't safe", async () => {
+    const { req } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Moving Co" })).json() as { company: { id: string } };
+    const cid = company.id;
+    const ann = (await req("POST", `/api/companies/${cid}/agents`, { name: "Ann", template: "engineer" })).json() as { id: string };
+    const project = (await req("POST", `/api/companies/${cid}/projects`, { name: "Site" })).json() as { id: string };
+    expect(project.id).toBeTruthy();
+    const prodRes = await req("POST", `/api/companies/${cid}/deploy-targets`, { name: "Production", kind: "ssh", endpoint: "deploy@example.com", isProduction: true });
+    expect([prodRes.statusCode, prodRes.body]).toEqual([201, expect.anything()]);
+    const prod = prodRes.json() as { id: string };
+    await req("POST", `/api/companies/${cid}/deploy-targets`, { name: "Staging", kind: "docker", endpoint: "tcp://192.168.1.50:2375", requiresApproval: true });
+    const secret = (await req("POST", "/api/secrets", { name: "Deploy key", kind: "generic", value: "sk-live-abc-1234567890" })).json().secret.id as string;
+    expect((await req("POST", `/api/secrets/${secret}/grants`, { companyId: cid, envName: "DEPLOY_KEY", deployTargetId: prod.id })).statusCode).toBe(201);
+    // Two company rules (the second limited to Ann) and a global one that must stay home.
+    await req("POST", "/api/policy-rules", { companyId: cid, name: "Restarts are fine", match: { commandPattern: "^docker\\s+restart\\b" }, outcome: "allow" });
+    await req("POST", "/api/policy-rules", { companyId: cid, name: "Ann's deletes go to the CEO", match: { kinds: ["delete"], agentIds: [ann.id] }, outcome: "ceo" });
+    await req("POST", "/api/policy-rules", { companyId: null, name: "Global rule", match: { commandPattern: "^whoami$" }, outcome: "deny" });
+
+    const files = unzipSync(new Uint8Array((await req("GET", `/api/companies/${cid}/export`)).rawPayload));
+    const exportedRules = JSON.parse(strFromU8(files["permission-rules.json"]!)) as Array<{ name: string; condition: { agents?: string[]; agentIds?: string[] } }>;
+    expect(exportedRules.map((r) => r.name)).toEqual(["Restarts are fine", "Ann's deletes go to the CEO"]);
+    expect(exportedRules[1]!.condition).toEqual({ kinds: ["delete"], agents: ["Ann"] });
+    const exportedTargets = JSON.parse(strFromU8(files["deploy-targets.json"]!)) as Array<{ name: string; secrets: Array<{ name: string; envName: string }>; rules: unknown }>;
+    expect(exportedTargets.map((t) => t.name)).toEqual(["Production", "Staging"]);
+    expect(exportedTargets[0]!.secrets).toEqual([{ name: "Deploy key", kind: "generic", envName: "DEPLOY_KEY", agents: [] }]);
+    expect(exportedTargets[0]!.rules).toEqual({});
+    expect(strFromU8(files["deploy-targets.json"]!) + strFromU8(files["secrets.json"]!)).not.toContain("sk-live");
+    expect(JSON.parse(strFromU8(files["secrets.json"]!))).toEqual([]);
+
+    // Add a hostile target (raw Docker socket), a duplicate name and a rule naming an unknown agent.
+    // A live tag can't be saved without a runner, so it is added to the package by hand here; the import must leave it out and say so.
+    // The credential-bearing endpoint is assembled from separate pieces so no secret-shaped literal sits in the file.
+    const credEndpoint = ["https", ":", "//", "someone", ":", "made-up", "@", "example.com/x.git"].join("");
+    const hostile = [{ ...exportedTargets[0]!, rules: { liveTag: { project: "site", name: "live" } } }, ...exportedTargets.slice(1), { name: "Socket", kind: "docker", endpoint: "unix:///var/run/docker.sock", isProduction: false, rules: {}, secrets: [] }, { name: "Cred", kind: "git", endpoint: credEndpoint, isProduction: false, rules: {}, secrets: [] }];
+    const rules = [...exportedRules, { name: "Ghost's rule", trigger: "permission", condition: { kinds: ["edit"], agents: ["Nobody"] }, outcome: "owner", position: 9 }, { name: "Raw ids", trigger: "permission", condition: { kinds: ["edit"], agentIds: ["x"] }, outcome: "deny", position: 10 },
+      // Built-in-only conditions and wrong types can't come in from a package (a CEO rule on destructive/push would take the owner's gates).
+      { name: "Destructive to CEO", trigger: "permission", condition: { destructive: true }, outcome: "ceo", position: 11 },
+      { name: "Deny all Boss Man", trigger: "permission", condition: { bossmanCall: true }, outcome: "deny", position: 12 },
+      { name: "Bad type", trigger: "permission", condition: { commandPattern: 5 }, outcome: "deny", position: 13 }];
+    const zip = Buffer.from(zipSync({ ...files, "deploy-targets.json": strToU8(JSON.stringify(hostile)), "permission-rules.json": strToU8(JSON.stringify(rules)) })).toString("base64");
+    const pre = (await req("POST", "/api/companies/import/preview", { zip })).json();
+    expect(pre.counts).toMatchObject({ deployTargets: 2, permissionRules: 2 });
+    const res = await req("POST", "/api/companies/import", { zip, name: "Moved Co" });
+    expect(res.statusCode).toBe(201);
+    const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
+
+    const targets = (await req("GET", `/api/companies/${companyId}/deploy-targets`)).json() as Array<{ name: string; endpoint: string; isProduction: boolean; rules: { requiresApproval?: boolean; liveTag?: { projectId: string; name: string } } }>;
+    expect(targets.map((t) => [t.name, t.endpoint, t.isProduction])).toEqual([["Production", "deploy@example.com", true], ["Staging", "tcp://192.168.1.50:2375", false]]);
+    expect(targets[1]!.rules.requiresApproval).toBe(true);
+    expect(targets[0]!.rules.liveTag).toBeUndefined();
+
+    const newAgents = (await req("GET", `/api/companies/${companyId}/agents`)).json() as Array<{ id: string; name: string }>;
+    const imported = (await req("GET", `/api/policy-rules?companyId=${companyId}`)).json().company as Array<{ name: string; outcome: string; position: number; match: { agentIds?: string[] } }>;
+    expect(imported.map((r) => [r.name, r.outcome, r.position])).toEqual([["Restarts are fine", "owner", 0], ["Ann's deletes go to the CEO", "owner", 1]]);
+    expect(imported[1]!.match.agentIds).toEqual([newAgents.find((a) => a.name === "Ann")!.id]);
+    // The global rule is not in the new company's own rules, and the source's is untouched.
+    expect(imported.some((r) => r.name === "Global rule")).toBe(false);
+
+    expect(checklist).toEqual(expect.arrayContaining([
+      'Rule "Restarts are fine" was Allow in the export; it asks you now. If you trust it, change it back in Settings → Permissions.',
+      'Add the secret "Deploy key" and grant it as DEPLOY_KEY to deploy target "Production".',
+      expect.stringContaining('Deploy target "Production" had a live tag "live"'),
+      expect.stringContaining('Deploy target "Socket" was not imported'),
+      expect.stringContaining('Deploy target "Cred" was not imported'),
+      "Rule \"Ghost's rule\" names Nobody, who isn't in this company; it was not imported.",
+      expect.stringContaining('Rule "Raw ids" was not imported'),
+      'Rule "Ann\'s deletes go to the CEO" was Ask the CEO in the export; it asks you now. If you trust it, change it back in Settings → Permissions.',
+      expect.stringContaining('Rule "Destructive to CEO" was not imported'),
+      expect.stringContaining('Rule "Deny all Boss Man" was not imported'),
+      expect.stringContaining('Rule "Bad type" was not imported'),
+    ]));
+    expect(imported.map((r) => r.name)).toEqual(["Restarts are fine", "Ann's deletes go to the CEO"]);
+    // No secret was created or granted for the new company.
+    expect(((await req("GET", "/api/secrets")).json() as unknown[]).length).toBe(1);
+  });
+
+  it("imports a package made before these files existed exactly as before", async () => {
+    const { req } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Old Co" })).json() as { company: { id: string } };
+    const files = unzipSync(new Uint8Array((await req("GET", `/api/companies/${company.id}/export`)).rawPayload));
+    delete files["deploy-targets.json"];
+    delete files["permission-rules.json"];
+    const res = await req("POST", "/api/companies/import", { zip: Buffer.from(zipSync(files)).toString("base64"), name: "Old Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
+    expect(checklist.filter((l) => /Deploy target|Rule "|deploy target/.test(l))).toEqual([]);
+    expect(((await req("GET", `/api/companies/${companyId}/deploy-targets`)).json() as unknown[]).length).toBe(0);
+    expect((await req("GET", `/api/policy-rules?companyId=${companyId}`)).json().company).toEqual([]);
+  });
+});
+
+// BOS-198: lists of reviewers survive the trip, and an older package's "marked" cells name its marked agent.
   it("remaps reviewer lists and an older package's marked reviewers", async () => {
     const { req } = await setup();
     const { company } = (await req("POST", "/api/companies", { name: "Lists Co" })).json() as { company: { id: string } };
@@ -399,7 +493,7 @@ describe("company import (docs/11, step 2)", () => {
     expect((await send({ "manifest.json": '{"format":"agent-companies/1"}', "company.json": '{"name":"X"}' })).json().message).toContain("isn't a Boss Man company package");
     const ok = { "manifest.json": '{"format":"bossman-company/1"}', "company.json": '{"name":"X"}' };
     expect((await send({ ...ok, "../escape.txt": "x" })).json().message).toContain("isn't a safe path");
-    expect((await send({ ...ok, "projects/p/project.json": JSON.stringify({ name: "P", repoUrl: "https://user:ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/a/b.git", columns: [{ name: "To do", systemState: "backlog" }] }) })).statusCode).toBe(400);
+    expect((await send({ ...ok, "projects/p/project.json": JSON.stringify({ name: "P", repoUrl: `https://user:${"ghp_"}abcdefghijklmnopqrstuvwxyz0123456789@github.com/a/b.git` /* joined: no key-shaped line for the secret scans (BOS-1932) */, columns: [{ name: "To do", systemState: "backlog" }] }) })).statusCode).toBe(400);
     expect((await send(ok)).statusCode).toBe(200);
   });
 
@@ -434,5 +528,141 @@ describe("company import (docs/11, step 2)", () => {
     expect(await enabledOf(company.id)).toBe(false);
     await req("POST", "/api/companies/import", { zip: Buffer.from(zipSync(on)).toString("base64"), name: "Another Co" });
     expect(await enabledOf(company.id)).toBe(false);
+  });
+});
+
+// BOS-2461: the pure rule that decides which deploy targets and permission rules a package may bring.
+describe("screenExtras, the pure rule behind the preview and the import (BOS-2461)", () => {
+  const agent = (name: string, slug: string): Package["agents"][number] => ({ name, role: "worker", agentKind: "claude", slug, avatar: null });
+  const target = (o: Partial<Package["deployTargets"][number]> = {}): Package["deployTargets"][number] => ({
+    name: "Production",
+    kind: "ssh",
+    endpoint: "deploy@example.com",
+    isProduction: false,
+    rules: {},
+    secrets: [],
+    ...o,
+  });
+  const rule = (o: Partial<Package["permissionRules"][number]> = {}): Package["permissionRules"][number] => ({
+    name: "Restarts are fine",
+    trigger: "permission",
+    condition: { commandPattern: "^docker\\s+restart\\b" },
+    outcome: "allow",
+    position: 0,
+    ...o,
+  });
+  const pkg = (o: Partial<Package> = {}): Package => ({
+    company: { name: "Test Co" },
+    agents: [],
+    skills: [],
+    projects: [],
+    plan: { objectives: [], features: [] },
+    toolServers: [],
+    secrets: [],
+    deployTargets: [],
+    permissionRules: [],
+    settings: {},
+    wiki: [],
+    tickets: [],
+    notes: [],
+    ...o,
+  });
+
+  it("a package with no deploy targets or permission rules screens to nothing", () => {
+    expect(screenExtras(pkg())).toEqual({ targets: [], rules: [], lines: [] });
+  });
+
+  it("imports a safe target and keeps a rule that names a packaged agent, softening Allow and Ask the CEO to Ask me", () => {
+    const extras = screenExtras(
+      pkg({
+        agents: [agent("Ann", "ann")],
+        deployTargets: [target({ rules: { requiresApproval: true } })],
+        permissionRules: [
+          rule(),
+          rule({ name: "Ann's deletes", condition: { kinds: ["delete"], agents: ["Ann"] }, outcome: "owner", position: 1 }),
+          rule({ name: "No pushes", condition: { kinds: ["execute"], commandPattern: "^git\\s+push\\b" }, outcome: "deny", position: 2 }),
+          rule({ name: "Deploys to the CEO", condition: { kinds: ["execute"], titlePattern: "^deploy\\b" }, outcome: "ceo", position: 3 }),
+        ],
+      }),
+    );
+    expect(extras.targets).toEqual([expect.objectContaining({ name: "Production", rules: { requiresApproval: true } })]);
+    expect(extras.rules).toEqual([
+      { name: "Restarts are fine", match: { commandPattern: "^docker\\s+restart\\b" }, outcome: "owner", agentNames: null },
+      { name: "Ann's deletes", match: { kinds: ["delete"] }, outcome: "owner", agentNames: ["Ann"] },
+      { name: "No pushes", match: { kinds: ["execute"], commandPattern: "^git\\s+push\\b" }, outcome: "deny", agentNames: null },
+      { name: "Deploys to the CEO", match: { kinds: ["execute"], titlePattern: "^deploy\\b" }, outcome: "owner", agentNames: null },
+    ]);
+    expect(extras.lines).toEqual([
+      'Rule "Restarts are fine" was Allow in the export; it asks you now. If you trust it, change it back in Settings → Permissions.',
+      'Rule "Deploys to the CEO" was Ask the CEO in the export; it asks you now. If you trust it, change it back in Settings → Permissions.',
+    ]);
+  });
+
+  it("carries a safe target but warns that its live tag and secrets must be set again", () => {
+    const extras = screenExtras(
+      pkg({
+        agents: [agent("Ann", "ann")],
+        deployTargets: [
+          target({
+            name: "Staging",
+            kind: "docker",
+            endpoint: "tcp://192.168.1.50:2375",
+            rules: { liveTag: { project: "site", name: "live" } },
+            secrets: [{ name: "Deploy key", kind: "generic", envName: "DEPLOY_KEY", agents: ["ann"] }],
+          }),
+        ],
+      }),
+    );
+    expect(extras.targets.map((t) => t.name)).toEqual(["Staging"]);
+    expect(extras.lines).toEqual([
+      'Deploy target "Staging" had a live tag "live" for project "site"; it was not carried over. Set it again on the target once the company\'s runner is running.',
+      'Add the secret "Deploy key" and grant it as DEPLOY_KEY to deploy target "Staging", for Ann.',
+    ]);
+  });
+
+  it("screens out a target it would refuse, a duplicate and rules it can't place, and says why", () => {
+    const extras = screenExtras(
+      pkg({
+        agents: [agent("Ann", "ann")],
+        deployTargets: [
+          target({ name: "Socket", endpoint: "unix:///var/run/docker.sock" }),
+          target({ name: "Production" }),
+          target({ name: "production" }),
+        ],
+        permissionRules: [
+          rule({ name: "Not a permission rule", trigger: "deploy" }),
+          rule({ name: "Raw ids", condition: { kinds: ["edit"], agentIds: ["x"] }, outcome: "deny" }),
+          rule({ name: "Ghost's rule", condition: { kinds: ["edit"], agents: ["Nobody"] }, outcome: "owner" }),
+        ],
+      }),
+    );
+    expect(extras.targets.map((t) => t.name)).toEqual(["Production"]);
+    expect(extras.rules).toEqual([]);
+    expect(extras.lines).toEqual([
+      'Deploy target "Socket" was not imported: The raw Docker socket gives root on the host. Put a Docker socket proxy in front of it (for example tecnativa/docker-socket-proxy) and use its tcp:// address.',
+      'Deploy target "production" appears twice in the package; only the first was imported.',
+      'Rule "Not a permission rule" was not imported: it is a "deploy" rule and only permission rules are carried.',
+      'Rule "Raw ids" was not imported: it names agents by id, which can\'t be placed in this company.',
+      'Rule "Ghost\'s rule" names Nobody, who isn\'t in this company; it was not imported.',
+    ]);
+  });
+
+  it("narrows a rule that names some agents it doesn't hold, and refuses a condition the rule form can't set", () => {
+    const extras = screenExtras(
+      pkg({
+        agents: [agent("Ann", "ann")],
+        permissionRules: [
+          rule({ name: "Ann and Nobody delete", condition: { kinds: ["delete"], agents: ["Ann", "Nobody"] }, outcome: "owner" }),
+          rule({ name: "Built-in only", condition: { bossmanCall: true }, outcome: "deny", position: 1 }),
+          rule({ name: "Bad pattern", condition: { commandPattern: "(" }, outcome: "deny", position: 2 }),
+        ],
+      }),
+    );
+    expect(extras.rules).toEqual([{ name: "Ann and Nobody delete", match: { kinds: ["delete"] }, outcome: "owner", agentNames: ["Ann"] }]);
+    expect(extras.lines).toEqual([
+      'Rule "Ann and Nobody delete" also named Nobody, who isn\'t in this company; it applies to Ann only.',
+      'Rule "Built-in only" was not imported: its condition isn\'t one the rule form can set (bossmanCall).',
+      'Rule "Bad pattern" was not imported: The command pattern isn\'t a valid regular expression.',
+    ]);
   });
 });

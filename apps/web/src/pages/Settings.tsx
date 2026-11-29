@@ -1,20 +1,24 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { AddToShortcuts } from "../pinned-pages";
 import type { Company } from "../api";
+import { NoCompany } from "../components/NoCompany";
 import { CompanyReviews } from "../components/ReviewPolicy";
 
 import { Section, useAction } from "./settings/shared";
 import { Runner } from "./settings/Runner";
 import { Credentials } from "./settings/Credentials";
-import { ToolServers, DeployTargets } from "./settings/Tools";
+import { ToolServers, DeployTargets, PenpotSettings } from "./settings/Tools";
 import { Funding, ProjectBudgets } from "./settings/Funding";
 import { BudgetLimits, FundingCards } from "./Funding";
 import { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settings/Projects";
 import { Watchdog } from "./settings/Watchdog";
-import { GoalCheck, StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting } from "./settings/Team";
+import { CeoApprovals, CompanyPause, GoalCheck,StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 import { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
-import { RunnerUpdate, WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, PrivateDetails, StopAllWork, SelfDeploy, WrapUpAction } from "./settings/System";
+import { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, MainCiSetting, PrivateDetails, StopAllWork, SelfDeploy, ServerHealth } from "./settings/System";
 import { ServerPanel, ThisHost, NetguardAllow } from "./settings/ThisHost";
 import { Devices } from "./settings/Devices";
+import { Account } from "./settings/Account";
+import { NotificationSettings } from "./settings/Notifications";
 import { ExportCompany, ImportCompany } from "./settings/Transfer";
 
 export { Section, useAction } from "./settings/shared";
@@ -24,16 +28,19 @@ export { ToolServers, DeployTargets } from "./settings/Tools";
 export { Funding, ProjectBudgets } from "./settings/Funding";
 export { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settings/Projects";
 export { Watchdog } from "./settings/Watchdog";
-export { GoalCheck, StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting } from "./settings/Team";
+export { GoalCheck, StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 export { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
-export { RunnerUpdate, WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, PrivateDetails, StopAllWork, SelfDeploy, WrapUpAction, TrialLines, useNow } from "./settings/System";
+export { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, PrivateDetails, StopAllWork, SelfDeploy, TrialLines, useNow } from "./settings/System";
 export { ServerPanel, ThisHost, NetguardAllow, deployerScriptLine } from "./settings/ThisHost";
 export { Devices } from "./settings/Devices";
+export { Account } from "./settings/Account";
 export { ExportCompany, ImportCompany } from "./settings/Transfer";
 
 // The Settings menu (BOS-1019, from the approved structure in BOS-1018): 9 pages in 3 groups, each a URL of its own.
 // "On wide screens it is a sticky menu column; on a phone #/settings opens on the menu itself.
-export type SettingsPage = "funding" | "secrets" | "tools" | "reviews" | "team" | "watchdog" | "permissions" | "system" | "transfer";
+import { settingsPath, type SettingsPage } from "./settings-redirect";
+export type { SettingsPage } from "./settings-redirect";
+export { settingsPath, settingsRedirect } from "./settings-redirect";
 type SettingsEntry = { id: SettingsPage; label: string; hint: string; help: string; allCompanies?: boolean; jump?: Array<{ id: string; label: string }> };
 export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly SettingsEntry[] }> = [
   {
@@ -41,6 +48,8 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
     items: [
       { id: "funding", label: "Funding", hint: "Accounts agents run on, and budgets", help: "The subscriptions and API accounts agents run on, so their cost and quota are tracked, and each project's budget." },
       { id: "secrets", label: "Secrets", hint: "Keys and tokens, and who gets them", help: "Every stored credential, who gets it, and when it was used." },
+      { id: "account", label: "Account", hint: "Your password, and signing out other devices", help: "Change your password, and sign out every other device that is logged in.", allCompanies: true },
+      { id: "notifications", label: "Notifications", hint: "How you're told, phone setup, alert destinations", help: "How Boss Man tells you: quiet hours, your phone, where alerts go, and the recent phone pushes. The feed itself is on the Notifications page.", allCompanies: true },
       { id: "tools", label: "Tools and deploys", hint: "Tool servers and deploy targets", help: "Tool servers (MCP) that give agents extra tools, and the deploy targets work can ship to." },
     ],
   },
@@ -56,6 +65,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
         jump: [
           { id: "standing-rules-h", label: "Standing rules" },
           { id: "chapters-h", label: "CEO chapters" },
+          { id: "ceo-approvals-h", label: "What the CEO can do without asking" },
           { id: "advice-timeout-h", label: "Asking the CEO for advice" },
           { id: "nudge-cap-h", label: "Nudges" },
           { id: "run-time-limit-h", label: "Run time limit" },
@@ -79,58 +89,37 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
     ],
   },
   {
-    label: "Boss Man",
+    // BOS-1492 (from BOS-1491): the old one-page "Server and runner" is split into six pages; the group takes its name,
+    // so "Settings → Server and runner → Updates" and "→ Runner" stay true word for word.
+    label: "Server and runner",
     items: [
-      {
-        id: "system",
-        label: "Server and runner",
-        hint: "Updates, the runner, stop all work",
-        help: "This install's server and updates, and the company's runner.",
-        allCompanies: true,
-        jump: [
-          { id: "stop-all-h", label: "Stop all work" },
-          { id: "deploy-h", label: "Updates" },
-          { id: "runner-h", label: "Runner" },
-          { id: "run-limits-h", label: "Agents at once" },
-          { id: "check-queue-h", label: "Checks" },
-          { id: "email-h", label: "Outgoing email" },
-          { id: "server-h", label: "Server" },
-          { id: "this-host-h", label: "This host" },
-          { id: "netguard-allow-h", label: "Network guard" },
-          { id: "devices-h", label: "Your devices" },
-        ],
-      },
+      { id: "updates", label: "Updates", hint: "Stop all work, updates, the runner's update", help: "Stop all work, update this Boss Man and update the runners.", allCompanies: true },
+      { id: "limits", label: "Limits and checks", hint: "Agents at once, tickets in progress, checks", help: "How many agents, tickets and checks run at once.", allCompanies: true },
+      { id: "runner", label: "Runner", hint: "The runner, and the disk for agents' work", help: "The company's runner: its state, its token and add-ons, and the disk for agents' work." },
+      { id: "email", label: "Email", hint: "The server that sends Boss Man's email", help: "The outgoing mail server Boss Man sends its email through.", allCompanies: true },
+      { id: "server", label: "This server", hint: "Version, this host, the network guard", help: "This server's version and role, the facts only you can give about its host, and the network guard.", allCompanies: true },
+      { id: "devices", label: "Devices and privacy", hint: "Your screens, and private details to block", help: "The screens you use Boss Man on, and details agents must never put in public text.", allCompanies: true },
       { id: "transfer", label: "Import and export", hint: "Move a company in or out as one file", help: "Move a company in or out of Boss Man as one file: a backup, a copy for another Boss Man, or a template.", allCompanies: true },
     ],
   },
 ];
 export const SETTINGS_PAGES = SETTINGS_GROUPS.flatMap((g) => g.items);
 const settingsEntry = (id: string | undefined) => SETTINGS_PAGES.find((p) => p.id === id);
-/** The address of a Settings page: its own URL for a company, else the menu. */
-export const settingsPath = (companyId: string | undefined, page: SettingsPage) => (companyId ? `settings/${companyId}/${page}` : "settings");
 
 /**
- * The old Settings addresses and anchors, kept working forever (BOS-1018 build notes). A route as the URL reader
- * makes it (`useRoute` splits on "/"), answered with the address that replaces it, or null for one that still works.
+ * "Find a setting": which pages and jump entries match the words typed. Every word must appear (any case) in the
+ * page's label, hint or help, or in one jump entry's label. A jump match is returned so it can be shown under its page.
  */
-export function settingsRedirect(route: readonly string[], companyId: string | undefined): string | null {
-  const [page, ...rest] = route;
-  if (page === "settings") {
-    // The company's id is the first part after "settings"; the page is the second.
-    if (rest.length <= 1) return null;
-    const [company, tab] = [rest[0], rest[1]];
-    if (settingsEntry(tab)) return null;
-    // The two tabs that were split up (BOS-1018's old → new map): their links land on the page that took each part.
-    if (tab === "access") return `settings/${company}/tools`;
-    if (tab === "workflow") return `settings/${company}/reviews`;
-    // Any other page that no longer exists opens the menu rather than a page that is gone.
-    return "settings";
+export function findSettings(query: string): Map<SettingsPage, Array<{ id: string; label: string }>> | null {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return null;
+  const has = (text: string) => words.every((w) => text.toLowerCase().includes(w));
+  const out = new Map<SettingsPage, Array<{ id: string; label: string }>>();
+  for (const p of SETTINGS_PAGES) {
+    const jumps = (p.jump ?? []).filter((j) => has(j.label));
+    if (jumps.length > 0 || has(`${p.label} ${p.hint} ${p.help}`)) out.set(p.id, jumps);
   }
-  if (page === "funding") return settingsPath(companyId, "funding");
-  if (page === "secrets") return settingsPath(companyId, "secrets");
-  // The Rules page was its own page; it is now Permissions, and its scope (a company id, or "all") is kept.
-  if (page === "rules") return settingsPath(rest[0] && rest[0] !== "all" ? rest[0] : companyId, "permissions");
-  return null;
+  return out;
 }
 
 /** "On this page" jump links: Tab reaches each one, and Enter moves focus to the section's heading. */
@@ -194,6 +183,25 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       heading.current?.focus?.({ preventScroll: false });
     }
   }, [current]);
+  const [query, setQuery] = useState("");
+  const found = findSettings(query);
+  // A click on a matching jump entry opens its page; once the page has drawn, scroll to the section.
+  const pendingJump = useRef<string | null>(null);
+  useEffect(() => {
+    const id = pendingJump.current;
+    if (!id || !current) return;
+    let tries = 0;
+    const timer = setInterval(() => {
+      const el = document.getElementById(id);
+      if (el || ++tries > 20) {
+        clearInterval(timer);
+        pendingJump.current = null;
+        el?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        el?.focus?.({ preventScroll: true });
+      }
+    }, 100);
+    return () => clearInterval(timer);
+  }, [current]);
   const wizard = (
     <button type="button" className="btn" onClick={() => go("setup")}>
       Run the setup wizard
@@ -201,19 +209,68 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
   );
   const menu = (
     <nav aria-label="Settings" className={current ? "set-nav" : "set-nav set-nav-index"}>
-      {SETTINGS_GROUPS.map((g) => (
-        <div key={g.label} className="set-group">
+      <div className="set-find">
+        <label className="label">
+          Find a setting
+          <input
+            type="search"
+            placeholder="Name, hint or help text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setQuery(""); } }}
+          />
+        </label>
+        {found && found.size === 0 && (
+          <p className="muted" role="status">
+            No setting matches "{query.trim()}".{" "}
+            <button type="button" className="linkish" onClick={() => setQuery("")}>
+              Clear
+            </button>
+          </p>
+        )}
+      </div>
+      {SETTINGS_GROUPS.filter((g) => !found || g.items.some((p) => found.has(p.id))).map((g) => (
+        <div key={g.label} className={g.items.some((p) => p.id === current?.id) ? "set-group set-group-current" : current ? "set-group set-group-other" : "set-group"}>
           <h2 id={`set-group-${g.label.replace(/\W+/g, "-").toLowerCase()}`} className="set-group-label">
             {g.label}
           </h2>
+          {/* BOS-1655: on a short window the groups you are not in fold to this one row (CSS only); it opens the group's first page. */}
+          {current && !g.items.some((p) => p.id === current.id) ? (
+            <a className="set-group-fold" href={`#/${settingsPath(company?.id, g.items[0]!.id)}`}>
+              <span>{g.label}</span>
+              <span className="set-item-chevron" aria-hidden="true">›</span>
+            </a>
+          ) : null}
           <ul aria-labelledby={`set-group-${g.label.replace(/\W+/g, "-").toLowerCase()}`}>
-            {g.items.map((p) => (
+            {g.items.filter((p) => !found || found.has(p.id)).map((p) => (
               <li key={p.id}>
                 <a href={`#/${settingsPath(company?.id, p.id)}`} aria-current={current?.id === p.id ? "page" : undefined} onClick={() => { if (p.id === current?.id) heading.current?.focus?.({ preventScroll: false }); }}>
                   <span className="set-item-label">{p.label}</span>
                   <span className="set-item-hint">{p.hint}</span>
                   <span className="set-item-chevron" aria-hidden="true">›</span>
                 </a>
+                {found && (found.get(p.id) ?? []).length > 0 && (
+                  <ul className="set-find-jumps" aria-label={`Matches in ${p.label}`}>
+                    {found.get(p.id)!.map((j) => (
+                      <li key={j.id}>
+                        <a
+                          href={`#/${settingsPath(company?.id, p.id)}`}
+                          onClick={(e) => {
+                            pendingJump.current = j.id;
+                            if (p.id === current?.id) {
+                              e.preventDefault();
+                              document.getElementById(j.id)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+                              document.getElementById(j.id)?.focus?.({ preventScroll: true });
+                              pendingJump.current = null;
+                            }
+                          }}
+                        >
+                          {j.label}
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </li>
             ))}
           </ul>
@@ -223,13 +280,13 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
     </nav>
   );
   const line = !company ? (
-    <p>
-      Create a company on the Kanban first, or{" "}
+    <NoCompany>
+      , or{" "}
       <button type="button" className="linkish" onClick={() => go("setup")}>
         run the setup wizard
       </button>
       .
-    </p>
+    </NoCompany>
   ) : null;
   const panels: Record<SettingsPage, ReactNode> = {
     funding: (
@@ -253,6 +310,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
     tools: company ? (
       <div key={company.id} style={{ display: "contents" }}>
         <ToolServers company={company} />
+        <PenpotSettings company={company} />
         <DeployTargets company={company} />
       </div>
     ) : (
@@ -273,8 +331,10 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
     ),
     team: company ? (
       <div key={company.id} style={{ display: "contents" }}>
+        <CompanyPause company={company} onChanged={onChanged} />
         <StandingRules company={company} onChanged={onChanged} />
         <Chapters company={company} />
+        <CeoApprovals company={company} />
         <AdviceTimeout company={company} onChanged={onChanged} />
         <NudgeCap company={company} onChanged={onChanged} />
         <RunTimeLimit company={company} onChanged={onChanged} />
@@ -289,39 +349,56 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <div key={company.id} style={{ display: "contents" }}>
         <div className="embedded-page">{children}</div>
         <PermissionJudgeSetting company={company} onChanged={onChanged} />
+        <AutoTempCleanupSetting company={company} onChanged={onChanged} />
         <SecondOpinionSetting company={company} />
         <FenceSetting company={company} onChanged={onChanged} />
       </div>
     ) : (
       line
     ),
-    system: (
+    updates: (
       <>
-        <StopAllWork />
         <SelfDeploy go={go} />
-        {company ? (
-          <div key={company.id} style={{ display: "contents" }}>
-            <RunnerUpdate />
-            <Runner company={company} />
-            <WorkspaceDisk company={company} onChanged={onChanged} />
-          </div>
-        ) : (
-          <div style={{ display: "contents" }}>
-            <RunnerUpdate />
-            {line}
-          </div>
-        )}
-        <RunLimits />
-        <WipLimits />
-        <CheckQueueSetting />
+        <StopAllWork />
+        <ServerHealth />
+      </>
+    ),
+    limits: (
+      <>
+        <RunLimits updatesHref={companyId ? `#/${settingsPath(companyId, "updates")}` : undefined} />
+        <WipLimits company={company ?? undefined} onChanged={onChanged} />
+        <CheckQueueSetting companyId={companyId ?? undefined} />
+      </>
+    ),
+    runner: company ? (
+      <div key={company.id} style={{ display: "contents" }}>
+        <Runner company={company} />
+        <WorkspaceDisk company={company} onChanged={onChanged} />
+      </div>
+    ) : (
+      line
+    ),
+    email: (
+      <>
         <EmailSetting />
+        <MainCiSetting />
+      </>
+    ),
+    server: (
+      <>
         <ServerPanel />
         <ThisHost />
         <NetguardAllow />
+      </>
+    ),
+    devices: (
+      <>
         <Devices />
         <PrivateDetails />
       </>
     ),
+    account: <Account companyId={company?.id ?? companyId} />,
+    notifications: <NotificationSettings companies={companies} companyId={company?.id} />,
     transfer: (
       <>
         {company ? <ExportCompany key={company.id} company={company} /> : line}
@@ -355,6 +432,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
             {current.label}
             {current.allCompanies && <span className="tag set-scope">All companies</span>}
           </h1>
+          <AddToShortcuts settingsPage={current.id} />
           <p className="sub">{current.help}</p>
         </div>
         <div className="set-head-wizard">{wizard}</div>

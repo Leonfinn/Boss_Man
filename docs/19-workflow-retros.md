@@ -24,7 +24,7 @@ New records:
   - shortcut: history starts at deploy. Older tickets have only the activity log.
 - **`check_results`**: one row per CI or verify result (ticket, commit, kind, passed, at). Today only the latest `pullRequestCi` is kept.
 
-`GET /api/companies/:id/workflow?days=14` and a **Workflow** page show the scorecard:
+`GET /api/companies/:id/workflow?days=14` and the **Workflow report** page show the scorecard:
 
 - **Per role and per agent:**
   - tickets done
@@ -128,6 +128,19 @@ Not built at all:
 ## 6. Task sizing (owner's choice, 28 Oct 2026)
 
 Each task gets a relative size, **1, 2, 3, 5 or 8**, set by whoever creates it (usually the CEO). That's how the owner's human teams work. Each size is calibrated against measured hours and cost per role, not against velocity: agents have no fixed sprint capacity, the owner pays per token, and the limit is the number of run slots.
+
+### Points and ticket sizes
+
+A ticket's size is counted in **points**. Each ticket is sized 1, 2, 3, 5 or 8 points by how much work it is (1 is a small fix, 8 is the largest we allow in one ticket). A milestone's or project's points are the sizes of its tickets added up. A ticket with no size isn't counted yet; the CEO sizes it when planning.
+
+Where you see them:
+
+- **Roadmap.** Each milestone says how much is done and how many points are left, and "N tickets have no size yet" when some aren't counted. A milestone's pace is the points of its tickets finished in the last 4 weeks, per week. "How the status is worked out", under the milestones, explains points first.
+- **Ticket page.** The **Size** field shows the ticket's points; its help (?) says what a point is. You can change it there.
+- **Board.** A sized ticket's card has a **Size N** tag; hover it for the same explanation.
+- **Features and Settings → Projects.** Points done and left for each feature and project, with the number not sized yet.
+
+The rest of this part is how sizing works inside Boss Man.
 
 - **The field.** `tickets.size`, which may only be 1, 2, 3, 5 or 8.
   - An agent's `create_ticket` must give a size.

@@ -11,6 +11,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agentChanges, agentSkills, agents, companies, decisions, retros, skillProposals, skills, ticketReviews, tickets, wakes, wikiPages, workflowChanges } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
 import { LESSON_ADD, LESSON_DROP } from "../src/services/project-brief.js";
 import { SKILL_ADD, SKILL_REJECT } from "../src/services/decisions.js";
 
@@ -140,6 +141,29 @@ describe("when a retro starts", () => {
     expect(await c.wakeFor()).toHaveLength(1);
   });
 
+  it("status lists the last 8 retros with findings by kind and what became of their changes", async () => {
+    const c = (ctx = await setup());
+    for (let i = 0; i < 9; i++) {
+      const r = await c.priorRetro((20 - i) * D);
+      if (i === 8) {
+        await c.db.update(retros).set({ findings: [{ failure: "missing_tests", tickets: [], count: 2, note: "n" }, { failure: "missing_tests", tickets: [], count: 1, note: "n" }, { failure: "slow_review", tickets: [], count: 1, note: "n" }] }).where(eq(retros.id, r.id));
+        const base = { companyId: c.company.id, retroId: r.id, lever: "model", summary: "s", metricScope: {}, approver: "owner" as const };
+        await c.db.insert(workflowChanges).values([
+          { ...base, metric: "firstPassRate", baseline: 0.4, status: "kept", result: { value: 0.6, measuredAt: new Date().toISOString(), sample: 5, capped: false } },
+          { ...base, metric: "meanRework", baseline: 1, status: "reverted", result: { value: 2, measuredAt: new Date().toISOString(), sample: 5, capped: false } },
+          { ...base, metric: "meanRework", baseline: 1, status: "skipped" },
+          { ...base, metric: "meanRework", baseline: 1, status: "proposed" },
+        ]);
+      }
+    }
+    const { history } = await c.retro.status(c.company.id);
+    expect(history).toHaveLength(8);
+    // Newest first: the last one made is the newest (age 12 days).
+    expect(history[0]!.changes).toEqual({ applied: 2, skipped: 1, waiting: 1, checked: 2, met: 1 });
+    expect(history[0]!.findings).toEqual([{ failure: "missing_tests", label: "Tests were missing or weak", count: 2 }, { failure: "slow_review", label: "Review took too long", count: 1 }]);
+    expect(history[1]!.changes).toEqual({ applied: 0, skipped: 0, waiting: 0, checked: 0, met: 0 });
+  });
+
   it("picks the Product Manager, else the CEO, else the agent Settings names", async () => {
     const c = (ctx = await setup({ pm: false }));
     await c.done(5, D);
@@ -165,6 +189,17 @@ describe("when a retro starts", () => {
     expect((await c.req("PUT", `/api/companies/${c.company.id}/retro-settings`, { agentId: foreign!.id })).statusCode).toBe(404);
   });
 
+  it("logs who runs retros, and refuses an unknown company", async () => {
+    const c = (ctx = await setup());
+    await c.req("PUT", `/api/companies/${c.company.id}/retro-settings`, { agentId: c.eng.id });
+    await c.req("PUT", `/api/companies/${c.company.id}/retro-settings`, { agentId: null });
+    const rows = (await c.db.select().from(activity).where(eq(activity.kind, "settings"))).map((r) => r.summary);
+    expect(rows).toContain(`Owner set Eve to run workflow retros`);
+    expect(rows).toContain("Owner set no one to run workflow retros");
+    const missing = await c.req("PUT", `/api/companies/00000000-0000-4000-8000-000000000000/retro-settings`, { agentId: null });
+    expect(missing.statusCode).toBe(404);
+  });
+
   it("isn't held back by the limit on wakes with no ticket", async () => {
     const c = (ctx = await setup());
     for (let i = 0; i < 9; i++) await c.scheduler.wake({ agentId: c.pm!.id, reason: "retro", note: "go" });
@@ -184,8 +219,10 @@ describe("the retro agent's tools", () => {
     const pm = await open(c);
     const mine = (await pm.listTools()).tools.map((t) => t.name);
     expect(mine).toEqual(expect.arrayContaining(["workflow_scorecard", "save_retro", "propose_workflow_change"]));
+    expectEveryWriterGuarded(mine);
     const other = (await (await c.mcp(c.eng.id)).listTools()).tools.map((t) => t.name);
     expect(other).not.toContain("workflow_scorecard");
+    expectEveryWriterGuarded(other); // the ordinary run server's whole tool list
     expect(isError(await tool(await c.mcp(c.eng.id), "save_retro"))).toBe(true);
     // The owner moves the job to the engineer: the Product Manager loses the tools straight away.
     await c.req("PUT", `/api/companies/${c.company.id}/retro-settings`, { agentId: c.eng.id });
@@ -553,7 +590,7 @@ describe("proposing a change", () => {
     const [card] = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `skill:${proposal!.id}`));
     expect((await answer(c, card!.id, SKILL_REJECT)).statusCode).toBe(200);
     expect(await c.db.select().from(skills).where(eq(skills.name, "null-checks"))).toHaveLength(0);
-    expect(await c.db.select().from(agentSkills)).toHaveLength(0);
+    expect(await c.db.select().from(agentSkills).innerJoin(skills, eq(agentSkills.skillId, skills.id)).where(ne(skills.source, "builtin"))).toHaveLength(0);
     expect((await c.db.select().from(skillProposals).where(eq(skillProposals.id, proposal!.id)))[0]!.status).toBe("rejected");
     // The change never reached anyone, so it no longer reads as applied (and part 4 will not ask Keep/Revert).
     expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]).toMatchObject({ status: "skipped", checkDueAt: null });
@@ -920,14 +957,14 @@ describe("checking a change's result (part 4)", () => {
     expect(await c.retro.checkSweep()).toBe(1);
     const d = await decisionRow(c, (await changeRow(c, ch!.id)).checkDecisionId!);
     expect(d.question).toContain("cancels the pending skill nomination");
-    expect(await c.db.select().from(skills)).toHaveLength(0);
+    expect(await c.db.select().from(skills).where(ne(skills.source, "builtin"))).toHaveLength(0);
     expect((await answer(c, d.id, "Revert")).statusCode).toBe(200);
     expect((await decisionRow(c, d.id)).status).toBe("answered");
     expect((await changeRow(c, ch!.id)).status).toBe("reverted");
     const [proposal] = await c.db.select().from(skillProposals).where(eq(skillProposals.name, "null-checks"));
     expect(proposal!.status).toBe("rejected");
-    expect(await c.db.select().from(skills)).toHaveLength(0);
-    expect(await c.db.select().from(agentSkills)).toHaveLength(0);
+    expect(await c.db.select().from(skills).where(ne(skills.source, "builtin"))).toHaveLength(0);
+    expect(await c.db.select().from(agentSkills).innerJoin(skills, eq(agentSkills.skillId, skills.id)).where(ne(skills.source, "builtin"))).toHaveLength(0);
   });
 
   it("closes a playbook change as skipped, with no card, when its nomination ends without installing", async () => {
@@ -947,7 +984,7 @@ describe("checking a change's result (part 4)", () => {
     expect(await c.retro.checkSweep()).toBe(0);
     expect((await changeRow(c, ch!.id)).status).toBe("skipped");
     expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `workflow-check:${ch!.id}`))).toHaveLength(0);
-    expect(await c.db.select().from(agentSkills)).toHaveLength(0);
+    expect(await c.db.select().from(agentSkills).innerJoin(skills, eq(agentSkills.skillId, skills.id)).where(ne(skills.source, "builtin"))).toHaveLength(0);
   });
 
   it("goes to the owner when the CEO ran the retro", async () => {

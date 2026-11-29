@@ -64,6 +64,12 @@ export const companies = pgTable("companies", {
   nudgesPerHour: integer("nudges_per_hour").notNull().default(30),
   /** Most minutes one run may go before the server stops it (BOS-846); null means no limit. */
   maxRunMinutes: integer("max_run_minutes"),
+  /** BOS-1489: hold new starts (a Ready ticket is not started) while this many approved merges wait in the merge line; null is off. */
+  holdStartsMergesWaiting: integer("hold_starts_merges_waiting"),
+  /** BOS-1489: ...while this many quick checks are queued in the check queue; null is off. */
+  holdStartsQuickChecksQueued: integer("hold_starts_quick_checks_queued"),
+  /** BOS-2196: ...while this many cards need the owner (the Dashboard's Needs you figure); null is off. Urgent, live-fix and CEO tickets pass. */
+  holdStartsOwnerWaiting: integer("hold_starts_owner_waiting"),
   /** Minutes the CEO has to act on a decision the owner asked for advice on, before it goes back to the owner. */
   adviceTimeoutMinutes: integer("advice_timeout_minutes").notNull().default(120),
   /** Company-wide rules every agent reads at the start of every run (BOS-353); set by the owner or the CEO, capped in code. */
@@ -77,6 +83,8 @@ export const companies = pgTable("companies", {
    * locked off (ACT_LEVEL_AVAILABLE=false) until its safety gate is recorded, and any stored act then reads as advise.
    */
   permissionJudge: text("permission_judge", { enum: PERMISSION_JUDGE_MODES }).notNull().default("watch"),
+  /** A cleanup that only deletes plain entries directly in /tmp is allowed by the rules with no card (BOS-1453). On by default; off sends it to the CEO first as before. */
+  autoTempCleanup: boolean("auto_temp_cleanup").notNull().default(true),
   /**
    * The agent fence (BOS-325): off, watch (fenced, refusals logged) or enforce (locked until BOS-323).
    * New companies start at watch (DR-049 point 3, BOS-940); companies made before then kept their mode.
@@ -88,6 +96,14 @@ export const companies = pgTable("companies", {
    * unchosen Off gets the card.
    */
   fenceModeChosenAt: timestamp("fence_mode_chosen_at", { withTimezone: true }),
+  /**
+   * The runner platform (kernel, Docker version, OS type) the owner was on when they answered the fence card with
+   * "Run agents without the fence" (DR-049 point 1). A different platform asks again. Null for an Off chosen in Settings.
+   */
+  fenceOffFingerprint: text("fence_off_fingerprint"),
+  /** When the owner chose to run agents without the network guard, and on which runner platform; a different platform asks again (DR-049 point 1). */
+  guardOffChosenAt: timestamp("guard_off_chosen_at", { withTimezone: true }),
+  guardOffFingerprint: text("guard_off_fingerprint"),
   /** The Scrum Master watchdog's switch and limits (BOS-58), edited by the owner. */
   watchdog: jsonb("watchdog").$type<WatchdogSettings>().notNull().default(DEFAULT_WATCHDOG),
   /** Set when the watchdog hit its hourly cap and switched itself off; cleared when the owner switches it back on. */
@@ -128,6 +144,8 @@ export const agents = pgTable(
     paused: boolean("paused").notNull().default(false),
     /** Starred agents are linked under Chat in the sidebar. */
     starred: boolean("starred").notNull().default(false),
+    /** BOS-2200: when the agent may be started on new work ({ days 0-6, start/end "HH:MM", timeZone }); null is always. */
+    workingHours: jsonb("working_hours").$type<{ days: number[]; start: string; end: string; timeZone: string }>(),
     /** A standing job Boss Man gives the agent: "wiki" keeps the company wiki in order (R73). */
     duty: text("duty"),
     /**
@@ -181,6 +199,8 @@ export const runners = pgTable("runners", {
   imageVersion: text("image_version"),
   /** The git commit the runner image was built from (BOS-764), from its last hello; null for an image built before it was recorded. */
   imageCommit: text("image_commit"),
+  /** The tools checks run with and their fingerprint (BOS-1570), from its last hello; null from an image built before it. */
+  toolchain: jsonb("toolchain").$type<{ fingerprint: string; tools: Record<string, string> }>(),
   /** Versions of the harnesses in the runner image, from its last hello (BOS-305); null until it reports them. */
   harnessVersions: jsonb("harness_versions").$type<Record<string, string>>(),
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
@@ -216,6 +236,33 @@ export const runnerEvents = pgTable(
     // A run's transcript is read by the run id inside the event (R43).
     index("runner_events_run").on(sql`(${t.payload}->>'runId')`, t.seq),
   ],
+);
+
+/**
+ * Every permission decision (BOS-2185): the rule that matched, what it decided and who answered the
+ * card. Kept 60 days, then pruned in the daily clean-up. No foreign keys: the history outlives a
+ * deleted run or agent. The title is redacted before it is stored; raw tool input never is.
+ */
+export const permissionDecisions = pgTable(
+  "permission_decisions",
+  {
+    id: id(),
+    at: timestamp("at", { withTimezone: true }).notNull(),
+    companyId: uuid("company_id").notNull(),
+    runId: uuid("run_id").notNull(),
+    agentId: uuid("agent_id"),
+    ticketId: uuid("ticket_id"),
+    title: text("title"),
+    kind: text("kind"),
+    rule: text("rule").notNull(),
+    position: integer("position").notNull(),
+    outcome: text("outcome").notNull(),
+    tier: text("tier").notNull(),
+    decisionId: uuid("decision_id"),
+    answeredBy: text("answered_by"),
+    answeredAt: timestamp("answered_at", { withTimezone: true }),
+  },
+  (t) => [index("permission_decisions_run").on(t.runId, t.at), index("permission_decisions_at").on(t.at), index("permission_decisions_card").on(t.decisionId)],
 );
 
 /**
@@ -307,6 +354,20 @@ export const keyResults = pgTable("key_results", {
   checkSpec: jsonb("check_spec"),
 });
 
+/** Every value a key result has been given, with when and who (BOS-2458). byKind: owner, agent or check. */
+export const keyResultReadings = pgTable(
+  "key_result_readings",
+  {
+    id: id(),
+    keyResultId: uuid("key_result_id").notNull().references(() => keyResults.id, { onDelete: "cascade" }),
+    value: real("value").notNull(),
+    at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+    byKind: text("by_kind").notNull(),
+    agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
+  },
+  (t) => [index("key_result_readings_kr_at").on(t.keyResultId, t.at)],
+);
+
 export const roadmapHorizon = pgEnum("roadmap_horizon", ["now", "next", "later"]);
 
 export const milestones = pgTable("milestones", {
@@ -316,6 +377,10 @@ export const milestones = pgTable("milestones", {
   targetDate: date("target_date"),
   /** Pinned to Now, Next or Later on the roadmap; null places it from its date and work. */
   horizon: roadmapHorizon("horizon"),
+  /** BOS-2581: the owner wants the CEO to plan a remedy when it turns At risk or Late. Off unless the owner turns it on. */
+  ceoManagesRisk: boolean("ceo_manages_risk").notNull().default(false),
+  /** BOS-2627: the CEO's one-line plan for a managed milestone that is At risk or Late, shown under its reason line. Cleared when it leaves those states. */
+  ceoPlan: text("ceo_plan"),
 });
 
 export const riskTier = pgEnum("risk_tier", ["trivial", "low", "medium", "high", "critical"]);
@@ -349,9 +414,23 @@ export const tickets = pgTable(
     /** When it merged, and whether the merge changed runner code (BOS-1021); null touches = not known. */
     mergedAt: timestamp("merged_at", { withTimezone: true }),
     touchesRunner: boolean("touches_runner"),
-    /** What its after-merge checks still wait for ("server" | "runner" | "both") and since when (BOS-1021): null = not waiting. */
+    /** Whether the merge changed the runner-update path (BOS-1467); null = not known (merged before this, or no file list). */
+    touchesRunnerUpdate: boolean("touches_runner_update"),
+    /** Whether the merge changed only tests, docs and CI, so nothing has to go live (BOS-1609); null = not known (counts as needing a deploy). */
+    deploysNothing: boolean("deploys_nothing"),
+    /** What its after-merge checks still wait for ("server" | "runner" | "both" | "own") and since when (BOS-1021): null = not waiting. */
     goLiveWait: text("go_live_wait"),
     goLiveWaitSince: timestamp("go_live_wait_since", { withTimezone: true }),
+    /** For a company that puts its own work live (BOS-1345): when its CEO marked the merge live, and the evidence given (a sha or a note). */
+    liveMarkedAt: timestamp("live_marked_at", { withTimezone: true }),
+    /** BOS-1586: when the merge went live (the go-live wait ended). Null when none was recorded; readers fall back to mergedAt. A host report older than this proves nothing about the new code. */
+    liveAt: timestamp("live_at", { withTimezone: true }),
+    /** BOS-1907: what a merged ticket still watches for after go-live (one line) and until when. Null date: 14 days after go-live (watchEndsAt, shared). */
+    watchingFor: text("watching_for"),
+    watchUntil: timestamp("watch_until", { withTimezone: true }),
+    /** BOS-2288: the event (WATCH_TRIGGERS) that wakes this watching ticket's assignee; null = daily re-read. */
+    watchTrigger: text("watch_trigger"),
+    liveEvidence: text("live_evidence"),
     /** The merge commit the checks ran on and that was pushed, when the gate checks the merged result (BOS-313). */
     checkedCommit: text("checked_commit"),
     /** The pull request approved work is waiting in (R59), and why it isn't merged yet. */
@@ -362,6 +441,14 @@ export const tickets = pgTable(
     pullRequestHead: text("pull_request_head"),
     /** The head commit and check result the agent was last told about ("sha:failed"), so each is told once (R86). */
     pullRequestCi: text("pull_request_ci"),
+    /**
+     * R52 (BOS-1911): a ticket asked for in an owner chat is reported back in that chat. The agent whose chat run created or
+     * changed it, and when; null for a ticket that did not come from chat (existing rows stay off).
+     */
+    reportInChatAgentId: uuid("report_in_chat_agent_id").references((): AnyPgColumn => agents.id, { onDelete: "set null" }),
+    reportInChatAt: timestamp("report_in_chat_at", { withTimezone: true }),
+    /** Set when it closed (or handed out follow-ups) and the chat has not been told yet; cleared once a chat reply names it or Boss Man's own line is posted. */
+    chatReportDueAt: timestamp("chat_report_due_at", { withTimezone: true }),
     /** A watcher (R80): an agent that reports this ticket's progress to the owner every so often. Off when null. */
     watcherAgentId: uuid("watcher_agent_id").references((): AnyPgColumn => agents.id, { onDelete: "set null" }),
     watchEveryMinutes: integer("watch_every_minutes"),
@@ -387,6 +474,12 @@ export const tickets = pgTable(
     featureId: uuid("feature_id").references((): AnyPgColumn => features.id, { onDelete: "set null" }),
     /** The task this is a sub-task of (one level only); the parent waits on it. */
     parentTicketId: uuid("parent_ticket_id").references((): AnyPgColumn => tickets.id, { onDelete: "set null" }),
+    /**
+     * BOS-1794: this ticket is the check for one after-merge criterion of another ticket (split out once that one merged).
+     * When this one closes, its pass or fail is written on that ticket's criterion (checksCriterion, 1-based) and its assignee woken.
+     */
+    checksTicketId: uuid("checks_ticket_id").references((): AnyPgColumn => tickets.id, { onDelete: "set null" }),
+    checksCriterion: integer("checks_criterion"),
     /** Monitor: wake the assignee at monitor_at to re-check monitor_note; monitor_attempts of monitor_max checks used. Not in the version trigger. */
     monitorAt: timestamp("monitor_at", { withTimezone: true }),
     monitorNote: text("monitor_note"),
@@ -397,6 +490,8 @@ export const tickets = pgTable(
     customFields: jsonb("custom_fields").notNull().default({}),
     /** The ticket's acceptance criteria (1 to 10 non-empty ones); a plain string is checked at review, `{ text, after: "merge" }` once the work is live. Empty means none. */
     acceptanceCriteria: jsonb("acceptance_criteria").$type<Criterion[]>().notNull().default([]),
+    /** The files the branch changed when its diff was last read for a landing (BOS-1411): the plan-overlap warning reads them, so it needs no runner call. */
+    diffFiles: jsonb("diff_files").$type<string[]>().notNull().default([]),
     /** Research, wiki, docs or deploy-only work: an empty diff is expected, so review and landing don't insist on a change. */
     noCode: boolean("no_code").notNull().default(false),
     /** What the owner has to do once this is live, in plain words by button path (DR-011); the setup card is raised from it at go-live. */
@@ -404,10 +499,18 @@ export const tickets = pgTable(
     /** The CEO's reason for letting these setup steps past a card-check finding (DR-052, lintOverride). Set with the
      * steps and cleared whenever they change without one, so it only ever covers the text it was given for. */
     ownerSetupOverride: text("owner_setup_override"),
+    /** BOS-1650: one line on what the setup changes for the owner; the go-live card opens with it. Null on tickets written before it existed (the card says "not given"). */
+    ownerSetupWhy: text("owner_setup_why"),
+    /** BOS-1650: one line on what happens if the owner skips the setup ("nothing breaks" is an answer). */
+    ownerSetupIfSkipped: text("owner_setup_if_skipped"),
     /** The owner setup card raised when this went live (DR-011), so it's withdrawn on a switch-back and never doubled. */
     ownerSetupDecisionId: uuid("owner_setup_decision_id").references((): AnyPgColumn => decisions.id, { onDelete: "set null" }),
     /** Owner-marked urgent work: it always passes the subscription quota hold (BOS-227). */
     urgent: boolean("urgent").notNull().default(false),
+    /** BOS-2485: a standing, repeated job that stays on the board for good; only a label, no behaviour. */
+    recurring: boolean("recurring").notNull().default(false),
+    /** BOS-1516: the owner's "Priority 1" switch. It is the urgent mark plus this flag (set by the owner only); tiers read `urgent`, only the merge page reads this. */
+    urgentByOwner: boolean("urgent_by_owner").notNull().default(false),
     /**
      * "Fixes live" (BOS-639): one sentence naming the live symptom this ticket fixes, e.g. "server freezes
      * as memory climbs". Set by hand (CEO, author or reviewer), never guessed from priority or urgency.
@@ -431,6 +534,17 @@ export const tickets = pgTable(
     stateNoteStaleAt: timestamp("state_note_stale_at", { withTimezone: true }),
     /** When the agent's WIP limit first held this ticket in Ready (BOS-1180). A field, not note text, so a state note can't erase it; cleared when the ticket leaves Ready. */
     wipHeldAt: timestamp("wip_held_at", { withTimezone: true }),
+    /**
+     * "Next up" (BOS-1908): set with `wip_held_at` when a start was held only because the assignee is running another ticket.
+     * One per agent. The scheduler starts it when that run ends; cleared whenever the ticket leaves Ready or is held for another reason.
+     */
+    nextUpAt: timestamp("next_up_at", { withTimezone: true }),
+    /**
+     * "Being checked" (BOS-1906): set while a ticket handed in to review waits for its quick check. It is in review, but no review
+     * round is open and no reviewer is woken until the check passes (then the slots open) or fails (it goes back to In progress).
+     * Cleared on any move out of review.
+     */
+    checkHoldAt: timestamp("check_hold_at", { withTimezone: true }),
     /** What the owner did that made it so (BOS-1192), e.g. `the owner answered "Approve BOS-1095?"`. */
     stateNoteStaleReason: text("state_note_stale_reason"),
     /** Its number in the company's sequence (shown as PREFIX-number); set by a database trigger on insert unless given. */
@@ -459,6 +573,31 @@ export const tickets = pgTable(
     index("tickets_watcher").on(t.watcherAgentId).where(sql`${t.watcherAgentId} is not null`),
     index("tickets_monitor_at").on(t.monitorAt).where(sql`${t.monitorAt} is not null`),
   ],
+);
+
+/**
+ * BOS-2653: every merge of a ticket, not just its latest (tickets.mergeCommit). A ticket reopened and merged again
+ * keeps its first merge here, so merge order (allMergeOrder) can still place a version built from it, and a runner
+ * change in the first merge still counts. Written by the gate's merge and the missed-merges sweep; null runner facts
+ * = files not known (counted as "can't tell", never as server-only).
+ */
+export const ticketMerges = pgTable(
+  "ticket_merges",
+  {
+    id: id(),
+    companyId: uuid("company_id")
+      .notNull()
+      .references(() => companies.id, { onDelete: "cascade" }),
+    ticketId: uuid("ticket_id")
+      .notNull()
+      .references(() => tickets.id, { onDelete: "cascade" }),
+    commit: text("commit").notNull(),
+    mergedAt: timestamp("merged_at", { withTimezone: true }).notNull(),
+    touchesRunner: boolean("touches_runner"),
+    touchesRunnerUpdate: boolean("touches_runner_update"),
+    deploysNothing: boolean("deploys_nothing"),
+  },
+  (t) => [uniqueIndex("ticket_merges_ticket_commit").on(t.ticketId, t.commit), index("ticket_merges_company").on(t.companyId, t.mergedAt)],
 );
 
 // ---------- Decisions and engagements ----------
@@ -505,6 +644,24 @@ export const decisions = pgTable("decisions", {
   recheckNote: text("recheck_note"),
   /** How many times a re-check confirmed this card; a card confirmed twice and flagged again within a day goes straight to the CEO. */
   recheckCount: integer("recheck_count").notNull().default(0),
+  /**
+   * BOS-2555: the answer was information the card asked the owner for (a log, a screenshot, a value), so its
+   * outcome must be reported back to them. The words that marked it (kept so the card says why), and when the
+   * report was expected by; null for every other card. Cleared once the report reaches the owner's chat.
+   */
+  infoAskWhy: text("info_ask_why"),
+  infoAskDueAt: timestamp("info_ask_due_at", { withTimezone: true }),
+  /**
+   * BOS-2555 stage 2: the time the owner was told nobody has reported back yet. The raiser still has the first window to
+   * report; the CEO is woken at this deadline if the report never came.
+   */
+  infoAskNaggedAt: timestamp("info_ask_nagged_at", { withTimezone: true }),
+  /**
+   * BOS-2594: once the first result has reached the owner, later non-interim replies from the raiser or the CEO on the card's
+   * ticket are mirrored into their chat until this time (24 h after the first result). Null when the loop never opened, or
+   * when the raiser closed it (ticket_reply closesOwnerLoop).
+   */
+  infoAskFollowUntil: timestamp("info_ask_follow_until", { withTimezone: true }),
 },
   // The open queue is read on the dashboard, brief and ladder, and the notifications sweep scans status (BOS-407).
   // Every hot read also names the company, so the two go together (BOS-546); status alone still serves the sweeps that cross companies.
@@ -572,6 +729,27 @@ export const ticketDependencies = pgTable(
     index("ticket_dependencies_blocked").on(t.blockedTicketId),
     index("ticket_dependencies_blocker").on(t.blockerTicketId),
   ],
+);
+
+/**
+ * BOS-2855: a check ticket (one with checksTicketId) that also settles another build's after-merge criterion, folded in
+ * because both wait on the same event ("the next release") or the same criterion. Its own criterion ownCriterion (1-based)
+ * is that build's criterion; when it closes, that one verdict is written on ticketId's criterion, so each build still gets
+ * its own pass or fail. The check's original tie (checksTicketId/checksCriterion) reads the criteria no row here claims.
+ */
+export const checkTicketLinks = pgTable(
+  "check_ticket_links",
+  {
+    id: id(),
+    checkTicketId: uuid("check_ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    ownCriterion: integer("own_criterion").notNull(),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    criterion: integer("criterion").notNull(),
+    /** True when the fold added ownCriterion to the check; false when it was already there (a follow-up carrying the same criterion). The original tie never reads an added one. */
+    appended: boolean("appended").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("check_ticket_links_check").on(t.checkTicketId), index("check_ticket_links_ticket").on(t.ticketId), uniqueIndex("check_ticket_links_one").on(t.checkTicketId, t.ticketId, t.criterion)],
 );
 
 // ---------- Scheduling (R30) ----------
@@ -643,7 +821,18 @@ export const runs = pgTable("runs", {
   outputTokens: bigint("output_tokens", { mode: "number" }),
   cachedReadTokens: bigint("cached_read_tokens", { mode: "number" }),
   cachedWriteTokens: bigint("cached_write_tokens", { mode: "number" }),
+  /**
+   * The cost sanity check made when the run ended (BOS-1866): its recorded cost against its own tokens at list price.
+   * "ok", "out_of_band", or "skipped:<reason>" (no list price for the model, no cost recorded, ...); null = not checked.
+   */
+  costCheck: text("cost_check"),
   purpose: text("purpose"),
+  /**
+   * BOS-2088: the run started while an update held other work, because its ticket is urgent or fixes a live problem
+   * (wake-classes.ts duringUpdate). No update waits for it (runner-busy.ts updateWaitCountsRun): the swap cuts it off and
+   * the interrupted-run recovery resumes it afterwards.
+   */
+  passedUpdateHold: boolean("passed_update_hold").notNull().default(false),
   /**
    * What started the run, in plain words, for runs with no ticket: "nudge", "wiki upkeep",
    * "owner_chat" and so on (the wake's reason). It may name a ticket the run was about
@@ -787,6 +976,39 @@ export const providerQuotaWarnings = pgTable(
   (t) => [primaryKey({ columns: [t.fundingSourceId, t.period, t.threshold] })],
 );
 
+/**
+ * One row per funding source, usage window and reset: the highest use seen in that window and its limit.
+ * Kept past the 30-day pruning of raw readings, for the "Last 8 weeks" fold on Settings → Funding.
+ * `resets_at` is the reset that ends the window, rounded to the hour so a few seconds' jitter in
+ * the reported time is one window.
+ */
+export const fundingWindowSummaries = pgTable(
+  "funding_window_summaries",
+  {
+    fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    window: text("window").notNull(),
+    resetsAt: timestamp("resets_at", { withTimezone: true }).notNull(),
+    /** Highest share used, 0 to 1 and over. */
+    peakUtilization: real("peak_utilization").notNull(),
+    /** The provider's own limit when it states one (Synthetic); null for windows reported as a share only. */
+    limitValue: integer("limit_value"),
+  },
+  (t) => [primaryKey({ columns: [t.fundingSourceId, t.window, t.resetsAt] })],
+);
+
+/** A stretch when new work was held because this source's usage limit was nearly used up. endedAt null: still held. */
+export const fundingQuotaHolds = pgTable(
+  "funding_quota_holds",
+  {
+    id: id(),
+    fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    window: text("window").notNull(),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+  },
+  (t) => [index("funding_quota_holds_source_time").on(t.fundingSourceId, t.startedAt)],
+);
+
 /** "instance" covers every company (R53); its scope_id is the nil UUID. */
 export const budgetScope = pgEnum("budget_scope", ["company", "project", "agent", "instance"]);
 export const budgetWindow = pgEnum("budget_window", ["lifetime", "calendar_month", "billing_cycle", "rolling_days"]);
@@ -819,6 +1041,11 @@ export const secrets = pgTable("secrets", {
   masterKeyVersion: integer("master_key_version").notNull().default(1),
   hint: text("hint").notNull(),
   version: integer("version").notNull().default(1),
+  /**
+   * The day the token stops working, when its owner told Boss Man (BOS-2825). Null for a kind that doesn't
+   * expire predictably and for every token saved before this column existed, so those get no reminder.
+   */
+  expiresAt: date("expires_at"),
   createdAt: createdAt(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
@@ -861,6 +1088,8 @@ export const deploys = pgTable("deploys", {
   tagAt: timestamp("tag_at", { withTimezone: true }),
   /** "pending", "moved", "unchanged", or "skipped: <why>" / "failed: <git's text>". Null: the target has no tag, or the deploy hasn't finished. */
   tagResult: text("tag_result"),
+  /** BOS-2329: set when the owner asked to ship an earlier successful deploy's commit again; points at that deploy. Null for every ordinary deploy. */
+  redeployOf: uuid("redeploy_of").references((): AnyPgColumn => deploys.id, { onDelete: "set null" }),
   createdAt: createdAt(),
   finishedAt: timestamp("finished_at", { withTimezone: true }),
 });
@@ -914,6 +1143,8 @@ export const policyRules = pgTable("policy_rules", {
   createdAt: timestamp("created_at", { withTimezone: true }),
   createdBy: text("created_by"),
   sourceDecisionId: uuid("source_decision_id").references(() => decisions.id, { onDelete: "set null" }),
+  /** BOS-2188: when a timed allow stops matching. Null = never expires (every rule made before this existed). */
+  expiresAt: timestamp("expires_at", { withTimezone: true }),
 });
 
 // ---------- Loop guards (R49, R50) ----------
@@ -952,6 +1183,8 @@ export const reviewRequests = pgTable(
     overruleReason: text("overrule_reason"),
     /** The branch head the verdict was given on (BOS-1173), so a return to review on that same head keeps the pass. Null when the runner couldn't say, and on rows from before. */
     head: text("head"),
+    /** The branch head this reviewer's last `review diff` served (BOS-1567). Submit refuses an approval if the branch moved since, so the stamped head is one the reviewer read. Null: no diff read yet, or rows from before. */
+    readHead: text("read_head"),
     createdAt: createdAt(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
   },
@@ -980,6 +1213,10 @@ export const reviewHolds = pgTable(
     closedAt: timestamp("closed_at", { withTimezone: true }),
     /** When the reviewer was woken to re-check, once every wait had closed. */
     wokenAt: timestamp("woken_at", { withTimezone: true }),
+    /** BOS-2870: the holder was woken a second time, an hour after the first, because the hold was still open. */
+    remindedAt: timestamp("reminded_at", { withTimezone: true }),
+    /** BOS-2870: two hours after the first wake the hold was still open, so a card went up (to the CEO, or the owner when the CEO holds it). */
+    escalatedAt: timestamp("escalated_at", { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex("review_holds_one_open").on(t.ticketId).where(sql`${t.status} = 'open'`), index("review_holds_ticket").on(t.ticketId)],
@@ -1034,6 +1271,41 @@ export const checkResults = pgTable(
 );
 
 /**
+ * A check worker (DR-060, BOS-1435): a runner image started with BOSSMAN_ROLE=check-worker on any Docker host, which takes
+ * check jobs when the company runner's slots are full. Deliberately not a `runners` row: a runner holds secrets, merges and
+ * agent runs, and runners.company_id is unique. A worker's token opens only /api/check-worker/connect, which carries check
+ * messages and nothing else. Its slots are shared across every company it may serve.
+ */
+export const checkWorkers = pgTable("check_workers", {
+  id: id(),
+  name: text("name").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  /** The companies whose checks it may run; empty means none. */
+  companyIds: jsonb("company_ids").$type<string[]>().notNull().default([]),
+  /** The owner's slot count for this machine (1 to MAX_CHECK_SLOTS); the worker's own reported count can only lower it. */
+  slots: integer("slots").notNull().default(1),
+  /** BOS-1602: what kinds of check this machine takes: "both", "merge" (merge checks only) or "checks" (pre-review checks only). */
+  takes: text("takes").notNull().default("both"),
+  /** BOS-1602: how many of its slots only ever run merge checks (with takes "both"); 0 = none kept. */
+  mergeKept: integer("merge_kept").notNull().default(0),
+  /** Per-check caps for this host, sent with each job (BOSSMAN_CHECK_THREADS / BOSSMAN_CHECK_MEMORY_MB); null leaves the image default. */
+  checkThreads: integer("check_threads"),
+  checkMemoryMb: integer("check_memory_mb"),
+  enabled: boolean("enabled").notNull().default(true),
+  /** From the worker's last hello. Shown to the owner; a job goes to it when its toolchain matches the runner's (BOS-1570), or, for an image that reports none, when imageCommit equals the runner's (DR-042). */
+  imageCommit: text("image_commit"),
+  /** The tools it checks with and their fingerprint (BOS-1570), from its last hello. */
+  toolchain: jsonb("toolchain").$type<{ fingerprint: string; tools: Record<string, string> }>(),
+  imageVersion: text("image_version"),
+  reportedSlots: integer("reported_slots"),
+  /** BOS-2217: the memory the machine reports it has for checks, in MB (its container limit, or the host's memory when unlimited); null from an older worker. */
+  reportedMemoryMb: integer("reported_memory_mb"),
+  features: jsonb("features").$type<string[]>(),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+  createdAt: createdAt(),
+});
+
+/**
  * The server-owned check queue (DR-003, BOS-316). One row per requested check; the runner runs it in a process it owns,
  * outside any agent session. kind: merge (the gate's one full check) or pre_review (an author's or reviewer's quick or full check).
  * state: queued, running, passed, failed, stuck (with a reason), cancelled (with a reason). A job never leaves the queue without a reason.
@@ -1062,11 +1334,21 @@ export const checkJobs = pgTable(
     /** The agent to wake with the result. */
     requestedBy: uuid("requested_by").references(() => agents.id, { onDelete: "set null" }),
     runnerId: uuid("runner_id").references(() => runners.id, { onDelete: "set null" }),
+    /** BOS-1435: the check worker a running job was sent to (runner_id is then null); null for a runner's job. */
+    workerId: uuid("worker_id").references(() => checkWorkers.id, { onDelete: "set null" }),
     command: text("command"),
     exitCode: integer("exit_code"),
     /** Why the job is stuck or cancelled, or how it ended. Set whenever the state is stuck or cancelled. */
     reason: text("reason"),
     logTail: text("log_tail"),
+    /** BOS-1923: how many slots (this machine's) were busy when the job started, itself not counted; null for a job from before. */
+    busyAtStart: integer("busy_at_start"),
+    /** BOS-1923: each step's seconds as JSON [{name, seconds}], read from the output on the machine; emptied after FULL_LOG_RETENTION_DAYS. */
+    stages: text("stages"),
+    /** BOS-1923: true once the full check (check-all) ran after the quick one; null when the machine didn't say. */
+    ranFull: boolean("ran_full"),
+    /** BOS-2218: the machine an out-of-memory retry must not start on while another machine is up: "runner" or a check worker's id. Null for every other job. */
+    avoidMachine: text("avoid_machine"),
     queuedAt: timestamp("queued_at", { withTimezone: true }).notNull().defaultNow(),
     startedAt: timestamp("started_at", { withTimezone: true }),
     lastOutputAt: timestamp("last_output_at", { withTimezone: true }),
@@ -1076,6 +1358,7 @@ export const checkJobs = pgTable(
     index("check_jobs_state_queued").on(t.state, t.queuedAt),
     index("check_jobs_ticket").on(t.ticketId, t.queuedAt),
     index("check_jobs_project_tree").on(t.projectId, t.tree),
+    index("check_jobs_worker_state").on(t.workerId, t.state),
   ],
 );
 
@@ -1232,6 +1515,36 @@ export const notifications = pgTable(
 );
 
 /**
+ * Other places to send alerts (BOS-2199): a Slack, Discord or plain webhook address. The address is a secret
+ * (`secretId`, encrypted in the secrets store); nothing here holds it. Off until the owner adds one.
+ */
+export const alertDestinations = pgTable("alert_destinations", {
+  id: id(),
+  type: text("type").notNull(),
+  name: text("name").notNull(),
+  secretId: uuid("secret_id").references(() => secrets.id, { onDelete: "set null" }),
+  /** Which alert kinds go here: decision_waiting, merge_stuck, spend_alert, run_failed, daily_summary. */
+  kinds: jsonb("kinds").$type<string[]>().notNull(),
+  /** The owner ticked "this is on my own network": private addresses are allowed. */
+  allowPrivate: boolean("allow_private").notNull().default(false),
+  enabled: boolean("enabled").notNull().default(true),
+  /** The newest failure as the owner reads it ("404", "timed out"): never the address. */
+  lastFailureNote: text("last_failure_note"),
+  lastFailedAt: timestamp("last_failed_at", { withTimezone: true }),
+  /** When the unbroken run of failures began; cleared by a success. Three days switches the destination off. */
+  failingSince: timestamp("failing_since", { withTimezone: true }),
+  createdAt: createdAt(),
+});
+
+/** One retry per failed send, a minute later; durable so a restart doesn't lose it (BOS-2199). */
+export const alertRetries = pgTable("alert_retries", {
+  id: id(),
+  destinationId: uuid("destination_id").notNull().references(() => alertDestinations.id, { onDelete: "cascade" }),
+  payload: jsonb("payload").notNull(),
+  dueAt: timestamp("due_at", { withTimezone: true }).notNull(),
+});
+
+/**
  * Single-use links behind a phone push's Approve button (BOS-243). Only the SHA-256 of the token is
  * kept; the token itself lives only in the push. `decisionRev` pins the card as it was when the push
  * went out, so a rewritten card refuses the tap. At most one live token per decision.
@@ -1317,6 +1630,8 @@ export const ownerChatMessages = pgTable(
     text: text("text").notNull(),
     /** The run that answered (assistant) or was asked (owner). */
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
+    /** BOS-2555: the information-request card this system line reports the result of, so each card gets one line. */
+    infoAskCardId: uuid("info_ask_card_id"),
     createdAt: createdAt(),
   },
   (t) => [index("owner_chat_company_time").on(t.companyId, t.createdAt), index("owner_chat_agent_time").on(t.agentId, t.createdAt)],
@@ -1498,7 +1813,29 @@ export const feedbackSettings = pgTable("feedback_settings", {
   /** The logo beside the portal heading: png, jpeg or webp bytes, checked on upload. */
   portalLogo: bytea("portal_logo"),
   portalLogoType: text("portal_logo_type"),
+  /** BOS-1388: posts, comments and votes count only after the visitor clicks an emailed link. Off by default. */
+  confirmByEmail: boolean("confirm_by_email").notNull().default(false),
+  /** How long an emailed link works, in hours. */
+  confirmLinkHours: integer("confirm_link_hours").notNull().default(24),
+  /** How long a confirmed browser may post without confirming again, in days. */
+  rememberAddressDays: integer("remember_address_days").notNull().default(90),
+  /** BOS-1680: the portal's public address with no secret part (the bare BOSSMAN_PORTAL_URL) opens this company's portal. At most one company; the owner turns it on. */
+  portalAtBareAddress: boolean("portal_at_bare_address").notNull().default(false),
 });
+
+/** BOS-1388: a browser that confirmed an address. Hashes only: the cookie holds the secret, never this table. */
+export const portalConfirmedAddresses = pgTable(
+  "portal_confirmed_addresses",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    emailHash: text("email_hash").notNull(),
+    secretHash: text("secret_hash").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("portal_confirmed_secret").on(t.secretHash), index("portal_confirmed_expires").on(t.expiresAt)],
+);
 
 /** A criterion features are scored on, 0 to 5, e.g. "Fits the mission". */
 export const featureDrivers = pgTable("feature_drivers", {
@@ -1538,6 +1875,8 @@ export const features = pgTable(
     milestoneId: uuid("milestone_id").references(() => milestones.id, { onDelete: "set null" }),
     /** Linked to a whole objective instead of one of its milestones. */
     objectiveId: uuid("objective_id").references(() => objectives.id, { onDelete: "set null" }),
+    /** BOS-1516: the owner's "Priority 1" switch on a feature: its open tickets (and new ones) carry the owner's urgent mark. */
+    priorityOne: boolean("priority_one").notNull().default(false),
     portalVisible: boolean("portal_visible").notNull().default(false),
     /** Marked "keep off the portal (sensitive)" by the owner, CEO or PM; the default never overrides it. */
     keepOffPortal: boolean("keep_off_portal").notNull().default(false),
@@ -1553,6 +1892,12 @@ export const features = pgTable(
     createdAt: createdAt(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     releasedAt: timestamp("released_at", { withTimezone: true }),
+    /**
+     * BOS-2686: when the feature first went live. The first ticket that delivers it is live once it is done and live,
+     * or once this is set. Tickets on the feature from before this are delivery work; one created after it is a
+     * follow-up, which shows on the feature but neither holds it nor reopens it.
+     */
+    liveBaselineAt: timestamp("live_baseline_at", { withTimezone: true }),
     /** When to ask whether the released feature moved its goal. Set once, on the first release, and never again. */
     goalCheckDueAt: timestamp("goal_check_due_at", { withTimezone: true }),
     /** Set when that question has been put to the owner. */
@@ -1594,10 +1939,78 @@ export const feedbackNotes = pgTable(
     createdByAgentId: uuid("created_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     /** The portal visitor who sent it, so a repeat vote updates rather than adds. */
     portalVoter: text("portal_voter"),
+    /** Who the note is, out in the world (BOS-1393): the GitHub watcher's id for an issue, discussion or comment, so a repeat fetch never files it twice. */
+    externalId: text("external_id"),
+    /** BOS-1388: set while the visitor has not yet clicked the emailed link (SHA-256 of the link's token). Such a
+     * note is hidden from everyone and counts for nothing; confirming clears it. Null means counted. */
+    confirmTokenHash: text("confirm_token_hash"),
+    confirmExpiresAt: timestamp("confirm_expires_at", { withTimezone: true }),
+    /** The address and name the visitor gave, kept only until they confirm (then they move to the customer, if a name was given). */
+    confirmEmail: text("confirm_email"),
+    confirmName: text("confirm_name"),
     createdAt: createdAt(),
     processedAt: timestamp("processed_at", { withTimezone: true }),
   },
-  (t) => [index("feedback_notes_company_state").on(t.companyId, t.state, t.createdAt)],
+  (t) => [
+    index("feedback_notes_company_state").on(t.companyId, t.state, t.createdAt),
+    uniqueIndex("feedback_notes_confirm_token").on(t.confirmTokenHash),
+    uniqueIndex("feedback_notes_external_id").on(t.companyId, t.externalId).where(sql`${t.externalId} is not null`),
+  ],
+);
+
+/**
+ * The GitHub watcher's setting and cursor, one row per project (BOS-1393). Off by default. The token is a
+ * secret granted to the company as GITHUB_WATCH_TOKEN, never stored here. The cursors live here, in the
+ * database, so a restart or a server takeover carries on where the last pass stopped.
+ */
+export const githubWatches = pgTable("github_watches", {
+  projectId: uuid("project_id").primaryKey().references(() => projects.id, { onDelete: "cascade" }),
+  companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+  enabled: boolean("enabled").notNull().default(false),
+  /** "owner/name" on github.com. */
+  repo: text("repo"),
+  /** Minutes between passes: 60 unless the owner says otherwise (BOS-1393); never below 15 (the service and the route both clamp it). */
+  intervalMinutes: integer("interval_minutes").notNull().default(60),
+  watchIssues: boolean("watch_issues").notNull().default(true),
+  watchDiscussions: boolean("watch_discussions").notNull().default(true),
+  /** Logins whose posts are skipped (the owner's own, Boss Man's account), compared without case. */
+  skipLogins: jsonb("skip_logins").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  /** Everything updated up to here has been filed (issues and their comments; discussions and theirs). Null: not yet synced. */
+  issuesCursor: timestamp("issues_cursor", { withTimezone: true }),
+  /** Issue comments are a separate stream on GitHub (repo-wide, by update time), so they have their own cursor. */
+  commentsCursor: timestamp("comments_cursor", { withTimezone: true }),
+  discussionsCursor: timestamp("discussions_cursor", { withTimezone: true }),
+  /** "ok", "error" or "backoff"; the plain reason is in lastError. */
+  status: text("status").notNull().default("idle"),
+  lastError: text("last_error"),
+  failures: integer("failures").notNull().default(0),
+  backoffUntil: timestamp("backoff_until", { withTimezone: true }),
+  lastRunAt: timestamp("last_run_at", { withTimezone: true }),
+  lastNewNotes: integer("last_new_notes").notNull().default(0),
+  /** BOS-1929: also open a ticket for each open Dependabot and secret-scanning alert (no owner step: on by default). */
+  watchAlerts: boolean("watch_alerts").notNull().default(true),
+  /** Why the token can't read the alerts (the missing permission), or null. Set once per episode so the card is raised once. */
+  alertsError: text("alerts_error"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** BOS-1929: the ticket opened for a GitHub security alert. One row per alert, so the same alert never gets a second ticket. */
+export const githubAlertTickets = pgTable(
+  "github_alert_tickets",
+  {
+    projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+    /** "dependabot:<number>" or "secret:<number>" (numbers are per repo). */
+    alertKey: text("alert_key").notNull(),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    /** The repo the alert number belongs to (BOS-1960). Read/close are refused when the watcher now points elsewhere. Null only for a row with no repo to backfill from. */
+    repo: text("repo"),
+    /** BOS-2055: "pkg:<ecosystem>:<name>" for a Dependabot alert grouped by package, "backlog" for a first-sync summary; null for older single-alert tickets. Several rows may share one ticket. */
+    groupKey: text("group_key"),
+    /** Set once the alert was seen closed on GitHub and the ticket was closed. */
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("github_alert_tickets_alert").on(t.projectId, t.alertKey)],
 );
 
 /** A link from (a passage of) a note to a feature, with how much it matters to them. */
@@ -1636,9 +2049,14 @@ export const wikiPages = pgTable(
     updatedByAgentId: uuid("updated_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    /** Set when the page was deleted (BOS-2197): it waits in the Deleted pages list for 30 days, then the daily clean-up removes it. Null = live. */
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    /** Who deleted it: an agent, or the owner when null (only meaningful with deletedAt). */
+    deletedByAgentId: uuid("deleted_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
   },
   (t) => [
     uniqueIndex("wiki_pages_company_slug").on(t.companyId, t.slug),
+    index("wiki_pages_deleted_at").on(t.deletedAt),
     // Full-text search (wiki.search); the query must use this exact expression to hit the index.
     index("wiki_pages_fts").using("gin", sql`to_tsvector('english', ${t.title} || ' ' || ${t.body})`),
   ],
@@ -1667,7 +2085,59 @@ export const wikiSemanticSettings = pgTable("wiki_semantic_settings", {
   model: text("model").notNull().default("google/gemini-embedding-001"),
   dims: integer("dims").notNull().default(768),
   secretId: uuid("secret_id").references(() => secrets.id, { onDelete: "set null" }),
+  /**
+   * Also use the same provider and key for meaning search over the owner's past answers (BOS-1593). Off by
+   * default and ticked apart from the wiki, because it sends the owner's chat and ticket messages to the provider.
+   */
+  ownerAnswers: boolean("owner_answers").notNull().default(false),
+  /**
+   * Also use the same provider and key for meaning search over tickets and the CEO's earlier advice (BOS-2116).
+   * Off by default and ticked apart from the wiki, because it sends ticket text and the CEO's replies to the provider.
+   */
+  ticketMeaning: boolean("ticket_meaning").notNull().default(false),
 });
+
+/**
+ * Embeddings of tickets (title, body, state note) and of the CEO's earlier advice to the owner (BOS-2116).
+ * kind: ticket, advice_chat (a CEO chat reply) or advice_comment (a CEO ticket comment). textHash makes an
+ * edited ticket re-embed; rows for another model or dims are ignored by search and re-embedded.
+ */
+export const meaningEmbeddings = pgTable(
+  "meaning_embeddings",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    sourceId: uuid("source_id").notNull(),
+    textHash: text("text_hash").notNull(),
+    model: text("model").notNull(),
+    dims: integer("dims").notNull(),
+    embedding: vector("embedding", { dimensions: 768 }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("meaning_embeddings_source").on(t.kind, t.sourceId), index("meaning_embeddings_company").on(t.companyId)],
+);
+
+/**
+ * One embedding per owner answer (BOS-1593): an answered card, an owner ticket message, an owner chat
+ * message or a lasting note, named by kind and source id. Only written while the company has meaning
+ * search for owner answers on; a copy of nothing but numbers, so the sources stay the record.
+ */
+export const ownerAnswerEmbeddings = pgTable(
+  "owner_answer_embeddings",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** card, ticket_reply, chat or note (services/owner-answers.ts). */
+    kind: text("kind").notNull(),
+    sourceId: uuid("source_id").notNull(),
+    model: text("model").notNull(),
+    dims: integer("dims").notNull(),
+    embedding: vector("embedding", { dimensions: 768 }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("owner_answer_embeddings_source").on(t.kind, t.sourceId), index("owner_answer_embeddings_company").on(t.companyId)],
+);
 
 /** One embedding per wiki section. Searched exactly (no index); add an HNSW index on embedding with vector_cosine_ops when sections number in the hundreds of thousands. */
 export const wikiSectionEmbeddings = pgTable(
@@ -1802,7 +2272,7 @@ export const watchdogActions = pgTable(
 
 // ---------- Skills (R71) ----------
 
-export const skillSource = pgEnum("skill_source", ["written", "link", "upload", "retro"]);
+export const skillSource = pgEnum("skill_source", ["written", "link", "upload", "retro", "builtin"]);
 
 /**
  * A company's skill library: Agent Skills folders (a SKILL.md and any supporting files) that
@@ -1972,4 +2442,114 @@ export const deviceProfiles = pgTable(
     reportedAt: timestamp("reported_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [uniqueIndex("device_profiles_owner_fingerprint").on(t.ownerId, t.fingerprint), index("device_profiles_owner").on(t.ownerId)],
+);
+
+/**
+ * The owner's per-login preferences (BOS-2689, shared with BOS-2669): one row per owner, saved on the
+ * server so a choice follows the login to every browser and survives updates and restarts. A missing row
+ * means every default, so nothing is written until the owner changes something.
+ */
+export const ownerPreferences = pgTable(
+  "owner_preferences",
+  {
+    ownerId: uuid("owner_id")
+      .primaryKey()
+      .references(() => owners.id, { onDelete: "cascade" }),
+    /** The single-letter-key switch (BOS-2671 3d); on until turned off. */
+    singleLetterKeys: boolean("single_letter_keys").notNull().default(true),
+    /** BOS-2669 part 3: the pages the owner pinned to the menu, in their order. Each is a page id from the shared
+     * list, plus the owner's own name for it if they gave one. Read through the shared ShortcutEntry, which marks a
+     * page this build no longer has instead of dropping it. The column may hold an early row's bare ids; the service
+     * reads those back as a shortcut with no name. */
+    pinnedPages: jsonb("pinned_pages").$type<{ id: string; name?: string }[]>().notNull().default(sql`'[]'::jsonb`),
+    /** BOS-2690 (BOS-2671 3e): the one-time keyboard tip has been seen for this login; off until it is. */
+    keyboardTipSeen: boolean("keyboard_tip_seen").notNull().default(false),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+);
+
+/** One row per runner-update hold (BOS-2408): what it was, each swap try, notable moments, and how it ended. Kept after the hold's settings row is gone, so a restart can't erase why an update waited. */
+export const updateHolds = pgTable(
+  "update_holds",
+  {
+    id: id(),
+    /** The hold's own `since`: one hold, one row. */
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+    kind: text("kind").notNull(),
+    reason: text("reason").notNull(),
+    deadline: timestamp("deadline", { withTimezone: true }),
+    minutes: integer("minutes"),
+    /** Each swap attempt: runner slug, try number, when, the error, and the outcome. */
+    swapTries: jsonb("swap_tries").$type<{ slug: string; n: number; at: string; outcome: string; error?: string }[]>().notNull().default(sql`'[]'::jsonb`),
+    /** Short timestamped moments (at most 200): wait on nothing nameable, owner answers, force, cap. */
+    events: jsonb("events").$type<{ at: string; text: string }[]>().notNull().default(sql`'[]'::jsonb`),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    endOk: boolean("end_ok"),
+    endTitle: text("end_title"),
+    endBody: text("end_body"),
+    /** The hold's swapped and failed maps as they stood at the end. */
+    finalState: jsonb("final_state").$type<{ swapped?: Record<string, string>; failed?: Record<string, string> }>(),
+  },
+  (t) => [uniqueIndex("update_holds_started").on(t.startedAt)],
+);
+
+/**
+ * DR-076 A (BOS-2554): a system offer held while an owner ask about the same action is open. Boss Man opens one when a
+ * server or runner update ends failed, half-done or switched back; while it holds, no card for that update is put on
+ * the owner's queue. Released by an agent (`retry_safe` or `do_not_retry`, with text for the owner) or, past
+ * `releaseBy`, as `unknown`. Ended by a later successful update of the same subject, or a newer hold. Rows are kept.
+ */
+export const ownerHolds = pgTable(
+  "owner_holds",
+  {
+    id: id(),
+    /** "server_deploy" | "runner_update". */
+    subject: text("subject").notNull(),
+    /** The host's own words for the failure. */
+    reason: text("reason").notNull(),
+    /** The commit the failed update was for, and how it ended ("failed", "partial", "rolled_back"). */
+    commit: text("commit").notNull(),
+    result: text("result").notNull(),
+    /** The ticket diagnosing it and an agent card linked to it (DR-076 B), when known. */
+    ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
+    decisionId: uuid("decision_id").references(() => decisions.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    releaseBy: timestamp("release_by", { withTimezone: true }).notNull(),
+    releasedAt: timestamp("released_at", { withTimezone: true }),
+    /** An agent's name, or "timeout". */
+    releasedBy: text("released_by"),
+    /** "retry_safe" | "do_not_retry" | "unknown". */
+    outcome: text("outcome"),
+    ownerText: text("owner_text"),
+    /** A later successful update of this subject, or a newer hold, ended it. */
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    /** BOS-2609: when Boss Man woke the diagnosis ticket's assignee (or the CEO, with no ticket), and when it woke the CEO again because no run had started 15 minutes later. */
+    wokenAt: timestamp("woken_at", { withTimezone: true }),
+    chasedAt: timestamp("chased_at", { withTimezone: true }),
+  },
+  (t) => [uniqueIndex("owner_holds_one_current").on(t.subject).where(sql`${t.endedAt} is null`)],
+);
+
+/** BOS-2380: one reading of the database's size per day (UTC), so the 7-day growth in the server health box survives a restart. */
+export const serverSizeReadings = pgTable("server_size_readings", {
+  day: text("day").primaryKey(),
+  dbBytes: bigint("db_bytes", { mode: "number" }).notNull(),
+  /** BOS-2918: the data disk's used and total bytes that day (null on rows from before, or when statfs could not be read). */
+  diskUsedBytes: bigint("disk_used_bytes", { mode: "number" }),
+  diskTotalBytes: bigint("disk_total_bytes", { mode: "number" }),
+  recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** BOS-2459: each time a runner's socket was up. droppedAt is null while it is up; endedHow says why it ended. Pruned after 30 days. */
+export const runnerConnections = pgTable(
+  "runner_connections",
+  {
+    id: id(),
+    runnerId: uuid("runner_id").notNull().references(() => runners.id, { onDelete: "cascade" }),
+    connectedAt: timestamp("connected_at", { withTimezone: true }).notNull().defaultNow(),
+    droppedAt: timestamp("dropped_at", { withTimezone: true }),
+    /** "dropped" | "stopped" (the owner stopped it) | "server restart"; null while connected. */
+    endedHow: text("ended_how"),
+  },
+  (t) => [index("runner_connections_runner_connected").on(t.runnerId, t.connectedAt)],
 );

@@ -15,11 +15,18 @@ command -v actionlint >/dev/null 2>&1 || { echo "check-compose: actionlint not i
 
 # Placeholders for the values the files require (${VAR:?...}), only where the caller has not set one. They are not secrets
 # and are never used: config -q renders the files and starts nothing.
-for v in POSTGRES_PASSWORD NTFY_BASE_URL BOSSMAN_TOOLSERVER_IMAGE PENPOT_PUBLIC_URI PENPOT_SECRET_KEY PENPOT_DB_PASSWORD; do
+for v in POSTGRES_PASSWORD NTFY_BASE_URL BOSSMAN_TOOLSERVER_IMAGE PENPOT_PUBLIC_URI PENPOT_SECRET_KEY PENPOT_DB_PASSWORD CLOUDFLARE_TUNNEL_TOKEN; do
   [ -n "${!v:-}" ] || export "$v=check-compose-placeholder"
 done
 # Folders must look like absolute paths (a bind mount) and the Penpot bind must be an address, or compose reads them as volume names.
 for v in BOSSMAN_DATA BOSSMAN_DEPLOYER; do [ -n "${!v:-}" ] || export "$v=/check-compose-placeholder"; done
+# The image install (BOS-974) names images by registry and digest, which must look like real ones.
+[ -n "${BOSSMAN_REGISTRY:-}" ] || export BOSSMAN_REGISTRY=registry.invalid/check-compose
+for v in BOSSMAN_SERVER_DIGEST BOSSMAN_LAUNCHER_DIGEST BOSSMAN_NETGUARD_DIGEST BOSSMAN_RUNNER_DIGEST BOSSMAN_UPDATER_DIGEST; do
+  [ -n "${!v:-}" ] || export "$v=sha256:0000000000000000000000000000000000000000000000000000000000000000"
+done
+# The updater (BOS-1227) also names the repository that signed the release.
+[ -n "${BOSSMAN_UPDATER_REPO:-}" ] || export BOSSMAN_UPDATER_REPO=example/check-compose
 [ -n "${PENPOT_BIND:-}" ] || export PENPOT_BIND=127.0.0.1
 # A stray COMPOSE_FILE or COMPOSE_PROFILES from the caller would change what -f means.
 unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
@@ -32,11 +39,17 @@ sets=(
   "$d deploy/truenas.yml deploy/truenas-bluegreen.yml"
   "$d deploy/tailscale.yml"
   "$d deploy/truenas.yml deploy/tailscale.yml deploy/truenas-bluegreen.yml deploy/tailscale-bluegreen.yml"
+  "$d deploy/cloudflared.yml"
+  "$d deploy/truenas.yml deploy/truenas-bluegreen.yml deploy/cloudflared.yml"
   "$d deploy/staging.yml"
   "$d deploy/tool-servers.yml"
   "deploy/ntfy.yml"
   "deploy/ntfy.yml deploy/ntfy-bluegreen.yml"
   "deploy/penpot.yml"
+  "docker-compose.images.yml"
+  "docker-compose.ntfy.images.yml"
+  "docker-compose.cloudflared.images.yml"
+  "deploy/check-worker/compose.yaml"
 )
 
 failed=0 checked=0

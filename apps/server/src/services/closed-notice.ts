@@ -9,14 +9,14 @@ import type { Db } from "../db/client.js";
 import { decisions, notifications } from "../db/schema.js";
 import type { NotifyInput } from "./notifications.js";
 
-/** How long Decisions shows the notice: the ticket asks for at least an hour. */
+/** How long Decisions shows the notice unfolded ("Left your list recently"): the ticket asks for at least an hour. The fold keeps it CLOSED_KEEP_MS. */
 export const NOTICE_MS = 2 * 3_600_000;
 /** The owner opened the card's steps, approved it or reported a failed step this recently: they may be mid-way, so the feed is told too. */
 export const ENGAGED_MS = 30 * 60_000;
 
 export type ClosedNotice = {
   /** Why Boss Man closed it: the update is live already, a newer card covers it, it was switched back, or a server update started (BOS-1010). */
-  why: "live" | "newer" | "switched-back" | "replaced" | "withdrawn";
+  why: "live" | "newer" | "switched-back" | "replaced" | "withdrawn" | "closed";
   /** The owner's words, shown on the card and in the feed note. */
   text: string;
   at: string;
@@ -26,6 +26,8 @@ export type ClosedNotice = {
   commit?: string;
   /** The card to follow instead (why "newer"). */
   newer?: { decisionId: string; label: string };
+  /** BOS-2783: steps of a by-hand update are still to do (on another card), so the feed never says "You can stop". */
+  stepsLeft?: true;
 };
 
 /** The backup file a hand-apply card's database step writes (self-deploy.ts), with the folder the host reported. */
@@ -48,25 +50,36 @@ export function atWords(at: Date) {
 
 const READ_ONLY = "Its steps are kept below to read; there is nothing left to press.";
 
-/** The notice for a card whose update went live by itself. */
-export function liveNotice(a: { commit: string; liveAt: Date; steps?: string[]; now: Date }): ClosedNotice {
+/**
+ * The notice for a card whose update went live by itself. `left` (BOS-2783, a by-hand update): what is still to do
+ * outside the server, or that nothing is, from the host's evidence; it replaces "You don't need to finish these steps",
+ * and `stepsLeft` marks that some are, so the feed doesn't say "You can stop".
+ */
+export function liveNotice(a: { commit: string; liveAt: Date; steps?: string[]; now: Date; left?: { text: string; stepsLeft: boolean } }): ClosedNotice {
+  const rest = a.left ? a.left.text : "You don't need to finish these steps.";
   return {
     why: "live",
     commit: a.commit,
-    text: `This update is already live (commit ${short(a.commit)}, at ${atWords(a.liveAt)}). You don't need to finish these steps. Anything you already ran is safe. ${leftBehind(a.steps)} ${READ_ONLY}`,
+    text: `This update is already live (commit ${short(a.commit)}, at ${atWords(a.liveAt)}). ${rest} Anything you already ran is safe. ${leftBehind(a.steps)} ${READ_ONLY}`,
     at: a.now.toISOString(),
     until: new Date(a.now.getTime() + NOTICE_MS).toISOString(),
+    ...(a.left?.stepsLeft ? { stepsLeft: true } : {}),
   };
 }
 
-/** The notice for a card a newer one covers. */
-export function newerNotice(a: { newerId: string; label: string; steps?: string[]; now: Date }): ClosedNotice {
+/**
+ * The notice for a card a newer one covers. `left` (BOS-2783): this card's server part is already live, so the newer
+ * card brings in its code but not its steps on the machine; the sentence says which of those are still to do.
+ */
+export function newerNotice(a: { newerId: string; label: string; steps?: string[]; now: Date; left?: { text: string; stepsLeft: boolean } }): ClosedNotice {
+  const rest = a.left ? `This card's server part is already live. ${a.left.text}` : "It brings in everything this one did, so follow that card instead. You don't need to finish these steps.";
   return {
     why: "newer",
     newer: { decisionId: a.newerId, label: a.label },
-    text: `A newer update card covers this one: "${a.label}". It brings in everything this one did, so follow that card instead. You don't need to finish these steps. Anything you already ran is safe. ${leftBehind(a.steps)} ${READ_ONLY}`,
+    text: `A newer update card covers this one: "${a.label}". ${rest} Anything you already ran is safe. ${leftBehind(a.steps)} ${READ_ONLY}`,
     at: a.now.toISOString(),
     until: new Date(a.now.getTime() + NOTICE_MS).toISOString(),
+    ...(a.left?.stepsLeft ? { stepsLeft: true } : {}),
   };
 }
 
@@ -83,6 +96,55 @@ export function switchedBackNotice(a: { steps?: string[]; now: Date }): ClosedNo
     at: a.now.toISOString(),
     until: new Date(a.now.getTime() + NOTICE_MS).toISOString(),
   };
+}
+
+/**
+ * BOS-1691: the notice for a card Boss Man closed by its own check (card-validity.ts closeCardBySystem): a newer card
+ * replaced it, its ticket finished or merged, its plan was approved on another card, its engagement ended. `note` is the
+ * reason the close recorded; with `newer` the notice points to the card that replaced it instead.
+ */
+export function systemClosedNotice(a: { note: string; newer?: { id: string; author: string | null; label?: string }; now: Date }): ClosedNotice {
+  const base = { at: a.now.toISOString(), until: new Date(a.now.getTime() + NOTICE_MS).toISOString() };
+  if (a.newer) {
+    return {
+      why: "newer",
+      newer: { decisionId: a.newer.id, label: a.newer.label ?? "the newer card" },
+      text: `Replaced by a newer card${a.newer.author ? ` from ${a.newer.author}` : ""}${a.newer.label ? `: "${a.newer.label}"` : ""}. Answer that one instead; this one needs nothing from you.`,
+      ...base,
+    };
+  }
+  const why = a.note.replace(/[.\s]+$/, "");
+  return { why: "closed", text: `Closed by Boss Man because ${why}. It needs nothing from you any more.`, ...base };
+}
+
+/**
+ * BOS-1691: the latest time a card being re-checked is back on the owner's list: its author's time, then the CEO's
+ * (card-validity.ts RECHECK_*_MS), then it returns marked "not re-checked" (stale-requests.ts recheckDeadlines). Null outside a re-check.
+ */
+export function recheckBackBy(r: { recheckStage: string | null; recheckStageAt: Date | null }, authorMs: number, ceoMs: number): Date | null {
+  if (!r.recheckStageAt) return null;
+  if (r.recheckStage === "author") return new Date(r.recheckStageAt.getTime() + authorMs + ceoMs);
+  if (r.recheckStage === "ceo") return new Date(r.recheckStageAt.getTime() + ceoMs);
+  return null;
+}
+
+/**
+ * BOS-1691: the line Decisions shows in place of a card hidden while it is re-checked, so the owner never sees a silent
+ * gap: who is checking it, after which of their actions, and when it is back at the latest. The stored reason is
+ * written about "the owner" (stale-requests.ts), so it is turned to "you" here.
+ */
+export function recheckLine(a: { by: string; reason: string | null; backBy: Date | null }) {
+  const reason = (a.reason ?? "").trim();
+  const yours = /^the owner\b/i.test(reason);
+  const cause = !reason ? "" : yours ? ` after ${reason.replace(/^the owner\b/i, "you")}` : ` because ${reason}`;
+  const at = a.backBy ? `${String(a.backBy.getUTCHours()).padStart(2, "0")}:${String(a.backBy.getUTCMinutes()).padStart(2, "0")} UTC` : null;
+  return `Being re-checked by ${a.by}${cause}. ${at ? `Back on your list by ${at}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this list says why.`;
+}
+
+/** Whether the owner could see this card: an owner-tier card past any CEO handover (DR-058 A). */
+export function reachedOwner(row: { tier: string | null; context: unknown }) {
+  const rung = (row.context as { ladder?: { rung?: string } } | null)?.ladder?.rung;
+  return row.tier === "owner" && (!rung || rung === "owner");
 }
 
 /** DR-058 B: what takes the place of a withdrawn card. */
@@ -185,27 +247,40 @@ export function engagedRecently(row: { createdAt: Date; context: unknown }, now:
  * Only a closed owner card is touched, so a card answered by the owner in between keeps its own outcome.
  * Returns whether the feed was told.
  */
-export async function leaveClosedNotice(db: Db, id: string, notice: ClosedNotice, deps: { notify: (n: NotifyInput) => Promise<unknown>; now?: () => Date }) {
+export async function leaveClosedNotice(db: Db, id: string, notice: ClosedNotice, deps: { notify: (n: NotifyInput) => Promise<unknown>; now?: () => Date; /** The feed note's title, when it isn't about an update card (BOS-1691). */ title?: string }) {
   const now = deps.now?.() ?? new Date();
-  const [row] = await db.select({ companyId: decisions.companyId, createdAt: decisions.createdAt, context: decisions.context, status: decisions.status, tier: decisions.tier }).from(decisions).where(eq(decisions.id, id));
-  if (!row || row.status === "open" || row.tier !== "owner") return false;
+  const [row] = await db.select({ companyId: decisions.companyId, createdAt: decisions.createdAt, context: decisions.context, status: decisions.status, tier: decisions.tier, question: decisions.question }).from(decisions).where(eq(decisions.id, id));
+  // A card still with the CEO in its handover never reached the owner, so there is nothing to explain (DR-058 A).
+  if (!row || row.status === "open" || !reachedOwner(row)) return false;
   // One key merged in place, so nothing else written to the context meanwhile is lost.
   await db.update(decisions).set({ context: sql`${decisions.context} || jsonb_build_object('closedNotice', ${JSON.stringify(notice)}::jsonb)` }).where(eq(decisions.id, id));
   if (!engagedRecently(row, now)) return false;
-  await deps.notify({ companyId: row.companyId, level: "flag", title: notice.why === "live" ? "You can stop: that update is already live" : notice.why === "switched-back" ? "You can stop: that change was switched back off" : notice.why === "replaced" ? "You can stop: that update was replaced by a newer one" : "You can stop: a newer update card covers that one", body: notice.text, link: "#/decisions" });
+  const title = deps.title ?? (notice.stepsLeft ? "Part of that update is still to do" : notice.why === "live" ? "You can stop: that update is already live" : notice.why === "switched-back" ? "You can stop: that change was switched back off" : notice.why === "replaced" ? "You can stop: that update was replaced by a newer one" : "You can stop: a newer update card covers that one");
+  await deps.notify({ companyId: row.companyId, level: "flag", title, body: deps.title ? `"${row.question.split("\n")[0]!.slice(0, 120)}": ${notice.text}` : notice.text, link: "#/decisions" });
   return true;
 }
 
 /**
- * The owner cards Boss Man closed whose notice is still showing, newest first: what Decisions puts where the
+ * BOS-2783: how long a closed card stays in Decisions' "Closed in the last 30 days" fold, with its steps to read.
+ * `until` (NOTICE_MS) only decides the unfolded "Left your list recently" lines; until 28 Nov it also cut the fold,
+ * so a by-hand update card closed in the morning had no steps left to read by the afternoon.
+ */
+export const CLOSED_KEEP_MS = 30 * 86_400_000;
+/** The most closed cards the fold lists, newest first. */
+export const CLOSED_KEEP_MAX = 50;
+
+/**
+ * The owner cards Boss Man closed in the last CLOSED_KEEP_MS, newest first: what Decisions puts where the
  * card was. The whole context goes back, so the steps the card showed stay readable (and nothing to press).
  */
 export async function recentClosedNotices(db: Db, now = new Date()) {
+  const at = sql`(${decisions.context}->'closedNotice'->>'at')::timestamptz`;
   const rows = await db
     .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, answeredAt: decisions.answeredAt })
     .from(decisions)
-    .where(and(ne(decisions.status, "open"), eq(decisions.tier, "owner"), sql`(${decisions.context}->'closedNotice'->>'until')::timestamptz > ${now.toISOString()}::timestamptz`))
-    .limit(20);
+    .where(and(ne(decisions.status, "open"), eq(decisions.tier, "owner"), sql`${at} > ${new Date(now.getTime() - CLOSED_KEEP_MS).toISOString()}::timestamptz`))
+    .orderBy(desc(at))
+    .limit(CLOSED_KEEP_MAX);
   return rows
     .map((r) => ({ ...r, notice: (r.context as { closedNotice: ClosedNotice }).closedNotice }))
     .sort((x, y) => y.notice.at.localeCompare(x.notice.at));

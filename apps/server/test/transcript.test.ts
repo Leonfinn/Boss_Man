@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import type { RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { costEvents, runners, runs } from "../src/db/schema.js";
+import { agents, costEvents, runners, runs } from "../src/db/schema.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -65,5 +65,44 @@ describe("run transcripts (R43)", () => {
       [newer, 0, "CEO"],
       [older, 412_000, "CEO"],
     ]);
+  });
+
+  it("returns the run's model, four token counts and summed cost for the Run page header (BOS-2367)", async () => {
+    const c = await setup();
+    const fs = (await c.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: c.cookie }, payload: { name: "API", kind: "api_payg", provider: "anthropic" } })).json();
+    const id = randomUUID();
+    const bare = randomUUID();
+    await c.db.insert(runs).values([
+      { id, companyId: c.company.id, agentId: c.ceo.id, model: "opus", inputTokens: 41_000, outputTokens: 3_000, cachedReadTokens: 1_200_000, cachedWriteTokens: 80_000 },
+      { id: bare, companyId: c.company.id, agentId: c.ceo.id },
+    ]);
+    await c.db.insert(costEvents).values([
+      { fundingSourceId: fs.id, companyId: c.company.id, runId: id, costMicros: 300_000 },
+      { fundingSourceId: fs.id, companyId: c.company.id, runId: id, costMicros: 120_000 },
+    ]);
+    expect((await c.get(`/api/runs/${id}/transcript`)).json().run).toMatchObject({ model: "opus", inputTokens: 41_000, outputTokens: 3_000, cachedReadTokens: 1_200_000, cachedWriteTokens: 80_000, costMicros: 420_000 });
+    // No figures reported: null, so the page can say "not reported" rather than 0.
+    expect((await c.get(`/api/runs/${bare}/transcript`)).json().run).toMatchObject({ inputTokens: null, outputTokens: null, cachedReadTokens: null, cachedWriteTokens: null });
+  });
+
+  it("filters finished runs by agent and result, and pages older ones with before", async () => {
+    const c = await setup();
+    const [other] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Helper", role: "worker", agentKind: "claude" }).returning();
+    const t = (n: number) => new Date(Date.UTC(2026, 0, 1, 12, 0, 0) - n * 60_000);
+    const ids = { ok: randomUUID(), bad: randomUUID(), int: randomUUID(), otherBad: randomUUID(), stopped: randomUUID() };
+    await c.db.insert(runs).values([
+      { id: ids.ok, companyId: c.company.id, agentId: c.ceo.id, endedAt: t(1), outcome: "end_turn" },
+      { id: ids.bad, companyId: c.company.id, agentId: c.ceo.id, endedAt: t(2), outcome: "error: boom" },
+      { id: ids.int, companyId: c.company.id, agentId: c.ceo.id, endedAt: t(3), outcome: "interrupted" },
+      { id: ids.otherBad, companyId: c.company.id, agentId: other!.id, endedAt: t(4), outcome: "error: x" },
+      { id: ids.stopped, companyId: c.company.id, agentId: c.ceo.id, endedAt: t(5), outcome: "cancelled" },
+    ]);
+    const idsOf = async (q: string) => ((await c.get(`/api/runs/recent?${q}`)).json() as Array<{ id: string }>).map((r) => r.id);
+    expect(await idsOf("result=failed")).toEqual([ids.bad, ids.otherBad]);
+    expect(await idsOf("result=interrupted")).toEqual([ids.int]);
+    expect(await idsOf("result=finished")).toEqual([ids.ok]);
+    expect(await idsOf(`agentId=${c.ceo.id}&result=failed`)).toEqual([ids.bad]);
+    expect(await idsOf(`before=${encodeURIComponent(t(2).toISOString())}`)).toEqual([ids.int, ids.otherBad, ids.stopped]);
+    expect((await c.get("/api/runs/recent?result=bogus")).statusCode).toBe(400);
   });
 });

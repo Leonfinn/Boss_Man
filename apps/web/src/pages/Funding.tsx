@@ -1,8 +1,11 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus } from "../api";
 import { usePoll } from "../hooks";
-import { windowHasReset, windowLabel } from "@boss-man/shared";
+import { isMadeUpReading, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
+import { buildCsv, download } from "../csv";
+import { Loader } from "../components/Loader";
+import { LoadError } from "../components/LoadError";
 
 const pct = (f: number) => `${Math.round(f * 100)}%`;
 /** "Thu 29 Oct at 14:04": day, date and time in the same style as the reset line. */
@@ -21,8 +24,15 @@ const rateText = (perHour: number) => {
 };
 
 /** The limit estimate under a quota bar (R78): how fast it's going, and whether it lasts until the reset. */
-function Forecast({ f }: { f: FundingStatus["forecasts"][string] | undefined }) {
+function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][string] | undefined; held?: boolean; observedAt?: string }) {
   if (!f || f.perHour === null) return null;
+  // A run-out time already in the past is never shown (BOS-2670): at or over the hold level it says since when.
+  if (f.perHour > 0 && f.runsOutAt && new Date(f.runsOutAt).getTime() <= Date.now()) {
+    if (!held) return null;
+    return (
+      <span style={{ fontSize: 12, color: "var(--amber-ink)" }}>Held since about {dayAndTime(observedAt ?? f.runsOutAt)}</span>
+    );
+  }
   // The rate the date was worked out from, so the two always agree (BOS-1012).
   const rate = `at ${rateText(f.runsOutPerHour ?? f.perHour)}`;
   const [warn, text] = f.perHour <= 0 || !f.runsOutAt ? [false, "Not rising at the moment"] : f.beforeReset ? [true, `Runs out about ${dayAndTime(f.runsOutAt)} ${rate}, if the week so far keeps on as it has`] : [false, `Won't run out before it resets ${rate}, at the week's pace so far`];
@@ -64,6 +74,73 @@ function Daily({ s }: { s: FundingStatus }) {
   );
 }
 
+const holdLength = (ms: number) => {
+  const m = Math.max(1, Math.round(ms / 60_000));
+  return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`;
+};
+
+export const WEEKS_CSV_HEAD = ["week_start", "plan_use_percent", "resets", "spend_usd", "holds", "held_minutes"];
+
+/** One row per week, oldest first (the status lists newest first). Plan use is the highest reading at a reset that week, blank if none. */
+export function weeksToCsvRows(weeks: NonNullable<FundingStatus["weeks"]>): Array<Array<string | number>> {
+  return [...weeks].reverse().map((w) => [
+    w.start.slice(0, 10),
+    w.plans.length ? Math.round(Math.max(...w.plans.map((p) => p.peak)) * 100) : "",
+    w.plans.reduce((n, p) => n + p.resets, 0),
+    (w.spendMicros / 1_000_000).toFixed(2),
+    w.holds.length,
+    Math.round(w.holds.reduce((n, h) => n + h.ms, 0) / 60_000),
+  ]);
+}
+
+export function weeksFileName(sourceName: string, now = new Date()): string {
+  const slug = sourceName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "source";
+  return `funding-${slug}-8-weeks-${now.toISOString().slice(0, 10)}.csv`;
+}
+
+/** The last 8 weeks of this source: plan use at each reset, spend, and the times work was held for its quota. */
+function Weeks({ s }: { s: FundingStatus }) {
+  const weeks = s.weeks ?? [];
+  const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  const hasData = weeks.some((w) => w.plans.length || w.spendMicros > 0 || w.holds.length);
+  return (
+    <details className="weeks">
+      <summary>Last 8 weeks</summary>
+      {!hasData ? (
+        <p className="muted" style={{ fontSize: 13 }}>Nothing recorded yet. Each reset, week of spend and hold shows here as it happens.</p>
+      ) : (
+        <ul style={{ listStyle: "none", padding: 0, margin: "8px 0 0", display: "flex", flexDirection: "column", gap: 10 }}>
+          {weeks.map((w) => (
+            <li key={w.start} style={{ fontSize: 13 }}>
+              <strong>
+                {day(w.start)} to {day(w.end)}
+              </strong>
+              {w.plans.map((p) => (
+                <div key={p.window}>
+                  {pct(p.peak)}
+                  {p.limit ? ` (of ${p.limit.toLocaleString()})` : ""} of {windowLabel(p.window).name}, {p.resets} reset{p.resets === 1 ? "" : "s"}
+                </div>
+              ))}
+              {w.spendMicros > 0 && <div>{usd(w.spendMicros)} spent pay as you go</div>}
+              {w.holds.map((h) => (
+                <div key={h.startedAt}>
+                  Work held for the {windowLabel(h.window).name}: {when(h.startedAt)} to {h.endedAt ? when(h.endedAt) : "now"} ({holdLength(h.ms)})
+                </div>
+              ))}
+              {!w.plans.length && w.spendMicros <= 0 && !w.holds.length && <div className="muted">Nothing recorded</div>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {hasData && (
+        <button type="button" className="btn" style={{ marginTop: 8 }} onClick={() => download(weeksFileName(s.source.name), buildCsv(WEEKS_CSV_HEAD, weeksToCsvRows(weeks)))}>
+          Download CSV
+        </button>
+      )}
+    </details>
+  );
+}
+
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "");
 
 /** Who used this source in the last 7 days: money for paid sources, tokens for a subscription. */
@@ -85,6 +162,48 @@ function ByCompany({ s }: { s: FundingStatus }) {
         ))}
       </ul>
     </div>
+  );
+}
+
+/** "Who used it, last 7 days": top agents and the split by project, each with tokens, spend and share (BOS-2442). */
+function WhoUsedIt({ s }: { s: FundingStatus }) {
+  const w = s.whoUsedIt;
+  if (!w) return null;
+  type Row = { name: string; tokens: number; costMicros: number; share: number; engagement?: boolean; company?: string | null };
+  const line = (r: Row, key: string) => (
+    <li key={key}>
+      <span>
+        {r.name}
+        {r.company ? <span className="muted"> · {r.company}</span> : null}
+        {r.engagement ? <span className="muted"> (engagement work, charged here)</span> : null}
+      </span>
+      <span className="mono nowrap">
+        {[w.totalTokens > 0 ? `${compact(r.tokens)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
+      </span>
+    </li>
+  );
+  const list = (title: string, rows: Row[], others: { tokens: number; costMicros: number; share: number; count: number } | null | undefined) => (
+    <div>
+      <span className="muted">{title}</span>
+      <ul>
+        {rows.map((r, i) => line(r, `${i}`))}
+        {others && line({ name: `Everyone else (${others.count})`, ...others }, "others")}
+      </ul>
+    </div>
+  );
+  return (
+    <details className="weeks">
+      <summary>Who used it, last 7 days</summary>
+      {w.totalTokens <= 0 && w.totalMicros <= 0 ? (
+        <span className="muted">Not used in the last 7 days</span>
+      ) : (
+        <>
+          <span className="muted">Shares are of {w.totalMicros > 0 ? "spend" : "tokens"}.</span>
+          {list("Top agents", w.agents, w.agentsOthers)}
+          {list("By project", w.projects, w.projectsOthers)}
+        </>
+      )}
+    </details>
   );
 }
 
@@ -306,7 +425,9 @@ function SourceCard({ s }: { s: FundingStatus }) {
       ) : s.providerQuota ? (
         <ProviderQuotaBlock q={s.providerQuota} />
       ) : s.quota.length ? (
-        s.quota.map((q) => {
+        s.quota.map((q, _i, all) => {
+          const asReading = (x: { observedAt: string; resetsAt?: string | null }) => ({ observedAt: new Date(x.observedAt), resetsAt: x.resetsAt ? new Date(x.resetsAt) : null });
+          const newestReport = all.reduce((m, x) => (!isMadeUpReading(asReading(x)) && x.observedAt > m ? x.observedAt : m), "");
           const label = windowLabel(q.window);
           // A reading whose window has already reset says nothing about the window now (BOS-1409):
           // every limit reads as empty, the same rule the hold uses, so Fable and This week never show last week's figure.
@@ -334,7 +455,12 @@ function SourceCard({ s }: { s: FundingStatus }) {
                 {q.overageInUse ? " · using usage credits" : ""}
               </span>
             )}
-            <Forecast f={s.forecasts[q.window]} />
+            {q.observedAt < newestReport && !isMadeUpReading(asReading(q)) && (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
+              </span>
+            )}
+            <Forecast f={s.forecasts[q.window]} held={!beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95)} observedAt={q.observedAt} />
           </div>
           );
         })
@@ -349,6 +475,8 @@ function SourceCard({ s }: { s: FundingStatus }) {
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
       <Daily s={s} />
       <ByCompany s={s} />
+      <WhoUsedIt s={s} />
+      <Weeks s={s} />
       {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
         <span className="muted" style={{ fontSize: 12 }}>
           Counted from Boss Man's own runs. Spend outside Boss Man isn't included: see the{" "}
@@ -373,7 +501,19 @@ export function FundingCards() {
     30_000,
     "sources-status",
   );
-  return <div className="grid-cards">{sources.data?.map((s) => <SourceCard key={s.source.id} s={s} />)}</div>;
+  return (
+    <>
+      {sources.error ? <LoadError what="funding sources" message={sources.error.message} onRetry={sources.reload} /> : null}
+      {sources.data === null ? (
+        sources.error ? null :
+        <Loader label="Loading funding sources" />
+      ) : sources.data.length === 0 ? (
+        <p className="muted">No funding sources yet.</p>
+      ) : (
+        <div className="grid-cards">{sources.data.map((s) => <SourceCard key={s.source.id} s={s} />)}</div>
+      )}
+    </>
+  );
 }
 
 /** The budget policies (scope, window, used, what happens at the limit), shown on Settings → Funding. */

@@ -6,10 +6,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, decisions, tickets } from "../src/db/schema.js";
 import { CHECK_REUSED_KIND } from "../src/services/check-request.js";
+import { ceoFirstLadder } from "../src/services/decisions.js";
 import { issueRunToken } from "../src/mcp.js";
-import { exportRow } from "../src/mcp-merge-line.js";
+import { cardRow, exportRow } from "../src/mcp-merge-line.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -54,15 +55,45 @@ describe("merge_line_records", () => {
     await row(ctx.mine, "2026-11-08T21:00:00Z", "merge_line", { event: "approved", by: "Jane" });
     await row(ctx.mine, "2026-11-08T21:30:00Z", "merge_line", { event: "check_ended", check: "gate", passed: false, way: "gate", jobId: "j1", why: "private why" });
     await row(ctx.mine, "2026-11-09T01:00:00Z", "merge_line", { event: "hold_ended", hold: "card", since: "x", heldMs: 1234, note: "private note" });
+    // BOS-1515: a train clash exports who it clashed with (ids only, never titles) and the files.
+    await row(ctx.mine, "2026-11-09T02:00:00Z", "merge_line", { event: "train_clash", on: "ahead", action: "land_alone", with: [{ ticketId: "t-1", ref: "APP-1", title: "private title" }, { ticketId: "t-2", ref: null, title: "x" }], files: ["src/a.ts", "src/b.ts"] });
     const c = await asCeo(ctx.mine);
     const out = JSON.parse(textOf(await call(c, { since: "2026-11-08T21:22:00Z" }))) as { rows: Array<Record<string, unknown>> };
-    expect(out.rows.map((r) => r.event)).toEqual(["check_ended", "hold_ended"]);
-    expect(out.rows[0]).toEqual({ ticket_id: ctx.mine.ticket.id, at: "2026-11-08T21:30:00.000Z", event: "check_ended", hold: null, heldMs: null, check: "gate", passed: false, by: null });
+    expect(out.rows.map((r) => r.event)).toEqual(["check_ended", "hold_ended", "train_clash"]);
+    expect(out.rows[0]).toEqual({ ticket_id: ctx.mine.ticket.id, at: "2026-11-08T21:30:00.000Z", event: "check_ended", hold: null, heldMs: null, check: "gate", passed: false, by: null, commit: null, with: null, files: null, note: null, action: null, rebuilds: null, reason: null });
     expect(out.rows[1]).toMatchObject({ hold: "card", heldMs: 1234 });
+    expect(out.rows[2]).toMatchObject({ with: "t-1 t-2", files: "src/a.ts,src/b.ts" });
     const all = textOf(await call(c, { since: "2026-11-01T00:00:00Z", format: "csv" }));
-    expect(all.split("\n")[0]).toBe("ticket_id,at,event,hold,heldMs,check,passed,by");
+    expect(all.split("\n")[0]).toBe("ticket_id,at,event,hold,heldMs,check,passed,by,commit,with,files,note,action,rebuilds,reason");
     for (const leak of ["private", "secret summary", "jobId", "j1"]) expect(all).not.toContain(leak);
     expect(textOf(await call(c, { since: "2026-11-01T00:00:00Z", until: "2026-11-08T21:10:00Z" }))).toContain('"event":"approved"');
+    await c.close();
+  });
+
+  it("exports the landing-turn holder, the turn's action, and why a merge was rebuilt (BOS-1823)", async () => {
+    await row(ctx.mine, "2026-11-09T01:00:00Z", "merge_line", { event: "landing_turn", action: "taken", rebuilds: 3, capMin: 20 });
+    await row(ctx.mine, "2026-11-09T01:01:00Z", "merge_line", { event: "hold_started", hold: "turn", note: '"Holder ticket" has the landing turn; this merge pushes when it lands or the turn ends' });
+    await row(ctx.mine, "2026-11-09T01:02:00Z", "merge_line", { event: "rebuilt", rebuilds: 2, why: "main changed build or check files", files: ["package.json"] });
+    await row(ctx.mine, "2026-11-09T01:03:00Z", "merge_line", { event: "landing_turn", action: "ended" });
+    await row(ctx.mine, "2026-11-09T01:04:00Z", "merge_line", { event: "check_ended", check: "gate", passed: true, why: "private why", note: "private note" });
+    const c = await asCeo(ctx.mine);
+    const out = JSON.parse(textOf(await call(c, { since: "2026-11-09T00:00:00Z" }))) as { rows: Array<Record<string, unknown>> };
+    expect(out.rows[0]).toMatchObject({ event: "landing_turn", action: "taken", rebuilds: 3 });
+    expect(out.rows[1]).toMatchObject({ event: "hold_started", hold: "turn", note: expect.stringContaining("Holder ticket") });
+    expect(out.rows[2]).toMatchObject({ event: "rebuilt", rebuilds: 2, reason: "main changed build or check files" });
+    expect(out.rows[3]).toMatchObject({ action: "ended" });
+    expect(out.rows[4]).toMatchObject({ note: null, reason: null });
+    expect(JSON.stringify(out.rows)).not.toContain("private");
+    await c.close();
+  });
+
+  it("exports a restart failure's own reason, and no other failure's note (BOS-2089)", async () => {
+    await row(ctx.mine, "2026-11-09T02:00:00Z", "merge_line", { event: "attempt_failed", reason: "restart", note: "Timed out waiting for the lock on p1." });
+    await row(ctx.mine, "2026-11-09T02:01:00Z", "merge_line", { event: "attempt_failed", reason: "git_transport", note: "private transport note" });
+    const c = await asCeo(ctx.mine);
+    const out = JSON.parse(textOf(await call(c, { since: "2026-11-09T01:59:00Z" }))) as { rows: Array<Record<string, unknown>> };
+    expect(out.rows[0]).toMatchObject({ event: "attempt_failed", reason: "restart", note: "Timed out waiting for the lock on p1." });
+    expect(out.rows[1]).toMatchObject({ event: "attempt_failed", reason: "git_transport", note: null });
     await c.close();
   });
 
@@ -92,7 +123,7 @@ describe("merge_line_records", () => {
   it('what: "check_jobs" returns every check job and reused request by queue time, with only the named fields, own company only (BOS-1309)', async () => {
     const job = (co: typeof ctx.mine, over: Record<string, unknown>) =>
       ctx.db.insert(checkJobs).values({ companyId: co.company.id, projectId: co.ticket.projectId, ticketId: co.ticket.id, commit: "secretcommit", tree: "secrettree", command: "secret-cmd", logTail: "secret log", ...over } as never);
-    await job(ctx.mine, { kind: "pre_review", scope: "quick", state: "passed", queuedAt: new Date("2026-11-09T00:00:00Z"), startedAt: new Date("2026-11-09T00:04:00Z"), endedAt: new Date("2026-11-09T00:07:00Z") });
+    await job(ctx.mine, { kind: "pre_review", scope: "quick", state: "passed", queuedAt: new Date("2026-11-09T00:00:00Z"), startedAt: new Date("2026-11-09T00:04:00Z"), endedAt: new Date("2026-11-09T00:07:00Z"), busyAtStart: 3, ranFull: true, stages: JSON.stringify([{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }]) });
     await job(ctx.mine, { kind: "merge", scope: "full", state: "queued", queuedAt: new Date("2026-11-09T00:02:00Z") });
     await job(ctx.mine, { kind: "pre_review", scope: "quick", state: "passed", queuedAt: new Date("2026-11-01T00:00:00Z") });
     await job(ctx.other, { kind: "pre_review", scope: "quick", state: "passed", queuedAt: new Date("2026-11-09T00:01:00Z") });
@@ -102,18 +133,73 @@ describe("merge_line_records", () => {
     const out = JSON.parse(textOf(await call(c, { since: "2026-11-08T00:00:00Z", what: "check_jobs" }))) as { note: string; rows: Array<Record<string, unknown>> };
     const t = ctx.mine.ticket.id;
     expect(out.rows).toEqual([
-      { ticket_id: t, kind: "pre_review", scope: "quick", queued: "2026-11-09T00:00:00.000Z", started: "2026-11-09T00:04:00.000Z", finished: "2026-11-09T00:07:00.000Z", outcome: "passed", reused: null },
-      { ticket_id: t, kind: "merge", scope: "full", queued: "2026-11-09T00:02:00.000Z", started: null, finished: null, outcome: "queued", reused: null },
-      { ticket_id: t, kind: "pre_review", scope: "quick", queued: "2026-11-09T00:03:00.000Z", started: null, finished: null, outcome: "passed", reused: "passed" },
+      // ran_on (BOS-1435): where a started job ran; null for one that never started and for a reused request.
+      { ticket_id: t, kind: "pre_review", scope: "quick", queued: "2026-11-09T00:00:00.000Z", started: "2026-11-09T00:04:00.000Z", finished: "2026-11-09T00:07:00.000Z", outcome: "passed", reused: null, ran_on: "company runner", busy_at_start: 3, ran: "quick+full", steps: "typecheck=90 related_tests=120" },
+      { ticket_id: t, kind: "merge", scope: "full", queued: "2026-11-09T00:02:00.000Z", started: null, finished: null, outcome: "queued", reused: null, ran_on: null, busy_at_start: null, ran: null, steps: null },
+      { ticket_id: t, kind: "pre_review", scope: "quick", queued: "2026-11-09T00:03:00.000Z", started: null, finished: null, outcome: "passed", reused: "passed", ran_on: null, busy_at_start: null, ran: null, steps: null },
     ]);
     const cut = JSON.parse(textOf(await call(c, { since: "2026-11-08T00:00:00Z", what: "check_jobs", limit: 2 }))) as { note: string; rows: unknown[] };
     expect(cut.rows).toHaveLength(2);
     expect(cut.note).toContain("since=2026-11-09T00:02:00.000Z");
     const all = textOf(await call(c, { since: "2026-11-01T00:00:00Z", until: "2026-11-09T00:01:00Z", what: "check_jobs", format: "csv" }));
-    expect(all.split("\n")[0]).toBe("ticket_id,kind,scope,queued,started,finished,outcome,reused");
+    expect(all.split("\n")[0]).toBe("ticket_id,kind,scope,queued,started,finished,outcome,reused,ran_on,busy_at_start,ran,steps");
     expect(all.split("\n")).toHaveLength(4);
     for (const leak of ["secret", "Other Co"]) expect(all).not.toContain(leak);
     await c.close();
+  });
+
+  it('what: "cards" returns merge and check cards by raise time, with rung, answerer and minutes, never the question or output (BOS-2763)', async () => {
+    const card = (co: typeof ctx.mine, at: string, over: Record<string, unknown>, context: Record<string, unknown>) =>
+      ctx.db.insert(decisions).values({ companyId: co.company.id, kind: "question", question: "secret question", options: [], recommendedOption: "x", tier: "ceo", createdAt: new Date(at), context: { type: "check_stuck", ticketId: co.ticket.id, command: "secret-cmd", output: "secret output", ...context }, ...over } as never);
+    const t = ctx.mine.ticket.id;
+    // A CEO-first merge card the CEO settled after 12 minutes.
+    await card(ctx.mine, "2026-11-20T10:00:00Z", { status: "answered", answer: "Run the check again", answeredAt: new Date("2026-11-20T10:12:00Z") }, { command: "", ladder: ceoFirstLadder(t, "why", "2026-11-20T10:00:00.000Z"), settled: { agentId: ctx.mine.ceo.id, name: "Ceo Bot", note: "secret note", at: "2026-11-20T10:12:00Z" } });
+    // A CEO-first check card handed to the owner after an hour, who answered 90 minutes after it was raised.
+    const handed = { ...ceoFirstLadder(t, "why", "2026-11-20T11:00:00.000Z"), rung: "owner" };
+    handed.hops = [...handed.hops, { to: "owner", at: "2026-11-20T12:00:00.000Z", why: "the CEO left it" }];
+    await card(ctx.mine, "2026-11-20T11:00:00Z", { status: "answered", answer: "Send it back", answeredAt: new Date("2026-11-20T12:30:00Z") }, { ladder: handed });
+    // An owner-first card (the token), still open; then one Boss Man replaced.
+    await card(ctx.mine, "2026-11-20T13:00:00Z", { tier: "owner" }, {});
+    await card(ctx.mine, "2026-11-20T14:00:00Z", { status: "withdrawn", answeredAt: new Date("2026-11-20T14:03:00Z") }, { ladder: ceoFirstLadder(t, "why", "2026-11-20T14:00:00.000Z") });
+    // Not exported: another kind of card, another company's card, a card before since.
+    await ctx.db.insert(decisions).values({ companyId: ctx.mine.company.id, kind: "question", question: "q", options: [], recommendedOption: "x", createdAt: new Date("2026-11-20T10:30:00Z"), context: { type: "question" } });
+    await card(ctx.other, "2026-11-20T10:30:00Z", {}, {});
+    await card(ctx.mine, "2026-11-01T00:00:00Z", {}, {});
+    const c = await asCeo(ctx.mine);
+    const out = JSON.parse(textOf(await call(c, { since: "2026-11-19T00:00:00Z", what: "cards" }))) as { note: string; rows: Array<Record<string, unknown>> };
+    expect(out.rows.map((r) => ({ ...r, card_id: undefined }))).toEqual([
+      { card_id: undefined, ticket_id: t, card: "merge", raised: "2026-11-20T10:00:00.000Z", first_rung: "ceo", rung: "ceo", to_owner: null, outcome: "answered", answer: "Run the check again", answered_by: "Ceo Bot", closed: "2026-11-20T10:12:00.000Z", minutes: 12 },
+      { card_id: undefined, ticket_id: t, card: "check", raised: "2026-11-20T11:00:00.000Z", first_rung: "ceo", rung: "owner", to_owner: "2026-11-20T12:00:00.000Z", outcome: "answered", answer: "Send it back", answered_by: "owner", closed: "2026-11-20T12:30:00.000Z", minutes: 90 },
+      { card_id: undefined, ticket_id: t, card: "check", raised: "2026-11-20T13:00:00.000Z", first_rung: "owner", rung: "owner", to_owner: "2026-11-20T13:00:00.000Z", outcome: "open", answer: null, answered_by: null, closed: null, minutes: null },
+      { card_id: undefined, ticket_id: t, card: "check", raised: "2026-11-20T14:00:00.000Z", first_rung: "ceo", rung: "ceo", to_owner: null, outcome: "withdrawn", answer: null, answered_by: "withdrawn", closed: "2026-11-20T14:03:00.000Z", minutes: 3 },
+    ]);
+    expect(out.rows.every((r) => typeof r.card_id === "string")).toBe(true);
+    const cut = JSON.parse(textOf(await call(c, { since: "2026-11-19T00:00:00Z", what: "cards", limit: 1 }))) as { note: string; rows: unknown[] };
+    expect(cut.rows).toHaveLength(1);
+    expect(cut.note).toContain("since=2026-11-20T10:00:00.000Z");
+    const all = textOf(await call(c, { since: "2026-11-01T00:00:00Z", what: "cards", format: "csv" }));
+    expect(all.split("\n")[0]).toBe("card_id,ticket_id,card,raised,first_rung,rung,to_owner,outcome,answer,answered_by,closed,minutes");
+    expect(all.split("\n")).toHaveLength(7);
+    for (const leak of ["secret", "Other Co"]) expect(all).not.toContain(leak);
+    await c.close();
+  });
+
+  it("cardRow reads a card with a broken context as far as it can", () => {
+    expect(cardRow({ id: "d-1", createdAt: new Date(0), status: "answered", answer: "a", answeredAt: new Date(30_000), context: { ticketId: 5, ladder: { rung: 7, hops: "x" }, settled: { name: 3 } } })).toEqual({
+      card_id: "d-1",
+      ticket_id: null,
+      card: "check",
+      raised: "1970-01-01T00:00:00.000Z",
+      first_rung: null,
+      rung: null,
+      to_owner: null,
+      outcome: "answered",
+      answer: "a",
+      answered_by: "owner",
+      closed: "1970-01-01T00:00:30.000Z",
+      minutes: 0.5,
+    });
+    expect(cardRow({ id: "d-2", createdAt: new Date(0), status: "open", answer: null, answeredAt: null, context: null })).toMatchObject({ first_rung: "owner", rung: "owner", to_owner: "1970-01-01T00:00:00.000Z" });
   });
 
   it("exportRow ignores values of the wrong type", () => {

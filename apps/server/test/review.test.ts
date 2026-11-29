@@ -15,6 +15,8 @@ import { supersedeSignoffs } from "../src/services/decisions.js";
 import { MERGE_CHECK_LIMIT_KEY } from "../src/services/check-gate.js";
 import { settings } from "../src/db/schema.js";
 import { approveAndWait } from "./helpers.js";
+import { fakeGitea, landByPullRequest, pushed } from "./helpers/pr-landing.js";
+import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 
@@ -25,7 +27,10 @@ let app: ReturnType<typeof buildApp> | undefined;
 beforeAll(async () => {
   shared = await sharedDatabase();
 });
+let stopQueue: (() => void) | undefined;
 afterEach(async () => {
+  stopQueue?.();
+  stopQueue = undefined;
   // A fake-runner reply still held open would let a landing run on into the next test's emptied tables.
   ctx?.held.splice(0).forEach((release) => release());
   if (ctx) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -47,20 +52,34 @@ const DIFF: WorkspaceDiff = {
 
 type Answers = { verify?: unknown; merge?: unknown | ((c: { phase?: string }) => unknown); diff?: unknown; carried?: unknown; migrations?: unknown; carriedFailures?: number };
 
-async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean } = {}) {
+// The app is built once for the file, so its fetch goes through this; a pull-request test (pr) swaps in a fake Gitea.
+let fetchFake: typeof globalThis.fetch = (...a) => globalThis.fetch(...a);
+
+/**
+ * queue: the fake runner plays the check queue (helpers/queue-runner.ts; BOS-1503: every merge with checks is a queued job).
+ * It ends each check.run with answers.verify, and answers a merge's prepare step itself unless answers.merge is a function.
+ * pr: the project lands by pull request on a fake Gitea (helpers/pr-landing.ts), whose checks still run through the
+ * in-process gate: the retry, lock-wait and gate-limit tests use it to keep that path covered.
+ */
+async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean; queue?: boolean; pr?: boolean } = {}) {
   const held: Array<() => void> = [];
   const answers: Answers = { merge: { status: "merged", commit: "c".repeat(40) }, migrations: { needed: false, reason: "No other branch uses this ticket's migration numbers." }, ...opts.answers };
   await shared.reset();
   const { db } = shared;
-  const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" }));
+  fetchFake = opts.pr ? fakeGitea() : (...a) => globalThis.fetch(...a);
+  const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: ((...a: Parameters<typeof globalThis.fetch>) => fetchFake(...a)) as typeof globalThis.fetch }));
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
+  if (opts.pr) await landByPullRequest(req, project.id, company.id);
+  else await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
+  // afterEach stops it.
+  const queue = opts.queue ? playQueue(built.checks, reg.runnerId, () => answers.verify as CheckAnswer, opts.hold ? held : undefined) : null;
+  stopQueue = queue?.stop;
   if (opts.online !== false) {
     // A fake runner that answers diff requests.
     built.runners.connect(reg.runnerId, (c) => {
@@ -71,7 +90,13 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
         if (opts.hold) held.push(reply);
         else queueMicrotask(reply);
       }
-      if (c.type === "workspace.merge") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: typeof answers.merge === "function" ? (answers.merge as (c: unknown) => unknown)(c) : answers.merge }));
+      if (c.type === "check.run") queue?.run(c);
+      if (c.type === "workspace.push") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: pushed(c.ticketId, DIFF.head) }));
+      if (c.type === "workspace.merge") {
+        const prepare = opts.queue && typeof answers.merge !== "function" && (c as { phase?: string }).phase === "prepare";
+        const data = prepare ? QUEUE_PREPARED : typeof answers.merge === "function" ? (answers.merge as (c: unknown) => unknown)(c) : answers.merge;
+        queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
+      }
       if (c.type === "workspace.carried") {
         const a = answers.carried as { error?: string } | undefined;
         // carriedFailures: the runner is busy and answers with an error that many times first.
@@ -80,7 +105,7 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
       }
       if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: answers.migrations }));
       return true;
-    }, ["carried-check"]);
+    }, opts.queue ? ["carried-check", CHECK_JOBS] : ["carried-check"]);
   }
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   await db.update(tickets).set({ branch: `bossman/${ticket.id}` }).where(eq(tickets.id, ticket.id));
@@ -158,7 +183,7 @@ describe("review (R39)", () => {
 
 describe("approval lands in the background (B)", () => {
   it("returns 202 at once, shows the running check, then the outcome in plain words", async () => {
-    const c = (ctx = await setup({ hold: true, answers: { verify: { ok: false, exitCode: 2, timedOut: false, output: "boom", ms: 900 } } }));
+    const c = (ctx = await setup({ queue: true, hold: true, answers: { verify: { ok: false, exitCode: 2, timedOut: false, output: "boom", ms: 900 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     const res = await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved" });
     expect(res.statusCode).toBe(202);
@@ -170,12 +195,13 @@ describe("approval lands in the background (B)", () => {
     c.held[0]!();
     await vi.waitFor(async () => expect((await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing.state).toBe("finished"));
     const { landing } = (await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json();
-    expect(landing.text).toBe("Approved, but not merged: the check failed (exit code 2). It's gone back to Engineer to fix; the check's output is in the conversation below.");
+    // The queued check keeps its whole log, so the text ends by pointing to it.
+    expect(landing.text).toMatch(/^Approved, but not merged: the check failed \(exit code 2\)\. It's gone back to Engineer to fix; the check's output is in the conversation below\. Full log \(/);
     expect(await c.db.select().from(checkResults)).toEqual([expect.objectContaining({ ticketId: c.ticket.id, kind: "verify", passed: false, detail: "boom" })]);
   });
 
   it("treats a running marker as stale once the ticket has gone quiet, so the owner can try again", async () => {
-    const c = (ctx = await setup({ hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+    const c = (ctx = await setup({ queue: true, hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     expect((await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved" })).statusCode).toBe(202);
     const running = (await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing;
@@ -187,36 +213,39 @@ describe("approval lands in the background (B)", () => {
     const again = await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved" });
     expect(again.statusCode).toBe(202);
     expect(again.json().landing).toMatchObject({ state: "running", startedBy: "the owner" });
-    await vi.waitFor(() => expect(c.held.length).toBeGreaterThanOrEqual(2));
+    // The fresh landing reuses the live check job on the same tree, so one check runs for both.
+    await vi.waitFor(() => expect(c.held.length).toBeGreaterThanOrEqual(1));
     c.held.forEach((release) => release());
     await vi.waitFor(async () => expect((await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing.state).toBe("finished"));
   });
 
   it("is not called stale on its first poll because the ticket was quiet before the last review", async () => {
-    const c = (ctx = await setup({ hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+    const c = (ctx = await setup({ queue: true, hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     // The ticket sat in review for hours before anyone finished reviewing it.
     await c.db.update(tickets).set({ lastActivityAt: new Date(Date.now() - 2 * 3_600_000) }).where(eq(tickets.id, c.ticket.id));
     expect((await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved" })).statusCode).toBe(202);
     const landing = (await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing;
     expect(landing).toMatchObject({ state: "running", startedBy: "the owner", stale: false });
+    await vi.waitFor(() => expect(c.held).toHaveLength(1));
     c.held.forEach((release) => release());
     await vi.waitFor(async () => expect((await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing.state).toBe("finished"));
   });
 
   it("shows a merge started by the last reviewer's approval while it runs", async () => {
-    const c = (ctx = await setup({ hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+    const c = (ctx = await setup({ queue: true, hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     await c.db.insert(reviewRequests).values({ ticketId: c.ticket.id, kind: "code", reviewerAgentId: c.ceo.id, round: 1, seq: 0, status: "pending" });
     expect(await c.review.submit(c.ticket.id, { verdict: "approved", reviewer: "CEO", reviewerAgentId: c.ceo.id, background: true })).toMatchObject({ outcome: "landing" });
     const landing = (await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing;
     expect(landing).toMatchObject({ state: "running", startedBy: "CEO", stale: false });
+    await vi.waitFor(() => expect(c.held).toHaveLength(1));
     c.held.forEach((release) => release());
     await vi.waitFor(async () => expect((await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing.state).toBe("finished"));
   });
 
   it("shows a merge the owner starts from the sign-off card while it runs", async () => {
-    const c = (ctx = await setup({ hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+    const c = (ctx = await setup({ queue: true, hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     const [d] = await c.db
       .insert(decisions)
@@ -251,7 +280,7 @@ describe("approval lands in the background (B)", () => {
     const ctx = { branch: "main", assignee: "Engineer" };
     const output = "PASS  merge check\nFAIL  related tests (exit 1)\n       FAIL  test/foo.test.ts > foo > does the thing\ncheck-quick: FAILED\n";
     const failed = landingText({ outcome: "verify_failed", detail: { exitCode: 1, output } }, ctx);
-    expect(failed).toContain('exit code 1; step that failed: "related tests (exit 1)"');
+    expect(failed).toContain('exit code 1; 1 failed test file: test/foo.test.ts. step that failed: "related tests (exit 1)"');
     expect(failed).toContain("first failing test: test/foo.test.ts > foo > does the thing");
     // The migration-number bounce is also verify_failed and has no exit code or log.
     const migration = landingText({ outcome: "verify_failed", detail: { why: ["0123 is taken by main"] } }, ctx);
@@ -280,37 +309,39 @@ describe("landing an approved ticket (R46, R47)", () => {
   const state = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(tickets).where(eq(tickets.id, c.ticket.id)))[0]!;
 
   it("runs the project's check first, merges into the default branch, and the merge closes the ticket", async () => {
-    const c = (ctx = await setup({ answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+    const c = (ctx = await setup({ queue: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test", defaultBranch: "develop" });
     expect((await approve(c)).json()).toMatchObject({ verdict: "approved", outcome: "merged" });
-    const kinds = c.sent.map((x) => x.type);
-    expect(kinds.indexOf("workspace.verify")).toBeLessThan(kinds.indexOf("workspace.merge"));
-    expect(c.sent.find((x) => x.type === "workspace.verify")).toMatchObject({ command: "pnpm test" });
+    // The merge is prepared, its tree checked by a queued job, and only then pushed.
+    const steps = c.sent.map((x) => (x.type === "workspace.merge" ? `merge:${(x as { phase?: string }).phase}` : x.type));
+    expect(steps.indexOf("check.run")).toBeGreaterThan(steps.indexOf("merge:prepare"));
+    expect(steps.indexOf("check.run")).toBeLessThan(steps.indexOf("merge:finish"));
+    expect((c.sent.find((x) => x.type === "check.run") as { command: string }).command).toContain("pnpm test");
     expect(c.sent.find((x) => x.type === "workspace.merge")).toMatchObject({ target: "develop", message: `Merge "Add rate limiting" (${c.ticket.id})` });
     expect(await state(c)).toMatchObject({ systemState: "done", mergeCommit: "c".repeat(40) });
   });
 
-  it("sends a ticket back when a migration number is already taken, and never merges it (BOS-219)", async () => {
-    const c = (ctx = await setup({ answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 }, migrations: { needed: true, number: 75, next: 76, why: ["0075_mine shares its number with 0075_theirs on another branch"], others: [] } } }));
+  // BOS-1540: main already holding the branch's number must not bounce it before the merge; the runner renumbers it.
+  it("merges a ticket whose migration number main already holds, and records the renumber (BOS-690, BOS-1540)", async () => {
+    const c = (ctx = await setup({ queue: true, answers: {
+      verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 },
+      migrations: { needed: true, number: 75, next: 76, why: ["0075_mine shares its number with 0075_theirs on another branch"], others: [] },
+      merge: { status: "merged", commit: "c".repeat(40), renamed: [{ from: "0075_mine", to: "0076_mine" }] },
+    } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test", defaultBranch: "develop" });
-    expect((await approve(c)).json()).toMatchObject({ outcome: "verify_failed" });
-    expect(c.sent.some((x) => x.type === "workspace.merge")).toBe(false);
-    expect(await state(c)).toMatchObject({ systemState: "in_progress", mergeCommit: null });
-    const [w] = await c.db.select().from(wakes);
-    expect(w).toMatchObject({ reason: "migration number taken", agentId: c.worker.id });
-    expect(w!.note).toContain("0075_mine");
-    expect(w!.note).toContain("0076");
-    expect(c.sent.find((x) => x.type === "workspace.migrations")).toMatchObject({ type: "workspace.migrations", target: "develop" });
+    expect((await approve(c)).json()).toMatchObject({ outcome: "merged" });
+    expect(c.sent.some((x) => x.type === "workspace.merge")).toBe(true);
+    expect(c.sent.some((x) => x.type === "workspace.migrations")).toBe(false);
+    expect(await state(c)).toMatchObject({ systemState: "done", mergeCommit: "c".repeat(40) });
+    expect((await c.db.select().from(wakes)).some((w) => w.reason === "migration number taken")).toBe(false);
   });
 
-  it("checking at merge time compares against the default branch only, so two clashing tickets don't keep sending each other back (BOS-219)", async () => {
-    const c = (ctx = await setup({ answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+  it("puts the renumber's refusal reason in the conflicts send-back (BOS-1540)", async () => {
+    const c = (ctx = await setup({ answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 }, merge: { status: "conflicts", files: ["apps/server/src/db/schema.ts"], why: "the migration edits a table main also changed" } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test", defaultBranch: "develop" });
-    // Another open ticket on the same project picked the same number. It must not be looked at here.
-    const open = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Another migration", assigneeAgentId: c.worker.id, state: "in_progress" })).json() as { id: string };
-    await c.db.update(tickets).set({ branch: `bossman/${open.id}` }).where(eq(tickets.id, open.id));
-    expect((await approve(c)).json()).toMatchObject({ outcome: "merged" });
-    expect(c.sent.find((x) => x.type === "workspace.migrations")).toMatchObject({ type: "workspace.migrations", target: "develop", others: [] });
+    expect((await approve(c)).json()).toMatchObject({ outcome: "conflicts" });
+    const [w] = await c.db.select().from(wakes);
+    expect(w!.note).toContain("refused: the migration edits a table main also changed");
   });
 
   it("closes a ticket that changed nothing in the repository, without running the check or merging", async () => {
@@ -325,10 +356,11 @@ describe("landing an approved ticket (R46, R47)", () => {
   });
 
   it("sends a failed check back to the agent with its output, without merging", async () => {
-    const c = (ctx = await setup({ answers: { verify: { ok: false, exitCode: 1, timedOut: false, output: "FAIL src/limit.test.ts\n  expected 1000 got 100", ms: 900 } } }));
+    const c = (ctx = await setup({ queue: true, answers: { verify: { ok: false, exitCode: 1, timedOut: false, output: "FAIL src/limit.test.ts\n  expected 1000 got 100", ms: 900 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     expect((await approve(c)).json()).toMatchObject({ outcome: "verify_failed" });
-    expect(c.sent.some((x) => x.type === "workspace.merge")).toBe(false);
+    // Prepared and checked, never pushed.
+    expect(c.sent.filter((x) => x.type === "workspace.merge").map((x) => (x as { phase?: string }).phase)).toEqual(["prepare"]);
     expect(await state(c)).toMatchObject({ systemState: "in_progress", mergeCommit: null });
     const [w] = await c.db.select().from(wakes);
     expect(w).toMatchObject({ reason: "verify failed", agentId: c.worker.id });
@@ -339,7 +371,7 @@ describe("landing an approved ticket (R46, R47)", () => {
 describe("server-owned check queue (BOS-316)", () => {
     const approve = (c: Awaited<ReturnType<typeof setup>>) => approveAndWait(c.req, c.ticket.id);
     const state = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(tickets).where(eq(tickets.id, c.ticket.id)))[0]!;
-    const prepared = { status: "prepared", commit: "f".repeat(40), tree: "9".repeat(40), targetSha: "1".repeat(40) };
+    const prepared = { status: "prepared", commit: "f".repeat(40), tree: "9".repeat(40), targetSha: "1".repeat(40), branchSha: "b".repeat(40) };
     const mergeAnswers = (c: { phase?: string }) => (c.phase === "prepare" ? prepared : { status: "merged", commit: prepared.commit });
     // Plays the dispatcher: ends the first queued/running merge job with the given state.
     const finishJob = async (c: Awaited<ReturnType<typeof setup>>, patch: Record<string, unknown>) => {
@@ -476,45 +508,6 @@ describe("server-owned check queue (BOS-316)", () => {
     });
   });
 
-  describe("checking the merged result (BOS-313)", () => {
-    const sha = "d".repeat(40);
-    const merged = { status: "merged", commit: sha, checked: { sha, tree: "e".repeat(40), ms: 5 } };
-
-    it("with the setting on, sends the checks in the merge ask, runs no separate check and saves the checked commit", async () => {
-      const c = (ctx = await setup({ answers: { merge: merged } }));
-      await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
-      expect((await c.req("PUT", "/api/settings/check-merged-result", { on: true })).json()).toEqual({ on: true });
-      expect((await approve(c)).json()).toMatchObject({ outcome: "merged" });
-      expect(c.sent.some((x) => x.type === "workspace.verify")).toBe(false);
-      expect(c.sent.find((x) => x.type === "workspace.merge")).toMatchObject({ checks: ["pnpm test"] });
-      expect(await state(c)).toMatchObject({ systemState: "done", mergeCommit: sha, checkedCommit: sha });
-      const rows = await c.db.select().from(checkResults).where(eq(checkResults.ticketId, c.ticket.id));
-      expect(rows).toMatchObject([{ sha, kind: "verify", passed: true }]);
-    });
-
-    it("with the setting off, keeps today's calls: a separate check and a merge without checks", async () => {
-      const c = (ctx = await setup({ answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 } } }));
-      await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
-      expect((await approve(c)).json()).toMatchObject({ outcome: "merged" });
-      expect(c.sent.some((x) => x.type === "workspace.verify")).toBe(true);
-      expect(c.sent.find((x) => x.type === "workspace.merge")).not.toHaveProperty("checks");
-      expect((await state(c)).checkedCommit).toBeNull();
-    });
-
-    it("sends the ticket back when the merged result fails its check, and records the failure", async () => {
-      const result = { ok: false, exitCode: 1, timedOut: false, output: "FAIL clash", ms: 50 };
-      const c = (ctx = await setup({ answers: { merge: { status: "check_failed", command: "pnpm test", result } } }));
-      await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
-      await c.req("PUT", "/api/settings/check-merged-result", { on: true });
-      expect((await approve(c)).json()).toMatchObject({ outcome: "verify_failed" });
-      expect(await state(c)).toMatchObject({ systemState: "in_progress", mergeCommit: null, checkedCommit: null });
-      const [w] = await c.db.select().from(wakes);
-      expect(w!.note).toContain("FAIL clash");
-      const rows = await c.db.select().from(checkResults).where(eq(checkResults.ticketId, c.ticket.id));
-      expect(rows).toMatchObject([{ kind: "verify", passed: false }]);
-    });
-  });
-
   it("tells a killed check from a failed one", () => {
     const v = (o: Partial<{ timedOut: boolean; exitCode: number | null; output: string }>) => ({ timedOut: false, exitCode: 1, output: "", ...o });
     expect(checkNeverFinished(v({ timedOut: true }))).toBe("timed_out");
@@ -523,12 +516,16 @@ describe("server-owned check queue (BOS-316)", () => {
     expect(checkNeverFinished(v({ exitCode: null }))).toBe("killed");
     expect(checkNeverFinished(v({ output: "FATAL ERROR: JavaScript heap out of memory" }))).toBe("out_of_memory");
     expect(checkNeverFinished(v({ output: "Error: Worker exited unexpectedly" }))).toBe("killed");
+    // BOS-2218: a test process lost to SIGKILL is the kernel's out-of-memory kill, whatever step it was in.
+    expect(checkNeverFinished(v({ output: "Error: Worker exited unexpectedly with signal SIGKILL" }))).toBe("out_of_memory");
+    expect(checkNeverFinished(v({ output: "check-all: ran out of memory: the machine killed 2 processes for lack of memory" }))).toBe("out_of_memory");
+    expect(checkNeverFinished(v({ output: "check-all: memory: limit 7.0 GB, memory-limit kills (oom_kill) during this check: 0" }))).toBeNull();
     expect(checkNeverFinished(v({ output: "FAIL limit.test.ts\n expected 1000 got 100" }))).toBeNull();
-    expect(landingText({ outcome: "check_stuck" }, { branch: "main", assignee: null })).toContain("it's in your Decisions");
+    expect(landingText({ outcome: "check_stuck" }, { branch: "main", assignee: null })).toContain("a merge card is open in Decisions");
   });
 
   it("starts the merge when every review is already in and a reviewer confirms, instead of refusing with no open review", async () => {
-    const c = (ctx = await setup({ answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 } } }));
+    const c = (ctx = await setup({ queue: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     await c.db.insert(reviewRequests).values({ ticketId: c.ticket.id, kind: "code", reviewerAgentId: c.ceo.id, round: 1, seq: 0, status: "approved" });
     const r = await c.review.submit(c.ticket.id, { verdict: "approved", reviewer: "CEO", reviewerAgentId: c.ceo.id });
@@ -564,7 +561,7 @@ describe("server-owned check queue (BOS-316)", () => {
 
     it("is retried by Boss Man, stays in review, says so, and merges once the lock frees up", async () => {
       setLockRetryBase(1);
-      const c = (ctx = await setup({ answers: { verify: gaveUp } }));
+      const c = (ctx = await setup({ pr: true, answers: { verify: gaveUp } }));
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "scripts/check-all.sh" });
       const first = approveAndWait(c.req, c.ticket.id);
       await vi.waitFor(() => expect(c.sent.filter((x) => x.type === "workspace.verify").length).toBeGreaterThanOrEqual(2));
@@ -580,13 +577,14 @@ describe("server-owned check queue (BOS-316)", () => {
 
     it("asks the owner, not the agent, after every try ran out", async () => {
       setLockRetryBase(1);
-      const c = (ctx = await setup({ answers: { verify: gaveUp } }));
+      const c = (ctx = await setup({ pr: true, answers: { verify: gaveUp } }));
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "scripts/check-all.sh" });
       await approveAndWait(c.req, c.ticket.id);
       await landed(c);
       expect(c.sent.filter((x) => x.type === "workspace.verify")).toHaveLength(LOCK_RETRY_ATTEMPTS);
       expect((await c.db.select().from(tickets).where(eq(tickets.id, c.ticket.id)))[0]!.systemState).toBe("review");
-      expect(await c.db.select().from(wakes)).toHaveLength(0);
+      // The agent is left alone; the CEO is woken once, the card being on the CEO's rung first (BOS-1873).
+      expect((await c.db.select().from(wakes)).map((w) => w.agentId)).toEqual([c.ceo.id]);
       expect((await c.db.select().from(decisions).where(eq(decisions.status, "open")))[0]!.question).toContain("shared lock");
     }, 30_000);
 
@@ -601,7 +599,7 @@ describe("server-owned check queue (BOS-316)", () => {
 
     it("asks the owner at once, without retrying, when the queue made no progress", async () => {
       setLockRetryBase(1);
-      const c = (ctx = await setup({ answers: { verify: noProgress } }));
+      const c = (ctx = await setup({ pr: true, answers: { verify: noProgress } }));
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "scripts/check-all.sh" });
       await approveAndWait(c.req, c.ticket.id);
       await landed(c);
@@ -620,14 +618,14 @@ describe("server-owned check queue (BOS-316)", () => {
       await vi.waitFor(async () => expect((await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing.state).toBe("finished"));
     };
     const stuck = async () => {
-      const c = (ctx = await setup({ answers: { verify: killed } }));
+      const c = (ctx = await setup({ pr: true, answers: { verify: killed } }));
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
       expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "check_stuck" });
       return c;
     };
 
     it("is retried by Boss Man, with no card, when a later try passes", async () => {
-      const c = (ctx = await setup({ answers: { verify: killed } }));
+      const c = (ctx = await setup({ pr: true, answers: { verify: killed } }));
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
       let calls = 0;
       Object.defineProperty(c.answers, "verify", { get: () => (++calls <= 2 ? killed : { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 }) });
@@ -638,7 +636,7 @@ describe("server-owned check queue (BOS-316)", () => {
 
     it("also retries a timeout and a runner that doesn't answer, but never a real failure", async () => {
       const timedOut = { ok: false, exitCode: null, timedOut: true, output: "", ms: 60_000 };
-      const c = (ctx = await setup({ answers: { verify: timedOut } }));
+      const c = (ctx = await setup({ pr: true, answers: { verify: timedOut } }));
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
       let calls = 0;
       Object.defineProperty(c.answers, "verify", { get: () => (++calls === 1 ? timedOut : { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 }) });
@@ -646,7 +644,7 @@ describe("server-owned check queue (BOS-316)", () => {
       expect(c.sent.filter((x) => x.type === "workspace.verify")).toHaveLength(2);
       // A failing test is sent back at once: one run only.
       // (setup empties the database, so the first round's rows are gone; nothing below reads them.)
-      const c2 = await setup({ answers: { verify: { ok: false, exitCode: 1, timedOut: false, output: "FAIL limit.test.ts", ms: 10 } } });
+      const c2 = await setup({ pr: true, answers: { verify: { ok: false, exitCode: 1, timedOut: false, output: "FAIL limit.test.ts", ms: 10 } } });
       ctx = c2;
       await c2.req("PATCH", `/api/projects/${c2.project.id}`, { verifyCommand: "pnpm test" });
       expect((await approveAndWait(c2.req, c2.ticket.id)).json()).toMatchObject({ outcome: "verify_failed" });
@@ -657,12 +655,17 @@ describe("server-owned check queue (BOS-316)", () => {
       const c = await stuck();
       const t = (await c.db.select().from(tickets).where(eq(tickets.id, c.ticket.id)))[0]!;
       expect(t.systemState).toBe("review");
-      expect(await c.db.select().from(wakes)).toHaveLength(0);
+      // The agent is left alone; only the CEO is woken, once (BOS-1873).
+      expect((await c.db.select().from(wakes)).map((w) => w.agentId)).toEqual([c.ceo.id]);
       const [d, ...rest] = await open(c);
       expect(rest).toHaveLength(0);
       expect(c.sent.filter((x) => x.type === "workspace.verify")).toHaveLength(1 + INFRA_RETRY_ATTEMPTS);
       expect(d).toMatchObject({ tier: "ceo", options: ["Run the check again", "Send it back to the agent", "Merge without the check"] });
       expect(d!.question).toContain("`pnpm test` couldn't finish (it was killed)");
+      // BOS-1873: on the CEO's rung of the alert ladder, so the owner's queue doesn't show it for the first hour; the CEO's wake names it.
+      expect((d!.context as { ladder?: unknown }).ladder).toMatchObject({ rung: "ceo", minutes: 60, ticketId: c.ticket.id });
+      expect((await c.decisions.queue({ companyId: c.company.id })).map((x) => x.id)).not.toContain(d!.id);
+      expect((await c.db.select().from(wakes))[0]!.note).toContain(d!.id);
       // The same stuck check again doesn't pile up a second question.
       await approveAndWait(c.req, c.ticket.id);
       expect(await open(c)).toHaveLength(1);
@@ -694,8 +697,9 @@ describe("server-owned check queue (BOS-316)", () => {
   });
 
   describe("merge check limit and sign-off cards (BOS-446)", () => {
+    // The in-process gate's limit; since BOS-1503 only pull-request landings check through it.
     it("runs at most the set number of checks at once, the rest wait", async () => {
-      const c = (ctx = await setup({ hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+      const c = (ctx = await setup({ pr: true, hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
       await c.db.insert(settings).values({ key: MERGE_CHECK_LIMIT_KEY, value: 1 });
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
       const second = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Second", assigneeAgentId: c.worker.id, state: "review" })).json() as { id: string };
@@ -750,7 +754,7 @@ describe("server-owned check queue (BOS-316)", () => {
       c.db.select().from(decisions).where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'check_stuck'`));
 
     it("Approve and merge on the ticket answers the open sign-off and starts the merge in one press (BOS-471, BOS-559)", async () => {
-      const c = (ctx = await setup({ hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+      const c = (ctx = await setup({ queue: true, hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
       const signoff = await signoffCard(c);
       const res = c.req("POST", `/api/tickets/${c.ticket.id}/approve-merge`);
@@ -762,7 +766,7 @@ describe("server-owned check queue (BOS-316)", () => {
       expect((await c.db.select().from(decisions).where(eq(decisions.id, signoff.id)))[0]!.status).toBe("answered");
       expect(await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, signoff.id))).toHaveLength(0);
       // ...and exactly one landing is running (the press must not start a second one).
-      expect(c.held).toHaveLength(1);
+      await vi.waitFor(() => expect(c.held).toHaveLength(1));
       c.held.splice(0).forEach((release) => release());
       await vi.waitFor(async () => expect((await c.db.select().from(tickets).where(eq(tickets.id, c.ticket.id)))[0]!.systemState).toBe("done"));
       expect(await mergeCards(c)).toHaveLength(0);
@@ -790,7 +794,7 @@ describe("server-owned check queue (BOS-316)", () => {
 
     it("answers the sign-off card at once, before the runner's check finishes (BOS-559)", async () => {
       // The check is held open by the fake runner: the answer must come back anyway, not wait for it.
-      const c = (ctx = await setup({ hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
+      const c = (ctx = await setup({ queue: true, hold: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 10 } } }));
       await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
       const signoff = await signoffCard(c);
       const answered = await Promise.race([
@@ -801,7 +805,7 @@ describe("server-owned check queue (BOS-316)", () => {
       expect(answered).toBe(200);
       expect((await c.db.select().from(decisions).where(eq(decisions.id, signoff.id)))[0]!.status).toBe("answered");
       expect((await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing).toMatchObject({ state: "running", startedBy: "the owner" });
-      expect(c.held).toHaveLength(1);
+      await vi.waitFor(() => expect(c.held).toHaveLength(1));
       // Finish the merge so the run leaves no timer behind.
       c.held.splice(0).forEach((release) => release());
       await vi.waitFor(async () => expect((await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing).toMatchObject({ state: "finished", outcome: "merged" }));
@@ -855,13 +859,14 @@ describe("server-owned check queue (BOS-316)", () => {
   });
 
   it("tells the agent to change approach when the same check failure comes back a third time (R50)", async () => {
-    const c = (ctx = await setup({ answers: { verify: { ok: false, exitCode: 1, timedOut: false, output: "FAIL src/limit.test.ts (12 ms)\n  expected 1000 got 100", ms: 12 } } }));
+    const c = (ctx = await setup({ queue: true, answers: { verify: { ok: false, exitCode: 1, timedOut: false, output: "FAIL src/limit.test.ts (12 ms)\n  expected 1000 got 100", ms: 12 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     for (let i = 0; i < 3; i++) {
       await approve(c);
       if (i < 2) await c.req("PATCH", `/api/tickets/${c.ticket.id}`, { state: "review" });
     }
-    const notes = (await c.db.select().from(wakes)).map((w) => w.note ?? "");
+    // The third failure also wakes the CEO about repeated merge failures (BOS-1461): this is about the author's wakes.
+    const notes = (await c.db.select().from(wakes)).filter((w) => w.agentId !== c.ceo.id).map((w) => w.note ?? "");
     expect(notes.filter((n) => n.includes("take a different approach"))).toHaveLength(1);
     expect(notes.at(-1)).toContain("This is the 3rd time the same failure has come back.");
   });
@@ -994,7 +999,7 @@ describe("a branch that carries another open ticket's work (BOS-130)", () => {
   });
 
   it("runs the deeper check when a high-risk approved ticket lands with a low-risk one (BOS-372)", async () => {
-    const c = (ctx = await setup({ answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 } } }));
+    const c = (ctx = await setup({ queue: true, answers: { verify: { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git", verifyCommand: "pnpm test"  });
     await c.db.update((await import("../src/db/schema.js")).projects).set({ deepVerifyCommand: "pnpm test:e2e" });
     const other = await otherTicket(c, "Inner work", "high");
@@ -1008,7 +1013,8 @@ describe("a branch that carries another open ticket's work (BOS-130)", () => {
     c.answers.carried = { carried: [{ ticketId: other.id, branch: other.branch, contained: true }] };
     await c.db.update(tickets).set({ systemState: "review", pullRequestNote: null }).where(eq(tickets.id, c.ticket.id));
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
-    expect(c.sent.filter((x) => x.type === "workspace.verify").map((x) => (x as { command: string }).command)).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test", "pnpm test:e2e"]);
+    // One queued job runs both, the deeper one after the project's check.
+    expect(c.sent.filter((x) => x.type === "check.run").map((x) => (x as { command: string }).command)).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test && pnpm test:e2e"]);
   });
 
   it("never lands a carried ticket that isn't approved, even when this branch holds all of it (BOS-372)", async () => {

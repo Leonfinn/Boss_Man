@@ -12,8 +12,17 @@ name: Publish images
 #            (Settings > Environments > publish, limited to main), never ordinary repository secrets
 #   variable PUBLISH_IMAGES    image names, default the server, launcher and netguard. Add boss-man-runner only after the
 #                              Claude pack (BOS-972) has merged: the runner image holds Claude Code until then. It is
-#                              refused here unless scripts/image-tests.sh no-anthropic passes on it.
+#                              refused here unless scripts/image-tests.sh no-anthropic passes on it. Add boss-man-updater
+#                              (BOS-941) before a release the updater should be able to move to.
 on:
+  # BOS-2935: the Release workflow calls this with the commit it is releasing, to build the runner image with the browser
+  # add-ons (boss-man-runner-addons) for that commit only. A merge never builds it: it is large (Chromium and WebKit).
+  workflow_call:
+    inputs:
+      sha:
+        description: "The full commit sha to build the add-ons runner image from"
+        required: true
+        type: string
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -21,16 +30,23 @@ on:
 
 permissions: {}
 
-# One publish at a time, and a release waits for it. Never cancel one half way.
+# One group per commit (BOS-2302): a group holds one running and one waiting run and GitHub cancels the waiting one when
+# a third arrives, so with one shared group a burst of merges silently dropped some commits' images. Tags are
+# sha-<12> only, so publishes of different commits never write the same tag and can run in parallel. Never cancel one
+# half way. The Release workflow has its own group.
 concurrency:
-  group: publish-images
+  group: publish-images-${{ inputs.sha || github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
+# Every job has a time limit (BOS-2097): without one a hung buildx push or cosign step would run for GitHub's 6-hour
+# default. Limits as in ci.yml: about 1.5x the longest green run, rounded up to 5 minutes, at least 10.
 jobs:
   settings:
     # Only a CI run that passed on a push to main (not the nightly run, not a pull request).
-    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    # Or called by the Release workflow (BOS-2935) with the commit it is releasing: then only the add-ons runner image is built.
+    if: ${{ inputs.sha != '' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10 # longest green run 0.2 min
     environment: publish # holds the Docker Hub secrets; only main may use it
     permissions:
       contents: read
@@ -43,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
       - name: Read and check the publishing settings (fails loudly when Docker Hub is on and a secret is missing)
         id: s
         env:
@@ -53,11 +69,14 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
+          SHA: ${{ inputs.sha || github.event.workflow_run.head_sha }}
+          ADDONS_ONLY: ${{ inputs.sha }}
         run: |
           set -euo pipefail
           prefixes="$(scripts/publish-images.sh prefixes)"
           images="$(scripts/publish-images.sh images)"
+          # Called by the Release workflow: only the add-ons image (the others are the merge's own, already built for this commit).
+          if [ -n "$ADDONS_ONLY" ]; then images=boss-man-runner-addons; fi
           {
             echo "primary=$(echo "$prefixes" | head -n 1)"
             echo "ghcr=$(if echo "$prefixes" | grep -q '^ghcr.io/'; then echo true; else echo false; fi)"
@@ -78,6 +97,10 @@ jobs:
         arch: [amd64, arm64]
     # Native runners, no emulation (as CI's images job).
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    # Longest green run here 2.4 min (runner, amd64), but a change to a Dockerfile or the lockfile can mean a cold
+    # build: CI's images job builds all four cold in up to 10.1 min, so this takes that job's limit.
+    # The add-ons image (Chromium and WebKit, cold, on a Release call) is allowed 60 (BOS-2935); the others keep 20.
+    timeout-minutes: ${{ inputs.sha != '' && 60 || 20 }}
     environment: publish # holds the Docker Hub secrets; only main may use it
     permissions:
       contents: read
@@ -85,7 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         if: ${{ needs.settings.outputs.ghcr == 'true' }}
@@ -103,13 +126,21 @@ jobs:
         run: |
           docker build -f apps/runner/Dockerfile --build-arg BOSSMAN_IMAGE_VERSION=ci -t boss-man-runner:ci .
           XFAIL_NO_ANTHROPIC=0 scripts/image-tests.sh no-anthropic
+      - name: The add-ons runner image holds no Anthropic code and passes the no-network canary (BOS-2935)
+        if: ${{ matrix.image == 'boss-man-runner-addons' }}
+        run: |
+          docker build -f apps/runner/Dockerfile --build-arg RUNNER_ADDONS=agent-browser,webkit --build-arg BOSSMAN_IMAGE_VERSION=ci -t boss-man-runner:ci .
+          # Both add-ons must be in it, or the image would be published under a name that promises them.
+          docker run --rm --entrypoint cat boss-man-runner:ci /etc/bossman-addons | grep -q '^agent-browser@'
+          docker run --rm --entrypoint cat boss-man-runner:ci /etc/bossman-addons | grep -q '^webkit@'
+          XFAIL_NO_ANTHROPIC=0 scripts/image-tests.sh no-anthropic canary
       - name: Build, attach the SBOM and provenance, and push by digest to the first registry
         env:
           NAME: ${{ matrix.image }}
           ARCH: ${{ matrix.arch }}
           PRIMARY: ${{ needs.settings.outputs.primary }}
           TAG: ${{ needs.settings.outputs.tag }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
+          SHA: ${{ inputs.sha || github.event.workflow_run.head_sha }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -118,6 +149,7 @@ jobs:
           case "$NAME" in
             boss-man-server) args+=(--build-arg "BOSSMAN_COMMIT=$SHA") ;;
             boss-man-runner) args+=(--build-arg "BOSSMAN_IMAGE_VERSION=$TAG" --build-arg "BOSSMAN_IMAGE_COMMIT=$SHA") ;;
+            boss-man-runner-addons) args+=(--build-arg "BOSSMAN_IMAGE_VERSION=$TAG" --build-arg "BOSSMAN_IMAGE_COMMIT=$SHA" --build-arg "RUNNER_ADDONS=agent-browser,webkit") ;;
           esac
           docker buildx build -f "$df" "${args[@]}" \
             --label "org.opencontainers.image.source=https://github.com/$REPO" \
@@ -143,6 +175,7 @@ jobs:
       matrix:
         image: ${{ fromJSON(needs.settings.outputs.images) }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10 # longest green run 1.3 min
     environment: publish # holds the Docker Hub secrets; only main may use it
     permissions:
       contents: read
@@ -161,11 +194,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
       - uses: docker/setup-buildx-action@v3
-      - uses: sigstore/cosign-installer@v3
-        with:
-          cosign-release: v2.4.1
+      - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
+        run: scripts/install-cosign.sh v2.4.1
       - uses: docker/login-action@v3
         if: ${{ needs.settings.outputs.ghcr == 'true' }}
         with:
@@ -191,12 +223,15 @@ jobs:
           for f in digests/*; do sources="$sources $PRIMARY/$NAME@$(cat "$f")"; done
           # shellcheck disable=SC2086  # one argument per source
           docker buildx imagetools create -t "$PRIMARY/$NAME:$TAG" $sources
-          digest="$(docker buildx imagetools inspect "$PRIMARY/$NAME:$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+          # Through the script: a just-written tag can read as "not found" for a few seconds (BOS-2768).
+          digest="$(scripts/publish-images.sh digest "$PRIMARY/$NAME:$TAG")"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Copy it to the other registries by digest (fails if a digest differs)
         env:
           DIGEST: ${{ steps.join.outputs.digest }}
         run: scripts/publish-images.sh copy "$NAME" "$TAG" "$DIGEST"
+      # BOS-2590: the signature lands as a tag sha256-<index digest>.sig, not sha-<commit>.sig, and the SBOM and provenance
+      # are attestation-manifest entries inside the index, not a .sbom tag. The next step enforces both, so green means present.
       - name: Sign it in every registry (keyless; the signature is stored per registry)
         env:
           DIGEST: ${{ steps.join.outputs.digest }}

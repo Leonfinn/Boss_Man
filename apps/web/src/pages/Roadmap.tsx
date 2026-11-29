@@ -1,107 +1,20 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { api, FEATURE_STATUS_LABEL, today, type Company, type FeatureRoadmapCompany, type Horizon, type MilestoneStatus, type RoadmapCompany, type RoadmapFeature, type RoadmapMilestone, type RoadmapObjective } from "../api";
+import { AddToShortcuts } from "../pinned-pages";
+import { NoCompany } from "../components/NoCompany";
+import { api, FEATURE_STATUS_LABEL, today, type Company, type FeatureRoadmapCompany, type Horizon, type RoadmapCompany, type RoadmapFeature, type RoadmapMilestone, type RoadmapObjective } from "../api";
+import { MilestoneLeft, type MilestoneTicketRow } from "./MilestoneLeft";
+import { MilestoneRows, STATUS, rangeOf, type DateRange } from "./RoadmapRows";
 import { usePoll } from "../hooks";
+import { Loader } from "../components/Loader";
+import { LoadError } from "../components/LoadError";
 import { STATUS_TONE } from "./Features";
+import { short } from "../short-date";
+import { buildCsv, download } from "../csv";
 
-export const STATUS: Record<MilestoneStatus, { label: string; tone: string; colour: string }> = {
-  done: { label: "Done", tone: "green", colour: "var(--green-ink)" },
-  late: { label: "Late", tone: "red", colour: "var(--red-ink)" },
-  at_risk: { label: "At risk", tone: "amber", colour: "var(--amber)" },
-  on_track: { label: "On track", tone: "blue", colour: "var(--accent)" },
-  no_work: { label: "No tasks", tone: "", colour: "#8b95a3" },
-  unscheduled: { label: "No date", tone: "", colour: "#8b95a3" },
-};
-
-const DAY = 86_400_000;
-const dayOf = (d: string) => Date.parse(`${d}T00:00:00Z`);
-const short = (d: string) => new Date(dayOf(d)).toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
-
-/** The date range every timeline on the page shares, so objectives line up. */
-function windowOf(companies: RoadmapCompany[], now: string): { start: number; end: number } {
-  const dates = companies.flatMap((c) => c.objectives.flatMap((o) => o.milestones.flatMap((m) => (m.targetDate ? [dayOf(m.targetDate)] : []))));
-  const t = dayOf(now);
-  const start = Math.min(t - 14 * DAY, ...dates) - 7 * DAY;
-  const end = Math.max(t + 60 * DAY, ...dates) + 14 * DAY;
-  return { start, end };
-}
-
-/** Month starts inside the window, for the axis. */
-function months(win: { start: number; end: number }) {
-  const out: Array<{ at: number; label: string }> = [];
-  const d = new Date(win.start);
-  let m = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
-  while (m.getTime() < win.end) {
-    out.push({ at: m.getTime(), label: m.toLocaleDateString(undefined, { month: "short", year: m.getUTCMonth() === 0 ? "numeric" : undefined, timeZone: "UTC" }) });
-    m = new Date(Date.UTC(m.getUTCFullYear(), m.getUTCMonth() + 1, 1));
-  }
-  return out;
-}
-
-const LABEL_PX = 150;
-
-/** Puts each dated milestone in the first lane where its label doesn't overlap the previous one. */
-function lanes(ms: RoadmapMilestone[], x: (m: RoadmapMilestone) => number, width: number) {
-  const ends: number[] = [];
-  const lane = new Map<string, number>();
-  for (const m of [...ms].sort((a, b) => x(a) - x(b))) {
-    const px = (x(m) / 100) * width;
-    let i = ends.findIndex((e) => e <= px);
-    if (i === -1) i = ends.length;
-    ends[i] = px + LABEL_PX;
-    lane.set(m.id, i);
-  }
-  return { lane, count: Math.max(1, ends.length) };
-}
-
-function Timeline({ o, win, now, selected, onSelect }: { o: RoadmapObjective; win: { start: number; end: number }; now: string; selected: string | null; onSelect: (id: string) => void }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(800);
-  useEffect(() => {
-    if (!ref.current) return;
-    const ro = new ResizeObserver(([e]) => setWidth(e!.contentRect.width));
-    ro.observe(ref.current);
-    return () => ro.disconnect();
-  }, []);
-  const x = (m: RoadmapMilestone) => ((dayOf(m.targetDate!) - win.start) / (win.end - win.start)) * 100;
-  const dated = o.milestones.filter((m) => m.targetDate);
-  const { lane, count } = lanes(dated, x, width);
-  const todayX = ((dayOf(now) - win.start) / (win.end - win.start)) * 100;
-  return (
-    <div ref={ref} className="rm-track" style={{ height: 34 + count * 46 }}>
-      {months(win).map((mo) => (
-        <span key={mo.at} className="rm-month" style={{ left: `${((mo.at - win.start) / (win.end - win.start)) * 100}%` }}>
-          {mo.label}
-        </span>
-      ))}
-      <span className="rm-today" style={{ left: `${todayX}%` }} aria-hidden="true" />
-      {dated.map((m) => {
-        const left = x(m);
-        const flip = (left / 100) * width + LABEL_PX > width;
-        return (
-          <button
-            key={m.id}
-            type="button"
-            className="rm-ms"
-            aria-pressed={selected === m.id}
-            style={{ left: `${left}%`, top: 26 + lane.get(m.id)! * 46, ["--c" as string]: STATUS[m.status].colour, transform: flip ? "translateX(-100%)" : undefined, flexDirection: flip ? "row-reverse" : undefined, textAlign: flip ? "right" : undefined }}
-            onClick={() => onSelect(m.id)}
-          >
-            <span className="rm-dot" aria-hidden="true" />
-            <span>
-              <b>{m.title}</b>
-              <small>
-                {short(m.targetDate!)} · {m.total ? `${m.done}/${m.total}` : "no tasks"} · {STATUS[m.status].label}
-              </small>
-            </span>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
+export { STATUS };
 
 function MilestoneDetail({ m, onChanged }: { m: RoadmapMilestone; onChanged: () => void }) {
-  const list = usePoll((signal) => api<Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null }>>(`/api/milestones/${m.id}/tickets`, { signal }), 30_000, m.id);
+  const list = usePoll((signal) => api<MilestoneTicketRow[]>(`/api/milestones/${m.id}/tickets`, { signal }), 30_000, m.id);
   const [title, setTitle] = useState(m.title);
   const [date, setDate] = useState(m.targetDate ?? "");
   const [error, setError] = useState<string | null>(null);
@@ -126,7 +39,7 @@ function MilestoneDetail({ m, onChanged }: { m: RoadmapMilestone; onChanged: () 
         <button
           className="btn"
           type="button"
-          onClick={() => window.confirm(`Delete "${m.title}"? Its tasks stay, without a milestone.`) && void api(`/api/milestones/${m.id}`, { method: "DELETE" }).then(onChanged, (err: Error) => setError(err.message))}
+          onClick={() => window.confirm(`Delete "${m.title}"? Its tickets stay, without a milestone.`) && void api(`/api/milestones/${m.id}`, { method: "DELETE" }).then(onChanged, (err: Error) => setError(err.message))}
         >
           Delete
         </button>
@@ -134,17 +47,9 @@ function MilestoneDetail({ m, onChanged }: { m: RoadmapMilestone; onChanged: () 
       {error && <p className="error">{error}</p>}
       {m.blocked > 0 && <p className="muted" style={{ fontSize: 14 }}>{m.blocked} blocked: see what they're waiting on in the Plan.</p>}
       {list.data?.length ? (
-        <ul className="rm-tickets">
-          {list.data.map((t) => (
-            <li key={t.id}>
-              <a href={`#/tickets/${t.id}`}>{t.title}</a>
-              <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "red" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
-              {t.assignee && <span className="muted">{t.assignee}</span>}
-            </li>
-          ))}
-        </ul>
+        <MilestoneLeft rows={list.data} today={today()} />
       ) : (
-        list.data && <p className="muted">No tasks yet. Pick this milestone on a task's page to add it.</p>
+        list.data && <p className="muted">No tickets yet. Pick this milestone on a ticket's page to add it.</p>
       )}
     </div>
   );
@@ -189,10 +94,203 @@ function AddMilestone({ objectiveId, onAdded, horizon }: { objectiveId: string; 
   );
 }
 
-function Objective({ o, win, now, onChanged }: { o: RoadmapObjective; win: { start: number; end: number }; now: string; onChanged: () => void }) {
+const STALE_KEY_RESULT_DAYS = 14;
+
+/**
+ * BOS-2581: "CEO manages at risk" for every milestone of a company at once. Off offers it (with the cost warning); on
+ * offers to turn every milestone back off. It never turns on by itself, and it says how many milestones it will cover.
+ */
+function AllMilestonesRisk({ c, onChanged }: { c: RoadmapCompany; onChanged: () => void }) {
+  const [confirming, setConfirming] = useState<false | "on" | "off">(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ms = c.objectives.flatMap((o) => o.milestones);
+  const managed = ms.filter((m) => m.ceoManagesRisk).length;
+  if (!ms.length) return null;
+  const save = (on: boolean) => {
+    setSaving(true);
+    setError(null);
+    void api(`/api/companies/${c.id}/milestones/ceo-manages-risk`, { method: "POST", body: { on } }).then(
+      () => (setConfirming(false), setSaving(false), onChanged()),
+      (err: Error) => (setSaving(false), setError(err.message)),
+    );
+  };
+  const allOn = managed === ms.length;
+  return (
+    <div className="rm-risk-all" data-count={ms.length}>
+      {allOn ? (
+        <>
+          <span className="rm-risk-on">The CEO manages all {ms.length} of these milestones: each time one turns At risk or Late and the CEO plans a remedy, that costs a CEO run.</span>
+          {confirming === "off" ? (
+            <>
+              <span className="rm-risk-warn">Turn this off for all {ms.length} milestones? None of them will wake the CEO, and a milestone At risk now won't wake them when it stops being At risk.</span>
+              <button type="button" className="btn small primary" disabled={saving} onClick={() => save(false)}>
+                Turn it off everywhere
+              </button>
+              <button type="button" className="btn small" disabled={saving} onClick={() => setConfirming(false)}>
+                Keep it on
+              </button>
+            </>
+          ) : (
+            <button type="button" className="btn small" onClick={() => setConfirming("off")}>
+              Turn it off for all
+            </button>
+          )}
+        </>
+      ) : confirming === "on" ? (
+        <>
+          <span className="rm-risk-warn">Turn this on for all {ms.length} milestones? Each time one is At risk or Late it costs a CEO run to plan a remedy, so this can cost one next time it happens. You can turn it off again here.</span>
+          <button type="button" className="btn small primary" disabled={saving} onClick={() => save(true)}>
+            Turn it on for all
+          </button>
+          <button type="button" className="btn small" disabled={saving} onClick={() => setConfirming(false)}>
+            Keep it as it is
+          </button>
+        </>
+      ) : (
+        <button type="button" className="btn small" onClick={() => setConfirming("on")}>
+          CEO manages At risk for all
+        </button>
+      )}
+      {error && <p className="error">{error}</p>}
+    </div>
+  );
+}
+/** A small line of recent values, left oldest (BOS-2458). */
+function Sparkline({ values, label }: { values: number[]; label: string }) {
+  const lo = Math.min(...values);
+  const span = Math.max(...values) - lo || 1;
+  const pts = values.map((v, i) => `${(i / (values.length - 1)) * 60},${16 - ((v - lo) / span) * 14 - 1}`).join(" ");
+  return (
+    <svg width={60} height={16} role="img" aria-label={label} style={{ verticalAlign: "middle" }}>
+      <polyline points={pts} fill="none" stroke="currentColor" strokeWidth={1.5} />
+    </svg>
+  );
+}
+
+/** A key result with "Change" (an inline form) and "Remove" (asks first). BOS-2250. */
+function KeyResultRow({ k, onChanged }: { k: RoadmapObjective["keyResults"][number]; onChanged: () => void }) {
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState(k.title);
+  const [current, setCurrent] = useState(k.current === null ? "" : String(k.current));
+  const [target, setTarget] = useState(k.target === null ? "" : String(k.target));
+  const [unit, setUnit] = useState(k.unit ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const open = () => {
+    setTitle(k.title);
+    setCurrent(k.current === null ? "" : String(k.current));
+    setTarget(k.target === null ? "" : String(k.target));
+    setUnit(k.unit ?? "");
+    setError(null);
+    setEditing(true);
+  };
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    const num = (s: string) => (s.trim() === "" ? null : Number(s));
+    void api(`/api/key-results/${k.id}`, { method: "PATCH", body: { title: title.trim(), current: num(current), target: num(target), unit: unit.trim() || null } }).then(
+      () => (setEditing(false), onChanged()),
+      (err: Error) => setError(err.message),
+    );
+  };
+  if (editing)
+    return (
+      <li>
+        <form onSubmit={save} style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end", width: "100%" }}>
+          <div className="field" style={{ flex: "2 1 200px" }}>
+            <label htmlFor={`kr-t-${k.id}`}>Key result</label>
+            <input id={`kr-t-${k.id}`} required maxLength={200} autoFocus value={title} onChange={(e) => setTitle(e.target.value)} />
+          </div>
+          <div className="field" style={{ width: 100 }}>
+            <label htmlFor={`kr-c-${k.id}`}>Current</label>
+            <input id={`kr-c-${k.id}`} type="number" step="any" value={current} onChange={(e) => setCurrent(e.target.value)} />
+          </div>
+          <div className="field" style={{ width: 100 }}>
+            <label htmlFor={`kr-g-${k.id}`}>Target</label>
+            <input id={`kr-g-${k.id}`} type="number" step="any" value={target} onChange={(e) => setTarget(e.target.value)} />
+          </div>
+          <div className="field" style={{ width: 100 }}>
+            <label htmlFor={`kr-u-${k.id}`}>Unit</label>
+            <input id={`kr-u-${k.id}`} maxLength={20} value={unit} onChange={(e) => setUnit(e.target.value)} />
+          </div>
+          <button className="btn primary small" type="submit">
+            Save
+          </button>
+          <button className="btn small" type="button" onClick={() => setEditing(false)}>
+            Cancel
+          </button>
+          {error && <p className="error">{error}</p>}
+        </form>
+      </li>
+    );
+  const readings = k.readings ?? [];
+  const last = readings.length ? readings[readings.length - 1]! : null;
+  const days = last ? Math.max(0, Math.floor((Date.now() - new Date(last.at).getTime()) / 86_400_000)) : null;
+  const stale = days === null || days >= STALE_KEY_RESULT_DAYS;
+  const spark = readings.slice(-12).map((r) => r.value);
+  return (
+    <li>
+      <span>{k.title}</span>
+      {k.progress !== null && (
+        <span className="bar" style={{ width: 90 }} aria-label={`${Math.round(k.progress * 100)}%`}>
+          <span style={{ width: `${k.progress * 100}%` }} />
+        </span>
+      )}
+      <span className="mono muted">
+        {k.current ?? 0}
+        {k.target !== null ? ` / ${k.target}` : ""}
+        {k.unit ? ` ${k.unit}` : ""}
+      </span>
+      {spark.length >= 2 && <Sparkline values={spark} label={`Last ${spark.length} readings of ${k.title}`} />}
+      <span className="muted">{days === null ? "never updated" : days === 0 ? "updated today" : `updated ${days} day${days === 1 ? "" : "s"} ago`}</span>
+      {stale && <span className="tag">Not updated in {STALE_KEY_RESULT_DAYS} days</span>}
+      <button type="button" className="btn small" aria-label={`Change the key result ${k.title}`} onClick={open}>
+        Change
+      </button>
+      <button
+        type="button"
+        className="btn small"
+        aria-label={`Remove the key result ${k.title}`}
+        onClick={() => window.confirm(`Remove the key result ${k.title}?`) && void api(`/api/key-results/${k.id}`, { method: "DELETE" }).then(onChanged, (err: Error) => setError(err.message))}
+      >
+        Remove
+      </button>
+      {error && <span className="error">{error}</span>}
+      {readings.length > 0 && (
+        <details style={{ width: "100%" }}>
+          <summary className="muted">Readings ({readings.length})</summary>
+          <ul>
+            {[...readings].reverse().map((r) => (
+              <li key={`${r.at}-${r.value}-${r.by}`} className="muted">
+                {new Date(r.at).toLocaleString()}: {r.value}
+                {k.unit ? ` ${k.unit}` : ""} ({r.by})
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </li>
+  );
+}
+
+function Objective({ o, win, now, onChanged }: { o: RoadmapObjective; win: DateRange; now: string; onChanged: () => void }) {
   const [selected, setSelected] = useState<string | null>(null);
-  const sel = o.milestones.find((m) => m.id === selected) ?? null;
   const setStatus = (status: "done" | "dropped" | "active") => void api(`/api/objectives/${o.id}`, { method: "PATCH", body: { status } }).then(onChanged);
+  // "Change": rename the objective or change its priority (BOS-2254). Only title and priority are sent; the reload
+  // brings the objectives back in the server's priority order.
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState(o.title);
+  const [priority, setPriority] = useState(o.priority);
+  const [error, setError] = useState<string | null>(null);
+  const open = () => (setTitle(o.title), setPriority(o.priority), setError(null), setEditing(true));
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    // `required` lets a title of only spaces through; it would trim to "" on the server.
+    if (!title.trim()) return setError("Give the objective a name.");
+    void api(`/api/objectives/${o.id}`, { method: "PATCH", body: { title: title.trim(), priority } }).then(
+      () => (setEditing(false), onChanged()),
+      (err: Error) => setError(err.message),
+    );
+  };
   return (
     <article className="rm-obj" aria-labelledby={`obj-${o.id}`}>
       <div className="rm-head">
@@ -204,70 +302,71 @@ function Objective({ o, win, now, onChanged }: { o: RoadmapObjective; win: { sta
             {o.title}
             {o.status !== "active" && <span className="tag"> {o.status === "dropped" ? "removed" : o.status}</span>}
           </h3>
+          {editing && (
+            <form onSubmit={save} style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end", margin: "8px 0" }}>
+              <div className="field" style={{ flex: "2 1 220px" }}>
+                <label htmlFor={`obj-t-${o.id}`}>Objective</label>
+                <input id={`obj-t-${o.id}`} required maxLength={200} autoFocus value={title} onChange={(e) => setTitle(e.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor={`obj-p-${o.id}`}>Priority</label>
+                <select id={`obj-p-${o.id}`} value={priority} onChange={(e) => setPriority(Number(e.target.value))}>
+                  {[1, 2, 3, 4, 5].map((p) => (
+                    <option key={p} value={p}>
+                      P{p}
+                      {p === 1 ? " (highest)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button className="btn primary small" type="submit">
+                Save
+              </button>
+              <button className="btn small" type="button" onClick={() => setEditing(false)}>
+                Cancel
+              </button>
+              {error && <p className="error">{error}</p>}
+            </form>
+          )}
           {o.keyResults.length > 0 && (
             <ul className="rm-krs">
               {o.keyResults.map((k) => (
-                <li key={k.id}>
-                  <span>{k.title}</span>
-                  {k.progress !== null && (
-                    <span className="bar" style={{ width: 90 }} aria-label={`${Math.round(k.progress * 100)}%`}>
-                      <span style={{ width: `${k.progress * 100}%` }} />
-                    </span>
-                  )}
-                  <span className="mono muted">
-                    {k.current ?? 0}
-                    {k.target !== null ? ` / ${k.target}` : ""}
-                    {k.unit ? ` ${k.unit}` : ""}
-                  </span>
-                </li>
+                <KeyResultRow key={`${k.id}-${k.title}-${k.current}-${k.target}-${k.unit}`} k={k} onChanged={onChanged} />
               ))}
             </ul>
-          )}
-        </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <AddMilestone objectiveId={o.id} onAdded={onChanged} />
-          {o.status === "active" ? (
-            <>
-              <button type="button" className="btn small" onClick={() => setStatus("done")}>
-                Mark done
-              </button>
-              <button type="button" className="btn small" onClick={() => window.confirm(`Remove "${o.title}" from the roadmap? It's kept: tick "Show done work" to see it again, and Reopen to bring it back.`) && setStatus("dropped")}>
-                Remove
-              </button>
-            </>
-          ) : (
-            <button type="button" className="btn small" onClick={() => setStatus("active")}>
-              Reopen
-            </button>
           )}
         </div>
       </div>
       {o.milestones.length === 0 ? (
         <p className="muted" style={{ fontSize: 14 }}>
-          No milestones yet.
+          No milestones yet. Add one to see whether it will be ready by its date.
         </p>
       ) : (
-        <>
-          <div className="rm-wide">
-            <Timeline o={o} win={win} now={now} selected={selected} onSelect={(id) => setSelected(selected === id ? null : id)} />
-          </div>
-          {/* On a phone, and for milestones without a date, a list instead of the timeline. */}
-          <ul className="rm-list">
-            {o.milestones.map((m) => (
-              <li key={m.id} className={m.targetDate ? "dated" : ""}>
-                <button type="button" aria-pressed={selected === m.id} onClick={() => setSelected(selected === m.id ? null : m.id)}>
-                  <span className="rm-dot" style={{ ["--c" as string]: STATUS[m.status].colour }} aria-hidden="true" />
-                  <b>{m.title}</b>
-                  <span className="muted">{m.targetDate ? short(m.targetDate) : "No date"}</span>
-                  <span className="muted">{m.total ? `${m.done}/${m.total} done` : "no tasks"}</span>
-                  <span className={`tag ${STATUS[m.status].tone}`}>{STATUS[m.status].label}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </>
+        <MilestoneRows ms={o.milestones} range={win} now={now} selected={selected} onSelect={setSelected} detail={(m) => <MilestoneDetail key={m.id} m={m} onChanged={onChanged} />} onChanged={onChanged} />
       )}
-      {sel && <MilestoneDetail key={sel.id} m={sel} onChanged={onChanged} />}
+      {/* Under the milestones, so the status is the first thing seen. */}
+      <div className="rm-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <AddMilestone objectiveId={o.id} onAdded={onChanged} />
+        {!editing && (
+          <button type="button" className="btn small" aria-label={`Change the objective ${o.title}`} onClick={open}>
+            Change
+          </button>
+        )}
+        {o.status === "active" ? (
+          <>
+            <button type="button" className="btn small" onClick={() => setStatus("done")}>
+              Mark done
+            </button>
+            <button type="button" className="btn small" onClick={() => window.confirm(`Remove "${o.title}" from the roadmap? It's kept: tick "Show done work" to see it again, and Reopen to bring it back.`) && setStatus("dropped")}>
+              Remove
+            </button>
+          </>
+        ) : (
+          <button type="button" className="btn small" onClick={() => setStatus("active")}>
+            Reopen
+          </button>
+        )}
+      </div>
     </article>
   );
 }
@@ -323,7 +422,7 @@ function AddObjective({ companies, onAdded }: { companies: Company[]; onAdded: (
 
 const TABS = [
   { id: "features", label: "Roadmap", help: "Features in Now, Next and Later, grouped by objective; unfold a feature to see its milestones." },
-  { id: "timeline", label: "Timeline", help: "Every milestone by its target date." },
+  { id: "timeline", label: "Timeline", help: "Your milestones and whether each will be ready by its date. Tap one to see its tickets and progress." },
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 const COLUMNS: Array<{ id: Horizon; label: string; help: string }> = [
@@ -479,6 +578,48 @@ function FeatureBoard({ c, onChanged }: { c: FeatureRoadmapCompany; onChanged: (
   );
 }
 
+const COLUMN_LABEL: Record<RoadmapFeature["column"], string> = { now: "Now", next: "Next", later: "Later", released: "Released" };
+export const FEATURES_CSV_HEAD = ["company", "column", "rank", "feature", "status", "objective", "milestones", "tasks_done", "tasks_total", "released", "on_portal"];
+export const MILESTONES_CSV_HEAD = ["company", "objective", "milestone", "target_date", "status", "tasks_done", "tasks_total", "points_left", "expected_finish", "days_late"];
+
+const day = (s: string | null) => (s ? s.slice(0, 10) : "");
+
+/** One row per feature on the Roadmap tab, in the order the page shows them: each company's columns Now, Next, Later, then Released. */
+export function featuresToCsvRows(companies: FeatureRoadmapCompany[]): Array<Array<string | number>> {
+  const order = (a: RoadmapFeature, b: RoadmapFeature) => (a.rank ?? 99) - (b.rank ?? 99) || b.priority - a.priority || a.title.localeCompare(b.title);
+  return companies.flatMap((c) =>
+    (["now", "next", "later", "released"] as const).flatMap((col) =>
+      c.features
+        .filter((f) => f.column === col)
+        .sort(order)
+        .map((f) => [
+          c.name,
+          COLUMN_LABEL[col],
+          f.rank ?? "",
+          f.title,
+          FEATURE_STATUS_LABEL[f.status],
+          f.objective?.title ?? "",
+          f.milestones.map((m) => (m.targetDate ? `${m.title} (${day(m.targetDate)})` : m.title)).join("; "),
+          f.tickets.done,
+          f.tickets.total,
+          day(f.releasedAt),
+          f.showPublicly ? "yes" : "no",
+        ]),
+    ),
+  );
+}
+
+/** One row per milestone on the Timeline tab, with the status label the page shows. */
+export function milestonesToCsvRows(companies: RoadmapCompany[]): Array<Array<string | number>> {
+  return companies.flatMap((c) =>
+    c.objectives.flatMap((o) =>
+      o.milestones.map((m) => [c.name, o.title, m.title, day(m.targetDate), STATUS[m.status].label, m.done, m.total, m.forecast.pointsLeft, day(m.forecast.expectedFinish), m.forecast.daysLate]),
+    ),
+  );
+}
+
+export const roadmapFileName = (kind: "features" | "milestones", now = new Date()) => `roadmap-${kind}-${now.toISOString().slice(0, 10)}.csv`;
+
 export function Roadmap({ companies, tab: tabParam, go }: { companies: Company[]; tab: string | undefined; go: (to: string) => void }) {
   const tab: Tab = (TABS.find((t) => t.id === tabParam)?.id ?? "features") as Tab;
   const [closed, setClosed] = useState(false);
@@ -486,7 +627,7 @@ export function Roadmap({ companies, tab: tabParam, go }: { companies: Company[]
   const data = usePoll((signal) => api<RoadmapCompany[]>(`/api/roadmap?today=${now}${closed ? "&closed=1" : ""}`, { signal }), 60_000, `roadmap-${closed}`);
   const board = usePoll((signal) => api<FeatureRoadmapCompany[]>(`/api/roadmap/features`, { signal }), 60_000, "roadmap-features");
   const list = data.data ?? [];
-  const win = windowOf(list, now);
+  const win = rangeOf(list, now);
   const reload = () => {
     data.reload();
     board.reload();
@@ -497,13 +638,28 @@ export function Roadmap({ companies, tab: tabParam, go }: { companies: Company[]
       <header className="page-head">
         <div>
           <h1>Roadmap</h1>
+          <AddToShortcuts page="roadmap" />
         </div>
-        {tab === "timeline" && (
-          <label style={{ display: "flex", gap: 6, alignItems: "center", minHeight: 44, fontSize: 14 }}>
-            <input type="checkbox" checked={closed} onChange={(e) => setClosed(e.target.checked)} />
-            Show done work
-          </label>
-        )}
+        <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+          {tab === "timeline" && (
+            <label style={{ display: "flex", gap: 6, alignItems: "center", minHeight: 44, fontSize: 14 }}>
+              <input type="checkbox" checked={closed} onChange={(e) => setClosed(e.target.checked)} />
+              Show done work
+            </label>
+          )}
+          <button
+            type="button"
+            className="btn small"
+            disabled={tab === "timeline" ? !data.data : !board.data}
+            onClick={() =>
+              tab === "timeline"
+                ? download(roadmapFileName("milestones"), buildCsv(MILESTONES_CSV_HEAD, milestonesToCsvRows(list)))
+                : download(roadmapFileName("features"), buildCsv(FEATURES_CSV_HEAD, featuresToCsvRows(board.data ?? [])))
+            }
+          >
+            Download CSV
+          </button>
+        </div>
       </header>
       <div className="tabs" role="tablist" aria-label="Roadmap views">
         {TABS.map((t) => (
@@ -515,11 +671,11 @@ export function Roadmap({ companies, tab: tabParam, go }: { companies: Company[]
       </div>
       <div id="rm-panel" role="tabpanel" aria-labelledby={`rm-tab-${tab}`} style={{ display: "flex", flexDirection: "column", gap: 20 }}>
         <p className="muted" style={{ fontSize: 13 }}>
-          {TABS.find((t) => t.id === tab)!.help}
-          {tab === "timeline" && " At risk means due within two weeks with blocked tasks or less than half done. Late means the date has passed with work left."}
-        </p>
-        {data.error && <p className="error">{data.error.message}</p>}
-        {tab === "features" && board.error && <p className="error">{board.error.message}</p>}
+          {TABS.find((t) => t.id === tab)!.help}        </p>
+        {tab === "timeline" && data.error && <LoadError what="the timeline" message={data.error.message} onRetry={data.reload} />}
+        {tab === "features" && board.error && <LoadError what="the features" message={board.error.message} onRetry={board.reload} />}
+        {tab === "timeline" && !data.data && !data.error && <Loader label="Loading the timeline" />}
+        {tab === "features" && !board.data && !board.error && <Loader label="Loading the features" />}
         {tab === "timeline" ? (
           list.map((c) => (
             <section key={c.id} className="card rm-company" aria-labelledby={`rm-${c.id}`}>
@@ -529,6 +685,7 @@ export function Roadmap({ companies, tab: tabParam, go }: { companies: Company[]
                   See the plan
                 </a>
               </h2>
+              <AllMilestonesRisk c={c} onChanged={data.reload} />
               {c.objectives.length ? c.objectives.map((o) => <Objective key={o.id} o={o} win={win} now={now} onChanged={data.reload} />) : <p className="muted">No objectives yet.</p>}
             </section>
           ))
@@ -536,7 +693,7 @@ export function Roadmap({ companies, tab: tabParam, go }: { companies: Company[]
           board.data?.map((c) => <FeatureBoard key={c.id} c={c} onChanged={reload} />)
         )}
       </div>
-      {companies.length > 0 ? <AddObjective companies={companies} onAdded={reload} /> : <p>Create a company on the Kanban first.</p>}
+      {companies.length > 0 ? <AddObjective companies={companies} onAdded={reload} /> : <NoCompany />}
     </>
   );
 }

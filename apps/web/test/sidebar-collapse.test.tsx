@@ -64,13 +64,16 @@ describe("collapsed icons still work", () => {
     show({ collapsed: true });
     const dashboard = screen.getByRole("link", { name: "Dashboard" });
     expect(dashboard.getAttribute("href")).toBe("#/dashboard");
-    expect(dashboard.getAttribute("title")).toBe("Dashboard");
+    expect(dashboard.getAttribute("title")).toBe("Dashboard (g then d)");
     expect(dashboard.getAttribute("aria-current")).toBeNull();
     expect(screen.getByRole("link", { name: "Projects" }).getAttribute("aria-current")).toBe("page");
   });
 
   it("keeps the Feedback and Notifications badges with a readable count", () => {
     show({ collapsed: true });
+    // Feedback sits in the Product group (BOS-1506): the strip's row carries its count, the panel the page.
+    expect(within(screen.getByRole("button", { name: /^Product/ })).getByLabelText("2 to process").textContent).toBe("2");
+    fireEvent.click(screen.getByRole("button", { name: /^Product/ }));
     const feedback = screen.getByRole("link", { name: /^Feedback/ });
     expect(within(feedback).getByLabelText("2 to process").textContent).toBe("2");
     const notifications = screen.getByRole("link", { name: /^Notifications/ });

@@ -9,54 +9,23 @@
 // of ip, host, path, email, other (a bare line counts as other; an ip may be a CIDR such as 192.0.2.0/24 or a prefix ending
 // in a dot). The list is never in the repo. With no list the secret rules still run.
 //
-// Output never contains a matched value: only kind, file:line and the value's length. A secret finding also prints a short
-// fingerprint (first 12 hex of the value's SHA-256) so a reviewer can put a genuine false positive in scripts/scan-allow.txt:
+// Output never contains a matched value: a secret finding prints its kind, file:line and the value's length. A secret finding
+// also prints a short fingerprint (first 12 hex of the value's SHA-256) so a reviewer can put a genuine false positive in
+// scripts/scan-allow.txt:
 //   <path><TAB><rule><TAB><fingerprint><TAB><reason>
-// Listed (denylist) findings print no fingerprint, since a short value such as an IP could be guessed back from one.
+// Listed (denylist) findings print no fingerprint, since a short value such as an IP could be guessed back from one. Nor do
+// they print the file, line or kind (BOS-1390): the merge output goes back to the ticket's agent, so naming where a listed
+// value sits would let an agent test one guess per merge attempt after approval. The owner can see the location elsewhere.
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const SKIP_PATH = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$|\.(png|jpe?g|gif|webp|ico|woff2?|pdf)$/i
-// Values that are obviously made up: never a secret.
-const PLACEHOLDER = /(example|changeme|change-me|placeholder|your[-_]|xxxx|<[^>]*>|\$\{|\$[A-Z_]+|\{\{|dummy|fake|redacted|\*{3,}|\.{3})/i
-
-const entropy = (s) => {
-  const counts = new Map()
-  for (const c of s) counts.set(c, (counts.get(c) ?? 0) + 1)
-  let h = 0
-  for (const n of counts.values()) h -= (n / s.length) * Math.log2(n / s.length)
-  return h
-}
-
-// kind -> [regex, optional filter on the matched text]. The regex's first capture group (or whole match) is "the value".
-export const SECRET_RULES = [
-  ['private-key', /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-\d/],
-  ['anthropic-key', /\bsk-ant-(?:api|oat|admin)\d*-[A-Za-z0-9_-]{20,}/],
-  ['openai-key', /\bsk-(?!ant-)(?:or-v1-|proj-)?[A-Za-z0-9_-]{32,}/, (v) => entropy(v) > 3.5],
-  ['github-token', /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})/],
-  ['npm-token', /\bnpm_[A-Za-z0-9]{36}\b/],
-  ['tailscale-key', /\btskey-[a-z]+-[A-Za-z0-9-]{10,}/],
-  ['aws-access-key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, (v) => !/EXAMPLE/.test(v)],
-  ['google-api-key', /\bAIza[0-9A-Za-z_-]{35}\b/],
-  ['slack-token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
-  ['stripe-key', /\b[sr]k_live_[0-9a-zA-Z]{20,}/],
-  ['bossman-token', /\b(?:bm_sess_|bmr_)[A-Za-z0-9_-]{20,}/],
-  ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/],
-  [
-    'url-with-credentials',
-    /\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@'"`]+:([^\s@/'"`]{8,})@[^\s'"`]+/i,
-    (v) => !PLACEHOLDER.test(v) && !/^(pass(word)?|secret|postgres|root|admin|user|test|token|boss|bossman)$/i.test(v),
-  ],
-  ['bearer-token', /Authorization['"]?\s*[:=]\s*['"`]?Bearer\s+([A-Za-z0-9._~+/=-]{20,})/i, (v) => !PLACEHOLDER.test(v)],
-  ['token-in-url', /[?&](?:access_token|token|api_key|apikey|key)=([A-Za-z0-9._~-]{20,})/i, (v) => !PLACEHOLDER.test(v) && entropy(v) > 3.5],
-  [
-    'secret-assignment',
-    /\b[A-Za-z0-9_]*(?:secret|password|passwd|token|api_?key|master_?key|private_?key)[A-Za-z0-9_]*['"]?\s*[:=]\s*['"`]([A-Za-z0-9+/=_-]{24,})['"`]/i,
-    (v) => !PLACEHOLDER.test(v) && entropy(v) > 3.5,
-  ],
-]
+// The secret rules live in packages/shared/src/secret-rules.mjs (BOS-2731), shared with the server's check on agents' wiki,
+// ticket and card text. In the runner image the file sits beside this script; in the repo it is in the shared package.
+const rules = await import('./secret-rules.mjs').catch(() => import('../packages/shared/src/secret-rules.mjs'))
+export const SECRET_RULES = rules.SECRET_RULES
 
 // New files whose NAME is the problem. Block these; archives and dumps only warn (scanners don't open them).
 const BAD_NAME = /(^|\/)(\.env(\.[^/]*)?|[^/]+\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa)[^/]*)$/
@@ -190,7 +159,7 @@ export function scan({ items, extra = [], newFiles = [], denylist = [], allow = 
 export function format({ blocked, warnings }) {
   const lines = []
   for (const b of blocked) {
-    if (b.listed) lines.push(`BLOCKED ${b.kind} at ${b.where}: the line holds a private detail from the owner's list (value not shown). Replace it with a made-up example such as 192.168.1.50, example.com or myserver.`)
+    if (b.listed) lines.push(`BLOCKED a listed private detail was found in this change. Replace every real value with a made-up example such as 192.168.1.50, example.com or myserver. (The file, line and kind are not shown, so this output can't be used to work out which value matched.)`)
     else if (b.fingerprint) lines.push(`BLOCKED ${b.kind} at ${b.where}: looks like a real secret, ${b.length} characters (value not shown). Remove it and use an environment variable or the Secrets store. A genuine false positive goes in scripts/scan-allow.txt (needs review) with fingerprint ${b.fingerprint}.`)
     else lines.push(`BLOCKED ${b.kind} at ${b.where}: ${b.note} (not shown).`)
   }
@@ -200,7 +169,123 @@ export function format({ blocked, warnings }) {
 
 const git = (args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
 
+// ---- Whole-tree pass (BOS-1932) ----------------------------------------------------------------------------------------
+// The merge-line scan above only reads what a branch ADDS, so anything on main from before it started (9 Nov) was never
+// read. `--tree <ref>` runs the same SECRET_RULES (and the file-name rule) over every file of <ref>, read straight from git's
+// objects, so it works in a bare repo and checks out nothing. scripts/scan-allow.txt is NOT applied here: a key-shaped test
+// fixture must be built at run time instead, so no list can hide a real key on main. Nor is the owner's private-details list:
+// this pass reports file and line, which a listed hit must never do (BOS-1390).
+//
+//   node scripts/scan-added-lines.mjs --tree <ref> [--json]
+//
+// --json prints one object: { commit, files, skipped: [{file, bytes}], findings: [{kind, file, line, commit, fingerprint, length}] }
+// (`commit` on a finding is the commit that last changed that line, from git blame; null when git can't say). Never a value.
+// Without --json it prints the BLOCKED lines and exits 1 when there is a finding.
+
+/** Files larger than this are not read (listed in `skipped`, so a reader knows they weren't). */
+export const TREE_FILE_MAX = 20 * 1024 * 1024
+
+/** `git ls-tree -r -z -l` output -> [{path, sha, size}] of the blobs (submodules are commits and are left out). */
+export function parseLsTree(out) {
+  const files = []
+  for (const rec of out.split('\0')) {
+    const tab = rec.indexOf('\t')
+    if (tab < 0) continue
+    const [mode, type, sha, size] = rec.slice(0, tab).trim().split(/\s+/)
+    if (type !== 'blob' || !sha) continue
+    files.push({ path: rec.slice(tab + 1), sha, size: Number(size) || 0, mode })
+  }
+  return files
+}
+
+/** `git cat-file --batch` output -> Map(sha -> Buffer). */
+export function parseCatFile(buf) {
+  const out = new Map()
+  let at = 0
+  while (at < buf.length) {
+    const nl = buf.indexOf(10, at)
+    if (nl < 0) break
+    const [sha, type, size] = buf.subarray(at, nl).toString('utf8').split(' ')
+    if (type === 'missing' || !size) { at = nl + 1; continue }
+    const n = Number(size)
+    out.set(sha, buf.subarray(nl + 1, nl + 1 + n))
+    at = nl + 1 + n + 1
+  }
+  return out
+}
+
+/** Every line of every file as scan() items. A file's NULs (and, for binary-named files, undecodable bytes) are stripped there. */
+export function treeItems(files, contents) {
+  const items = []
+  for (const f of files) {
+    const buf = contents.get(f.sha)
+    if (!buf) continue
+    const lines = buf.toString('utf8').split('\n')
+    for (let i = 0; i < lines.length; i++) if (lines[i]) items.push({ file: f.path, line: i + 1, text: lines[i].replace(/\r$/, '') })
+  }
+  return items
+}
+
+/** Splits scan()'s "file:line" back into its parts (a path may hold ':', the line is after the last one). */
+const splitWhere = (where) => {
+  const i = where.lastIndexOf(':')
+  const line = i > 0 ? Number(where.slice(i + 1)) : NaN
+  return Number.isInteger(line) && line > 0 ? { file: where.slice(0, i), line } : { file: where, line: null }
+}
+
+/**
+ * The whole-tree pass. `run(args, input?)` runs git (returns a Buffer); injected so tests can use a throwaway repo.
+ * Returns { commit, files, skipped, findings } as described above.
+ */
+export function scanTree(ref, run) {
+  const commit = run(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString('utf8').trim()
+  if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) throw new Error(`not a commit: ${ref}`)
+  const all = parseLsTree(run(['ls-tree', '-r', '-z', '-l', '--full-tree', commit]).toString('utf8'))
+  const skipped = all.filter((f) => f.size > TREE_FILE_MAX).map((f) => ({ file: f.path, bytes: f.size }))
+  const files = all.filter((f) => f.size <= TREE_FILE_MAX)
+  const shas = [...new Set(files.map((f) => f.sha))]
+  const contents = shas.length ? parseCatFile(run(['cat-file', '--batch'], shas.join('\n') + '\n')) : new Map()
+  const res = scan({ items: treeItems(files, contents), newFiles: files.map((f) => f.path) })
+  const blameCache = new Map()
+  const lastCommit = (file, line) => {
+    const key = `${file}\0${line}`
+    if (blameCache.has(key)) return blameCache.get(key)
+    let sha = null
+    try {
+      const out = line
+        ? run(['blame', '--porcelain', '-L', `${line},${line}`, commit, '--', file]).toString('utf8')
+        : run(['log', '-1', '--format=%H', commit, '--', file]).toString('utf8')
+      const m = /^([0-9a-f]{40}(?:[0-9a-f]{24})?)\b/.exec(out.trim())
+      sha = m ? m[1] : null
+    } catch {
+      sha = null
+    }
+    blameCache.set(key, sha)
+    return sha
+  }
+  const findings = res.blocked.map((b) => {
+    const { file, line } = splitWhere(b.where)
+    return { kind: b.kind, file, line, commit: lastCommit(file, line), fingerprint: b.fingerprint ?? null, length: b.length ?? null }
+  })
+  return { commit, files: files.length, skipped, findings }
+}
+
+function mainTree(ref, json) {
+  const run = (args, input) => execFileSync('git', args, { input, maxBuffer: 1024 * 1024 * 1024 })
+  const r = scanTree(ref, run)
+  if (json) {
+    console.log(JSON.stringify(r))
+    return
+  }
+  for (const f of r.findings) console.log(`FOUND ${f.kind} at ${f.file}${f.line ? `:${f.line}` : ''}${f.length ? `: ${f.length} characters` : ''} (value not shown${f.fingerprint ? `, fingerprint ${f.fingerprint}` : ''}${f.commit ? `, last changed in ${f.commit.slice(0, 12)}` : ''})`)
+  for (const s of r.skipped) console.log(`SKIPPED ${s.file}: ${s.bytes} bytes is more than the ${TREE_FILE_MAX} the pass reads`)
+  console.log(`scan --tree: ${r.findings.length} finding(s) in ${r.files} files at ${r.commit.slice(0, 12)}`)
+  if (r.findings.length) process.exit(1)
+}
+
 function main() {
+  const t = process.argv.indexOf('--tree')
+  if (t >= 0) return mainTree(process.argv[t + 1] ?? 'HEAD', process.argv.includes('--json'))
   const base = process.argv.slice(2).find((a) => !a.startsWith('--')) ?? 'origin/main'
   const range = `${base}...HEAD`
   // --text: the branch's own .gitattributes ("* -diff") must not turn files into "Binary files differ" and hide lines.

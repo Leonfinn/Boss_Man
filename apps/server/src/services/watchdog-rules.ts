@@ -11,6 +11,8 @@ export type SnapTicket = {
   blockedUntil: Date | null;
   /** Something is set to wake the assignee and will happen: a scheduled check or a wake that is not parked behind a paused agent. */
   scheduled: boolean;
+  /** BOS-1907: merged, and its watch (the agent's date, else 14 days after go-live) has not ended: no stall rule applies. */
+  watching?: boolean;
   /** Plan-first and its plan isn't approved yet: it waits on the approver, not the assignee. */
   awaitingPlan: boolean;
   /** Already in the owner's queue through another sweep (missed work, merge stuck, review stall). */
@@ -21,8 +23,16 @@ export type SnapTicket = {
   held?: boolean;
   /** The ticket was made ready and then released from its last blocker at this time (BOS-659). */
   unblockedAt?: Date | null;
+  /** BOS-2875: refs of the in-progress tickets that fill the assignee's in-progress limit (set only while they are at it): this ready ticket is queued behind them. */
+  queuedBehind?: string[];
   /** Send-backs so far. */
   bounces: number;
+  /**
+   * BOS-1760: the ticket's checks on its current head and its merges, from the check queue: queued at `from`, ended at `to`
+   * (null while queued or running). An in-progress ticket waits on these, so it is not chased while one is live, and its
+   * idle clock restarts when the last one ends. Absent in the backtest, which has no check history.
+   */
+  checks?: Array<{ from: Date; to: Date | null; /** Place in the check line while queued (1 = next). Absent once running or ended. */ position?: number }>;
 };
 
 export type SnapRun = { id: string; ticketId: string; agentId: string | null; startedAt: Date; endedAt: Date | null; outcome: string | null };
@@ -38,8 +48,14 @@ export type Snapshot = { tickets: SnapTicket[]; runs: SnapRun[]; holds: SnapHold
 export type Trip = {
   ticketId: string;
   rule: WatchdogRule;
-  detail: { idleMs?: number; limitMs?: number; runId?: string; runOutcome?: string | null; decisionId?: string; holds?: number; bounces?: number; blockedUntil?: string };
+  detail: { idleMs?: number; limitMs?: number; runId?: string; runOutcome?: string | null; decisionId?: string; holds?: number; bounces?: number; blockedUntil?: string; queuePosition?: number; queuedBehind?: string[] };
 };
+
+/** BOS-2875: a Ready ticket whose assignee is at their in-progress limit is "queued behind" their tickets, and is flagged "ready, no run started" only after this long. */
+export const QUEUED_BEHIND_FLAG_MS = 24 * 3_600_000;
+
+/** BOS-2416: a quick check of a ticket in review that has waited this long in the check line (queued, not yet running) raises one "check line backed up" note. */
+export const CHECK_LINE_BACKED_UP_MS = 3 * 3_600_000;
 
 /**
  * How long after a run ends before "crashed" or "ended without moving" trips. Long enough for
@@ -108,6 +124,10 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
     if (holds.length) continue;
     if (x.withOwner || x.assignedToOwner) continue;
 
+    // BOS-1907: a merged ticket in its watch ("Merged, watching") is quiet until the watch date, in Blocked or In progress.
+    // BOS-2141: unless the agent set its own blocked-until date; that date wins over the default watch (BOS-2070 sat parked for 15 hours).
+    if (x.watching && (x.state === "blocked" || x.state === "in_progress") && !(x.state === "blocked" && x.blockedUntil)) continue;
+
     if (x.state === "ready" || x.state === "in_progress") {
       if (!x.assigneeAgentId) {
         if (t - since >= s.unassignedMinutes * 60_000) add("unassigned", { idleMs: t - since, limitMs: s.unassignedMinutes * 60_000 });
@@ -120,6 +140,12 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
     if (x.state === "in_progress") {
       // A scheduled check (waiting on CI, a deploy) or a queued wake is a plan, not a stall.
       if (x.awaitingPlan || x.scheduled) continue;
+      // BOS-1760: a quick check queued or running on its head, or its merge running, is a wait nobody can act on
+      // (the queue can be 40 deep). The clock restarts when the check ends: `waitEnd` stands in for a run's end
+      // below, so a delivered result with no run after it is flagged at the usual limits, counted from the result.
+      const checks = (x.checks ?? []).filter((c) => c.from.getTime() <= t);
+      if (checks.some((c) => !c.to || c.to.getTime() > t)) continue;
+      const waitEnd = Math.max(-Infinity, ...checks.map((c) => c.to!.getTime()).filter((e) => e > since));
       const mine = runs.filter((r) => r.agentId === x.assigneeAgentId);
       const last = mine.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())[0];
       // Rule 1 of the idle-capacity rules (BOS-659): the agent is idle on an in-progress ticket and nothing
@@ -131,28 +157,31 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
       //     follow-up). A crash keeps its own rule and grace, because Boss Man's free recovery goes first; a
       //     run that straddles or precedes the move stays the long rules' shape, so one idle spell is one flag.
       if (!last) {
-        const idle = t - since;
+        const idle = t - Math.max(since, waitEnd);
         if (idle >= s.idleAgentMinutes * 60_000) add("idle_agent", { idleMs: idle, limitMs: s.idleAgentMinutes * 60_000 });
         continue;
       }
-      if (last.endedAt && !isCrash(last.outcome) && since < last.startedAt.getTime() && t - last.endedAt.getTime() < RUN_ENDED_GRACE_MS) {
-        const idle = t - last.endedAt.getTime();
+      // When the agent last had something going on it: its run's end, or a later check's (BOS-1760).
+      const end = last.endedAt ? Math.max(last.endedAt.getTime(), waitEnd) : null;
+      if (end !== null && !isCrash(last.outcome) && since < last.startedAt.getTime() && t - end < RUN_ENDED_GRACE_MS) {
+        const idle = t - end;
         if (idle >= s.idleAgentMinutes * 60_000) add("idle_agent", { idleMs: idle, limitMs: s.idleAgentMinutes * 60_000 });
         continue;
       }
       // Inside the grace after a run, Boss Man's own free fixes go first; nothing is flagged yet.
-      if (last?.endedAt && t - last.endedAt.getTime() < RUN_ENDED_GRACE_MS) continue;
-      if (last?.endedAt) {
+      if (end !== null && t - end < RUN_ENDED_GRACE_MS) continue;
+      if (end !== null) {
         if (isCrash(last.outcome)) {
-          add("run_crashed", { runId: last.id, runOutcome: last.outcome, idleMs: t - last.endedAt.getTime() });
+          add("run_crashed", { runId: last.id, runOutcome: last.outcome, idleMs: t - end });
           continue;
         }
         if (since < last.startedAt.getTime()) {
-          add("run_ended_unmoved", { runId: last.id, runOutcome: last.outcome, idleMs: t - last.endedAt.getTime() });
+          add("run_ended_unmoved", { runId: last.id, runOutcome: last.outcome, idleMs: t - end });
           continue;
         }
       }
-      const idle = t - since - covered(mine.map((r) => [r.startedAt.getTime(), (r.endedAt ?? now).getTime()]), since, t);
+      const busy = [...mine.map((r) => [r.startedAt.getTime(), (r.endedAt ?? now).getTime()] as [number, number]), ...checks.map((c) => [c.from.getTime(), c.to!.getTime()] as [number, number])];
+      const idle = t - since - covered(busy, since, t);
       if (idle >= s.inProgressHours * H) add("stale_in_progress", { idleMs: idle, limitMs: s.inProgressHours * H });
     } else if (x.state === "ready") {
       // Rule 2 of the idle-capacity rules (BOS-659): every ticket it waited on is done or cancelled (so
@@ -162,11 +191,26 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
       // never waiting to be started, so it is left to the missed-work sweep.
       if (!runs.length && x.unblockedAt) {
         const idle = t - Math.max(since, x.unblockedAt.getTime());
-        if (idle >= s.idleAgentMinutes * 60_000) add("unstarted", { idleMs: idle, limitMs: s.idleAgentMinutes * 60_000 });
+        // BOS-2875: an assignee at their in-progress limit cannot start it: it is queued behind the tickets that fill their limit,
+        // not stalled. Quiet until it has sat queued QUEUED_BEHIND_FLAG_MS, so a real stall still shows.
+        const queued = x.queuedBehind?.length ? x.queuedBehind : null;
+        if (queued && idle < QUEUED_BEHIND_FLAG_MS) continue;
+        if (idle >= s.idleAgentMinutes * 60_000) add("unstarted", { idleMs: idle, limitMs: s.idleAgentMinutes * 60_000, ...(queued ? { queuedBehind: queued } : {}) });
       }
     } else if (x.state === "review") {
       // Approved by everyone: the merge sweep owns it, and raises a merge card of its own if it can't land.
       if (x.mergeWaiting || x.held) continue;
+      // BOS-2416: "Being checked": its quick check is queued or running, so nobody can act. No stale-review alert while it
+      // is; one "check line backed up" note once a queued check has waited past CHECK_LINE_BACKED_UP_MS.
+      const liveChecks = (x.checks ?? []).filter((c) => c.from.getTime() <= t && (!c.to || c.to.getTime() > t));
+      if (liveChecks.length) {
+        const waited = Math.max(...liveChecks.filter((c) => c.position !== undefined).map((c) => t - c.from.getTime()), 0);
+        if (waited >= CHECK_LINE_BACKED_UP_MS) {
+          const place = liveChecks.find((c) => c.position !== undefined)!.position;
+          add("check_line_backed_up", { idleMs: waited, limitMs: CHECK_LINE_BACKED_UP_MS, queuePosition: place });
+        }
+        continue;
+      }
       const idle = t - since - covered(runs.map((r) => [r.startedAt.getTime(), (r.endedAt ?? now).getTime()]), since, t);
       if (idle >= s.reviewHours * H) add("stale_review", { idleMs: idle, limitMs: s.reviewHours * H });
     } else if (x.state === "blocked") {
@@ -198,6 +242,7 @@ export function ruleLimitMs(rule: WatchdogRule, s: WatchdogSettings) {
       return 24 * H;
     case "idle_agent":
     case "unstarted":
+    case "check_line_backed_up":
       // One hand-off per condition until it clears (BOS-659): nothing repeats this for a day; a run that
       // gets the agent going closes the flag on the next sweep.
       return BACKOFF_CAP_MS;

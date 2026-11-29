@@ -58,6 +58,11 @@ export function parse(file: string): Parsed {
       imports.set((alias ?? orig)!.trim(), { file: target, name: orig!.trim() });
     }
   }
+  // A page loaded on demand (BOS-1843): `const Board = lazyPage(() => import("./pages/Board"), "Board");` counts as importing Board.
+  for (const m of text.matchAll(/^const\s+(\w+)\s*=\s*lazyPage\(\s*\(\)\s*=>\s*import\("(\.[^"]*)"\)\s*,\s*"(\w+)"/gm)) {
+    const target = resolveFrom(file, m[2]!);
+    if (target) imports.set(m[1]!, { file: target, name: m[3]! });
+  }
   for (const m of text.matchAll(/^export\s+(?:type\s+)?\{([^}]*)\}\s+from\s+"(\.[^"]*)"/gm)) {
     const target = resolveFrom(file, m[2]!);
     if (!target) continue;
@@ -101,7 +106,7 @@ export function usesIn(file: string, code: string): Chunk[] {
     const used = m[1] === "<" || (m[1] === "={" && m[3] === "}") || m[3] === "(";
     if (!used) continue;
     const local = p.chunks.get(id);
-    if (local) {
+    if (local && !/=\s*lazyPage\(/.test(local.body.slice(0, 200))) {
       found.set(`${file}#${id}`, local);
       continue;
     }
@@ -307,8 +312,9 @@ export function allScreens(): Screen[] {
 /** Every component chunk that App.tsx (or the customer portal's entry) renders, directly or through anything it renders. */
 export function renderedFromApp(): Set<string> {
   const roots: Chunk[] = [];
-  // The two entry points mount the app (main.tsx) and the customer portal (portal-main.tsx); their top-level code is the root.
-  for (const entry of [join(SRC, "main.tsx"), join(SRC, "portal-main.tsx")]) {
+  // The entry points mount the app (main.tsx), the customer portal (portal-main.tsx) and the portal's email confirm page
+  // (confirm-main.tsx); their top-level code is the root.
+  for (const entry of [join(SRC, "main.tsx"), join(SRC, "portal-main.tsx"), join(SRC, "confirm-main.tsx")]) {
     if (!existsSync(entry)) continue;
     roots.push(...usesIn(entry, parse(entry).text.replace(/^import[^;]*;$/gm, "")));
   }

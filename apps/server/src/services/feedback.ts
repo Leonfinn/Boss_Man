@@ -2,12 +2,18 @@
 // as notes; passages of a note are linked to features as insights, each with how much it
 // matters to that person. Features are scored on demand (from their insights) and on the
 // company's own criteria, then divided by effort. Tickets deliver features.
-import { randomBytes } from "node:crypto";
-import { and, asc, count, desc, eq, gt, ilike, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { featureHorizon, demandScore, IMPORTANCE_LABEL, IMPORTANCE_POINTS, portalTitle, portalVerdict, priorityScore, suggestFeatures, untrusted, type FeatureStatus, type Horizon, type Importance, type NoteSource } from "@boss-man/shared";
+import { createHash, randomBytes } from "node:crypto";
+import { and, asc, count, desc, eq, gt, ilike, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
+import { featureHorizon, demandScore, IMPORTANCE_LABEL, IMPORTANCE_POINTS, portalShows, PORTAL_STATUSES, portalTitle, portalVerdict, priorityScore, suggestFeatures, untrusted, type FeatureStatus, type Horizon, type Importance, type NoteSource } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { scheduleGoalCheck } from "./goal-check.js";
-import { agents, companies, deploys, deployTargets, feedbackCustomers, feedbackNotes, feedbackSettings, featureAreas, featureDrivers, features, insights, milestones, objectives, tickets } from "../db/schema.js";
+import { commitIsLive, goLiveWaitOf } from "./go-live-wait.js";
+import { featureForecasts } from "./feature-forecast.js";
+import { agents, companies, deploys, deployTargets, feedbackCustomers, feedbackNotes, feedbackSettings, featureAreas, featureDrivers, features, insights, milestones, objectives, portalConfirmedAddresses, tickets } from "../db/schema.js";
+
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+/** One address, one hash, however it was typed. */
+export const emailHash = (email: string) => sha256(email.trim().toLowerCase());
 
 export class FeedbackError extends Error {
   constructor(
@@ -18,8 +24,43 @@ export class FeedbackError extends Error {
   }
 }
 
-export type FeedbackSettings = { demandWeight: number; ceoTriage: boolean; portalEnabled: boolean; portalToken: string | null; portalTitle: string | null; portalIntro: string | null; portalBackUrl: string | null; portalBackText: string | null; hasLogo: boolean };
-const DEFAULTS: Omit<FeedbackSettings, never> = { demandWeight: 3, ceoTriage: false, portalEnabled: false, portalToken: null, portalTitle: null, portalIntro: null, portalBackUrl: null, portalBackText: null, hasLogo: false };
+export type FeedbackSettings = { demandWeight: number; ceoTriage: boolean; portalEnabled: boolean; portalToken: string | null; portalTitle: string | null; portalIntro: string | null; portalBackUrl: string | null; portalBackText: string | null; hasLogo: boolean; confirmByEmail: boolean; confirmLinkHours: number; rememberAddressDays: number; portalAtBareAddress: boolean };
+const DEFAULTS: Omit<FeedbackSettings, never> = { demandWeight: 3, ceoTriage: false, portalEnabled: false, portalToken: null, portalTitle: null, portalIntro: null, portalBackUrl: null, portalBackText: null, hasLogo: false, confirmByEmail: false, confirmLinkHours: 24, rememberAddressDays: 90, portalAtBareAddress: false };
+
+/** A note that counts: unconfirmed portal posts (BOS-1388) are hidden from everyone and score nothing. */
+const counted = isNull(feedbackNotes.confirmTokenHash);
+
+/**
+ * BOS-2686: the plan and design tickets we already use ("Plan (…)", "Design (…)", and the owner's plan-first tickets).
+ * They shape the work but deliver nothing, so they neither count as delivery nor hold a feature open.
+ */
+const planningTicket = (t: { title: string; planFirst: boolean }) => t.planFirst || /^(plan|design)\s*[(:]/i.test(t.title.trim());
+
+/**
+ * BOS-2686 / BOS-2835: whether a ticket is delivery work for its feature. Delivery is what the feature promised: a
+ * ticket on it that nobody filed as a follow-up. Only a follow-up (a ticket handed on from another ticket, so it has a
+ * parent; BOS-2682) shows on the feature without holding it or reopening it, and plan and design tickets are never
+ * delivery. A ticket created after the feature first went live is still delivery: a fix nobody asked for is work the
+ * feature owns until it is live (BOS-2835), not a follow-up that releases it straight away. A follow-up recorded from
+ * a plan ticket is still a parent ticket, so it too is a follow-up.
+ */
+export function isDeliveryTicket(t: { title: string; planFirst: boolean; parentTicketId?: string | null }): boolean {
+  if (t.parentTicketId) return false;
+  if (planningTicket(t)) return false;
+  return true;
+}
+
+/**
+ * BOS-2686: when a feature first went live, from its tickets' recorded go-live: the earliest liveAt or liveMarkedAt of
+ * a delivery ticket, or null when none says. A baseline already stored on the feature is never moved.
+ */
+export function liveBaselineOf(rows: Array<{ title: string; planFirst: boolean; parentTicketId?: string | null; liveAt: Date | null; liveMarkedAt: Date | null }>): Date | null {
+  const stamps = rows
+    .filter((t) => isDeliveryTicket(t))
+    .map((t) => t.liveAt ?? t.liveMarkedAt)
+    .filter((d): d is Date => !!d);
+  return stamps.length ? new Date(Math.min(...stamps.map((d) => d.getTime()))) : null;
+}
 
 type FeaturePatch = {
   title?: string;
@@ -52,11 +93,22 @@ export type NoteInput = {
   untrusted?: boolean;
   createdByAgentId?: string | null;
   portalVoter?: string | null;
+  /** BOS-1388: save it hidden until the visitor clicks the emailed link; no customer is made and nobody is woken yet. */
+  pending?: { tokenHash: string; expiresAt: Date; email: string; name: string | null };
 };
+
+/** The link-confirmation a portal write asks for: the visitor's address, and how long the link lives. */
+export type PortalConfirm = { email: string; hours: number };
 
 export function feedbackService(
   db: Db,
-  deps: { now?: () => Date; onNote?: (note: typeof feedbackNotes.$inferSelect) => unknown; onReleased?: (feature: typeof features.$inferSelect) => unknown } = {},
+  deps: {
+    now?: () => Date;
+    onNote?: (note: typeof feedbackNotes.$inferSelect) => unknown;
+    onReleased?: (feature: typeof features.$inferSelect) => unknown;
+    /** BOS-2686: the commit this server runs, used when nothing is recorded yet (a fresh install). */
+    liveCommit?: () => string | null;
+  } = {},
 ) {
   const now = deps.now ?? (() => new Date());
 
@@ -66,11 +118,22 @@ export function feedbackService(
     return row;
   }
   const feature = (id: string, companyId?: string) => own(db.select().from(features).where(eq(features.id, id)), companyId, "feature");
-  const note = (id: string, companyId?: string) => own(db.select().from(feedbackNotes).where(eq(feedbackNotes.id, id)), companyId, "note");
+  // An unconfirmed portal note doesn't exist for the owner, agents or the API: it 404s like any other missing note.
+  const note = (id: string, companyId?: string) => own(db.select().from(feedbackNotes).where(and(eq(feedbackNotes.id, id), counted)), companyId, "note");
 
   async function settings(companyId: string): Promise<FeedbackSettings> {
-    const [row] = await db.select({ demandWeight: feedbackSettings.demandWeight, ceoTriage: feedbackSettings.ceoTriage, portalEnabled: feedbackSettings.portalEnabled, portalToken: feedbackSettings.portalToken, portalTitle: feedbackSettings.portalTitle, portalIntro: feedbackSettings.portalIntro, portalBackUrl: feedbackSettings.portalBackUrl, portalBackText: feedbackSettings.portalBackText, hasLogo: sql<boolean>`${feedbackSettings.portalLogo} is not null` }).from(feedbackSettings).where(eq(feedbackSettings.companyId, companyId));
+    const [row] = await db.select({ demandWeight: feedbackSettings.demandWeight, ceoTriage: feedbackSettings.ceoTriage, portalEnabled: feedbackSettings.portalEnabled, portalToken: feedbackSettings.portalToken, portalTitle: feedbackSettings.portalTitle, portalIntro: feedbackSettings.portalIntro, portalBackUrl: feedbackSettings.portalBackUrl, portalBackText: feedbackSettings.portalBackText, hasLogo: sql<boolean>`${feedbackSettings.portalLogo} is not null`, confirmByEmail: feedbackSettings.confirmByEmail, confirmLinkHours: feedbackSettings.confirmLinkHours, rememberAddressDays: feedbackSettings.rememberAddressDays, portalAtBareAddress: feedbackSettings.portalAtBareAddress }).from(feedbackSettings).where(eq(feedbackSettings.companyId, companyId));
     return row ?? { ...DEFAULTS };
+  }
+
+  /** The enabled portal whose settings row matches `where`, with what the page and its calls need; or null. */
+  async function portalWhere(where: SQL) {
+    const [row] = await db
+      .select({ companyId: feedbackSettings.companyId, title: feedbackSettings.portalTitle, intro: feedbackSettings.portalIntro, backUrl: feedbackSettings.portalBackUrl, backText: feedbackSettings.portalBackText, company: companies.name, hasLogo: sql<boolean>`${feedbackSettings.portalLogo} is not null`, confirmByEmail: feedbackSettings.confirmByEmail, confirmLinkHours: feedbackSettings.confirmLinkHours, rememberAddressDays: feedbackSettings.rememberAddressDays })
+      .from(feedbackSettings)
+      .innerJoin(companies, eq(companies.id, feedbackSettings.companyId))
+      .where(and(where, eq(feedbackSettings.portalEnabled, true)));
+    return row ?? null;
   }
 
   /** Checks that the links a feature points at are in its company, and the hierarchy stays one level. */
@@ -111,14 +174,16 @@ export function feedbackService(
   }
 
   /** The features that actually reach visitors: ticked on, not marked keep-off, and with a public summary (that summary
-   * replaces the internal description and title, so internal text never reaches visitors). */
+   * replaces the internal description and title, so internal text never reaches visitors). Public text the portal rule
+   * calls security work is dropped too, a second wall behind the update_feature guard (BOS-1420): a reader never sees it. */
   async function livePortalFeatures(companyId: string) {
     const rows = await db
       .select({ id: features.id, title: features.title, publicSummary: features.publicSummary, publicTitle: features.publicTitle, status: features.status, releasedAt: features.releasedAt })
       .from(features)
-      .where(and(eq(features.companyId, companyId), eq(features.portalVisible, true), eq(features.keepOffPortal, false), inArray(features.status, ["idea", "considering", "planned", "in_progress", "released"])))
+      .where(and(eq(features.companyId, companyId), eq(features.portalVisible, true), eq(features.keepOffPortal, false), inArray(features.status, [...PORTAL_STATUSES])))
       .orderBy(asc(features.title));
-    return rows.filter((f) => !!f.publicSummary?.trim());
+    // The rest of the rule is portalShows, shared with the Features page (BOS-1496).
+    return rows.filter((f) => portalShows({ portalVisible: true, keepOffPortal: false, status: f.status, publicTitle: f.publicTitle, publicSummary: f.publicSummary }).shown);
   }
 
   /** Every feature of a company with its demand, priority and delivery, in one pass. */
@@ -133,16 +198,17 @@ export function feedbackService(
           .select({ featureId: insights.featureId, importance: insights.importance, customerId: feedbackNotes.customerId, noteId: insights.noteId })
           .from(insights)
           .innerJoin(feedbackNotes, eq(feedbackNotes.id, insights.noteId))
-          .where(inArray(insights.featureId, fs.map((f) => f.id)))
+          .where(and(inArray(insights.featureId, fs.map((f) => f.id)), counted))
       : [];
     const work = fs.length
       ? await db
-          .select({ featureId: tickets.featureId, id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name })
+          .select({ featureId: tickets.featureId, id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, movedAt: tickets.stateChangedAt })
           .from(tickets)
           .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
           .where(and(inArray(tickets.featureId, fs.map((f) => f.id)), isNull(tickets.parentTicketId)))
           .orderBy(asc(tickets.createdAt))
       : [];
+    const forecasts = await featureForecasts(db, companyId, fs.map((f) => f.id), new Date().toISOString().slice(0, 10));
     // A feature's demand includes its subfeatures'.
     const childrenOf = new Map<string, string[]>();
     for (const f of fs) if (f.parentId) childrenOf.set(f.parentId, [...(childrenOf.get(f.parentId) ?? []), f.id]);
@@ -163,11 +229,16 @@ export function feedbackService(
         const d = demand.get(f.id)!;
         const scores = f.driverScores as Record<string, number | null>;
         const p = priorityScore({ demand: d.demand, maxDemand, demandWeight: s.demandWeight, drivers: drivers.map((x) => ({ weight: x.weight, value: scores[x.id] ?? null })), effort: f.effort });
-        const items = work.filter((x) => x.featureId === f.id).map(({ id, title, state, outcome, assignee }) => ({ id, title, state, outcome, assignee }));
+        const own = work.filter((x) => x.featureId === f.id);
+        const items = own.map(({ id, title, state, outcome, assignee }) => ({ id, title, state, outcome, assignee }));
+        // When its latest task last changed state (sub-features' tasks not counted); null with no tasks (BOS-2454).
+        const lastMovedAt = own.reduce<Date | null>((m, x) => (x.movedAt && (!m || x.movedAt > m) ? x.movedAt : m), null)?.toISOString() ?? null;
         // Why the feature is on or off the portal, so the list can show the tick and a small reason (BOS-957).
         const criteria = Object.keys(scores).map((id) => drivers.find((x) => x.id === id)?.name ?? "");
         const portal = portalVerdict({ title: f.title, description: f.description, publicTitle: f.publicTitle, publicSummary: f.publicSummary, area: f.areaId ? (areaName.get(f.areaId) ?? null) : null, criteria, keepOffPortal: f.keepOffPortal, hasPublicSummary: !!f.publicSummary?.trim() });
-        return { ...f, driverScores: scores, demand: d.demand, insightCount: d.insights, customerCount: d.customers, value: p.value, demandPart: p.demandPart, priority: p.priority, portal, tickets: { total: items.length, done: items.filter((x) => x.state === "done").length, items } };
+        const portalShow = portalShows({ portalVisible: f.portalVisible, keepOffPortal: f.keepOffPortal, status: f.status, publicTitle: f.publicTitle, publicSummary: f.publicSummary });
+        const fc = forecasts.get(f.id)!;
+        return { ...f, pointsDone: fc.pointsDone, pointsTotal: fc.pointsDone + fc.pointsLeft, portalShow, driverScores: scores, demand: d.demand, insightCount: d.insights, customerCount: d.customers, value: p.value, demandPart: p.demandPart, priority: p.priority, lastMovedAt, portal, tickets: { total: items.length, done: items.filter((x) => x.state === "done").length, items } };
       }),
     };
   }
@@ -189,10 +260,11 @@ export function feedbackService(
   }
 
   async function createNote(companyId: string, input: NoteInput) {
-    const customerId = await customerFor(companyId, input);
+    const customerId = input.pending ? null : await customerFor(companyId, input);
     const [n] = await db
       .insert(feedbackNotes)
       .values({
+        ...(input.pending ? { confirmTokenHash: input.pending.tokenHash, confirmExpiresAt: input.pending.expiresAt, confirmEmail: input.pending.email, confirmName: input.pending.name } : {}),
         companyId,
         title: input.title ?? null,
         text: input.text,
@@ -203,11 +275,32 @@ export function feedbackService(
         portalVoter: input.portalVoter ?? null,
       })
       .returning();
-    await deps.onNote?.(n!);
+    if (!input.pending) await deps.onNote?.(n!);
     return n!;
-}
+  }
+
+  /** A fresh single-use link token: only its hash is kept. */
+  function newConfirm(c: PortalConfirm, name: string | null | undefined) {
+    const token = randomBytes(32).toString("base64url");
+    return { token, pending: { tokenHash: sha256(token), expiresAt: new Date(now().getTime() + c.hours * 3_600_000), email: c.email.trim(), name: name?.trim() || null } };
+  }
+
+  /**
+   * A note from outside that must be filed once, whatever retries or overlapping passes there are (BOS-1393):
+   * the unique (company, externalId) index decides, so a repeat is a no-op and returns null. It never fires
+   * onNote: the caller (the GitHub watcher) wakes whoever triages, once per pass, not once per note.
+   */
+  async function createExternalNote(companyId: string, input: Pick<NoteInput, "title" | "text" | "source"> & { externalId: string }) {
+    const [n] = await db
+      .insert(feedbackNotes)
+      .values({ companyId, title: input.title ?? null, text: input.text, source: input.source ?? "import", untrusted: true, externalId: input.externalId })
+      .onConflictDoNothing()
+      .returning();
+    return n ?? null;
+  }
 
   return {
+    createExternalNote,
     settings,
     async setSettings(companyId: string, patch: Partial<Pick<FeedbackSettings, "demandWeight" | "ceoTriage" | "portalTitle" | "portalIntro" | "portalBackUrl" | "portalBackText">>) {
       await db.insert(feedbackSettings).values({ companyId, ...DEFAULTS, ...patch }).onConflictDoUpdate({ target: feedbackSettings.companyId, set: patch });
@@ -339,10 +432,13 @@ export function feedbackService(
         .from(insights)
         .innerJoin(feedbackNotes, eq(feedbackNotes.id, insights.noteId))
         .leftJoin(feedbackCustomers, eq(feedbackCustomers.id, feedbackNotes.customerId))
-        .where(inArray(insights.featureId, ids))
+        .where(and(inArray(insights.featureId, ids), counted))
         .orderBy(desc(insights.createdAt));
+      // Released and declined features have nothing left to forecast.
+      const forecast = me.status === "released" || me.status === "declined" ? null : (await featureForecasts(db, f.companyId, [id], new Date().toISOString().slice(0, 10))).get(id)!;
       return {
         feature: me,
+        forecast,
         drivers: all.drivers,
         settings: { demandWeight: all.settings.demandWeight },
         maxDemand: all.maxDemand,
@@ -437,8 +533,34 @@ export function feedbackService(
 
     // ---- Notes and insights ----
     createNote,
-    async notes(companyId: string, opts: { state?: "unprocessed" | "processed" | "archived"; q?: string; before?: Date; limit?: number } = {}) {
+    /** The inbox's summary line: notes waiting to be triaged, the oldest of them, and this week's notes by where they came from. */
+    async inboxSummary(companyId: string, now: Date = new Date()) {
+      const [waiting] = await db.select({ n: count() }).from(feedbackNotes).where(and(eq(feedbackNotes.companyId, companyId), eq(feedbackNotes.state, "unprocessed"), counted));
+      const [oldest] = await db
+        .select({ id: feedbackNotes.id, title: feedbackNotes.title, text: feedbackNotes.text, createdAt: feedbackNotes.createdAt })
+        .from(feedbackNotes)
+        .where(and(eq(feedbackNotes.companyId, companyId), eq(feedbackNotes.state, "unprocessed"), counted))
+        .orderBy(asc(feedbackNotes.createdAt))
+        .limit(1);
+      const since = new Date(now.getTime() - 7 * 86_400_000);
+      const week = await db
+        .select({ github: sql<boolean>`${feedbackNotes.externalId} like 'github:%'`, source: feedbackNotes.source, n: count() })
+        .from(feedbackNotes)
+        .where(and(eq(feedbackNotes.companyId, companyId), counted, gt(feedbackNotes.createdAt, since)))
+        .groupBy(sql`${feedbackNotes.externalId} like 'github:%'`, feedbackNotes.source);
+      const sum = (f: (r: (typeof week)[number]) => boolean) => week.filter(f).reduce((a, r) => a + Number(r.n), 0);
+      return {
+        waiting: Number(waiting?.n ?? 0),
+        oldest: oldest ? { id: oldest.id, title: oldest.title ?? oldest.text.slice(0, 70), createdAt: oldest.createdAt } : null,
+        week: { portal: sum((r) => !r.github && r.source === "portal"), github: sum((r) => !!r.github), owner: sum((r) => !r.github && r.source === "owner") },
+      };
+    },
+    async notes(companyId: string, opts: { state?: "unprocessed" | "processed" | "archived"; q?: string; before?: Date; after?: Date; oldestFirst?: boolean; limit?: number; delivered?: boolean } = {}) {
       const q = opts.q?.trim();
+      // Delivered: at least one linked feature, and none that is not released.
+      const delivered = opts.delivered
+        ? sql`exists (select 1 from ${insights} where ${insights.noteId} = ${feedbackNotes.id}) and not exists (select 1 from ${insights} join ${features} on ${features.id} = ${insights.featureId} where ${insights.noteId} = ${feedbackNotes.id} and ${features.status} <> 'released')`
+        : undefined;
       const like = q ? `%${q.replace(/[%_\\]/g, "\\$&")}%` : null;
       const rows = await db
         .select({ note: feedbackNotes, customer: feedbackCustomers.name, insightCount: sql<number>`(select count(*) from ${insights} where ${insights.noteId} = ${feedbackNotes.id})`.mapWith(Number) })
@@ -447,20 +569,44 @@ export function feedbackService(
         .where(
           and(
             eq(feedbackNotes.companyId, companyId),
+            counted,
             opts.state ? eq(feedbackNotes.state, opts.state) : undefined,
+            delivered,
             opts.before ? lt(feedbackNotes.createdAt, opts.before) : undefined,
+            // The cursor is a JS Date (milliseconds); compare at that precision so the last row shown is not listed again.
+            opts.after ? sql`date_trunc('milliseconds', ${feedbackNotes.createdAt}) > ${opts.after}` : undefined,
             like ? or(ilike(feedbackNotes.text, like), ilike(feedbackNotes.title, like), ilike(feedbackCustomers.name, like)) : undefined,
           ),
         )
-        .orderBy(desc(feedbackNotes.createdAt))
+        .orderBy(opts.oldestFirst ? asc(feedbackNotes.createdAt) : desc(feedbackNotes.createdAt))
         .limit(Math.min(opts.limit ?? 50, 200));
-      return rows.map((r) => ({ ...r.note, customer: r.customer, insightCount: r.insightCount }));
+      // One query for every listed note's linked features.
+      const links = rows.length
+        ? await db
+            .select({ noteId: insights.noteId, id: features.id, title: features.title, status: features.status })
+            .from(insights)
+            .innerJoin(features, eq(features.id, insights.featureId))
+            .where(inArray(insights.noteId, rows.map((r) => r.note.id)))
+            .orderBy(asc(insights.createdAt))
+        : [];
+      const byNote = new Map<string, Array<{ id: string; title: string; status: (typeof links)[number]["status"] }>>();
+      for (const l of links) {
+        const list = byNote.get(l.noteId) ?? [];
+        list.push({ id: l.id, title: l.title, status: l.status });
+        byNote.set(l.noteId, list);
+      }
+      return rows.map((r) => ({
+        ...r.note,
+        customer: r.customer,
+        insightCount: r.insightCount,
+        features: byNote.get(r.note.id) ?? [],
+      }));
     },
     async unprocessedCount(companyId?: string) {
       const rows = await db
         .select({ companyId: feedbackNotes.companyId, n: count() })
         .from(feedbackNotes)
-        .where(and(eq(feedbackNotes.state, "unprocessed"), companyId ? eq(feedbackNotes.companyId, companyId) : undefined))
+        .where(and(eq(feedbackNotes.state, "unprocessed"), counted, companyId ? eq(feedbackNotes.companyId, companyId) : undefined))
         .groupBy(feedbackNotes.companyId);
       return Object.fromEntries(rows.map((r) => [r.companyId, Number(r.n)]));
     },
@@ -521,53 +667,145 @@ export function feedbackService(
     },
 
     /**
-     * Moves one feature along with its tasks, called whenever a task of it starts, finishes,
-     * reopens or is added. In progress once work starts; released once every task is done and
-     * at least one was completed, and, when the company has a production deploy target, once a
-     * deploy of one of its tasks to it has succeeded; back to in progress if a released
-     * feature's task reopens. Declined is never touched, and a manual status stands until the
-     * next task event.
+     * BOS-2686: whether one of a feature's tickets is live. Its merge commit decides: live when the server runs it
+     * (BOS-1021's rule, with the same fallback: a fresh server counts as the commit this process was built from), or
+     * when a production deploy of it succeeded, or when a company that puts its own work live marked it live. A
+     * ticket with no merge commit has nothing to deploy, so it is live once it is done (and not cancelled).
+     */
+    async ticketLive(t: typeof tickets.$inferSelect, feature: typeof features.$inferSelect): Promise<boolean> {
+      if (!t.mergeCommit) return t.systemState === "done" && t.outcome !== "cancelled";
+      if (!(await goLiveWaitOf(db, t))) return true;
+      if (t.liveMarkedAt) return true;
+      // The company's own deploy settled it: a go-live recorded on the ticket, or a production deploy that shipped it.
+      if (t.liveAt) return true;
+      const [shipped] = await db
+        .select({ id: deploys.id })
+        .from(deploys)
+        .innerJoin(deployTargets, eq(deployTargets.id, deploys.targetId))
+        .where(and(eq(deploys.ticketId, t.id), eq(deploys.status, "succeeded"), eq(deployTargets.isProduction, true)))
+        .limit(1);
+      if (shipped) return true;
+      // BOS-1021's server rule: the merge is in the commit the server runs (a fresh install counts as its own commit).
+      return commitIsLive(db, feature.companyId, t.mergeCommit, "server", { serverFallback: deps.liveCommit?.() ?? process.env.BOSSMAN_COMMIT ?? null });
+    },
+
+    /**
+     * BOS-2893: whether a delivery ticket has already delivered: it was merged and live while the feature was live, then
+     * reopened by a later move. Only such a ticket releases the feature again without being done; a ticket filed after
+     * the feature first went live is new work and holds it open until it is done (BOS-2835), a reopened never-merged one
+     * holds it open, and one whose head moved on after its merge is not delivered again.
+     */
+    async hasMergedDelivery(t: typeof tickets.$inferSelect, feature: typeof features.$inferSelect, delivery: Array<typeof tickets.$inferSelect>): Promise<boolean> {
+      if (!t.mergeCommit || t.systemState === "done") return false;
+      // A feature that has never recorded a go-live has nothing merged-and-already-in: an open ticket on it is open
+      // work, so it holds the feature (the BOS-2884 case: a Blocked ticket that never went live).
+      if (!feature.liveBaselineAt) return false;
+      if (!(await this.ticketLive(t, feature))) return false;
+      // Only a ticket that went live while other delivery work was already live and done was delivered before this
+      // reopen; one merged but never shipped (no live done sibling) holds the feature open until it is done.
+      let siblingLive = false;
+      for (const o of delivery) if (o.id !== t.id && o.systemState === "done" && (await this.ticketLive(o, feature))) siblingLive = true;
+      if (!siblingLive) return false;
+      // BOS-2835: a ticket filed after the feature first went live is new work; reopening the feature by hand must not
+      // release it again. "First went live" is the earliest stamp among the delivery tickets.
+      const stamps = delivery.map((o) => o.liveAt ?? o.liveMarkedAt).filter((d): d is Date => !!d);
+      const firstLive = stamps.length ? new Date(Math.min(...stamps.map((d) => d.getTime()))) : feature.liveBaselineAt;
+      if (firstLive && t.createdAt > firstLive) return false;
+      const head = (t.checkedCommit ?? t.progressHead ?? "").toLowerCase();
+      if (head && head !== t.mergeCommit.toLowerCase()) return false;
+      return true;
+    },
+
+    /**
+     * Moves one feature along with its tickets, called whenever a ticket of it starts, finishes, reopens, is added or
+     * goes live. One ordered rule table (BOS-2686):
+     *   1. declined: unchanged.
+     *   2. every delivery ticket is done (or has already delivered: merged and live, then reopened) and live: released.
+     *   3. released earlier, and a delivery ticket is open: in progress.
+     *   4. a delivery ticket is in progress, in review or blocked: in progress (from idea, considering or planned). A
+     *      ticket that has already delivered does not count as open here.
+     *   5. otherwise: unchanged.
+     * A delivery ticket is one on the feature that nobody filed as a follow-up, so it holds the feature open and can
+     * reopen it; only follow-ups (handed on from another ticket, so they have a parent) and plan/design tickets are
+     * not delivery. BOS-2835: a ticket created after the feature first went live is delivery too, so a fix filed on a
+     * released feature keeps it open (and a manual In progress stands) until it is live. Once a ticket of it is live
+     * the first time, the feature is live and that is baselineAt from then on.
      */
     async syncFeature(featureId: string | null | undefined) {
       if (!featureId) return null;
       const [f] = await db.select().from(features).where(eq(features.id, featureId));
       if (!f || f.status === "declined") return null;
-      const [r] = await db
-        .select({
-          open: sql<number>`count(*) filter (where ${tickets.parentTicketId} is null and ${tickets.systemState} <> 'done')`.mapWith(Number),
-          active: sql<number>`count(*) filter (where ${tickets.systemState} in ('in_progress', 'review'))`.mapWith(Number),
-          completed: sql<number>`count(*) filter (where ${tickets.parentTicketId} is null and ${tickets.systemState} = 'done' and ${tickets.outcome} is distinct from 'cancelled')`.mapWith(Number),
-        })
-        .from(tickets)
-        .where(eq(tickets.featureId, featureId));
-      let released = r!.open === 0 && r!.completed > 0;
-      if (released) {
-        const [prod] = await db.select({ id: deployTargets.id }).from(deployTargets).where(and(eq(deployTargets.companyId, f.companyId), eq(deployTargets.isProduction, true))).limit(1);
-        if (prod) {
-          // shortcut: any succeeded production deploy of one of its tasks releases it, not one covering every task; upgrade if per-task coverage matters.
-          const [shipped] = await db
-            .select({ id: deploys.id })
-            .from(deploys)
-            .innerJoin(deployTargets, eq(deployTargets.id, deploys.targetId))
-            .innerJoin(tickets, eq(tickets.id, deploys.ticketId))
-            .where(and(eq(tickets.featureId, featureId), eq(deploys.status, "succeeded"), eq(deployTargets.isProduction, true)))
-            .limit(1);
-          released = !!shipped;
+      const rows = await db.select().from(tickets).where(and(eq(tickets.featureId, featureId), isNull(tickets.parentTicketId)));
+      const delivery = rows.filter((t) => isDeliveryTicket(t));
+      const live = new Map<string, boolean>();
+      const isLive = async (t: (typeof tickets.$inferSelect)) => {
+        if (!live.has(t.id)) live.set(t.id, await this.ticketLive(t, f));
+        return live.get(t.id)!;
+      };
+      // Rule 2: every delivery ticket is done (or has already delivered) and live (a feature with no delivery ticket is
+      // never released this way).
+      let allDelivered = delivery.length > 0;
+      for (const t of delivery) {
+        if (t.outcome === "cancelled" || !(t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) || !(await isLive(t))) {
+          allDelivered = false;
+          break;
         }
       }
-      const started = r!.active > 0 || r!.completed > 0;
-      const next: FeatureStatus | null = released ? "released" : f.status === "released" ? (r!.open > 0 ? "in_progress" : null) : started && ["idea", "considering", "planned"].includes(f.status) ? "in_progress" : null;
+      const released = allDelivered;
+      // The feature is live once a delivery ticket is; from then on the baseline is on record (BOS-2686).
+      let baseline = f.liveBaselineAt;
+      if (!baseline) {
+        for (const t of delivery) if (await isLive(t)) baseline = t.liveAt ?? t.liveMarkedAt ?? now();
+        baseline ??= liveBaselineOf(rows);
+      }
+      // Rule 3: a delivery ticket still open reopens a released feature; a follow-up does not (BOS-2835). Rule 4:
+      // delivery work in progress or in review. BOS-2893: a Blocked (or Ready, Backlog) delivery ticket reopens a
+      // released feature too; otherwise a blocked, never-merged ticket let the release stand.
+      // A ticket that has already delivered (merged, then closed) delivers whether or not it is reopened, so it does not
+      // hold the feature open; every other open one does.
+      let open = false;
+      let started = false;
+      for (const t of delivery) {
+        if (t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) continue;
+        open = true;
+        if (t.systemState === "in_progress" || t.systemState === "review" || t.systemState === "blocked") started = true;
+      }
+      const next: FeatureStatus | null = released
+        ? "released"
+        : f.status === "released"
+          ? open
+            ? "in_progress"
+            : null
+          : started && ["idea", "considering", "planned"].includes(f.status)
+            ? "in_progress"
+            : null;
+      // Record the baseline only with the release it belongs to: a sync that leaves the feature in progress (its open
+      // ticket has not gone live) must not stamp "the feature went live", or the next sync would release it (BOS-2893).
+      if (baseline && next === "released") await db.update(features).set({ liveBaselineAt: baseline }).where(and(eq(features.id, f.id), isNull(features.liveBaselineAt)));
       if (!next || next === f.status) return null;
       const [u] = await db
         .update(features)
-        .set({ status: next, updatedAt: now(), releasedAt: next === "released" ? now() : null })
+        // Released stamps when; back to in progress (a delivery ticket reopened) it is no longer released.
+        .set({ status: next, updatedAt: now(), ...(next === "released" ? { releasedAt: now() } : next === "in_progress" ? { releasedAt: null } : {}) })
         .where(and(eq(features.id, f.id), eq(features.status, f.status)))
         .returning();
-      if (u && next === "released") {
+      if (u && next === "released" && f.status !== "released") {
         await scheduleGoalCheck(db, u, now());
         await deps.onReleased?.(u);
       }
       return u ?? null;
+    },
+
+    /**
+     * BOS-2686: works out, again, every feature these tickets deliver, once they are live. Called from the go-live
+     * paths (the server running a merge, the CEO marking a merge live), because the rule table's answer can change
+     * without a ticket moving.
+     */
+    async syncFeaturesOf(ticketIds: Array<string | null | undefined>) {
+      const ids = [...new Set(ticketIds.filter((id): id is string => !!id))];
+      if (!ids.length) return;
+      const rows = await db.select({ featureId: tickets.featureId }).from(tickets).where(inArray(tickets.id, ids));
+      for (const featureId of new Set(rows.map((r) => r.featureId).filter((id): id is string => !!id))) await this.syncFeature(featureId);
     },
 
     /** A ticket's description from a feature: what it is and what people asked for, strongest first. */
@@ -578,7 +816,7 @@ export function feedbackService(
         .from(insights)
         .innerJoin(feedbackNotes, eq(feedbackNotes.id, insights.noteId))
         .leftJoin(feedbackCustomers, eq(feedbackCustomers.id, feedbackNotes.customerId))
-        .where(eq(insights.featureId, featureId));
+        .where(and(eq(insights.featureId, featureId), counted));
       evidence.sort((a, b) => IMPORTANCE_POINTS[b.importance as Importance] - IMPORTANCE_POINTS[a.importance as Importance]);
       const lines = [`Delivers the feature "${f.title}".`];
       if (f.description) lines.push("", f.description);
@@ -597,11 +835,17 @@ export function feedbackService(
     // ---- The portal: a page outsiders reach by a secret link ----
 
     /** Turns the portal on or off and sets its words. Turning it on the first time makes its link. */
-    async setPortal(companyId: string, patch: { enabled?: boolean; title?: string | null; intro?: string | null; backUrl?: string | null; backText?: string | null }) {
+    async setPortal(companyId: string, patch: { enabled?: boolean; title?: string | null; intro?: string | null; backUrl?: string | null; backText?: string | null; confirmByEmail?: boolean; confirmLinkHours?: number; rememberAddressDays?: number; portalAtBareAddress?: boolean }) {
       const current = await settings(companyId);
+      // BOS-1680: only one company's portal can be the one the bare address opens; turning it on here turns it off elsewhere.
+      if (patch.portalAtBareAddress) await db.update(feedbackSettings).set({ portalAtBareAddress: false }).where(and(eq(feedbackSettings.portalAtBareAddress, true), ne(feedbackSettings.companyId, companyId)));
       const token = patch.enabled && !current.portalToken ? randomBytes(24).toString("base64url") : current.portalToken;
       const set = {
         ...(patch.enabled !== undefined ? { portalEnabled: patch.enabled } : {}),
+        ...(patch.confirmByEmail !== undefined ? { confirmByEmail: patch.confirmByEmail } : {}),
+        ...(patch.portalAtBareAddress !== undefined ? { portalAtBareAddress: patch.portalAtBareAddress } : {}),
+        ...(patch.confirmLinkHours !== undefined ? { confirmLinkHours: patch.confirmLinkHours } : {}),
+        ...(patch.rememberAddressDays !== undefined ? { rememberAddressDays: patch.rememberAddressDays } : {}),
         ...(patch.title !== undefined ? { portalTitle: patch.title } : {}),
         ...(patch.intro !== undefined ? { portalIntro: patch.intro } : {}),
         ...(patch.backUrl !== undefined ? { portalBackUrl: patch.backUrl, portalBackText: patch.backUrl === null ? null : patch.backText ?? current.portalBackText } : {}),
@@ -629,12 +873,11 @@ export function feedbackService(
     /** The company behind an enabled portal's token, or null. */
     async portalFor(token: string) {
       if (!/^[A-Za-z0-9_-]{32}$/.test(token)) return null;
-      const [row] = await db
-        .select({ companyId: feedbackSettings.companyId, title: feedbackSettings.portalTitle, intro: feedbackSettings.portalIntro, backUrl: feedbackSettings.portalBackUrl, backText: feedbackSettings.portalBackText, company: companies.name, hasLogo: sql<boolean>`${feedbackSettings.portalLogo} is not null` })
-        .from(feedbackSettings)
-        .innerJoin(companies, eq(companies.id, feedbackSettings.companyId))
-        .where(and(eq(feedbackSettings.portalToken, token), eq(feedbackSettings.portalEnabled, true)));
-      return row ?? null;
+      return portalWhere(eq(feedbackSettings.portalToken, token));
+    },
+    /** BOS-1680: the enabled portal the owner chose to open at the bare public address (no token in the link), or null. */
+    async bareAddressPortal() {
+      return portalWhere(eq(feedbackSettings.portalAtBareAddress, true));
     },
     /** What a visitor sees: features shown on the portal, by stage, with their own votes. */
     async portalView(companyId: string, voter: string | null) {
@@ -645,7 +888,7 @@ export function feedbackService(
             .select({ featureId: insights.featureId, importance: insights.importance, comment: feedbackNotes.text, hasComment: sql<boolean>`${feedbackNotes.title} like 'Portal comment:%'` })
             .from(insights)
             .innerJoin(feedbackNotes, eq(feedbackNotes.id, insights.noteId))
-            .where(and(eq(feedbackNotes.companyId, companyId), eq(feedbackNotes.portalVoter, voter), inArray(insights.featureId, fs.map((f) => f.id))))
+            .where(and(eq(feedbackNotes.companyId, companyId), eq(feedbackNotes.portalVoter, voter), counted, inArray(insights.featureId, fs.map((f) => f.id))))
         : [];
       return fs
         .filter((f) => f.status !== "released" || (f.releasedAt && f.releasedAt > cutoff))
@@ -658,12 +901,21 @@ export function feedbackService(
             title: portalTitle(f.publicTitle, f.publicSummary),
             description: f.publicSummary!.trim().slice(0, 1000),
             stage: f.status === "released" ? "released" : f.status === "planned" || f.status === "in_progress" ? "planned" : "considering",
+            releasedAt: f.status === "released" && f.releasedAt ? f.releasedAt.toISOString() : null,
             myVote: v ? { importance: v.importance, comment: v.hasComment ? v.comment : null } : null,
           };
         });
     },
+    /** The Atom feed's entries: the 30 newest released portal features, public text only (never the internal title). */
+    async portalFeed(companyId: string) {
+      return (await livePortalFeatures(companyId))
+        .filter((f) => f.status === "released" && f.releasedAt)
+        .sort((a, b) => b.releasedAt!.getTime() - a.releasedAt!.getTime())
+        .slice(0, 30)
+        .map((f) => ({ id: f.id, title: portalTitle(f.publicTitle, f.publicSummary) ?? f.publicSummary!.trim().slice(0, 120), summary: f.publicSummary!.trim().slice(0, 1000), releasedAt: f.releasedAt! }));
+    },
     /** A visitor's vote: one per visitor and feature; voting again changes it. */
-    async portalVote(companyId: string, voter: string, input: { featureId: string; importance: Importance; comment?: string | null; name?: string | null; email?: string | null }) {
+    async portalVote(companyId: string, voter: string, input: { featureId: string; importance: Importance; comment?: string | null; name?: string | null; email?: string | null; confirm?: PortalConfirm }) {
       const [f] = await db.select().from(features).where(and(eq(features.id, input.featureId), eq(features.companyId, companyId), eq(features.portalVisible, true)));
       if (!f || f.status === "declined") throw new FeedbackError(404, "No such feature.");
       // A feature kept off by the portal rule isn't public, so it can't be voted on even if someone has its id.
@@ -673,9 +925,16 @@ export function feedbackService(
         .select({ noteId: feedbackNotes.id })
         .from(insights)
         .innerJoin(feedbackNotes, eq(feedbackNotes.id, insights.noteId))
-        .where(and(eq(insights.featureId, f.id), eq(feedbackNotes.portalVoter, voter), eq(feedbackNotes.companyId, companyId)));
+        .where(and(eq(insights.featureId, f.id), eq(feedbackNotes.portalVoter, voter), eq(feedbackNotes.companyId, companyId), counted));
       const customer = input.name?.trim() ? { name: input.name.trim(), email: input.email?.trim() || null, segment: "Portal" } : null;
       const text = comment ?? `Voted "${IMPORTANCE_LABEL[input.importance]}" for "${f.title}" on the portal.`;
+      if (input.confirm) {
+        // BOS-1388: saved hidden; the existing vote (if any) stays as it is until the emailed link is clicked.
+        const c = newConfirm(input.confirm, input.name);
+        const n = await createNote(companyId, { text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, source: "portal", untrusted: true, portalVoter: voter, pending: c.pending });
+        await db.insert(insights).values({ noteId: n.id, featureId: f.id, importance: input.importance, createdBy: "portal" });
+        return { importance: input.importance, comment, confirmToken: c.token, featureTitle: f.title };
+      }
       // A vote without words needs no reading, so it arrives processed; a comment waits in the inbox.
       const state = comment ? ("unprocessed" as const) : ("processed" as const);
       let noteId = existing?.noteId;
@@ -694,18 +953,18 @@ export function feedbackService(
         .insert(insights)
         .values({ noteId, featureId: f.id, importance: input.importance, createdBy: "portal" })
         .onConflictDoUpdate({ target: [insights.noteId, insights.featureId], set: { importance: input.importance } });
-      return { importance: input.importance, comment };
+      return { importance: input.importance, comment, confirmToken: null as string | null, featureTitle: f.title };
     },
     async portalUnvote(companyId: string, voter: string, featureId: string) {
       const rows = await db
         .select({ noteId: feedbackNotes.id })
         .from(insights)
         .innerJoin(feedbackNotes, eq(feedbackNotes.id, insights.noteId))
-        .where(and(eq(insights.featureId, featureId), eq(feedbackNotes.portalVoter, voter), eq(feedbackNotes.companyId, companyId)));
+        .where(and(eq(insights.featureId, featureId), eq(feedbackNotes.portalVoter, voter), eq(feedbackNotes.companyId, companyId), counted));
       if (rows.length) await db.delete(feedbackNotes).where(inArray(feedbackNotes.id, rows.map((r) => r.noteId)));
     },
     /** A visitor's own idea, for the owner (or CEO) to triage. */
-    async portalIdea(companyId: string, voter: string, input: { title: string; text: string; name?: string | null; email?: string | null }) {
+    async portalIdea(companyId: string, voter: string, input: { title: string; text: string; name?: string | null; email?: string | null; confirm?: PortalConfirm }) {
       // At most 10 ideas a day from one visitor.
       const [{ n }] = (await db
         .select({ n: count() })
@@ -713,7 +972,76 @@ export function feedbackService(
         .where(and(eq(feedbackNotes.companyId, companyId), eq(feedbackNotes.portalVoter, voter), sql`${feedbackNotes.title} like 'Portal idea:%'`, gt(feedbackNotes.createdAt, new Date(now().getTime() - 86_400_000))))) as [{ n: number }];
       if (Number(n) >= 10) throw new FeedbackError(429, "That's plenty of ideas for one day. Thank you!");
       const customer = input.name?.trim() ? { name: input.name.trim(), email: input.email?.trim() || null, segment: "Portal" } : null;
-      await createNote(companyId, { title: `Portal idea: ${input.title}`.slice(0, 200), text: input.text, source: "portal", untrusted: true, portalVoter: voter, customer });
+      const title = `Portal idea: ${input.title}`.slice(0, 200);
+      if (input.confirm) {
+        const c = newConfirm(input.confirm, input.name);
+        await createNote(companyId, { title, text: input.text, source: "portal", untrusted: true, portalVoter: voter, pending: c.pending });
+        return { confirmToken: c.token, what: input.title };
+      }
+      await createNote(companyId, { title, text: input.text, source: "portal", untrusted: true, portalVoter: voter, customer });
+      return { confirmToken: null as string | null, what: input.title };
+    },
+
+    // ---- BOS-1388: confirming by email ----
+
+    /**
+     * The visitor clicked the emailed link. Single use: the token's hash is cleared in the same statement that checks it,
+     * so a second click (or a guess, or an expired link) finds nothing. Returns the address to remember, or null.
+     */
+    async confirmPortalNote(token: string) {
+      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+      const hash = sha256(token);
+      const [seen] = await db.select({ email: feedbackNotes.confirmEmail, name: feedbackNotes.confirmName }).from(feedbackNotes).where(and(eq(feedbackNotes.confirmTokenHash, hash), gt(feedbackNotes.confirmExpiresAt, now())));
+      if (!seen?.email) return null;
+      // The update is the check: of two clicks at once only one finds the hash still there.
+      const [n] = await db
+        .update(feedbackNotes)
+        .set({ confirmTokenHash: null, confirmExpiresAt: null, confirmEmail: null, confirmName: null })
+        .where(and(eq(feedbackNotes.confirmTokenHash, hash), gt(feedbackNotes.confirmExpiresAt, now())))
+        .returning();
+      if (!n) return null;
+      // The customer is made only now, and only when a name was given; an anonymous address is kept nowhere but as a hash.
+      if (seen.name) {
+        const customerId = await customerFor(n.companyId, { text: "", customer: { name: seen.name, email: seen.email, segment: "Portal" } });
+        await db.update(feedbackNotes).set({ customerId }).where(eq(feedbackNotes.id, n.id));
+      }
+      const row = n;
+      // A vote replaces the visitor's earlier one for the same feature, as an unconfirmed-free vote always did.
+      const mine = await db.select({ featureId: insights.featureId }).from(insights).where(eq(insights.noteId, n.id));
+      if (n.portalVoter && mine.length && row.title?.startsWith("Portal ") && !row.title.startsWith("Portal idea:")) {
+        const older = await db
+          .select({ id: feedbackNotes.id })
+          .from(feedbackNotes)
+          .innerJoin(insights, eq(insights.noteId, feedbackNotes.id))
+          .where(and(eq(feedbackNotes.companyId, n.companyId), eq(feedbackNotes.portalVoter, n.portalVoter), inArray(insights.featureId, mine.map((m) => m.featureId)), ne(feedbackNotes.id, n.id), counted));
+        if (older.length) await db.delete(feedbackNotes).where(inArray(feedbackNotes.id, older.map((o) => o.id)));
+      }
+      // A comment waits in the inbox for triage; a bare vote arrives processed, as portal votes do.
+      if (row.title?.startsWith("Portal vote:")) await db.update(feedbackNotes).set({ state: "processed", processedAt: now() }).where(eq(feedbackNotes.id, n.id));
+      else await deps.onNote?.(row);
+      return { email: seen.email, companyId: n.companyId };
+    },
+    /** Remembers a confirmed browser: returns the secret for its cookie (only the hash is stored). */
+    async rememberAddress(companyId: string, email: string, days: number) {
+      const secret = randomBytes(32).toString("base64url");
+      await db.insert(portalConfirmedAddresses).values({ companyId, emailHash: emailHash(email), secretHash: sha256(secret), expiresAt: new Date(now().getTime() + days * 86_400_000) });
+      return secret;
+    },
+    /** Whether this cookie (address and secret) is one the server issued for this portal and has not expired. */
+    async addressRemembered(companyId: string, email: string, secret: string) {
+      if (!/^[A-Za-z0-9_-]{43}$/.test(secret)) return false;
+      const [row] = await db
+        .select({ id: portalConfirmedAddresses.id })
+        .from(portalConfirmedAddresses)
+        .where(and(eq(portalConfirmedAddresses.companyId, companyId), eq(portalConfirmedAddresses.secretHash, sha256(secret)), eq(portalConfirmedAddresses.emailHash, emailHash(email)), gt(portalConfirmedAddresses.expiresAt, now())));
+      return !!row;
+    },
+    /** Deletes unconfirmed posts whose link has expired, and remembered browsers past their time. */
+    async purgeUnconfirmed() {
+      const at = now();
+      const gone = await db.delete(feedbackNotes).where(and(sql`${feedbackNotes.confirmTokenHash} is not null`, lt(feedbackNotes.confirmExpiresAt, at))).returning({ id: feedbackNotes.id });
+      const old = await db.delete(portalConfirmedAddresses).where(lt(portalConfirmedAddresses.expiresAt, at)).returning({ id: portalConfirmedAddresses.id });
+      return { notes: gone.length, addresses: old.length };
     },
 
     /** Unprocessed notes, oldest first, for whoever triages them. */
@@ -722,7 +1050,7 @@ export function feedbackService(
         .select({ note: feedbackNotes, customer: feedbackCustomers.name })
         .from(feedbackNotes)
         .leftJoin(feedbackCustomers, eq(feedbackCustomers.id, feedbackNotes.customerId))
-        .where(and(eq(feedbackNotes.companyId, companyId), eq(feedbackNotes.state, "unprocessed")))
+        .where(and(eq(feedbackNotes.companyId, companyId), eq(feedbackNotes.state, "unprocessed"), counted))
         .orderBy(asc(feedbackNotes.createdAt))
         .limit(limit),
   };

@@ -1,12 +1,21 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
-import { api, type Company, type RunRow } from "../api";
+import { useEffect, useState } from "react";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
+import { setCompanyPause } from "./settings/Team";
+import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
+import { NoCompany } from "../components/NoCompany";
 import { raisedAgo } from "../age";
-import { usePoll } from "../hooks";
+import { useHasCode, usePoll } from "../hooks";
 import { away } from "../server-watch";
 import { Avatar } from "../components/Avatar";
-import { FeedItem, LevelTag, feedTitle } from "../components/FeedItem";
+import { Loader } from "../components/Loader";
+import { LoadError } from "../components/LoadError";
+import { WorkStands } from "../components/WorkStands";
+import { NeedsYou, RightNow, healthLines, type HealthData } from "../components/DashboardPanels";
+import { MergesStuckBanner, brakeOffSummary, pausedSummary, slowSummary, stuckSummary, type MergeHealthView } from "../components/MergesStuckBanner";
 import { RunLabelLink } from "./Runs";
+import { StartBlockBar, useStartBlock } from "../components/StartBlock";
 
 type Result = "running" | "succeeded" | "failed" | "other";
 type AgentCard = {
@@ -20,16 +29,32 @@ type AgentCard = {
 type Day = { day: string } & Record<string, number | string>;
 type DashboardData = {
   agents: AgentCard[];
-  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; open: number; blocked: number; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
+  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
   runsByDay: Day[];
   ticketsByDay: Day[];
   recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string }>;
-  recentActivity: Array<{ id: string; title: string; body?: string | null; link: string; level: string; agent: string | null; createdAt: string }>;
+  /** The "Right now" lines the server reads (BOS-1507); absent on an older server, so those lines say "not known". */
+  health?: HealthData;
 };
 
 /** "just now", "5 min ago", "3h ago", "2d ago": age.ts's words, so every page agrees. */
+/** The "Tasks in progress" small line: what moves by itself. BOS-2965: the words come from WATCH_WORDS, as on the Board. */
+export function uncountedLine(s: { nextUp?: number; beingChecked?: number; waitingGoLive?: number; watching?: number }): string {
+  return [s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.waitingGoLive ? `${s.waitingGoLive} ${WATCH_WORDS.goLive}` : "", s.watching ? `${s.watching} ${WATCH_WORDS.watching}` : ""].filter(Boolean).join(" · ") || "Nothing else is waiting";
+}
+
 export function ago(iso: string, now = Date.now()) {
   return raisedAgo(iso, now);
+}
+
+/** BOS-2467: how long the longest real block has lasted, linking to that ticket. A sibling of the card's own link (links can't nest). Nothing when none is blocked. */
+export function OldestBlocked({ oldest, now = Date.now() }: { oldest?: { at: string; ticketId: string; ref: string | null } | null; now?: number }) {
+  if (!oldest) return null;
+  return (
+    <small className="stat-oldest muted">
+      <a href={`#/tickets/${oldest.ticketId}`}>Oldest block: {oldest.ref ? <><span className="nowrap">{oldest.ref}</span>, </> : ""}<span className="nowrap">{ago(oldest.at, now)}</span></a>
+    </small>
+  );
 }
 
 const compact = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
@@ -46,7 +71,7 @@ function NoData({ children }: { children: string }) {
   return <span className="chart-empty muted">{children}</span>;
 }
 
-function Chart({ title, days, series, emptyText }: { title: string; days: Day[]; series: Array<{ key: string; label: string; tone: string }>; emptyText: string }) {
+export function Chart({ title, days, series, emptyText, failedLink }: { title: string; days: Day[]; series: Array<{ key: string; label: string; tone: string }>; emptyText: string; failedLink?: string }) {
   const totals = days.map((d) => series.reduce((n, s) => n + Number(d[s.key] ?? 0), 0));
   const max = Math.max(1, ...totals);
   const label = (d: string) => `${Number(d.slice(8, 10))}/${Number(d.slice(5, 7))}`;
@@ -74,11 +99,15 @@ function Chart({ title, days, series, emptyText }: { title: string; days: Day[];
         <span>{label(String(days.at(-1)?.day ?? ""))}</span>
       </div>
       <ul className="legend">
-        {series.map((s) => (
-          <li key={s.key}>
-            <span className={`swatch ${s.tone}`} aria-hidden="true" /> {s.label}
-          </li>
-        ))}
+        {series.map((s) => {
+          const failed = s.key === "failed" && failedLink ? days.reduce((n, d) => n + Number(d.failed ?? 0), 0) : 0;
+          return (
+            <li key={s.key}>
+              <span className={`swatch ${s.tone}`} aria-hidden="true" />{" "}
+              {failed > 0 ? <a href={failedLink}>{failed} failed in 14 days</a> : s.label}
+            </li>
+          );
+        })}
       </ul>
     </figure>
   );
@@ -113,14 +142,67 @@ function SuccessChart({ days }: { days: Day[] }) {
   );
 }
 
-export function Dashboard({ company }: { company: Company | undefined }) {
+type WeekView = { week: "this" | "last"; merged: Array<{ title: string; feature: string | null; id?: string }>; spentMicros: number; beforeMicros: number; released: string[]; waiting: number; oldestWaitingMs: number | null; text: string };
+const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
+
+/** One fold of the weekly summary (BOS-2390): loads its week when first opened; the same facts the Monday email carries. */
+export function WeekFold({ companyId, week, title }: { companyId: string; week: "this" | "last"; title: string }) {
+  const [open, setOpen] = useState(false);
+  const [view, setView] = useState<WeekView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const hasCode = useHasCode();
+  const load = () => {
+    setError(null);
+    api<WeekView>(`/api/companies/${companyId}/weekly-summary/view?week=${week}`).then(setView, (e: Error) => setError(e.message));
+  };
+  useEffect(() => {
+    if (open && !view) load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+  const hours = view?.oldestWaitingMs != null ? Math.max(1, Math.round(view.oldestWaitingMs / 3_600_000)) : 0;
+  return (
+    <details className="card fold" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>{title}</summary>
+      <div style={{ padding: "0 18px 14px" }}>
+        {error ? <LoadError what="this summary" message={error} onRetry={load} /> : !view ? <p className="muted">{open ? "Loading…" : ""}</p> : (
+          <>
+            {hasCode && <p>Merged: {view.merged.length === 0 ? "nothing" : `${view.merged.length} ticket${view.merged.length === 1 ? "" : "s"}`}</p>}
+            {hasCode && view.merged.length > 0 && (
+              <ul>
+                {view.merged.slice(0, 10).map((m, i) => (
+                  <li key={m.id ?? i}>{m.id ? <a href={`#/tickets/${m.id}`}>{m.title}</a> : m.title}{m.feature ? <span className="muted"> · {m.feature}</span> : null}</li>
+                ))}
+                {view.merged.length > 10 && <li className="muted">and {view.merged.length - 10} more</li>}
+              </ul>
+            )}
+            <p>Spent: {usd(view.spentMicros)} <span className="muted">(the week before: {usd(view.beforeMicros)})</span></p>
+            {view.released.length > 0 && <p>Features released: {view.released.join(", ")}</p>}
+            <p>{view.waiting ? `Waiting for you now: ${view.waiting} card${view.waiting === 1 ? "" : "s"}, oldest ${hours} hour${hours === 1 ? "" : "s"}` : "Nothing is waiting for you."}</p>
+          </>
+        )}
+      </div>
+    </details>
+  );
+}
+
+export function Dashboard({ company, decisions = null, tally = null, onChanged }: { company: Company | undefined; /** Reloads the company list after a Resume. */ onChanged?: () => void; /** The owner's open items for this company (null until loaded). */ decisions?: Decision[] | null; tally?: DecisionTally | null }) {
   const data = usePoll((signal) => (company ? api<DashboardData>(`/api/companies/${company.id}/dashboard`, { signal }) : Promise.resolve(null)), 10_000, company?.id ?? "none");
-  if (!company) return <p>Create a company on the Kanban first.</p>;
-  if (data.error && !away(data.error)) return <p className="error" role="alert">{data.error.message}</p>;
+  // The Merges line and the banner share one read of the Merge queue; a failed read leaves the line "couldn't check".
+  const merges = usePoll((signal) => (company ? api<MergeHealthView>(`/api/companies/${company.id}/merge-queue`, { signal }).catch(() => null) : Promise.resolve(null)), 20_000, `dash-merges-${company?.id ?? "none"}`);
+  const startBlock = useStartBlock(company?.id);
+  const cantStart = !!startBlock && startBlock.items.length > 0;
+  const hasCode = useHasCode();
+  if (!company) return <NoCompany />;
+  if (data.error && !away(data.error)) return <LoadError what="the dashboard" message={data.error.message} onRetry={data.reload} />;
   const d = data.data;
-  if (!d) return null;
+  if (!d) return <Loader label="Loading the dashboard" />;
   const s = d.stats;
   const tokens = s.monthSubscriptionTokens.input + s.monthSubscriptionTokens.output;
+  // While the company is paused nothing moves, so a stuck-merges banner would only be noise.
+  const stuck = merges.data && !company.paused ? stuckSummary(merges.data) : null;
+  const slow = merges.data && !company.paused ? slowSummary(merges.data) : null;
+  const paused = merges.data && !company.paused ? pausedSummary(merges.data) : null;
+  const lines = healthLines({ health: d.health ?? {}, merges: merges.data, stuck, slow, running: s.running, companyId: company.id, hasCode, cantStart });
   return (
     <>
       <header className="page-head">
@@ -129,6 +211,18 @@ export function Dashboard({ company }: { company: Company | undefined }) {
           <h1>Dashboard</h1>
         </div>
       </header>
+
+      <StartBlockBar block={startBlock} />
+
+      {hasCode && <MergesStuckBanner stuck={stuck} slow={slow} paused={paused} brakeOff={merges.data && !company.paused ? brakeOffSummary(merges.data) : null} companyId={company.id} />}
+
+
+      {s.inProgressCounted != null && <WorkStands counts={{ inProgress: s.inProgressCounted, nextUp: s.nextUp ?? 0, beingChecked: s.beingChecked ?? 0, waitingGoLive: s.waitingGoLive ?? 0, watching: s.watching ?? 0 }} hrefFor="#/board" working={s.running} />}
+
+      <div className="dash-lead">
+        <RightNow lines={lines} paused={company.paused} companyId={company.id} onResume={onChanged ? async () => { await setCompanyPause(company.id, false); onChanged(); } : undefined} />
+        <NeedsYou decisions={decisions} tally={tally} cantStart={cantStart} />
+      </div>
 
       <section aria-labelledby="dash-agents">
         <h2 id="dash-agents" className="section-label">
@@ -176,14 +270,24 @@ export function Dashboard({ company }: { company: Company | undefined }) {
             {s.running} running, {s.paused} paused
           </small>
         </a>
+        <div className="stat-cell">
         <a className="card stat" href="#/board">
-          <strong>{s.inProgress}</strong>
+          <strong>{s.inProgressCounted ?? s.inProgress}</strong>
           <span>Tasks in progress</span>
+          {s.inProgressCounted != null && (
+            <small className="muted" data-testid="dash-uncounted" title={[s.waitingGoLive ? `Waiting for go-live: ${GO_LIVE_EXPLAINED}` : "", s.watching ? `Watching: ${WATCHING_EXPLAINED}` : ""].filter(Boolean).join(" ") || undefined}>
+              {uncountedLine(s)}
+              {" · none counted"}
+            </small>
+          )}
           <small className="muted">
-            {s.awaitingReview != null && s.approvedToMerge != null ? `${s.awaitingReview} awaiting review, ${s.approvedToMerge} approved, waiting to merge` : `${s.inReview} in review`}, {s.open} open, {s.blocked} blocked
+            {s.awaitingReview != null && s.approvedToMerge != null ? `${s.awaitingReview} awaiting review, ${s.approvedToMerge} approved${hasCode ? ", waiting to merge" : ""}` : `${s.inReview} in review`}, {s.open} open, {s.blocked} blocked{s.waitingLiveCheck ? `, ${s.waitingLiveCheck} merged, waiting for a live check` : ""}
           </small>
         </a>
-        <a className="card stat" href="#/funding">
+        {s.blocked > 0 && <OldestBlocked oldest={s.oldestBlocked} />}
+        </div>
+        {/* The API-money card opens the Spend page (BOS-2194); the subscription-tokens card still opens Funding. */}
+        <a className="card stat" href={s.monthSubscriptionRuns > 0 ? "#/funding" : `#/spend/${company.id}`}>
           {/* Subscription use is tokens, not money (R67); money is only what API use cost. */}
           {s.monthSubscriptionRuns > 0 ? (
             <>
@@ -203,14 +307,9 @@ export function Dashboard({ company }: { company: Company | undefined }) {
             <>
               <strong>${(s.monthCostMicros / 1_000_000).toFixed(2)}</strong>
               <span>API spend this month</span>
-              <small className="muted">API credit and pay-as-you-go</small>
+              <small className="muted">API credit and pay-as-you-go · where it went</small>
             </>
           )}
-        </a>
-        <a className="card stat" href="#/decisions">
-          <strong>{s.decisionsWaiting}</strong>
-          <span>Decisions waiting</span>
-          <small className="muted">{s.decisionsWaiting ? "Need your answer" : "Nothing needs you"}</small>
         </a>
       </section>
 
@@ -218,6 +317,7 @@ export function Dashboard({ company }: { company: Company | undefined }) {
         <Chart
           title="Run activity"
           emptyText="No runs in the last 14 days"
+          failedLink="#/runs?result=failed"
           days={d.runsByDay}
           series={[
             { key: "succeeded", label: "Finished", tone: "green" },
@@ -242,29 +342,6 @@ export function Dashboard({ company }: { company: Company | undefined }) {
       </section>
 
       <div className="dash-lists">
-        <section aria-labelledby="dash-activity">
-          <h2 id="dash-activity" className="section-label">
-            Recent activity
-          </h2>
-          <ul className="card dash-list">
-            {d.recentActivity.length === 0 && <li className="muted">Nothing yet.</li>}
-            {d.recentActivity.map((n) => (
-              <li key={n.id} className="feed-li">
-                <FeedItem
-                  href={n.link}
-                  title={feedTitle(n.title, n.body)}
-                  small={
-                    <>
-                      <LevelTag level={n.level} />
-                      <span className="muted">{n.agent ? `${n.agent} · ` : ""}</span>
-                      <time className="muted">{ago(n.createdAt)}</time>
-                    </>
-                  }
-                />
-              </li>
-            ))}
-          </ul>
-        </section>
         <section aria-labelledby="dash-tickets">
           <h2 id="dash-tickets" className="section-label">
             Recent tasks
@@ -280,8 +357,17 @@ export function Dashboard({ company }: { company: Company | undefined }) {
               </li>
             ))}
           </ul>
+          <p className="muted">What happened recently is in <a href="#/notifications">Notifications</a>.</p>
         </section>
       </div>
+
+      <section aria-labelledby="dash-weekly">
+        <h2 id="dash-weekly" className="section-label">
+          Weekly summary
+        </h2>
+        <WeekFold companyId={company.id} week="this" title="This week so far" />
+        <WeekFold companyId={company.id} week="last" title="Last week" />
+      </section>
     </>
   );
 }

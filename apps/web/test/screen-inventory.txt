@@ -5,14 +5,21 @@
 sections: 
   - Agents
   - Dashboard
-  - Recent activity
+  - Needs you Checking…
+  - Needs you …
   - Recent tasks
+  - Right now …
+  - Weekly summary
 reads: 
   - /api/companies/:id/dashboard
+  - /api/companies/:id/merge-queue
+  - /api/companies/:id/start-block
+  - /api/companies/:id/weekly-summary/view
 
 ## #/agents
 sections: 
   - Agents
+  - CEO notes
   - Hire an agent
   - History
   - Requests from the team
@@ -20,7 +27,8 @@ reads:
   - /api/agent-templates
   - /api/agents/:id/history
   - /api/agents/:id/notes
-  - /api/companies/:id/agent-approvals
+  - /api/agents/:id/record
+  - /api/companies/:id/agent-records
   - /api/companies/:id/agents
   - /api/companies/:id/models
   - /api/companies/:id/review-policy
@@ -28,14 +36,21 @@ reads:
 
 ## #/board
 sections: 
-  - Approved, merging
-  - Most expensive tasks
+  - Being checked
+  - Costliest tasks
+  - Filter tasks
+  - Merged
+  - Month by month
+  - On your subscriptions
   - Passed, held
+  - Pay-as-you-go spend
   - Project brief
+  - Spending limit
   - Tokens
   - Your review
 reads: 
   - /api/companies/:id/features
+  - /api/companies/:id/merge-queue
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
@@ -57,13 +72,20 @@ sections:
   - Agents
   - Dashboard
   - Decisions
-  - Finish setting up
-  - Recent activity
+  - Left your list recently
+  - Needs you Checking…
+  - Needs you …
   - Recent tasks
+  - Right now …
+  - Weekly summary
 reads: 
   - /api/companies/:id/dashboard
+  - /api/companies/:id/merge-queue
   - /api/companies/:id/setup-checklist
   - /api/companies/:id/skill-proposals/:id
+  - /api/companies/:id/start-block
+  - /api/companies/:id/weekly-summary/view
+  - /api/decisions/answered
   - /api/decisions/tally
   - /api/funding-sources
   - /api/runs/:id/transcript
@@ -76,6 +98,7 @@ sections:
   - Engagements
   - Terms
   - Thread
+  - Work
 reads: 
   - /api/engagements
   - /api/engagements/:id
@@ -104,8 +127,16 @@ reads:
   - /api/companies/:id/feedback
   - /api/companies/:id/feedback-customers
   - /api/companies/:id/feedback-settings
+  - /api/companies/:id/feedback-summary
   - /api/feedback/:id
   - /api/feedback/unprocessed
+  - /api/host-facts
+
+## #/merge-history
+sections: 
+  - Merge history
+reads: 
+  - /api/companies/:id/merge-history
 
 ## #/merge-queue
 sections: 
@@ -117,13 +148,9 @@ reads:
 
 ## #/notifications
 sections: 
-  - How you're told
   - Notifications
-  - Set up your phone
 reads: 
-  - /api/notification-settings
   - /api/notifications
-  - /api/notifications/pushes
 
 ## #/plan
 sections: 
@@ -138,11 +165,14 @@ sections:
   - Projects (…)
 reads: 
   - /api/companies/:id/projects
+  - /api/companies/:id/projects-summary
   - /api/companies/:id/review-policy
 
 ## #/roadmap
 sections: 
+  - Progress over the last 8 weeks
   - Roadmap
+  - What's left: …
 reads: 
   - /api/milestones/:id/tickets
   - /api/roadmap
@@ -151,32 +181,71 @@ reads:
 ## #/runs
 sections: 
   - Finished
+  - Longest tool calls
+  - Permissions in this run
   - Running now
   - Runs
+  - Waiting to start
 reads: 
+  - /api/companies/:id/wakes/waiting
   - /api/runs
+  - /api/runs/:id/permissions
   - /api/runs/:id/transcript
+  - /api/runs/reasons
   - /api/runs/recent
 
 ## #/scrum-master
 sections: 
   - Open now…
-  - Scrum Master
+  - Scrum Master log
 reads: 
   - /api/companies/:id/watchdog
   - /api/companies/:id/watchdog/actions
   - /api/companies/:id/watchdog/issues
+
+## #/search
+sections: 
+  - Search
+reads: 
+  - /api/companies/:id/search
 
 ## #/settings
 sections: 
   - Settings
 reads: (none)
 
+## #/settings/<company>/account
+sections: 
+  - Change password
+  - Keyboard shortcuts
+  - Sign out other devices
+reads: (none)
+
+## #/settings/<company>/devices
+sections: 
+  - Private details to block
+  - Your devices
+reads: 
+  - /api/devices
+  - /api/private-details
+
+## #/settings/<company>/email
+sections: 
+  - Main's CI
+  - Outgoing email
+reads: 
+  - /api/settings/email
+  - /api/settings/main-ci
+
 ## #/settings/<company>/funding
 sections: 
   - Budgets
+  - Costliest tasks
   - Funding sources
-  - Most expensive tasks
+  - Month by month
+  - On your subscriptions
+  - Pay-as-you-go spend
+  - Spending limit
   - Spending limits
   - Tokens
 reads: 
@@ -187,12 +256,46 @@ reads:
   - /api/projects/:id/spend
   - /api/secrets
 
+## #/settings/<company>/limits
+sections: 
+  - Agents at once
+  - Check workers
+  - Checks
+  - Tickets in progress
+reads: 
+  - /api/companies
+  - /api/host-facts
+  - /api/run-limits
+  - /api/settings/check-queue
+  - /api/settings/check-workers/line
+  - /api/settings/check-workers/stats
+  - /api/settings/merge-carry
+  - /api/settings/wait-for-ci
+  - /api/wip-limits
+
+## #/settings/<company>/notifications
+sections: 
+  - How you're told
+  - Other places to send alerts
+  - Set up your phone
+  - Weekly summary
+reads: 
+  - /api/alert-destinations
+  - /api/companies/:id/weekly-summary
+  - /api/host-facts
+  - /api/notification-settings
+  - /api/notification-settings/phone-login/:id
+  - /api/notifications/pushes
+  - /api/notifications/week
+  - /api/setup
+
 ## #/settings/<company>/permissions
 sections: 
   - Add a rule
   - Advice on permission cards
   - Agent fence
   - Built-in defaults
+  - Cleaning up temp files
   - Decision rules
   - Second opinion from a model (optional)
   - Try a command
@@ -201,6 +304,8 @@ reads:
   - /api/companies/:id/second-opinion
   - /api/companies/:id/second-opinion/stats
   - /api/policy-rules
+  - /api/policy-rules/most-asked
+  - /api/policy-rules/usage
   - /api/secrets
 
 ## #/settings/<company>/reviews
@@ -209,77 +314,73 @@ sections:
   - Reviews
 reads: (none)
 
+## #/settings/<company>/runner
+sections: 
+  - Add-ons
+  - Runner
+  - Workspace disk
+reads: 
+  - /api/companies/:id/runner
+  - /api/companies/:id/runner/:id
+  - /api/self-deploy/runner-addons
+  - /api/setup-progress
+
 ## #/settings/<company>/secrets
 sections: 
   - All stored secrets
   - Secrets
 reads: 
+  - /api/companies/:id/deploy-targets
   - /api/companies/:id/grants
   - /api/secrets
   - /api/secrets/:id/access-log
   - /api/secrets/:id/grants
 
-## #/settings/<company>/system
+## #/settings/<company>/server
 sections: 
-  - Add-ons
-  - Agents at once
   - Allowed automatically
-  - Checks
   - Extra lines from your.env
   - Facts only you can give
   - Network guard
-  - Now
-  - Outgoing email
-  - Private details to block
-  - Runner
-  - Runner update
   - Server
-  - Stop all work
   - This host
-  - Tickets in progress
-  - Updates
-  - Workspace disk
-  - Your devices
 reads: 
   - /api/bluegreen
-  - /api/companies/:id/runner
-  - /api/companies/:id/runner/:id
-  - /api/devices
+  - /api/daily-backup
   - /api/health
   - /api/host-facts
-  - /api/kill-switch
-  - /api/maintenance
   - /api/netguard-allow
-  - /api/private-details
-  - /api/run-limits
-  - /api/runner-report
-  - /api/self-deploy
-  - /api/settings/check-queue
-  - /api/settings/email
-  - /api/wip-limits
 
 ## #/settings/<company>/team
 sections: 
   - Asking the CEO for advice
   - CEO chapters
   - Nudges
+  - Pause this company
   - Run time limit
   - Standing rules
   - Ticket references
+  - What the CEO can do without asking
   - Workflow retros
 reads: 
+  - /api/companies/:id/agent-approvals
   - /api/companies/:id/chapters
   - /api/companies/:id/retro-settings
   - /api/companies/:id/standing-rules
+  - /api/companies/:id/standing-rules/history
 
 ## #/settings/<company>/tools
 sections: 
   - Deploy targets
+  - Penpot
   - Tool servers (MCP)
 reads: 
   - /api/companies/:id/deploy-targets
   - /api/companies/:id/mcp-servers
+  - /api/companies/:id/penpot
   - /api/companies/:id/projects
+  - /api/deploys
+  - /api/deploys/summary
 
 ## #/settings/<company>/transfer
 sections: 
@@ -287,6 +388,25 @@ sections:
   - Import a company
 reads: 
   - /api/funding-sources
+
+## #/settings/<company>/updates
+sections: 
+  - Now running
+  - Other actions
+  - Recent updates
+  - Server health
+  - Stop all work
+  - Updates
+reads: 
+  - /api/data-health
+  - /api/kill-switch
+  - /api/maintenance
+  - /api/maintenance/history
+  - /api/release-watch
+  - /api/runner-report
+  - /api/self-deploy
+  - /api/self-deploy/history
+  - /api/self-deploy/wait
 
 ## #/settings/<company>/watchdog
 sections: 
@@ -297,68 +417,93 @@ reads:
 
 ## #/setup
 sections: 
-  - Add-ons
   - Funding sources
   - GitHub (fine-grained personal access token)
   - Gitea (self-hosted, e.g. http://192.0.2.10:3003)
-  - Runner
+  - Ready
+  - Still stops agents starting
+  - When an agent needs your OK
 reads: 
   - /api/companies/:id/grants
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
   - /api/companies/:id/runner
-  - /api/companies/:id/runner/:id
   - /api/companies/:id/setup-checklist
+  - /api/companies/:id/start-block
   - /api/funding-sources
-  - /api/secrets
   - /api/setup-progress
+
+## #/shortcut-gone
+sections: (none)
+reads: (none)
 
 ## #/skills
 sections: 
   - Add a skill
   - Add from another company
   - Files
+  - History
   - Skill proposals
   - Skills
 reads: 
   - /api/companies/:id/skill-proposals
   - /api/companies/:id/skills
   - /api/companies/:id/skills/:id
+  - /api/companies/:id/skills/:id/history
   - /api/companies/:id/skills/elsewhere
+  - /api/companies/:id/skills/updates
+
+## #/spend
+sections: 
+  - Costliest tickets
+  - Spend
+reads: 
+  - /api/companies/:id/spend-report
 
 ## #/tickets
 sections: 
   - About
   - Activity
+  - Checks
   - Feature
   - Related
   - Roadmap, feature and dependencies
+  - What Boss Man recorded
   - Work
 reads: 
   - /api/companies/:id/features
+  - /api/companies/:id/merge-queue/:id/status
   - /api/companies/:id/objectives
   - /api/companies/:id/open-tickets
+  - /api/companies/:id/start-block
   - /api/companies/:id/watchdog/actions
   - /api/risk-tiers
   - /api/runs/:id/transcript
   - /api/tickets/:id
   - /api/tickets/:id/artifacts
+  - /api/tickets/:id/checks
+  - /api/tickets/:id/ci
   - /api/tickets/:id/diff
   - /api/tickets/:id/images
   - /api/tickets/:id/landing
   - /api/tickets/:id/links
   - /api/tickets/:id/messages
+  - /api/tickets/:id/record
   - /api/tickets/:id/related
   - /api/tickets/:id/reviews
   - /api/tickets/:id/runs
+  - /api/tickets/:id/state-history
 
 ## #/wiki
 sections: 
-  - Company brief
+  - Agents' briefing
+  - Links
   - Wiki
 reads: 
   - /api/companies/:id/brief
   - /api/companies/:id/wiki
+  - /api/companies/:id/wiki-deleted
+  - /api/companies/:id/wiki-link-health
   - /api/companies/:id/wiki-revisions/:id
   - /api/companies/:id/wiki-semantic
   - /api/companies/:id/wiki/:id
@@ -372,7 +517,10 @@ sections:
   - Latest retro
   - Roles
   - Sizes
-  - Workflow
+  - Week by week
+  - What this shows
+  - Where tickets wait
+  - Workflow report
 reads: 
   - /api/companies/:id/retros/latest
   - /api/companies/:id/workflow
@@ -395,6 +543,14 @@ reads:
   keeps section: Deploy targets
   removed on purpose: Funding sources (BOS-1018 moved it to the Funding page)
   removed on purpose: Credentials (BOS-1018 moved it to the Secrets page)
+#/notifications/<anything> -> #/settings/<company>/notifications
+  keeps section: How you're told
+  keeps section: Set up your phone
+  keeps section: Other places to send alerts
+  keeps section: Weekly summary
+  keeps read: /api/notification-settings
+  keeps read: /api/alert-destinations
+  keeps read: /api/notifications/pushes
 #/settings/<company>/workflow -> #/settings/<company>/reviews
   keeps section: Reviews
   keeps section: Did it move the goal?

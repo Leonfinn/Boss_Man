@@ -10,7 +10,7 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agentSkills, agents, companies, decisions, skillProposals, skills, tickets } from "../src/db/schema.js";
-import { checkVerdict, hashFiles, numbered, RECONCILE_GRACE_MS, reviewBody, scriptFilesOf } from "../src/services/skill-proposals.js";
+import { checkVerdict, hashFiles, numbered, RECONCILE_GRACE_MS, reviewBody, reviewTitle, scriptFilesOf } from "../src/services/skill-proposals.js";
 import { conversationLines } from "../src/services/ticket-chat.js";
 import { SKILL_ADD, SKILL_CONDITIONS, SKILL_OVERRIDE, SKILL_REJECT } from "../src/services/decisions.js";
 
@@ -82,6 +82,16 @@ describe("script detection", () => {
     const a = hashFiles([{ path: "SKILL.md", content: b64("a") }]);
     expect(a.bundleHash).not.toBe(hashFiles([{ path: "SKILL.md", content: b64("b") }]).bundleHash);
     expect(a.fileHashes["SKILL.md"]).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe("reviewTitle", () => {
+  it("names the security review task after the skill", () => {
+    expect(reviewTitle({ name: "tidy", replacesSkillId: null })).toBe("Security review: skill tidy");
+  });
+
+  it("marks a new version of a skill already in the library", () => {
+    expect(reviewTitle({ name: "tidy", replacesSkillId: "00000000-0000-0000-0000-000000000000" })).toBe("Security review: skill tidy (new version)");
   });
 });
 
@@ -232,7 +242,7 @@ describe("review", () => {
       c.db.update(companies).set({ reviewPolicy: { ...DEFAULT_REVIEW_POLICY, high: { ...DEFAULT_REVIEW_POLICY.high, kinds: { security } } } }).where(eq(companies.id, c.company.id));
     // A cell naming the CEO names nobody here: the CEO proposes skills. The error points to Settings.
     await setSecurity("ceo");
-    await expect(withScript(c)).rejects.toThrow(/name one in Settings > Reviews/);
+    await expect(withScript(c)).rejects.toThrow(/name one in Settings → Reviews → Security review/);
     await setSecurity(c.reviewer.id);
     const p = await withScript(c);
     const [t] = await c.db.select().from(tickets).where(eq(tickets.id, p.reviewTicketId!));
@@ -690,5 +700,73 @@ describe("BOS-89 blockers", () => {
     const mcp = readFileSync(join(dir, "mcp.ts"), "utf8");
     expect([...proposals.matchAll(/skillsSvc\.(\w+)/g)].map((m) => m[1]).filter((m) => !["readGitHub", "fetchBytes", "save", "give"].includes(m!))).toEqual([]);
     expect([...mcp.matchAll(/\bskills\.(write|upload|fromLink|copyFrom|remove|save|setHolders|refresh\w*)\(/g)]).toEqual([]);
+  });
+});
+
+// BOS-2165: the list is polled every 30 s, so it never carries the files and comes 50 at a time, newest first.
+describe("proposal list paging", () => {
+  // 55 proposals, i files each; every third pair shares a created time, as rows saved in one batch do.
+  const seed = async (c: Awaited<ReturnType<typeof setup>>) => {
+    const t0 = Date.parse("2026-11-01T00:00:00Z");
+    const rows = Array.from({ length: 55 }, (_, i) => ({
+      companyId: c.company.id,
+      name: `p${i}`,
+      source: "draft" as const,
+      files: Array.from({ length: (i % 4) + 1 }, (_, k) => ({ path: `f${k}.md`, content: b64("x".repeat(1000)) })),
+      fileHashes: {},
+      bundleHash: `h${i}`,
+      why: "w",
+      hasScripts: false,
+      reviewRequired: true,
+      createdAt: new Date(t0 + Math.floor(i / 2) * 1000),
+    }));
+    // The newest is large: three files of ~400 KB each, as a real bundle near the 1 MB cap is.
+    rows[54]!.files = Array.from({ length: 3 }, (_, k) => ({ path: `big${k}.md`, content: b64("y".repeat(400_000)) }));
+    await c.db.insert(skillProposals).values(rows);
+    return rows;
+  };
+
+  it("sends no file contents, counts the files, and pages newest first with no row twice or missed", async () => {
+    const c = (ctx = await setup());
+    await seed(c);
+    const first = (await c.req("GET", `/api/companies/${c.company.id}/skill-proposals`)).json() as Array<Record<string, unknown>>;
+    expect(first).toHaveLength(50);
+    expect(first[0]).not.toHaveProperty("files");
+    expect(first[0]!.name).toBe("p54");
+    expect(first[0]!.fileCount).toBe(3);
+    for (const p of first.slice(1)) expect(p.fileCount).toBe((Number(String(p.name).slice(1)) % 4) + 1);
+    expect(JSON.stringify(first).length).toBeLessThan(100_000); // the 1.2 MB of files never travel
+    const times = first.map((p) => Date.parse(String(p.createdAt)));
+    expect([...times].sort((a, b) => b - a)).toEqual(times);
+    // Walk the whole list two at a time: the cursor is the row id, so rows sharing a created time are neither skipped nor repeated.
+    const seen: string[] = [];
+    let before: string | undefined;
+    for (let page = 0; page < 40; page++) {
+      const res = await c.req("GET", `/api/companies/${c.company.id}/skill-proposals?limit=2${before ? `&before=${before}` : ""}`);
+      const rows = res.json() as Array<{ id: string; name: string }>;
+      seen.push(...rows.map((r) => r.name));
+      if (rows.length < 2) break;
+      before = rows.at(-1)!.id;
+    }
+    expect(seen).toHaveLength(55);
+    expect(new Set(seen).size).toBe(55);
+    // Capped at 200, and a bad cursor is refused rather than ignored.
+    expect((await c.req("GET", `/api/companies/${c.company.id}/skill-proposals?limit=100000`)).json()).toHaveLength(55);
+    expect((await c.req("GET", `/api/companies/${c.company.id}/skill-proposals?before=nope`)).statusCode).toBe(400);
+    expect((await c.req("GET", `/api/companies/${c.company.id}/skill-proposals?limit=abc`)).statusCode).toBe(400);
+  });
+
+  it("gives an agent 50 with a note on how to see older ones", async () => {
+    const c = (ctx = await setup());
+    await seed(c);
+    const asCeo = await c.mcp(c.ceo.id);
+    const page = JSON.parse(txt(await asCeo.callTool({ name: "skills", arguments: { action: "proposals" } }))) as { proposals: Array<{ id: string; name: string }>; more: string };
+    expect(page.proposals).toHaveLength(50);
+    expect(page.proposals[0]!.name).toBe("p54");
+    const last = page.proposals.at(-1)!.id;
+    expect(page.more).toBe(`Showing the 50 newest. For older ones, call proposals again with before: "${last}".`);
+    const rest = JSON.parse(txt(await asCeo.callTool({ name: "skills", arguments: { action: "proposals", before: last } }))) as Array<{ name: string }>;
+    expect(rest).toHaveLength(5);
+    expect(new Set([...page.proposals, ...rest].map((p) => p.name)).size).toBe(55);
   });
 });

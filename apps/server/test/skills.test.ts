@@ -8,7 +8,7 @@ import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, notifications, runners, settings, skills } from "../src/db/schema.js";
-import { cleanPath, normalise, parseGitHub, parseSkillMd, skillName } from "../src/services/skills.js";
+import { cleanPath, normalise, parseGitHub, parseSkillMd, skillInstructions, skillMarkdown, skillName, skillNameOf } from "../src/services/skills.js";
 import { issueRunToken } from "../src/mcp.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -102,6 +102,51 @@ describe("skill files (R71)", () => {
     expect(skillName("My Great Skill!")).toBe("my-great-skill");
   });
 
+  it("names a fetched skill from its frontmatter, slugged, or its folder when there is no name", () => {
+    const skill = (folder: string, files: Record<string, string>) => ({ folder, files: Object.entries(files).map(([path, text]) => ({ path, content: b64(text) })) });
+    // The frontmatter name wins over the folder, and is slugged as a written or uploaded name is.
+    expect(skillNameOf(skill("from-folder", { "SKILL.md": "---\nname: Release Notes\ndescription: Writes them.\n---\nBody." }))).toBe("release-notes");
+    expect(skillNameOf(skill("from-folder", { "SKILL.md": '---\nname: "My Great Skill!"\n---\nBody.' }))).toBe("my-great-skill");
+    // No name in the frontmatter (no match): the folder is the name, slugged too.
+    expect(skillNameOf(skill("My Skill Folder", { "SKILL.md": "---\ndescription: No name here.\n---\nBody." }))).toBe("my-skill-folder");
+    // No frontmatter at all: still the folder.
+    expect(skillNameOf(skill("plain-skill", { "SKILL.md": "# Title\n\nNo frontmatter." }))).toBe("plain-skill");
+    // Only SKILL.md's name is read, among supporting files and a README.
+    expect(skillNameOf(skill("notes", { "README.md": "---\nname: not-this\n---", "SKILL.md": "---\nname: real\n---\nBody.", "assets/x.md": "x" }))).toBe("real");
+  });
+
+  it("builds a SKILL.md from the form: the name slugged, the description quoted, the body trimmed", () => {
+    expect(skillMarkdown({ name: "My Great Skill!", description: "  Writes   release\n notes.  ", body: "  # Steps\n\nDo it.  " })).toBe(
+      '---\nname: my-great-skill\ndescription: "Writes release notes."\n---\n\n# Steps\n\nDo it.\n',
+    );
+    // Quotes in the description are JSON-escaped, so the frontmatter stays valid YAML.
+    expect(skillMarkdown({ name: "Quotes", description: 'Says "hi".', body: "Body." })).toContain('description: "Says \\"hi\\"."');
+    // A pasted frontmatter block is dropped: the form's name and description replace it.
+    expect(skillMarkdown({ name: "web-fetch", description: "Fetch pages.", body: "---\nname: old\ndescription: old\n---\n# Rules\n\nOne page." })).toBe(
+      '---\nname: web-fetch\ndescription: "Fetch pages."\n---\n\n# Rules\n\nOne page.\n',
+    );
+    // CRLF frontmatter is found too.
+    expect(skillMarkdown({ name: "crlf", description: "CRLF.", body: "---\r\nname: old\r\n---\r\nSteps." })).toBe('---\nname: crlf\ndescription: "CRLF."\n---\n\nSteps.\n');
+    // An empty name falls back to "skill", and an empty body leaves just the frontmatter.
+    expect(skillMarkdown({ name: "", description: "Says what it does.", body: "   " })).toBe('---\nname: skill\ndescription: "Says what it does."\n---\n\n\n');
+  });
+
+  it("reads a skill's instructions: the body after the frontmatter, trimmed, or why there is none", () => {
+    const md = (text: string) => [{ path: "SKILL.md", content: b64(text) }];
+    expect(skillInstructions(md("---\nname: style\ndescription: House style.\n---\n\n# Rules\n\nUse UK spelling.\n\n"))).toEqual({ path: "SKILL.md", body: "# Rules\n\nUse UK spelling.", empty: false, unreadable: false });
+    // Headings are part of the instructions; only the frontmatter is taken off.
+    expect(skillInstructions(md("# Title\n\nSteps.")).body).toBe("# Title\n\nSteps.");
+    // No SKILL.md at all, and a SKILL.md with no body, both read as empty.
+    expect(skillInstructions([{ path: "README.md", content: b64("Hello") }])).toEqual({ path: null, body: null, empty: true, unreadable: false });
+    expect(skillInstructions(md("---\nname: empty\ndescription: Nothing yet.\n---\n\n"))).toEqual({ path: "SKILL.md", body: "", empty: true, unreadable: false });
+    // A legacy lower-case path is found; a real SKILL.md wins over it.
+    expect(skillInstructions([{ path: "skill.md", content: b64("---\ndescription: Legacy.\n---\n\nLegacy body.") }])).toEqual({ path: "skill.md", body: "Legacy body.", empty: false, unreadable: false });
+    expect(skillInstructions([{ path: "skill.md", content: b64("Old.") }, ...md("---\ndescription: New.\n---\n\nNew body.")])).toMatchObject({ path: "SKILL.md", body: "New body." });
+    // A NUL byte means the file is not text: the page flags it rather than showing an empty body.
+    const binary = Buffer.concat([Buffer.from("---\ndescription: Binary.\n---\n\n"), Buffer.from([0, 1])]);
+    expect(skillInstructions([{ path: "SKILL.md", content: binary.toString("base64") }])).toEqual({ path: "SKILL.md", body: null, empty: true, unreadable: true });
+  });
+
   it("parses GitHub links and refuses paths outside the folder", () => {
     expect(parseGitHub("https://github.com/acme/kit")).toEqual({ owner: "acme", repo: "kit", ref: null, path: "" });
     expect(parseGitHub("https://github.com/acme/kit/tree/main/skills/triage")).toEqual({ owner: "acme", repo: "kit", ref: "main", path: "skills/triage" });
@@ -162,6 +207,34 @@ describe("skills library (R71)", () => {
     const start = c.starts().find((s) => s.agentId === c.worker.id)!;
     expect(start.skills).toEqual([{ name: "house-style", files: [{ path: "SKILL.md", content: expect.any(String) }] }]);
     expect(Buffer.from(start.skills![0]!.files[0]!.content, "base64").toString()).toContain("description: \"How we write: short sentences, UK spelling.\"");
+  });
+
+  it("sends skills to an OpenCode agent's run, and says plainly when a Codex agent's can't load them (BOS-2264)", async () => {
+    const c = (ctx = await setup());
+    const base = `/api/companies/${c.company.id}/skills`;
+    const [s] = (await c.req("POST", base, { from: "written", name: "house-style", description: "UK spelling.", body: "Use UK spelling." })).json();
+    await c.req("PUT", `${base}/${s.id}/agents`, { agentIds: [c.worker.id] });
+    // OpenCode (the Synthetic infinite-mode harness) gets the same skill files Claude does.
+    await c.db.update(agents).set({ agentKind: "opencode" }).where(eq(agents.id, c.worker.id));
+    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "On OpenCode", assigneeAgentId: c.worker.id });
+    await c.scheduler.tick();
+    const oc = c.starts().filter((x) => x.agentId === c.worker.id).at(-1)!;
+    expect(oc.agentKind).toBe("opencode");
+    expect(oc.skills?.map((k) => k.name)).toEqual(["house-style"]);
+    expect(oc.prompt).not.toContain("NOT loaded");
+    c.emit({ type: "run.ended", runId: oc.runId, stopReason: "end_turn", error: null });
+    // Codex can't: no skills are sent, the run is told so, and the CEO's give carries a warning.
+    await c.db.update(agents).set({ agentKind: "codex" }).where(eq(agents.id, c.worker.id));
+    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "On Codex", assigneeAgentId: c.worker.id });
+    await c.scheduler.tick();
+    const cx = c.starts().filter((x) => x.agentId === c.worker.id).at(-1)!;
+    expect(cx.agentKind).toBe("codex");
+    expect(cx.skills).toBeUndefined();
+    expect(cx.prompt).toContain("can't load skills");
+    const asCeo = await c.mcp(cx.runId, c.ceo.id);
+    await asCeo.callTool({ name: "skills", arguments: { action: "take", skill: "house-style", agent: "Engineer" } });
+    expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "house-style", agent: "Engineer" } }))).toContain("Warning: Engineer runs on Codex, which can't load skills");
+    await asCeo.close();
   });
 
   it("holds back a skill whose runner add-on isn't working, and tells the owner once (docs/12)", async () => {
@@ -291,7 +364,9 @@ describe("skills library (R71)", () => {
     await asWorker.close();
     const asCeo = await c.mcp(runId, c.ceo.id);
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "engineer" } }))).toBe("Engineer has the triage skill from their next run.");
-    expect(JSON.parse(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "list" } })))).toEqual([{ name: "triage", description: "Sorts bug reports.", agents: ["Engineer"] }]);
+    // The library also carries Boss Man's built-in skills (BOS-2631); this checks the one added here.
+    const listed = JSON.parse(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "list" } }))) as Array<{ name: string }>;
+    expect(listed.filter((s) => s.name === "triage")).toEqual([{ name: "triage", description: "Sorts bug reports.", agents: ["Engineer"] }]);
     expect(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "nope", agent: "Engineer" } })).toMatchObject({ isError: true });
     await asCeo.callTool({ name: "skills", arguments: { action: "take", skill: "triage", agent: "Engineer" } });
     await asCeo.close();
@@ -317,8 +392,13 @@ describe("skills library (R71)", () => {
     expect(textOf(await propose(c.ceo.id, plan))).toBe("A team plan for this is already waiting for the owner.");
     const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "team_plan");
     expect(d).toMatchObject({ tier: "owner", options: ["Hire the ticked ones", "Not now"] });
-    expect(d!.question).toContain("Team plan for Site: the CEO proposes 2 hires.");
-    expect(d!.question).toContain("1. Quinn (qa) Harness: Claude Code · Provider: Anthropic · Model: claude-opus-4-5 · Paid from: Claude Max: Checks each release in a browser. Skills: triage.");
+    expect(d!.question).toContain("Hire 2 agents for Site?");
+    // (BOS-2824) Each hire is one plain row; the model setup is not repeated in the question, and one line says the cost.
+    expect(d!.question).toContain("On your Claude Max: no extra cost");
+    expect(d!.question).toContain("Quinn: qa\nChecks each release in a browser.\nGets from the start: triage.");
+    expect(d!.question).not.toContain("Harness: Claude Code · Provider: Anthropic");
+    expect((d!.context as { costLine?: string }).costLine).toBe("On your Claude Max: no extra cost");
+    expect((d!.context as { hires: Array<{ fundingSourceKind?: string }> }).hires.map((h) => h.fundingSourceKind)).toEqual(["subscription", "subscription"]);
     // A pick outside the plan is refused and the decision stays open; then the owner ticks only Quinn.
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire the ticked ones", picks: [5] })).statusCode).toBe(422);
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire the ticked ones", picks: [0] })).statusCode).toBe(200);
@@ -327,6 +407,9 @@ describe("skills library (R71)", () => {
     const names = (await c.db.select().from(agents)).map((a) => a.name);
     expect(names).toContain("Quinn");
     expect(names).not.toContain("Rae");
+    // (BOS-2824) The CEO hears who was hired and, when one fails, who was not and why, on its next run's notes.
+    const told = (await c.db.select().from(notifications)).map((n) => `${n.title}\n${n.body ?? ""}`).join("\n");
+    expect(told).toContain("Hired from the team plan: Quinn");
   });
 
   it("tells the CEO, on its next run only, about projects, objectives and milestones the owner added (docs/13)", async () => {
@@ -357,7 +440,7 @@ describe("skills library (R71)", () => {
     );
     const whole = await c.req("POST", base, { from: "link", url: "https://github.com/acme/multi" });
     expect(whole.json()).toEqual([expect.objectContaining({ name: "polish" })]);
-    const [skill] = (await c.req("GET", base)).json();
+    const skill = (await c.req("GET", base)).json().find((s: { name: string }) => s.name === "polish");
     const files = (await c.req("GET", `${base}/${skill.id}`)).json().files;
     expect(files.map((f: { path: string; text: string }) => [f.path, f.text])).toEqual([
       ["SKILL.md", multi[".claude/skills/polish/SKILL.md"]],
@@ -378,7 +461,8 @@ describe("skills library (R71)", () => {
     const base = `/api/companies/${c.company.id}/skills`;
     const packs = `/api/companies/${c.company.id}/skill-packs`;
     await c.req("POST", base, { from: "link", url: "https://github.com/acme/kit/tree/main/skills" });
-    expect((await c.req("GET", base)).json().map((s: { name: string; pack: string }) => [s.name, s.pack])).toEqual([
+    // The library also carries Boss Man's built-in skills (BOS-2631); these checks are the acme/kit pack alone.
+    expect((await c.req("GET", base)).json().filter((s: { pack: string }) => s.pack === "acme/kit").map((s: { name: string; pack: string }) => [s.name, s.pack])).toEqual([
       ["release-notes", "acme/kit"],
       ["triage", "acme/kit"],
     ]);
@@ -386,7 +470,7 @@ describe("skills library (R71)", () => {
 
     // Given to an agent in one go.
     expect((await c.req("PUT", `${packs}/agents`, { pack: "acme/kit", agentIds: [c.worker.id] })).statusCode).toBe(200);
-    expect((await c.req("GET", base)).json().every((s: { agents: Array<{ id: string }> }) => s.agents.length === 1 && s.agents[0]!.id === c.worker.id)).toBe(true);
+    expect((await c.req("GET", base)).json().filter((s: { pack: string }) => s.pack === "acme/kit").every((s: { agents: Array<{ id: string }> }) => s.agents.length === 1 && s.agents[0]!.id === c.worker.id)).toBe(true);
 
     // Updated in one go: a changed skill and a new one.
     const before = commit;
@@ -396,12 +480,13 @@ describe("skills library (R71)", () => {
     await nameSecurityReviewer(c.db, c.worker.id);
     // The changed skill becomes a proposal; nothing in the library moves.
     expect((await c.req("POST", `${packs}/refresh`, { pack: "acme/kit" })).json()).toEqual({ proposed: ["triage"], unchanged: 1, problems: [] });
-    expect((await c.req("GET", base)).json().map((s: { name: string; sourceRef: string }) => [s.name, s.sourceRef])).toEqual([["release-notes", before], ["triage", before]]);
+    expect((await c.req("GET", base)).json().filter((s: { pack: string }) => s.pack === "acme/kit").map((s: { name: string; sourceRef: string }) => [s.name, s.sourceRef])).toEqual([["release-notes", before], ["triage", before]]);
     commit = before;
     delete files["skills/deploy/SKILL.md"];
 
     expect((await c.req("DELETE", `${packs}?pack=${encodeURIComponent("acme/kit")}`)).statusCode).toBe(204);
-    expect((await c.req("GET", base)).json()).toEqual([]);
+    // Only the pack left; the built-in skills (BOS-2631) stay in the library.
+    expect((await c.req("GET", base)).json().filter((s: { pack: string }) => s.pack === "acme/kit")).toEqual([]);
   });
 
   it("lets the CEO give a whole pack by its name", async () => {
@@ -413,7 +498,7 @@ describe("skills library (R71)", () => {
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "acme/kit", agent: "Engineer" } }))).toBe("Engineer has the acme/kit skill from their next run.");
     await asCeo.close();
     const all = (await c.req("GET", `/api/companies/${c.company.id}/skills`)).json();
-    expect(all.map((s: { name: string; agents: unknown[] }) => [s.name, s.agents.length])).toEqual([["release-notes", 1], ["triage", 1]]);
+    expect(all.filter((s: { pack: string }) => s.pack === "acme/kit").map((s: { name: string; agents: unknown[] }) => [s.name, s.agents.length])).toEqual([["release-notes", 1], ["triage", 1]]);
   });
 
   it("finds skills in other companies and copies one in, files and add-ons but not holders", async () => {

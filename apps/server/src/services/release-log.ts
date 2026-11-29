@@ -9,7 +9,8 @@ import { agents, decisions, projects, settings, ticketMessages, tickets, wakes }
 import { OWNER_SETUP_FIX_PREFIX, raiseOwnerSetup, withdrawOwnerSetup } from "./decisions.js";
 import type { OwnerSetupFacts } from "./owner-setup-check.js";
 import type { NotifyInput } from "./notifications.js";
-import { isRunnerOnlyStep, mergeCommitOrder, splitSteps, stepKey } from "./runner-image.js";
+import { allMergeOrder, serverIsGoLive } from "./go-live-wait.js";
+import { isRunnerOnlyStep, splitSteps, stepKey } from "./runner-image.js";
 import { moveTicket } from "./ticket-moves.js";
 
 /** The Release Manager's wake reason. */
@@ -19,10 +20,11 @@ const LOG_TITLE_PREFIX = "Release log: record ";
 const RELEASES_PROJECT = "Releases";
 
 /** How a new live commit went live, in plain words, for the wake note. */
-export type ReleaseHow = "deployed" | "deployed-bluegreen" | "switched-back" | "rolled-back" | "restarted";
+export type ReleaseHow = "deployed" | "deployed-bluegreen" | "switched-back" | "rolled-back" | "restarted" | "hand-applied";
 
 const HOW_WORDS: Record<ReleaseHow, string> = {
   deployed: "the host deployer",
+  "hand-applied": "a hand-apply (the owner applied it from a hand card)",
   "deployed-bluegreen": "a blue/green switch",
   "switched-back": "a blue/green switch-back",
   "rolled-back": "a rollback",
@@ -42,13 +44,18 @@ function setupStepsOf(steps: string[]) {
 }
 
 /** A live ticket and the owner steps it still needs after the runner-update-only ones are taken out (BOS-741). */
-type SetupTicket = { id: string; title: string; steps: Map<string, string>; decisionId: string | null; mergeCommit: string; /** The CEO's lintOverride for these steps (DR-052). */ override: string | null };
+type SetupTicket = { id: string; title: string; steps: Map<string, string>; decisionId: string | null; mergeCommit: string; /** The CEO's lintOverride for these steps (DR-052). */ override: string | null; /** BOS-1650: the card's opening lines; null on a ticket written before they existed. */ why: string | null; ifSkipped: string | null };
 
 const short = (sha: string) => sha.slice(0, 8);
 const isSha = (sha: unknown): sha is string => typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha);
 
-/** What each company's last pass recorded: the commit before `pending` and the one being reconciled. */
-type Seen = { old?: string; new?: string; ticketId?: string | null };
+/**
+ * What each company's last pass recorded: the commit before `pending` and the one being reconciled. `contains`
+ * (BOS-1640): earlier live commits `new` is known to contain, newest first (see go-live-wait.ts liveServerRecord).
+ */
+type Seen = { old?: string; new?: string; ticketId?: string | null; contains?: string[] };
+/** Enough to step over a few unrecorded merges in a row; the list never grows past it. */
+const CONTAINS_MAX = 5;
 
 /**
  * How each deployer result names what went live. A switch-back and a rollback both end on the older
@@ -58,6 +65,16 @@ const TO_LIVE: Record<string, ReleaseHow> = {
   deployed: "deployed",
   rolled_back: "rolled-back",
 };
+
+/** The company's live Release Manager: the template it was hired from, else its title, else its name. */
+export async function findReleaseManager(db: Db, companyId: string) {
+  const team = await db
+    .select({ id: agents.id, name: agents.name, title: agents.title, template: agents.template })
+    .from(agents)
+    .where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)))
+    .orderBy(asc(agents.createdAt));
+  return team.find((a) => a.template === "release-manager") ?? team.find((a) => a.title === "Release Manager") ?? team.find((a) => /^release manager$/i.test(a.name.split(" - ")[0]!.trim())) ?? null;
+}
 
 export const releaseLogService = (
   db: Db,
@@ -82,15 +99,7 @@ export const releaseLogService = (
   // shortcut: one pass at a time, so two observations of the same change can't both open a ticket.
   let busy = false;
 
-  /** The company's live Release Manager: the template it was hired from, else its title, else its name. */
-  async function releaseManagerOf(companyId: string) {
-    const team = await db
-      .select({ id: agents.id, name: agents.name, title: agents.title, template: agents.template })
-      .from(agents)
-      .where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)))
-      .orderBy(asc(agents.createdAt));
-    return team.find((a) => a.template === "release-manager") ?? team.find((a) => a.title === "Release Manager") ?? team.find((a) => /^release manager$/i.test(a.name.split(" - ")[0]!.trim())) ?? null;
-  }
+  const releaseManagerOf = (companyId: string) => findReleaseManager(db, companyId);
 
   /** Where the ticket goes: a project called Releases, else the company's newest open project. */
   async function releasesProjectId(companyId: string) {
@@ -116,24 +125,37 @@ export const releaseLogService = (
    * that is a change. No ticket and no wake here: `releaseManagerWakes` does both, on the leader.
    * The first observation only records, so installing this never wakes anyone for the commit already live.
    */
-  async function noteLiveCommit(companyId: string, commit: string) {
+  async function noteLiveCommit(companyId: string, commit: string, from?: string) {
     const next = commit.toLowerCase();
     if (!isSha(next)) return { changed: false };
+    const base = isSha(from) && from.toLowerCase() !== next ? from.toLowerCase() : null;
     const seen = await seenOf(companyId);
-    if (seen.new === next) return { changed: false };
+    // BOS-1640: what `next` is known to contain: the commit it was deployed over and, when that is the one recorded
+    // live, what that one contained. Lets go-live place a live commit the merge gate never recorded.
+    const contains = (prior: string[]) => (base ? [...new Set([base, ...prior])].slice(0, CONTAINS_MAX) : prior);
+    if (seen.new === next) {
+      // The host's report can come a tick after the build's own commit was recorded: add what it says to the record.
+      if (base && !seen.contains?.includes(base)) await saveSeen(companyId, { ...seen, contains: contains(seen.contains ?? []) });
+      return { changed: false };
+    }
     // Another pass reconciled this commit already (seen.old === next): the record is ahead of what
     // this process was built from, so it never rewinds.
     if (seen.new && seen.old === next) return { changed: false };
+    const known = contains(base && base === seen.new ? (seen.contains ?? []) : []);
     if (!seen.new) {
-      await saveSeen(companyId, { old: next, new: next });
+      await saveSeen(companyId, { old: next, new: next, ...(known.length ? { contains: known } : {}) });
       return { changed: false };
     }
-    await saveSeen(companyId, { old: seen.new, new: next });
+    await saveSeen(companyId, { old: seen.new, new: next, ...(known.length ? { contains: known } : {}) });
     return { changed: true };
   }
 
   /** Opens the ticket for this company and change, reusing an open one, and queues the wake on it. */
   async function wakeOne(companyId: string, from: string, to: string, how: ReleaseHow, ticketId?: string | null) {
+    // BOS-1477: this change is a Boss Man server update. Only the company that update deploys (the home
+    // company) has a release to record; every other company ships from its own repository, with or without a
+    // deploy target, and a server update says nothing about its site (HolidayHours HOL-625/629/631).
+    if (!(await serverIsGoLive(db, companyId))) return false;
     const rm = await releaseManagerOf(companyId);
     if (!rm) return false;
     const title = `${LOG_TITLE_PREFIX}${short(to)}`;
@@ -159,14 +181,18 @@ export const releaseLogService = (
       }
       const have = new Set((primary.body ?? "").split("\n"));
       const add = [...lines, `New commit: ${to}`].filter((l, i, all) => !have.has(l) && all.indexOf(l) === i);
+      // BOS-2673: the folded ticket is named for the newest live commit, so the Release Manager doesn't start from
+      // the first commit it collected. The "Release log: record " prefix stays, as that is how folded tickets are found.
+      const retitle = primary.title !== title;
+      if (retitle) await db.update(tickets).set({ title, version: sql`${tickets.version} + 1` }).where(eq(tickets.id, primary.id));
       if (add.length) {
         await db.update(tickets).set({ body: `${primary.body ?? ""}\n${add.join("\n")}`.trim(), version: sql`${tickets.version} + 1` }).where(eq(tickets.id, primary.id));
-        await db.insert(ticketMessages).values({ companyId, ticketId: primary.id, author: "system", text: `The live commit changed from ${short(from)} to ${short(to)}: it went live by ${HOW_WORDS[how]}. Record ${short(to)} too.` });
+        await db.insert(ticketMessages).values({ companyId, ticketId: primary.id, author: "system", text: `The live commit changed from ${short(from)} to ${short(to)}: it went live by ${HOW_WORDS[how]}. Record ${short(to)} too, and republish the website from it so this release's "What's new" entry is live.` });
       }
     }
     // A wake already waiting for this ticket is the one that will run: don't stack a second.
     // Creating the ticket queues its own "assigned" wake, which is reused rather than doubled.
-    const note = `The live commit changed from ${short(from)} to ${short(to)}: it went live by ${HOW_WORDS[how]}. Record it in the Releases/Release log, then finish this ticket.`;
+    const note = `The live commit changed from ${short(from)} to ${short(to)}: it went live by ${HOW_WORDS[how]}. Record it in the Releases/Release log, republish the website from ${short(to)} so this release's "What's new" entry is live, then finish this ticket.`;
     if (!ticket) {
       const projectId = await releasesProjectId(companyId);
       if (!projectId) return false;
@@ -174,6 +200,8 @@ export const releaseLogService = (
         `The live commit changed from ${short(from)} to ${short(to)}, and it went live by ${HOW_WORDS[how]}.`,
         "",
         `Update the Releases/Release log for ${short(to)}: add the entry, say what shipped since ${short(from)}, and say whether the owner has to do anything.`,
+        "",
+        `Then republish the website from ${short(to)} so this release's "What's new" entry is on the live page, and say in the log entry whether it was republished.`,
         "",
         `Old commit: ${from}`,
         `New commit: ${to}`,
@@ -187,6 +215,8 @@ export const releaseLogService = (
       .where(and(eq(wakes.ticketId, ticket.id), eq(wakes.agentId, rm.id), inArray(wakes.status, ["queued", "deferred"])));
     const already = waitingAll.find((w) => w.reason === RELEASE_REASON);
     if (already) {
+      // BOS-2673: the waiting wake leads with the newest change, not the one it was queued for.
+      await db.update(wakes).set({ note }).where(eq(wakes.id, already.id));
       // A release wake is already waiting: the "assigned" one it was created with is redundant.
       for (const w of waitingAll) if (w.reason === "assigned") await db.delete(wakes).where(eq(wakes.id, w.id));
       return false;
@@ -242,14 +272,15 @@ export const releaseLogService = (
       // Not live any more: a step-back to before its merge (the live commit is an earlier merge, or not a
       // merge at all, so a rollback went back past it). A ticket whose own merge commit Boss Man can't
       // place is left alone rather than guessed at.
-      if (at >= 0 && (steppedBack || (liveAt >= 0 && at > liveAt))) {
+      if (at < 0) continue; // left alone: no card, no withdrawal (DR-061 Q5; it used to fall through and get a card)
+      if (steppedBack || (liveAt >= 0 && at > liveAt)) {
         if (t.ownerSetupDecisionId) withdrawing.add(t.ownerSetupDecisionId);
         continue;
       }
       // A ticket whose every step is the runner update comes through with no steps: it is named on the
       // runner-update card instead of getting one of its own (BOS-741).
       const steps = setupStepsOf(t.steps);
-      live.push({ id: t.id, title: t.title, steps, decisionId: t.ownerSetupDecisionId, mergeCommit: t.mergeCommit, override: t.override });
+      live.push({ id: t.id, title: t.title, steps, decisionId: t.ownerSetupDecisionId, mergeCommit: t.mergeCommit, override: t.override, why: t.why, ifSkipped: t.ifSkipped });
     }
     // Take back each affected card once, clearing every ticket that pointed at it (BOS-741). A ticket
     // still live here that shared a withdrawn card now has no card, so the grouping below raises one for
@@ -271,7 +302,7 @@ export const releaseLogService = (
       // steps are the card's (a bigger card shared with other tickets carries steps it never saw).
       const same = (t: SetupTicket) => t.steps.size === group.steps.length && group.steps.every((s) => t.steps.has(stepKey(s)));
       const override = group.tickets.find((t) => t.override && same(t))?.override ?? null;
-      const card = await raiseOwnerSetup(db, { companyId, tickets: group.tickets.map((t) => ({ ticketId: t.id, title: t.title })), steps: group.steps, commit: to, facts, override });
+      const card = await raiseOwnerSetup(db, { companyId, tickets: group.tickets.map((t) => ({ ticketId: t.id, title: t.title, why: t.why, ifSkipped: t.ifSkipped })), steps: group.steps, commit: to, facts, override });
       if (!card) continue;
       raised++;
       const ids = group.tickets.filter((t) => t.decisionId !== card.id).map((t) => t.id);
@@ -290,13 +321,18 @@ export const releaseLogService = (
    */
   function setupGroups(live: SetupTicket[]) {
     const withSteps = live.filter((t) => t.steps.size);
-    const signature = (t: SetupTicket) => [...t.steps.keys()].sort().join("\n");
+    // BOS-1953: a fenced command block is one step with newlines inside, so keys are joined on a NUL, and the card
+    // shows each step as it was written, not as its whitespace-squeezed key.
+    const SEP = "\u0000";
+    const written = new Map<string, string>();
+    for (const t of withSteps) for (const [k, v] of t.steps) if (!written.has(k)) written.set(k, v);
+    const signature = (t: SetupTicket) => [...t.steps.keys()].sort().join(SEP);
     const bySignature = new Map<string, SetupTicket[]>();
     for (const t of withSteps) bySignature.set(signature(t), [...(bySignature.get(signature(t)) ?? []), t]);
     // Biggest step sets first, so a ticket is left to a card that covers all of its steps when one is there.
     const cards: { steps: Set<string>; tickets: SetupTicket[] }[] = [];
-    for (const sig of [...bySignature.keys()].sort((a, b) => b.split("\n").length - a.split("\n").length || a.localeCompare(b))) {
-      const steps = new Set(sig.split("\n"));
+    for (const sig of [...bySignature.keys()].sort((a, b) => b.split(SEP).length - a.split(SEP).length || a.localeCompare(b))) {
+      const steps = new Set(sig.split(SEP));
       const covering = cards.find((c) => c.steps.size > steps.size && [...steps].every((s) => c.steps.has(s)));
       if (covering) covering.tickets.push(...bySignature.get(sig)!);
       else cards.push({ steps, tickets: [...bySignature.get(sig)!] });
@@ -306,7 +342,7 @@ export const releaseLogService = (
     // read an empty group and throw, aborting the whole pass so new tickets raised nothing).
     return cards.flatMap((c) => {
       const fresh = c.tickets.filter((t) => !t.decisionId);
-      return fresh.length ? [{ tickets: fresh, steps: [...c.steps.values()] }] : [];
+      return fresh.length ? [{ tickets: fresh, steps: [...c.steps].map((k) => written.get(k) ?? k) }] : [];
     });
   }
 
@@ -316,7 +352,7 @@ export const releaseLogService = (
    * order of merge times. It includes tickets whose setup card is already raised, so a switch-back can
    * still place them.
    */
-  const mergeOrder = (companyId: string) => mergeCommitOrder(db, companyId);
+  const mergeOrder = (companyId: string) => allMergeOrder(db, companyId);
 
   /** Whether the CEO has an open card to fix a live ticket's setup steps (DR-052). */
   async function hasOpenSetupFix(companyId: string) {
@@ -331,18 +367,18 @@ export const releaseLogService = (
   /** Done tickets in this company that carry setup steps and a merge commit, with their card if raised. */
   async function ticketsWithSetup(companyId: string) {
     const rows = await db
-      .select({ id: tickets.id, title: tickets.title, ownerSetup: tickets.ownerSetup, ownerSetupOverride: tickets.ownerSetupOverride, mergeCommit: tickets.mergeCommit, ownerSetupDecisionId: tickets.ownerSetupDecisionId })
+      .select({ id: tickets.id, title: tickets.title, ownerSetup: tickets.ownerSetup, ownerSetupOverride: tickets.ownerSetupOverride, why: tickets.ownerSetupWhy, ifSkipped: tickets.ownerSetupIfSkipped, mergeCommit: tickets.mergeCommit, ownerSetupDecisionId: tickets.ownerSetupDecisionId })
       .from(tickets)
       .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "done")));
     return rows
       .filter((t) => !!t.mergeCommit && !!t.ownerSetup?.trim())
-      .map((t) => ({ id: t.id, title: t.title, mergeCommit: t.mergeCommit!, ownerSetupDecisionId: t.ownerSetupDecisionId, steps: splitSteps(t.ownerSetup!), override: t.ownerSetupOverride }));
+      .map((t) => ({ id: t.id, title: t.title, mergeCommit: t.mergeCommit!, ownerSetupDecisionId: t.ownerSetupDecisionId, steps: splitSteps(t.ownerSetup!), override: t.ownerSetupOverride, why: t.why, ifSkipped: t.ifSkipped }));
   }
 
   return {
     /** Records the live commit it is given (see noteLiveCommit). Nothing else happens until the leader's pass. */
-    async note(companyId: string, commit: string) {
-      return noteLiveCommit(companyId, commit);
+    async note(companyId: string, commit: string, from?: string) {
+      return noteLiveCommit(companyId, commit, from);
     },
 
     /**
@@ -368,7 +404,7 @@ export const releaseLogService = (
           }
           if (!isSha(seen.old) || !isSha(seen.new) || seen.old === seen.new) continue;
           // The record moves on whatever happens below, so a retry (or the next pass) can't double the ticket.
-          await saveSeen(companyId, { old: seen.new, new: seen.new });
+          await saveSeen(companyId, { old: seen.new, new: seen.new, ...(seen.contains?.length ? { contains: seen.contains } : {}) });
           // The owner's setup cards (DR-011) go on the same change, and don't need a Release Manager.
           try {
             await ownerSetupPass(companyId, seen.new, how);

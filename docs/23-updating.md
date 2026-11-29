@@ -32,29 +32,25 @@ You need:
 
 Every way of updating the server takes a database backup first. Database changes apply by themselves during the update. Each one is written so the previous code still runs against the new schema, which is why a code rollback works. The rules are in [docs/10-migrations.md](10-migrations.md).
 
-- Single server, by hand: run `scripts/deploy.sh`. It backs up, pulls, rebuilds, restarts and waits for the server to report healthy. Add `--dry-run` to see the steps first. Success is the line `The server is healthy.` The full description is in [docs/00, step 14](00-first-time-install.md#14-updating-later) and [docs/06, step 9](06-install-truenas.md#9-updates-and-checks).
-- With the host deployer: approve the "Deploy <commit>?" card on Decisions, or use Settings → Server and runner → Updates → Deploy latest. Setting it up is in [docs/06, 9a](06-install-truenas.md#9a-install-the-host-deployer-optional).
+- With the host deployer: approve the "Deploy <commit>?" card on Decisions. Settings → Server and runner → Updates shows the same offer under **Review and deploy**, or **Check for updates now** when there is none yet. Setting it up is in [docs/30-in-app-updates.md](30-in-app-updates.md). To reach that page in one click, open it and press **Add to shortcuts** beside its title: it then shows in the Shortcuts section at the top of the menu.
+- Single server, by hand: run `scripts/deploy.sh` from the checkout. It backs up, pulls, rebuilds, restarts, waits for the server to report healthy, and offers to update the runners if their code changed. Success is the line `The server is healthy.` Useful options:
+  - `--dry-run` shows the steps without running anything.
+  - `--force` rebuilds even when there is nothing new.
+  - `--runner` or `--no-runner` forces or skips the runner update. `--yes` skips its question.
+  - `--rollback` puts the previous commit back and rebuilds. It never touches the database.
 - Blue/green: `scripts/deploy.sh` refuses to run. The host deployer swaps the colours for you. See [docs/06, 9d](06-install-truenas.md#9d-switch-to-bluegreen-optional).
 
 The host deployer refuses changes to files that control how Boss Man runs or deploys: `deploy/`, the compose files, the deploy scripts and any `Dockerfile`. If an update contains one, apply it by hand. On a single server, run `scripts/deploy.sh`. On blue/green, follow "What the deployer will not do for you" in [docs/06, 9d](06-install-truenas.md#9d-switch-to-bluegreen-optional).
 
 If the health check fails, the script changes nothing by itself and prints the commands to roll back. `scripts/deploy.sh --rollback` puts the previous commit back. It never touches the database.
 
-## 3. Copy the deployer script if it changed
+## 3. The deployer script copies itself
 
 Skip this step if you do not use the host deployer.
 
-The host deployer runs from its own copy of `scripts/host-deployer.sh`, so an update to the checkout does not change it. This script changes often. Set `D` to your deployer folder, then compare the two copies:
+The host deployer runs from its own copy of `scripts/host-deployer.sh`. By default (`ROOT_SCRIPTS=approve` in the deployer's `host.conf`, docs/09) a change to that script, or to another script root runs, goes in with the ordinary Deploy card, which names the files and says they run as administrator. The deployer then swaps in the copy from the deployed commit with `scripts/install-deployer.sh`: it keeps the old one as `host-deployer.sh.prev`, and the run wrapper `deployer-run.sh` puts it back if the new one fails twice. With `ROOT_SCRIPTS=hand` the panel refuses such a change and you apply it by hand with `scripts/deploy.sh` as the card says. You do not need to copy anything either way.
 
-```sh
-cmp scripts/host-deployer.sh $D/host-deployer.sh
-```
-
-If `cmp` prints nothing, the copies are the same. If it prints a difference, read the new script, then copy it:
-
-```sh
-cp scripts/host-deployer.sh $D/host-deployer.sh && chown root:root $D/host-deployer.sh && chmod 750 $D/host-deployer.sh
-```
+If the deploy output says "the deployer copy was not refreshed", or this is the first update that brings this feature in, the host's copy stays behind. Boss Man then puts a card on Decisions with the copy command for your folders, a check and an undo, and Settings → Server and runner → This server says "Deployer script: behind". Read the new script, then run the card's commands. The card closes by itself once the host runs the new copy.
 
 Do not link to the checkout instead of copying. A link would let a merged change alter what root runs.
 
@@ -68,13 +64,32 @@ To update the runners yourself, use Settings → Server and runner → Updates �
 scripts/update-runner.sh
 ```
 
-With the launcher, Boss Man drains first: nothing new starts and runs in progress finish. Each runner is then swapped when its company is idle. A banner shows on every page until every runner is on the new image, and then you get a notification. To undo, run `scripts/update-runner.sh --rollback`. The details are in [docs/06, step 9](06-install-truenas.md#9-updates-and-checks) and [docs/09](09-self-deploy.md).
+With the launcher, Boss Man drains first: nothing new starts and runs in progress finish. Each runner is then swapped when its company is idle. A banner shows on every page until every runner is on the new image, and then you get a notification. If runs or checks are still going after 30 minutes (`BOSSMAN_DRAIN_MINUTES` in `.env`), you get one card. It lists each run and check still going, with each check's usual length, and when the swap is expected. Its options:
+
+- **Swap as soon as these finish** (recommended): new work stays held and the runners swap by themselves when the work ends. Nothing more to press.
+- **Stop these and carry on** (shown while runs are going): stops the listed runs. Anything they have not saved is lost; their tickets wake again after the update.
+- **Stop the checks and update now** (shown while checks are going): ends the checks on the runner. They start again from the beginning after the update. Runs still going are waited for.
+- **Wait 10 more minutes**: the card comes back if work is still going.
+- **Cancel the runner update**: the work going carries on.
+
+If nobody answers, the hold lifts by itself 90 minutes after the update began: new runs and checks start again, and you get a notification. The update still goes ahead by itself once a company has nothing going. Follow it in the status box at the top of Settings → Server and runner → Updates, which also has **Cancel the runner update**.
+
+Without the host deployer, the script cannot ask Boss Man to drain, and says so. Start the swap yourself with **Update runners (finish runs first)** on the same Updates page.
+
+- Undo a runner update: `scripts/update-runner.sh --rollback`.
+- Emergency, restart every runner now and cut off runs in progress: `scripts/update-runner.sh --now`.
+
+How the drain works is in [docs/09](09-self-deploy.md).
 
 A runner update takes no backup. Runners hold no database.
+
+**Check workers** on other hosts are not swapped by this update. A worker built from an older commit than the runner takes no checks (the Checks panel says "update this machine"), so update each one after the runners: see [docs/34](34-check-workers.md#update-a-worker). The "Runners updated" notification lists the workers and the steps.
 
 ## Backups
 
 A server update always takes a backup first. `scripts/deploy.sh`, the host deployer and `scripts/rebuild-live.sh` each write one to the install folder, the folder above the checkout. The file is named `bossman-YYYY-MM-DD-HHMM.sql.gz`. `scripts/deploy.sh` keeps the newest 14. `BOSSMAN_BACKUP_DIR` and `BOSSMAN_BACKUP_KEEP` change the folder and the number.
+
+Between updates the `backup` service in the Compose stack makes one more backup a day, named `daily-YYYY-MM-DD-HHMM.sql.gz`, and keeps the newest 14 of those. It needs no setup: an update starts it if your install does not have it yet. Its files are in a `daily` folder inside the backup folder, readable by you as the folder's owner; to restore one, give its path, for example `../daily/daily-YYYY-MM-DD-HHMM.sql.gz`. The update's own backups and the daily ones are kept apart; neither is ever deleted by the other. See [docs/29-tune-and-troubleshoot.md](29-tune-and-troubleshoot.md#backups-where-they-are-saved).
 
 Keep a copy of `secrets/master.key` on another machine. Boss Man encrypts stored secrets with this key, so a backup is no use without it.
 
@@ -94,7 +109,56 @@ The script refuses to start unless the database volume has at least twice the li
 
 If the code is the problem, roll back the code with `scripts/deploy.sh --rollback`. Your data stays as it is.
 
-Restore the database only if an update has damaged the data itself. A restore replaces the live data and loses everything written since the backup. Follow "Restore the live database from a backup (last resort)" in [docs/06, step 9](06-install-truenas.md#9-updates-and-checks).
+### Restore the live database from a backup (last resort)
+
+Restore the database only if an update has damaged the data itself. If the code is the problem, use `scripts/deploy.sh --rollback` (or `host-deployer.sh --rollback` on blue/green) instead: they never touch the data. A restore **replaces the live data** and loses everything written after the backup was taken. Do it at a quiet time, and ask for help if anything below does not look as described. Run every command as root from the checkout. The backups are in the folder above it.
+
+1. Pick the backup and rehearse it on the throwaway database first (the live database is not written to). It must end with a line starting `OK:`. If it does not, stop and choose another file:
+```sh
+ls -lt ../bossman-*.sql.gz | head -5
+```
+```sh
+scripts/restore-test.sh ../bossman-YYYY-MM-DD-HHMM.sql.gz
+```
+2. Note the data you will lose: the "live minus restored" column of that output, and the age on its `Backup:` line.
+3. Stop the app so nothing writes. With a single server:
+```sh
+docker compose stop server
+```
+   With blue/green ([docs/06, 9d](06-install-truenas.md#9d-switch-to-bluegreen-optional)), stop both colours:
+```sh
+docker compose stop server-blue server-green
+```
+4. Keep a copy of the current, damaged data in case the restore was the wrong call (this file is a full copy of your data; delete it when you are sure):
+```sh
+docker compose exec -T db pg_dump -U bossman bossman | gzip > ../before-restore-$(date +%F-%H%M).sql.gz && ls -l ../before-restore-*.sql.gz
+```
+5. Replace the live database. The first command fails with "being accessed by other users" if something is still connected: go back to step 3 and do not continue.
+```sh
+docker compose exec -T db psql -U bossman -d postgres -c 'DROP DATABASE bossman' -c 'CREATE DATABASE bossman OWNER bossman'
+```
+```sh
+gunzip -c ../bossman-YYYY-MM-DD-HHMM.sql.gz | docker compose exec -T db psql -v ON_ERROR_STOP=1 -q -U bossman -d bossman
+```
+6. Start the app. Single server:
+```sh
+docker compose up -d
+```
+   Blue/green: first bring the schema up to what the running code expects (a restored older backup may be behind), using the live colour (`blue` below; find it with `grep 'Live colour' <deployer-folder>/proxy/active.caddy`, where `<deployer-folder>` is the `BOSSMAN_DEPLOYER` value in `.env`), then start only that colour:
+```sh
+BOSSMAN_MIGRATE_TAG=blue docker compose run --rm --no-deps migrate
+```
+```sh
+docker compose up -d --no-deps server-blue
+```
+   If the live colour is green, also run `docker compose kill -s SIGUSR2 server-green`; green starts as a standby and nothing is in charge until it gets that signal.
+7. Check: `curl -s http://<host-ip>:<port>/api/ready` shows `"role":"leader"`; sign in and open Tickets; and compare the counts with the rehearsal output:
+```sh
+docker compose exec -T db psql -U bossman -d bossman -tA -c 'SELECT count(*) FROM tickets' -c 'SELECT count(*) FROM drizzle.__drizzle_migrations'
+```
+8. To undo the restore (step 4's copy holds the damaged state): repeat steps 3, 5 and 6 with `../before-restore-….sql.gz`.
+
+If step 5's second command stops with an error, the new empty database is half filled: do not start the app. Repeat step 5 (it drops and recreates) with the same or an older backup.
 
 ## Breaking changes
 
@@ -137,22 +201,49 @@ If agents need any other service on your home network or tailnet, list it in `.e
 BOSSMAN_NETGUARD_ALLOW="host:port host:port"
 ```
 
-The launcher reads `.env` only when it is recreated. Recreate it, then recreate the runners. `--settings` waits for runs to finish:
+Then apply it. This recreates the launcher so it reads `.env`, then recreates each runner once its company is idle:
 
 ```sh
-docker compose up -d launcher && scripts/update-runner.sh --settings
+scripts/update-runner.sh --settings
 ```
 
-Settings → Server and runner lists the entries the launcher is using. How the guard works, and how to turn it off, is in [docs/20-netguard.md](20-netguard.md).
+It needs the host deployer to ask Boss Man to wait for runs. Without one it says so and changes nothing; `scripts/update-runner.sh --settings --now` then applies it at once, cutting off runs in progress.
+
+Settings → Server and runner lists the entries the launcher is using. How the guard works, and how to turn it off, is in [docs/27-netguard.md](27-netguard.md).
 
 ## Where release notes are
 
-There are no public release notes or changelog. Boss Man's own release notes are kept in a private wiki that only its maintainers can read.
+To see what changed, use these 3 sources:
 
-To see what changed, use these 2 sources:
-
+- [CHANGELOG.md](../CHANGELOG.md), also on the website as "What's new": one dated entry per day, listing the changes a user would notice, in plain words
 - the git history, as in step 1, where each merge line names one change
 - the [Breaking changes](#breaking-changes) list on this page, for anything you need to do by hand
+
+Boss Man's fuller release notes (what went live on its own server and when) are kept in a private wiki that only its maintainers can read.
+
+## How you are told about a new release (installs from the ready-made images)
+
+An install from the published images (docs/35) looks at its own GitHub repository's releases by itself, at least once a day (and a few minutes after each start). You do not have to open anything. It only counts a release that carries the signed `release.json`, and a beta install (a version such as `0.1.0-beta.2`) also sees newer pre-releases; a stable install does not.
+
+- When there is a new version you get one note in your notifications feed, once per version: the version, a few plain words from its release notes, and a link to them. **Settings → Server and runner → Updates** shows the same line.
+- Your phone is told only if you turned it on: in the same panel tick **Also send it to my phone**. It needs ntfy set up (docs/31), and is off until you tick it.
+- If GitHub cannot be reached, the panel says "Couldn't check for a new release just now" and the install tries again within the hour. Nothing is sent to you for that.
+- To turn it off, untick **Tell me about new releases** in the same panel. Nothing is checked or sent while it is off.
+- An install built from source (the usual `git clone` install) never shows this: it is not offered image releases, and updates through the host deployer (docs/30).
+
+The release list comes from the repository the install was set up with, so it works for a fork too. To read it from another address (an internal mirror), set `BOSSMAN_RELEASE_API` on the server.
+
+An image install made before this feature existed starts watching only after its next update made by the updater, because that is when the updater gives it the settings it checks with.
+
+### Installing it with one button
+
+The same line has an **Install 0.1.0-beta.3** button (with your version's number). Press it and the updater does what docs/35 describes: it checks the signed release, downloads the images, backs up the database, starts the new server beside the old one, switches over, and watches the new one for about 15 minutes, going back by itself if it misbehaves. The line shows which step it is on; you can leave the page. When it ends, the line says what happened (updated, or went back and why) with a **Got it** button to clear it.
+
+- The button needs the server to be able to reach the updater. A server made by an updater that has this change reaches it over the updater's own private network and reads its key read-only; nothing else can. A server made earlier cannot, and shows a line saying the button is not here yet instead of one. That server is installed by hand once, as in docs/35. After that update the updater (now the new one) sees the serving server has no link and, once it is idle, makes the same release again with the link and switches to it, with no backup or database change and no message to you. This happens by itself within about 30 minutes of the update, and again at any later start of the updater if it could not finish. The button then appears.
+- The server only passes on the version and the image digest from the release's `release.json`. The updater checks the release's signature and that digest itself, so a wrong request is refused with a plain message and nothing is changed.
+- Only the owner's page can press it. If an update is already running, a second press is refused and the progress is shown.
+
+By hand, as in docs/35, still works for every install.
 
 ## Common problems
 
@@ -160,4 +251,4 @@ To see what changed, use these 2 sources:
 
 `scripts/deploy.sh` says "Nothing new to deploy". The checkout is already at the newest commit. Add `--force` only if you want to rebuild anyway.
 
-Deploy latest refuses an update. The update changes a file the deployer refuses. Apply it by hand, as in step 2.
+The update card says "Main has moved to …" and does not deploy. The update changes a file the deployer refuses. Once you approve it, it leaves a to-do with the hand-apply steps. Apply it by hand, as in step 2, then answer the to-do **Done, it's applied**.

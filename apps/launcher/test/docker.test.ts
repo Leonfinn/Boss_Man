@@ -3,7 +3,7 @@ import http from "node:http";
 import { getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { dockerClient } from "../src/docker.js";
 
 let cleanup: Array<() => void> = [];
@@ -44,6 +44,12 @@ describe("docker remove", () => {
     expect(f.seen.filter((l) => l.startsWith("GET")).length).toBe(3);
   });
 
+  it("removes the container's anonymous volumes with it (v=1) so the image's VOLUME lines don't leak", async () => {
+    const f = fakeSocket({ deleteStatus: 204 });
+    await dockerClient(f.sock).remove("ab23");
+    expect(f.seen.filter((l) => l.startsWith("DELETE"))).toEqual(["DELETE /containers/ab23?force=1&v=1"]);
+  });
+
   it("gives a plain message if the other removal never finishes", async () => {
     const f = fakeSocket({ deleteStatus: 409, deleteMessage: "removal of container ab23 is already in progress" });
     await expect(dockerClient(f.sock, { pollMs: 5, maxMs: 40 }).remove("ab23")).rejects.toThrow(/still removing the old container/);
@@ -52,6 +58,16 @@ describe("docker remove", () => {
   it("still fails on other errors", async () => {
     const f = fakeSocket({ deleteStatus: 500, deleteMessage: "boom" });
     await expect(dockerClient(f.sock).remove("ab23")).rejects.toThrow("Removing the runner failed: boom");
+  });
+});
+
+describe("docker removeVolume", () => {
+  it("removes without force; a volume in use (409) is left and reported false", async () => {
+    const ok = fakeSocket({ deleteStatus: 204 });
+    expect(await dockerClient(ok.sock).removeVolume("v1")).toBe(true);
+    expect(ok.seen).toEqual(["DELETE /volumes/v1"]);
+    const busy = fakeSocket({ deleteStatus: 409, deleteMessage: "volume is in use" });
+    expect(await dockerClient(busy.sock).removeVolume("v1")).toBe(false);
   });
 });
 
@@ -98,6 +114,15 @@ describe("docker network hold calls (BOS-576)", () => {
   });
 });
 
+/** Waits for the other side to be ready (not a fixed sleep: GitHub's runners are slower), failing after a deadline. */
+async function until(ready: () => boolean, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for the fake Docker socket");
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}
+
 /** A Docker socket whose /events answers the given lines, then holds the stream open until told to end it. */
 function fakeEvents(lines: string[], status = 200) {
   const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-ev-"));
@@ -125,7 +150,7 @@ describe("docker events (BOS-335)", () => {
     const f = fakeEvents([]);
     const abort = new AbortController();
     const done = dockerClient(f.sock).events({ type: "container", action: ["start", "restart", "die"], label: "boss-man.launcher=1" }, 1_700_000_000, () => undefined, () => undefined, abort.signal);
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => f.seen.length > 0);
     const filters = decodeURIComponent(f.seen[0]!);
     expect(filters).toContain("since=1700000000");
     expect(filters).toContain('"type":["container"]');
@@ -140,7 +165,7 @@ describe("docker events (BOS-335)", () => {
     const abort = new AbortController();
     const got: string[] = [];
     const done = dockerClient(f.sock).events({ type: "container" }, 0, (e) => got.push(e.Action ?? "?"), () => undefined, abort.signal);
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => got.length >= 2);
     expect(got).toEqual(["restart", "start"]);
     abort.abort();
     await done;
@@ -168,5 +193,62 @@ describe("docker events (BOS-335)", () => {
     const errors: string[] = [];
     await dockerClient(f.sock).events({ type: "container" }, 0, () => undefined, (e) => errors.push(e.message), abort.signal);
     expect(errors.join(" ")).toContain("HTTP 500");
+  });
+});
+
+/** A Docker socket whose container reports running for `runningFor` polls, then stops with `exitCode`. */
+function waitingSocket(opts: { runningFor: number; exitCode: number; onPoll?: () => void }) {
+  const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-wait-"));
+  const sock = path.join(dir, "d.sock");
+  const seen: string[] = [];
+  let polls = 0;
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    const send = (st: number, b?: unknown) => {
+      res.statusCode = st;
+      res.end(b === undefined ? "" : JSON.stringify(b));
+    };
+    // A `POST /wait` would block here (the bug): fail the test's expectation by answering it.
+    if (req.method === "POST") return send(200, { StatusCode: opts.exitCode });
+    polls++;
+    opts.onPoll?.();
+    const running = polls <= opts.runningFor;
+    return send(200, { Id: "c1", State: { Running: running, ExitCode: running ? 0 : opts.exitCode } });
+  });
+  server.listen(sock);
+  cleanup.push(() => {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { sock, seen, polls: () => polls };
+}
+
+describe("docker wait for the Claude pack installer (BOS-972)", () => {
+  it("polls the container state (never POST /wait, whose 60 s socket timeout would kill a minutes-long npm ci)", async () => {
+    const f = waitingSocket({ runningFor: 3, exitCode: 0 });
+    const res = await dockerClient(f.sock, { pollMs: 1, maxMs: 5000 }).wait("c1", 5000);
+    expect(res).toEqual({ stopped: true, exitCode: 0 });
+    // Several looks, not one blocking call: it polled until the container stopped.
+    expect(f.polls()).toBe(4);
+    expect(f.seen.some((s) => s === "POST /containers/c1/wait?condition=not-running")).toBe(false);
+  });
+
+  it("returns the installer's non-zero exit code", async () => {
+    const f = waitingSocket({ runningFor: 1, exitCode: 1 });
+    expect((await dockerClient(f.sock, { pollMs: 1, maxMs: 5000 }).wait("c1", 5000)).exitCode).toBe(1);
+  });
+
+  it("gives up at the caller's own deadline and reports not-stopped", async () => {
+    // A fake clock that moves 10 ms per poll of the socket (BOS-2449): with the wall clock, a slow GitHub machine
+    // spent the whole 30 ms budget on the first poll and the poll count was 1. This way the count depends only on
+    // wait()'s deadline sums: a 30 ms budget ends after exactly 3 polls (t = 10, 20, 30). It still catches wait()
+    // giving up early (fewer polls), ignoring its deadline (the test never ends) or overshooting it (more polls).
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    cleanup.push(() => vi.restoreAllMocks());
+    const f = waitingSocket({ runningFor: 1_000_000, exitCode: 0, onPoll: () => (now += 10) });
+    const res = await dockerClient(f.sock, { pollMs: 2, maxMs: 5000 }).wait("c1", 30);
+    expect(res).toEqual({ stopped: false, exitCode: null });
+    expect(f.polls()).toBe(3);
   });
 });

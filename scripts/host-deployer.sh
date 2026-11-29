@@ -5,6 +5,7 @@
 #
 #   host-deployer.sh              handle one request, if there is one
 #   host-deployer.sh --dry-run    run every check and say what would happen; changes nothing
+#   host-deployer.sh --self-check read the settings and exit 0; writes nothing (BOS-2884: the old copy runs it on a new copy before the swap)
 #   host-deployer.sh --rollback   blue/green only, by hand on the host, as root: go back to the other colour (the
 #                                 previous release), also after the 15-minute window. With --dry-run it only checks.
 #
@@ -19,6 +20,10 @@
 #   BOSSMAN_DEPLOYER   the deployer folder       (the folder this copy is in)
 #   REPO               the git checkout          ($BOSSMAN_DEPLOYER/../src)
 #   WEBHOOK_URL        POSTed on failure; empty = off
+#   ROOT_SCRIPTS       approve (default) = a change to the scripts root runs (deploy.sh, rebuild-live.sh, update-runner.sh,
+#                      host-deployer.sh, install-deployer.sh, daily-backup.sh) is deployed after Approve, and this copy replaces
+#                      itself from the deployed commit (BOS-2884); hand = the owner applies those by hand, as before.
+#                      approve only takes effect when deployer-run.sh started this run (BOSSMAN_RUN_WRAPPER=1): that is the way back.
 #   WEBHOOK_ON_SUCCESS 1 = also POST on success  (0)
 #   RATE_LIMIT_SECONDS min gap between two runs of the same target (600)
 #   AVAILABLE_REFRESH_SECONDS  how often to look for a new commit on main (300); sooner when the server
@@ -26,15 +31,31 @@
 #   SOAK_SECONDS       blue/green: how long the old colour stays up as a standby after a good swap (900); also
 #                      published in available.json, so Boss Man's runner-update trial uses the same length
 #   SOAK_CHECK_SECONDS blue/green: how long a failing check during that window is retried before the automatic switch-back (60)
+#   DEPLOY_MIN_FREE_MB     memory (MB) that must be free before an update request is taken; empty = worked out (BOS-420):
+#                          the build allowance + 1024, and on blue/green also room for a second server: a freshly started
+#                          one (DEPLOY_NEW_SERVER_MB), or BOSSMAN_SERVER_MEMORY when that cap is smaller. Never what the live
+#                          server uses now: a leaking server would hold back the update that replaces it. Published in
+#                          outbox/headroom.json, with the live server's own use (liveServerMb) beside it.
+#   DEPLOY_BUILD_MEMORY_MB what an image build needs (3072); the deployer logs the lowest free memory of each update to tune it
+#   DEPLOY_NEW_SERVER_MB   blue/green: what a freshly started server colour needs (4096)
+#   STAGING_DIR            the staging install folder (its own checkout, docs/22-staging.md). Empty = the staging lane is off.
+#                          With it set, inbox/staging-request.json (the same five-field format, target "staging") deploys a
+#                          commit that is on main to staging with scripts/deploy-staging.sh, runs scripts/smoke-staging.sh, and
+#                          writes outbox/staging-status.json and outbox/staging-lane.json. Never touches production's files.
+#   STAGING_RATE_LIMIT_SECONDS  min gap between two staging deploys (300)
+#   STAGING_TIMEOUT_SECONDS     longest a staging deploy may run before it is stopped (1800). The lane shares the deployer's one lock, so
+#                               a production request that arrives meanwhile waits for it (at most this long, and an urgent one too).
+# The smoke checks sign in with an optional smoke account: a file $BOSSMAN_DEPLOYER/smoke-credentials (same rules as host.conf:
+# plain file, owned by the user running this, mode 600) holding smoke_username=<name> and smoke_password=<password>. Without it those checks are skipped.
 #
 # Blue/green (docs/09-self-deploy.md, "Phase 3, part 2"): when COMPOSE_FILE (environment or the checkout's .env)
 # names deploy/truenas-bluegreen.yml, target "server" does a zero-downtime colour swap instead of deploy.sh.
 # Without that, nothing under the "Blue/green" heading runs.
 set -euo pipefail
 
-DRY=0 ROLLBACK=0 ACK=0 FACTS=0
+DRY=0 ROLLBACK=0 ACK=0 FACTS=0 SELFCHECK=0
 for arg in "$@"; do
-  case "$arg" in --dry-run) DRY=1 ;; --rollback) ROLLBACK=1 ;; --ack-health) ACK=1 ;; --facts) FACTS=1 ;; *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --facts" >&2; exit 2 ;; esac
+  case "$arg" in --dry-run) DRY=1 ;; --rollback) ROLLBACK=1 ;; --ack-health) ACK=1 ;; --facts) FACTS=1 ;; --self-check) SELFCHECK=1 ;; *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --facts | --self-check" >&2; exit 2 ;; esac
 done
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin # cron's PATH is minimal
@@ -42,9 +63,18 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin # cron'
 D="${BOSSMAN_DEPLOYER:-$(cd "$(dirname "$0")" && pwd)}"
 REPO="$D/../src"
 WEBHOOK_URL="" WEBHOOK_ON_SUCCESS=0 RATE_LIMIT_SECONDS=600 AVAILABLE_REFRESH_SECONDS=300
+ROOT_SCRIPTS=approve # BOS-2884: approve = a change to the root-run scripts goes in with Approve; hand = the owner applies it (as before)
+STAGING_DIR="" STAGING_RATE_LIMIT_SECONDS=300 STAGING_TIMEOUT_SECONDS=1800 # the staging lane (BOS-1472); off while STAGING_DIR is empty
 BG_STOP_SECONDS="${BG_STOP_SECONDS:-60}" # a planned stop's grace before Docker sends SIGKILL (BOS-794); the server's shutdown drains work
 [[ $BG_STOP_SECONDS =~ ^[0-9]{1,4}$ ]] || BG_STOP_SECONDS=60
+# BOS-2058 (rule b): the idle colour's build has an end of its own. A build that hangs is stopped here, the update fails
+# and the live colour stays; the server's "server-build" wait ends at 45 min, so this stays inside it.
+BG_BUILD_SECONDS="${BG_BUILD_SECONDS:-2400}"
+[[ $BG_BUILD_SECONDS =~ ^[0-9]{1,5}$ ]] || BG_BUILD_SECONDS=2400
 BG_POLL_SECONDS="${BG_POLL_SECONDS:-2}" BG_READY_SECONDS="${BG_READY_SECONDS:-120}" BG_HANDOVER_SECONDS="${BG_HANDOVER_SECONDS:-30}" SOAK_SECONDS="${SOAK_SECONDS:-900}" SOAK_CHECK_SECONDS="${SOAK_CHECK_SECONDS:-60}"
+DEPLOY_MIN_FREE_MB="${DEPLOY_MIN_FREE_MB:-}" DEPLOY_BUILD_MEMORY_MB="${DEPLOY_BUILD_MEMORY_MB:-3072}" DEPLOY_NEW_SERVER_MB="${DEPLOY_NEW_SERVER_MB:-4096}"
+# Where memory is read from (the tests point these at files of their own).
+MEMINFO="${BOSSMAN_MEMINFO:-/proc/meminfo}" CGROUP_DIR="${BOSSMAN_CGROUP_DIR:-/sys/fs/cgroup}"
 CONF="$D/host.conf"
 if [[ -e $CONF ]]; then
   [[ ! -L $CONF && $(stat -c %u "$CONF") == "$(id -u)" && $(stat -c %a "$CONF") =~ ^[0-7]00$ ]] || { echo "ERROR: $CONF must be a plain file, owned by $(id -un), mode 600." >&2; exit 1; }
@@ -53,12 +83,38 @@ if [[ -e $CONF ]]; then
 fi
 INBOX="$D/inbox" OUTBOX="$D/outbox" STATE="$D/state" LOG="$D/deployer.log"
 # Files that change how Boss Man runs or deploys. Build-only scripts (make-app-icons, check-*, test-*, lint-migrations, backups) are not on it (BOS-269);
-# docs/09-self-deploy.md lists the same files.
-INFRA='^(docker-compose[^/]*\.ya?ml$|deploy/|scripts/(deploy|rebuild-live|update-runner|host-deployer)\.sh$|\.dockerignore$|\.npmrc$|\.env|(.*/)?Dockerfile[^/]*$)'
+# docs/09-self-deploy.md lists the same files. scripts/host-deployer.sh stays on the list (BOS-1588, security review): it is
+# what root runs, so a change to it is applied by the owner on the hand-apply card; that hand deploy then refreshes the copy
+# itself with scripts/install-deployer.sh (also on the list, as it runs as root).
+#
+# BOS-2885: INFRA is only what is hand-only whatever the host's settings say: the deploy scripts, .env*, and the files under
+# deploy/ that are not Compose files (the Caddyfile, the Tailscale serve file: mounted into a container, so a change to them is
+# invisible in the rendered settings). Compose files and deploy/*.yml/yaml (COMPOSE_FILES) are hand only when this host's
+# rendered settings change in a way the swap can't apply (compose_hand_reason). Dockerfiles and .npmrc are build inputs of the
+# images the deploy builds itself, so they are not on the list (but a changed "# syntax=" line is hand-only, BOS-2910). .dockerignore stays on it (BOS-2908): it keeps the host's .env
+# out of every image, so a merged change to it is applied by the owner's hand. So does any *.dockerignore in a folder, such as
+# apps/runner/Dockerfile.dockerignore: Docker lets it replace the top-level one for that build.
+INFRA='^(scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$|([^/]*/)*[^/]*\.dockerignore$|\.env|deploy/)' # deploy/ files that are Compose files are taken out again in needs_hand (COMPOSE_FILES)
+COMPOSE_FILES='^(docker-compose[^/]*\.ya?ml$|deploy/([^/]+/)*[^/]*\.ya?ml$)'
 # Under deploy/ but never used by Boss Man's own containers: the Penpot add-on is its own Compose project (docs/15).
 NOT_INFRA='^deploy/(penpot|ntfy|ntfy-bluegreen)\.yml$'
-# Same rule as needs_runner in scripts/deploy.sh (scripts/host-deployer.test.sh keeps them equal).
-RUNNER_PATHS='^(apps/runner/|apps/launcher/|apps/netguard/|packages/shared/|pnpm-lock\.yaml$)'
+# BOS-2884: the scripts root runs. With ROOT_SCRIPTS=approve (the default; host.conf) they are no longer "by hand": Approve takes
+# them in, and the deployer then swaps its own copy from the deployed commit (self_update). ROOT_RE is also what the card names.
+ROOT_RE='^scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$'
+ROOT_REASON=""
+case $ROOT_SCRIPTS in approve | hand) ;; *) echo "ERROR: ROOT_SCRIPTS in host.conf must be approve or hand." >&2; exit 1 ;; esac
+# The way back (deployer-run.sh) is what makes approve safe: it puts the old copy back when a new one fails. A tick that
+# deployer-run.sh did not start (it sets BOSSMAN_RUN_WRAPPER=1) has no way back, so it treats approve as hand and says why.
+if [[ $ROOT_SCRIPTS == approve && ${BOSSMAN_RUN_WRAPPER:-0} != 1 ]]; then
+  ROOT_SCRIPTS=hand ROOT_REASON="the run wrapper (deployer-run.sh) is not what the schedule runs yet, so a bad new deployer copy would have no way back"
+fi
+[[ $ROOT_SCRIPTS != approve ]] || NOT_INFRA="$NOT_INFRA|$ROOT_RE"
+# BOS-2884: --self-check reads the settings above (a bad host.conf or ROOT_SCRIPTS already stopped us) and writes nothing.
+# self_update runs the new copy with it before swapping it in.
+if ((SELFCHECK)); then echo "host-deployer: self-check ok (ROOT_SCRIPTS=$ROOT_SCRIPTS)"; exit 0; fi
+# Same rule as needs_runner in scripts/deploy.sh (scripts/host-deployer.test.sh keeps them equal) and RUNNER_CODE_PATHS in
+# packages/shared/src/go-live.ts: what the runner, launcher and netguard images COPY in, read from their Dockerfiles (BOS-1648).
+RUNNER_PATHS='^(apps/runner/Dockerfile$|apps/runner/package\.json$|apps/runner/src/|apps/runner/claude-pack/|apps/launcher/Dockerfile$|apps/launcher/package\.json$|apps/launcher/tsconfig\.json$|apps/launcher/tsconfig\.build\.json$|apps/launcher/src/|apps/netguard/Dockerfile$|apps/netguard/netguard\.sh$|packages/shared/package\.json$|packages/shared/src/|packages/shared/src/secret-rules\.mjs$|scripts/check-slot\.sh$|scripts/scan-added-lines\.mjs$|scripts/scan-allow\.txt$|package\.json$|pnpm-workspace\.yaml$|pnpm-lock\.yaml$|tsconfig\.base\.json$|NOTICE$)'
 
 # Git as root must not run hooks from a checkout that agents' commits land in; deploy.sh inherits this.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_TERMINAL_PROMPT=0
@@ -119,8 +175,21 @@ mkdir -p "$STATE"
 exec 9>"$D/lock"
 if ((ROLLBACK)); then flock -w 120 9 || { echo "ERROR: another deployer run holds the lock; try again in a minute." >&2; exit 1; }
 else flock -n 9 || exit 0; fi # a run is already going; the next minute tries again
+# BOS-2884: the heartbeat. A tick that got the lock and ended without an error touches state/tick on its way out. Only the
+# deployer writes it, and it is separate from reporting (host.json), so deployer-run.sh judges a new copy by this file and a
+# failing report never counts against it. MINE is the request file a tick took, removed on the way out as before.
+MINE=""
+# shellcheck disable=SC2317 # run by the EXIT trap below
+on_exit() {
+  local rc=$?
+  [[ -z $MINE ]] || rm -f "$MINE"
+  if ((rc == 0 && !DRY)); then : >"$STATE/tick.tmp" && mv -f "$STATE/tick.tmp" "$STATE/tick"; fi
+  return 0
+}
+trap on_exit EXIT
 
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
+REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
 RESTART=0 # 1 while a "restart" request runs the blue/green swap: same commit, different messages, no rollback record
 HEALTH_KV=() # the latest whole-stack checklist as key=value pairs (stack, check_*), merged into the status file
 REQ_KV=()    # what the request asked for when it differs from what runs (BOS-753): requested_commit, runner_changed
@@ -132,10 +201,13 @@ write_status() { # result message [backup]
   [[ $1 == running ]] || ended="$(now)"
   local soak=0 # the standby window this host really uses (BOS-401): the server holds the runner update for it
   if bluegreen_enabled; then soak="$SOAK_SECONDS"; fi
-  json id="$REQ_ID" target="$TARGET" result="$1" message="$2" from_commit="$FROM" to_commit="$COMMIT" started="$STARTED" ended="$ended" at="${ended:-$STARTED}" backup="${3:-}" soak_seconds="$soak" ${REQ_KV[@]+"${REQ_KV[@]}"} ${HEALTH_KV[@]+"${HEALTH_KV[@]}"} >"$OUTBOX/status.json.tmp"
-  chmod 644 "$OUTBOX/status.json.tmp"
-  mv "$OUTBOX/status.json.tmp" "$OUTBOX/status.json"
-  [[ $1 == running ]] || cat "$OUTBOX/status.json" >>"$OUTBOX/history.jsonl"
+  # BOS-1469: a rate-limit refusal goes to refused.json, never over status.json, so it can't replace the result of the run that really happened.
+  local out=status.json
+  ((REFUSAL)) && out=refused.json
+  json id="$REQ_ID" target="$TARGET" result="$1" message="$2" from_commit="$FROM" to_commit="$COMMIT" started="$STARTED" ended="$ended" at="${ended:-$STARTED}" backup="${3:-}" soak_seconds="$soak" ${REQ_KV[@]+"${REQ_KV[@]}"} ${HEALTH_KV[@]+"${HEALTH_KV[@]}"} >"$OUTBOX/$out.tmp"
+  chmod 644 "$OUTBOX/$out.tmp"
+  mv "$OUTBOX/$out.tmp" "$OUTBOX/$out"
+  [[ $1 == running ]] || cat "$OUTBOX/$out" >>"$OUTBOX/history.jsonl"
 }
 
 post_webhook() { # result message
@@ -173,14 +245,16 @@ checked_list() {
 # and that needs no hand-apply. None: the approved commit itself, which is still on main and is what was approved.
 # Sets COMMIT and PICK_NOTE. Every later check (fast-forward, deployment files, rate limit) still runs on the result.
 pick_newest_checked() { # head approved tip
-  local head=$1 approved=$2 tip=$3 c checked unchecked=0 hand=0 why="" infra
+  local head=$1 approved=$2 tip=$3 c checked unchecked=0 hand=0 why=""
   checked="$(checked_list)"
   # Newest first; never a commit the running version already contains, so whatever is picked is a fast-forward of it.
   while IFS= read -r c; do
     [[ -n $c ]] || continue
     if ! grep -qxF "$c" <<<"$checked"; then unchecked=$((unchecked + 1)); continue; fi
-    infra="$(g diff --name-only "$head" "$c" | grep -E "$INFRA" | { grep -Ev "$NOT_INFRA" || true; } || true)"
-    if [[ -n $infra ]]; then hand=$((hand + 1)); continue; fi
+    if needs_hand "$head" "$c"; then hand=$((hand + 1)); continue; fi
+    # BOS-2884: with approve the root-run scripts are not "by hand", but the owner's card named only what the approved
+    # range changes. A newer commit that changes a root-run script after it was never shown to the owner: skip it.
+    if [[ $ROOT_SCRIPTS == approve && $c != "$approved" ]] && g diff --name-only "$approved" "$c" | grep -qE "$ROOT_RE"; then hand=$((hand + 1)); continue; fi
     COMMIT=$c
     break
   done < <(g rev-list --first-parent "$tip" "^$approved" "^$head" 2>/dev/null || true)
@@ -253,11 +327,14 @@ compose_project() {
 # commit, so relative bind mounts render the same and don't look like a change), with the checkout's own .env, and
 # rendered under the live project's name and a pinned BOSSMAN_COMMIT, so nothing differs but the settings themselves.
 # Nothing in the checkout is touched. Returns non-zero (and logs why) when it can't render.
-render_hashes() { # commit project
-  local commit=$1 project=$2 out="" rc=0
+unpack_commit() { (set -o pipefail; g archive "$1" | tar -x -C "$RENDER_DIR"); } # commit: into $RENDER_DIR
+prepare_render() { # commit project: unpack into $RENDER_DIR with the host's .env; non-zero (logged) when it can't
+  local commit=$1 project=$2
   [[ -n $project ]] || { log "Service compare: could not tell the compose project name."; return 1; }
   rm -rf "$RENDER_DIR"; mkdir -p "$RENDER_DIR"
-  if ! (set -o pipefail; g archive "$commit" | tar -x -C "$RENDER_DIR") 2>>"$LOG"; then
+  # A function and not `if ! ( … ) 2>>"$LOG"`: bash does not apply the `!` when a group's or subshell's own redirect
+  # fails, so that form would carry on unpacked (BOS-1689). scripts/negated-redirect.test.sh guards the pattern.
+  if ! unpack_commit "$commit" 2>>"$LOG"; then
     log "Service compare: could not unpack ${commit:0:8}."; rm -rf "$RENDER_DIR"; return 1
   fi
   # The commit may carry its own .env or secrets (even a link to another file): remove them first, so the copy below
@@ -267,6 +344,10 @@ render_hashes() { # commit project
   rm -rf "$RENDER_DIR/.env" "$RENDER_DIR/secrets"
   [[ ! -f $REPO/.env ]] || cp "$REPO/.env" "$RENDER_DIR/.env"
   [[ ! -d $REPO/secrets ]] || ln -s "$REPO/secrets" "$RENDER_DIR/secrets"
+}
+render_hashes() { # commit project
+  local commit=$1 project=$2 out="" rc=0
+  prepare_render "$commit" "$project" || return 1
   out="$(cd "$RENDER_DIR" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT=compare timeout 120 docker compose --project-name "$project" config --hash '*' 2>>"$LOG")" || rc=$?
   if ((rc != 0)) || ! grep -qE '^[A-Za-z0-9_.-]+ [0-9a-f]{8,}$' <<<"$out"; then
     # An older Compose has no --hash: hash each service's block of the rendered file instead.
@@ -281,6 +362,161 @@ render_hashes() { # commit project
 # Names whose hash differs between two "service hash" lists, including services that were added or removed.
 changed_between() { # old-file new-file
   LC_ALL=C join -a1 -a2 -e MISSING -o 0,1.2,2.2 <(LC_ALL=C sort "$1") <(LC_ALL=C sort "$2") | awk '$2 != $3 { print $1 }'
+}
+
+# ---------------------------------------------------------------------------------------------------
+# BOS-2885: is a change to Compose files hand-only on THIS host? Decided from the rendered settings of the live commit and of
+# the candidate, never from file names. Hand when: either render fails; a service other than the server colours changes (db,
+# proxy and the rest keep their own owner card); a top-level volume, network or secret changes (a volume can bind a host
+# folder); or a server service gains host reach: a bind mount from the host, privileged, cap_add, devices, host network_mode,
+# pid, ipc or userns_mode, or security_opt. No change at all, or ordinary server settings, is automatic.
+# needs_hand sets HAND_FILES (newline-separated paths) and HAND_REASON (plain words, empty for a deploy-script verdict).
+# ---------------------------------------------------------------------------------------------------
+SERVER_SERVICES='^server(-blue|-green)?$'
+declare -A CFG_CACHE=() HAND_CACHE=()
+RCFG="" HAND_FILES="" HAND_REASON=""
+
+# stdin: rendered config. One "service|kind|detail" line per host-reach setting of every service, sorted.
+reach_facts() {
+  LC_ALL=C awk '
+    function emit(k, v) { print svc "|" k "|" v }
+    function flush(   src) {
+      if (key == "volumes" && item != "") {
+        if (item ~ /(^|\n) *(- )?type: bind/) { src = item; sub(/^.*source: /, "", src); sub(/\n.*$/, "", src); emit("bind", src) }
+        else if (item ~ /^      - [\/.~]/) { src = item; sub(/^      - /, "", src); emit("bind", src) }
+      }
+      item = ""
+    }
+    /^[^ ]/ { flush(); key = ""; svc = ""; ins = ($0 ~ /^services:/); next }
+    !ins { next }
+    /^  [A-Za-z0-9_.-]+:[ ]*$/ { flush(); key = ""; svc = $1; sub(/:$/, "", svc); next }
+    /^    [A-Za-z_]+:/ {
+      flush(); key = $1; sub(/:$/, "", key); v = $0; sub(/^    [A-Za-z_]+:[ ]*/, "", v); gsub(/["\047]/, "", v)
+      if (key == "privileged" && v == "true") emit("privileged", "true")
+      if ((key == "network_mode" || key == "pid" || key == "ipc" || key == "userns_mode") && v == "host") emit(key, "host")
+      next
+    }
+    key == "volumes" { if ($0 ~ /^      - /) { flush(); item = $0 } else if (item != "") item = item "\n" $0; next }
+    (key == "cap_add" || key == "devices" || key == "security_opt") && /^      - / {
+      v = $0; sub(/^      - /, "", v)
+      if (v !~ /^no-new-privileges[:=]true$/) emit(key, v) # that one takes reach away
+    }
+    END { flush() }
+  ' | LC_ALL=C sort -u
+}
+# Allow-list (BOS-2885 security review): the only keys of a server service that may change on the automatic path. Any other
+# key added, changed or removed (volumes_from, group_add, build, env_file, cgroup, uts, user, ports, a key Compose adds later...)
+# goes by hand. volumes stays on the list because ordinary volume changes are common; reach_facts still refuses a host bind.
+SERVER_KEYS_OK='^(environment|image|labels|healthcheck|deploy|command|entrypoint|restart|stop_grace_period|stop_signal|mem_limit|mem_reservation|cpus|pids_limit|expose|depends_on|volumes|networks)$'
+# stdin: rendered config. One "service|key|block" line per top-level key of every service (block's newlines turned into "~"), sorted.
+server_key_blocks() {
+  LC_ALL=C awk '
+    function flush() { if (svc != "" && key != "") print svc "|" key "|" blk; key = ""; blk = "" }
+    /^[^ ]/ { flush(); svc = ""; ins = ($0 ~ /^services:/); next }
+    !ins { next }
+    /^  [A-Za-z0-9_.-]+:[ ]*$/ { flush(); svc = $1; sub(/:$/, "", svc); next }
+    /^    [A-Za-z_0-9.-]+:/ { flush(); key = $1; sub(/:$/, "", key); blk = $0; next }
+    { if (key != "") blk = blk "~" $0 }
+    END { flush() }
+  ' | LC_ALL=C sort
+}
+# stdin: rendered config. Everything that is not under services: (top-level volumes, networks, secrets).
+non_service_text() { awk '/^[^ ]/ { ins = ($0 ~ /^services:/) } !ins { print }'; }
+
+render_config() { # commit project: sets RCFG to the rendered config of a commit, cached by commit (a failure is cached too)
+  local commit=$1 project=$2 out="" rc=0
+  RCFG=""
+  [[ -z ${CFG_CACHE[$commit]+x} ]] || { [[ ${CFG_CACHE[$commit]} != FAIL ]] || return 1; RCFG=${CFG_CACHE[$commit]}; return 0; }
+  if prepare_render "$commit" "$project"; then
+    out="$(cd "$RENDER_DIR" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT=compare timeout 120 docker compose --project-name "$project" config 2>>"$LOG")" || rc=$?
+  else
+    rc=1
+  fi
+  rm -rf "$RENDER_DIR"
+  if ((rc != 0)) || ! grep -q '^services:' <<<"$out"; then
+    log "Could not render the compose settings of ${commit:0:8}."; CFG_CACHE[$commit]=FAIL; return 1
+  fi
+  CFG_CACHE[$commit]=$out RCFG=$out
+}
+
+# Sets HAND_REASON; returns 0 when the change has to be applied by hand, 1 when the swap can apply it.
+compose_hand_reason() { # head commit
+  local head=$1 commit=$2 project old new f1 f2 n gained odd
+  HAND_REASON=""
+  project="$(compose_project)"
+  if render_config "$head" "$project"; then old=$RCFG; else old=""; fi
+  if [[ -z $old ]] || ! render_config "$commit" "$project"; then
+    HAND_REASON="the host could not compare this update's Compose settings with the running ones"; return 0
+  fi
+  new=$RCFG
+  [[ $old != "$new" ]] || return 1
+  f1="$STATE/hand.old" f2="$STATE/hand.new"
+  split_hash <<<"$old" >"$f1"; split_hash <<<"$new" >"$f2"
+  for n in $(changed_between "$f1" "$f2"); do
+    if [[ ! $n =~ $SERVER_SERVICES ]]; then rm -f "$f1" "$f2"; HAND_REASON="it changes the $n service"; return 0; fi
+  done
+  rm -f "$f1" "$f2"
+  if [[ $(non_service_text <<<"$old") != "$(non_service_text <<<"$new")" ]]; then
+    HAND_REASON="it changes the volumes, networks or secrets"; return 0
+  fi
+  odd="$(LC_ALL=C comm -3 <(server_key_blocks <<<"$old") <(server_key_blocks <<<"$new") | tr -d '\t' | awk -F'|' -v ok="$SERVER_KEYS_OK" '$1 ~ /^server(-blue|-green)?$/ && $2 !~ ok { print $2 }' | sort -u | head -3 | tr '\n' ',')"
+  gained="$(LC_ALL=C comm -13 <(reach_facts <<<"$old") <(reach_facts <<<"$new") | { grep -E '^server(-blue|-green)?\|' || true; } | head -3 | tr '\n' ';')"
+  if [[ -n $gained ]]; then HAND_REASON="the server gains access to the host (${gained%;})"; return 0; fi
+  if [[ -n $odd ]]; then HAND_REASON="it changes the server's ${odd%,} setting, which the host does not apply by itself"; return 0; fi
+  return 1
+}
+
+# BOS-2910: the "# syntax=" line of a Dockerfile names the image BuildKit runs as the build frontend; that image reads the
+# build context, the host's .env included. So a change to that line (added, removed or edited, in any Dockerfile) is hand-only.
+# Case and spaces are ignored on purpose (the directive is case-insensitive); a wider match only sends more to the hand path.
+# BuildKit also accepts a leading UTF-8 BOM and a "//syntax=" form, and keeps the first directive it sees, so the match is
+# any line with the word "syntax" in it, whatever precedes it (BOS-2910 round 2). Any file whose name has "dockerfile" or
+# "containerfile" in it counts (case-insensitive), as compose can point build.dockerfile at any name. Paths are read with
+# -z and --no-renames so non-ASCII names are not quoted and a rename shows both names.
+SYNTAX_LINE='syntax'
+syntax_lines() { # commit path: the lines mentioning "syntax" in that file at that commit, empty if the file is absent
+  g show "$1:$2" 2>/dev/null | { grep -aiE "$SYNTAX_LINE" || true; }
+}
+syntax_changed_files() { # head commit: Dockerfiles whose syntax lines differ, one path per line
+  local p
+  while IFS= read -r -d '' p; do
+    [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]] || continue
+    if [[ $(syntax_lines "$1" "$p") != "$(syntax_lines "$2" "$p")" ]]; then printf '%s\n' "$p"; fi
+  done < <(g -c core.quotepath=off diff --no-renames --name-only -z "$1" "$2")
+  syntax_symlinks "$1" "$2"
+}
+# Round 3 (Freddy): "git show" of a symlink prints the link's target text, not the file it points at, so a Dockerfile that
+# becomes a symlink to a file holding a syntax line would look unchanged. Any Dockerfile-named symlink (mode 120000) in
+# either commit goes by hand: a wider match only sends more to the hand path, and the repo has none today.
+syntax_symlinks() { # head commit: Dockerfile-named symlinks at either commit, one path per line
+  local c ent p
+  for c in "$1" "$2"; do
+    while IFS= read -r -d '' ent; do
+      [[ $ent == 120000\ * ]] || continue
+      p="${ent#*$'\t'}"
+      if [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]]; then printf '%s\n' "$p"; fi
+    done < <(g ls-tree -r -z "$c")
+  done | sort -u
+}
+
+needs_hand() { # head commit
+  local head=$1 commit=$2 paths cand syn key="$1 $2"
+  if [[ -n ${HAND_CACHE[$key]+x} ]]; then
+    HAND_FILES="${HAND_CACHE[$key]%%$'\x01'*}" HAND_REASON="${HAND_CACHE[$key]#*$'\x01'}"
+    [[ -n $HAND_FILES ]]; return
+  fi
+  paths="$(g diff --name-only "$head" "$commit" | { grep -Ev "$NOT_INFRA" || true; })"
+  HAND_FILES="$(grep -E "$INFRA" <<<"$paths" | { grep -Ev "$COMPOSE_FILES" || true; } || true)" HAND_REASON=""
+  syn="$(syntax_changed_files "$head" "$commit")"
+  if [[ -n $syn ]]; then HAND_FILES+="${HAND_FILES:+$'\n'}$syn"; fi
+  cand="$(grep -E "$COMPOSE_FILES" <<<"$paths" || true)"
+  if [[ -n $cand ]] && compose_hand_reason "$head" "$commit"; then
+    HAND_FILES+="${HAND_FILES:+$'\n'}$cand"
+  else
+    HAND_REASON=""
+  fi
+  HAND_CACHE[$key]="$HAND_FILES"$'\x01'"$HAND_REASON"
+  [[ -n $HAND_FILES ]]
 }
 
 service_container() { compose ps -q "$1" 2>/dev/null | head -n 1 || true; } # service: its container id, empty if none
@@ -343,7 +579,10 @@ refresh_available() {
   if [[ $tip != "$head" ]]; then
     g fetch --quiet origin main || { log "git fetch failed; will try again."; return 0; }
     if g merge-base --is-ancestor "$head" "$tip"; then
-      g log --format='%H %s' -n 30 "$head..$tip" >"$commits"
+      # The whole range, never a page of it: the card's change count, its ticket list and the "urgent fix" heading are all
+      # read from this list. Until BOS-1826 it stopped at the newest 30 (-n 30), so a long gap between deploys showed
+      # "30 changes" and dropped older merges, live fixes among them. A line is ~120 bytes, so even 1,000 commits is small.
+      g log --format='%H %s' "$head..$tip" >"$commits"
       g diff --name-only "$head" "$tip" >"$paths"
     else
       tip="" # main is not a fast-forward of what runs: nothing can be offered
@@ -354,14 +593,47 @@ refresh_available() {
     [[ -n ${line//[[:space:]]/} ]] || continue
     sha="${line%% *}"; out+="$sep{\"sha\": $(jstr "$sha"), \"subject\": $(jstr "${line#* }")}"; sep=", "
   done <"$commits"
-  local clist="[$out]" plist="" ilist="" runner=false n=0 ni=0
+  local clist="[$out]" plist="" ilist="" rlist="" runner=false
   sep="" out=""
+  # Every changed path, uncapped (BOS-1826): the card counts files and migrations from this list and looks in it for
+  # scripts/host-deployer.sh, which git lists late (paths are sorted), so the old 300-path cap could hide the copy step.
   while IFS= read -r p; do
     [[ -n ${p//[[:space:]]/} ]] || continue
-    if ((n < 300)); then plist+="$sep$(jstr "$p")"; sep=", "; n=$((n + 1)); fi
-    if [[ $p =~ $INFRA && ! $p =~ $NOT_INFRA ]] && ((ni < 50)); then ilist+="${ilist:+, }$(jstr "$p")"; ni=$((ni + 1)); fi
+    plist+="$sep$(jstr "$p")"; sep=", "
+    if [[ $p =~ $ROOT_RE ]]; then rlist+="${rlist:+, }$(jstr "$p")"; fi # BOS-2884: the root-run scripts this range changes
     if [[ $p =~ $RUNNER_PATHS ]]; then runner=true; fi
   done <"$paths"
+  # Only what really sends the update to the hand path (BOS-2885): the same verdict as the refusal and pick_newest_checked.
+  local hreason="" phone="" phonepaths="" pplist=""
+  if [[ $tip != "$head" ]] && needs_hand "$head" "$tip"; then
+    while IFS= read -r p; do
+      [[ -n $p ]] || continue
+      ilist+="${ilist:+, }$(jstr "$p")"
+    done <<<"$HAND_FILES"
+    [[ -z $HAND_REASON ]] || hreason=", \"handReason\": $(jstr "$HAND_REASON")"
+    # BOS-2901: the update needs hands, but the commits before the first hand change may not. Walk main's own history
+    # (first parents) from the tip back, newest first, and publish the newest one whose net change from what runs needs no
+    # hand: the server then offers a phone Deploy card for it and a hand card for the rest. The same needs_hand verdict as
+    # above (no second copy of the rule); the tip's own HAND_FILES/HAND_REASON are put back so they still publish.
+    local keep_files="$HAND_FILES" keep_reason="$HAND_REASON" c
+    while IFS= read -r c; do
+      [[ -n $c && $c != "$tip" ]] || continue
+      grep -q "^$c " "$commits" || continue # only commits the card lists
+      if needs_hand "$head" "$c"; then continue; fi
+      phone="$c"; break
+    done < <(g rev-list --first-parent "$tip" "^$head" 2>/dev/null || true)
+    HAND_FILES="$keep_files" HAND_REASON="$keep_reason"
+    if [[ -n $phone ]]; then
+      phonepaths="$(g diff --name-only "$head" "$phone" 2>/dev/null | while IFS= read -r p; do [[ -n $p ]] && printf '%s\n' "$p"; done || true)"
+      local pr=false
+      while IFS= read -r p; do
+        [[ -n $p ]] || continue
+        pplist+="${pplist:+, }$(jstr "$p")"
+        if [[ $p =~ $RUNNER_PATHS ]]; then pr=true; fi
+      done <<<"$phonepaths"
+      hreason+=", \"phoneTip\": $(jstr "$phone"), \"phonePaths\": [$pplist], \"phoneRunnerChanged\": $pr"
+    fi
+  fi
   # What this install really looks like, so the owner's hand-apply steps never guess a folder (BOS-269).
   local srcdir deployerdir bg=false colour="" soak=""
   srcdir="$(cd "$REPO" 2>/dev/null && pwd)" || srcdir=""
@@ -377,8 +649,9 @@ refresh_available() {
   local svc
   svc=", \"changedServices\": $(json_names "$SVC_CHANGED"), \"servicesChecked\": $SVC_CHECKED, \"pendingServices\": $(json_names "$SVC_PENDING")"
   if [[ -n $DB_CID ]]; then svc+=", \"dbContainerId\": $(jstr "$DB_CID"), \"dbStartedAt\": $(jstr "$DB_STARTED")"; fi
-  printf '{"version": 1, "checkedAt": %s, "deployed": %s, "tip": %s, "commits": %s, "paths": [%s], "infraPaths": [%s], "runnerChanged": %s, "srcDir": %s, "deployerDir": %s, "bluegreen": %s, "liveColour": %s%s%s}' \
-    "$(jstr "$(now)")" "$(jstr "$head")" "$(jstr "$tip")" "$clist" "$plist" "$ilist" "$runner" "$(jstr "$srcdir")" "$(jstr "$deployerdir")" "$bg" "$(jstr "$colour")" "$soak" "$svc" >"$f.tmp"
+  svc+="$hreason"
+  printf '{"version": 1, "checkedAt": %s, "deployed": %s, "tip": %s, "commits": %s, "paths": [%s], "infraPaths": [%s], "rootScripts": %s, "rootReason": %s, "rootPaths": [%s], "runnerChanged": %s, "srcDir": %s, "deployerDir": %s, "bluegreen": %s, "liveColour": %s%s%s}' \
+    "$(jstr "$(now)")" "$(jstr "$head")" "$(jstr "$tip")" "$clist" "$plist" "$ilist" "$(jstr "$ROOT_SCRIPTS")" "$(jstr "$ROOT_REASON")" "$rlist" "$runner" "$(jstr "$srcdir")" "$(jstr "$deployerdir")" "$bg" "$(jstr "$colour")" "$soak" "$svc" >"$f.tmp"
   chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
 }
 
@@ -425,6 +698,158 @@ write_host_facts() {
   local extra; extra="$(host_extra_facts 2>/dev/null)" || extra=""
   printf '{"version": 1, "name": %s, "writtenAt": %s, "ownership": [%s]%s}\n' "$(jstr "$name")" "$(jstr "$(now)")" "$rows" "$extra" >"$f.tmp"
   chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Memory headroom (BOS-420). On 3 Nov an update started on a full host, built an image and ran a second server
+# beside the live one, and the host ran out of memory. So: every tick the deployer publishes how much memory is
+# free and how much an update needs (outbox/headroom.json, its own file beside host.json), the server waits for
+# a quiet host before it sends a request, and a request that still arrives while memory is short stays in the
+# inbox (the floor) unless the owner chose "Update now anyway" ("quiet":"override" in the request). Each update's
+# lowest free memory and highest swap use are logged, so the allowance can be set from real numbers.
+# Works on any Linux host: /proc/meminfo, plus a container memory limit it doesn't show (an LXC without lxcfs).
+# ---------------------------------------------------------------------------------------------------
+MEM_TOTAL="" MEM_AVAIL="" SWAP_TOTAL="" SWAP_USED="" NEED_MB="" NEED_FROM="" NEW_SERVER_MB="" LIVE_SERVER_MB="" HOLDING=""
+num_file() { local v; v="$(head -c 64 "$1" 2>/dev/null)" || return 0; v="${v//[[:space:]]/}"; if [[ $v =~ ^[0-9]{1,20}$ ]]; then printf '%s' "$v"; fi; }
+meminfo_kb() { local v; v="$(awk -v k="$1:" '$1 == k { print $2; exit }' "$MEMINFO" 2>/dev/null)" || return 0; if [[ $v =~ ^[0-9]{1,15}$ ]]; then printf '%s' "$v"; fi; }
+
+read_memory() { # sets MEM_TOTAL, MEM_AVAIL, SWAP_TOTAL, SWAP_USED in MB; left empty when this host can't say
+  local t a f b c max cur st sf
+  MEM_TOTAL="" MEM_AVAIL="" SWAP_TOTAL="" SWAP_USED=""
+  t="$(meminfo_kb MemTotal)"; a="$(meminfo_kb MemAvailable)"
+  [[ -n $t ]] || return 0
+  if [[ -z $a ]]; then # kernels before 3.14
+    f="$(meminfo_kb MemFree)" b="$(meminfo_kb Buffers)" c="$(meminfo_kb Cached)"
+    [[ -n $f ]] || return 0
+    a=$((f + ${b:-0} + ${c:-0}))
+  fi
+  MEM_TOTAL=$((t / 1024)) MEM_AVAIL=$((a / 1024))
+  # A limit on this machine's own cgroup that /proc/meminfo doesn't reflect: cgroup v2, else v1. A "limit" bigger
+  # than the RAM (v1 says unlimited with a huge number) is no limit.
+  # Use counts page cache the kernel can drop, so the inactive part of it is taken off (the working set, as
+  # Docker and Kubernetes count it).
+  local stat="$CGROUP_DIR/memory.stat" key=inactive_file inact
+  max="$(num_file "$CGROUP_DIR/memory.max")" cur="$(num_file "$CGROUP_DIR/memory.current")"
+  if [[ -z $max ]]; then
+    max="$(num_file "$CGROUP_DIR/memory/memory.limit_in_bytes")" cur="$(num_file "$CGROUP_DIR/memory/memory.usage_in_bytes")"
+    stat="$CGROUP_DIR/memory/memory.stat" key=total_inactive_file
+  fi
+  inact="$(awk -v k="$key" '$1 == k { print $2; exit }' "$stat" 2>/dev/null)" || inact=""
+  if [[ -n $cur && $inact =~ ^[0-9]{1,20}$ ]] && ((inact < cur)); then cur=$((cur - inact)); fi
+  if [[ -n $max && -n $cur ]] && ((max / 1048576 < MEM_TOTAL)); then
+    MEM_TOTAL=$((max / 1048576))
+    if ((max > cur)); then c=$(((max - cur) / 1048576)); else c=0; fi
+    ((c >= MEM_AVAIL)) || MEM_AVAIL=$c
+  fi
+  st="$(meminfo_kb SwapTotal)" sf="$(meminfo_kb SwapFree)"
+  if [[ -n $st && -n $sf ]]; then SWAP_TOTAL=$((st / 1024)) SWAP_USED=$(((st > sf ? st - sf : 0) / 1024)); fi
+}
+
+to_mb() { # a Compose memory size (bytes, or a number with b, k, m or g): prints MB; nothing when it isn't one
+  local v="${1,,}"
+  v="${v//[\"\' ]/}"
+  [[ $v =~ ^([0-9]{1,13})([bkmg]?)b?$ ]] || return 0
+  local n=$((10#${BASH_REMATCH[1]}))
+  case ${BASH_REMATCH[2]} in g) echo $((n * 1024)) ;; m) echo "$n" ;; k) echo $((n / 1024)) ;; *) echo $((n / 1048576)) ;; esac
+}
+
+live_server_mb() { # what the live server container uses now, in MB; nothing when Docker can't say
+  local colour id u
+  colour="$(live_colour 2>/dev/null)" || return 0
+  id="$(cd "$REPO" && BOSSMAN_DEPLOYER="$D" timeout 20 docker compose ps -q "server-$colour" 2>/dev/null | head -n 1)" || return 0
+  [[ $id =~ ^[0-9A-Za-z]{1,64}$ ]] || return 0
+  u="$(timeout 20 docker stats --no-stream --format '{{.MemUsage}}' "$id" 2>/dev/null | head -n 1)" || return 0
+  awk '{ v = $1; if (!match(v, /^[0-9]+(\.[0-9]+)?/)) exit; n = substr(v, 1, RLENGTH); u = substr(v, RLENGTH + 1)
+         if (u ~ /^[Gg]/) n *= 1024; else if (u ~ /^[Kk]/) n /= 1024; else if (u !~ /^[Mm]/) n /= 1048576
+         printf "%d\n", n }' <<<"$u"
+}
+
+need_memory() { # sets NEED_MB (free memory an update needs) and NEED_FROM (where the number came from); on blue/green also
+  # NEW_SERVER_MB (the room a second, freshly started colour gets) and LIVE_SERVER_MB (what the live colour uses now).
+  local build=$DEPLOY_BUILD_MEMORY_MB server=0 lim="" cap fresh=$DEPLOY_NEW_SERVER_MB
+  NEED_MB="" NEED_FROM="" NEW_SERVER_MB="" LIVE_SERVER_MB=""
+  if bluegreen_enabled; then
+    # Reported, never used for the need: a leaking live server (17.5 GB on 7 Nov) would hold back the update that replaces it.
+    LIVE_SERVER_MB="$(live_server_mb || true)"
+    [[ $LIVE_SERVER_MB =~ ^[0-9]{1,9}$ ]] || LIVE_SERVER_MB=""
+  fi
+  if [[ -n $DEPLOY_MIN_FREE_MB ]]; then
+    if [[ $DEPLOY_MIN_FREE_MB =~ ^[0-9]{1,7}$ ]]; then NEED_MB=$((10#$DEPLOY_MIN_FREE_MB)) NEED_FROM=setting; return 0; fi
+    log "DEPLOY_MIN_FREE_MB is not a whole number of MB; working the need out instead."
+  fi
+  [[ $build =~ ^[0-9]{1,7}$ ]] || build=3072
+  NEED_FROM=build
+  if bluegreen_enabled; then # the new colour runs beside the live one until the window ends: room for a second server
+    [[ $fresh =~ ^[0-9]{1,7}$ ]] || fresh=4096
+    server=$((10#$fresh)) NEED_FROM=fresh
+    lim="${BOSSMAN_SERVER_MEMORY:-$(grep -s '^BOSSMAN_SERVER_MEMORY=' "$REPO/.env" | tail -n 1 | cut -d= -f2- || true)}"
+    cap="$(to_mb "$lim")"
+    if [[ -n $cap ]] && ((cap > 0 && cap < server)); then server=$cap NEED_FROM=limit; fi # the cap is all it can ever take
+    NEW_SERVER_MB=$server
+  fi
+  NEED_MB=$((10#$build + server + 1024))
+}
+
+# The floor: true when this request must stay in the inbox for now. Only a fixed string is looked for here; the
+# request is checked properly once it is taken. A host that can't read its memory never holds. Only a server update
+# is held: Boss Man waits for a quiet host, asks the owner after 30 minutes and can send "Update now" only for those.
+# A runner update has none of that (it drains runs itself), so holding it here would leave it stuck with no card.
+held_for_memory() { # request file
+  local body
+  [[ -f $1 && ! -L $1 && -n $MEM_AVAIL && -n $NEED_MB ]] || return 1
+  ((MEM_AVAIL < NEED_MB)) || return 1
+  body="$(head -c 4096 "$1" | LC_ALL=C tr -d ' \t\r\n')"
+  [[ $body == *'"target":"server"'* ]] || return 1
+  if [[ $body == *'"quiet":"override"'* ]]; then
+    log "Only $MEM_AVAIL MB free and an update needs $NEED_MB MB, but the owner chose to update now: taking the request."
+    return 1
+  fi
+  if ((DRY)); then log "[dry-run] would hold the request: $MEM_AVAIL MB free, an update needs $NEED_MB MB ($NEED_FROM)"; return 0; fi
+  # Logged once per hold, not every minute.
+  [[ -e $STATE/holding ]] || log "Holding the update request: $MEM_AVAIL MB free, an update needs $NEED_MB MB ($NEED_FROM). It is taken when memory frees up, or when the owner chooses Update now."
+  : >"$STATE/holding"
+  return 0
+}
+
+write_headroom() {
+  local f="$OUTBOX/headroom.json" out="" c="" low="" step="" swap=""
+  ((DRY)) && { log "[dry-run] would write $f"; return 0; }
+  if [[ -n $MEM_TOTAL ]]; then out+=", \"totalMb\": $MEM_TOTAL, \"availableMb\": $MEM_AVAIL"; fi
+  if [[ -n $SWAP_TOTAL ]]; then out+=", \"swapTotalMb\": $SWAP_TOTAL, \"swapUsedMb\": $SWAP_USED"; fi
+  if [[ -n $NEED_MB ]]; then out+=", \"needMb\": $NEED_MB, \"needFrom\": $(jstr "$NEED_FROM")"; fi
+  if [[ -n $NEW_SERVER_MB ]]; then out+=", \"newServerMb\": $NEW_SERVER_MB"; fi
+  if [[ -n $LIVE_SERVER_MB ]]; then out+=", \"liveServerMb\": $LIVE_SERVER_MB"; fi
+  if [[ -n $HOLDING ]]; then out+=", \"holding\": $(jstr "$HOLDING")"; fi
+  if [[ -f $STATE/last-update ]]; then read -r c low step swap <"$STATE/last-update" || true; fi
+  if [[ $c =~ ^[0-9a-f]{40}$ && $low =~ ^[0-9]{1,9}$ && $step =~ ^[a-z-]{1,32}$ && $swap =~ ^[0-9]{1,9}$ ]]; then
+    out+=", \"lastUpdate\": {\"commit\": $(jstr "$c"), \"lowMb\": $low, \"lowAt\": $(jstr "$step"), \"swapPeakMb\": $swap}"
+  fi
+  printf '{"version": 1, "writtenAt": %s%s}\n' "$(jstr "$(now)")" "$out" >"$f.tmp"
+  chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
+}
+
+# During an update: keep the lowest free memory (and the step it was seen at) and the highest swap use.
+mem_sample() { # step
+  ((DRY)) && return 0
+  local f="$STATE/mem-low" low="" step="" swap="" c=""
+  read_memory
+  [[ -n $MEM_AVAIL ]] || return 0
+  if [[ -f $f ]]; then read -r low step swap c <"$f" || true; fi
+  [[ $low =~ ^[0-9]{1,9}$ ]] || low=""
+  [[ $swap =~ ^[0-9]{1,9}$ ]] || swap=0
+  if [[ -z $low ]] || ((MEM_AVAIL < low)); then low=$MEM_AVAIL step=$1; fi
+  if ((${SWAP_USED:-0} > swap)); then swap=$SWAP_USED; fi
+  printf '%s %s %s %s\n' "$low" "$step" "$swap" "${c:-$COMMIT}" >"$f"
+}
+mem_start() { ((DRY)) || rm -f "$STATE/mem-low"; mem_sample "$1"; }
+mem_report() { # once the update is over: one log line, kept for headroom.json's lastUpdate
+  local f="$STATE/mem-low" low="" step="" swap="" c=""
+  [[ -f $f ]] || return 0
+  read -r low step swap c <"$f" || true
+  rm -f "$f"
+  [[ $low =~ ^[0-9]{1,9}$ && $step =~ ^[a-z-]{1,32}$ && $swap =~ ^[0-9]{1,9}$ && $c =~ ^[0-9a-f]{40}$ ]] || return 0
+  log "Memory during the update to ${c:0:8}: lowest free $low MB (at $step), swap use peaked at $swap MB."
+  printf '%s %s %s %s\n' "$c" "$low" "$step" "$swap" >"$STATE/last-update"
 }
 
 # BOS-419 (DR-008, DR-023, DR-024): more allowlisted host facts, as a JSON fragment that starts with ", " so it can be
@@ -486,8 +911,17 @@ host_extra_facts() {
       # deployer reads main itself, so a failed main read is only a probe failure when HEAD fails too).
       local errf="$STATE/repo-probe.err" rc=0 ok=0
       : >"$errf" 2>/dev/null || true
-      if (GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10" timeout 20 git -C "$REPO" -c credential.helper= ls-remote origin refs/heads/main >/dev/null 2>"$errf"); then ok=1; else rc=$?; fi
-      if ((!ok)) && (GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10" timeout 20 git -C "$REPO" -c credential.helper= ls-remote origin HEAD >/dev/null 2>"$errf"); then ok=1; else ((ok)) || rc=$?; fi
+      # BOS-1584: the probe must reach origin exactly as a deploy's `g fetch` does. Git ranks GIT_SSH_COMMAND above the
+      # checkout's `core.sshCommand` (where the docs put the deploy key, `-i key -o IdentitiesOnly=yes`), so setting
+      # GIT_SSH_COMMAND to a bare `ssh` dropped the key and said "Permission denied (publickey)" on a host whose
+      # deploys work. Start from the command a deploy would use (the environment's, else the checkout's setting, else
+      # `ssh`) and only add the no-prompt options; ssh keeps the first value of an option, so the key stays.
+      local sshbase="${GIT_SSH_COMMAND:-}"
+      [[ -n $sshbase ]] || sshbase="$(g config --get core.sshCommand 2>/dev/null || true)"
+      [[ -n $sshbase ]] || sshbase="ssh"
+      local probe_ssh="$sshbase -o BatchMode=yes -o ConnectTimeout=10"
+      if (GIT_SSH_COMMAND="$probe_ssh" timeout 20 git -C "$REPO" ls-remote origin refs/heads/main >/dev/null 2>"$errf"); then ok=1; else rc=$?; fi
+      if ((!ok)) && (GIT_SSH_COMMAND="$probe_ssh" timeout 20 git -C "$REPO" ls-remote origin HEAD >/dev/null 2>"$errf"); then ok=1; else ((ok)) || rc=$?; fi
       if ((ok)); then probe=ok; else probe=failed; fi
       probed="$(now)"
       # One short line saying which part failed, secret-free: drop anything that looks like a URL or a credential,
@@ -564,7 +998,43 @@ host_extra_facts() {
     [[ $ncont =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || ncont=""
   fi
   [[ -n $ncont ]] && nparts+="${nparts:+, }\"container\": $(jstr "$ncont")"
+  # Does the running ntfy container share a Docker network with a running Boss Man server container? The server
+  # publishes to the name "ntfy", which only resolves on a shared network (under blue/green that needs
+  # deploy/ntfy-bluegreen.yml). "running" alone does not prove the server can reach it. Reported only when both are
+  # found; names of networks never leave this function.
+  if [[ -n $ncont ]]; then
+    local sids="" sid snets nnets reach=false n svcname
+    # shellcheck disable=SC2016 # the braces are a Go template for docker, not shell expansion
+    nnets="$(dk inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$ncont")" || nnets=""
+    for svcname in server server-blue server-green; do # label filters are ANDed, so one call each
+      sids+="$(dk ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}' || true) "
+    done
+    if [[ -n $nnets && -n $sids ]]; then
+      for sid in $sids; do
+        # shellcheck disable=SC2016 # Go template for docker
+        snets="$(dk inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$sid")" || snets=""
+        for n in $snets; do
+          [[ " $nnets " == *" $n "* ]] && reach=true
+        done
+      done
+      nparts+="${nparts:+, }\"serverReach\": $reach"
+    fi
+  fi
+  # BOS-1589: after an ntfy restart a phone that does not reconnect gets no push. Two host facts make that visible:
+  # when this ntfy container last started, and how many subscribers (open phone connections) it has right now.
+  # Subscribers come from ntfy's own metrics, served on an in-container-only port (deploy/ntfy.yml), read with
+  # `docker exec`; nothing is published. A count of 0 shortly after startedAt is a silent phone. Left out when unreadable.
+  if [[ -n $ncont ]]; then
+    local nstart nsubs
+    # shellcheck disable=SC2016 # Go template for docker
+    nstart="$(dk inspect -f '{{.State.StartedAt}}' "$ncont")" || nstart=""
+    [[ $nstart =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$ ]] && nparts+="${nparts:+, }\"startedAt\": $(jstr "$nstart")"
+    nsubs="$(dk exec "$ncont" wget -qO- http://localhost:9090/metrics </dev/null | sed -n 's/^ntfy_subscribers_total \([0-9][0-9]*\).*/\1/p' | head -n1)" || nsubs=""
+    [[ $nsubs =~ ^[0-9]{1,9}$ ]] && nparts+="${nparts:+, }\"subscribers\": $nsubs"
+  fi
   [[ -n $nparts ]] && out+="$sep\"ntfy\": {$nparts}"
+  # --- BOS-1004: can this host seal a phone-login password? (openssl is what "Create phone login" needs)
+  if command -v openssl >/dev/null 2>&1; then out+="$sep\"phoneLogin\": {\"openssl\": true}"; else out+="$sep\"phoneLogin\": {\"openssl\": false}"; fi
   # --- BOS-770: each BOSSMAN_NETGUARD_ALLOW line in .env, in file order, as its host:port entries only. Compose uses
   # only the last line, so two or more means an earlier list is silently ignored. Nothing else on the line is kept
   # (any token that isn't host:port is dropped), and no other key is read.
@@ -617,15 +1087,76 @@ host_extra_facts() {
   # which. A running container that is failing its health check counts as unhealthy too.
   # Only fields `docker ps` really has are asked for here (`ExitCode` is not one of them, so it comes from inspect).
   local checks="" csep="" total=0 notrun=0 unhealthy=0 maxrestart=0 line r
-  local stopping="" ssep2="" seen_ids=""
+  local stg_unhealthy=0 stg_names="" stg_sep="" stg_stopped=0 stg_stopped_names="" stg_stopped_sep=""
+  local stopping="" ssep2="" seen_ids="" unh_names="" unh_sep="" unh_why="" why_sep="" unh_where="" where_sep=""
+  # BOS-2481: a container that is still inside its health-check start period (a runner just swapped onto a new image)
+  # is settling, not unhealthy. Docker's own "(health: starting)" already covers the normal case; this also covers a
+  # failing probe reported inside the window. Reads StartedAt and the configured StartPeriod (nanoseconds); anything
+  # unreadable (no health check, inspect denied) means "not in a start period", so a real fault is never hidden.
+  in_start_period() { # cid
+    local out started period start_s now_s
+    out="$(dk inspect -f '{{.State.StartedAt}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.StartPeriod}}{{end}}' "$1" 2>/dev/null || true)"
+    started="${out%%|*}"; period="${out#*|}"
+    [[ $out == *"|"* && $period =~ ^[0-9]+$ && $period -gt 0 && -n $started ]] || return 1
+    start_s="$(date -d "$started" +%s 2>/dev/null)" || return 1
+    now_s="$(date +%s)"
+    ((now_s - start_s < period / 1000000000))
+  }
+  # BOS-2680: why Docker marked a container unhealthy, from its last health probe: the exit code, the failing streak
+  # and the first line of the probe's output, with anything that looks like a path replaced, so the panel can say
+  # why and not only which. Empty when inspect is denied or the container has no health log.
+  probe_reason() { # cid
+    local out last code streak text
+    out="$(dk inspect -f '{{.State.Health.FailingStreak}}{{range .State.Health.Log}}{{"\n"}}{{.ExitCode}} {{json .Output}}{{end}}' "$1" 2>/dev/null || true)"
+    last="$(printf '%s\n' "$out" | tail -n 1)"
+    streak="$(printf '%s\n' "$out" | head -n 1)"
+    [[ $last =~ ^(-?[0-9]+)\ (.*)$ ]] || return 0
+    code="${BASH_REMATCH[1]}"; text="${BASH_REMATCH[2]}"
+    text="${text#\"}"; text="${text%\"}"
+    text="${text%%\\n*}"                                  # first line only (JSON-escaped newline)
+    text="$(printf '%s' "$text" | sed -E 's#(^|[[:space:]])[^[:space:]]*/[^[:space:]]*#\1<path>#g; s#\\"#"#g' | tr -d '\000-\037' | cut -c1-200)"
+    [[ $streak =~ ^[0-9]+$ ]] || streak=""
+    printf 'exit %s%s%s' "$code" "${streak:+, $streak failed in a row}" "${text:+: $text}"
+  }
+  # BOS-2680: an unhealthy container is reported by its own container name, never by its compose service label: an
+  # image built by Compose hands that label on to every container made from it (the launcher's staging runners
+  # showed up as the service they were built from). Where it lives is the compose project and the boss-man.stack and
+  # boss-man.company labels, each only when set. `-` stands in for an empty label in the listing (a tab-separated
+  # empty field would be swallowed by `read`).
+  note_unhealthy() { # cid name project stack company
+    local where="" probe
+    [[ $3 && $3 != - ]] && where+="project $3"
+    [[ $4 && $4 != - ]] && where+="${where:+, }stack $4"
+    [[ $5 && $5 != - ]] && where+="${where:+, }company $5"
+    # BOS-2712: a container of the staging stack (label boss-man.stack=staging) is a separate lane with its own smoke
+    # checks. Its runner waits for a staging server that is often stopped or reset, so it is listed apart and never
+    # counted as a fault of this host. Production runners and the host's own stack carry no such label.
+    if [[ $4 == staging ]]; then
+      stg_unhealthy=$((stg_unhealthy + 1))
+      stg_names+="$stg_sep$2"; stg_sep="; "
+      return 0
+    fi
+    unhealthy=$((unhealthy + 1))
+    unh_names+="$unh_sep$2"; unh_sep="; "
+    unh_where+="$where_sep$2${where:+ ($where)}"; where_sep="; "
+    [[ $6 == restarting ]] && return 0
+    probe="$(probe_reason "$1")"
+    [[ -n $probe ]] && { unh_why+="$why_sep$2 ($probe)"; why_sep="; "; }
+    return 0
+  }
   if have_docker; then
-    local cid cname cstate_str cstatus csince csvc
+    local cid cname cstate_str cstatus csince csvc cproj cstack ccompany
     local -A exit_code=()
     # Read the stack once. `docker ps` has no exit-code field (`ExitCode` is not one of the names it accepts, and
     # asking for it makes real Docker fail), so `docker inspect` is asked afterwards for the containers that aren't
     # up. The listing is kept in a temp file so the loop can read it and the ids can be inspected before it starts.
     local listing="$STATE/containers.tsv"
-    dk ps -a --filter label=com.docker.compose.project --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}' >"$listing" 2>/dev/null || : >"$listing"
+    # BOS-2680: the launcher's runners (label boss-man.launcher=1) are listed too: production runners are built without
+    # Compose, so the compose-project filter alone never saw them. A container in both lists is counted once (by name).
+    local fmt='{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.RunningFor}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.company") "-"}}'
+    : >"$listing"
+    dk ps -a --filter label=com.docker.compose.project --format "$fmt" >>"$listing" 2>/dev/null || true
+    dk ps -a --filter label=boss-man.launcher=1 --format "$fmt" >>"$listing" 2>/dev/null || true
     local ids_nonrunning=""
     while IFS=$'\t' read -r cid _ cstate_str _; do
       [[ -n $cid && $cstate_str != running ]] && ids_nonrunning+=" $cid"
@@ -637,8 +1168,16 @@ host_extra_facts() {
       local i
       for i in "${!idsarr[@]}"; do exit_code["${idsarr[i]}"]="${ecodes[i]:-}"; done
     fi
-    while IFS=$'\t' read -r cid cname cstate_str cstatus csince _ csvc; do
+    # Is the live colour's server container running? (BOS-1584: the standby filter below needs it.)
+    local live_up=false
+    if [[ -n $colour ]]; then
+      while IFS=$'\t' read -r _ _ cstate_str _ _ _ csvc _; do
+        [[ $csvc == "server-$colour" && $cstate_str == running ]] && live_up=true
+      done <"$listing"
+    fi
+    while IFS=$'\t' read -r cid cname cstate_str cstatus csince cproj csvc cstack ccompany; do
       [[ -n $cstate_str ]] || continue
+      [[ $csvc == - ]] && csvc=""
       # One entry per container name: a stack run twice on one host (BOS-986's duplicate compose-file entry on
       # Docker01) holds two containers with the same name. Replicas have their own index (bm-worker-1 and
       # bm-worker-2), so a stopped replica beside a running one is still counted and named.
@@ -649,10 +1188,14 @@ host_extra_facts() {
       total=$((total + 1))
       if [[ $cstate_str == running ]]; then
         # A container that is up but failing its health check ("Up 2 minutes (unhealthy)") is a problem too.
-        [[ $cstatus == *unhealthy* ]] && unhealthy=$((unhealthy + 1))
+        if [[ $cstatus == *unhealthy* ]] && ! in_start_period "$cid"; then
+          note_unhealthy "$cid" "$cname" "$cproj" "$cstack" "$ccompany" running
+        fi
         continue
       fi
-      [[ $cstate_str == restarting ]] && unhealthy=$((unhealthy + 1))
+      if [[ $cstate_str == restarting ]]; then
+        note_unhealthy "$cid" "$cname" "$cproj" "$cstack" "$ccompany" restarting
+      fi
       local cexit="${exit_code[$cid]:-}"
       # Meant to stop: a one-shot whose job is done. That means a migrate/netguard helper, or any service Compose
       # starts with `restart: "no"`, and only when it exited 0. A cleanly stopped server or database has a restart
@@ -668,6 +1211,19 @@ host_extra_facts() {
       # finished window, so a stopped colour is never counted as "not running" (a colour that crashed exits non-zero
       # and is counted below).
       if [[ $cexit == 0 && $csvc =~ ^server-(blue|green)$ ]]; then continue; fi
+      # BOS-1584: the standby after a swap is stopped with `docker stop`, which ends in exit 137 when the server does not
+      # quit within the grace time. So when the live colour is known and its container is up, the other colour is meant
+      # to be stopped whatever its exit code. A crashed live colour is never hidden: it is the one that is not up.
+      if [[ -n $colour && $csvc =~ ^server-(blue|green)$ && $csvc != "server-$colour" && $live_up == true ]]; then continue; fi
+      # BOS-2781: a stopped container of the staging stack (the same label rule as BOS-2712) is listed apart, never counted
+      # as not running on this host. A restarting one is already in the staging unhealthy list above, so it isn't named twice.
+      if [[ $cstack == staging ]]; then
+        if [[ $cstate_str != restarting ]]; then
+          stg_stopped=$((stg_stopped + 1))
+          stg_stopped_names+="$stg_stopped_sep$cname"; stg_stopped_sep="; "
+        fi
+        continue
+      fi
       notrun=$((notrun + 1))
       # `exit` is a string, never bare: if instead of a number inspect returns nothing (the container was removed
       # between ps and inspect, or inspect was denied), a bare value would leave `"exit": ,` and break the whole
@@ -676,7 +1232,7 @@ host_extra_facts() {
       stopping+="$ssep2{\"name\": $(jstr "$cname"), \"status\": $(jstr "$cstate_str"), \"exit\": $(jstr "$cexit_s"), \"since\": $(jstr "$csince")}"; ssep2=", "
     done <"$listing"
     rm -f "$listing" 2>/dev/null || true
-    checks+="$csep\"container_status\": {\"total\": $total, \"notRunning\": $notrun, \"unhealthy\": $unhealthy, \"stopped\": [$stopping]}"; csep=", "
+    checks+="$csep\"container_status\": {\"total\": $total, \"notRunning\": $notrun, \"unhealthy\": $unhealthy, \"unhealthyNames\": $(jstr "${unh_names:0:450}"), \"unhealthyWhere\": $(jstr "${unh_where:0:450}"), \"unhealthyReason\": $(jstr "${unh_why:0:450}"), \"stagingUnhealthy\": $stg_unhealthy, \"stagingUnhealthyNames\": $(jstr "${stg_names:0:450}"), \"stagingStopped\": $stg_stopped, \"stagingStoppedNames\": $(jstr "${stg_stopped_names:0:450}"), \"stopped\": [$stopping]}"; csep=", "
     maxrestart=0
     while read -r r; do [[ $r =~ ^[0-9]+$ ]] && ((r > maxrestart)) && maxrestart=$r; done < <(dk ps -aq --filter label=com.docker.compose.project | xargs -r docker inspect -f '{{.RestartCount}}' 2>/dev/null || true)
     checks+="$csep\"restart_counts\": {\"max\": $maxrestart}"; csep=", "
@@ -692,10 +1248,10 @@ host_extra_facts() {
 }
 
 # One function per action, so a later phase can change what "deploy the server" means in one place.
-do_deploy_server() { (cd "$REPO" && scripts/deploy.sh --yes --no-runner --commit "$COMMIT"); }
+do_deploy_server() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" scripts/deploy.sh --yes --no-runner --commit "$COMMIT"); }
 # A restart on a single server (BOS-647): --force rebuilds and recreates what is checked out; --commit pins it to the
 # commit the request named, which main() has already checked is HEAD, so nothing new can come in.
-do_restart_server() { (cd "$REPO" && scripts/deploy.sh --yes --no-runner --force --commit "$COMMIT"); }
+do_restart_server() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" scripts/deploy.sh --yes --no-runner --force --commit "$COMMIT"); }
 # No --now: update-runner.sh builds and checks the image, then asks Boss Man to drain (inbox/drain.json) and returns,
 # so this lock is not held while runs finish. The swap itself is reported by the server.
 do_update_runner() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" scripts/update-runner.sh); }
@@ -845,6 +1401,23 @@ backup_database() {
   # Same retention as deploy.sh: only bossman-*.sql.gz, newest 14 kept.
   old="$(find "$dir" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +15 | cut -d' ' -f2-)"
   [[ -z $old ]] || while IFS= read -r f; do rm -f -- "$f"; done <<<"$old"
+  ensure_daily_backup
+}
+
+# The daily backup service (BOS-2176). Swaps name the services they start and use --no-deps, so an install made before
+# that service existed would never start it: every swap and rollback starts it here, right after its own backup. A no-op
+# when it already runs; a failure (an older Compose file without the service, a Docker hiccup) never stops the swap.
+ensure_daily_backup() {
+  # The service sees only a `daily` folder inside the backup folder. Make it here, with the backup folder's owner, so the
+  # files in it stay readable by the host user; Docker would make it root-owned. Best effort: never stops a swap.
+  local bdir="${BOSSMAN_BACKUP_DIR:-$D/..}"
+  if mkdir -p "$bdir/daily" 2>>"$LOG"; then
+    chown --reference="$bdir" "$bdir/daily" 2>/dev/null || true
+  else
+    log "Note: could not make the daily backup folder $bdir/daily."
+  fi
+  compose up -d --no-deps backup >>"$LOG" 2>&1 || log "Note: the daily backup service did not start (docker compose up -d backup); the swap goes on."
+  return 0
 }
 
 BG_RESULT="" BG_MSG="" BG_BACKUP="" BG_LIVE="" BG_IDLE="" BG_PREV=""
@@ -1085,9 +1658,28 @@ do_deploy_bluegreen() {
 
   if ((RESTART)); then log "Blue/green restart: $BG_LIVE is live; building a fresh $BG_IDLE at the same commit (${COMMIT:0:8})."
   else log "Blue/green: $BG_LIVE is live; building $BG_IDLE at ${COMMIT:0:8}."; fi
+  mem_start before-build
   backup_database || { bg_fail failed "The backup failed. Nothing was changed."; return 1; }
   g merge --ff-only --quiet "$COMMIT" || { bg_fail failed "Could not move the checkout to ${COMMIT:0:8}."; return 1; }
-  BOSSMAN_COMMIT="$COMMIT" compose build "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "Building $BG_IDLE failed."; return 1; }
+  local brc=0 bout bneterr="" bpause="${BG_BUILD_RETRY_PAUSE:-20}"
+  [[ $bpause =~ ^[0-9]{1,3}$ ]] || bpause=20
+  bout="$(mktemp "${TMPDIR:-/tmp}/bg-build.XXXXXX")"
+  bg_build() { : >"$bout"; brc=0; (cd "$REPO" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT="$COMMIT" timeout -k 30 "$BG_BUILD_SECONDS" docker compose build "server-$BG_IDLE") >"$bout" 2>&1 || brc=$?; cat "$bout" >>"$LOG"; }
+  bg_build
+  # BOS-2552: one retry when the build only failed to reach a registry (a one-off network fault, BOS-2550). Never after a
+  # timeout (124, 137) or a real build error; the first error is kept and shown in the report.
+  if ((brc != 0 && brc != 124 && brc != 137)) && grep -qiE 'network is unreachable|failed to fetch anonymous token|TLS handshake timeout|i/o timeout|connection reset by peer|no such host|temporary failure in name resolution' "$bout"; then
+    bneterr="$(grep -iE 'network is unreachable|failed to fetch anonymous token|TLS handshake timeout|i/o timeout|connection reset by peer|no such host|temporary failure in name resolution' "$bout" | head -1 | cut -c1-300)"
+    log "Building $BG_IDLE failed on a registry or network error ($bneterr). Trying once more in ${bpause}s."
+    sleep "$bpause"
+    bg_build
+  fi
+  rm -f "$bout"
+  if ((brc == 124 || brc == 137)); then pre_fail "Building $BG_IDLE did not finish within $((BG_BUILD_SECONDS / 60)) minutes, so it was stopped."; return 1; fi
+  ((brc == 0)) || { pre_fail "Building $BG_IDLE failed.${bneterr:+ The first attempt failed on a registry or network error ($bneterr) and the retry failed too.}"; return 1; }
+  # BOS-2924: drop build cache older than the keep age (never fails the deploy; skipped if the checkout has no script).
+  [[ ! -f $REPO/scripts/prune-build-cache.sh ]] || (cd "$REPO" && timeout 300 bash scripts/prune-build-cache.sh) >>"$LOG" 2>&1 || true
+  mem_sample after-build
   # Expand-only migrations: the live colour keeps working on the new schema.
   BOSSMAN_MIGRATE_TAG="$BG_IDLE" compose run --rm --no-deps migrate >>"$LOG" 2>&1 || { pre_fail "The migration failed (the database rolled it back)."; return 1; }
   compose up -d --no-deps --force-recreate "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "Starting $BG_IDLE failed."; return 1; }
@@ -1096,6 +1688,7 @@ do_deploy_bluegreen() {
   wait_ready "server-$BG_IDLE" standby "$COMMIT" "$BG_READY_SECONDS" || { pre_fail "$BG_IDLE did not come up as a standby at ${COMMIT:0:8} within ${BG_READY_SECONDS}s.$(colour_log_tail "$BG_IDLE")"; return 1; }
   # A login-free read straight from the idle colour (not through the proxy).
   [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The smoke test on $BG_IDLE failed (GET /api/setup)."; return 1; }
+  mem_sample standby-up
 
   log "Smoke test passed. Handing over: demote $BG_LIVE, promote $BG_IDLE."
   compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "Could not signal $BG_LIVE."; return 1; }
@@ -1110,6 +1703,10 @@ do_deploy_bluegreen() {
     else bg_fail failed "$why The switch-back ALSO failed: $(recovery_hint) Backup: $BG_BACKUP"; fi
     return 1
   fi
+  mem_sample after-handover
+  # BOS-2925: the swap is finished and the old colour stays up as the standby (its image is in use, so it stays). Drop old
+  # untagged images; never fails the deploy.
+  [[ ! -f $REPO/scripts/prune-images.sh ]] || (cd "$REPO" && timeout 300 bash scripts/prune-images.sh) >>"$LOG" 2>&1 || true
 
   printf 'old=%s new=%s deadline=%s commit=%s prev=%s\n' "$BG_LIVE" "$BG_IDLE" "$(($(date +%s) + SOAK_SECONDS))" "$COMMIT" "$BG_PREV" >"$STATE/soak"
   BG_RESULT=deployed
@@ -1131,6 +1728,7 @@ soak_end() { # old commit prev soakfile: time is up and the live colour is fine
   log "Soak over: stopping the old colour ($1)."
   stop_colour "$1" || true
   rm -f "$4"
+  mem_report
   # The end of the window: the same checklist with the old colour now planned to be stopped.
   if ! stack_check "$2" "$SOAK_CHECK_SECONDS" end stopped; then log "End-of-window check: $VERIFY_WHY"; health_degraded "$2" "$3"; fi
 }
@@ -1145,6 +1743,7 @@ soak_tick() {
   [[ -n $commit && $old != "$new" ]] || { log "Ignoring a malformed $f."; ((DRY)) || rm -f "$f"; return 0; }
   if ((DRY)); then log "[dry-run] a soak is running: $new live, $old standby until $deadline"; return 0; fi
   [[ $(live_colour || true) == "$new" ]] || { log "The proxy no longer points at $new; ending the soak."; rm -f "$f"; return 0; }
+  mem_sample window
   if stack_check "$commit" "$SOAK_CHECK_SECONDS" soak standby; then
     rm -f "$STATE/last-health-alert"
     if (($(date +%s) >= deadline)); then soak_end "$old" "$commit" "$prev" "$f"; fi
@@ -1159,6 +1758,7 @@ soak_tick() {
     if (($(date +%s) >= deadline)); then soak_end "$old" "$commit" "$prev" "$f"; return 0; fi
     health_degraded "$commit" "$prev"; return 0
   fi
+  mem_report
   BG_LIVE="$old" BG_IDLE="$new" BG_PREV="$prev"
   # The record names the commit that failed (to_commit), as a swap-time rollback does, and the one we are back on (from_commit).
   REQ_ID="auto-rollback-$(date +%s)" TARGET=server STARTED="$(now)" FROM="$prev" COMMIT="$commit"
@@ -1258,11 +1858,299 @@ recover_interrupted() {
   finish failed "The ${TARGET:-deploy} run for ${COMMIT:0:8} was cut off before it finished (the deployer was stopped part-way).$reset Check what runs before deploying again."
 }
 
+# ---- The staging lane (BOS-1472, docs/22-staging.md) ----
+# Staging has its own request, status and history files, so it never shares a slot with production's. It runs under the
+# same lock as everything else (one deployer run at a time), and only when no production request is waiting. It deploys
+# commits that are on main, with the staging checkout's own scripts/deploy-staging.sh, then the smoke checks. Nothing from
+# the request reaches a command line unchecked: the commit is 40 hex characters and must be an ancestor of origin/main.
+S_ID="" S_COMMIT="" S_STARTED="" S_KV=()
+write_staging_status() { # result message
+  ((DRY)) && { log "[dry-run] staging status: $1: $2"; return 0; }
+  local ended="" out=staging-status.json
+  case $1 in running | held) ;; *) ended="$(now)" ;; esac
+  # BOS-2592: a refused request (rate limit, replay, not on main, ...) goes to staging-refused.json, never over staging-status.json,
+  # so the last real deploy (and the log_tail of a failure) stays readable until a real deploy replaces it (production: BOS-1469).
+  [[ $1 == rejected ]] && out=staging-refused.json
+  json id="$S_ID" target=staging result="$1" message="$2" to_commit="$S_COMMIT" started="$S_STARTED" ended="$ended" at="${ended:-$S_STARTED}" ${S_KV[@]+"${S_KV[@]}"} >"$OUTBOX/$out.tmp"
+  chmod 644 "$OUTBOX/$out.tmp"
+  mv "$OUTBOX/$out.tmp" "$OUTBOX/$out"
+  [[ -z $ended ]] || cat "$OUTBOX/$out" >>"$OUTBOX/staging-history.jsonl"
+}
+# The last 30 lines this staging run added to the deployer log (from byte offset $1), short lines, secrets blanked, at most
+# 2500 characters, so a failed run's reason is readable from the staging record without opening the host.
+staging_log_tail() { # offset
+  [[ -f $LOG ]] || return 0
+  tail -c +"$(($1 + 1))" "$LOG" 2>/dev/null | tail -n 30 | cut -c1-200 \
+    | sed -E 's/(authorization[=: ]+)(bearer|basic)[ ]+[^ ]+/\1[redacted]/Ig; s/(bearer[ ]+)[^ ]+/\1[redacted]/Ig; s/((token|secret|password|passwd|api[_-]?key|authorization|bearer|credential)[A-Za-z0-9_-]*[=: ]+)[^ ]+/\1[redacted]/Ig; s/(ghp_|github_pat_|sk-|xox[bp]-)[A-Za-z0-9_-]+/[redacted]/g; s#(https?://)[^/@ ]+@#\1[redacted]@#g' \
+    | tail -c 2500 || true
+}
+staging_done() { log "staging $1: $2"; write_staging_status "$1" "$2"; return 0; } # result message: record the outcome; the tick goes on
+staging_lane_file() { # tells the server whether the lane is on, so it only offers a staging target when it can be used
+  ((DRY)) && return 0
+  local on=false origin=""; [[ -z $STAGING_DIR ]] || on=true
+  # Which repository the staging checkout follows (credentials, if any, dropped). The server offers the staging target only to a
+  # company whose project is this repository, so another company's fork can never ask this host to deploy (BOS-1472 review).
+  if [[ $on == true ]]; then origin="$(staging_git remote get-url origin 2>/dev/null | sed -E 's#//[^@/]*@#//#' | head -n 1 || true)"; fi
+  json configured="$on" origin="$origin" >"$OUTBOX/staging-lane.json.tmp"
+  chmod 644 "$OUTBOX/staging-lane.json.tmp"; mv "$OUTBOX/staging-lane.json.tmp" "$OUTBOX/staging-lane.json"
+}
+staging_git() { (umask 022; git -c safe.directory="$STAGING_DIR" -C "$STAGING_DIR" "$@"); }
+smoke_credentials_ok() { # the smoke account file: a plain file of ours, mode 600
+  local f="$D/smoke-credentials"
+  [[ -f $f && ! -L $f && $(stat -c %u "$f") == "$(id -u)" && $(stat -c %a "$f") =~ ^[0-7]00$ ]]
+}
+# A staging deploy that was cut off (host restart, killed deployer, out of memory) leaves staging-status.json at "running" for
+# ever, and the server then refuses every later staging request. Same rule as recover_interrupted: we hold the lock here, so
+# nothing is running; say so. Files only; no container is touched.
+recover_staging_interrupted() {
+  local sf="$OUTBOX/staging-status.json" st
+  [[ -f $sf && ! -L $sf ]] || return 0
+  st="$(cat "$sf")"
+  [[ $(jfield result <<<"$st") == running ]] || return 0
+  ((DRY)) && { log "[dry-run] the last staging run was cut off (status still 'running'); a real tick would mark it failed"; return 0; }
+  S_ID="$(jfield id <<<"$st")" S_COMMIT="$(jfield to_commit <<<"$st")" S_STARTED="$(jfield started <<<"$st")" S_KV=(smoke=skipped)
+  [[ -z $S_ID ]] && S_ID="interrupted-$(date +%s)"
+  staging_done failed "The staging deploy of ${S_COMMIT:0:8} was cut off before it finished (the deployer was stopped part-way). Check what staging runs, then ask again; scripts/deploy-staging.sh --rollback in the staging folder puts the last good commit back."
+}
+staging_tick() {
+  local sreq="$INBOX/staging-request.json"
+  staging_lane_file
+  [[ -e $sreq || -L $sreq ]] || return 0
+  if [[ -z $STAGING_DIR ]]; then
+    # Lane off: answer once so the requester isn't left waiting, and drop the file.
+    S_ID="" S_COMMIT="" S_STARTED="$(now)"
+    # Read the id only from a plain file (a symlink could point at a file the server can't read) and only if it looks like a UUID.
+    if [[ -f $sreq && ! -L $sreq ]]; then S_ID="$(jfield id <"$sreq" 2>/dev/null || true)"; fi
+    [[ $S_ID =~ ^[0-9a-fA-F-]{36}$ ]] || S_ID=""
+    ((DRY)) || rm -f "$sreq"
+    staging_done rejected "Rejected: staging is not configured on this host (STAGING_DIR in host.conf is empty)."; return 0
+  fi
+  [[ $STAGING_RATE_LIMIT_SECONDS =~ ^[0-9]{1,6}$ && $STAGING_TIMEOUT_SECONDS =~ ^[0-9]{1,6}$ ]] || { log "STAGING_RATE_LIMIT_SECONDS and STAGING_TIMEOUT_SECONDS must be whole numbers; the staging lane is skipped."; return 0; }
+  # Staging must not starve production: held while an update would not have the memory it needs (BOS-420's numbers).
+  if [[ -n ${MEM_AVAIL:-} && -n ${NEED_MB:-} ]] && ((MEM_AVAIL < NEED_MB)); then
+    S_ID="" S_COMMIT="" S_STARTED="$(now)"; S_KV=()
+    if [[ -f $sreq && ! -L $sreq ]]; then S_ID="$(jfield id <"$sreq" 2>/dev/null || true)"; fi
+    [[ -z $S_ID || ! $S_ID =~ ^[0-9a-fA-F-]{36}$ ]] && S_ID=""
+    write_staging_status held "Held: only $MEM_AVAIL MB of memory is free and an update needs $NEED_MB MB. The staging deploy runs when memory frees up."
+    return 0
+  fi
+  local mine="$STATE/staging-request.$$.json"
+  if ((DRY)); then cp -P "$sreq" "$mine"; else mv -T "$sreq" "$mine"; fi
+  S_STARTED="$(now)" S_ID="" S_COMMIT="" S_KV=()
+  local flat id commit target at by k
+  if [[ ! -f $mine || -L $mine ]] || (($(stat -c %s "$mine") > 4096)) || [[ $(LC_ALL=C tr -d '\0' <"$mine" | wc -c) -ne $(stat -c %s "$mine") ]]; then
+    rm -f "$mine"; staging_done rejected "Rejected: the request file is not a plain file under 4 KB."; return 0
+  fi
+  flat="$(LC_ALL=C tr -d ' \t\r\n' <"$mine")"; rm -f "$mine"
+  local pair='"[A-Za-z]{1,32}":"[A-Za-z0-9_.:+-]{0,64}"'
+  local ok=1
+  [[ $flat =~ ^\{$pair(,$pair)*\}$ ]] || ok=0
+  if ((ok)); then for k in id target commit requestedAt approvedBy; do
+    [[ $(grep -oE "\"$k\":" <<<"${flat//,/$'\n'}" | wc -l) -eq 1 ]] || ok=0
+  done; fi
+  id="$(jfield id <<<"$flat")" target="$(jfield target <<<"$flat")" commit="$(jfield commit <<<"$flat")"
+  at="$(jfield requestedAt <<<"$flat")" by="$(jfield approvedBy <<<"$flat")"
+  [[ $id =~ ^[0-9a-fA-F-]{36}$ && $target == staging && $commit =~ ^[0-9a-f]{40}$ && $by =~ ^[A-Za-z0-9_.-]{1,64}$ && $at =~ ^[0-9T:.+Z-]{10,40}$ ]] || ok=0
+  if ((!ok)); then staging_done rejected "Rejected: the staging request file does not match the expected format."; return 0; fi
+  S_ID=$id S_COMMIT=$commit
+  if [[ -s $OUTBOX/staging-history.jsonl ]] && grep -qE "\"id\":[[:space:]]*\"$id\"" "$OUTBOX/staging-history.jsonl"; then
+    staging_done rejected "Rejected: this staging request was already handled."; return 0
+  fi
+  [[ -d $STAGING_DIR/.git || -f $STAGING_DIR/.git ]] || { staging_done failed "The staging folder (STAGING_DIR) is not a git checkout."; return 0; }
+  [[ -x $STAGING_DIR/scripts/deploy-staging.sh ]] || { staging_done failed "The staging checkout has no scripts/deploy-staging.sh to run."; return 0; }
+  # Only merged work: staging's launcher holds the host's Docker socket, so a commit nobody reviewed must not go there unasked.
+  staging_git fetch --quiet origin main || { staging_done rejected "Rejected: git fetch from GitHub failed in the staging checkout."; return 0; }
+  if ! staging_git cat-file -e "$commit^{commit}" 2>/dev/null || ! staging_git merge-base --is-ancestor "$commit" origin/main; then
+    staging_done rejected "Rejected: ${commit:0:8} is not on main. Staging only takes merged commits, because its launcher holds the host's Docker socket."; return 0
+  fi
+  # A commit from before the lane existed has no smoke script: it can't be checked, so it isn't deployed.
+  if ! staging_git cat-file -e "$commit:scripts/smoke-staging.sh" 2>/dev/null; then
+    staging_done rejected "Rejected: ${commit:0:8} is older than the staging lane (it has no scripts/smoke-staging.sh), so it can't be checked. Ask for a newer commit on main."; return 0
+  fi
+  local last wait
+  last="$(cat "$STATE/last-staging" 2>/dev/null || echo 0)"
+  wait=$((last + STAGING_RATE_LIMIT_SECONDS - $(date +%s)))
+  if ((wait > 0)); then staging_done rejected "Rejected: only one staging deploy every $((STAGING_RATE_LIMIT_SECONDS / 60)) minutes. Try again in $(((wait + 59) / 60)) minute(s)."; return 0; fi
+  if ((DRY)); then log "[dry-run] staging checks passed: would run scripts/deploy-staging.sh ${commit:0:8} in the staging folder, then the smoke checks"; return 0; fi
+
+  printf '%s\n' "$(date +%s)" >"$STATE/last-staging"
+  write_staging_status running "Running: staging ${commit:0:8}"
+  log "Running the staging deploy for ${commit:0:8} (request $id)."
+  local before="" rc=0 log_from=0
+  log_from="$(stat -c %s "$LOG" 2>/dev/null || echo 0)"
+  have_docker && before="$(docker ps -q --filter "label=com.docker.compose.project=${SMOKE_PRODUCTION_PROJECT:-boss-man}" 2>/dev/null | sort | paste -sd, - || true)"
+  # BOSSMAN_PRODUCTION_DIRS: staging's isolation checks compare against production's folder, wherever it is.
+  (cd "$STAGING_DIR" && BOSSMAN_PRODUCTION_DIRS="$REPO" timeout "$STAGING_TIMEOUT_SECONDS" scripts/deploy-staging.sh "$commit") >>"$LOG" 2>&1 || rc=$?
+  if ((rc != 0)); then
+    S_KV=(smoke=skipped)
+    local tail_text
+    tail_text="$(staging_log_tail "$log_from")"
+    [[ -z $tail_text ]] || S_KV+=("log_tail=$tail_text")
+    staging_done failed "The staging deploy of ${commit:0:8} stopped with an error (exit $rc). The last lines of its log are in the staging record (log_tail); the deployer log on the host has the rest. Staging was not rolled back: scripts/deploy-staging.sh --rollback in the staging folder does that."; return 0
+  fi
+  # The smoke checks, from the checkout just deployed (merged code, like the deploy script itself).
+  local sm="$STAGING_DIR/scripts/smoke-staging.sh" out="" src=0 name res why img="" failed=""
+  if [[ -x $sm ]]; then
+    if smoke_credentials_ok; then export SMOKE_CREDENTIALS="$D/smoke-credentials"; else unset SMOKE_CREDENTIALS; fi
+    out="$(SMOKE_PRODUCTION_BEFORE="$before" timeout 300 "$sm" "$STAGING_DIR" "$commit" 2>>"$LOG")" || src=$?
+    while IFS=$'\t' read -r name res why; do
+      [[ $name =~ ^[a-z_]{1,32}$ && $res =~ ^(pass|fail|skipped)$ ]] || continue
+      S_KV+=("check_$name=$res" "why_$name=${why:0:200}")
+      [[ $res != fail ]] || failed+="${failed:+, }$name"
+      if [[ $name == runner && $why =~ image\ ([A-Za-z0-9._-]{1,64})$ ]]; then img="${BASH_REMATCH[1]}"; fi
+    done <<<"$out"
+    if [[ -n $failed ]]; then S_KV=(smoke=failed failed_checks="$failed" "${S_KV[@]}")
+    elif ((src != 0)); then S_KV=(smoke=failed failed_checks=smoke-script "${S_KV[@]}")
+    else S_KV=(smoke=passed "${S_KV[@]}"); fi
+  else
+    S_KV=(smoke=skipped)
+  fi
+  [[ -z $img ]] || S_KV+=(runner_image="$img")
+  staging_done deployed "Staging runs ${commit:0:8}.${failed:+ Smoke checks failed: $failed.}"
+}
+
+# BOS-1004: "Create phone login". The server asks (inbox/phone-login.json) for the phone's read-only ntfy user; this
+# makes it inside the ntfy container and hands the password back sealed (RSA-OAEP) to a public key that only the
+# server's memory holds the private half of. The password is never written anywhere in the clear: not the inbox, the
+# outbox, the history, the log or the webhook, and never on a command line (it reaches ntfy through the environment).
+# The request is data only. Every field is checked against its own pattern, and the only commands that run inside the
+# container are these fixed ones: ntfy user list | user add | user change-pass | access <user> <topic> read-only.
+PHONE_USER='phone-read' # the only account this request may make or reset: the server is not trusted to pick another (an owner's admin login would be one reset away)
+# BOS-1581: action "setup" makes (or finds) the one account Boss Man itself publishes with, write-only on the topic, and
+# one access token for it. Same rules: the user is fixed here, and the token goes back sealed like the password does.
+PUBLISH_USER='bossman-publish'
+PHONE_SEAL_OPTS=(-pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256)
+PL_USER=""
+phone_result() { # id result message [sealed]: the answer the server polls for. Only the sealed (encrypted) password is ever in it.
+  json id="$1" result="$2" message="$3" sealed="${4:-}" at="$(now)" >"$OUTBOX/phone-login.json.tmp"
+  chmod 644 "$OUTBOX/phone-login.json.tmp"; mv "$OUTBOX/phone-login.json.tmp" "$OUTBOX/phone-login.json"
+  printf '%s %s %s %s\n' "$(now)" "$1" "$2" "${PL_USER:--}" >>"$STATE/phone-login.log" # history: no secret
+  log "Phone login $2 (request $1, user ${PL_USER:--})."
+}
+ntfy_exec() { # container-id args...: a fixed ntfy command in the container; a NTFY_PASSWORD set by the caller is passed on through the environment
+  local cid=$1; shift
+  timeout 30 docker exec -e NTFY_PASSWORD "$cid" ntfy "$@" </dev/null 2>&1
+}
+phone_setup_run() { # id user topic workdir cid: BOS-1581. Make or find the publish user, its write-only access and its token; seal the token.
+  local id=$1 user=$2 topic=$3 td=$4 cid=$5 out pw tok made=0
+  # Only fixed commands: ntfy user list | user add | access <user> <topic> write-only | token list <user> | token add <user>.
+  # Running it again finds all three and adds nothing. The token is only ever in the sealed answer.
+  if ! out="$(ntfy_exec "$cid" user list)"; then phone_result "$id" failed "Failed: ntfy could not list its users: $(head -n 1 <<<"$out" | cut -c1-160)"; return 0; fi
+  if ! grep -qE "^user $user( |$)" <<<"$out"; then
+    # The account needs a password to exist; nobody is ever shown it (Boss Man signs in with the token), so it is thrown away.
+    pw="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 24)" || true
+    [[ ${#pw} -eq 24 ]] || { phone_result "$id" failed "Failed: could not make a password."; return 0; }
+    out="$(NTFY_PASSWORD="$pw" ntfy_exec "$cid" user add --role=user "$user")" || { phone_result "$id" failed "Failed: ntfy could not add the user: $(head -n 1 <<<"${out//$pw/***}" | cut -c1-160)"; return 0; }
+    made=1
+  fi
+  out="$(ntfy_exec "$cid" access "$user" "$topic" write-only)" || { phone_result "$id" failed "Failed: ntfy refused the write-only access on topic $topic: $(head -n 1 <<<"$out" | cut -c1-160). Press the button again to retry."; return 0; }
+  out="$(ntfy_exec "$cid" token list "$user")" || { phone_result "$id" failed "Failed: ntfy could not list the tokens of $user: $(head -n 1 <<<"$out" | cut -c1-160)"; return 0; }
+  tok="$(grep -oE 'tk_[a-z0-9]{29}' <<<"$out" | head -n 1 || true)"
+  if [[ -z $tok ]]; then
+    out="$(ntfy_exec "$cid" token add "$user")" || { phone_result "$id" failed "Failed: ntfy could not make a token for $user: $(head -n 1 <<<"$out" | cut -c1-160)"; return 0; }
+    tok="$(grep -oE 'tk_[a-z0-9]{29}' <<<"$out" | head -n 1 || true)"
+    made=1
+  fi
+  [[ $tok =~ ^tk_[a-z0-9]{29}$ ]] || { phone_result "$id" failed "Failed: ntfy answered in a form this deployer did not expect, so no token was read."; return 0; }
+  local sealed
+  sealed="$(printf '%s' "$tok" | openssl pkeyutl -encrypt -pubin -keyform DER -inkey "$td/pub.der" "${PHONE_SEAL_OPTS[@]}" 2>/dev/null | base64 -w0)" || sealed=""
+  [[ $sealed =~ ^[A-Za-z0-9+/]{100,}={0,2}$ ]] || { phone_result "$id" failed "Failed: could not seal the token."; return 0; }
+  if ((made)); then phone_result "$id" setup "Made the publish user $user with write-only access to topic $topic and a token." "$sealed"
+  else phone_result "$id" setup "The publish user $user, its write-only access to topic $topic and its token were already there. Nothing was changed." "$sealed"; fi
+}
+phone_login_run() { # file: handle one request; never exits the deployer
+  local f=$1 flat k id action user topic pubkey now_s last
+  PL_USER=""
+  [[ -f $f && ! -L $f && $(stat -c %s "$f") -le 2048 ]] || { log "Phone login request ignored: not a plain file under 2 KB."; return 0; }
+  [[ $(LC_ALL=C tr -d '\0' <"$f" | wc -c) -eq $(stat -c %s "$f") ]] || { log "Phone login request ignored: unexpected format."; return 0; }
+  flat="$(LC_ALL=C tr -d ' \t\r\n' <"$f")"
+  local pair='"[A-Za-z]{1,32}":"[A-Za-z0-9+/=_.:-]{0,1024}"'
+  [[ $flat =~ ^\{$pair(,$pair)*\}$ ]] || { log "Phone login request ignored: unexpected format."; return 0; }
+  [[ $(tr ',' '\n' <<<"$flat" | wc -l) -eq 5 ]] || { log "Phone login request ignored: unexpected fields."; return 0; }
+  for k in id action user topic pubkey; do
+    [[ $(grep -oE "\"$k\":" <<<"${flat//,/$'\n'}" | wc -l) -eq 1 ]] || { log "Phone login request ignored: unexpected fields."; return 0; }
+  done
+  id="$(jfield id <<<"$flat")" action="$(jfield action <<<"$flat")" user="$(jfield user <<<"$flat")"
+  topic="$(jfield topic <<<"$flat")" pubkey="$(jfield pubkey <<<"$flat")"
+  [[ $id =~ ^[0-9a-fA-F-]{36}$ ]] || { log "Phone login request ignored: bad id."; return 0; }
+  if grep -qs " $id " "$STATE/phone-login.log"; then log "Phone login request $id ignored: already handled."; return 0; fi
+  PL_USER=$user
+  [[ $action =~ ^(create|reset|setup)$ ]] || { PL_USER=-; phone_result "$id" rejected "Rejected: the action must be create, reset or setup."; return 0; }
+  if [[ $action == setup ]]; then
+    if [[ $user != "$PUBLISH_USER" ]]; then PL_USER=-; phone_result "$id" rejected "Rejected: the ntfy setup can only be made for the user $PUBLISH_USER."; return 0; fi
+  elif [[ $user != "$PHONE_USER" ]]; then PL_USER=-; phone_result "$id" rejected "Rejected: a phone login can only be made for the user $PHONE_USER."; return 0; fi
+  [[ $topic =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { phone_result "$id" rejected "Rejected: the topic may only have letters, digits, - and _ (1 to 64)."; return 0; }
+  [[ $pubkey =~ ^[A-Za-z0-9+/]{100,900}={0,2}$ ]] || { phone_result "$id" rejected "Rejected: the sealing key is not valid."; return 0; }
+  now_s="$(date +%s)"; last="$(cat "$STATE/last-phone-login" 2>/dev/null || echo 0)"
+  [[ $last =~ ^[0-9]+$ ]] || last=0
+  if ((last + 30 > now_s)); then phone_result "$id" rejected "Rejected: one phone login every 30 seconds. Try again in a moment."; return 0; fi
+  printf '%s\n' "$now_s" >"$STATE/last-phone-login"
+  command -v openssl >/dev/null 2>&1 || { phone_result "$id" failed "Failed: openssl is not installed on the host, which is needed to seal the password."; return 0; }
+  have_docker || { phone_result "$id" unavailable "The ntfy add-on is not installed here (this host has no Docker)."; return 0; }
+  local td; td="$(umask 077; mktemp -d "$STATE/pl.XXXXXX")" || { phone_result "$id" failed "Failed: could not make a private work folder."; return 0; }
+  # The public key must parse as a 2048-bit or larger RSA key before anything in ntfy is touched.
+  local keytext bits
+  printf '%s' "$pubkey" | base64 -d >"$td/pub.der" 2>/dev/null || true
+  keytext="$(openssl pkey -pubin -inform DER -in "$td/pub.der" -noout -text 2>/dev/null)" || keytext=""
+  bits="$(sed -n 's/^.*Public-Key: (\([0-9]*\) bit).*$/\1/p' <<<"$keytext" | head -n 1)"
+  if ! grep -q '^Modulus' <<<"$keytext" || [[ ! $bits =~ ^[0-9]+$ ]] || ((bits < 2048)); then
+    rm -rf "$td"; phone_result "$id" rejected "Rejected: the sealing key is not an RSA key of 2048 bits or more."; return 0
+  fi
+  local cids ncids cid
+  cids="$(timeout 10 docker ps --filter "label=com.docker.compose.service=ntfy" --format '{{.ID}}' 2>/dev/null)" || cids=""
+  ncids="$(grep -c . <<<"$cids" || true)"
+  if [[ $ncids != 1 ]]; then
+    rm -rf "$td"
+    if [[ $ncids == 0 ]]; then phone_result "$id" unavailable "The ntfy add-on is not set up or not running on this host."
+    else phone_result "$id" failed "Failed: more than one running container is labelled as ntfy, so it is not clear which to change."; fi
+    return 0
+  fi
+  cid="$cids"
+  [[ $cid =~ ^[0-9a-f]{12,64}$ ]] || { rm -rf "$td"; phone_result "$id" failed "Failed: docker named the ntfy container in a form that was not expected."; return 0; }
+  if [[ $action == setup ]]; then phone_setup_run "$id" "$user" "$topic" "$td" "$cid"; rm -rf "$td"; return 0; fi
+  # The password is made and sealed before anything changes, so a failure here leaves ntfy as it was.
+  local pw sealed out exists=0
+  pw="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 24)" || true
+  if [[ ${#pw} -ne 24 ]]; then rm -rf "$td"; phone_result "$id" failed "Failed: could not make a password."; return 0; fi
+  sealed="$(printf '%s' "$pw" | openssl pkeyutl -encrypt -pubin -keyform DER -inkey "$td/pub.der" "${PHONE_SEAL_OPTS[@]}" 2>/dev/null | base64 -w0)" || sealed=""
+  rm -rf "$td"
+  [[ $sealed =~ ^[A-Za-z0-9+/]{100,}={0,2}$ ]] || { phone_result "$id" failed "Failed: could not seal the password."; return 0; }
+  if ! out="$(ntfy_exec "$cid" user list)"; then phone_result "$id" failed "Failed: ntfy could not list its users: $(head -n 1 <<<"${out//$pw/***}" | cut -c1-160)"; return 0; fi
+  grep -qE "^user $user( |$)" <<<"$out" && exists=1
+  if [[ $action == create && $exists == 1 ]]; then phone_result "$id" exists "The user $user already exists. Reset its password to get a new one."; return 0; fi
+  if [[ $action == reset && $exists == 0 ]]; then phone_result "$id" missing "The user $user does not exist yet. Create it first."; return 0; fi
+  if [[ $action == create ]]; then
+    out="$(NTFY_PASSWORD="$pw" ntfy_exec "$cid" user add --role=user "$user")" || { phone_result "$id" failed "Failed: ntfy could not add the user: $(head -n 1 <<<"${out//$pw/***}" | cut -c1-160)"; return 0; }
+  else
+    out="$(NTFY_PASSWORD="$pw" ntfy_exec "$cid" user change-pass "$user")" || { phone_result "$id" failed "Failed: ntfy could not change the password: $(head -n 1 <<<"${out//$pw/***}" | cut -c1-160)"; return 0; }
+  fi
+  # Always (re)applied: a repeat fixes drift. Read-only on this one topic, never more.
+  out="$(ntfy_exec "$cid" access "$user" "$topic" read-only)" || { phone_result "$id" failed "Failed: the user $user was set up but ntfy refused its read-only access: $(head -n 1 <<<"$out" | cut -c1-160). Use Reset password to try again."; return 0; }
+  if [[ $action == create ]]; then phone_result "$id" created "Created the read-only user $user for topic $topic." "$sealed"
+  else phone_result "$id" reset "Changed the password of $user and re-applied read-only access to topic $topic." "$sealed"; fi
+}
+handle_phone_login() {
+  local req="$INBOX/phone-login.json"
+  [[ -e $req || -L $req ]] || return 0
+  if ((DRY)); then log "[dry-run] a phone-login request is waiting; a real tick would handle it"; return 0; fi
+  local mine="$STATE/phone-login.$$.json"
+  mv -T "$req" "$mine" 2>/dev/null || return 0
+  phone_login_run "$mine" || true
+  rm -f "$mine"
+}
+
 main() {
   local req="$INBOX/request.json"
   # What this host says about itself (BOS-427), refreshed every tick, so an owner card's steps can be
   # checked against the real folders before they reach the owner.
   write_host_facts || true  # never let a stat failure stop a deploy
+  # Free memory against what an update needs (BOS-420), and whether a waiting request is held for it. A failure
+  # here never stops a deploy: with no numbers, nothing is held.
+  if ((!ROLLBACK)); then
+    { read_memory && need_memory; } || true
+    if [[ -e $req || -L $req ]] && held_for_memory "$req"; then HOLDING="low memory"; else ((DRY)) || rm -f "$STATE/holding"; fi
+    write_headroom || true
+  fi
   if ((ROLLBACK)); then
     bluegreen_enabled || { echo "ERROR: this install does not use blue/green; use scripts/deploy.sh --rollback." >&2; exit 1; }
     local rrc=0
@@ -1296,32 +2184,44 @@ main() {
     fi
     log "Baseline renewed, but the checklist still fails: $VERIFY_WHY"; exit 1
   fi
+  handle_phone_login
   recover_interrupted
+  recover_staging_interrupted
   if bluegreen_enabled; then soak_tick; fi
-  if [[ ! -e $req && ! -L $req ]]; then refresh_available; exit 0; fi
+  if [[ ! -e $req && ! -L $req ]]; then staging_tick || log "The staging lane stopped with an error; production is unaffected."; refresh_available; exit 0; fi
+  # The floor: left in the inbox, so the next minute looks again.
+  [[ -z $HOLDING ]] || exit 0
 
   # Take the file by renaming it: the server can then no longer change it, and a symlink is
   # moved as a symlink rather than followed.
   local mine="$STATE/request.$$.json"
   if ((DRY)); then cp -P "$req" "$mine"; else mv -T "$req" "$mine"; fi
-  trap 'rm -f "$mine"' EXIT
+  MINE=$mine
   STARTED="$(now)"; FROM="$(g rev-parse HEAD 2>/dev/null || true)"
 
   [[ -f $mine && ! -L $mine && $(stat -c %s "$mine") -le 4096 ]] || finish rejected "Rejected: the request file is not a plain file under 4 KB."
   # The request is untrusted: it must be one flat object whose five fields are plain strings of safe characters.
   # Whitespace is dropped first, so the shape check below is one strict pattern; nothing is evaluated or sourced.
   local k flat id target commit at by
-  [[ $(LC_ALL=C tr -d '\0' <"$mine" | wc -c) -eq $(stat -c %s "$mine") ]] || finish rejected "Rejected: the request file does not match the expected format."
+  # BOS-2213: each refusal below names which check failed (a fixed word, never the request's own text), so a
+  # rejected request in a gate log shows whether the file was empty, damaged or had a bad id or commit. The
+  # message still starts with the old sentence, and no check is looser than before.
+  local fmt="Rejected: the request file does not match the expected format"
+  [[ $(LC_ALL=C tr -d '\0' <"$mine" | wc -c) -eq $(stat -c %s "$mine") ]] || finish rejected "$fmt (it holds a NUL byte)."
   flat="$(LC_ALL=C tr -d ' \t\r\n' <"$mine")"
   local pair='"[A-Za-z]{1,32}":"[A-Za-z0-9_.:+-]{0,64}"'
-  [[ $flat =~ ^\{$pair(,$pair)*\}$ ]] || finish rejected "Rejected: the request file does not match the expected format."
+  [[ -n $flat ]] || finish rejected "$fmt (the file is empty)."
+  [[ $flat =~ ^\{$pair(,$pair)*\}$ ]] || finish rejected "$fmt (it is not one flat object of short plain strings)."
   for k in id target commit requestedAt approvedBy; do
-    [[ $(grep -oE "\"$k\":" <<<"${flat//,/$'\n'}" | wc -l) -eq 1 ]] || finish rejected "Rejected: the request file does not match the expected format."
+    [[ $(grep -oE "\"$k\":" <<<"${flat//,/$'\n'}" | wc -l) -eq 1 ]] || finish rejected "$fmt (the field $k is missing or repeated)."
   done
   id="$(jfield id <<<"$flat")" target="$(jfield target <<<"$flat")" commit="$(jfield commit <<<"$flat")"
   at="$(jfield requestedAt <<<"$flat")" by="$(jfield approvedBy <<<"$flat")"
-  [[ $id =~ ^[0-9a-fA-F-]{36}$ && $target =~ ^(server|runner|restart)$ && $commit =~ ^[0-9a-f]{40}$ && $by =~ ^[A-Za-z0-9_.-]{1,64}$ && $at =~ ^[0-9T:.+Z-]{10,40}$ ]] ||
-    finish rejected "Rejected: the request file does not match the expected format."
+  [[ $id =~ ^[0-9a-fA-F-]{36}$ ]] || finish rejected "$fmt (the id is not a 36-character id)."
+  [[ $target =~ ^(server|runner|restart)$ ]] || finish rejected "$fmt (the target is not server, runner or restart)."
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || finish rejected "$fmt (the commit is not one 40-character hash)."
+  [[ $by =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || finish rejected "$fmt (approvedBy is not a plain name)."
+  [[ $at =~ ^[0-9T:.+Z-]{10,40}$ ]] || finish rejected "$fmt (requestedAt is not a timestamp)."
   REQ_ID=$id TARGET=$target COMMIT=$commit
 
   # Accept both spacings: history lines written by older versions may be compact.
@@ -1378,6 +2278,7 @@ main() {
   last="$(cat "$STATE/last-$slot" 2>/dev/null || echo 0)"
   wait=$((last + RATE_LIMIT_SECONDS - $(date +%s)))
   if ((wait > 0)); then
+    REFUSAL=1
     [[ $TARGET != restart ]] || finish rejected "Rejected: nothing was restarted. The server was updated or restarted less than $((RATE_LIMIT_SECONDS / 60)) minutes ago. Try again in $(((wait + 59) / 60)) minute(s)."
     finish rejected "Rejected: only one $TARGET deploy every $((RATE_LIMIT_SECONDS / 60)) minutes. Try again in $(((wait + 59) / 60)) minute(s)."
   fi
@@ -1387,9 +2288,11 @@ main() {
     g fetch --quiet origin main || finish rejected "Rejected: git fetch from GitHub failed."
     g cat-file -e "$COMMIT^{commit}" 2>/dev/null || finish rejected "Rejected: commit ${COMMIT:0:8} is not in the repository after fetching."
     g merge-base --is-ancestor "$head" "$COMMIT" || finish rejected "Rejected: ${COMMIT:0:8} is not a fast-forward of the deployed ${head:0:8}."
-    local infra
-    infra="$(g diff --name-only "$head" "$COMMIT" | grep -E "$INFRA" | { grep -Ev "$NOT_INFRA" || true; } | head -5 | paste -sd, - || true)"
-    [[ -z $infra ]] || finish rejected "Rejected: this change touches deployment files ($infra). Deploy it by hand on the host: scripts/deploy.sh"
+    if needs_hand "$head" "$COMMIT"; then
+      local infra
+      infra="$(head -5 <<<"$HAND_FILES" | paste -sd, - || true)"
+      finish rejected "Rejected: this change touches deployment files ($infra${HAND_REASON:+; $HAND_REASON}). Deploy it by hand on the host: scripts/deploy.sh"
+    fi
     # Whether the runners need rebuilding for what really goes out (BOS-753): the card only knew its own range.
     if ((${#REQ_KV[@]})); then
       local rp
@@ -1412,12 +2315,15 @@ main() {
   [[ $TARGET != restart ]] || RESTART=1
   if [[ $TARGET != runner ]] && bluegreen_enabled; then
     do_deploy_bluegreen >>"$LOG" 2>&1 || rc=$?
-    [[ $BG_RESULT == deployed ]] || BG_MSG="${BG_MSG:-The blue/green ${TARGET/server/swap} stopped with an error (exit $rc).} See $LOG on the host."
+    # A good swap keeps measuring through the standby window (soak_tick); anything else ends here.
+    # BOS-1588: a good swap also refreshes this deployer's own copy (it takes effect on the next run); a failure only warns.
+    if [[ $BG_RESULT == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" --commit "$COMMIT" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
+    [[ $BG_RESULT == deployed ]] || { mem_report; BG_MSG="${BG_MSG:-The blue/green ${TARGET/server/swap} stopped with an error (exit $rc).} See $LOG on the host."; }
     finish "${BG_RESULT:-failed}" "$BG_MSG" "$BG_BACKUP"
   fi
   case $TARGET in
-    server) do_deploy_server >>"$LOG" 2>&1 || rc=$? ;;
-    restart) do_restart_server >>"$LOG" 2>&1 || rc=$? ;;
+    server) mem_start before-build; do_deploy_server >>"$LOG" 2>&1 || rc=$?; mem_sample after-deploy; mem_report ;;
+    restart) mem_start before-build; do_restart_server >>"$LOG" 2>&1 || rc=$?; mem_sample after-deploy; mem_report ;;
     *) do_update_runner >>"$LOG" 2>&1 || rc=$? ;;
   esac
   if [[ $TARGET != runner ]]; then
@@ -1428,6 +2334,8 @@ main() {
   fi
   if ((rc == 0)); then
     [[ $result == nothing_new ]] || result=deployed
+    # BOS-2884: a single-server deploy swaps the deployer's own copy here too (deploy.sh does the same; the second call finds it current).
+    if [[ $TARGET == server && $result == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" --commit "$COMMIT" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
     if [[ $TARGET == restart ]]; then msg="Restarted at ${COMMIT:0:8}: the server was rebuilt from what is checked out and is healthy again."
     elif [[ $TARGET == server ]]; then msg="Deployed ${head:0:8} to ${COMMIT:0:8}."; else msg="New runner image ready (commit ${COMMIT:0:8}${REQ_KV[0]:+, built from the version the server runs now; the card named ${ASKED_SHORT}, which that includes}); Boss Man is waiting for runs to finish, then swaps the runners and reports the result."; fi
   else

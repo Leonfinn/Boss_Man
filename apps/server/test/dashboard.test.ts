@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, runners, runs, tickets } from "../src/db/schema.js";
+import { checkJobs, decisions, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { dashboardService, runResult } from "../src/services/dashboard.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -106,6 +106,29 @@ describe("dashboard (R74)", () => {
     ]);
     expect(data.runsByDay.reduce((n, d) => n + d.succeeded + d.failed + d.other, 0)).toBe(3);
   });
+  it("counts only work that can move as in progress, and counts next up, being checked and merged apart (BOS-1909)", async () => {
+    const c = (ctx = await setup());
+    const mk = async (title: string) => ((await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title, assigneeAgentId: c.worker.id })).json() as { id: string }).id;
+    const [work, merged, next, checking] = [await mk("Working"), await mk("Merged"), await mk("Next"), await mk("Checking")];
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, work));
+    await c.db.update(tickets).set({ systemState: "blocked", mergedAt: new Date(), mergeCommit: "abc1234" }).where(eq(tickets.id, merged));
+    await c.db.update(tickets).set({ systemState: "ready", nextUpAt: new Date() }).where(eq(tickets.id, next));
+    await c.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, checking));
+    const stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats;
+    expect(stats).toMatchObject({ inProgressCounted: 1, nextUp: 1, beingChecked: 1, watching: 1 });
+    const agent = ((await c.req("GET", `/api/companies/${c.company.id}/agents`)).json() as Array<{ id: string; beingChecked: number; nextUp: number }>).find((x) => x.id === c.worker.id)!;
+    expect(agent).toMatchObject({ beingChecked: 1, nextUp: 1 });
+  });
+  it("counts an in-progress ticket with its own check queued as being checked, and never counts a recurring one (BOS-2879)", async () => {
+    const c = (ctx = await setup());
+    const mk = async (title: string) => ((await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title, assigneeAgentId: c.worker.id })).json() as { id: string }).id;
+    const [work, waiting, tracker] = [await mk("Working"), await mk("Waits on check"), await mk("Tracker")];
+    for (const id of [work, waiting, tracker]) await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, id));
+    await c.db.update(tickets).set({ recurring: true }).where(eq(tickets.id, tracker));
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: waiting, kind: "pre_review", scope: "quick", commit: "abc1234", tree: "def5678", state: "queued" });
+    const stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats;
+    expect(stats).toMatchObject({ inProgressCounted: 1, beingChecked: 1 });
+  });
   it("shows a ticket under its state, even when its column was left behind by an older move", async () => {
     const c = (ctx = await setup());
     const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Research" })).json() as { id: string };
@@ -128,8 +151,40 @@ describe("QA: home screen 'Need your answer' equals the Decisions menu badge (BO
     await c.db.update(decisions).set({ staleAt: new Date(), staleReason: "you changed it", recheckStage: "author" }).where(eq(decisions.id, stale.id));
     await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Lesson?", options: ["Apply", "Skip"], recommendedOption: "Skip", context: { type: "lesson", lesson: "Say it plainly." } as never });
     const tally = (await c.req("GET", "/api/decisions/tally")).json() as { open: number; waiting: number };
-    expect(tally).toEqual({ open: 2, waiting: 1 });
+    expect(tally).toMatchObject({ open: 2, waiting: 1 });
     const data = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json();
     expect(data.stats.decisionsWaiting).toBe(tally.open);
+  });
+});
+
+describe("dashboard health lines (BOS-1507)", () => {
+  type Health = { runner: { registered: boolean; connected: boolean } | null; usage: { agents: number; accounts: string[]; firstResetAt: string | null } | null; update: { waiting: boolean; phase: string | null; deadline: string | null } | null };
+
+  it("reports the runner connection, usage-limit holds and the update wait", async () => {
+    const c = (ctx = await setup());
+    const health = async () => (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().health as Health;
+    let h = await health();
+    expect(h.runner).toMatchObject({ registered: true, connected: true });
+    expect(h.usage).toMatchObject({ agents: 0, firstResetAt: null });
+    expect(h.update).toEqual({ waiting: false, phase: null, deadline: null });
+    const until = new Date(Date.now() + 3_600_000);
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.worker.id, reason: "ticket", status: "deferred", statusReason: "subscription weekly window nearly used up", notBefore: until });
+    h = await health();
+    expect(h.usage?.agents).toBe(1);
+    expect(h.usage?.firstResetAt).toBe(until.toISOString());
+  });
+
+  it("greys a line that can't be read and leaves the others, and says offline when the runner is gone", async () => {
+    const c = (ctx = await setup());
+    const svc = dashboardService(c.db, {
+      runnerConnected: () => false,
+      updateWait: async () => {
+        throw new Error("deploy wait unavailable");
+      },
+    });
+    const h = (await svc.get(c.company.id)).health as Health;
+    expect(h.runner).toMatchObject({ registered: true, connected: false });
+    expect(h.update).toBeNull();
+    expect(h.usage).not.toBeNull();
   });
 });

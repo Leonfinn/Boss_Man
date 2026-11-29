@@ -5,11 +5,12 @@
 // Format: https://code.claude.com/docs/en/skills and https://agentskills.io.
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { and, asc, eq, ilike, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { hashFiles, scriptFilesOf, sha256 } from "./skill-files.js";
 import { agentSkills, agents, companies, skillProposals, skills } from "../db/schema.js";
+import { BUILTIN_SKILLS, builtinSkill, type BuiltinSkill } from "./builtin-skills.js";
 
 // Per skill, and per agent: a run carries its agent's skills in one message to the runner.
 // Skills may ship many example assets (e.g. cathrynlavery/diagram-design has 200+), so the caps are generous.
@@ -153,8 +154,108 @@ export const skillNameOf = (f: { folder: string; files: SkillFile[] }) => skillN
 
 const realLookup = async (host: string) => (await dnsLookup(host, { all: true })).map((a) => a.address);
 
-export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (host: string) => Promise<string[]> } = {}) {
+/** The only hosts the company's git token is ever sent to (BOS-1891), matched exactly per request, so a redirect elsewhere goes without it. */
+const TOKEN_HOSTS = new Set(["github.com", "api.github.com", "raw.githubusercontent.com"]);
+
+/** Who a fetch is for: the company whose GIT_TOKEN may be used, and the agent run asking, if any (its per-agent grant limits apply). */
+export type FetchScope = { companyId?: string; runId?: string };
+
+/**
+ * One import's use of the token, resolved fresh per import (never cached, so a token added or rotated in Settings →
+ * Secrets counts on the next import). `refused` is set when GitHub answers 401: the token is dropped for the rest of
+ * the import so public links still work, and a later 404 can say the token was the problem.
+ */
+type Auth = { token: string | null; had: boolean; refused: boolean };
+
+/** How long a source's answer is kept before GitHub is asked again (BOS-2410). */
+export const UPSTREAM_TTL_MS = 6 * 60 * 60 * 1000;
+export type UpstreamResult = { status: "current" | "unchecked" } | { status: "newer"; commit: string; date: string | null } | { status: "error"; reason: string };
+
+const ADD_TOKEN ="add a git token that can read it: Settings → Secrets, a GIT_TOKEN granted to this company";
+
+// Built-in skills (BOS-2631): Boss Man ships them, so every company's library has them without a
+// proposal or a security review (they are reviewed once, as part of Boss Man). A fixed updatedAt
+// keeps a redeploy from churning the rows; only a text change replaces one.
+const BUILTIN_AT = new Date("2026-11-26T00:00:00.000Z");
+
+/**
+ * Adds every built-in skill a company doesn't have yet, and gives each to that company's agents on
+ * the matching hire template (the product manager). Never touches a skill already in the library
+ * under the same name, so an owner's install or edit wins, and never re-gives one: once the row is
+ * there a `take` is final until a CEO gives it again. Safe to call on every list, give and run.
+ */
+export async function seedBuiltins(db: Db, companyId: string) {
+  const have = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), inArray(skills.name, BUILTIN_SKILLS.map((s) => s.name))));
+  const present = new Set(have.map((r) => r.name));
+  const missing = BUILTIN_SKILLS.filter((s) => !present.has(s.name));
+  if (!missing.length) return;
+  const sizeOf = (s: BuiltinSkill) => s.files.reduce((n, f) => n + Buffer.from(f.content, "base64").length, 0);
+  await db
+    .insert(skills)
+    .values(missing.map((s) => ({ companyId, name: s.name, description: s.description, source: "builtin" as const, files: s.files, sizeBytes: sizeOf(s), updatedAt: BUILTIN_AT })))
+    .onConflictDoNothing({ target: [skills.companyId, skills.name] });
+  await giveBuiltinsToTemplates(db, companyId, missing.map((s) => s.name));
+}
+
+/** Adds one built-in to a company on demand (e.g. a CEO gives it), if it isn't there yet. */
+export async function ensureBuiltin(db: Db, companyId: string, name: string) {
+  const skill = builtinSkill(name);
+  if (!skill) return false;
+  const [have] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, name)));
+  if (have) return true;
+  const sizeBytes = skill.files.reduce((n, f) => n + Buffer.from(f.content, "base64").length, 0);
+  await db
+    .insert(skills)
+    .values({ companyId, name: skill.name, description: skill.description, source: "builtin", files: skill.files, sizeBytes, updatedAt: BUILTIN_AT })
+    .onConflictDoNothing({ target: [skills.companyId, skills.name] });
+  await giveBuiltinsToTemplates(db, companyId, [name]);
+  return true;
+}
+
+/**
+ * Gives the named built-ins to each agent on the matching hire template. Only seeded built-ins reach
+ * here, so a skill an agent was told to drop (take()) is not re-given: its row already existed.
+ */
+async function giveBuiltinsToTemplates(db: Db, companyId: string, names: string[]) {
+  for (const name of names) {
+    const skill = builtinSkill(name);
+    if (!skill?.template) continue;
+    const [row] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, name)));
+    if (!row) continue;
+    const holders = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.template, skill.template), isNull(agents.retiredAt)));
+    for (const a of holders) await db.insert(agentSkills).values({ agentId: a.id, skillId: row.id, assignedByAgentId: null }).onConflictDoNothing();
+  }
+}
+
+/**
+ * Gives a newly hired agent its template's built-in skills, whether the hire came from the proposal card,
+ * the team plan or the owner's direct route (BOS-2631 review): built-ins belong to the template, not to
+ * the hire path, so a product manager hired anywhere gets them before its first run. Seeding their rows
+ * first means it works in a company whose library was never seeded (and doesn't re-give a skill the
+ * agent's template no longer lists).
+ */
+export async function giveBuiltinsToAgent(db: Db, companyId: string, agentId: string, template: string | null | undefined) {
+  if (!template) return;
+  for (const skill of BUILTIN_SKILLS) {
+    if (skill.template !== template) continue;
+    // Seeding is per matching skill, not the whole built-in set: hiring an engineer must not pull the
+    // product manager's skills into the company's library.
+    if (!(await ensureBuiltin(db, companyId, skill.name))) continue;
+    const [row] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, skill.name)));
+    if (!row) continue;
+    await db.insert(agentSkills).values({ agentId, skillId: row.id, assignedByAgentId: null }).onConflictDoNothing();
+  }
+}
+
+export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (host: string) => Promise<string[]>; gitToken?: (companyId: string, runId?: string) => Promise<string | undefined> } = {}) {
   const get = deps.fetch ?? fetch;
+
+  /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
+  async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
+    const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
+    const token = forGitHub && scope?.companyId && deps.gitToken ? ((await deps.gitToken(scope.companyId, scope.runId)) ?? null) : null;
+    return { token, had: !!token, refused: false };
+  }
   // A test that injects its own fetch never touches the network, so it needs no real DNS; production resolves every host.
   const lookup = deps.lookup ?? (deps.fetch ? undefined : realLookup);
 
@@ -166,17 +267,29 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   }
 
   /** Fetches an https address: no private hosts (also after each redirect), redirects followed by hand, and the body read with a cap. */
-  async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes) {
+  async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes, auth?: Auth) {
     let res: Response | undefined;
     let at = url;
     for (let hop = 0; hop <= 5; hop++) {
       const u = new URL(at);
       if (u.protocol !== "https:") throw new SkillError(400, "Only https links are supported.");
       if (await privateHost(u.hostname).catch(() => true)) throw new SkillError(400, `${u.host} isn't a public address; skill links must point to the public internet.`);
+      // Checked on every hop: a redirect to any other host (codeload, a CDN, anyone's server) goes without the token.
+      const token = auth?.token && TOKEN_HOSTS.has(u.hostname) && !u.port ? auth.token : null;
+      const headers: Record<string, string> = { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*", ...(token ? { authorization: `Bearer ${token}` } : {}) };
       try {
-        res = await get(at, { headers: { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*" }, signal: AbortSignal.timeout(20_000), redirect: "manual" });
+        res = await get(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual" });
       } catch {
         throw new SkillError(502, `Couldn't reach ${u.host}.`);
+      }
+      if (token && res.status === 401) {
+        // Expired or revoked: carry on without it (public links keep working); a later 404 says why.
+        auth!.token = null;
+        auth!.refused = true;
+        await res.body?.cancel().catch(() => {});
+        res = undefined;
+        hop--;
+        continue;
       }
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
         at = new URL(res.headers.get("location")!, at).toString();
@@ -188,8 +301,21 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     }
     if (!res) throw new SkillError(502, "Too many redirects.");
     const host = new URL(at).host;
-    if (res.status === 404) throw new SkillError(404, "Nothing found at that link. Private repositories aren't supported yet; check the link is public.");
-    if (res.status === 403 || res.status === 429) throw new SkillError(429, "GitHub is rate-limiting requests from this server. Try again in an hour.");
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {});
+      if (auth?.refused) throw new SkillError(404, "GitHub refused the company's git token (it may have expired or been revoked), and without it nothing is visible at that link. Replace it: Settings → Secrets, find GIT_TOKEN and press Rotate.");
+      if (auth?.token) throw new SkillError(404, "Nothing found at that link, or the company's git token can't read that repository: give the token Contents: Read-only on it (GitHub → Settings → Developer settings → Personal access tokens), or check the link.");
+      throw new SkillError(404, `Nothing found at that link. If it's a private repository, ${ADD_TOKEN}.`);
+    }
+    // GitHub's primary limit is a 403 with x-ratelimit-remaining 0; its secondary limit a 403 or 429 with retry-after.
+    if (res.status === 429 || (res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after")))) {
+      await res.body?.cancel().catch(() => {});
+      throw new SkillError(429, `GitHub is rate-limiting requests from this server. Try again in an hour.${auth?.token ? "" : " A git token in Settings → Secrets (GIT_TOKEN) raises GitHub's limit."}`);
+    }
+    if (res.status === 403) {
+      await res.body?.cancel().catch(() => {});
+      throw new SkillError(400, auth?.token ? "GitHub won't let the company's git token read that repository: give the token Contents: Read-only on it, or replace it in Settings → Secrets." : `${host} refused the request. If it's a private repository, ${ADD_TOKEN}.`);
+    }
     if (!res.ok) throw new SkillError(502, `${host} answered ${res.status}.`);
     const tooBig = new SkillError(400, `That file is over ${Math.round(maxBytes / 1024 / 1024) || maxBytes / 1024 / 1024} MB.`);
     if (Number(res.headers.get("content-length") ?? 0) > maxBytes) throw tooBig;
@@ -220,6 +346,9 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     const [clash] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, name)));
     if (clash && clash.id !== input.replaceId) throw new SkillError(409, `There's already a skill called ${name}.`);
     if (input.replaceId) {
+      const [existing] = await db.select({ source: skills.source }).from(skills).where(and(eq(skills.id, input.replaceId), eq(skills.companyId, companyId)));
+      // A built-in is Boss Man's reviewed text; an edit (save or the API's replace) must not relabel it (BOS-2631 security review).
+      if (existing?.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so its text can't be edited here.");
       const [s] = await db.update(skills).set(values).where(and(eq(skills.id, input.replaceId), eq(skills.companyId, companyId))).returning();
       if (!s) throw new SkillError(404, "No such skill.");
       return s;
@@ -229,13 +358,14 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   }
 
   /** Reads every skill under a GitHub link, pinned to the commit the link points at now. */
-  async function readGitHub(url: string, at?: string) {
+  async function readGitHub(url: string, at?: string, scope?: FetchScope) {
     const gh = parseGitHub(url);
     if (!gh) return null;
+    const auth = await authFor(scope);
     const api = `https://api.github.com/repos/${gh.owner}/${gh.repo}`;
-    const ref = gh.ref ?? ((await fetchOk(api, "json")) as { default_branch: string }).default_branch;
-    const commit = at ?? ((await fetchOk(`${api}/commits/${encodeURIComponent(ref)}`, "json")) as { sha: string }).sha;
-    const tree = (await fetchOk(`${api}/git/trees/${commit}?recursive=1`, "json")) as { tree: Array<{ path: string; type: string; size?: number }>; truncated?: boolean };
+    const ref = gh.ref ?? ((await fetchOk(api, "json", LIMITS.bytes, auth)) as { default_branch: string }).default_branch;
+    const commit = at ?? ((await fetchOk(`${api}/commits/${encodeURIComponent(ref)}`, "json", LIMITS.bytes, auth)) as { sha: string }).sha;
+    const tree = (await fetchOk(`${api}/git/trees/${commit}?recursive=1`, "json", LIMITS.bytes, auth)) as { tree: Array<{ path: string; type: string; size?: number }>; truncated?: boolean };
     const under = (p: string) => !gh.path || p === gh.path || p.startsWith(`${gh.path}/`);
     const all = tree.tree.filter((e) => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map((e) => e.path.slice(0, -"SKILL.md".length).replace(/\/$/, ""));
     const isClaude = (d: string) => /(^|\/)\.claude\/skills\/[^/]+$/.test(d);
@@ -270,7 +400,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       const files: SkillFile[] = [];
       // Eight downloads at a time: big skills have hundreds of files.
       for (let i = 0; i < blobs.length; i += 8) {
-        const batch = await Promise.all(blobs.slice(i, i + 8).map((b) => fetchOk(`https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commit}/${b.path.split("/").map(encodeURIComponent).join("/")}`, "bytes") as Promise<Buffer>));
+        const batch = await Promise.all(blobs.slice(i, i + 8).map((b) => fetchOk(`https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commit}/${b.path.split("/").map(encodeURIComponent).join("/")}`, "bytes", LIMITS.bytes, auth) as Promise<Buffer>));
         batch.forEach((bytes, j) => files.push({ path: dir ? blobs[i + j]!.path.slice(dir.length + 1) : blobs[i + j]!.path, content: bytes.toString("base64") }));
       }
       found.push({ folder: dir.split("/").at(-1) || gh.repo, files, url: `https://github.com/${gh.owner}/${gh.repo}/tree/${ref}${dir ? `/${dir}` : ""}` });
@@ -288,14 +418,53 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     }
   }
 
+  // lost on restart, harmless because it only means one more GitHub call; no file or row depends on it (BOS-2410).
+  const upstreamCache = new Map<string, { at: number; result: UpstreamResult }>();
+
+  /** The latest commit that touched a skill's folder, on the source's branch and as of the pinned commit. Read-only. */
+  async function checkUpstream(companyId: string, s: { sourceUrl: string; sourceRef: string }): Promise<UpstreamResult> {
+    const gh = parseGitHub(s.sourceUrl);
+    if (!gh) return { status: "unchecked" };
+    const key = `${companyId}|${s.sourceUrl}|${s.sourceRef}`;
+    const hit = upstreamCache.get(key);
+    if (hit && Date.now() - hit.at < UPSTREAM_TTL_MS) return hit.result;
+    let result: UpstreamResult;
+    try {
+      const auth = await authFor({ companyId });
+      const api = `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits`;
+      const last = async (sha: string | null) => {
+        const q = `per_page=1${sha ? `&sha=${encodeURIComponent(sha)}` : ""}${gh.path ? `&path=${encodeURIComponent(gh.path)}` : ""}`;
+        const rows = (await fetchOk(`${api}?${q}`, "json", LIMITS.bytes, auth)) as Array<{ sha: string; commit?: { committer?: { date?: string }; author?: { date?: string } } }>;
+        return rows[0] ?? null;
+      };
+      const latest = await last(gh.ref);
+      if (!latest) throw new SkillError(404, "Nothing found at that link any more.");
+      // The pin is the repository's head when the skill was added, so compare the folder's last commit then and now.
+      const pinned = latest.sha === s.sourceRef ? latest : await last(s.sourceRef);
+      result = pinned && pinned.sha === latest.sha ? { status: "current" } : { status: "newer", commit: latest.sha, date: latest.commit?.committer?.date ?? latest.commit?.author?.date ?? null };
+    } catch (e) {
+      result = { status: "error", reason: e instanceof SkillError ? e.message : "GitHub didn't answer." };
+    }
+    upstreamCache.set(key, { at: Date.now(), result });
+    return result;
+  }
+
   return {
+    /** For each skill added from a GitHub link: has its source moved on? Cached 6 hours per source; one bad source never fails the rest. */
+    async upstream(companyId: string): Promise<Record<string, UpstreamResult>> {
+      const rows = await db.select({ id: skills.id, sourceUrl: skills.sourceUrl, sourceRef: skills.sourceRef }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.source, "link")));
+      const out: Record<string, UpstreamResult> = {};
+      for (const r of rows) if (r.sourceUrl && r.sourceRef && /^[0-9a-f]{40}$/.test(r.sourceRef)) out[r.id] = await checkUpstream(companyId, { sourceUrl: r.sourceUrl, sourceRef: r.sourceRef });
+      return out;
+    },
     /** For the proposals flow: read a link, optionally at an exact commit (never re-resolving a branch). */
     readGitHub,
     /** For the proposals flow: the bytes at a non-GitHub link. */
-    fetchBytes: (url: string) => fetchOk(url, "bytes", 1_000_000) as Promise<Buffer>,
+    fetchBytes: async (url: string, scope?: FetchScope) => fetchOk(url, "bytes", 1_000_000, await authFor(scope, url)) as Promise<Buffer>,
     save,
 
     async list(companyId: string) {
+      await seedBuiltins(db, companyId);
       const rows = await db
         .select({ id: skills.id, name: skills.name, description: skills.description, source: skills.source, sourceUrl: skills.sourceUrl, sourceRef: skills.sourceRef, pack: skills.pack, packUrl: skills.packUrl, sizeBytes: skills.sizeBytes, files: skills.files, requiresAddons: skills.requiresAddons, updatedAt: skills.updatedAt })
         .from(skills)
@@ -405,7 +574,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     /** Adds every skill under a GitHub link (or a link straight to one SKILL.md file). */
     async fromLink(companyId: string, url: string) {
       if (!/^https:\/\//.test(url)) throw new SkillError(400, "Give an https link to a GitHub repository, folder or SKILL.md.");
-      const gh = await readGitHub(url);
+      const gh = await readGitHub(url, undefined, { companyId });
       if (gh) {
         // Several skills from one link are a pack, given and updated together (e.g. obra/superpowers).
         const p = parseGitHub(url)!;
@@ -420,7 +589,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         return added;
       }
       // Anything else must be a single SKILL.md file.
-      const bytes = (await fetchOk(url, "bytes")) as Buffer;
+      const bytes = (await fetchOk(url, "bytes", LIMITS.bytes, await authFor({ companyId }, url))) as Buffer;
       // Nothing versions a plain link, so it is pinned by its content: a later check can tell if it changed.
       return [await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}` })];
     },
@@ -428,8 +597,10 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     // No refresh here: a new version of a skill goes through a proposal (services/skill-proposals.ts), so it is reviewed and the owner decides.
 
     async remove(companyId: string, id: string) {
-      const rows = await db.delete(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId))).returning({ id: skills.id });
-      if (!rows.length) throw new SkillError(404, "No such skill.");
+      const [s] = await db.select({ source: skills.source }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
+      if (!s) throw new SkillError(404, "No such skill.");
+      if (s.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so it has to stay in the library. To stop an agent using it, take it from that agent instead.");
+      await db.delete(skills).where(eq(skills.id, id));
     },
 
     /** Sets exactly which agents of the company have a skill. */
@@ -464,6 +635,8 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         for (const p of inPack) await this.give(companyId, p.name, agentId, by);
         return;
       }
+      // A built-in is in every company, so giving one never needs a proposal: seed it here if it isn't yet.
+      await ensureBuiltin(db, companyId, skillName_);
       const [s] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, skillName_)));
       const [a] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
       if (!s || !a) throw new SkillError(404, !s ? `No skill called ${skillName_}.` : "No such agent in this company.");
@@ -488,6 +661,9 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
 /** The skills an agent's run loads, as folders of files. */
 /** An agent's skills for a run; a skill needing an add-on the runner lacks is held back (docs/12). */
 export async function skillsForRun(db: Db, agentId: string, addons: AddonReport[] | null = null) {
+  // Seed the company's built-in skills first, so a product manager's first run has them (BOS-2631).
+  const [owner] = await db.select({ companyId: agents.companyId }).from(agents).where(eq(agents.id, agentId));
+  if (owner) await seedBuiltins(db, owner.companyId);
   const rows = await db
     .select({ name: skills.name, files: skills.files, requiresAddons: skills.requiresAddons })
     .from(agentSkills)

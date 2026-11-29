@@ -10,7 +10,7 @@ t="$(mktemp -d)"; holder=""; trap '[ -z "$holder" ] || kill "$holder" 2>/dev/nul
 fail() { echo "FAIL: $*"; exit 1; }
 
 repo="$t/repo"; mkdir -p "$repo/scripts" "$t/bin"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/shell-tests-for-changes.sh" "$repo/scripts/"
 cat >"$repo/scripts/check-shell.sh" <<'S'
 #!/usr/bin/env bash
 echo "check-shell" >>"$LOG"
@@ -21,7 +21,16 @@ cat >"$t/bin/pnpm" <<'S'
 #!/usr/bin/env bash
 echo "pnpm $*" >>"$LOG"
 echo "threads=${BOSSMAN_CHECK_THREADS:-} go=${GOMAXPROCS:-} rayon=${RAYON_NUM_THREADS:-} tokio=${TOKIO_WORKER_THREADS:-} for $*" >>"$LOG"
-if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then echo "boom"; exit 1; fi
+# FAIL_ONCE=<file>: the first matching call fails (and makes the file), later ones pass (BOS-1628).
+if [ -n "${FAIL_ONCE:-}" ] && [[ "$*" == *install* ]] && [ ! -e "$FAIL_ONCE" ]; then : >"$FAIL_ONCE"; echo "${FAIL_MSG:-boom}"; exit 1; fi
+if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then echo "${FAIL_MSG:-boom}"; exit 1; fi
+# SLOW_ON=<text> (BOS-2219): a matching call prints two finished vitest files, then stays running until check-quick's output
+# ($SLOW_OUT) shows a progress line, so the line is proven to appear while the step still runs. No line in 30 s (SLOW_TRIES tenths): it fails.
+if [ -n "${SLOW_ON:-}" ] && [[ "$*" == *"$SLOW_ON"* ]]; then
+  printf ' ✓ test/a.test.ts (2 tests) 5ms\n ✓ test/b.test.ts (1 test) 3ms\n'
+  for _ in $(seq "${SLOW_TRIES:-300}"); do grep -qF "still running (2 test files done)" "$SLOW_OUT" 2>/dev/null && exit 0; sleep 0.1; done
+  echo "no progress line while the step ran"; exit 1
+fi
 S
 cat >"$t/bin/node" <<'S'
 #!/usr/bin/env bash
@@ -68,6 +77,31 @@ logged "pnpm --filter @boss-man/web exec vitest related --run src/a.ts" "web"
 logged "pnpm --filter @boss-man/web build" "web"
 notlogged "@boss-man/server" "web"
 notlogged "check-shell" "web"
+# BOS-2732: every branch checks its added proof files, and a failure names the step.
+logged "node scripts/check-proof-files.mjs origin/main" "proof files step"
+grep -q "^PASS  no added proof files" "$t/out" || fail "proof files PASS line: $(cat "$t/out")"
+run 1 "proof files finding" env FAIL_ON=check-proof-files
+grep -q "^FAIL  no added proof files" "$t/out" || fail "proof files FAIL line: $(cat "$t/out")"
+# BOS-1727: the list guards run first, each only for the files it reads, and a failure names the file and the line to add.
+logged "pnpm --filter @boss-man/web exec vitest run test/screen-inventory.test.ts" "guard: screen inventory for a web change"
+notlogged "test/owner-control-list.test.ts" "guard: owner controls not for a change outside pages and components"
+notlogged "test/wake-classes.test.ts" "guard: wake classes not for a web-only change"
+[ "$(grep -n 'PASS  guard: screen inventory' "$t/out" | cut -d: -f1)" -lt "$(grep -n 'PASS  merge with' "$t/out" | cut -d: -f1)" ] || fail "guards must print before the merge step: $(cat "$t/out")"
+# BOS-2219: a long step says it is still running (with the test files done so far) before it ends, not only when it ends.
+run 0 "slow step prints progress" env SLOW_ON="vitest related" SLOW_OUT="$t/out" CHECK_QUICK_PROGRESS_SECONDS=1
+grep -qE "^      tests related to @boss-man/web changes: [0-9]+s, still running \(2 test files done\)$" "$t/out" || fail "progress line: $(cat "$t/out")"
+[ "$(grep -n 'web changes: .*still running' "$t/out" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'PASS  tests related to @boss-man/web' "$t/out" | cut -d: -f1)" ] || fail "progress before the PASS line: $(cat "$t/out")"
+run 1 "a quiet step that never prints progress fails the stub" env SLOW_ON="vitest related" SLOW_OUT="$t/out" CHECK_QUICK_PROGRESS_SECONDS=600 SLOW_TRIES=30
+grep -q "no progress line while the step ran" "$t/out" || fail "stub must fail without a progress line: $(cat "$t/out")"
+run 1 "screen inventory guard fails" env FAIL_ON=screen-inventory.test
+grep -q "^FAIL  guard: screen inventory" "$t/out" || fail "guard FAIL line: $(cat "$t/out")"
+grep -qF "screen-inventory.txt is out of date" "$t/out" || fail "guard hint names the file: $(cat "$t/out")"
+grep -qF "vitest run test/screen-inventory.test.ts -u" "$t/out" || fail "guard hint gives the command: $(cat "$t/out")"
+commit apps/web/src/pages/P.tsx
+run 0 "a page change" env
+logged "pnpm --filter @boss-man/server exec vitest run test/owner-control-list.test.ts" "guard: owner controls for a page change"
+run 1 "owner controls guard fails" env FAIL_ON=owner-control-list.test
+grep -qF "packages/shared/src/owner-controls.ts" "$t/out" || fail "owner-controls hint names the file: $(cat "$t/out")"
 # BOS-979: the secrets scan runs only when the branch has the script, and a finding fails the check.
 notlogged "scan-added-lines" "no scan script, no scan step"
 mkdir -p "$repo/scripts"; echo "// stub" >"$repo/scripts/scan-added-lines.mjs"; g add -A; g commit -q -m "scan script"
@@ -93,6 +127,14 @@ run 0 "server and migration change" env
 logged "node scripts/lint-migrations.mjs" "migration"
 logged "pnpm --filter @boss-man/server typecheck" "server"
 logged "vitest related --run src/b.ts" "server"
+logged "pnpm --filter @boss-man/server exec vitest run test/wake-classes.test.ts" "guard: wake classes for a server change"
+run 1 "wake classes guard fails" env FAIL_ON=wake-classes.test
+grep -qF "WAKE_CLASS in apps/server/src/services/wake-classes.ts" "$t/out" || fail "wake hint names the file: $(cat "$t/out")"
+# BOS-2058: the update-waits guard runs on the same server change, and its failure names the table to edit.
+run 0 "server change runs the update-waits guard" env
+logged "pnpm --filter @boss-man/server exec vitest run test/update-waits-guard.test.ts" "guard: update waits for a server change"
+run 1 "update waits guard fails" env FAIL_ON=update-waits-guard.test
+grep -qF "WAIT_RULES" "$t/out" || fail "update-waits hint names the table: $(cat "$t/out")"
 
 commit scripts/x.sh
 run 0 "shell change" env
@@ -183,33 +225,286 @@ if command -v flock >/dev/null; then
   notlogged "typecheck" "signalled run"
 fi
 
-# A path-reading test (BOS-881): a change to the paths it reads runs it, even though it imports none of them, and from the
-# package the test lives in. Its entry reads apps/web/src/pages/, apps/web/src/components/ and packages/shared/src/owner-controls.ts.
-own="pnpm --filter @boss-man/server exec vitest related --run test/owner-control-list.test.ts"
-g checkout -q -B pathpages origin/main; commit apps/web/src/pages/Plan.tsx
-run 0 "web page change runs the owner-controls list" env
-logged "$own" "web page"
-logged "pnpm --filter @boss-man/server typecheck" "web page typecheck"
-grep -q "^PASS  path-reading test owner-control-list.test.ts (apps/server)" "$t/out" || fail "no PASS line: $(cat "$t/out")"
-g checkout -q -B pathcomponents origin/main; commit apps/web/src/components/Sidebar.tsx
-run 0 "web component change runs it" env
-logged "$own" "web component"
-g checkout -q -B pathshared origin/main; commit packages/shared/src/owner-controls.ts
-run 0 "owner-controls list change runs it" env
-logged "$own" "shared owner-controls"
-# A web change that is neither a page nor a component, and other shared code, leave it out.
-g checkout -q -B pathother origin/main; commit apps/web/src/lib/format.ts packages/shared/src/other.ts
-run 0 "an unrelated web and shared change leaves it out" env
-notlogged "owner-control-list" "unrelated web change"
-# A page change on top of a broad server list still runs it (the broad list is skipped, the path-reading test is not).
-g checkout -q -B pathbroad origin/main; commit apps/web/src/pages/Decisions.tsx apps/server/src/mcp.ts
-run 0 "a page change beside a broad server change" env
-grep -qF "SKIP related tests: too broad" "$t/out" || fail "expected the broad list skipped: $(cat "$t/out")"
-logged "$own" "broad beside page"
-notlogged "vitest related --run src/mcp.ts" "broad beside page"
-# The merge gate never skips it either.
-run 0 "merge check runs it" env BOSSMAN_MERGE_CHECK=1
-logged "$own" "merge check"
+# Whole-repo tests (BOS-1732): at the merge gate every test of a touched package that reads repo files by path, or renders the
+# built web app in a browser, runs; found by what the file contains, so new tests need no list. A hand run skips them.
+# The test files live in the base commit (they are not what the branch changes), as in a real repo.
+g checkout -q main
+wr() { mkdir -p "$repo/$(dirname "$1")"; printf '%s\n' "$2" >"$repo/$1"; }
+wr apps/server/test/ratchet.test.ts 'import { readFileSync } from "node:fs"; const root = new URL(".", import.meta.url); readFileSync(root);'
+wr apps/server/test/plain.test.ts 'import { readFileSync } from "node:fs"; readFileSync("/tmp/fixture-made-by-the-test");'
+wr apps/server/test/locate-only.test.ts 'const here = __dirname; it("x", () => here);'
+wr apps/web/test/scan.ts 'import { readdirSync } from "node:fs"; export const SRC = new URL("..", import.meta.url); readdirSync(SRC);'
+wr apps/web/test/inventory.test.ts 'import { SRC } from "./scan"; it("x", () => SRC);'
+wr apps/web/test/shell-layout.test.ts 'import { launch } from "./real-page"; await launch();'
+wr apps/web/test/pure.test.ts 'it("adds", () => 1 + 1);'
+wr apps/runner/test/fence.test.ts '// mentions chromium only in a comment'
+# BOS-1789: a server test that reads the web pages by path; a test that reaches a reading helper through an alias, two folders
+# down and through a second helper; a runner test whose helper reads another package.
+wr apps/server/test/reads-web.test.ts 'import { readFileSync } from "node:fs"; const WEB = new URL("../../web/src/", import.meta.url); readFileSync(WEB);'
+wr apps/server/test/lib/deep/scan.ts 'import { readdirSync } from "node:fs"; export const ROOT = new URL("..", import.meta.url); readdirSync(ROOT);'
+wr apps/server/test/lib/mid.ts 'import { ROOT } from "./deep/scan.js"; export const R = ROOT;'
+wr apps/server/test/aliased.test.ts 'import { R } from "@/lib/mid"; it("x", () => R);'
+wr apps/runner/test/helpers/read-root.ts 'import { readFileSync } from "node:fs"; export const D = readFileSync(process.cwd() + "/apps/web/Dockerfile");'
+wr apps/runner/test/via-helper.test.ts 'const { D } = await import("~/helpers/read-root"); it("x", () => D);'
+g add -A; g commit -q -m "test files"; g update-ref refs/remotes/origin/main HEAD
+wrt() { grep -qF "$1" "$t/out" || fail "$2: expected '$1' in: $(cat "$t/out")"; }
+# Not at the gate and not asked for: skipped.
+g checkout -q -B wr1 origin/main; commit apps/server/src/other.ts
+run 0 "a hand run leaves whole-repo tests out" env
+notlogged "ratchet.test.ts" "hand run whole-repo"
+# At the gate: the server's reading tests run, as one named-file run from the package; a test that reads only its own fixture
+# and a test that only finds its folder do not.
+run 0 "the gate runs the whole-repo tests of a touched package" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate server"
+notlogged "plain.test.ts" "gate server plain"
+notlogged "locate-only.test.ts" "gate server locate-only"
+notlogged "@boss-man/web exec vitest run" "gate untouched web package"
+# BOS-1789 criterion 2: the test that imports a reading helper through an alias, two folders down and through a second helper is picked up.
+logged "test/aliased.test.ts" "aliased nested helper"
+# Criterion 1 (the other side): a server change does not run the runner test whose helper reads apps/web.
+notlogged "via-helper.test.ts" "gate server change, runner test reads web"
+wrt "PASS  whole-repo tests (apps/server, 3 files)" "gate PASS line"
+# CHECK_QUICK_WHOLE_REPO=1 asks for them in a hand run.
+run 0 "a hand run can ask for them" env CHECK_QUICK_WHOLE_REPO=1
+logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "asked for"
+# A web change runs the browser tests and the tests that read through a helper; a pure test stays out.
+g checkout -q -B wr2 origin/main; commit apps/web/src/lib/format.ts
+run 0 "a web change at the gate" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts" "gate web"
+notlogged "pure.test.ts" "gate web pure"
+# BOS-1789 criterion 1: a web-page-only change runs the server test that reads apps/web by path, and the runner test whose helper
+# reads apps/web, but not the server tests that read only the server's own files.
+logged "pnpm --filter @boss-man/server exec vitest run test/reads-web.test.ts" "web change runs the server test that reads the web pages"
+notlogged "ratchet.test.ts" "web change, server test that reads only server files"
+notlogged "aliased.test.ts" "web change, server test that reads only server files (helper)"
+logged "exec vitest run test/via-helper.test.ts" "web change runs the runner test whose helper reads the web app"
+wrt "PASS  whole-repo tests (apps/server, 1 files)" "web change server PASS line"
+# A hand run of the same change leaves them out.
+run 0 "a hand run of a web change skips cross-package tests" env
+notlogged "reads-web.test.ts" "hand run web change"
+run 0 "a web change at the gate (again, for the build)" env BOSSMAN_MERGE_CHECK=1
+# The browser tests open apps/web/dist and skip without it: the build runs first, once, before the whole-repo run.
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "pnpm --filter @boss-man/web exec vitest run test/inventory" "$LOG" | head -n 1 | cut -d: -f1)" ] || fail "web build after the browser tests: $(cat "$LOG")"
+# A hand run (no whole-repo tests) still builds after the slot, as before.
+run 0 "a hand run of a web change builds once" env
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "hand run: web built not exactly once: $(cat "$LOG")"
+# A failing whole-repo test fails the check.
+run 1 "a failing whole-repo test fails the gate" env BOSSMAN_MERGE_CHECK=1 FAIL_ON=inventory.test
+grep -q "^FAIL  whole-repo tests (apps/web" "$t/out" || fail "no FAIL line: $(cat "$t/out")"
+# A shared change touches every package.
+g checkout -q -B wr3 origin/main; commit packages/shared/src/other.ts
+run 0 "a shared change at the gate" env BOSSMAN_MERGE_CHECK=1
+logged "@boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate shared server"
+logged "@boss-man/web exec vitest run" "gate shared web"
+
+# BOS-2334: a shared change runs the other packages' tests that use the names it exports. BOS-2327 changed OWNER_TABS in
+# packages/shared/src/owner-controls.ts; the server's owner-screens test reaches it through its owner-screens service,
+# and only GitHub ran it. Types are left to the typecheck; a test that uses none of the names is not picked.
+g checkout -q main
+wr packages/shared/src/tabs.ts 'export const OWNER_TABS = ["a"];
+export function tabLabel(t: string) { return t; }
+export type TabKind = "x";
+export interface TabShape { k: TabKind }'
+wr packages/shared/src/tab-menu.ts 'import { OWNER_TABS } from "./tabs.js";
+export const MENU_ROWS = OWNER_TABS.length;'
+wr packages/shared/src/index.ts 'export * from "./tabs.js";
+export * from "./tab-menu.js";'
+wr apps/server/src/services/screens.ts 'import { OWNER_TABS } from "@boss-man/shared";
+export const screens = () => OWNER_TABS;'
+wr apps/server/test/screens.test.ts 'import { screens } from "../src/services/screens.js";
+it("x", () => screens());'
+wr apps/server/test/direct.test.ts 'import {
+  tabLabel,
+} from "@boss-man/shared";
+it("x", () => tabLabel("a"));'
+wr apps/server/test/kind-only.test.ts 'import type { TabKind } from "@boss-man/shared"; const k: TabKind = "x";'
+wr apps/server/test/unrelated.test.ts 'import { screensOther } from "../src/services/other.js"; it("x", () => screensOther);'
+wr apps/web/src/menu.ts 'import { MENU_ROWS } from "@boss-man/shared"; export const rows = MENU_ROWS;'
+wr apps/web/test/menu.test.tsx 'import { rows } from "@/menu"; it("x", () => rows);'
+g add -A; g commit -q -m "shared users"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B sc1 origin/main; commit packages/shared/src/tabs.ts
+run 0 "a shared change at the gate runs the tests that use its names" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/server exec vitest related --run test/direct.test.ts test/screens.test.ts" "server tests using the changed names"
+# A shared file that imports the changed one (tab-menu.ts) is followed: web's test of a user of MENU_ROWS runs too.
+logged "pnpm --filter @boss-man/web exec vitest related --run test/menu.test.tsx" "web test through a shared file that imports the changed one"
+logged "pnpm --filter @boss-man/shared exec vitest related --run src/tabs.ts" "shared's own related run is unchanged"
+notlogged "unrelated.test.ts" "a server test that uses none of the names"
+notlogged "kind-only.test.ts" "a test that uses only a type of the changed file"
+# A hand run picks them too.
+run 0 "a hand run of a shared change" env
+logged "pnpm --filter @boss-man/server exec vitest related --run test/direct.test.ts test/screens.test.ts" "hand run server"
+# A user that many tests import (a hub, like the server's app.ts) is not followed: its tests are left to the full check and GitHub.
+g checkout -q main
+wr apps/server/src/hub.ts 'import { OWNER_TABS } from "@boss-man/shared"; export const app = OWNER_TABS;'
+for i in 1 2 3; do wr "apps/server/test/via-hub$i.test.ts" 'import { app } from "../src/hub.js"; it("x", () => app);'; done
+g add -A; g commit -q -m "hub"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B sc5 origin/main; commit packages/shared/src/tabs.ts
+run 0 "a hub over the limit is not followed" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_HUB_TESTS=2
+logged "pnpm --filter @boss-man/server exec vitest related --run test/direct.test.ts test/screens.test.ts" "hub: the other picks stay"
+notlogged "via-hub" "hub: tests through a hub"
+run 0 "a file within the limit is followed" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_HUB_TESTS=3
+logged "test/via-hub1.test.ts test/via-hub2.test.ts test/via-hub3.test.ts" "within the limit"
+# A change that only re-exports (index.ts) picks nothing extra; typecheck covers it.
+g checkout -q -B sc2 origin/main; commit packages/shared/src/index.ts
+run 0 "an index.ts change" env BOSSMAN_MERGE_CHECK=1
+notlogged "@boss-man/server exec vitest related" "index.ts only"
+# A type-only file picks nothing.
+g checkout -q main
+wr packages/shared/src/kinds.ts 'export type Kind = "a";
+export interface Shape { k: Kind }'
+wr apps/server/test/kinds.test.ts 'import type { Kind } from "@boss-man/shared"; const k: Kind = "a";'
+g add -A; g commit -q -m "types"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B sc3 origin/main; commit packages/shared/src/kinds.ts
+run 0 "a type-only shared change" env BOSSMAN_MERGE_CHECK=1
+notlogged "@boss-man/server exec vitest related" "type-only"
+logged "pnpm --filter @boss-man/server typecheck" "type-only change still typechecks the server"
+# A broad pick (over 15 files) is skipped by a hand run, with the usual line, and run at the gate.
+g checkout -q main
+for i in $(seq 1 16); do wr "apps/server/test/use$i.test.ts" 'import { tabLabel } from "@boss-man/shared"; it("x", () => tabLabel("b"));'; done
+g add -A; g commit -q -m "many users"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B sc4 origin/main; commit packages/shared/src/tabs.ts
+run 0 "a broad shared pick, hand run" env
+grep -qF "SKIP related tests: too broad for a hand run, the merge gate runs them (apps/server;" "$t/out" || fail "broad shared pick: no SKIP line: $(cat "$t/out")"
+notlogged "@boss-man/server exec vitest related" "broad shared pick, hand run"
+run 0 "a broad shared pick at the gate" env BOSSMAN_MERGE_CHECK=1
+logged "test/use16.test.ts" "broad shared pick at the gate"
+run 1 "a failing picked test fails the gate" env BOSSMAN_MERGE_CHECK=1 FAIL_ON=screens.test
+grep -q "^FAIL  tests related to @boss-man/server changes" "$t/out" || fail "picked test failure: no FAIL line: $(cat "$t/out")"
+
+# BOS-2286 gap 1: a change outside the packages (a compose file) touches no package, but a whole-repo test that names that file
+# by its repo path runs, in the slot, at the gate and in a queued check; one that names another file does not (BOS-2161 changed
+# deploy/check-worker/compose.yaml with no web change, and the web test that compares it ran first on GitHub, and failed).
+g checkout -q main
+# A compose change also runs the compose validator (BOS-1036, tested further down): a passing stub here.
+printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/check-compose.sh"; chmod +x "$repo/scripts/check-compose.sh"
+wr apps/web/test/worker-compose.test.ts 'import { readFileSync } from "node:fs"; readFileSync(new URL("../../../deploy/check-worker/compose.yaml", import.meta.url));'
+wr apps/server/test/ntfy-compose.test.ts 'import { readFileSync } from "node:fs"; readFileSync(new URL("../../../deploy/ntfy.yml", import.meta.url));'
+wr apps/runner/test/helpers/compose.ts 'import { readFileSync } from "node:fs"; export const C = readFileSync(new URL("../../../../docker-compose.yml", import.meta.url));'
+wr apps/runner/test/caps.test.ts 'import { C } from "./helpers/compose"; it("x", () => C);'
+g add -A; g commit -q -m "compose readers"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B wr4 origin/main; commit deploy/check-worker/compose.yaml docker-compose.yml
+run 0 "a compose-only change at the gate" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/worker-compose.test.ts" "the web test that names the changed compose file"
+logged "exec vitest run test/caps.test.ts" "a test whose helper names the changed root compose file"
+notlogged "ntfy-compose.test.ts" "a test that names an unchanged compose file"
+notlogged "typecheck" "compose-only change: no package typecheck"
+notlogged "pnpm --filter @boss-man/web build" "no browser test picked: no web build"
+# A hand run leaves whole-repo tests out, as before; it takes no check slot for them.
+run 0 "a compose-only hand run" env
+notlogged "worker-compose.test.ts" "hand run, compose-only"
+# A browser test picked only by the path it names gets the web build first, so it does not skip.
+g checkout -q main
+wr apps/web/test/worker-page.test.ts 'import { launch } from "./real-page"; import { readFileSync } from "node:fs"; readFileSync(new URL("../../../deploy/check-worker/compose.yaml", import.meta.url)); await launch();'
+g add -A; g commit -q -m "browser reader"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B wr5 origin/main; commit deploy/check-worker/compose.yaml
+run 0 "a compose-only change picks a browser test" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/worker-compose.test.ts test/worker-page.test.ts" "browser test picked by path"
+[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "test/worker-page.test.ts" "$LOG" | head -n 1 | cut -d: -f1)" ] 2>/dev/null || fail "web build before a browser test picked by path: $(cat "$LOG")"
+run 1 "a failing test picked by path fails the gate" env BOSSMAN_MERGE_CHECK=1 FAIL_ON=worker-compose.test
+grep -q "^FAIL  whole-repo tests (apps/web" "$t/out" || fail "path-picked failure: no FAIL line: $(cat "$t/out")"
+
+# BOS-2286 gap 2: the shell tests whose subject changed run in a queued check and at the gate, through scripts/test-shell.sh (the
+# real one: these tests run for real). They leave a mark in $TMPDIR, the one variable test-shell.sh passes on besides PATH and HOME.
+mkdir -p "$t/marks"
+g checkout -q main
+st() { # st <test path> <body>: a shell test that marks that it ran, then runs body
+  mkdir -p "$repo/$(dirname "$1")"
+  # shellcheck disable=SC2016  # $0, $here and $TMPDIR are for the test to expand when it runs
+  printf '#!/usr/bin/env bash\nhere="$(cd "$(dirname "$0")" && pwd)"\n[ "${TMPDIR##*/}" != marks ] || : >"$TMPDIR/ran-%s"\n%s\n' "$(basename "$1")" "$2" >"$repo/$1"; chmod +x "$repo/$1"
+}
+printf '#!/usr/bin/env bash\nexit 0\n' >"$repo/scripts/subject.sh"; chmod +x "$repo/scripts/subject.sh"
+# shellcheck disable=SC2016  # test bodies: expanded when the test runs
+st scripts/subject.test.sh '"$here/subject.sh"'
+st scripts/reads-ntfy.test.sh 'test -n "deploy/ntfy.yml"'
+# shellcheck disable=SC2016
+st scripts/whole.test.sh 'git -C "$here/.." ls-files >/dev/null'
+# shellcheck disable=SC2016
+st scripts/own-temp.test.sh 'T="$(mktemp -d)"; (cd "$T" && git ls-files >/dev/null 2>&1) || true'
+st scripts/check-x.test.sh 'test -n "check-x.sh"'
+# Only a code line counts as reading the repo: one in a quoted string (a fixture) or a comment does not.
+st scripts/quoted.test.sh "echo 'git ls-files' # git ls-files"
+g add -A; g commit -q -m "shell tests"; g update-ref refs/remotes/origin/main HEAD
+marks() { find "$t/marks" -maxdepth 1 -name 'ran-*' -printf '%f\n' | sed 's/^ran-//' | sort | tr '\n' ' '; }
+g checkout -q -B sh1 origin/main; commit scripts/subject.sh
+rm -f "$t/marks"/*; run 0 "a queued check runs the shell test of a changed script" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "subject.test.sh whole.test.sh " ] || fail "shell tests for a changed script: ran $(marks): $(cat "$t/out")"
+grep -q "^PASS  shell tests (2: scripts/subject.test.sh scripts/whole.test.sh)" "$t/out" || fail "shell tests PASS line: $(cat "$t/out")"
+# A hand run leaves them to the queued check, like the whole-repo tests.
+rm -f "$t/marks"/*; run 0 "a hand run of a changed script" env TMPDIR="$t/marks"
+[ -z "$(marks)" ] || fail "hand run ran shell tests: $(marks)"
+# A planted failure in the subject fails the check, and names the test.
+printf '#!/usr/bin/env bash\necho planted failure; exit 1\n' >"$repo/scripts/subject.sh"; g add -A; g commit -q -m "planted"
+rm -f "$t/marks"/*; run 1 "a planted failure in a changed script's test" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+grep -q "^FAIL  shell tests (2: scripts/subject.test.sh scripts/whole.test.sh)" "$t/out" || fail "planted: no FAIL line: $(cat "$t/out")"
+grep -qF "test-shell: FAILED scripts/subject.test.sh" "$t/out" || fail "planted: failing test not named: $(cat "$t/out")"
+# A changed compose file runs the shell test that names it by path, and a server change only the whole-repo one.
+g checkout -q -B sh2 origin/main; commit deploy/ntfy.yml
+rm -f "$t/marks"/*; run 0 "a queued check runs the shell test naming a changed compose file" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
+g checkout -q -B sh3 origin/main; commit apps/server/src/s.ts scripts/x.sh
+rm -f "$t/marks"/*; run 0 "x.sh does not pick check-x.test.sh" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "whole.test.sh " ] || fail "shell tests for a server change: ran $(marks)"
+# The full check that runs next runs every shell test itself: none here.
+g checkout -q sh1
+rm -f "$t/marks"/*; run 0 "full check next runs no shell tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1 TMPDIR="$t/marks"
+[ -z "$(marks)" ] || fail "full check next ran shell tests: $(marks)"
+g checkout -q -B feature origin/main
+
+# BOS-2386: a test in any package that names a string the branch removed or renamed runs, with the string in the log. BOS-2326
+# renamed the Ctrl+K box's aria-label, and web's keyboard-shortcuts test (no import of the changed file) failed first at the merge.
+g checkout -q main
+wr apps/web/src/Box.tsx 'export const Box = () => <input aria-label="Search tickets, wiki and chats" title="Kept label here" />;
+export const Help = () => <dd>Old help line text</dd>;'
+wr apps/web/src/routes.ts 'export const NOTICES = "#/settings/old-path";
+export const KEY = "x";'
+wr apps/web/test/shortcuts.test.tsx 'it("x", () => screen.findByRole("combobox", { name: "Search tickets, wiki and chats" }));'
+wr apps/web/test/help.test.tsx 'it("x", () => screen.getByText("Old help line text"));'
+wr apps/server/test/screen-path.test.ts 'it("x", () => expect(r8("Open #/settings/old-path")).toEqual([]));'
+wr apps/server/test/kept.test.ts 'it("x", () => expect("Kept label here").toBeTruthy());'
+for i in 1 2 3; do wr "apps/launcher/test/common$i.test.ts" 'it("x", () => "Common label text");'; done
+wr apps/web/src/common.ts 'export const C = "Common label text";'
+g add -A; g commit -q -m "labels"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B rn1 origin/main
+wr apps/web/src/Box.tsx 'export const Box = () => <input aria-label="Search tickets, wiki, chats and runs" title="Kept label here" />;
+export const Help = () => <dd>New help line text</dd>;'
+wr apps/web/src/routes.ts 'export const NOTICES = "#/settings/new-path";
+export const KEY = "y";'
+wr apps/web/src/common.ts 'export const C = "Other label text";'
+g add -A; g commit -q -m rename
+run 0 "a web rename runs the tests that name the old strings, in any package" env
+grep -q "^INFO  tests that name a string the branch removed or renamed: 6 to run" "$t/out" || fail "removed strings: no INFO line: $(cat "$t/out")"
+grep -qF 'apps/web/test/shortcuts.test.tsx  ("Search tickets, wiki and chats")' "$t/out" || fail "removed strings: string not named: $(cat "$t/out")"
+grep -qF 'apps/server/test/screen-path.test.ts  ("#/settings/old-path")' "$t/out" || fail "removed strings: path not named: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/web exec vitest run test/help.test.tsx test/shortcuts.test.tsx" "web tests naming removed strings (JSX text too)"
+# The server is untouched (no typecheck), but its test naming the old Settings path runs.
+logged "pnpm --filter @boss-man/server exec vitest run test/screen-path.test.ts" "an untouched package's test"
+notlogged "@boss-man/server typecheck" "server untouched"
+notlogged "kept.test.ts" "a string the diff keeps on the edited line"
+logged "exec vitest run test/common1.test.ts test/common2.test.ts test/common3.test.ts" "a string in 3 test files is under the default limit"
+# A string in more test files than CHECK_QUICK_REMOVED_COMMON is left out, and the log says so.
+run 0 "a common string" env CHECK_QUICK_REMOVED_COMMON=2
+grep -qF 'left out as too common: "Common label text" (in 3 test files)' "$t/out" || fail "common string: no note: $(cat "$t/out")"
+notlogged "common1.test.ts" "common string left out"
+# The cap keeps the files naming the most strings first, then by path, and says it cut some.
+run 0 "the cap" env CHECK_QUICK_REMOVED_COMMON=2 CHECK_QUICK_REMOVED_MAX=1
+grep -qF "cap hit: 3 test files name a removed string, running the first 1 (CHECK_QUICK_REMOVED_MAX)" "$t/out" || fail "cap: no note: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/screen-path.test.ts" "cap keeps the first by path"
+notlogged "shortcuts.test.tsx" "cap cut the rest"
+# A failing picked test fails the check, at the gate too.
+run 1 "a failing test naming a removed string" env BOSSMAN_MERGE_CHECK=1 FAIL_ON=shortcuts.test
+grep -q "^FAIL  tests naming a string the branch removed (apps/web, 2 files)" "$t/out" || fail "removed strings: no FAIL line: $(cat "$t/out")"
+# A test the branch changes itself is already in the related run: not picked twice.
+wr apps/web/test/shortcuts.test.tsx 'it("x", () => screen.findByRole("combobox", { name: "Search tickets, wiki and chats" })); // still old'
+g add -A; g commit -q -m "touch test"
+run 0 "a changed test is not picked twice" env
+logged "pnpm --filter @boss-man/web exec vitest run test/help.test.tsx" "the other web pick stays"
+! grep -qF "exec vitest run test/help.test.tsx test/shortcuts.test.tsx" "$LOG" || fail "changed test picked twice: $(cat "$LOG")"
+logged "vitest related --run src/Box.tsx src/common.ts src/routes.ts test/shortcuts.test.tsx" "the changed test runs in the related run"
+# The full check that runs next runs everything: no pick, no line.
+run 0 "full check next" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1
+! grep -q "^INFO  tests that name a string" "$t/out" || fail "full check next listed removed-string tests: $(cat "$t/out")"
+g checkout -q -B feature origin/main
 
 # A broad related-test list is skipped (exit 0), typecheck still runs; CHECK_QUICK_FORCE_RELATED=1 runs it.
 g checkout -q -B broad origin/main; commit apps/server/src/mcp.ts
@@ -253,6 +548,19 @@ grep -q "^FAIL  install packages" "$t/out" || fail "failed install: no FAIL line
 grep -q "^SKIP  typecheck, related tests, web build: the install failed" "$t/out" || fail "failed install: no SKIP line: $(cat "$t/out")"
 for s in typecheck "vitest related" build; do notlogged "$s" "failed install"; done
 grep -q "check-quick: FAILED" "$t/out" || fail "failed install: no FAILED summary: $(cat "$t/out")"
+[ "$(grep -c "^pnpm install" "$LOG")" -eq 1 ] || fail "failed install (not a machine error) was retried: $(cat "$LOG")"
+# BOS-1628: an install that dies of the machine (EAGAIN) is tried again with fewer files at once, and passes the second time.
+eagain="ERR_PNPM_EAGAIN: resource temporarily unavailable, copyfile 'store/v10/files/ab' -> 'job/node_modules/.pnpm/ab'"
+rm -f "$t/once"
+run 0 "EAGAIN once" env CHECK_QUICK_INSTALL_PAUSE=0 FAIL_ONCE="$t/once" FAIL_MSG="$eagain"
+grep -q "^PASS  install packages" "$t/out" || fail "EAGAIN once: no install PASS: $(cat "$t/out")"
+logged "pnpm install --frozen-lockfile --prefer-offline --network-concurrency 2 --child-concurrency 1" "EAGAIN once: gentler retry"
+logged "pnpm --filter @boss-man/web typecheck" "EAGAIN once: later steps still run"
+# Still failing after three tries: exit 75 and the marker the server reads, never the plain FAILED line.
+run 75 "EAGAIN always" env CHECK_QUICK_INSTALL_PAUSE=0 FAIL_ON=install FAIL_MSG="$eagain"
+[ "$(grep -c "^pnpm install" "$LOG")" -eq 3 ] || fail "EAGAIN always: not three tries: $(cat "$LOG")"
+grep -q "^check-quick: install stopped on a machine fault" "$t/out" || fail "EAGAIN always: no marker: $(cat "$t/out")"
+! grep -q "check-quick: FAILED" "$t/out" || fail "EAGAIN always: said FAILED: $(cat "$t/out")"
 # A change with no pnpm step (a shell script only) installs nothing.
 g checkout -q -B freshsh origin/main; commit scripts/only.sh
 run 0 "shell-only change does not install" env
@@ -405,5 +713,73 @@ mig mine2 "$start" mine2 "my line"
 run 1 "real clash" env REBASE_RC=1 REBASE_OUT="refused: real code conflicts too: README"
 grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "real clash: merge step not FAIL: $(cat "$t/out")"
 grep -q "refused: real code conflicts too" "$t/out" || fail "real clash: refusal reason not shown: $(cat "$t/out")"
+
+# BOS-2484: the report-only squeeze. A fresh repo with a stub scripts/squeeze-test.sh that logs its file and answers by name.
+repo="$t/sq"; mkdir -p "$repo/scripts"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/shell-tests-for-changes.sh" "$here/squeeze-skip.txt" "$repo/scripts/"
+cp "$t/repo/scripts/check-shell.sh" "$repo/scripts/"
+cat >"$repo/scripts/squeeze-test.sh" <<'S'
+#!/usr/bin/env bash
+echo "squeeze $1" >>"$LOG"
+case "$1" in
+  *fails*) echo "run 1/2: FAIL (exit 1, 3 s)"; echo "AssertionError: too slow"; exit 1 ;;
+  *hangs*) echo "run 1/2: no answer (over 200 s)"; exit 3 ;;
+  *errors*) echo "run 1/2: ERROR, every test was skipped"; exit 2 ;;
+esac
+exit 0
+S
+chmod +x "$repo/scripts/squeeze-test.sh"
+g init -q -b main; echo a >"$repo/README"; g add -A; g commit -q -m init
+g update-ref refs/remotes/origin/main HEAD
+g checkout -q -b feature
+# No test file changed: a note saying so, and no squeeze run.
+commit apps/server/src/a.ts
+run 0 "squeeze: no test file" env
+grep -q "^check-quick: squeeze (report only): no new or changed test file to run" "$t/out" || fail "squeeze none: $(cat "$t/out")"
+notlogged "squeeze " "squeeze none"
+# Passing files; the runner's tests and the skip list's file are left out; a failing file is a report line, the run still exits 0.
+skipped_file="$(sed -e 's/[[:space:]]*#.*//' -e '/^[[:space:]]*$/d' "$here/squeeze-skip.txt" | head -n 1)"
+[ -n "$skipped_file" ] || fail "squeeze-skip.txt lists no file"
+commit apps/server/test/ok.test.ts apps/server/test/fails.test.ts apps/runner/test/r.test.ts "$skipped_file"
+run 0 "squeeze: report only" env
+logged "squeeze apps/server/test/ok.test.ts" "squeeze"
+logged "squeeze apps/server/test/fails.test.ts" "squeeze"
+notlogged "squeeze apps/runner/test/r.test.ts" "squeeze runner"
+notlogged "squeeze $skipped_file" "squeeze skip list"
+grep -q "^SQUEEZE  pass: apps/server/test/ok.test.ts" "$t/out" || fail "squeeze pass line: $(cat "$t/out")"
+grep -q "^SQUEEZE  FAILED on a slow, busy CPU (report only, does not fail this check): apps/server/test/fails.test.ts" "$t/out" || fail "squeeze fail line: $(cat "$t/out")"
+grep -q "AssertionError: too slow" "$t/out" || fail "squeeze fail output not shown"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze fail changed the verdict"
+grep -q "^check-quick: squeeze (report only): 2 of 2 test files run on a slow CPU, 1 failed, 0 no answer, 0 could not run, 0 skipped for lack of time, 0 left out" "$t/out" || fail "squeeze note: $(cat "$t/out")"
+# No answer and a run that could not start are named as such, not as findings; more than 3 files: 3 run and the rest are counted.
+commit apps/web/src/hangs.test.ts apps/web/src/errors.test.ts apps/launcher/test/l.test.ts
+run 0 "squeeze: cap" env
+[ "$(grep -c '^squeeze ' "$LOG")" -eq 3 ] || fail "squeeze cap: $(cat "$LOG")"
+grep -q "^SQUEEZE  [0-9]* more changed test file(s) were not squeezed (at most 3 a check)" "$t/out" || fail "squeeze left-out line: $(cat "$t/out")"
+grep -q "left out$" "$t/out" || fail "squeeze left-out count: $(cat "$t/out")"
+# A failed step means no squeeze; CHECK_QUICK_SQUEEZE=0 switches it off.
+run 1 "squeeze: failed step" env FAIL_ON=typecheck
+notlogged "squeeze " "squeeze after a failed step"
+run 0 "squeeze: off" env CHECK_QUICK_SQUEEZE=0
+notlogged "squeeze " "squeeze off"
+! grep -q "squeeze (report only)" "$t/out" || fail "squeeze note shown while off"
+# BOS-2603: with too little of the time budget left the squeeze is skipped, said so, and the verdict stays a pass.
+run 0 "squeeze: no time left" env CHECK_QUICK_BUDGET_SECONDS=10
+notlogged "squeeze " "squeeze with no time left"
+grep -q "^SQUEEZE  skipped: 3 files, not enough time left (" "$t/out" || fail "squeeze skip line: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze skip changed the verdict"
+grep -q "3 skipped for lack of time, [0-9]* left out" "$t/out" || fail "squeeze skip note: $(cat "$t/out")"
+# The runner's real limit (BOSSMAN_CHECK_TIME_LIMIT_SECONDS) wins over the script's own default and over CHECK_QUICK_BUDGET_SECONDS.
+run 0 "squeeze: runner limit short" env BOSSMAN_CHECK_TIME_LIMIT_SECONDS=10 CHECK_QUICK_BUDGET_SECONDS=100000
+notlogged "squeeze " "squeeze with the runner's limit short"
+grep -q "^SQUEEZE  skipped: 3 files, not enough time left (" "$t/out" || fail "runner limit not used: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "runner limit changed the verdict"
+# A hang and an error are reported without failing (own run: only those two files).
+g reset -q --hard origin/main
+commit apps/web/src/hangs.test.ts apps/web/src/errors.test.ts
+run 0 "squeeze: no answer and error" env
+grep -q "^SQUEEZE  no answer (stopped before it finished; neither pass nor fail): apps/web/src/hangs.test.ts" "$t/out" || fail "squeeze no-answer line: $(cat "$t/out")"
+grep -q "^SQUEEZE  could not run (exit 2; not a finding): apps/web/src/errors.test.ts" "$t/out" || fail "squeeze error line: $(cat "$t/out")"
+grep -q "0 failed, 1 no answer, 1 could not run" "$t/out" || fail "squeeze counts: $(cat "$t/out")"
 
 echo "check-quick.test.sh: ok"

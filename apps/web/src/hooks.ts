@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { ApiError } from "./api";
 import { sharedGet } from "./shared-get";
 
 /** The part of the URL after "#", e.g. "/board/<projectId>", so the server only serves one page. */
 export function useRoute(): [string[], (to: string) => void] {
-  const read = () => (window.location.hash.replace(/^#\/?/, "") || "dashboard").split("/");
+  // A "?result=failed" on the end is a link's filter for the page, not part of the route (see hashQuery).
+  const read = () => (window.location.hash.replace(/^#\/?/, "").split("?")[0] || "dashboard").split("/");
   const [parts, setParts] = useState(read);
   useEffect(() => {
     const on = () => setParts(read());
@@ -12,6 +13,12 @@ export function useRoute(): [string[], (to: string) => void] {
     return () => window.removeEventListener("hashchange", on);
   }, []);
   return [parts, (to: string) => (window.location.hash = `#/${to}`)];
+}
+
+/** The "?a=b" part of the address after "#", e.g. "#/runs?result=failed". */
+export function hashQuery(): URLSearchParams {
+  const at = window.location.hash.indexOf("?");
+  return new URLSearchParams(at < 0 ? "" : window.location.hash.slice(at + 1));
 }
 
 function hidden() {
@@ -130,6 +137,37 @@ export function usePoll<T>(load: (signal: AbortSignal) => Promise<T>, everyMs: n
   return { data, error, reload };
 }
 
+/**
+ * "Show older" under a polled, newest-first first page (BOS-2165). `load(beforeId)` fetches the page older than a row;
+ * the rows it brings are kept for `key` (a new key drops them) and follow the first page without repeats, so a poll
+ * that shifts the first page never shows a row twice. More is offered while the last page came back full
+ * (`olderSize` rows, default `pageSize`).
+ */
+export function useOlder<T extends { id: string }>(first: T[] | null, pageSize: number, load: (before: string) => Promise<T[]>, key: string, olderSize = pageSize) {
+  const [older, setOlder] = useState<{ key: string; rows: T[]; done: boolean }>({ key, rows: [], done: false });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const mine = older.key === key ? older : { key, rows: [] as T[], done: false };
+  const seen = new Set((first ?? []).map((r) => r.id));
+  const rows = first ? [...first, ...mine.rows.filter((r) => !seen.has(r.id))] : null;
+  const canMore = !!first && first.length >= pageSize && !mine.done;
+  const more = async () => {
+    const last = rows?.at(-1);
+    if (!last || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const page = await load(last.id);
+      setOlder({ key, rows: [...mine.rows, ...page], done: page.length < olderSize });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { rows, canMore, more, busy, error };
+}
+
 /** True while the window matches a media query; false on the server or in an old browser. */
 export function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(() => (typeof window === "undefined" || !window.matchMedia ? false : window.matchMedia(query).matches));
@@ -142,4 +180,14 @@ export function useMediaQuery(query: string): boolean {
     return () => mql.removeEventListener("change", on);
   }, [query]);
   return matches;
+}
+
+/**
+ * BOS-2819: whether this company has a code project (some project has a repo address). A company with none sees no
+ * merge queue, merge lines or "Files changed". App.tsx provides the answer; with no provider, or before the
+ * projects load, it is true, so a code company never sees its screens flicker away.
+ */
+export const HasCodeContext = createContext<boolean>(true);
+export function useHasCode(): boolean {
+  return useContext(HasCodeContext);
 }

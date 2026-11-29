@@ -9,8 +9,10 @@ import { OWNER_MESSAGE_MAX, THINKING_LEVELS } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agentAvatars, agentNotes, agents } from "../db/schema.js";
 import { AgentError, type agentsService } from "../services/agents.js";
+import { AgentRecordError, agentRecordService, RECORD_DAYS } from "../services/agent-record.js";
 import { NOTE_LIMITS, NoteError, type notesService } from "../services/agent-notes.js";
 import { logoType } from "../services/image-type.js";
+import { permissionsForRun } from "../services/permission-store.js";
 import { RunError, type runsService } from "../services/runs.js";
 import type { schedulerService } from "../services/scheduler.js";
 import { sendLogo } from "../portal.js";
@@ -66,7 +68,7 @@ export function agentRunsRoutes(
   owner.patch("/api/agents/:id", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const b = z
-      .object({ name: z.string().trim().min(1).max(80), title: z.string().trim().max(80).nullable(), instructions: Instructions, model: z.string().nullable(), thinking: z.enum(THINKING_LEVELS).nullable(), fundingSourceId: Uuid.nullable(), agentKind: z.string().min(1), paused: z.boolean(), starred: z.boolean() })
+      .object({ name: z.string().trim().min(1).max(80), title: z.string().trim().max(80).nullable(), instructions: Instructions, model: z.string().nullable(), thinking: z.enum(THINKING_LEVELS).nullable(), fundingSourceId: Uuid.nullable(), agentKind: z.string().min(1), paused: z.boolean(), starred: z.boolean(), workingHours: z.object({ days: z.array(z.number().int().min(0).max(6)).min(1).max(7), start: z.string(), end: z.string(), timeZone: z.string().min(1).max(80) }).nullable() })
       .partial()
       .parse(req.body);
     // Who reviews what is set only in Settings > Reviews now (BOS-198); say so rather than drop it quietly.
@@ -80,12 +82,22 @@ export function agentRunsRoutes(
     }
     return agentsSvc.update(id, patch).then((a) => {
       // Unpausing lets its waiting work start now rather than at the next tick.
-      if (b.paused === false && before.paused) void scheduler.tick().catch((err) => log.error({ err }, "tick after unpause failed"));
+      if ((b.paused === false && before.paused) || (b.workingHours !== undefined && JSON.stringify(b.workingHours) !== JSON.stringify(before.workingHours))) void scheduler.tick().catch((err) => log.error({ err }, "tick after unpause failed"));
       return a;
     }, agentErrors(reply));
   });
   owner.post("/api/agents/:id/retire", async (req, reply) => agentsSvc.retire(IdParam.parse(req.params).id).catch(agentErrors(reply)));
   owner.get("/api/agents/:id/history", async (req, reply) => agentsSvc.history(IdParam.parse(req.params).id).catch(agentErrors(reply)));
+  // One agent's last 30 days (BOS-2389): finished tickets, first-time passes, send-backs, time to merge, cost.
+  owner.get("/api/agents/:id/record", async (req, reply) =>
+    agentRecordService(db).record(IdParam.parse(req.params).id).catch((err: unknown) => {
+      if (err instanceof AgentRecordError) return reply.code(404).send({ error: "not_found", message: err.message });
+      throw err;
+    }),
+  );
+
+  // Every agent's last 30 days side by side (BOS-2504), for the Agents page's "Team record" table.
+  owner.get("/api/companies/:id/agent-records", async (req) => ({ days: RECORD_DAYS, agents: await agentRecordService(db).team(IdParam.parse(req.params).id) }));
 
   // The CEO's lasting notes (BOS-85): the owner sees, adds, edits and deletes them, within the same caps, and sees colleagues' requests.
   const noteErrors = (reply: import("fastify").FastifyReply) => (err: unknown) => {
@@ -130,15 +142,53 @@ export function agentRunsRoutes(
     const b = z.object({ text: z.string().trim().min(1).max(OWNER_MESSAGE_MAX), interrupt: z.boolean().optional() }).parse(req.body);
     return runsSvc.message(id, { ...b, from: "the owner" }).catch(runErrors(reply));
   });
-  owner.get("/api/runs/recent", async (req) => {
-    const q = z.object({ companyId: Uuid.optional(), limit: z.coerce.number().int().min(1).max(200).optional() }).parse(req.query);
-    return runsSvc.recent(q.limit, q.companyId);
+  // Agents woken but not started yet, and why (BOS-2320). Read-only; no notes text.
+  owner.get("/api/companies/:id/wakes/waiting", async (req) => runsSvc.waiting(IdParam.parse(req.params).id));
+  // Start now / Cancel on a waiting agent (BOS-2328). Start now only clears the wait: the scheduler still applies every limit.
+  const WaitingBody = z.object({ reason: z.string().trim().max(200).optional() });
+  const WakeParams = z.object({ id: Uuid, wakeId: Uuid });
+  owner.post("/api/companies/:id/wakes/:wakeId/start-now", async (req, reply) => {
+    const { id, wakeId } = WakeParams.parse(req.params);
+    const b = WaitingBody.parse(req.body ?? {});
+    const done = await runsSvc.startWaiting(id, wakeId, b.reason || undefined).catch(runErrors(reply));
+    if (!done || !("id" in done)) return done;
+    await scheduler.tick().catch((err) => log.error({ err }, "tick after start now failed"));
+    const now = await runsSvc.wakeState(id, wakeId);
+    // Started: a run took the wake. Still deferred or queued: say why instead of pretending.
+    if (now?.runId) return { ok: true, started: true, waitingReason: null };
+    return { ok: true, started: false, waitingReason: now?.statusReason ?? "Waiting for a free run slot." };
   });
+  owner.post("/api/companies/:id/wakes/:wakeId/cancel", async (req, reply) => {
+    const { id, wakeId } = WakeParams.parse(req.params);
+    const b = WaitingBody.parse(req.body ?? {});
+    return runsSvc.cancelWaiting(id, wakeId, b.reason || undefined).then(() => ({ ok: true }), runErrors(reply));
+  });
+  owner.get("/api/runs/recent", async (req) => {
+    const q = z
+      .object({
+        companyId: Uuid.optional(),
+        limit: z.coerce.number().int().min(1).max(200).optional(),
+        agentId: Uuid.optional(),
+        result: z.enum(["finished", "failed", "interrupted"]).optional(),
+        // "Show more": only runs that ended before this moment (the oldest one already shown).
+        before: z.coerce.date().optional(),
+        // A ticket ref ("BOS-2250", any case) or words from the ticket's title.
+        q: z.string().trim().max(100).optional(),
+        // The wake reason that started the run (BOS-2437).
+        reason: z.string().trim().min(1).max(100).optional(),
+      })
+      .parse(req.query);
+    return runsSvc.recent(q.limit, q.companyId, { agentId: q.agentId, result: q.result, before: q.before, q: q.q, reason: q.reason });
+  });
+  // Why runs that ended in the last 7 days started: runs, cost and share per wake reason (BOS-2437).
+  owner.get("/api/runs/reasons", async (req) => runsSvc.reasonSummary(z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));
   owner.get("/api/runs/:id/transcript", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const q = z.object({ after: z.coerce.number().int().min(0).optional(), limit: z.coerce.number().int().min(1).max(1000).optional() }).parse(req.query);
     return runsSvc.transcript(id, q).catch(runErrors(reply));
   });
+  // What each permission rule decided in one run (BOS-2185), kept 60 days.
+  owner.get("/api/runs/:id/permissions", async (req) => permissionsForRun(db, IdParam.parse(req.params).id));
   // End every run going now, in every company (BOS-837): the owner's emergency stop, behind the Runs page's confirm.
   owner.post("/api/runs/cancel-all", async () => runsSvc.cancelAll());
   owner.post("/api/runs/:id/cancel", async (req, reply) => runsSvc.cancel(IdParam.parse(req.params).id).catch(runErrors(reply)));

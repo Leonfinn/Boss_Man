@@ -1,13 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { BUILT_IN_RULES, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { appCache, sharedDatabase } from "./helpers/shared-server.js";
-import { decisions, fundingSources, notifications, quotaSamples, runners, runTokens, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, fundingQuotaHolds, fundingSources, notifications, nudges, quotaSamples, runners, runTokens, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { hashToken } from "../src/auth.js";
-import type { Limits } from "../src/services/scheduler.js";
+import { isReplyLane, noCheckoutNote, type Limits } from "../src/services/scheduler.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -128,6 +128,21 @@ describe("scheduler", () => {
     expect(await ctx.tick()).toMatchObject({ launched: 0, waiting: 1 });
     await ctx.req("POST", `/api/companies/${ctx.company.id}/pause`, { paused: false });
     expect(await ctx.tick()).toMatchObject({ launched: 1 });
+  });
+
+  it("pausing or resuming a company leaves an activity line, and an unknown company is not found (BOS-2148)", async () => {
+    ctx = await setup();
+    await ctx.req("POST", `/api/companies/${ctx.company.id}/pause`, { paused: true });
+    await ctx.req("POST", `/api/companies/${ctx.company.id}/pause`, { paused: false });
+    const lines = (await ctx.db.select().from(activity).where(eq(activity.companyId, ctx.company.id))).map((a) => a.summary);
+    expect(lines).toContain("Owner paused this company");
+    expect(lines).toContain("Owner resumed this company");
+    // Pausing twice still works (the second call is a no-op on the flag).
+    expect((await ctx.req("POST", `/api/companies/${ctx.company.id}/pause`, { paused: true })).json()).toEqual({ paused: true });
+    expect((await ctx.req("POST", `/api/companies/${ctx.company.id}/pause`, { paused: true })).json()).toEqual({ paused: true });
+    const res = await ctx.req("POST", "/api/companies/00000000-0000-4000-8000-000000000001/pause", { paused: true });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual({ error: "not_found" });
   });
 
   it("Stop all work (BOS-836): a fresh server starts work as today; the hold keeps a wake waiting without cancelling a run already going; Resume launches it", async () => {
@@ -300,6 +315,33 @@ describe("scheduler", () => {
     expect(await ctx.tick()).toMatchObject({ launched: 0, deferred: 1 });
   });
 
+  // BOS-1916: a limit the account's latest report left out (an old full 5-hour reading) never holds; one it reports does.
+  it("ignores an old reading of a limit the account no longer reports", async () => {
+    ctx = await setup({ agent: 5 });
+    const sub = (await ctx.req("POST", "/api/funding-sources", { name: "Max", kind: "subscription", provider: "anthropic" })).json();
+    await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { fundingSourceId: sub.id });
+    const day = 86_400_000;
+    const later = new Date(Date.now() + 3_600_000);
+    // An hour ago the account reported a full 5-hour window; its latest report has only This week and Fable.
+    await ctx.db.insert(quotaSamples).values({ fundingSourceId: sub.id, window: "five_hour", utilization: 1, resetsAt: later, observedAt: new Date(Date.now() - 3_600_000) });
+    const now = new Date();
+    await ctx.db.insert(quotaSamples).values([
+      { fundingSourceId: sub.id, window: "seven_day", utilization: 0.3, resetsAt: new Date(Date.now() + 4 * day), observedAt: now },
+      { fundingSourceId: sub.id, window: "seven_day_overage_included", utilization: 0.1, resetsAt: new Date(Date.now() + 4 * day), observedAt: now },
+    ]);
+    await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    await ctx.endRun(ctx.commands[0]!.runId);
+
+    // As soon as the account reports the 5-hour window again at 100%, it holds.
+    await ctx.db.insert(quotaSamples).values({ fundingSourceId: sub.id, window: "five_hour", utilization: 1, resetsAt: later, observedAt: new Date(now.getTime() + 1000) });
+    await ctx.db.insert(quotaSamples).values([
+      { fundingSourceId: sub.id, window: "seven_day", utilization: 0.3, resetsAt: new Date(Date.now() + 4 * day), observedAt: new Date(now.getTime() + 1000) },
+    ]);
+    await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+    expect(await ctx.tick()).toMatchObject({ launched: 0, deferred: 1 });
+  });
+
   it("runs an urgent ticket at 96% while routine work is held", async () => {
     ctx = await setup({ agent: 5 });
     const sub = (await ctx.req("POST", "/api/funding-sources", { name: "Max", kind: "subscription", provider: "anthropic" })).json();
@@ -311,6 +353,19 @@ describe("scheduler", () => {
     expect(await ctx.tick()).toMatchObject({ launched: 1, deferred: 1 });
     expect((await ctx.db.select().from(tickets).where(eq(tickets.id, urgent.id)))[0]!.systemState).toBe("in_progress");
     expect((await ctx.db.select().from(tickets).where(eq(tickets.id, routine.id)))[0]!.systemState).toBe("backlog");
+  });
+
+  it("holds routine priority-3 wakes (resume, check result) at the hold, but not a review request (BOS-1943)", async () => {
+    ctx = await setup({ agent: 5 });
+    const sub = (await ctx.req("POST", "/api/funding-sources", { name: "Max", kind: "subscription", provider: "anthropic" })).json();
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    await ctx.req("PATCH", `/api/agents/${worker.id}`, { fundingSourceId: sub.id });
+    await ctx.req("POST", "/api/quota-samples", { fundingSourceId: sub.id, claudeMeta: { "_claude/rateLimit": { unifiedWindows: { seven_day: { utilization: 0.99, resetsAt: Math.floor(Date.now() / 1000) + 3600 } } } } });
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Routine work", assigneeAgentId: worker.id })).json();
+    await ctx.scheduler.notify(worker.id, { ticketId: t.id, reason: "resume", priority: 3, note: "Pick up." });
+    expect(await ctx.tick()).toMatchObject({ launched: 0 });
+    const [held] = (await ctx.db.select().from(wakes)).filter((w) => w.ticketId === t.id);
+    expect(held!.statusReason).toBe("subscription seven_day window nearly used up");
   });
 
   it("holds even an urgent ticket under the default pause once the window is at its limit", async () => {
@@ -383,10 +438,13 @@ describe("scheduler", () => {
     await ctx.req("POST", "/api/quota-samples", { fundingSourceId: sub.id, claudeMeta: meta(0.99) });
     await ctx.tick();
     expect((await ctx.db.select().from(notifications)).filter((n) => /Routine work paused/.test(n.title))).toHaveLength(1);
+    // The funding page's history records the hold as open.
+    expect((await ctx.db.select().from(fundingQuotaHolds)).map((h) => [h.window, h.endedAt])).toEqual([["seven_day", null]]);
     await new Promise((r) => setTimeout(r, 5));
     await ctx.req("POST", "/api/quota-samples", { fundingSourceId: sub.id, claudeMeta: meta(0.2) });
     await ctx.tick();
     expect((await ctx.db.select().from(notifications)).filter((n) => /running again/.test(n.title))).toHaveLength(1);
+    expect((await ctx.db.select().from(fundingQuotaHolds))[0]!.endedAt).not.toBeNull();
   });
 
   it("says once that extra-usage credits are being used", async () => {
@@ -438,6 +496,70 @@ describe("scheduler", () => {
     expect(ctx.commands[0]!.prompt).toContain("Still wanted");
   });
 
+  it("drops a wake for a ticket that was unassigned and parked in Backlog; it stays there and no run starts (BOS-1791)", async () => {
+    ctx = await setup({ agent: 5 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Parked work", assigneeAgentId: a.id })).json();
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: a.id, ticketId: t.id, reason: "assigned", priority: 2, note: "Queued before the park." });
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: a.id, ticketId: t.id, reason: "check due", priority: 2, note: "Queued before the park." });
+    await ctx.db.update(tickets).set({ assigneeAgentId: null, systemState: "backlog" }).where(eq(tickets.id, t.id));
+
+    expect(await ctx.tick()).toMatchObject({ launched: 0, dropped: 2 });
+    const rows = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+    expect(rows.every((w) => w.status === "dropped" && /parked or unassigned/.test(w.statusReason ?? ""))).toBe(true);
+    expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.systemState).toBe("backlog");
+    expect(ctx.commands).toHaveLength(0);
+  });
+
+  it("drops an old agent's wake once the ticket is reassigned to another agent (BOS-1791)", async () => {
+    ctx = await setup({ agent: 5 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const b = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer B" })).json();
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Handed over", assigneeAgentId: a.id })).json();
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: a.id, ticketId: t.id, reason: "assigned", priority: 2, note: "For A." });
+    await ctx.db.update(tickets).set({ assigneeAgentId: b.id }).where(eq(tickets.id, t.id));
+
+    expect(await ctx.tick()).toMatchObject({ launched: 0, dropped: 1 });
+    const [w] = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+    expect(w!.status).toBe("dropped");
+    expect(w!.statusReason).toContain("another agent");
+    expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.systemState).toBe("backlog");
+    expect(ctx.commands).toHaveLength(0);
+  });
+
+  it("a nudge about a reassigned ticket never wakes the old assignee: refused when sent, dropped when queued, and the booked check is cleared (BOS-2309)", async () => {
+    ctx = await setup({ agent: 5 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const b = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer B" })).json();
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Handed over mid-way", assigneeAgentId: a.id })).json();
+    // A has worked the ticket, and booked a check on it.
+    await ctx.db.insert(runs).values({ companyId: ctx.company.id, agentId: a.id, ticketId: t.id, startedAt: new Date(Date.now() - 3_600_000), endedAt: new Date(Date.now() - 3_000_000) });
+    await ctx.db.update(tickets).set({ systemState: "in_progress", monitorAt: new Date(Date.now() + 3_600_000), monitorNote: "A's own wait" }).where(eq(tickets.id, t.id));
+    await ctx.db.delete(wakes);
+    // A was woken as the assignee (a launched "assigned" wake is the record that A held it).
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: a.id, ticketId: t.id, reason: "assigned", status: "launched", priority: 2 });
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: a.id, ticketId: t.id, reason: "nudge", priority: 2, note: "Queued before the hand-over." });
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { assigneeAgentId: b.id });
+    expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.monitorAt).toBeNull();
+
+    // Sent now: refused, and the sender is told who holds it.
+    const sent = await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: ctx.ceo.id, to: a.id, ticketId: t.id, why: "Status?" });
+    expect(sent).toMatchObject({ ok: false });
+    expect(sent.ok === false && sent.error).toContain("Engineer B");
+    // The new assignee is reachable.
+    expect(await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: ctx.ceo.id, to: b.id, ticketId: t.id, why: "Status?" })).toMatchObject({ ok: true });
+
+    // Queued earlier: dropped, so A starts no run.
+    const before = ctx.commands.length;
+    await ctx.tick();
+    const [w] = await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, a.id), eq(wakes.reason, "nudge")));
+    expect(w!.status).toBe("dropped");
+    expect(w!.statusReason).toContain("Engineer B");
+    expect(ctx.commands.slice(before).every((c) => !/Queued before the hand-over/.test(c.prompt))).toBe(true);
+  });
+
   it("drops a ticketless nudge that waited over two hours, but starts a fresh one (BOS-1136)", async () => {
     ctx = await setup({ agent: 5 });
     const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
@@ -452,7 +574,7 @@ describe("scheduler", () => {
     expect(await ctx.tick()).toMatchObject({ launched: 1, dropped: 0 });
   });
 
-  it("drops a ticketless nudge whose named tickets are all finished, by BOS-ref (BOS-1136)", async () => {
+  it("drops a ticketless nudge whose named tickets all finished after it was sent, by BOS-ref (BOS-1136, BOS-2356)", async () => {
     ctx = await setup({ agent: 5 });
     const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
     const a = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Done one" })).json();
@@ -461,10 +583,98 @@ describe("scheduler", () => {
     await ctx.req("PATCH", `/api/companies/${ctx.company.id}`, { ticketPrefix: "TST" });
     const ref = (t: { number: number }) => `TST-${t.number}`;
     await ctx.db.delete(wakes);
-    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, reason: "nudge", priority: 2, note: `carry on with ${ref(a)}` });
+    // Queued a minute before the ticket closed (stateChangedAt is "now"), as a nudge held behind a busy queue would be.
+    const sentBefore = new Date(Date.now() - 60_000);
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, reason: "nudge", priority: 2, note: `carry on with ${ref(a)}`, createdAt: sentBefore });
     expect(await ctx.tick()).toMatchObject({ launched: 0, dropped: 1 });
-    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, reason: "nudge", priority: 2, note: `carry on with ${ref(a)} then ${ref(b)}` });
+    expect((await ctx.db.select().from(wakes))[0]!.statusReason).toBe("every ticket it named was finished after it was sent");
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, reason: "nudge", priority: 2, note: `carry on with ${ref(a)} then ${ref(b)}`, createdAt: sentBefore });
     expect(await ctx.tick()).toMatchObject({ launched: 1, dropped: 0 });
+  });
+
+  it("delivers a ticketless nudge that names a ticket finished before it was sent (BOS-2356)", async () => {
+    ctx = await setup({ agent: 5 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const a = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Done one" })).json();
+    await ctx.req("PATCH", `/api/tickets/${a.id}`, { state: "done" });
+    // Closed an hour ago: the nudge below is about the finished work (a follow-up), not a replay of it.
+    await ctx.db.update(tickets).set({ stateChangedAt: new Date(Date.now() - 3_600_000) }).where(eq(tickets.id, a.id));
+    await ctx.req("PATCH", `/api/companies/${ctx.company.id}`, { ticketPrefix: "TST" });
+    await ctx.db.delete(wakes);
+    // Both ways a note names a ticket: by reference and by id.
+    const sent = await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: ctx.ceo.id, to: worker.id, why: `TST-${a.number} (${a.id}) is done; please check what it left` });
+    expect(sent).toMatchObject({ ok: true });
+    expect(await ctx.tick()).toMatchObject({ launched: 1, dropped: 0 });
+    expect(ctx.commands.at(-1)!.prompt).toContain("please check what it left");
+    // Delivered, so the sender hears nothing.
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge dropped"))).toHaveLength(0);
+  });
+
+  it("tells the sender once, with the reason, when a ticketless nudge is dropped (BOS-2356)", async () => {
+    ctx = await setup({ agent: 5 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const a = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Open then done" })).json();
+    await ctx.req("PATCH", `/api/companies/${ctx.company.id}`, { ticketPrefix: "TST" });
+    await ctx.db.delete(wakes);
+    const sent = await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: ctx.ceo.id, to: worker.id, why: `please finish TST-${a.number}` });
+    expect(sent).toMatchObject({ ok: true });
+    const [nudgeWake] = await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge"));
+    // It was sent a minute ago and the ticket finished after that, before the nudge could start.
+    await ctx.db.update(wakes).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(wakes.id, nudgeWake!.id));
+    await ctx.db.update(tickets).set({ systemState: "done", stateChangedAt: new Date() }).where(eq(tickets.id, a.id));
+    const before = ctx.commands.length;
+    await ctx.tick();
+    const [dropped] = await ctx.db.select().from(wakes).where(eq(wakes.id, nudgeWake!.id));
+    expect(dropped!.status).toBe("dropped");
+    // The worker was not started for it.
+    expect(ctx.commands.slice(before).every((c) => !c.prompt.includes(`please finish TST-${a.number}`))).toBe(true);
+    // The sender got one notice, ticketless, naming the colleague, the reason and what was sent.
+    const notices = await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge dropped"));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.agentId).toBe(ctx.ceo.id);
+    expect(notices[0]!.ticketId).toBeNull();
+    expect(notices[0]!.note).toContain("Your nudge to Engineer was not delivered: every ticket it named was finished after it was sent");
+    expect(notices[0]!.note).toContain(`please finish TST-${a.number}`);
+    // Another pass adds nothing: one notice per dropped nudge.
+    await ctx.tick();
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge dropped"))).toHaveLength(1);
+    // The notice is not a nudge: it has no nudge record, so dropping it (here as the owner's stop would) tells nobody again.
+    expect(await ctx.db.select().from(nudges).where(eq(nudges.wakeId, notices[0]!.id))).toHaveLength(0);
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "test drop" }).where(eq(wakes.id, notices[0]!.id));
+    await ctx.scheduler.nudgesDropped([notices[0]!.id], "test drop");
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge dropped"))).toHaveLength(1);
+  });
+
+  it("tells the sender when a nudge on a ticket is dropped because the ticket finished after it was sent (BOS-2356)", async () => {
+    ctx = await setup({ agent: 5 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Closing soon" })).json();
+    await ctx.req("PATCH", `/api/companies/${ctx.company.id}`, { ticketPrefix: "TST" });
+    await ctx.db.delete(wakes);
+    expect(await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: ctx.ceo.id, to: worker.id, ticketId: t.id, why: "Can you look at this?" })).toMatchObject({ ok: true });
+    const [nudgeWake] = await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge"));
+    await ctx.db.update(wakes).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(wakes.id, nudgeWake!.id));
+    await ctx.db.update(tickets).set({ systemState: "done", stateChangedAt: new Date() }).where(eq(tickets.id, t.id));
+    await ctx.tick();
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.id, nudgeWake!.id)))[0]!.status).toBe("dropped");
+    const notices = await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge dropped"));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.agentId).toBe(ctx.ceo.id);
+    // It names the ticket and the reason.
+    expect(notices[0]!.note).toContain(`about TST-${t.number} "Closing soon" was not delivered: the ticket it was about was finished after you sent it`);
+  });
+
+  it("tells the sender when the owner parks the ticket a waiting nudge was about (BOS-2356)", async () => {
+    ctx = await setup({ agent: 5 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Parked by the owner" })).json();
+    await ctx.db.delete(wakes);
+    expect(await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: ctx.ceo.id, to: worker.id, ticketId: t.id, why: "Status?" })).toMatchObject({ ok: true });
+    expect((await ctx.req("POST", `/api/tickets/${t.id}/state`, { state: "backlog" })).statusCode).toBe(200);
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge")))[0]!.status).toBe("dropped");
+    const notices = await ctx.db.select().from(wakes).where(eq(wakes.reason, "nudge dropped"));
+    expect(notices.map((n) => n.agentId)).toEqual([ctx.ceo.id]);
+    expect(notices[0]!.note).toContain("the owner moved the ticket it was about to");
   });
 
   it("holds a ticketless nudge while the agent's own ticket waits to start (BOS-1136)", async () => {
@@ -477,6 +687,117 @@ describe("scheduler", () => {
     expect(await ctx.tick()).toMatchObject({ launched: 1 });
     expect(ctx.commands).toHaveLength(1);
     expect(ctx.commands[0]!.prompt).toContain("Assigned work");
+  });
+
+  it("picks a waiting check result for the agent's own in-progress ticket before an older 'assigned' wake for a new ticket (BOS-1555)", async () => {
+    ctx = await setup({ agent: 1 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const mine = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Finished work" })).json();
+    const next = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "New work" })).json();
+    await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "in_progress" }).where(eq(tickets.id, mine.id));
+    await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "ready" }).where(eq(tickets.id, next.id));
+    await ctx.db.delete(wakes);
+    // The new-ticket wake is older and ranks the same, so the old order started it first.
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: next.id, reason: "assigned", priority: 2, createdAt: new Date(Date.now() - 60_000) });
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: mine.id, reason: "check_result", priority: 2, note: "Quick check passed." });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[0]!.prompt).toContain("Finished work");
+    const held = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, next.id));
+    expect(held[0]!.status).toBe("queued");
+  });
+
+  it("holds a wake for a new ticket while the agent's check result waits for a slot, and starts it once the result has started (BOS-1555)", async () => {
+    ctx = await setup({ agent: 5, company: 1 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const mine = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Finished work" })).json();
+    const next = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "New work" })).json();
+    await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "in_progress" }).where(eq(tickets.id, mine.id));
+    await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "ready" }).where(eq(tickets.id, next.id));
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: next.id, reason: "assigned", priority: 3, createdAt: new Date(Date.now() - 60_000) });
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: mine.id, reason: "check_result", priority: 2, note: "Quick check passed." });
+    await ctx.tick();
+    // One slot for the company: only the result started, the new ticket waits.
+    expect(ctx.commands).toHaveLength(1);
+    const [result] = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, mine.id));
+    const [newWake] = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, next.id));
+    expect(result!.runId).not.toBeNull();
+    expect(newWake!.runId).toBeNull();
+  });
+
+  // BOS-2780: the 26-27 Nov lane case. Basil's run stayed open on a ticket already in review, so his Ready ticket never started.
+  describe("an idle run on a finished ticket holds the agent's slot (BOS-2780)", () => {
+    async function laneCase() {
+      ctx = await setup();
+      const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Basil" })).json();
+      const old = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Old tests ticket" })).json();
+      const next = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Next tests ticket" })).json();
+      await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "in_progress" }).where(eq(tickets.id, old.id));
+      await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "ready" }).where(eq(tickets.id, next.id));
+      await ctx.db.delete(wakes);
+      await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: old.id, reason: "assigned", priority: 2 });
+      await ctx.tick();
+      expect(ctx.commands).toHaveLength(1);
+      const oldRunId = ctx.commands[0]!.runId;
+      return { worker, old, next, oldRunId };
+    }
+    const nudgeAbout = (c: Awaited<ReturnType<typeof laneCase>>) => ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: c.worker.id, ticketId: c.next.id, reason: "nudge", priority: 2, note: "Ready, no run started" });
+    const cancels = () => ctx.sent.filter((c) => c.type === "run.cancel");
+
+    it("ends a run whose ticket sat in review, so the Ready ticket's wake starts on that ticket", async () => {
+      const c = await laneCase();
+      await ctx.db.update(tickets).set({ systemState: "review", stateChangedAt: new Date(Date.now() - 3_600_000) }).where(eq(tickets.id, c.old.id));
+      await nudgeAbout(c);
+      await ctx.tick();
+      expect(cancels()).toEqual([expect.objectContaining({ runId: c.oldRunId })]);
+      expect(ctx.commands).toHaveLength(1); // still the old run, until the runner confirms it ended
+      await ctx.endRun(c.oldRunId);
+      await ctx.tick();
+      expect(ctx.commands).toHaveLength(2);
+      expect(ctx.commands[1]!.prompt).toContain("Next tests ticket");
+      const [run] = await ctx.db.select().from(runs).where(eq(runs.id, ctx.commands[1]!.runId));
+      expect(run!.ticketId).toBe(c.next.id);
+    });
+
+    it("leaves a run alone while its ticket only just went to review", async () => {
+      const c = await laneCase();
+      await ctx.db.update(tickets).set({ systemState: "review", stateChangedAt: new Date() }).where(eq(tickets.id, c.old.id));
+      await nudgeAbout(c);
+      await ctx.tick();
+      expect(cancels()).toHaveLength(0);
+    });
+
+    it("leaves a run alone while its ticket is still in progress", async () => {
+      const c = await laneCase();
+      await ctx.db.update(tickets).set({ stateChangedAt: new Date(Date.now() - 3_600_000) }).where(eq(tickets.id, c.old.id));
+      await nudgeAbout(c);
+      await ctx.tick();
+      expect(cancels()).toHaveLength(0);
+    });
+
+    it("leaves a run alone when its ticket has a wake of its own waiting", async () => {
+      const c = await laneCase();
+      await ctx.db.update(tickets).set({ systemState: "review", stateChangedAt: new Date(Date.now() - 3_600_000) }).where(eq(tickets.id, c.old.id));
+      await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: c.worker.id, ticketId: c.old.id, reason: "check_result", priority: 2 });
+      await nudgeAbout(c);
+      await ctx.tick();
+      expect(cancels()).toHaveLength(0);
+    });
+  });
+
+  it("drops older unstarted wakes for the same ticket and reason, keeping the newest (BOS-1555)", async () => {
+    ctx = await setup({ agent: 5 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const mine = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Finished work" })).json();
+    await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "in_progress" }).where(eq(tickets.id, mine.id));
+    await ctx.db.delete(wakes);
+    for (const [i, note] of ["first", "second", "third"].entries()) {
+      await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: mine.id, reason: "checking an old card", priority: 2, note, createdAt: new Date(Date.now() - (3 - i) * 60_000) });
+    }
+    expect(await ctx.tick()).toMatchObject({ launched: 1, dropped: 2 });
+    expect(ctx.commands[0]!.prompt).toContain("third");
+    const dropped = await ctx.db.select().from(wakes).where(eq(wakes.status, "dropped"));
+    expect(dropped).toHaveLength(2);
   });
 
   it("drops a replay for a closed ticket, but still starts a nudge sent after it closed (BOS-256)", async () => {
@@ -503,6 +824,8 @@ describe("scheduler", () => {
     expect(await ctx.tick()).toMatchObject({ launched: 1, dropped: 1 });
     expect(ctx.commands).toHaveLength(1);
     expect(ctx.commands[0]!.prompt).toContain("A nudge came in");
+    // BOS-2309: a run started for a finished ticket is told to end after one turn.
+    expect(ctx.commands[0]!.prompt).toContain("This ticket is already done");
     const [reopenedRow] = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, reopened.id));
     expect(reopenedRow!.status).toBe("dropped");
     const [nudgedRow] = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, nudgedAfter.id));
@@ -519,6 +842,50 @@ describe("scheduler", () => {
     // Not a replay: a watch wake on a closed ticket is how the watcher reports the finish, so it goes ahead.
     await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: ctx.ceo.id, ticketId: t.id, reason: "ticket watch", priority: 1, note: "Watch it once more.", createdAt: new Date(closedAt.getTime() - 60_000) });
     expect(await ctx.tick()).toMatchObject({ launched: 1, dropped: 0 });
+  });
+
+  it("drops each nudge, booked check, check result and old-card wake queued before a ticket closed, even beside a wake that still runs, and logs it (BOS-2172)", async () => {
+    ctx = await setup({ agent: 5 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Background" })).json();
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Merged lane ticket", assigneeAgentId: worker.id })).json();
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
+    await ctx.db.delete(wakes);
+    const closedAt = new Date(Date.now() - 3_600_000);
+    await ctx.db.update(tickets).set({ stateChangedAt: closedAt }).where(eq(tickets.id, t.id));
+    const before = new Date(closedAt.getTime() - 60_000);
+    // What the retro saw (BOS-2129, BOS-2132, BOS-1984): stale follow-ups queued while the ticket was open...
+    for (const reason of ["nudge", "check due", "check_result", "checking an old card"]) {
+      await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: t.id, reason, priority: 2, note: `Old ${reason}.`, createdAt: before });
+    }
+    // ...beside a wake that still has work on a closed ticket. Before BOS-2172 this one kept all of them.
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: ctx.ceo.id, ticketId: t.id, reason: "ticket watch", priority: 1, note: "Watch it once more.", createdAt: before });
+
+    expect(await ctx.tick()).toMatchObject({ launched: 1, dropped: 4 });
+    expect(ctx.commands.map((c) => c.agentId)).toEqual([ctx.ceo.id]);
+    const rows = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+    expect(rows.filter((w) => w.status === "dropped").map((w) => w.reason).sort()).toEqual(["check due", "check_result", "checking an old card", "nudge"]);
+    expect(rows.find((w) => w.reason === "ticket watch")!.status).toBe("launched");
+    const lines = (await ctx.db.select().from(activity).where(eq(activity.ticketId, t.id))).filter((a) => a.kind === "wake_dropped");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.summary).toMatch(/^Dropped 4 wakes \(.*nudge.*\) queued before this ticket was finished, instead of starting a run$/);
+  });
+
+  it("still wakes the assignee for a message sent after the ticket closed, even with an older one queued (BOS-2172)", async () => {
+    ctx = await setup({ agent: 5 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Background" })).json();
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Asked about after done", assigneeAgentId: worker.id })).json();
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
+    await ctx.db.delete(wakes);
+    const closedAt = new Date(Date.now() - 3_600_000);
+    await ctx.db.update(tickets).set({ stateChangedAt: closedAt }).where(eq(tickets.id, t.id));
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: t.id, reason: "message", priority: 2, note: "Old message.", createdAt: new Date(closedAt.getTime() - 60_000) });
+    // The owner writes on the done ticket now: it must not be folded into the old wake and dropped with it.
+    await ctx.scheduler.notify(worker.id, { ticketId: t.id, reason: "message", note: "A question after it closed." });
+
+    expect(await ctx.tick()).toMatchObject({ launched: 1, dropped: 1 });
+    expect(ctx.commands).toHaveLength(1);
+    expect(ctx.commands[0]!.prompt).toContain("A question after it closed.");
+    expect(ctx.commands[0]!.prompt).not.toContain("Old message.");
   });
 
   it("marks a ticket urgent only through the owner path and the managers' tool", async () => {
@@ -775,6 +1142,49 @@ describe("scheduler", () => {
     expect(ctx.commands).toHaveLength(1);
     const launched = (await ctx.db.select().from(wakes)).filter((w) => w.status === "launched");
     expect(launched).toHaveLength(1);
+  });
+
+  it("Start now launches a held wake at once when a slot is free, logging the owner's reason (BOS-2328)", async () => {
+    ctx = await setup({ company: 1 });
+    const w = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "x" });
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "quiet hours", notBefore: new Date(Date.now() + 3_600_000) }).where(eq(wakes.id, w.id));
+    await ctx.scheduler.tick();
+    expect(ctx.commands).toHaveLength(0); // held until its time
+    const res = await ctx.req("POST", `/api/companies/${ctx.company.id}/wakes/${w.id}/start-now`, { reason: "needed now" });
+    expect(res.json()).toMatchObject({ ok: true, started: true });
+    expect(ctx.commands).toHaveLength(1);
+    const rows = await ctx.db.select().from(activity).where(eq(activity.kind, "wake_start_now"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.summary).toContain("needed now");
+  });
+
+  it("Start now never goes over the company limit: the wake stays waiting and the route says so (BOS-2328)", async () => {
+    ctx = await setup({ company: 1 });
+    await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "x" });
+    await ctx.scheduler.tick();
+    expect(ctx.commands).toHaveLength(1); // the one slot is full
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const w = await ctx.scheduler.wake({ agentId: worker.id, reason: "x" });
+    const res = await ctx.req("POST", `/api/companies/${ctx.company.id}/wakes/${w.id}/start-now`, {});
+    expect(res.json()).toMatchObject({ ok: true, started: false });
+    expect(res.json().waitingReason).toBeTruthy();
+    expect(ctx.commands).toHaveLength(1);
+  });
+
+  it("Cancel removes only that wake; start-now and cancel refuse another company's wake (BOS-2328)", async () => {
+    ctx = await setup({ company: 1 });
+    const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();
+    const a = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "x" });
+    const b = await ctx.scheduler.wake({ agentId: worker.id, reason: "y" });
+    const other = "00000000-0000-4000-8000-000000000009";
+    expect((await ctx.req("POST", `/api/companies/${other}/wakes/${a.id}/cancel`, {})).statusCode).toBe(404);
+    expect((await ctx.req("POST", `/api/companies/${other}/wakes/${a.id}/start-now`, {})).statusCode).toBe(404);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, a.id))).toHaveLength(1);
+    expect((await ctx.req("POST", `/api/companies/${ctx.company.id}/wakes/${a.id}/cancel`, { reason: "no longer wanted" })).statusCode).toBe(200);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, a.id))).toHaveLength(0);
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.id, b.id))).toHaveLength(1);
+    const rows = await ctx.db.select().from(activity).where(eq(activity.kind, "wake_cancelled"));
+    expect(rows[0]!.summary).toContain("no longer wanted");
   });
 
   it("never holds an owner chat behind the instance or company limit, but one chat per agent at a time", async () => {
@@ -1093,5 +1503,54 @@ describe("scheduler", () => {
       const res = await ctx.req("POST", "/api/funding-sources", { name: "Plain", kind: "api_credit", provider: "anthropic", fallbackRank: 1 });
       expect(res.statusCode).toBe(400);
     });
+  });
+});
+
+// BOS-2365 (background lane): two small scheduler helpers that take plain values (no clock, no
+// database), so made-up values pin their exact behaviour.
+describe("isReplyLane (BOS-2365)", () => {
+  it("is true only for the two reply-lane reasons", () => {
+    expect(isReplyLane("ceo reply")).toBe(true);
+    expect(isReplyLane("update alert")).toBe(true);
+  });
+
+  it("is false for every other wake reason", () => {
+    expect(isReplyLane("ticket watch")).toBe(false);
+    expect(isReplyLane("wiki upkeep")).toBe(false);
+    expect(isReplyLane("chat")).toBe(false);
+  });
+
+  it("matches the whole reason, not a piece of it, and is case-sensitive", () => {
+    expect(isReplyLane("")).toBe(false);
+    expect(isReplyLane("reply")).toBe(false);
+    expect(isReplyLane("ceo reply please")).toBe(false);
+    expect(isReplyLane("CEO reply")).toBe(false);
+    expect(isReplyLane("ceo reply ")).toBe(false);
+    expect(isReplyLane("update")).toBe(false);
+  });
+});
+
+describe("noCheckoutNote (BOS-2365)", () => {
+  it("names the folder the run started in and says it is not a repo copy", () => {
+    const note = noCheckoutNote("/ws/agents/basil");
+    expect(note).toContain("it started in /ws/agents/basil, which is not a copy of the repo");
+  });
+
+  it("starts on its own lines and warns against editing, checking or making a worktree", () => {
+    const note = noCheckoutNote("/ws/agents/basil");
+    expect(note.startsWith("\n\n")).toBe(true);
+    expect(note).toContain("has no ticket checkout");
+    expect(note).toContain("Don't edit code, run checks or create a worktree here");
+    expect(note).toContain("work on a run woken on that ticket");
+  });
+
+  it("puts the folder in verbatim, even when it is empty or has awkward characters", () => {
+    expect(noCheckoutNote("")).toContain("it started in , which is not a copy of the repo");
+    expect(noCheckoutNote("/ws/my agent's folder")).toContain("it started in /ws/my agent's folder, which is not");
+    expect(noCheckoutNote("/ws/a \"quoted\" name")).toContain('it started in /ws/a "quoted" name, which is not');
+  });
+
+  it("gives the same text for the same folder every time", () => {
+    expect(noCheckoutNote("/ws/x")).toBe(noCheckoutNote("/ws/x"));
   });
 });

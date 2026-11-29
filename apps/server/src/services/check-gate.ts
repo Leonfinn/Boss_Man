@@ -4,10 +4,14 @@
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, settings } from "../db/schema.js";
+import { softHold } from "./deploy-wait-hold.js";
+import { getHold, holdBlocksStarts } from "./maintenance.js";
 
 export const MERGE_CHECK_LIMIT_KEY = "merge_check_limit";
 export const DEFAULT_MERGE_CHECK_LIMIT = 2;
 export const MAX_MERGE_CHECK_LIMIT = 16;
+/** While a server update's soft hold parks new checks, how often the gate looks again (BOS-420). */
+export const PARKED_RETRY_MS = 30_000;
 
 /**
  * Whether an agent's job title puts it in the background lane (BOS-1403). The assignee's title ("Background Developer")
@@ -27,6 +31,45 @@ export function checkPriority(t: { urgent?: boolean | null; fixesMergeCheck?: bo
   if (t.fixesMergeCheck) return 0;
   if (/^\s*arch fix\b/i.test(t.title ?? "")) return 0;
   return t.background ? 2 : 1;
+}
+
+/**
+ * BOS-1803: how long a background-lane merge (tier 2) lets newer ordinary work go first before it ranks as ordinary (tier 1,
+ * by its own queue time). Without it an approved lane merge waited 8 h+ behind a steady stream of newer ordinary merges.
+ * An owner setting in minutes; 0 turns the ageing off (the BOS-1403 order as it was).
+ */
+export const BACKGROUND_LANE_AGE_KEY = "background_lane_age_minutes";
+export const DEFAULT_BACKGROUND_LANE_AGE_MINUTES = 120;
+export const MAX_BACKGROUND_LANE_AGE_MINUTES = 24 * 60;
+
+/** The setting's value in minutes: a whole number from 0 to the max, anything else reads as the default. */
+export function readLaneAgeMinutes(v: unknown): number {
+  const n = Number(v);
+  return v !== null && v !== undefined && v !== "" && Number.isInteger(n) && n >= 0 && n <= MAX_BACKGROUND_LANE_AGE_MINUTES ? n : DEFAULT_BACKGROUND_LANE_AGE_MINUTES;
+}
+
+export async function laneAgeMinutes(db: Db): Promise<number> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, BACKGROUND_LANE_AGE_KEY));
+  return readLaneAgeMinutes(row?.value);
+}
+
+/**
+ * BOS-1803: the lane in the owner's words for a waiting check or merge, or null for an ordinary one. Shown on the Merge queue
+ * page and the ticket, so a lane merge that waits isn't read as a lost attempt.
+ */
+export function laneWords(tier: number, waitedMs: number, ageMs: number): string | null {
+  if (tier !== 2) return null;
+  if (ageMs <= 0) return "background lane: newer ordinary work goes first";
+  if (waitedMs >= ageMs) return `background lane, waited over ${spanWords(ageMs)}, so now in line by when it joined`;
+  return `background lane: newer ordinary work goes first for up to ${spanWords(ageMs - waitedMs)} more`;
+}
+
+function spanWords(ms: number): string {
+  const m = Math.max(1, Math.ceil(ms / 60_000));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  const r = m % 60;
+  return r ? `${h} h ${r} min` : `${h} h`;
 }
 
 /** checkPriority for a ticket row, looking up the assignee's job title for the lane. */
@@ -53,7 +96,22 @@ export function checkGate(db: Db) {
     return Number.isInteger(n) && n >= 1 ? Math.min(n, MAX_MERGE_CHECK_LIMIT) : DEFAULT_MERGE_CHECK_LIMIT;
   }
 
+  let parked: ReturnType<typeof setTimeout> | null = null;
   async function pump() {
+    // A server update waiting for a quiet machine (BOS-420): checks already running finish, no new one starts.
+    // One timer looks again every 30 s, so the parked checks start soon after the hold lifts.
+    // BOS-1503 (gap found on BOS-2861): a runner hold (drain, wrap-up, "update now") parks them too, as the check dispatcher keeps
+    // every check off the company runner then (its `runnerUp = !drain`). Only a pull-request landing still checks through this gate.
+    const held = async () =>
+      (await softHold(db).catch(() => ({ on: false as const }))).on || holdBlocksStarts(await getHold(db).catch(() => null), new Date());
+    if (queue.some((w) => !w.cancelled) && (await held())) {
+      parked ??= setTimeout(() => {
+        parked = null;
+        void pump();
+      }, PARKED_RETRY_MS);
+      parked.unref?.();
+      return;
+    }
     const max = await limit().catch(() => DEFAULT_MERGE_CHECK_LIMIT);
     while (!aloneRunning && running < max && queue.length) {
       queue.sort((a, b) => a.priority - b.priority || a.seq - b.seq);
@@ -78,6 +136,8 @@ export function checkGate(db: Db) {
     },
     /** What is running and what waits, for tests and status. */
     state: () => ({ running, waiting: queue.filter((w) => !w.cancelled).length }),
+    /** Looks at the queue again now, e.g. when a server update's soft hold lifts (BOS-420). */
+    pump: () => pump(),
     /** Runs `work` once a slot is free; lower priority numbers go first, ties in arrival order. `alone`: nothing else runs beside it. */
     async run<T>(priority: number, alone: boolean, work: () => Promise<T>): Promise<T> {
       await new Promise<void>((resolve) => {

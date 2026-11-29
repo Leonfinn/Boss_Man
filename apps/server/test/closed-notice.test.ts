@@ -8,7 +8,7 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { companies, decisions } from "../src/db/schema.js";
-import { ENGAGED_MS, leftBehind, liveNotice, markOwnerOpened, newerNotice, NOTICE_MS, recentClosedNotices, switchedBackNotice } from "../src/services/closed-notice.js";
+import { CLOSED_KEEP_MS, ENGAGED_MS, leftBehind, liveNotice, markOwnerOpened, newerNotice, NOTICE_MS, reachedOwner, recentClosedNotices, switchedBackNotice, systemClosedNotice } from "../src/services/closed-notice.js";
 
 // BOS-739: an owner hand-apply card Boss Man closes by itself leaves a notice where it was.
 const A = "a".repeat(40);
@@ -109,14 +109,21 @@ describe("leaveClosedNotice and the opened beacon (BOS-739)", () => {
     expect((await c.row(todo.id)).context).toMatchObject({ closedNotice: { why: "live" } });
   });
 
-  it("lists only notices still showing, and skips an open or non-owner card", async () => {
+  it("lists cards closed in the last 30 days, newest first, and skips an older, open or non-owner card", async () => {
     const c = (ctx = await setup());
     const now = new Date();
+    const ago = (ms: number) => new Date(now.getTime() - ms);
     const live = await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Live", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: now, context: { type: "self_deploy", target: "server", commit: B, fromCommit: A, handSteps: ["a"], closedNotice: liveNotice({ commit: B, liveAt: now, steps: ["a"], now }) } as never }).returning();
-    await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Old", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: now, context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"], closedNotice: { ...liveNotice({ commit: C, liveAt: now, steps: ["a"], now }), until: new Date(now.getTime() - 1000).toISOString() } } as never }).returning();
+    // BOS-2783 (28 Nov): a by-hand update card closed 7 hours ago, past its 2-hour unfolded notice. The fold is
+    // "Closed in the last 30 days", so its steps must still be there to read; before the fix it was dropped.
+    const morning = await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Morning", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: ago(7 * 3_600_000), context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"], closedNotice: liveNotice({ commit: C, liveAt: ago(7 * 3_600_000), steps: ["a"], now: ago(7 * 3_600_000) }) } as never }).returning();
+    await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Last month", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: ago(CLOSED_KEEP_MS + 60_000), context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"], closedNotice: liveNotice({ commit: C, liveAt: now, steps: ["a"], now: ago(CLOSED_KEEP_MS + 60_000) }) } as never }).returning();
     await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "owner", question: "Open", options: ["Done"], recommendedOption: "Done", context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"] } as never }).returning();
-    const shown = await recentClosedNotices(c.db);
-    expect(shown.map((r) => r.id)).toEqual([live![0]!.id]);
+    await c.db.insert(decisions).values({ companyId: c.co.id, kind: "approval", tier: "ceo", question: "CEO's", options: ["Done"], recommendedOption: "Done", status: "answered", answeredAt: now, context: { type: "self_deploy", target: "server", commit: C, fromCommit: A, handSteps: ["a"], closedNotice: liveNotice({ commit: C, liveAt: now, steps: ["a"], now }) } as never }).returning();
+    const shown = await recentClosedNotices(c.db, now);
+    expect(shown.map((r) => r.id)).toEqual([live![0]!.id, morning![0]!.id]);
+    // The unfolded "Left your list recently" lines still go by `until`: the morning card is past it.
+    expect(shown.map((r) => Date.parse(r.notice.until) > now.getTime())).toEqual([true, false]);
   });
 
   it("shows the notice and its steps to the owner's Decisions page", async () => {
@@ -136,6 +143,64 @@ describe("leaveClosedNotice and the opened beacon (BOS-739)", () => {
   });
 });
 
+describe("systemClosedNotice (BOS-1691)", () => {
+  const now = new Date("2026-11-22T10:00:00Z");
+  const staysForAnHour = (n: { at: string; until: string }) => expect(Date.parse(n.until) - Date.parse(n.at)).toBe(NOTICE_MS);
+
+  it("says why Boss Man closed the card, trimming the trailing full stop and spaces the close recorded", () => {
+    const n = systemClosedNotice({ note: "its ticket BOS-42 finished.  ", now });
+    expect(n.why).toBe("closed");
+    expect(n.newer).toBeUndefined();
+    expect(n.text).toBe("Closed by Boss Man because its ticket BOS-42 finished. It needs nothing from you any more.");
+    expect(n.at).toBe(now.toISOString());
+    staysForAnHour(n);
+  });
+
+  it("points at the newer card, its author and its label", () => {
+    const id = randomUUID();
+    const n = systemClosedNotice({ note: "a newer card covers it", newer: { id, author: "Florence", label: "Run it again" }, now });
+    expect(n.why).toBe("newer");
+    expect(n.newer).toEqual({ decisionId: id, label: "Run it again" });
+    expect(n.text).toBe('Replaced by a newer card from Florence: "Run it again". Answer that one instead; this one needs nothing from you.');
+    staysForAnHour(n);
+  });
+
+  it("leaves the author out when the newer card has none, and still names its label", () => {
+    const id = randomUUID();
+    const n = systemClosedNotice({ note: "a newer card covers it", newer: { id, author: null, label: "Run it again" }, now });
+    expect(n.newer).toEqual({ decisionId: id, label: "Run it again" });
+    expect(n.text).toBe('Replaced by a newer card: "Run it again". Answer that one instead; this one needs nothing from you.');
+  });
+
+  it("calls it \"the newer card\" when no label was given", () => {
+    const withAuthor = systemClosedNotice({ note: "a newer card covers it", newer: { id: randomUUID(), author: "Florence" }, now });
+    expect(withAuthor.newer?.label).toBe("the newer card");
+    expect(withAuthor.text).toBe("Replaced by a newer card from Florence. Answer that one instead; this one needs nothing from you.");
+    const bare = systemClosedNotice({ note: "a newer card covers it", newer: { id: randomUUID(), author: null }, now });
+    expect(bare.newer?.label).toBe("the newer card");
+    expect(bare.text).toBe("Replaced by a newer card. Answer that one instead; this one needs nothing from you.");
+  });
+});
+
+describe("reachedOwner (DR-058 A)", () => {
+  it("reaches an owner card with no ladder, or with its ladder at the owner rung", () => {
+    expect(reachedOwner({ tier: "owner", context: null })).toBe(true);
+    expect(reachedOwner({ tier: "owner", context: {} })).toBe(true);
+    expect(reachedOwner({ tier: "owner", context: { ladder: { rung: "owner" } } })).toBe(true);
+  });
+
+  it("does not reach an owner card still with the CEO or an agent in its handover", () => {
+    expect(reachedOwner({ tier: "owner", context: { ladder: { rung: "ceo" } } })).toBe(false);
+    expect(reachedOwner({ tier: "owner", context: { ladder: { rung: "author" } } })).toBe(false);
+  });
+
+  it("never reaches a card that is not owner-tier, whatever its ladder says", () => {
+    expect(reachedOwner({ tier: "agent", context: null })).toBe(false);
+    expect(reachedOwner({ tier: "agent", context: { ladder: { rung: "owner" } } })).toBe(false);
+    expect(reachedOwner({ tier: null, context: { ladder: { rung: "owner" } } })).toBe(false);
+  });
+});
+
 describe("self-deploy closes leave a notice (BOS-739)", () => {
   it("leaves a live notice where the open hand-apply card was when tip = deployed", async () => {
     const c = (ctx = await setup());
@@ -150,7 +215,8 @@ describe("self-deploy closes leave a notice (BOS-739)", () => {
     expect(closed.status).toBe("withdrawn");
     const notice = (closed.context as { closedNotice?: { why: string; commit: string; text: string } }).closedNotice;
     expect(notice).toMatchObject({ why: "live", commit: B });
-    expect(notice!.text).toContain("You don't need to finish these steps.");
+    // BOS-2783: a hand card says what of its steps outside the server is left, from the host's evidence; here nothing is.
+    expect(notice!.text).toContain("Nothing else is left to do: the host runs the current deployer script.");
     // And the owner's Decisions page can read it back.
     expect((await c.req("GET", "/api/decisions/closed-notices")).json()).toMatchObject([{ id: card!.id, notice: { why: "live" } }]);
   });

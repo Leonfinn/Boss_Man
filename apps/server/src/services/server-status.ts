@@ -17,6 +17,7 @@ import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
 import { lastRestart } from "./runner-restarts.js";
+import { ownerSetupFacts } from "./owner-record.js";
 import type { StallSummary } from "./stall-monitor.js";
 
 export type ServerStatusDeps = {
@@ -29,11 +30,13 @@ export type ServerStatusDeps = {
   /** When the runner's current connection opened (runnersService.connectedSince). */
   connectedSince?: (runnerId: string) => Date | null;
   /** What the host deployer last reported (selfDeployService.overview). */
-  deploy: () => Promise<{ enabled: boolean; status: unknown; available: unknown; pending: boolean }>;
+  deploy: () => Promise<{ enabled: boolean; status: unknown; available: unknown; pending: boolean; runnerUpdate?: unknown }>;
   /** Both colours' /api/health, the same probe as GET /api/bluegreen (DR-020 E). Absent: treated as a single server. */
   colours?: () => Promise<BlueGreen>;
   /** The runner-update hold, if one is on (maintenance). */
   hold: () => Promise<{ reason: string; since: string; deadline: string; force?: boolean } | null>;
+  /** BOS-2058: every update wait that is on (update-waits.ts activeWaits). Absent in tests that don't need it. */
+  updateWaits?: () => Promise<unknown[]>;
   /** Whether this company's own runner swap is under way (runner-report swappingFor); absent: any hold counts. */
   swapping?: (companyId: string) => Promise<boolean>;
   errors: ErrorBuffer;
@@ -47,6 +50,8 @@ export type ServerStatusDeps = {
   permissions?: (companyId: string) => unknown;
   /** Synthetic's cached quota reading, its age, history and this company's agents paid from it (BOS-239). */
   syntheticUsage?: (companyId: string) => Promise<unknown>;
+  /** Each Claude subscription's newest stored quota reports, window by window, read-only (funding.claudeQuotaReports, BOS-2676). */
+  claudeQuota?: () => Promise<unknown>;
   /** Which add-ons are running (addons.ts, DR-023): server-wide, like commit. Absent: null. */
   addons?: () => Promise<AddonFacts>;
   /** The host's settings record (host-facts.ts, BOS-419): each fact's value, source and any conflict. Absent: null. */
@@ -55,6 +60,16 @@ export type ServerStatusDeps = {
   memory?: Pick<MemorySampler, "status">;
   /** The run limits in force and the work runs going, across all companies and in this one (scheduler.runLimits, BOS-582). Absent: null. */
   runLimits?: (companyId: string) => Promise<unknown>;
+  /** Failed merge attempts in the last hour, grouped by reason (merge-failures.ts, BOS-1461). Absent: null. */
+  mergeFailures?: (companyId: string) => Promise<unknown>;
+  /** BOS-2811: the last 5 update-hold records (start, kind, end title, wrap-up lines), read-only. Absent: null. */
+  holdRecords?: () => Promise<unknown>;
+  /** The merge train per project on this server: seats, who is seated and waits, tickets held to land alone, stall clocks (merge-stall.ts, BOS-1515). Absent: null. */
+  mergeTrain?: (companyId: string) => Promise<unknown>;
+  /** BOS-2119: each project's landing turn on this server: holder, cap, the line in order, and what each waiter shows (merge-status.ts). Absent: null. */
+  landingTurns?: (companyId: string) => Promise<unknown>;
+  /** R46: free check slots not taking a queued job, each with its reason ("free, not taking X because …"). */
+  idleCheckSlots?: (companyId: string) => unknown[] | Promise<unknown[]>;
   commit: string;
   startedAt: Date;
   now?: () => Date;
@@ -76,7 +91,7 @@ const leads = (role: string | null | undefined) => role === "leader" || role ===
  * purpose (host-deployer.sh soak_tick), so its being down then is healthy.
  * TODO(DR-020 D): when the deployer reports its health checklist, take its overall result here too.
  */
-export function stackSummary(input: { role: string; colours: BlueGreen | null; dbStartedAt: string | null; status: DeployStatus; available: Available; now: Date }): { stack: Stack; why: string[] } {
+export function stackSummary(input: { role: string; colours: BlueGreen | null; dbStartedAt: string | null; status: DeployStatus; available: Available; now: Date; /** BOS-1648's answer to "is a runner update needed?" (self-deploy overview); absent when unknown. */ runnerUpdate?: { state?: string } | null }): { stack: Stack; why: string[] } {
   const down: string[] = [];
   const degraded: string[] = [];
   if (!input.dbStartedAt) down.push("The database did not answer.");
@@ -89,7 +104,11 @@ export function stackSummary(input: { role: string; colours: BlueGreen | null; d
   if (leaders > 1) degraded.push("More than one server says it leads.");
   if (bg === null) degraded.push("The other colour could not be checked.");
   const s = input.status;
-  if (s && (s.result === "failed" || s.result === "partial")) degraded.push(`The last ${s.target === "runner" ? "runner" : "server"} deploy ${s.result === "partial" ? "only partly worked" : "failed"}${s.message ? `: ${s.message}` : "."}`);
+  // BOS-2616: a failed runner update stops counting once no runner update is needed (the runners already have every
+  // runner change the server runs): nothing is left to retry, and "degraded" would otherwise last until the next
+  // runner update, which may never be offered. "Needed" or "can't tell" keeps it degraded, as before.
+  const runnerMoot = s?.target === "runner" && input.runnerUpdate?.state === "not_needed";
+  if (s && (s.result === "failed" || s.result === "partial") && !runnerMoot) degraded.push(`The last ${s.target === "runner" ? "runner" : "server"} deploy ${s.result === "partial" ? "only partly worked" : "failed"}${s.message ? `: ${s.message}` : "."}`);
   if (bg?.enabled && self) {
     const ended = s?.target === "server" && s.result === "deployed" && s.ended ? Date.parse(s.ended) : NaN;
     const soakMs = (input.available?.soakSeconds ?? DEFAULT_SOAK_SECONDS) * 1000;
@@ -192,13 +211,16 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
       const status = (deploy?.status as DeployStatus) ?? null;
       const available = (deploy?.available as Available) ?? null;
       const recentErrors = deps.errors.recent(20, companyId);
+      const maint = (await deps.hold().catch(() => null)) as { last?: { at: string; ok: boolean; title: string; body: string } | null } | null;
+      const lastRunnerSwap = maint?.last ? { at: maint.last.at, ok: maint.last.ok, title: maint.last.title, body: maint.last.body } : null;
+      const runnerSwapNewer = !!lastRunnerSwap && (!status?.ended || Date.parse(lastRunnerSwap.at) > Date.parse(status.ended));
       // Only a finished SERVER deploy says which commit is live. A refused or failed request (e.g. a runner update) names a commit that never went live.
       const serverDeployed = status?.target === "server" && status.result === "deployed";
       // A failed probe is "couldn't check", never "single server": that would hide a down colour.
       const colours = deps.colours ? await deps.colours().catch(() => null) : ({ enabled: false } as const);
       const dbStartedAt = await databaseStartedAt(db);
       const role = deps.role();
-      const { stack, why } = stackSummary({ role, colours, dbStartedAt, status, available, now: at });
+      const { stack, why } = stackSummary({ role, colours, dbStartedAt, status, available, now: at, runnerUpdate: (deploy?.runnerUpdate as { state?: string } | null | undefined) ?? null });
 
       return {
         // Report "up" only from this (DR-020 E): one server answering says nothing about the rest.
@@ -220,12 +242,17 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         cpuReserve: (await deps.cpuReserve?.()) ?? null,
         // The owner's BOSSMAN_NETGUARD_ALLOW entries (BOS-770): what the launcher uses, what .env holds, which ones Boss Man covers anyway.
         netguardAllow: deps.netguardAllow ? await deps.netguardAllow().catch(() => null) : null,
+        // BOS-1472: what staging runs and how its last smoke checks went (the host's staging lane); null when the host doesn't report one.
+        staging: (deploy as { staging?: unknown } | null)?.staging ?? null,
         deploy: {
           enabled: !!deploy?.enabled,
           liveCommit: short(serverDeployed ? status?.to_commit : (available?.deployed ?? deps.commit)),
           liveSince: serverDeployed ? (status?.ended ?? null) : null,
           lastResult: status?.result ?? null,
-          lastMessage: status?.message ?? null,
+          // BOS-2933: the host's text for a runner build ends "waiting for runs to finish, then swaps"; the server does the swap and
+          // never rewrites it, so when the last runner swap ended after the host's last report, its record is the newer word.
+          lastMessage: runnerSwapNewer ? `Runner update ${lastRunnerSwap!.ok ? "ended" : "failed"}: ${lastRunnerSwap!.title}. ${lastRunnerSwap!.body}`.trim() : (status?.message ?? null),
+          lastRunnerSwap,
           pending: !!deploy?.pending,
           mainTip: short(available?.tip),
           checkedAt: available?.checkedAt ?? null,
@@ -233,9 +260,18 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // The all-companies and per-company run limits and how many work runs each has going (BOS-582).
         // A wake held "at a concurrency limit: all companies" waits for the first; "this company" for the second.
         runLimits: deps.runLimits ? await deps.runLimits(companyId).catch(() => null) : null,
+        mergeFailures: deps.mergeFailures ? await deps.mergeFailures(companyId).catch(() => null) : null,
+        mergeTrain: deps.mergeTrain ? await deps.mergeTrain(companyId).catch(() => null) : null,
+        // BOS-2360: the owner's merge train switch (Settings → Checks), so "is the train on?" is read, not inferred from the records.
+        mergeTrainOn: await checkQueue(db).train().catch(() => null),
+        landingTurns: deps.landingTurns ? await deps.landingTurns(companyId).catch(() => null) : null,
         maintenance: await deps.hold(),
+        // BOS-2811: past holds, so "what did the banner say" is read, not worked out. Server-wide update facts, no error text.
+        holdRecords: deps.holdRecords ? await deps.holdRecords().catch(() => null) : null,
+        // BOS-2058: every update wait that is on (what it waits on, since when, when it ends): the owner's screens read the same list.
+        updateWaits: deps.updateWaits ? await deps.updateWaits().catch(() => null) : null,
         // The check queue (DR-003): what runs, who waits and at which place, the last results, and whether main is red.
-        checks: await checkQueue(db).status(companyId, at),
+        checks: { ...(await checkQueue(db).status(companyId, at)), idleSlots: (await deps.idleCheckSlots?.(companyId)) ?? [] },
         migration: await latestMigration(db),
         runner: runner
           ? {
@@ -266,10 +302,14 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // it are scoped to this company (see funding.syntheticUsage). A failed reading is unknown,
         // never an error, and never blocks this view.
         syntheticUsage: deps.syntheticUsage ? await deps.syntheticUsage(companyId).catch(() => []) : [],
+        // The newest stored reports per Claude account (BOS-2676): which windows each real report carried, to tell "Anthropic stopped reporting a limit" from "one report carries only some".
+        claudeQuota: deps.claudeQuota ? await deps.claudeQuota().catch(() => []) : [],
         // ntfy, Tailscale and Penpot: state (not_set_up, stopped, needs_login, running, unknown), since and source (DR-023).
         // Only "running" means the add-on is up; never tell the owner otherwise.
         addons: deps.addons ? await deps.addons() : null,
         hostFacts: deps.hostFacts ? await deps.hostFacts().catch(() => null) : null,
+        // What the owner has set up, from the record (BOS-1596): check workers added / ever connected / online. A worker is installed only once it has connected; never say otherwise.
+        ownerSetup: await ownerSetupFacts(db, companyId).catch(() => null),
       };
     },
   };

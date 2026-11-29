@@ -3,21 +3,30 @@
 // wakes the Scrum Master once with the list of flags that are due. The Scrum Master's few
 // allowed actions run here too, so the hourly cap, the log and undo hold whichever way they're
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, or, sql } from "drizzle-orm";
-import { GO_LIVE_WAIT_MAX_MS, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { GO_LIVE_WAIT_MAX_MS, currentReportSamples, handOverRefusal, watchEndsAt, splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
+import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import type { AlertInput } from "./alert-ladder.js";
-import { activity, agents, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
+import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+/** A GitHub CI pre-flight "started" row with no result after this long is treated as lost, not as a wait. */
+const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
+import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
-import { checkAsk, markDecisionNotificationRead } from "./decisions.js";
+import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
 import type { AddonFacts } from "./addons.js";
 import type { CardLint, HostFacts } from "./steps.js";
-import { quotedAnswer, recentOwnerAnswer } from "./stale-requests.js";
-import { getHold } from "./maintenance.js";
+import { recentOwnerAnswer } from "./stale-requests.js";
+import { checkOwnerAsk } from "./owner-answers.js";
+import type { Embedder } from "./wiki-semantic.js";
+import { getHold, holdBlocksStarts } from "./maintenance.js";
+import { busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
 import { heldTicketIds } from "./review-holds.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
+import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
+import { dayFacts, dayLines } from "./weekly-summary.js";
 import { backoffGapMs, evaluate, ruleLimitMs, type SnapHold, type Snapshot, type SnapRun, type SnapTicket, type Trip } from "./watchdog-rules.js";
 
 /** Why the Scrum Master is woken: the note lists the due flags. */
@@ -64,7 +73,7 @@ export type WatchdogDeps = {
   addons?: () => Promise<AddonFacts>;
   notify: Notify;
   nudge: Nudge;
-  raise: (input: { companyId: string; agentId: string | null; question: string; options: string[]; recommended: string; blocksTicketId?: string; triedFirst?: string; steps?: string[]; stillNeeded?: string; lint?: CardLint; ownerMustDo?: boolean }) => Promise<{ id: string }>;
+  raise: (input: { companyId: string; agentId: string | null; question: string; options: string[]; recommended: string; blocksTicketId?: string; triedFirst?: string; steps?: string[]; stillNeeded?: string; lint?: CardLint; ownerMustDo?: boolean; opening?: CardOpening }) => Promise<{ id: string }>;
   assign: (ticketId: string, agentId: string | null) => Promise<unknown>;
   /** Puts a ticket back in the state it was in (through the normal ticket update, so it is versioned and logged). */
   restoreState: (ticketId: string, state: SnapTicket["state"]) => Promise<unknown>;
@@ -77,10 +86,12 @@ export type WatchdogDeps = {
    * The idle-capacity rules (BOS-659) read both; absent, those rules do nothing.
    */
   capacity?: (companyId: string) => Promise<{ busy: number; limit: number }>;
-  notifyOwner: (n: { companyId: string; level: "note" | "flag" | "page"; title: string; body?: string; link: string; /** Feed and browser only, never the phone (BOS-1097). */ noPush?: boolean }) => Promise<unknown>;
+  notifyOwner: (n: { companyId: string; level: "note" | "flag" | "page"; title: string; body?: string; link: string; /** Feed and browser only, never the phone (BOS-1097). */ noPush?: boolean; /** For the owner's Slack, Discord and webhook destinations (BOS-2199). */ kind?: "daily_summary" }) => Promise<unknown>;
   now?: () => Date;
   /** The host facts Boss Man recorded (BOS-427), for R6 when it raises an owner card. Absent: only the host/account check runs. */
   hosts?: () => Promise<HostFacts[]>;
+  /** The company's embedder for owner-answer meaning search in the re-ask check (BOS-1593). Absent or null: word search alone. */
+  ownerAnswerEmbedder?: (companyId: string) => Promise<Embedder | null>;
   /** The name the host deployer reports for the server itself (BOS-774), for the card lint's R6: a card that names
    * another host is refused. Absent: only the name the facts carry stands in. */
   serverHost?: () => Promise<string | null>;
@@ -109,6 +120,7 @@ const SUGGEST: Record<WatchdogRule, string> = {
   stale_blocked: "nudge the assignee to unblock it or say what it waits on",
   blocked_until_passed: "nudge the assignee: the time it was waiting for has passed",
   review_loop: "escalate to the CEO, or raise_decision if only the owner can settle it",
+  check_line_backed_up: "nothing to do on the ticket: tell the CEO the check line is backed up, once",
   owner_decision_waiting: "nothing: Boss Man reminds the owner",
 };
 
@@ -348,6 +360,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         dep: ticketDependencies,
         holderState: tickets.systemState,
         holderStateChangedAt: tickets.stateChangedAt,
+        holderMergeCommit: tickets.mergeCommit,
         engagementStatus: engagements.status,
         decisionStatus: decisions.status,
         decisionCreatedAt: decisions.createdAt,
@@ -358,9 +371,9 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
       .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
       .where(inArray(ticketDependencies.blockedTicketId, ids));
-    const holds: SnapHold[] = depRows.map(({ dep, holderState, engagementStatus, decisionStatus, decisionCreatedAt }) =>
+    const holds: SnapHold[] = depRows.map(({ dep, holderState, holderMergeCommit, engagementStatus, decisionStatus, decisionCreatedAt }) =>
       dep.blockerTicketId
-        ? { blockedTicketId: dep.blockedTicketId, kind: "ticket", holderTicketId: dep.blockerTicketId, resolved: holderState === "done" }
+        ? { blockedTicketId: dep.blockedTicketId, kind: "ticket", holderTicketId: dep.blockerTicketId, resolved: ticketBlockerFinished({ ticketState: holderState, mergeCommit: holderMergeCommit, until: dep.until }) }
         : dep.blockerEngagementId
           ? { blockedTicketId: dep.blockedTicketId, kind: "engagement", resolved: engagementStatus === "signed_off" }
           : { blockedTicketId: dep.blockedTicketId, kind: "decision", decisionId: dep.blockerDecisionId!, resolved: decisionStatus !== "open", openedAt: decisionCreatedAt ?? new Date(0) },
@@ -371,7 +384,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     for (const dep of depRows) {
       const at = dep.dep.blockerDecisionId
         ? (dep.decisionStatus !== "open" ? (dep.decisionAnsweredAt ?? dep.decisionCreatedAt) : null)
-        : (dep.holderState === "done" ? dep.holderStateChangedAt : null);
+        : (ticketBlockerFinished({ ticketState: dep.holderState, mergeCommit: dep.holderMergeCommit, until: dep.dep.until }) ? dep.holderStateChangedAt : null);
       if (at && (!freedAt.has(dep.dep.blockedTicketId) || at.getTime() > freedAt.get(dep.dep.blockedTicketId)!.getTime())) freedAt.set(dep.dep.blockedTicketId, at);
     }
     // When a ticket that had blockers became free of them (BOS-659): its last blocker's answer/finish, floored
@@ -393,7 +406,61 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       if (rr.length && evaluateReviews(rr) === "passed") mergeWaiting.add(r.id);
     }
     const heldIds = await heldTicketIds(db, rows.map((r) => r.id));
+    // BOS-1760: what each in-progress ticket waits on in the check queue: its merges, and its quick or full checks on its
+    // current head (the commit of its newest check; a newer commit's request cancels the older queued ones). Only jobs
+    // still live or ended since the ticket last moved matter to the rules.
+    const checks = new Map<string, Array<{ from: Date; to: Date | null }>>();
+    const inProgress = rows.filter((r) => r.systemState === "in_progress").map((r) => r.id);
+    // A ticket in review "Being checked" (BOS-2416) waits on its quick check of its head the same way: nobody can act, so the
+    // stale-review alert holds off while that check is queued or running.
+    const inReview = rows.filter((r) => r.systemState === "review").map((r) => r.id);
+    if (inProgress.length || inReview.length) {
+      const jobs = await db
+        .select({ ticketId: checkJobs.ticketId, kind: checkJobs.kind, commit: checkJobs.commit, state: checkJobs.state, queuedAt: checkJobs.queuedAt, endedAt: checkJobs.endedAt })
+        .from(checkJobs)
+        .innerJoin(tickets, eq(tickets.id, checkJobs.ticketId))
+        .where(and(inArray(checkJobs.ticketId, [...inProgress, ...inReview]), inArray(checkJobs.kind, ["pre_review", "merge"]), or(inArray(checkJobs.state, ["queued", "running"]), gte(checkJobs.endedAt, tickets.stateChangedAt))))
+        .orderBy(desc(checkJobs.queuedAt));
+      const reviewIds = new Set(inReview);
+      const head = new Map<string, string>();
+      for (const j of jobs) if (j.kind === "pre_review" && !head.has(j.ticketId)) head.set(j.ticketId, j.commit);
+      // Place in the line for a queued check: the company's queued checks that were queued before it, plus one.
+      const queuedAll = await db.select({ queuedAt: checkJobs.queuedAt }).from(checkJobs).where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "queued")));
+      for (const j of jobs) {
+        if (j.kind === "pre_review" && j.commit !== head.get(j.ticketId)) continue;
+        if (reviewIds.has(j.ticketId) && j.kind !== "pre_review") continue;
+        const live = j.state === "queued" || j.state === "running";
+        const position = j.state === "queued" ? queuedAll.filter((q) => q.queuedAt.getTime() < j.queuedAt.getTime()).length + 1 : undefined;
+        checks.set(j.ticketId, [...(checks.get(j.ticketId) ?? []), { from: j.queuedAt, to: live ? null : (j.endedAt ?? j.queuedAt), ...(position ? { position } : {}) }]);
+      }
+      // BOS-1836: GitHub's CI before review (ci-preflight.ts). Its "started" row is a wait until a result row for the same head
+      // follows; a start with no result for PREFLIGHT_MAX_WAIT_MS counts as lost (a restart that recover() missed), so it can't hide a stall.
+      const pre = await db
+        .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, kind: checkResults.kind, at: checkResults.at })
+        .from(checkResults)
+        .innerJoin(tickets, eq(tickets.id, checkResults.ticketId))
+        .where(and(inArray(checkResults.ticketId, inProgress), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND]), gte(checkResults.at, tickets.stateChangedAt)))
+        .orderBy(asc(checkResults.at));
+      const started = new Map<string, { sha: string | null; at: Date }>();
+      for (const r of pre) {
+        if (r.kind === PREFLIGHT_STARTED_KIND) {
+          started.set(r.ticketId, { sha: r.sha, at: r.at });
+        } else {
+          const s = started.get(r.ticketId);
+          if (!s || s.sha !== r.sha) continue;
+          started.delete(r.ticketId);
+          checks.set(r.ticketId, [...(checks.get(r.ticketId) ?? []), { from: s.at, to: r.at }]);
+        }
+      }
+      for (const [ticketId, s] of started) {
+        if (Date.now() - s.at.getTime() < PREFLIGHT_MAX_WAIT_MS) checks.set(ticketId, [...(checks.get(ticketId) ?? []), { from: s.at, to: null }]);
+      }
+    }
+    // BOS-2875: a ready ticket whose assignee is at their in-progress limit is queued behind the tickets that fill it (the WIP
+    // counting rule: in progress and able to move). Computed only for the ready tickets the "unstarted" rule can look at.
+    const queuedBehind = await queuedBehindByTicket(db, rows.filter((r) => r.systemState === "ready" && r.assigneeAgentId && releasedAt(r)), c?.prefix, (await readWipLimits(db)).agent);
     const snapTickets: SnapTicket[] = rows.map((r) => ({
+      queuedBehind: queuedBehind.get(r.id),
       id: r.id,
       state: r.systemState,
       assigneeAgentId: r.assigneeAgentId,
@@ -401,6 +468,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       stateChangedAt: r.stateChangedAt,
       blockedUntil: r.blockedUntil,
       // Waiting for go-live (BOS-1021) is a plan, not a stall; after GO_LIVE_WAIT_MAX_MS nobody may have deployed, so it counts again.
+      // BOS-1907: a merged ticket is quiet until its watch ends (the agent's date, else 14 days after go-live); then the usual hand-offs apply.
+      watching: !!r.mergeCommit && (watchEndsAt(r)?.getTime() ?? 0) > now().getTime(),
       scheduled: !!r.monitorAt || (!!r.goLiveWait && !!r.goLiveWaitSince && Date.now() - r.goLiveWaitSince.getTime() < GO_LIVE_WAIT_MAX_MS) || (!!r.assigneeAgentId && waiting.has(`${r.assigneeAgentId}:${r.id}`)),
       awaitingPlan: r.planFirst && !r.planApprovedAt,
       withOwner: withOwner.has(r.id),
@@ -408,6 +477,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       held: heldIds.has(r.id),
       unblockedAt: releasedAt(r),
       bounces: bounces.get(r.id) ?? 0,
+      checks: checks.get(r.id),
     }));
     return {
       tickets: snapTickets,
@@ -496,17 +566,22 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
 
   /** Whether an account has room: it has readings and none of its windows is past its hold threshold. The scheduler's own test (hasRoom). */
   async function accountHasRoom(source: typeof fundingSources.$inferSelect, t: Date) {
-    const samples = await db.selectDistinctOn([quotaSamples.window]).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source.id)).orderBy(quotaSamples.window, desc(quotaSamples.observedAt));
-    if (!samples.length) return false;
+    const newest = await db.selectDistinctOn([quotaSamples.window]).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source.id)).orderBy(quotaSamples.window, desc(quotaSamples.observedAt));
+    if (!newest.length) return false;
+    // Only limits the latest report included (BOS-1916).
+    const samples = source.provider === "synthetic" ? newest : currentReportSamples(newest);
     const off = new Set(source.quotaDisabledWindows ?? []);
     return !samples.some((x) => !off.has(x.window) && !windowHasReset(x.resetsAt, t) && x.utilization >= source.quotaHoldAt);
   }
 
   /**
-   * A wake held by the subscription quota is not a plan (BOS-450). Once one has been held an hour (half an hour for an
-   * urgent ticket) the CEO gets one alert for it, saying who, what, which account and window, for how long and whether
-   * another account could take over. One per held wake: the log remembers it, so the next sweep adds nothing.
-   * Wakes behind a paused agent are a different cause and are not touched here. No wake is exempt, merge wakes included.
+   * A wake held by the subscription quota is not a plan (BOS-450). Once one has been held an hour (half an
+   * hour for an urgent ticket) the CEO is told, saying who, what, which account and window, for how long and
+   * whether another account could take over. One card per account and limit window (BOS-1425), listing every
+   * wake held by it: the night of 13–14 Nov raised about 45 cards for one weekly limit, each answerable only
+   * with "Got it". The card is updated as wakes join it, and cleared by its own closer when the window resets.
+   * A wake already handed on is remembered in the log, so it is never raised again. Wakes behind a paused agent
+   * are a different cause and are not touched here. No wake is exempt, merge wakes included.
    */
   async function quotaHeldAlerts(c: typeof companies.$inferSelect, s: WatchdogSettings, t: Date) {
     if (!deps.alertCeo) return;
@@ -516,6 +591,47 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .innerJoin(agents, eq(agents.id, wakes.agentId))
       .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
       .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), eq(agents.paused, false)));
+    const sources = new Map<string, typeof fundingSources.$inferSelect>();
+    for (const id of new Set(held.map((h) => h.sourceId).filter((x): x is string => !!x))) {
+      const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
+      if (source) sources.set(id, source);
+    }
+    // When the account's window resets, from its latest reading (BOS-1425): the card says it, and a wake that
+    // joins later brings the fresher time with it.
+    const resetAt = async (sourceId: string, window: string) => {
+      const [sample] = await db
+        .select({ resetsAt: quotaSamples.resetsAt })
+        .from(quotaSamples)
+        .where(and(eq(quotaSamples.fundingSourceId, sourceId), eq(quotaSamples.window, window)))
+        .orderBy(desc(quotaSamples.observedAt))
+        .limit(1);
+      return sample?.resetsAt ?? null;
+    };
+    const resetWords = (at: Date | null) => (at ? `${formatDate("en-GB", at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" })} UTC` : null);
+    const elsewhereFor = async (source: typeof fundingSources.$inferSelect | undefined) => {
+      const others = source
+        ? await db.select().from(fundingSources).where(and(eq(fundingSources.kind, "subscription"), eq(fundingSources.provider, "anthropic"), isNotNull(fundingSources.fallbackRank), ne(fundingSources.id, source.id)))
+        : [];
+      let roomOn: string | null = null;
+      for (const o of others) if (await accountHasRoom(o, t)) { roomOn = o.name; break; }
+      return {
+        roomOn,
+        elsewhere: roomOn
+          ? `Another account has room: ${roomOn}.${source?.fallbackRank == null ? ` ${source?.name} has no order set, so work cannot switch to it by itself: set its order on the Funding page.` : " Check why work did not move to it."}`
+          : others.length
+            ? "No other account has room right now."
+            : "No other account is set up to take over (add one on the Funding page).",
+      };
+    };
+    const line = (h: (typeof held)[number]) => {
+      const ref = h.number != null ? ticketRef(c.ticketPrefix, h.number) : null;
+      const what = ref ? `${ref} "${title(h.title ?? "")}"` : "work with no ticket";
+      return `${h.agentName}'s wake for ${what}, held ${ago(t.getTime() - h.wake.createdAt.getTime())}`;
+    };
+    // Wakes old enough to tell the CEO about, and not told of already: grouped by account and window, so one
+    // limit gets one card however many wakes it holds (BOS-1425).
+    const byLimit = new Map<string, { sourceId: string; window: string; wakes: typeof held }>();
+    const noAccount: typeof held = [];
     for (const h of held) {
       const age = t.getTime() - h.wake.createdAt.getTime();
       if (age < (h.urgent ? QUOTA_HELD_URGENT_MS : QUOTA_HELD_MS)) continue;
@@ -526,22 +642,45 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         .limit(1);
       if (told) continue;
       const window = /^subscription (.+?) window nearly used up/.exec(h.wake.statusReason ?? "")?.[1] ?? "usage";
-      const [source] = h.sourceId ? await db.select().from(fundingSources).where(eq(fundingSources.id, h.sourceId)) : [];
-      const others = source
-        ? await db.select().from(fundingSources).where(and(eq(fundingSources.kind, "subscription"), eq(fundingSources.provider, "anthropic"), isNotNull(fundingSources.fallbackRank), ne(fundingSources.id, source.id)))
-        : [];
-      let roomOn: string | null = null;
-      for (const o of others) if (await accountHasRoom(o, t)) { roomOn = o.name; break; }
-      const elsewhere = roomOn
-        ? `Another account has room: ${roomOn}.${source?.fallbackRank == null ? ` ${source?.name} has no order set, so work cannot switch to it by itself: set its order on the Funding page.` : " Check why work did not move to it."}`
-        : others.length
-          ? "No other account has room right now."
-          : "No other account is set up to take over (add one on the Funding page).";
-      const ref = h.number != null ? ticketRef(c.ticketPrefix, h.number) : null;
-      const what = ref ? `${ref} "${h.title}"` : "work with no ticket";
-      const summary = `${h.agentName}'s wake for ${what} has been held ${ago(age)} by the ${window} usage limit on ${source?.name ?? "its account"}. ${elsewhere}`;
+      if (!h.sourceId) {
+        noAccount.push(h);
+        continue;
+      }
+      const key = `${h.sourceId}:${window}`;
+      const group = byLimit.get(key) ?? { sourceId: h.sourceId, window, wakes: [] };
+      group.wakes.push(h);
+      byLimit.set(key, group);
+    }
+    for (const group of byLimit.values()) {
+      const source = sources.get(group.sourceId);
+      const resets = await resetAt(group.sourceId, group.window);
+      const { roomOn, elsewhere } = await elsewhereFor(source);
+      const lines = group.wakes.map(line);
+      const summary = `${lines.join("; ")}. ${group.wakes.length} wake${group.wakes.length === 1 ? "" : "s"} held by the ${group.window} usage limit on ${source?.name ?? "their account"}${resets ? `, which resets at ${resetWords(resets)}` : ""}. ${elsewhere}`;
       if (s.recordOnly) {
-        await recordMove({ companyId: c.id, kind: "record_quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(age)} by the usage limit`, after: { wakeId: h.wake.id }, summary: `Record only: would have told the CEO. ${summary}` });
+        for (const h of group.wakes) await recordMove({ companyId: c.id, kind: "record_quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, window: group.window, account: source?.name ?? null }, summary: `Record only: would have told the CEO. ${summary}` });
+        continue;
+      }
+      await deps.alertCeo({
+        companyId: c.id,
+        kind: "quota_held",
+        from: "ceo",
+        why: "work is held by the usage limit, which only the CEO can act on",
+        question: `${lines.join("\n")}\n${summary} Work stays stopped until the window resets or an account with room is available. Decide whether to switch the agents' account, mark the ticket urgent, or wait.`,
+        ticketId: group.wakes[0]!.wake.ticketId,
+        about: group.wakes.map((h) => h.wake.agentId),
+        cause: { ...(source ? { account: { fundingSourceId: source.id, name: source.name, window: group.window, resetsAt: resets ? resets.toISOString() : null } } : {}), agents: group.wakes.map((h) => h.wake.agentId) },
+      });
+      for (const h of group.wakes) {
+        await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, window: group.window, account: source?.name ?? null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${line(h)}`, undoable: false });
+      }
+    }
+    // A held wake whose agent has no account set can't be grouped: it is told as its own card, once.
+    for (const h of noAccount) {
+      const { roomOn, elsewhere } = await elsewhereFor(undefined);
+      const summary = `${line(h)} by the usage limit on its account. ${elsewhere}`;
+      if (s.recordOnly) {
+        await recordMove({ companyId: c.id, kind: "record_quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id }, summary: `Record only: would have told the CEO. ${summary}` });
         continue;
       }
       await deps.alertCeo({
@@ -553,9 +692,9 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         ticketId: h.wake.ticketId,
         about: [h.wake.agentId],
         dedupeKey: `quota-held:${h.wake.id}`,
-        cause: { ...(source ? { account: { fundingSourceId: source.id, name: source.name, window } } : {}), agents: [h.wake.agentId] },
+        cause: { agents: [h.wake.agentId] },
       });
-      await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(age)} by the usage limit`, after: { wakeId: h.wake.id, window, account: source?.name ?? null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${summary}`, undoable: false });
+      await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, account: null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${summary}`, undoable: false });
     }
   }
 
@@ -580,7 +719,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const body = async () => {
       const team = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
       const names = new Map(team.map((a) => [a.id, a.name]));
-      const live = new Set((await db.select({ agentId: runs.agentId }).from(runs).where(and(eq(runs.companyId, c.id), isNull(runs.endedAt), sql`${runs.purpose} is distinct from 'chat'`))).map((r) => r.agentId));
+      // Idle means not busy by the one rule (agent-wip.ts `agentBusy`): no live run that isn't a chat and no waiting wake.
+      const live = await busyAgentIds(db);
       const [{ prefix } = { prefix: null }] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, c.id));
       const open = await db
         .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState })
@@ -910,6 +1050,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         openedAt: r.flag.openedAt,
       })),
       decisions: await ownerDecisions(companyId),
+      dayLines: dayLines(await dayFacts(db, companyId, t)),
     });
     if (!s) return false;
     if (recordOnly) {
@@ -917,7 +1058,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       await log({ companyId, kind: "daily_summary", reason: `Record only: would have sent the daily summary (${s.title.toLowerCase()})`, after: { stuck: s.stuck, oldest: s.oldestRef, body: s.body }, summary: "Record only: Boss Man wrote this daily summary down instead of sending it. Nothing was sent." });
       return false;
     }
-    await deps.notifyOwner({ companyId, level: "note", title: s.title, body: s.body, link: "#/scrum-master" });
+    await deps.notifyOwner({ companyId, level: "note", title: s.title, body: s.body, link: "#/scrum-master", kind: "daily_summary" });
     await log({ companyId, kind: "daily_summary", reason: s.title, after: { stuck: s.stuck, oldest: s.oldestRef }, summary: "Boss Man sent the owner the Scrum Master's daily summary" });
     return true;
   }
@@ -1145,7 +1286,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       running = true;
       try {
         const [paused] = await db.select().from(settings).where(eq(settings.key, "paused"));
-        if (paused?.value === true || (await getHold(db))) return { skipped: true };
+        if (paused?.value === true || holdBlocksStarts(await getHold(db), now())) return { skipped: true };
         await resumeExpired();
         const on = await db.select().from(companies).where(and(sql`(${companies.watchdog}->>'enabled')::boolean`, isNull(companies.watchdogTrippedAt), eq(companies.paused, false)));
         let flagged = 0;
@@ -1244,12 +1385,13 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       await capOrFail(companyId, s);
       const base = { companyId, kind: "chase_review" as const, ticketId: t.id, flagId: f.id, actorAgentId: sm.id, actorRunId: runId, targetAgentId: pending[0]!.reviewerAgentId, reason };
       const wakeIds: string[] = [];
+      const read = reviewReadLine(await ticketHasRepo(db, t.id));
       for (const r of pending) {
         const w = await deps.notify(r.reviewerAgentId!, {
           reason: REVIEW_REASON,
           priority: 3,
           causedByRunId: runId,
-          note: `- ${t.id} "${title(t.title)}": the Scrum Master is chasing your ${r.kind} review (round ${r.round}).\n  ${untrusted(`agent ${sm.name}`, reason)}\n  Read the changes with the review tool (action diff), then give your verdict with action submit.`,
+          note: `- ${t.id} "${title(t.title)}": the Scrum Master is chasing your ${r.kind} review (round ${r.round}).\n  ${untrusted(`agent ${sm.name}`, reason)}\n  ${read}.`,
         });
         if (w.status !== "dropped") wakeIds.push(w.id);
       }
@@ -1307,23 +1449,25 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       companyId: string,
       agentId: string,
       runId: string,
-      input: { ticketId: string; question: string; options: string[]; recommended: string; triedFirst: string; ownerMustDo?: boolean; steps?: string[]; reason: string; stillNeeded?: string; proof?: string },
+      input: { ticketId: string; question: string; options: string[]; recommended: string; triedFirst: string; ownerMustDo?: boolean; steps?: string[]; why?: string; minutes?: number; reason: string; stillNeeded?: string; proof?: string },
     ) {
       const reason = oneLine(input.reason);
       const { sm, s } = await actor(companyId, agentId);
       const t = await ticketIn(companyId, input.ticketId);
       if (!input.options.includes(input.recommended)) throw new WatchdogError(422, "The recommended answer must be one of the options.");
-      const ask = checkAsk({ triedFirst: input.triedFirst, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined });
+      // DR-078 (BOS-2798): this path takes no needsNote / needsAttachment, so an option promising a hand-over is reworded.
+      const handOver = handOverRefusal(input.options, undefined);
+      if (handOver) throw new WatchdogError(422, handOver.replace(/flag this option .*?, or reword it/, "reword it (this tool can't flag it; raise_decision can)"));
+      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined });
       if (ask.error) throw new WatchdogError(422, ask.error);
       // Don't ask again what the owner has already answered (BOS-123).
       if (!input.stillNeeded?.trim()) {
-        const blockers = await db.select({ id: ticketDependencies.blockerTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, t.id));
-        const earlier = await recentOwnerAnswer(db, { companyId, ticketIds: [t.id, ...blockers.map((b) => b.id).filter((id): id is string => !!id)], includeMessages: false, decisionTypes: ["question"], question: input.question });
-        if (earlier) throw new WatchdogError(409, `${quotedAnswer(earlier)}. It looks answered already, so this card wasn't raised. If it really still needs the owner, add stillNeeded saying what changed.`);
+        const asked = await checkOwnerAsk(db, { companyId, ticketId: t.id, question: input.question }, { embedder: deps.ownerAnswerEmbedder });
+        if (asked.refusal) throw new WatchdogError(409, `${asked.refusal}. It looks answered already, so this card wasn't raised. If it really still needs the owner, add stillNeeded saying what changed.`);
       }
       const f = await handedFlag(companyId, t.id, "raise_decision");
       await capOrFail(companyId, s);
-      const d = await deps.raise({ companyId, agentId: sm.id, question: input.question, options: input.options, recommended: input.recommended, blocksTicketId: t.id, triedFirst: input.triedFirst.trim(), steps: input.steps?.length ? input.steps : undefined, stillNeeded: input.stillNeeded?.trim() || undefined, lint: ask.lint, ownerMustDo: input.ownerMustDo || undefined });
+      const d = await deps.raise({ companyId, agentId: sm.id, question: input.question, options: input.options, recommended: input.recommended, blocksTicketId: t.id, triedFirst: input.triedFirst.trim(), ...(input.steps?.length ? (({ steps, stepSources }) => ({ steps, ...(stepSources ? { stepSources } : {}) }))(splitOwnerSteps(input.steps)) : {}), ...(input.steps?.length && ask.opening ? { opening: ask.opening } : {}), stillNeeded: input.stillNeeded?.trim() || undefined, lint: ask.lint, ownerMustDo: input.ownerMustDo || undefined });
       return log({ companyId, kind: "raise_decision", ticketId: t.id, flagId: f.id, actorAgentId: sm.id, actorRunId: runId, reason, before: { state: t.systemState }, after: { decisionId: d.id }, undoable: true, summary: `${sm.name} asked the owner a question about it: ${reason}` });
     },
 
@@ -1373,19 +1517,12 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         case "raise_decision": {
           const [d] = await db.select().from(decisions).where(eq(decisions.id, after.decisionId!));
           if (!d || d.status !== "open") throw new WatchdogError(409, "The owner has already answered it (or it was withdrawn), so it can't be taken back.");
-          await db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(eq(decisions.id, d.id));
+          await db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
           await markDecisionNotificationRead(db, d.id);
           await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id));
           // Back to where it was, if nothing else holds it now.
           const [t] = await db.select().from(tickets).where(eq(tickets.id, a.ticketId!));
-          const left = await db
-            .select({ ticket: tickets.systemState, decision: decisions.status, engagement: engagements.status })
-            .from(ticketDependencies)
-            .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
-            .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
-            .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
-            .where(eq(ticketDependencies.blockedTicketId, a.ticketId!));
-          const held = left.some((x) => (x.ticket && x.ticket !== "done") || x.decision === "open" || (x.engagement && x.engagement !== "signed_off"));
+          const held = (await openBlockers(db, a.ticketId!)).length > 0;
           if (t?.systemState === "blocked" && !held && before.state && before.state !== "blocked") await deps.restoreState(t.id, before.state);
           what = "withdrew the decision";
           break;
@@ -1419,7 +1556,10 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     async update(companyId: string, patch: Partial<WatchdogSettings> & { scrumMasterAgentId?: string | null }) {
       const c = await company(companyId);
       const { scrumMasterAgentId, ...rest } = patch;
-      const next = WatchdogSettings.parse({ ...readWatchdogSettings(c.watchdog), ...rest });
+      const prev = readWatchdogSettings(c.watchdog);
+      const next = WatchdogSettings.parse({ ...prev, ...rest });
+      const prevSm = scrumMasterAgentId !== undefined ? await scrumMaster(companyId) : null;
+      let nextSmName: string | null = null;
       await db.transaction(async (tx) => {
         if (scrumMasterAgentId !== undefined) {
           if (scrumMasterAgentId) {
@@ -1427,6 +1567,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
             if (!a) throw new WatchdogError(404, "No active agent with that ID in this company.");
             if (a.role === "ceo") throw new WatchdogError(422, "The CEO can't be the Scrum Master: the Scrum Master's tools are limited to the watchdog's actions.");
             if (a.duty && a.duty !== SCRUM_MASTER_DUTY) throw new WatchdogError(422, `${a.name} already has a standing job.`);
+            nextSmName = a.name;
           }
           await tx.update(agents).set({ duty: null }).where(and(eq(agents.companyId, companyId), eq(agents.duty, SCRUM_MASTER_DUTY)));
           if (scrumMasterAgentId) await tx.update(agents).set({ duty: SCRUM_MASTER_DUTY }).where(eq(agents.id, scrumMasterAgentId));
@@ -1443,6 +1584,19 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
           .set({ watchdog: next, ...(next.enabled ? { watchdogTrippedAt: null, watchdogTrippedReason: null } : {}) })
           .where(eq(companies.id, companyId));
       });
+      // Each change the save made leaves a line in the activity log (BOS-2150), like the fence and run-limit
+      // settings in app.ts (BOS-2063): switching the watchdog off silences it, so the owner must be able to see when.
+      // Written after the transaction, so a refused save leaves none; a field sent with its old value leaves none.
+      const lines: Array<{ summary: string; detail: Record<string, unknown> }> = [];
+      if (next.enabled !== prev.enabled) lines.push({ summary: `Owner switched the watchdog ${next.enabled ? "on" : "off"}`, detail: { enabled: next.enabled } });
+      if (next.recordOnly !== prev.recordOnly) lines.push({ summary: `Owner switched the watchdog's record-only mode ${next.recordOnly ? "on" : "off"}`, detail: { recordOnly: next.recordOnly } });
+      if (next.progressContract !== prev.progressContract) lines.push({ summary: `Owner switched the progress contract ${next.progressContract ? "on" : "off"}`, detail: { progressContract: next.progressContract } });
+      if (scrumMasterAgentId !== undefined && (scrumMasterAgentId ?? null) !== (prevSm?.id ?? null))
+        lines.push({ summary: nextSmName ? `Owner set the Scrum Master to ${nextSmName}` : "Owner removed the Scrum Master", detail: { scrumMasterAgentId: scrumMasterAgentId ?? null, previous: prevSm?.id ?? null } });
+      const SWITCHES = new Set(["enabled", "recordOnly", "progressContract"]);
+      const limits = (Object.keys(next) as Array<keyof WatchdogSettings>).filter((k) => !SWITCHES.has(k) && next[k] !== prev[k]);
+      if (limits.length) lines.push({ summary: "Owner changed the watchdog limits", detail: Object.fromEntries(limits.map((k) => [k, { from: prev[k], to: next[k] }])) });
+      for (const l of lines) await record(db, { companyId, kind: "settings", summary: l.summary, detail: l.detail, at: now() });
       return this.status(companyId);
     },
 

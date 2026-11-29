@@ -21,17 +21,20 @@
 // recreated because the base moved, uncommitted work survives clean-up as a patch, and only
 // the clone itself is provisioned, so ignored local files like .env never leak in.
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { CHECK_TOOLS, DEPLOY_REF, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MigrationsResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { finishesStep, stepLimitMs } from "./check-clock.js";
+import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
+import type { SecretScanResult } from "@boss-man/shared";
 import { GitConfigGuard } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from "./migrations.js";
+import { carryVerdict, nameList } from "./merge-carry.js";
 import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
 
 const run = promisify(execFile);
@@ -105,6 +108,9 @@ function runGroup(bin: string, args: string[], cwd: string, env: NodeJS.ProcessE
   });
 }
 
+/** A split merge's step (BOS-316; `base` / `expectBase` are the merge train's, BOS-1366), and the git host's CI publish around it (BOS-1070). */
+export type MergeStep = { phase: "prepare"; base?: string; /** BOS-1820: the merge prepared earlier; answer whether its pass would carry. */ carryFrom?: { commit: string; tree: string } } |{ phase: "finish"; commit: string; tree: string; expectBase?: string; carry?: boolean };
+export type MergePhase = MergeStep | { phase: "publish"; commit: string; /** BOS-2300: push the workflows of main (the commit's first parent), not the branch's. */ mainWorkflows?: boolean } | { phase: "unpublish" };
 export type WorkspaceSpec = { projectId: string; ticketId: string; repoUrl: string; baseRef: string; review?: boolean };
 export type WorkspaceInfo = { path: string; branch: string; baseCommit: string; created: boolean; restoredPatch: boolean };
 
@@ -121,6 +127,16 @@ export function gitAuthEnv(secrets: Record<string, string | undefined>): Record<
     Object.assign(env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraHeader", GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}` });
   }
   return env;
+}
+
+/**
+ * BOS-2125: the login for the gate's bossman-ci/* pushes. GitHub emails a failed Actions run to whoever pushed, so with
+ * only GIT_TOKEN every gate failure emails the token's owner. An optional GIT_CI_TOKEN (a second account's token, with
+ * GIT_CI_USERNAME if the host needs one) is used for those two pushes alone; without it GIT_TOKEN is used as before.
+ */
+export function ciPushSecrets(secrets: Record<string, string | undefined>): Record<string, string | undefined> {
+  if (!secrets.GIT_CI_TOKEN) return secrets;
+  return { ...secrets, GIT_TOKEN: secrets.GIT_CI_TOKEN, GIT_USERNAME: secrets.GIT_CI_USERNAME };
 }
 
 export const branchFor = (ticketId: string) => `bossman/${ticketId}`;
@@ -144,6 +160,24 @@ export function hasCredential(url: string): boolean {
 }
 
 const firstLine = (err: unknown) => String((err as { stderr?: string })?.stderr || (err as Error)?.message || err).trim().split("\n")[0]!.slice(0, 300);
+const lastLine = (s: string) => (s.split("\n").filter(Boolean).pop() ?? "").slice(0, 300);
+
+// Check bundles (BOS-1436).
+const UUID_RE = UUID;
+const SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+/** Job refs a check worker keeps per project as its bundle base; older ones go so the repo doesn't grow forever. */
+const CHECK_BUNDLE_KEEP_JOBS = 10;
+export type CheckBundleMade = CheckBundleInfo;
+/** Size and sha256 of a file, read as a stream (a full bundle is a few hundred MB). */
+async function fileDigest(file: string): Promise<{ bytes: number; sha256: string }> {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of createReadStream(file)) {
+    hash.update(chunk as Buffer);
+    bytes += (chunk as Buffer).length;
+  }
+  return { bytes, sha256: hash.digest("hex") };
+}
 
 /** A ticket's copy that is its own clone (a .git folder), not a worktree of the shared repo (a .git file). */
 export const isClone = (dir: string) => statSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isDirectory() ?? false;
@@ -186,6 +220,38 @@ export async function diskUsage(target: string): Promise<number> {
   };
   await walk(target);
   return total;
+}
+
+/** BOS-1413: a merge pinned to the reviewed head refuses any other branch commit. No pin (an older server) keeps the old behaviour. */
+function pinMoved(branchSha: string, pin: string | undefined): { status: "branch_moved"; head: string; pinned: string } | null {
+  return pin && branchSha !== pin ? { status: "branch_moved", head: branchSha, pinned: pin } : null;
+}
+
+/**
+ * BOS-2089: the repo lock is a lease. Its holder touches a `lease` file inside the lock folder every
+ * REPO_LOCK_BEAT_MS; a lock whose lease went untouched for REPO_LOCK_STALE_MS was left by a process that died
+ * holding it (a runner or check worker restarted mid-operation) and is taken over. Before this, a dead holder's
+ * lock blocked every repo operation for 10 minutes, longer than the merge's restart retries (20 Nov, 14:05-14:15).
+ * A lock with no lease file is an older holder's: it keeps the old 10-minute rule, so a live one is never taken.
+ */
+export let REPO_LOCK_BEAT_MS = 5_000;
+export let REPO_LOCK_STALE_MS = 45_000;
+export const REPO_LOCK_LEGACY_STALE_MS = 10 * 60_000;
+/** How long one operation waits for the lock before giving up with RepoLockTimeout. */
+export let REPO_LOCK_WAIT_MS = 60_000;
+/** Tests only: shorter beat, lease and wait. */
+export const setRepoLockTiming = (t: { beatMs?: number; staleMs?: number; waitMs?: number }) => {
+  if (t.beatMs !== undefined) REPO_LOCK_BEAT_MS = t.beatMs;
+  if (t.staleMs !== undefined) REPO_LOCK_STALE_MS = t.staleMs;
+  if (t.waitMs !== undefined) REPO_LOCK_WAIT_MS = t.waitMs;
+};
+
+/** How long ago the lock at lockDir was last known alive, and which rule judges it. Null when there is no lock. */
+export function repoLockAge(lockDir: string, now = Date.now()): { ms: number; staleAfterMs: number } | null {
+  const lease = statSync(path.join(lockDir, "lease"), { throwIfNoEntry: false });
+  if (lease) return { ms: now - lease.mtimeMs, staleAfterMs: REPO_LOCK_STALE_MS };
+  const dir = statSync(lockDir, { throwIfNoEntry: false });
+  return dir ? { ms: now - dir.mtimeMs, staleAfterMs: REPO_LOCK_LEGACY_STALE_MS } : null;
 }
 
 /** The repo's lock stayed taken for the whole wait: nothing is wrong with the repo, so the caller can try again. */
@@ -350,7 +416,18 @@ export class Workspaces {
       mkdirSync(this.reposRoot(), { recursive: true });
       place = {};
     }
-    const extra = { ...opts.env, ...place };
+    const extra: Record<string, string> = { ...opts.env, ...place };
+    // Tests only (BOS-1761): BOSSMAN_GIT_NO_MAINTENANCE=1 in the process env turns git's detached auto-maintenance off, which can
+    // delete empty object folders under a running merge-tree. Never set on the real runner, so production git is unchanged.
+    if (this.baseEnv.BOSSMAN_GIT_NO_MAINTENANCE === "1") {
+      let n = Number(extra.GIT_CONFIG_COUNT) || 0;
+      for (const [k, v] of [["gc.auto", "0"], ["maintenance.auto", "false"]] as const) {
+        extra[`GIT_CONFIG_KEY_${n}`] = k;
+        extra[`GIT_CONFIG_VALUE_${n}`] = v;
+        n++;
+      }
+      extra.GIT_CONFIG_COUNT = String(n);
+    }
     // A clone is always fenced. So is any ticket folder of a runner that makes clones, whatever its .git now is: an agent that swaps the clone's .git for a pointer at a git dir it controls would otherwise move the runner's git out of the fence.
     if (this.fenceCloneGit && opts.cwd && opts.repo && (clone || this.newCopiesAreClones())) return this.fencedGit(args, opts.cwd, opts.repo, extra, opts.reads);
     const env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, HTTPS_PROXY: this.baseEnv.HTTPS_PROXY, NO_PROXY: this.baseEnv.NO_PROXY, ...safeGitEnv(extra) };
@@ -556,8 +633,24 @@ export class Workspaces {
       const readWrite = [tmp, ...(extra.GIT_INDEX_FILE ? [path.dirname(extra.GIT_INDEX_FILE)] : [])];
       const cmd = fencedCommand(fenceProfile({ cwd: dir, home: tmp, tmp, readOnly: [repo, ...reads], readWrite }), "git", args);
       const env = { PATH: this.baseEnv.PATH, HOME: tmp, TMPDIR: tmp, GIT_CONFIG_GLOBAL: "/dev/null", ...safeGitEnv(extra) };
-      const { stdout } = await run(cmd.bin, cmd.args, { cwd: dir, env: env as NodeJS.ProcessEnv, maxBuffer: 64 * 1024 * 1024 });
-      return stdout.trim();
+      try {
+        const { stdout } = await run(cmd.bin, cmd.args, { cwd: dir, env: env as NodeJS.ProcessEnv, maxBuffer: 64 * 1024 * 1024 });
+        return stdout.trim();
+      } catch (err) {
+        // BOS-1470: node's own message is "Command failed: <the whole fence command line>", which hides why. Lead with the command's
+        // stderr (the fence helper's or git's last lines) and the exit code, and keep the command line out of the way.
+        const e = err as { stderr?: string; stdout?: string; code?: number | string; killed?: boolean; signal?: string };
+        // The first line is usually the reason (git's "Unable to create '...index.lock'"), the rest advice: keep it and the tail (BOS-1476).
+        const lines = String(e.stderr ?? "").trim().split("\n").filter(Boolean);
+        const why = (lines.length > 4 ? [lines[0], ...lines.slice(-3)] : lines).join(" | ").slice(0, 300);
+        const how = e.killed ? `was stopped (${e.signal ?? "signal"})` : `exit ${e.code ?? "?"}`;
+        // Keep code/stdout/stderr on the new error: gitCode() reads the exit code (e.g. rev-parse --verify exits 1 for "no such ref").
+        throw Object.assign(new Error(`fenced git ${args[0] ?? ""} failed (${how})${why ? `: ${why}` : " with no output"}`, { cause: err }), {
+          code: e.code,
+          stdout: e.stdout,
+          stderr: e.stderr,
+        });
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -571,27 +664,44 @@ export class Workspaces {
 
   /**
    * Serialises work on one repo: in-process with a promise chain, and across processes with
-   * a lock directory in the repo's folder. A lock left by a dead process expires after 10 minutes.
+   * a lock directory in the repo's folder. The lock is a lease its holder keeps touching (BOS-2089, repoLockAge):
+   * one left by a dead process is taken over once its lease is REPO_LOCK_STALE_MS old.
    */
   private async withRepoLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(projectId) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(async () => {
       const lockDir = path.join(this.root, "repos", `${projectId}.lock`);
+      const lease = path.join(lockDir, "lease");
       mkdirSync(path.dirname(lockDir), { recursive: true });
-      for (let i = 0; ; i++) {
+      const deadline = Date.now() + REPO_LOCK_WAIT_MS;
+      for (;;) {
         try {
           mkdirSync(lockDir);
           break;
         } catch {
-          const age = Date.now() - (statSync(lockDir, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-          if (age > 10 * 60_000) rmSync(lockDir, { recursive: true, force: true });
-          else if (i > 600) throw new RepoLockTimeout(projectId);
+          const age = repoLockAge(lockDir);
+          if (age && age.ms > age.staleAfterMs) rmSync(lockDir, { recursive: true, force: true });
+          else if (Date.now() > deadline) throw new RepoLockTimeout(projectId);
           else await new Promise((r) => setTimeout(r, 100));
         }
       }
+      // The lease: written at once, then touched while fn runs, so a holder that dies stops renewing it.
+      const touch = () => {
+        try {
+          const now = new Date();
+          writeFileSync(lease, "");
+          utimesSync(lease, now, now);
+        } catch {
+          // The folder went (taken over after a long stall): fn carries on, as it did before leases.
+        }
+      };
+      touch();
+      const beat = setInterval(touch, REPO_LOCK_BEAT_MS);
+      beat.unref?.();
       try {
         return await fn();
       } finally {
+        clearInterval(beat);
         rmSync(lockDir, { recursive: true, force: true });
       }
     });
@@ -866,9 +976,17 @@ export class Workspaces {
           }),
         );
       }
+      // BOS-1476: a review copy made as a worktree (an older runner, or BOSSMAN_TICKET_COPIES=worktree once) keeps its git admin
+      // folder inside the read-only shared repo, so the fenced checkout can't create index.lock there ("Permission denied", exit
+      // 128). A review copy is disposable: replace it with a clone, which the fence can write. Installed packages are reinstalled.
+      if (this.fenceCloneGit && this.newCopiesAreClones() && lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isFile()) {
+        await this.git(["worktree", "remove", "--force", dir], { cwd: repo }).catch(() => undefined);
+        rmSync(dir, { recursive: true, force: true });
+        await this.git(["worktree", "prune"], { cwd: repo });
+      }
       if (existsSync(path.join(dir, ".git"))) {
-        await this.git(["checkout", "--quiet", "--force", "--detach", commit], { cwd: dir, repo });
-        await this.git(["clean", "-fdq"], { cwd: dir, repo });
+        await this.gitWaitingForLocks(["checkout", "--quiet", "--force", "--detach", commit], dir, repo);
+        await this.gitWaitingForLocks(["clean", "-fdq"], dir, repo);
       } else {
         await this.git(["worktree", "prune"], { cwd: repo });
         mkdirSync(path.dirname(dir), { recursive: true });
@@ -878,6 +996,39 @@ export class Workspaces {
       await this.refreshCopy(spec.projectId, repo, dir, auth);
       return { path: dir, commit };
     });
+  }
+
+  /** How long a review copy's prep waits for a git lock that someone else holds before it gives up (BOS-1476). */
+  reviewLockWaitMs = 30_000;
+  /** A lock file this old belongs to a git that died: no git operation holds its lock for a minute. */
+  reviewStaleLockMs = 60_000;
+
+  /**
+   * git in a review copy, waiting out a lock file (BOS-1476). The repo lock only keeps the runner's own jobs apart; a
+   * reviewer's agent already running in the same copy (or the author's, before the copy exists) runs its own git, which
+   * holds index.lock for a moment. The runner's checkout then exits 128 ("Unable to create index.lock: File exists") and
+   * the review never started. So it waits and tries again until the deadline; a lock file older than a minute is a crashed
+   * git's and is removed. Any other failure is thrown at once, and the fence is the same on every try.
+   */
+  private async gitWaitingForLocks(args: string[], dir: string, repo: string) {
+    const deadline = Date.now() + this.reviewLockWaitMs;
+    let removedStale = false;
+    for (;;) {
+      try {
+        return await this.git(args, { cwd: dir, repo });
+      } catch (err) {
+        const text = `${(err as { stderr?: string }).stderr ?? ""}\n${(err as Error)?.message ?? ""}`;
+        const lock = /Unable to create '([^']+\.lock)'/.exec(text)?.[1];
+        if (!lock) throw err;
+        const gitDir = path.join(path.resolve(dir), ".git") + path.sep;
+        const mtime = path.resolve(lock).startsWith(gitDir) ? statSync(lock, { throwIfNoEntry: false })?.mtimeMs : undefined;
+        if (!removedStale && mtime !== undefined && Date.now() - mtime > this.reviewStaleLockMs) {
+          removedStale = true;
+          rmSync(lock, { force: true });
+        } else if (Date.now() >= deadline) throw err;
+        else await new Promise((r) => setTimeout(r, 250));
+      }
+    }
   }
 
   /** One install at a time per review copy: a ticket's code and security reviewers share the folder. */
@@ -927,6 +1078,24 @@ export class Workspaces {
     }
   }
 
+  /**
+   * `git add -A` into a scratch index while the author may be writing files. A file that shrinks while git reads it fails
+   * with "short read while indexing" (exit 128); that passes once the write finishes, so try again until the deadline.
+   * Any other failure is thrown at once.
+   */
+  private async addAllRetrying(dir: string, repo: string, env: Record<string, string>) {
+    const deadline = Date.now() + this.reviewLockWaitMs;
+    for (;;) {
+      try {
+        return await this.git(["add", "-A"], { cwd: dir, env, repo });
+      } catch (err) {
+        const text = `${(err as { stderr?: string }).stderr ?? ""}\n${(err as Error)?.message ?? ""}`;
+        if (!/short read while indexing|unable to index file|failed to insert into database/.test(text) || Date.now() >= deadline) throw err;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  }
+
   /** The worktree as it is now, as a commit no ref points at; its branch, index and files are untouched. */
   private async snapshot(repo: string, dir: string): Promise<string> {
     // Each index in a folder of its own: a fenced git may write its index's folder, and no other.
@@ -934,7 +1103,7 @@ export class Workspaces {
     const env = { GIT_INDEX_FILE: path.join(scratch, "index") };
     try {
       await this.git(["read-tree", "HEAD"], { cwd: dir, env, repo });
-      await this.git(["add", "-A"], { cwd: dir, env, repo });
+      await this.addAllRetrying(dir, repo, env);
       const tree = await this.git(["write-tree"], { cwd: dir, env, repo });
       const who = this.authorEnv();
       return await this.git(["commit-tree", tree, "-p", "HEAD", "-m", "Boss Man review copy"], { cwd: dir, env: who, repo });
@@ -1098,18 +1267,31 @@ export class Workspaces {
    * branch that has merged main since it started shows only its own changes. Without a baseRef, or
    * when origin can't be reached, the recorded base stands: a stale diff's better than none.
    */
-  private async reviewBase(repo: string, dir: string, head: string, recorded: string, baseRef: string | undefined, secrets: Record<string, string | undefined>): Promise<{ base: string; tip?: string }> {
+  private async reviewBase(repo: string, dir: string, head: string, recorded: string, baseRef: string | undefined, secrets: Record<string, string | undefined>): Promise<{ base: string; tip?: string; staleBase?: string }> {
     if (!baseRef) return { base: recorded };
+    // BOS-2984: a fallback is said, not hidden. On 29 Nov one fell back silently and the recorded start (hours behind
+    // the branch's real base) gave a test-only branch 120 of main's files, so 15+ tickets got a false same-files note.
+    let step = "fetching origin";
     try {
       await this.fetchOrigin(repo, gitAuthEnv(secrets), this.fetchTimeoutMs);
+      step = `reading origin/${baseRef}`;
       const tip = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
       // Where the branch split from main's current tip, however far main has moved since. Run in the
       // ticket's folder: a clone's own commits live in the clone, not the shared repo, which has only
       // tip (the clone sees it through its alternates).
-      return { base: (await this.git(["merge-base", head, tip], { cwd: dir, repo })) || recorded, tip };
-    } catch {
-      return { base: recorded };
+      step = `finding the merge-base with origin/${baseRef}`;
+      const base = await this.git(["merge-base", head, tip], { cwd: dir, repo });
+      if (base) return { base, tip };
+      return this.staleBase(recorded, `no merge-base with origin/${baseRef}`);
+    } catch (err) {
+      return this.staleBase(recorded, `${step} failed: ${firstLine(err)}`);
     }
+  }
+
+  private staleBase(recorded: string, why: string): { base: string; staleBase: string } {
+    const staleBase = why.replace(/\s+/g, " ").trim().slice(0, 300);
+    console.warn(`[runner] diff measured from the ticket's recorded start, not the default branch (BOS-2984): ${staleBase}`);
+    return { base: recorded, staleBase };
   }
 
   async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceDiff> {
@@ -1118,7 +1300,33 @@ export class Workspaces {
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
     const head = await this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
     // Fetches under the repo lock, like every other git call that touches the shared refs.
-    const { base: baseCommit, tip } = await this.withRepoLock(spec.projectId, () => this.reviewBase(repo, dir, head, recorded, baseRef, secrets));
+    const { base: baseCommit, tip, staleBase, unsynced } = await this.withRepoLock(spec.projectId, async () => {
+      // BOS-1544: a clone's commits reach the shared repo only by syncBranch, which otherwise runs at turn checkpoints, and
+      // only on the ticket's own branch name. A check job opens its work area from the shared repo, so head must be there
+      // now, not after the turn. When it isn't (the sync failed, or the copy's HEAD is on another branch or detached, as an
+      // agent's `git switch` can leave it), the reason goes back with the diff instead of a check that dies with
+      // "invalid reference".
+      let unsynced: string | undefined;
+      if (isClone(dir)) {
+        const own = branchFor(spec.ticketId);
+        let failed: string | undefined;
+        await this.syncBranch(repo, dir, spec.ticketId).catch((err: unknown) => {
+          // git's reason can be on any line of its stderr, so all of it, on one line.
+          failed = String((err as Error)?.message ?? err).replace(/\s+/g, " ").trim().slice(0, 600);
+        });
+        if ((await this.gitCode(["cat-file", "-e", `${head}^{commit}`], { cwd: repo })).code !== 0) {
+          const on = (await this.gitCode(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: dir, repo })).stdout;
+          const why =
+            on && on !== own
+              ? `the copy is on branch ${on}, not the ticket's branch ${own}, and only ${own} is brought over (to fix: git branch -f ${own} HEAD && git switch ${own})`
+              : !on
+                ? `the copy's HEAD is detached, not on the ticket's branch ${own}, and only ${own} is brought over (to fix: git branch -f ${own} HEAD && git switch ${own})`
+                : (failed ?? "the ticket's branch moved while it was being copied over; ask again");
+          unsynced = `commit ${head.slice(0, 12)} isn't in the runner's shared repo: ${why}`;
+        }
+      }
+      return { ...(await this.reviewBase(repo, dir, head, recorded, baseRef, secrets)), unsynced };
+    });
     // The tree is read from the same commit as head, before the slow steps: a commit landing
     // mid-diff must not leave head A tagged with B's tree (the check queue reuses passes by tree).
     const tree = await this.git(["rev-parse", `${head}^{tree}`], { cwd: dir, repo });
@@ -1130,9 +1338,13 @@ export class Workspaces {
     const env = { GIT_INDEX_FILE: path.join(scratch, "index") };
     try {
       await this.git(["read-tree", head], { cwd: dir, env, repo });
-      await this.git(["add", "-A"], { cwd: dir, env, repo });
+      await this.addAllRetrying(dir, repo, env);
       // No external diff program or textconv driver: the diff is git's own (BOS-332).
-      const numstat = await this.git(["diff", "--cached", "--numstat", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
+      // No rename detection either (BOS-1100): git would fold a move into one `old => new` line, and the
+      // owner-approval check matches exact paths, so a branch could move scripts/check-all.sh away (or move
+      // and edit it in one commit) and merge without the owner's sign-off. With renames off, a move is a
+      // delete of the old path plus an add of the new one, so both sides are named. Same rule as `--no-ext-diff`.
+      const numstat = await this.git(["diff", "--cached", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
       const files = numstat
         ? numstat.split("\n").map((l) => {
             const [a, r, ...p] = l.split("\t");
@@ -1141,9 +1353,32 @@ export class Workspaces {
         : [];
       const full = await this.git(["diff", "--cached", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
       const truncated = Buffer.byteLength(full) > maxBytes;
-      return { baseCommit, head, tree, commits, files, diff: truncated ? full.slice(0, maxBytes) : full, truncated };
+      const mergedInto = tip && head !== recorded ? await this.landedOn(repo, dir, head, tip) : null;
+      return { baseCommit, head, tree, commits, files, diff: truncated ? full.slice(0, maxBytes) : full, truncated, ...(unsynced ? { unsynced } : {}), ...(mergedInto ? { mergedInto } : {}), ...(staleBase ? { staleBase } : {}) };
     } finally {
       rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * BOS-1647: the commit on `tip` that brought `head` in, or null when head isn't inside tip. A merge commit's own
+   * files come with it; a fast-forward (head is on tip's first-parent line) is head itself. Never throws: a git failure
+   * reads as "not merged", which leaves the ticket to the normal merge path.
+   */
+  private async landedOn(repo: string, dir: string, head: string, tip: string): Promise<{ commit: string; files?: string[] } | null> {
+    try {
+      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], { cwd: dir, repo })).code !== 0) return null;
+      if (head === tip) return { commit: head };
+      const line = (await this.git(["rev-list", "--first-parent", "--ancestry-path", `${head}..${tip}`], { cwd: dir, repo })).split("\n").filter(Boolean);
+      const first = line[line.length - 1];
+      if (!first) return { commit: head };
+      const parents = (await this.git(["rev-list", "--parents", "-n", "1", first], { cwd: dir, repo })).split(" ").slice(1);
+      // The first commit of the target's own line that holds head: a merge of the branch when head isn't its first parent.
+      if (parents[0] === head || parents.length < 2) return { commit: head };
+      const names = await this.git(["diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", parents[0]!, first], { cwd: dir, repo });
+      return { commit: first, files: names ? names.split("\n") : [] };
+    } catch {
+      return null;
     }
   }
 
@@ -1172,10 +1407,18 @@ export class Workspaces {
   async checkpoint(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, label: string, by?: string): Promise<{ turn: number; commit: string; files: number } | null> {
     const dir = this.ticketDir(spec.ticketId);
     if (!existsSync(path.join(dir, ".git"))) return null;
-    const made = await this.recordCheckpoint(spec, dir, label, by);
     // Before and after every turn, recorded or not (a commit can leave the files unchanged), so the
-    // shared repo is never more than a turn behind a clone's branch.
-    if (isClone(dir)) await this.withRepoLock(spec.projectId, () => this.syncBranch(this.repoDir(spec.projectId), dir, spec.ticketId));
+    // shared repo is never more than a turn behind a clone's branch. BOS-1544: even when recording fails (a file git
+    // can't read, a lock), the branch is still synced, so one bad checkpoint can't leave the branch behind for good.
+    const sync = () => (isClone(dir) ? this.withRepoLock(spec.projectId, () => this.syncBranch(this.repoDir(spec.projectId), dir, spec.ticketId)) : Promise.resolve());
+    let made: Awaited<ReturnType<typeof this.recordCheckpoint>>;
+    try {
+      made = await this.recordCheckpoint(spec, dir, label, by);
+    } catch (err) {
+      await sync().catch(() => undefined);
+      throw err;
+    }
+    await sync();
     return made;
   }
 
@@ -1185,7 +1428,7 @@ export class Workspaces {
     const env = { GIT_INDEX_FILE: path.join(scratch, "index") };
     try {
       await this.git(["read-tree", "HEAD"], { cwd: dir, env, repo });
-      await this.git(["add", "-A"], { cwd: dir, env, repo });
+      await this.addAllRetrying(dir, repo, env);
       const tree = await this.git(["write-tree"], { cwd: dir, env, repo });
       const list = await this.checkpoints(spec.projectId, spec.ticketId);
       const last = list[list.length - 1];
@@ -1320,7 +1563,7 @@ export class Workspaces {
     spec: { projectId: string; jobId: string; commit: string },
     command: string,
     timeoutMs: number,
-    hooks: { onOutput?: (tail: string) => void; onStart?: (cancel: () => void) => void; scanList?: string } = {},
+    hooks: { onOutput?: (tail: string) => void; onStart?: (cancel: () => void) => void; scanList?: string; limitsEnv?: Record<string, string> } = {},
   ): Promise<VerifyResult> {
     if (!/^[0-9a-f-]{36}$/i.test(spec.jobId)) throw new Error("the job id isn't a UUID");
     const repo = this.repoDir(spec.projectId);
@@ -1332,10 +1575,18 @@ export class Workspaces {
       await this.withRepoLock(spec.projectId, async () => {
         await this.git(["worktree", "prune"], { cwd: repo });
         mkdirSync(path.dirname(dir), { recursive: true });
+        // BOS-1544: git's own "invalid reference" reads like a bad commit id; this says where it's missing and why.
+        if ((await this.gitCode(["cat-file", "-e", `${spec.commit}^{commit}`], { cwd: repo })).code !== 0) {
+          throw new Error(`commit ${spec.commit.slice(0, 12)} isn't in this runner's shared repo, so there is nothing to check out. The code isn't at fault: the ticket's copy wasn't synced there (the runner's log says why: "Couldn't bring ticket ... over"), or on a check worker the bundle didn't carry it.`);
+        }
         await this.git(["worktree", "add", "--quiet", "--detach", dir, spec.commit], { cwd: repo });
       });
       try {
-        return await this.runCheck(dir, command, timeoutMs, VERIFY_QUEUE_MAX_MS, { onOutput: hooks.onOutput, onStart: hooks.onStart, fence: this.jobFenceFor(repo, dir, home) }, null, { projectId: spec.projectId, list: hooks.scanList });
+        // BOS-1435: the machine's per-check caps (BOSSMAN_CHECK_THREADS / _MEMORY_MB), already bounded by checkLimitsEnv. The
+        // job's environment is a whitelist built from the fence env, so they go there.
+        const fence = this.jobFenceFor(repo, dir, home);
+        Object.assign(fence.env, hooks.limitsEnv ?? {});
+        return await this.runCheck(dir, command, timeoutMs, VERIFY_QUEUE_MAX_MS, { onOutput: hooks.onOutput, onStart: hooks.onStart, fence }, null, { projectId: spec.projectId, list: hooks.scanList });
       } finally {
         await this.withRepoLock(spec.projectId, async () => {
           await this.git(["worktree", "remove", "--force", dir], { cwd: repo }).catch(() => undefined);
@@ -1349,6 +1600,155 @@ export class Workspaces {
       rmSync(this.jobTmpDir(spec.jobId), { recursive: true, force: true });
       this.activeJobs.delete(spec.jobId);
     }
+  }
+
+  /**
+   * DR-060 part 2 (BOS-1436): the company runner packs a check job's commit for a check worker, which has no GitHub login.
+   * The bundle carries the job's commit (under refs/bossman/bundle/<jobId>) and the runner's own origin/<main>, which
+   * check-quick diffs against and the secrets scan reads. `haves` are commits the worker says it holds: those it really
+   * has here become the `--not` base, so after the first (full) bundle the next ones are thin. When the worker already
+   * has both tips git refuses an empty bundle, and the answer is `empty` with nothing uploaded. The temporary ref and
+   * the file go in every case; `upload` streams the file to the server before this returns.
+   */
+  async makeCheckBundle(
+    spec: { projectId: string; jobId: string; commit: string; haves: string[]; full: boolean },
+    upload: (file: string, meta: { bytes: number; sha256: string }) => Promise<void>,
+  ): Promise<CheckBundleMade> {
+    if (!UUID_RE.test(spec.jobId)) throw new Error("the job id isn't a UUID");
+    if (!SHA_RE.test(spec.commit)) throw new Error("the job's commit isn't a commit id");
+    const repo = this.repoDir(spec.projectId);
+    if (!existsSync(path.join(repo, "HEAD"))) throw new Error("this runner has no copy of the project's repo");
+    await this.git(["rev-parse", "--verify", "--quiet", `${spec.commit}^{commit}`], { cwd: repo }).catch(() => {
+      throw new Error(`commit ${spec.commit.slice(0, 12)} isn't in the runner's repo`);
+    });
+    const { mainRef, mainCommit } = await this.originMain(repo);
+    const haves: string[] = [];
+    if (!spec.full) {
+      for (const h of [...new Set(spec.haves)].slice(0, CHECK_BUNDLE_MAX_HAVES)) {
+        if (!SHA_RE.test(h)) continue;
+        if ((await this.gitCode(["cat-file", "-e", `${h}^{commit}`], { cwd: repo })).code === 0) haves.push(h);
+      }
+    }
+    const ref = `refs/bossman/bundle/${spec.jobId}`;
+    const dir = this.scratch("bundle");
+    const file = path.join(dir, `${spec.jobId}.bundle`);
+    try {
+      await this.git(["update-ref", ref, spec.commit], { cwd: repo });
+      const r = await this.gitCode(["bundle", "create", "--quiet", file, ref, mainRef, ...(haves.length ? ["--not", ...haves] : [])], { cwd: repo });
+      if (r.code !== 0) {
+        // The worker already has every object: nothing to send. It checks for both tips itself before it runs.
+        if (haves.length && /empty bundle/i.test(r.stderr)) return { bytes: 0, sha256: "", mainRef, mainCommit, empty: true };
+        throw new Error(`git bundle create failed (exit ${r.code}): ${r.stderr.split("\n").filter(Boolean).pop() ?? ""}`);
+      }
+      const meta = await fileDigest(file);
+      await upload(file, meta);
+      return { ...meta, mainRef, mainCommit, empty: false };
+    } finally {
+      await this.gitCode(["update-ref", "-d", ref], { cwd: repo }).catch(() => undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  /** The shared repo's origin/<default branch>: where origin/HEAD points, else main, else master. */
+  private async originMain(repo: string): Promise<{ mainRef: string; mainCommit: string }> {
+    const head = (await this.gitCode(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], { cwd: repo })).stdout;
+    for (const ref of [head, "refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+      if (!ref || !/^refs\/remotes\/origin\/[A-Za-z0-9._/-]+$/.test(ref) || ref === "refs/remotes/origin/HEAD") continue;
+      const c = await this.gitCode(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd: repo });
+      if (c.code === 0 && c.stdout) return { mainRef: ref, mainCommit: c.stdout };
+    }
+    throw new Error("the runner's repo has no origin/main (or origin/master) to send with the job");
+  }
+
+  /** A fresh folder for a downloaded bundle (BOS-1436); the caller removes it. */
+  checkBundleScratch = () => this.scratch("bundle-in");
+
+  /**
+   * DR-060 part 2 (BOS-1436), on a check worker: takes a job's bundle into the project's bare repo (one per project,
+   * made on the first job), so runCommitCheck then finds the commit as on the company runner. The bundle must hold
+   * exactly the job's commit and the main the runner named; objects are fsck'd on the way in. `file` null means the
+   * runner sent nothing because this repo already has both tips. `missing` says a thin bundle's base isn't here, so
+   * the caller can ask for a full one.
+   */
+  async takeCheckBundle(
+    spec: { projectId: string; jobId: string; commit: string; mainRef: string; mainCommit: string },
+    file: string | null,
+  ): Promise<{ ok: true } | { ok: false; missing: boolean; reason: string }> {
+    if (!UUID_RE.test(spec.jobId) || !UUID_RE.test(spec.projectId)) return { ok: false, missing: false, reason: "the job or project id isn't a UUID" };
+    if (!SHA_RE.test(spec.commit) || !SHA_RE.test(spec.mainCommit)) return { ok: false, missing: false, reason: "the job's commit isn't a commit id" };
+    if (!/^refs\/remotes\/origin\/[A-Za-z0-9._/-]+$/.test(spec.mainRef) || spec.mainRef.includes("..")) return { ok: false, missing: false, reason: "the main ref isn't an origin branch" };
+    const repo = this.repoDir(spec.projectId);
+    const jobRef = `refs/bossman/jobs/${spec.jobId}`;
+    return this.withRepoLock(spec.projectId, async () => {
+      if (!existsSync(path.join(repo, "HEAD"))) {
+        mkdirSync(path.dirname(repo), { recursive: true });
+        await this.git(["init", "--bare", "--quiet", repo]);
+      }
+      if (file) {
+        // No --quiet: git 2.39 then drops the "lacks these prerequisite commits" line this reads.
+        const verify = await this.gitCode(["bundle", "verify", file], { cwd: repo });
+        if (verify.code !== 0) {
+          const missing = /lacks these prerequisite/i.test(verify.stderr);
+          return { ok: false, missing, reason: missing ? "the bundle needs commits this worker doesn't have" : `the bundle didn't verify: ${lastLine(verify.stderr)}` };
+        }
+        const heads = new Map(
+          (await this.git(["bundle", "list-heads", file], { cwd: repo }))
+            .split("\n")
+            .map((l) => l.trim().split(/\s+/))
+            .filter((p) => p.length === 2)
+            .map(([sha, name]) => [name, sha] as const),
+        );
+        // git leaves a tip out of a thin bundle when it is one of the `--not` commits (main unchanged since the last job,
+        // or the same commit checked again), so a head may be absent; one that is there must be the one named.
+        const tips = [
+          { name: `refs/bossman/bundle/${spec.jobId}`, to: jobRef, commit: spec.commit },
+          { name: spec.mainRef, to: spec.mainRef, commit: spec.mainCommit },
+        ];
+        if (tips.some((t) => heads.has(t.name) && heads.get(t.name) !== t.commit) || !tips.some((t) => heads.has(t.name))) {
+          return { ok: false, missing: false, reason: "the bundle doesn't hold the job's commit and main" };
+        }
+        const specs = tips.filter((t) => heads.has(t.name)).map((t) => `+${t.name}:${t.to}`);
+        const fetched = await this.gitCode(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", file, ...specs], { cwd: repo });
+        if (fetched.code !== 0) return { ok: false, missing: /prerequisite|missing/i.test(fetched.stderr), reason: `fetching the bundle failed: ${lastLine(fetched.stderr)}` };
+      }
+      // Tips not in the bundle (or no bundle at all: the worker had both) must already be here.
+      for (const c of [spec.commit, spec.mainCommit]) {
+        if ((await this.gitCode(["cat-file", "-e", `${c}^{commit}`], { cwd: repo })).code !== 0) return { ok: false, missing: true, reason: "the runner sent no bundle, but this worker lacks the commit" };
+      }
+      await this.git(["update-ref", jobRef, spec.commit], { cwd: repo });
+      await this.git(["update-ref", spec.mainRef, spec.mainCommit], { cwd: repo });
+      if ((await this.git(["rev-parse", "--verify", "--quiet", `${jobRef}^{commit}`], { cwd: repo })) !== spec.commit) return { ok: false, missing: false, reason: "the job's commit didn't arrive" };
+      // check-quick and the secrets scan look for origin/main or origin/HEAD.
+      await this.git(["symbolic-ref", "refs/remotes/origin/HEAD", spec.mainRef], { cwd: repo });
+      await this.pruneJobRefs(repo, spec.jobId);
+      return { ok: true };
+    });
+  }
+
+  /** Keeps the newest CHECK_BUNDLE_KEEP_JOBS job refs (and the current job's), so the repo's haves stay recent and it doesn't grow forever. */
+  private async pruneJobRefs(repo: string, keep: string) {
+    const refs = (await this.git(["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/bossman/jobs/"], { cwd: repo })).split("\n").filter(Boolean);
+    const old = refs.filter((r) => !r.endsWith(`/${keep}`)).slice(CHECK_BUNDLE_KEEP_JOBS - 1);
+    for (const r of old) await this.gitCode(["update-ref", "-d", r], { cwd: repo });
+    if (old.length) await this.gitCode(["gc", "--auto", "--quiet"], { cwd: repo });
+  }
+
+  /**
+   * What a check worker tells the server it holds, per project (BOS-1436): the tips of its recent job refs and its
+   * origin branches, newest first, at most CHECK_BUNDLE_MAX_HAVES. The runner uses them as the next bundle's base.
+   */
+  async checkBundleHaves(): Promise<Array<{ projectId: string; haves: string[] }>> {
+    const root = this.reposRoot();
+    if (!existsSync(root)) return [];
+    const out: Array<{ projectId: string; haves: string[] }> = [];
+    for (const name of readdirSync(root)) {
+      const projectId = name.replace(/\.git$/, "");
+      if (!name.endsWith(".git") || !UUID_RE.test(projectId) || !existsSync(path.join(root, name, "HEAD"))) continue;
+      const list = await this.gitCode(["for-each-ref", "--sort=-committerdate", "--format=%(objectname)", "refs/remotes/origin/", "refs/bossman/jobs/"], { cwd: this.repoDir(projectId) });
+      const haves = [...new Set(list.stdout.split("\n").filter((s) => SHA_RE.test(s)))].slice(0, CHECK_BUNDLE_MAX_HAVES);
+      if (haves.length) out.push({ projectId, haves });
+    }
+    return out;
   }
 
   /** Job ids whose folders belong to a check running in this process: the start-up sweep leaves them alone. */
@@ -1494,6 +1894,7 @@ export class Workspaces {
       // The queue limit is a no-progress limit (BOS-370): it restarts whenever the printed place changes.
       let queued = false;
       let slotTaken = false;
+      let slotTakenAt = started;
       let lastPlace = "";
       // BOS-1228: a queued job also keeps the start and the end of the whole log (middle cut once it is too big), for check_log.
       let logHead = "";
@@ -1509,13 +1910,22 @@ export class Workspaces {
           logRest = logRest.slice(-room);
         }
       };
+      const stageTracker = createStageTracker(started);
       const onData = (chunk: string) => {
-        if (job) keepLog(chunk);
+        if (job) {
+          keepLog(chunk);
+          stageTracker.feed(chunk, Date.now());
+        }
         tail = (tail + chunk).slice(-8192);
         job?.onOutput?.(tail);
         if (!slotTaken && tail.includes(CHECK_STARTED_MARKER)) {
           slotTaken = true;
+          slotTakenAt = Date.now();
           arm(timeoutMs);
+        } else if (job && (slotTaken || !queued) && finishesStep(chunk)) {
+          // BOS-2877: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
+          const left = stepLimitMs({ now: Date.now(), slotTakenAt, limitMs: timeoutMs });
+          arm(Math.max(left, 1));
         } else if (!slotTaken && tail.includes(CHECK_QUEUED_MARKER)) {
           const place = [...chunk.matchAll(/waiting for a free check slot \(place (\d+) of/g)].pop()?.[1] ?? "";
           if (!queued || (place && place !== lastPlace)) arm(queueMaxMs);
@@ -1539,7 +1949,7 @@ export class Workspaces {
         if (tmp) rmSync(tmp, { recursive: true, force: true });
         // Only a log that is going to be kept is cut and redacted (a pass is not stored); a stop by the server adds its own line after.
         const fullLog = job && !(exitCode === 0 && !timedOut) ? prepareFullLog(logHead + (logCut ? `\n[... ${logCut} characters cut from the middle of the log ...]\n` : "") + logRest).log : undefined;
-        resolve({ ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}) });
+        resolve({ ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(job ? { stages: stageTracker.result().stages, ranFull: stageTracker.result().full } : {}) });
       };
       let timer: NodeJS.Timeout;
       const arm = (ms: number) => {
@@ -1605,9 +2015,10 @@ export class Workspaces {
    * worktree can't be touched. If the target moved meanwhile, the push is rejected and the
    * merge is tried once more.
    */
-  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined> = {}, checks: { commands: string[]; timeoutMs?: number } | null = null, phase: { phase: "prepare" } | { phase: "finish"; commit: string; tree: string } | null = null): Promise<MergeResult> {
-    if (phase) return this.mergePhase(spec, target, message, secrets, phase);
-    if (checks?.commands.length) return this.mergeChecked(spec, target, message, secrets, checks.commands, checks.timeoutMs ?? VERIFY_TIMEOUT_MS);
+  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined> = {}, checks: { commands: string[]; timeoutMs?: number } | null = null, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
+    if (phase?.phase === "publish" || phase?.phase === "unpublish") return this.ciPublish(spec, secrets, phase, scanList);
+    if (phase) return this.mergePhase(spec, target, message, secrets, phase, pin);
+    if (checks?.commands.length) return this.mergeChecked(spec, target, message, secrets, checks.commands, checks.timeoutMs ?? VERIFY_TIMEOUT_MS, expectTree, pin);
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
@@ -1621,7 +2032,11 @@ export class Workspaces {
       for (let attempt = 0; attempt < 2; attempt++) {
         const tried = await this.tryMerge(repo, branch, target, auth);
         if (tried.status !== "clean") return tried;
+        const moved = pinMoved(tried.branchSha, pin);
+        if (moved) return moved;
         const { tree, targetSha, branchSha } = tried;
+        // The git host's CI passed this tree (BOS-1070): anything else would land untested by it.
+        if (expectTree && tree !== expectTree) return { status: "main_moved" };
         // Drizzle silently skips a migration whose "when" isn't later than the newest applied one (BOS-360): read both journals, nothing is checked out.
         const gitIn = (args: string[]) => this.gitCode(args, { cwd: repo });
         const problems = journalProblems(await journalAt(gitIn, targetSha), await journalAt(gitIn, tree), Date.now(), target);
@@ -1641,8 +2056,10 @@ export class Workspaces {
    * ref so the queued check can open exactly that commit; nothing is pushed. "finish" pushes the checked commit only if the merge
    * of the branch and the target's current tip still has the checked tree; otherwise main_moved, and the server prepares again.
    */
-  private async mergePhase(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined>, phase: { phase: "prepare" } | { phase: "finish"; commit: string; tree: string }): Promise<MergeResult> {
+  private async mergePhase(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined>, phase: MergeStep, pin?: string): Promise<MergeResult> {
     const auth = gitAuthEnv(secrets);
+    // Merge train (BOS-1366): prepare stacks on a given base; finish refuses unless main's tip is exactly the expected base.
+    const base = phase.phase === "prepare" ? phase.base : phase.expectBase;
     const repo = this.repoDir(spec.projectId);
     const branch = `refs/heads/${branchFor(spec.ticketId)}`;
     const keep = `refs/bossman/merge/${spec.ticketId}`;
@@ -1654,18 +2071,51 @@ export class Workspaces {
         // Both phases sync, like mergeChecked: finish then sees a commit made since prepare as a changed tree (main_moved).
         if (isClone(ticketDir)) await this.syncBranch(repo, ticketDir, spec.ticketId);
       }
-      const tried = await this.tryMerge(repo, branch, target, auth);
+      // finish with expectBase: tryMerge's own fetch tells whether main is still at that base; anything else is main_moved
+      // and nothing is pushed. With the tip equal to the base, the checked commit's parents match, so it is pushed itself.
+      const tried = await this.tryMerge(repo, branch, target, auth, base ? { base, exact: phase.phase === "finish" } : undefined);
       if (tried.status !== "clean") return tried;
+      // BOS-1413: both phases refuse a branch that is not at the head the reviews covered, before anything is kept or pushed.
+      const moved = pinMoved(tried.branchSha, pin);
+      if (moved) return moved;
       const gitIn = (args: string[]) => this.gitCode(args, { cwd: repo });
       const problems = journalProblems(await journalAt(gitIn, tried.targetSha), await journalAt(gitIn, tried.tree), Date.now(), target);
       if (problems.length) return { status: "migration_journal" as const, problems };
       if (phase.phase === "prepare") {
+        // BOS-1820: the gate asks, for a merge whose check still waits, whether a pass of the earlier merge could be carried onto
+        // this one by finish's rule. Read-only. A diff that fails counts as "can't carry" (the gate rebuilds, the safe side).
+        const from = phase.carryFrom;
+        const carry = from && from.tree !== tried.tree
+          ? await this.carryAcross(repo, from, tried).then(
+              (c) => (c.ok ? { ok: true as const } : { ok: false as const, why: c.why, ...(c.files ? { files: c.files.slice(0, 30) } : {}) }),
+              (err: Error) => ({ ok: false as const, why: `the carry check failed: ${err.message.slice(0, 200)}` }),
+            )
+          : undefined;
         const commit = await this.git(["commit-tree", tried.tree, "-p", tried.targetSha, "-p", tried.branchSha, "-m", message], { cwd: repo, env: this.authorEnv() });
-        await this.git(["update-ref", keep, commit], { cwd: repo });
-        return { status: "prepared", commit, tree: tried.tree, targetSha: tried.targetSha, ...(tried.renamed ? { renamed: tried.renamed } : {}) };
+        // With carryFrom the gate moves to the new merge only when the carry is refused; otherwise the earlier merge stays the
+        // one queued and published for CI, so the keep ref (which "publish" insists on) stays on it.
+        if (!from || carry?.ok === false) await this.git(["update-ref", keep, commit], { cwd: repo });
+        return { status: "prepared", commit, tree: tried.tree, targetSha: tried.targetSha, branchSha: tried.branchSha, ...(tried.renamed ? { renamed: tried.renamed } : {}), ...(carry ? { carry } : {}) };
       }
-      // The target moved to something whose merge differs from what was checked: check again.
-      if (tried.tree !== phase.tree) return { status: "main_moved" };
+      // The target moved to something whose merge differs from what was checked: check again, unless the passed merge may be
+      // carried across the move (BOS-1762).
+      if (tried.tree !== phase.tree) {
+        if (!phase.carry) return { status: "main_moved" };
+        const carry = await this.carryAcross(repo, phase, tried);
+        if (!carry.ok) return { status: "main_moved", notCarried: { why: carry.why, ...(carry.files ? { files: carry.files.slice(0, 30) } : {}) } };
+        const toPush = await this.git(["commit-tree", tried.tree, "-p", tried.targetSha, "-p", tried.branchSha, "-m", message], { cwd: repo, env: this.authorEnv() });
+        const pushed = await this.pushOrigin(repo, toPush, target, auth);
+        if (pushed.code !== 0) {
+          // A push by URL doesn't move origin's tracking ref, so fetch to tell a race from a push refused for good.
+          await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
+          const again = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${target}^{commit}`], { cwd: repo });
+          if (again === tried.targetSha) throw new Error(`Couldn't push the merge to ${target}: ${pushed.stderr.slice(0, 500)}`);
+          // Lost a race with another landing: the same tested merge may be tried on the newer tip without preparing again.
+          return { status: "main_moved", carryEligible: true };
+        }
+        await this.git(["update-ref", "-d", keep], { cwd: repo }).catch(() => undefined);
+        return { status: "merged", commit: toPush, checked: { sha: phase.commit, tree: phase.tree, ms: 0 }, carried: carry.carried };
+      }
       // Same tree. The checked commit itself if its parents are still current; otherwise a new commit with the same tree.
       const parents = (await this.git(["rev-list", "--parents", "-n", "1", phase.commit], { cwd: repo })).split(" ").slice(1);
       const same = parents[0] === tried.targetSha && parents[1] === tried.branchSha;
@@ -1683,6 +2133,103 @@ export class Workspaces {
   }
 
   /**
+   * BOS-1762: whether the passed merge `phase.commit` (built on the tested base, its first parent) may land as the new merge
+   * `tried` on main's newer tip without being tested again. The branch must be the one tested, nothing renumbered, main only
+   * moved forward, and merge-carry.ts's rule must hold for the three file lists. Read-only.
+   */
+  private async carryAcross(repo: string, phase: { commit: string; tree: string }, tried: { tree: string; targetSha: string; branchSha: string; renamed?: unknown[] }): Promise<{ ok: true; carried: MergeCarried } | { ok: false; why: string; files?: string[] }> {
+    const [testedBase, testedBranch] = (await this.git(["rev-list", "--parents", "-n", "1", phase.commit], { cwd: repo })).split(" ").slice(1);
+    if (!testedBase || testedBranch !== tried.branchSha) return { ok: false, why: "the branch is not the one that was tested" };
+    if (tried.renamed?.length) return { ok: false, why: "the merge renumbers a migration" };
+    const forward = await this.gitCode(["merge-base", "--is-ancestor", testedBase, tried.targetSha], { cwd: repo });
+    if (forward.code !== 0) return { ok: false, why: "main did not move forward from the tested base" };
+    // A diff git couldn't make must never read as "no files": that would carry anything.
+    const names = async (a: string, b: string) => {
+      const r = await this.gitCode(["diff", "--no-renames", "--name-only", "-z", a, b], { cwd: repo });
+      if (r.code !== 0) throw new Error(`git diff failed (exit ${r.code}): ${r.stderr.slice(0, 300)}`);
+      return nameList(r.stdout);
+    };
+    const mine = await names(testedBase, phase.commit);
+    const theirs = await names(testedBase, tried.targetSha);
+    const drift = await names(phase.tree, tried.tree);
+    const v = carryVerdict({ mine, theirs, drift });
+    if (!v.ok) return v;
+    const commits = Number(await this.git(["rev-list", "--count", `${testedBase}..${tried.targetSha}`], { cwd: repo }));
+    return { ok: true, carried: { from: testedBase, to: tried.targetSha, commits, files: theirs.length } };
+  }
+
+  /**
+   * The merge gate's CI publish (BOS-1070). "publish" force-pushes a commit "prepare" built (kept under refs/bossman/merge/<id>)
+   * to origin's bossman-ci/<id>, so the git host's CI runs on exactly what would land; a commit with no .github/workflows has
+   * no CI to run, so nothing is pushed and the server is told. "unpublish" deletes that branch once the merge is done.
+   * Neither records a refs/remotes/origin ref (unlike pushOrigin): the branch is the host's, not a ticket's.
+   */
+  private async ciPublish(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, secrets: Record<string, string | undefined>, phase: { phase: "publish"; commit: string; mainWorkflows?: boolean } | { phase: "unpublish" }, scanList?: string): Promise<MergeResult> {
+    const auth = gitAuthEnv(ciPushSecrets(secrets));
+    const repo = this.repoDir(spec.projectId);
+    const branch = ciBranchFor(spec.ticketId);
+    return this.withRepoLock(spec.projectId, async (): Promise<MergeResult> => {
+      const url = await this.remoteUrl(repo);
+      if (phase.phase === "unpublish") {
+        const r = await this.gitCode(["push", "--quiet", url, `:refs/heads/${branch}`], { cwd: repo, env: auth });
+        // Never published, or already deleted: nothing to do.
+        if (r.code !== 0 && !/remote ref does not exist|unable to delete/i.test(r.stderr)) throw new Error(`Couldn't delete ${branch} on origin: ${r.stderr.slice(0, 500)}`);
+        // A fetch since publishing copied it into the agents' view; it goes from there too.
+        await this.git(["update-ref", "-d", `refs/remotes/origin/${branch}`], { cwd: repo }).catch(() => undefined);
+        return { status: "unpublished", branch };
+      }
+      // Only the commit this ticket's prepare built: never an arbitrary sha from the request.
+      const kept = await this.git(["rev-parse", "--verify", "--quiet", `refs/bossman/merge/${spec.ticketId}^{commit}`], { cwd: repo }).catch(() => "");
+      if (kept !== phase.commit) throw new Error(`The commit to publish (${phase.commit.slice(0, 12)}) isn't the one this ticket's merge prepared; prepare it again.`);
+      // BOS-2300: the early (before-review) run of a branch that edits workflows. GitHub runs the workflow files of the pushed
+      // commit with its token, so the files pushed are main's (the merge commit's first parent), never the branch's. The code
+      // is the branch's; the workflow edit itself is first run by the gate after the reviews.
+      let commit = phase.commit;
+      if (phase.mainWorkflows) commit = await this.withMainWorkflows(repo, phase.commit);
+      const workflows = await this.gitCode(["ls-tree", "--name-only", commit, ".github/workflows/"], { cwd: repo });
+      const hasWorkflows = workflows.code === 0 && /\.ya?ml$/m.test(workflows.stdout);
+      if (!hasWorkflows) return { status: "published", branch, commit, hasWorkflows: false };
+      // BOS-1664: the push makes the commit public (and readable by sha after the branch is deleted), so the secrets scan
+      // (BOS-979, the runner's own installed copy) must pass on exactly this commit first. A runner without it skips the scan.
+      const scanDir = path.join(this.scratch("ci-scan"), "tree");
+      try {
+        await this.git(["worktree", "add", "--quiet", "--detach", scanDir, commit], { cwd: repo });
+        const blocked = await this.scanBeforeCheck(scanDir, spec.projectId, scanList);
+        if (blocked) throw new Error(`Not pushed to GitHub: the secrets scan found something in the branch.\n${blocked.slice(0, 800)}`);
+      } finally {
+        await this.git(["worktree", "remove", "--force", scanDir], { cwd: repo }).catch(() => undefined);
+        rmSync(path.dirname(scanDir), { recursive: true, force: true });
+        await this.git(["worktree", "prune"], { cwd: repo }).catch(() => undefined);
+      }
+      const r = await this.gitCode(["push", "--quiet", "--force", url, `${commit}:refs/heads/${branch}`], { cwd: repo, env: auth });
+      if (r.code !== 0) throw new Error(`Couldn't push the merge commit to ${branch} for the git host's CI: ${r.stderr.slice(0, 500)}`);
+      return { status: "published", branch, commit, hasWorkflows: true };
+    });
+  }
+
+  /**
+   * BOS-2300: `commit` (a merge commit "prepare" built, first parent main's tip) with `.github/workflows` taken from its first
+   * parent, as a new commit on the same parents. Built in a temporary index, so no ref, worktree or the kept merge changes.
+   * Main with no workflows folder gives a tree with none. Callers hold the repo lock.
+   */
+  private async withMainWorkflows(repo: string, commit: string): Promise<string> {
+    const scratch = this.scratch("ci-main-workflows");
+    // The repo is bare: read-tree --prefix wants a work tree, so an empty one is named (nothing is checked out into it).
+    const env = { GIT_INDEX_FILE: path.join(scratch, "index"), GIT_WORK_TREE: scratch };
+    try {
+      await this.git(["read-tree", commit], { cwd: repo, env });
+      await this.git(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", ".github/workflows"], { cwd: repo, env });
+      const mainHas = await this.gitCode(["rev-parse", "--verify", "--quiet", `${commit}^1:.github/workflows`], { cwd: repo });
+      if (mainHas.code === 0) await this.git(["read-tree", "--prefix=.github/workflows/", `${commit}^1:.github/workflows`], { cwd: repo, env });
+      const tree = await this.git(["write-tree"], { cwd: repo, env });
+      const parents = (await this.git(["rev-list", "--parents", "-n", "1", commit], { cwd: repo })).split(" ").slice(1);
+      return await this.git(["commit-tree", tree, ...parents.flatMap((p) => ["-p", p]), "-m", "GitHub CI before review (workflows from main)"], { cwd: repo, env: this.authorEnv() });
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  /**
    * Merges like merge(), but checks the merge commit itself before pushing it (BOS-313, F6).
    * Two branches that each pass alone can break the target together, so the check runs on a
    * temporary detached worktree of the commit that will be pushed, and exactly that commit is
@@ -1690,7 +2237,7 @@ export class Workspaces {
    * moved meanwhile, the merge is built again: an unchanged merged tree keeps the earlier check,
    * a changed one is checked again (three checks at most, then main_moved so the caller retries).
    */
-  private async mergeChecked(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined>, commands: string[], timeoutMs: number): Promise<MergeResult> {
+  private async mergeChecked(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined>, commands: string[], timeoutMs: number, expectTree?: string, pin?: string): Promise<MergeResult> {
     const auth = gitAuthEnv(secrets);
     const repo = this.repoDir(spec.projectId);
     const branch = `refs/heads/${branchFor(spec.ticketId)}`;
@@ -1715,11 +2262,15 @@ export class Workspaces {
         }
         const tried = await this.tryMerge(repo, branch, target, auth);
         if (tried.status !== "clean") return tried;
+        const moved = pinMoved(tried.branchSha, pin);
+        if (moved) return moved;
         // Same journal rule as the plain merge (BOS-360): a refused branch builds and pushes nothing.
         const gitIn = (args: string[]) => this.gitCode(args, { cwd: repo });
         const problems = journalProblems(await journalAt(gitIn, tried.targetSha), await journalAt(gitIn, tried.tree), Date.now(), target);
         if (problems.length) return { status: "migration_journal" as const, problems };
         if (refused && refused.targetSha === tried.targetSha) throw new Error(`Couldn't push the merge to ${target}: ${refused.stderr.slice(0, 500)}`);
+        // Only the tree the git host's CI passed may land (BOS-1070); a different one goes back to be published again.
+        if (expectTree && tried.tree !== expectTree) return { status: "main_moved" as const };
         const commit = await this.git(["commit-tree", tried.tree, "-p", tried.targetSha, "-p", tried.branchSha, "-m", message], { cwd: repo, env: this.authorEnv() });
         if (!checked || tried.tree !== checked.tree) {
           dir = path.join(base, `${round}-${Date.now().toString(36)}`);
@@ -1771,20 +2322,36 @@ export class Workspaces {
     });
   }
 
-  /** Fetches, then tries the ticket's branch on top of origin's target with merge-tree. */
-  private async tryMerge(repo: string, branch: string, target: string, auth: Record<string, string>) {
+  /**
+   * Fetches, then tries the ticket's branch on top of origin's target with merge-tree. `on` (merge train, BOS-1366): try it on
+   * `on.base` instead, a commit that must be the target's tip or built on it (a train member ahead's prepared merge); with
+   * `on.exact` the target's tip must be that very commit. Otherwise main_moved: the train restacks on the real main.
+   */
+  private async tryMerge(repo: string, branch: string, target: string, auth: Record<string, string>, on?: { base: string; exact: boolean }) {
     await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
-    const targetSha = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${target}^{commit}`], { cwd: repo });
+    const tip = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${target}^{commit}`], { cwd: repo });
+    let targetSha = tip;
+    if (on && on.base !== tip) {
+      if (on.exact) return { status: "main_moved" as const };
+      // The base must be here (a member ahead re-prepared and its old commit may be gone) and descend from main's tip.
+      const known = await this.gitCode(["rev-parse", "--verify", "--quiet", `${on.base}^{commit}`], { cwd: repo });
+      if (known.code !== 0) return { status: "main_moved" as const };
+      const onMain = await this.gitCode(["merge-base", "--is-ancestor", tip, on.base], { cwd: repo });
+      if (onMain.code !== 0) return { status: "main_moved" as const };
+      targetSha = on.base;
+    }
     const branchSha = await this.git(["rev-parse", "--verify", `${branch}^{commit}`], { cwd: repo });
     const ancestor = await this.gitCode(["merge-base", "--is-ancestor", branchSha, targetSha], { cwd: repo });
     if (ancestor.code === 0) return { status: "already_merged" as const, commit: targetSha };
     const tried = await this.gitCode(["merge-tree", "--write-tree", "--name-only", "--messages", targetSha, branchSha], { cwd: repo });
     // When the only trouble is migration bookkeeping, the gate renumbers the branch's migration itself (BOS-690, DR-037).
     // Anything it can't do safely comes back "refused" and the merge result is what it was before.
+    let refusedWhy: string | undefined;
     const rebuild = async () => {
       const mb = await this.gitCode(["merge-base", targetSha, branchSha], { cwd: repo });
       if (mb.code !== 0 || !mb.stdout) return null;
       const r = await rebaseMigrations((args, env) => this.gitCode(args, { cwd: repo, env }), { base: mb.stdout, branch: branchSha, main: targetSha });
+      if (r.status === "refused") refusedWhy = r.reason;
       return r.status === "rebuilt" ? r : null;
     };
     if (tried.code === 1) {
@@ -1792,7 +2359,7 @@ export class Workspaces {
       const files = lines.slice(1, lines.indexOf("") === -1 ? undefined : lines.indexOf("")).filter(Boolean);
       const rebuilt = await rebuild();
       if (rebuilt) return { status: "clean" as const, tree: rebuilt.tree, targetSha, branchSha, renamed: rebuilt.renamed };
-      return { status: "conflicts" as const, files };
+      return { status: "conflicts" as const, files, ...(refusedWhy ? { why: refusedWhy } : {}) };
     }
     if (tried.code !== 0) throw new Error(`git merge-tree failed (exit ${tried.code}): ${tried.stderr.slice(0, 500)}`);
     const tree = tried.stdout.split("\n")[0]!;
@@ -1822,6 +2389,118 @@ export class Workspaces {
       if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       const tried = await this.tryMerge(repo, `refs/heads/${branchFor(spec.ticketId)}`, target, auth);
       return tried.status === "conflicts" ? { clashes: true, files: tried.files } : { clashes: false, files: [] };
+    });
+  }
+
+  /**
+   * The target's newest `max` first-parent commits after a fetch, newest first (BOS-1645): the server compares them with the
+   * merges it recorded, so a merge whose answer was lost (a runner swap between push and record) is still recorded.
+   * Read-only. `filesFor`: commits to list changed files for, against their first parent (what a merge brought in).
+   */
+  async mainLog(projectId: string, target: string, max: number, filesFor: string[] = [], secrets: Record<string, string | undefined> = {}): Promise<MainLogResult> {
+    const auth = gitAuthEnv(secrets);
+    return this.withRepoLock(projectId, async () => {
+      const repo = this.repoDir(projectId);
+      if (!existsSync(path.join(repo, "HEAD"))) return { commits: [] };
+      await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
+      const ref = `refs/remotes/origin/${target}`;
+      if ((await this.gitCode(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd: repo })).code !== 0) return { commits: [] };
+      // NUL-separated records of unit-separated fields: a message can hold any other character. The full message (%B), not
+      // just %s: %s is only the first paragraph, so a title holding a blank line could make it name another ticket (Jane, BOS-1645).
+      const out = await this.git(["log", "--first-parent", `--max-count=${Math.max(1, Math.min(200, Math.floor(max)))}`, "--format=%H%x1f%cI%x1f%B%x00", ref], { cwd: repo });
+      const wanted = new Set(filesFor.map((s) => s.toLowerCase()));
+      const commits: MainLogResult["commits"] = [];
+      for (const rec of out.split("\0")) {
+        // The message is the last field, so a unit separator inside it stays part of it.
+        const [sha, at, ...body] = rec.replace(/^\n/, "").split("\x1f");
+        if (!sha || !/^[0-9a-f]{40}$/.test(sha) || !at) continue;
+        const message = body.join("\x1f").trim();
+        // The subject as git's %s gives it (the first paragraph, its lines joined by spaces), for display only.
+        const subject = (message.split(/\n[ \t]*\n/)[0] ?? "").split("\n").map((l) => l.trim()).join(" ");
+        const c: MainLogResult["commits"][number] = { sha, at, subject, message };
+        if (wanted.has(sha)) {
+          // A root commit has no first parent: then nothing to compare it with, and no files are claimed.
+          const d = await this.gitCode(["diff", "--name-only", `${sha}^1`, sha], { cwd: repo });
+          if (d.code === 0) c.files = d.stdout.split("\n").filter(Boolean);
+        }
+        commits.push(c);
+      }
+      return { commits };
+    });
+  }
+
+  /**
+   * The whole-tree secrets pass (BOS-1932): fetches, reads the target's commit, then runs the runner's OWN installed scanner
+   * (BOSSMAN_SCAN_SCRIPT, root-owned, from the image, as for the merge-line scan) with `--tree <sha> --json` in the shared
+   * repo. It reads git objects only: nothing is checked out and no branch code runs. The repo lock is held for the fetch
+   * only, so merges don't wait the scan's ~20 s; the commit's objects can't change under it. The answer never holds a
+   * matched value (the scanner prints none).
+   */
+  async secretScan(projectId: string, target: string, secrets: Record<string, string | undefined> = {}): Promise<SecretScanResult> {
+    const none = (reason: string): SecretScanResult => ({ scanned: null, reason, files: 0, skipped: [], findings: [] });
+    const script = this.baseEnv.BOSSMAN_SCAN_SCRIPT;
+    if (!script || !path.isAbsolute(script) || !existsSync(script)) return none("This runner has no secrets scanner installed (an older runner image).");
+    const auth = gitAuthEnv(secrets);
+    const repo = this.repoDir(projectId);
+    const sha = await this.withRepoLock(projectId, async () => {
+      if (!existsSync(path.join(repo, "HEAD"))) return null;
+      await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
+      return (await this.gitCode(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${target}^{commit}`], { cwd: repo })).stdout.trim() || null;
+    });
+    if (!sha) return none(existsSync(path.join(repo, "HEAD")) ? `The repo has no branch "${target}".` : "This runner has no copy of that project's repo yet.");
+    const env: NodeJS.ProcessEnv = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME };
+    const out = await new Promise<string>((resolve, reject) => {
+      execFile(process.execPath, [script, "--tree", sha, "--json"], { cwd: repo, env, timeout: 10 * 60_000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err) reject(new Error(`the secrets scanner failed: ${String(stderr || (err as Error).message).trim().slice(0, 500)}`));
+        else resolve(stdout);
+      });
+    });
+    const r = JSON.parse(out.trim().split("\n").pop() ?? "{}") as { commit?: string; files?: number; skipped?: SecretScanResult["skipped"]; findings?: SecretScanResult["findings"] };
+    if (r.commit !== sha || !Array.isArray(r.findings)) throw new Error("the secrets scanner gave an answer this runner can't read");
+    return { scanned: sha, files: Number(r.files) || 0, skipped: r.skipped ?? [], findings: r.findings };
+  }
+
+  /**
+   * Which approved branches in the merge line really conflict with the ticket's branch (BOS-1411): a read-only
+   * merge-tree of the ticket's branch on top of the target with each of `branches`, the tickets ahead in the line.
+   * The same three calls `tryMerge` makes, but nothing is written, built or pushed, and a branch that can't be read
+   * here is left out rather than reported as clean: the caller shows this to the owner and mustn't invent a clash.
+   */
+  async mergeLineConflicts(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, branches: Array<{ ticketId: string; branch: string }>, secrets: Record<string, string | undefined> = {}): Promise<MergeLineConflictsResult> {
+    const auth = gitAuthEnv(secrets);
+    return this.withRepoLock(spec.projectId, async () => {
+      const repo = this.repoDir(spec.projectId);
+      if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      // A clone's branch reaches the shared repo only when it's synced (BOS-343), as for a clash check (BOS-832).
+      const dir = this.ticketDir(spec.ticketId);
+      if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
+      await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
+      const sha = async (ref: string) => {
+        const r = await this.gitCode(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd: repo });
+        return r.code === 0 ? r.stdout.trim() : null;
+      };
+      const targetSha = await sha(`refs/remotes/origin/${target}`);
+      const mine = await sha(`refs/heads/${branchFor(spec.ticketId)}`);
+      // Nothing of the ticket's to merge, or no target to merge onto: no conflicts to tell anyone about.
+      if (!targetSha || !mine) return { conflicts: [] };
+      const conflicts: MergeLineConflict[] = [];
+      let ahead = false;
+      for (const b of branches) {
+        if (b.ticketId === spec.ticketId || b.branch === branchFor(spec.ticketId)) continue;
+        ahead = true;
+        const theirs = await sha(`refs/heads/${b.branch}`);
+        if (!theirs) continue;
+        // A branch already inside this one merges cleanly by definition; merging it again would say nothing.
+        if ((await this.gitCode(["merge-base", "--is-ancestor", theirs, mine], { cwd: repo })).code === 0) continue;
+        const tried = await this.gitCode(["merge-tree", "--write-tree", "--name-only", "--messages", mine, theirs], { cwd: repo });
+        if (tried.code === 0) continue;
+        if (tried.code !== 1) throw new Error(`git merge-tree failed (exit ${tried.code}): ${tried.stderr.slice(0, 500)}`);
+        const out = tried.stdout.split("\n");
+        const end = out.indexOf("");
+        const files = out.slice(1, end === -1 ? undefined : end).filter(Boolean);
+        conflicts.push({ ticketId: b.ticketId, branch: b.branch, ahead, clashes: true, files });
+      }
+      return { conflicts };
     });
   }
 
@@ -1966,7 +2645,7 @@ export class Workspaces {
    * Pushes the ticket's branch to origin for a pull request into target (R59), after the same
    * checks as a merge: nothing uncommitted, no conflicts with target. The host merges it.
    */
-  async pushForReview(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<PushResult> {
+  async pushForReview(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}, pin?: string): Promise<PushResult> {
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
@@ -1978,7 +2657,11 @@ export class Workspaces {
         if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
       }
       const tried = await this.tryMerge(repo, `refs/heads/${name}`, target, auth);
+      if (tried.status === "main_moved") throw new Error("unreachable: no base was given");
       if (tried.status !== "clean") return tried;
+      // BOS-1413: a branch that isn't at the head the reviews covered is not pushed to the pull request.
+      const moved = pinMoved(tried.branchSha, pin);
+      if (moved) return moved;
       const pushed = await this.pushOrigin(repo, tried.branchSha, name, auth);
       if (pushed.code !== 0) throw new Error(`Couldn't push ${name}: ${pushed.stderr.slice(0, 500)}`);
       return { status: "pushed", branch: name, commit: tried.branchSha };

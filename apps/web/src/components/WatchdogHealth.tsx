@@ -14,7 +14,8 @@ export function healthLine(h: WatchdogHealthData, now = Date.now()): { text: str
   const lastSweep = h.lastSweepAt ? new Date(h.lastSweepAt).getTime() : null;
   const late = lastSweep !== null && now - lastSweep > 15 * 60_000;
   const check = lastSweep === null ? "no check yet" : now - lastSweep < 60_000 ? "last check just now" : `last check ${ageLabel(now - lastSweep)}`;
-  const handled = h.openFlags === 0 ? "no open issues" : `${h.openFlags} issue${h.openFlags === 1 ? "" : "s"} being handled`;
+  // BOS-2609: an open flag is not proof that anyone is working on it, so the line counts them and claims nothing more.
+  const handled = h.openFlags === 0 ? "no open issues" : `${h.openFlags} open issue${h.openFlags === 1 ? "" : "s"}`;
   // Record only (BOS-166): it is watching, but it reaches nobody, so the line says so.
   if (h.settings.recordOnly) return { text: `Watchdog: record only (not acting) · ${check} · ${handled}`, tone: late ? "amber" : "" };
   return { text: `Watchdog: ${check} · ${handled}`, tone: late ? "amber" : "green" };
@@ -24,13 +25,24 @@ export function healthLine(h: WatchdogHealthData, now = Date.now()): { text: str
 export function WatchdogHealth({ companyId }: { companyId: string }) {
   const s = usePoll((signal) => api<WatchdogHealthData>(`/api/companies/${companyId}/watchdog`, { signal }), 30_000, `watchdog-health-${companyId}`);
   // The board must never fail because the health line did.
-  if (!s.data?.settings) return null;
+  if (!s.data?.settings) {
+    if (!s.error) return null;
+    return (
+      <span className="tag amber" role="alert" aria-label="Watchdog health">
+        Watchdog: couldn't load its state ({s.error.message}){" "}
+        <button type="button" className="link" onClick={s.reload}>
+          Retry
+        </button>
+      </span>
+    );
+  }
   const h = healthLine(s.data);
   return (
     <a
       href={`#/scrum-master/${companyId}`}
       className={`tag ${h.tone}`}
       aria-label="Watchdog health"
+      title="Boss Man's Scrum Master checks every hour that no task is stuck. Select to see what it found."
       style={{ textDecoration: "none" }}
       onClick={() => setTimeout(() => document.getElementById("open-now")?.scrollIntoView?.({ behavior: "smooth", block: "start" }), 100)}
     >

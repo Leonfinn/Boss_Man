@@ -7,11 +7,18 @@
 import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
-import { decisions, features, runners, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { decisions, features, reviewHolds, reviewRequests, runners, runs, secrets, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
 import { signoffClearedReason } from "./signoff.js";
-import { imageContains, mergeCommitOrder, runnerImageCommit } from "./runner-image.js";
+import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
+import { runnerImageCommit } from "./runner-image.js";
 import { ADDON_LABELS, ADDONS, type Addon, type AddonFacts } from "./addons.js";
+import { FAILURE_WINDOW_MS, failedSince } from "./merge-failures.js";
+import { backInBandReason } from "./cost-check.js";
+import { idleSlotsGoneReason } from "./idle-slots-alert.js";
+import { backupFreshReason } from "./daily-backup.js";
+import { sweepStepOkReason } from "./sweep-step-guard.js";
+import { hostWarningGoneReason } from "./host-warnings.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
 export type ClearWhen =
@@ -49,6 +56,8 @@ export type ClearWhen =
    * cancelled or moved out of review, a new review round started, or its risk no longer needs the owner.
    */
   | { kind: "signoffNotWaiting"; ticketId: string }
+  /** BOS-2582: the owner's card for a review no agent could take: the ticket left review, or a reviewer now holds an open review. */
+  | { kind: "noReviewerGone"; ticketId: string }
   /**
    * An add-on's setup card (DR-023 D): the add-on reads running, seen working after the card was raised.
    * "Running" alone isn't enough: Tailscale stays running for a day after its last request and ntfy until
@@ -64,7 +73,24 @@ export type ClearWhen =
    * The owner's held-off-portal card (BOS-1358): the feature's portal place is settled some other way —
    * someone ticked it on, or marked it keep-off by hand — so asking is no longer needed.
    */
-  | { kind: "featurePortalSettled"; featureId: string };
+  | { kind: "featurePortalSettled"; featureId: string }
+  /** A repeated-merge-failure card (BOS-1461): no failed attempt of that reason for 30 minutes. */
+  | { kind: "mergeFailuresCalm"; companyId: string; reason: string }
+  /** The cost sanity check's card (BOS-1866): the company's latest checked runs are all in band. */
+  | { kind: "costBackInBand"; companyId: string }
+  /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
+  | { kind: "idleSlotsGone"; companyId: string }
+  /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
+  | { kind: "backupFresh" }
+  /** The landing-turn-late card (BOS-2359): that ticket no longer holds its project's landing turn. */
+  | { kind: "landingTurnEnded"; companyId: string; ticketId: string }
+  /** A failing sweep step's card (BOS-2160): the step ran without an error in the last pass. */
+  | { kind: "sweepStepOk"; step: string }
+  | { kind: "hostWarningGone"; key: string }
+  /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
+  | { kind: "secretReplaced"; secretId: string; version: number }
+  /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
+  | { kind: "holdClosed"; holdId: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -116,14 +142,44 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "signoffNotWaiting":
         if (typeof c.ticketId === "string") out.push({ kind: "signoffNotWaiting", ticketId: c.ticketId });
         break;
+      case "noReviewerGone":
+        if (typeof c.ticketId === "string") out.push({ kind: "noReviewerGone", ticketId: c.ticketId });
+        break;
       case "addonRunning":
         if ((ADDONS as readonly unknown[]).includes(c.addon)) out.push({ kind: "addonRunning", addon: c.addon as Addon });
         break;
       case "serverCalm":
         if (c.rule === "memory" || c.rule === "freezes") out.push({ kind: "serverCalm", rule: c.rule });
         break;
+      case "backupFresh":
+        out.push({ kind: "backupFresh" });
+        break;
       case "featurePortalSettled":
         if (typeof c.featureId === "string") out.push({ kind: "featurePortalSettled", featureId: c.featureId });
+        break;
+      case "costBackInBand":
+        if (typeof c.companyId === "string") out.push({ kind: "costBackInBand", companyId: c.companyId });
+        break;
+      case "idleSlotsGone":
+        if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
+        break;
+      case "hostWarningGone":
+        if (typeof c.key === "string") out.push({ kind: "hostWarningGone", key: c.key });
+        break;
+      case "secretReplaced":
+        if (typeof c.secretId === "string" && typeof c.version === "number") out.push({ kind: "secretReplaced", secretId: c.secretId, version: c.version });
+        break;
+      case "sweepStepOk":
+        if (typeof c.step === "string") out.push({ kind: "sweepStepOk", step: c.step });
+        break;
+      case "landingTurnEnded":
+        if (typeof c.companyId === "string" && typeof c.ticketId === "string") out.push({ kind: "landingTurnEnded", companyId: c.companyId, ticketId: c.ticketId });
+        break;
+      case "mergeFailuresCalm":
+        if (typeof c.companyId === "string" && typeof c.reason === "string") out.push({ kind: "mergeFailuresCalm", companyId: c.companyId, reason: c.reason });
+        break;
+      case "holdClosed":
+        if (typeof c.holdId === "string") out.push({ kind: "holdClosed", holdId: c.holdId });
         break;
       default:
         break;
@@ -151,7 +207,7 @@ export async function clearsWhenToConditions(db: Db, companyId: string, input: C
   if (input.runnerRebuilt) out.push({ kind: "runnerRebuilt", companyId, from: await runnerImageCommit(db, companyId) });
   if (input.serverHasCommit) {
     const want = input.serverHasCommit.toLowerCase();
-    const hits = (await mergeCommitOrder(db, companyId)).filter((c) => c.startsWith(want));
+    const hits = (await allMergeOrder(db, companyId)).filter((c) => c.startsWith(want));
     if (hits.length !== 1) return { error: `clearsWhen.serverHasCommit: ${hits.length ? "that prefix matches more than one merge" : "Boss Man can't place that commit"}; give the full or a longer sha of a commit that a ticket merged as.` };
     out.push({ kind: "serverHasCommit", commit: hits[0]! });
   }
@@ -170,6 +226,10 @@ export type AlertClearingDeps = {
   release?: (ticketId: string) => Promise<unknown>;
   /** Why a server-health rule's card can go (server-health.ts), or null while it can't; without it those cards stay open. */
   serverCalm?: (rule: "memory" | "freezes") => string | null;
+  /** How many more work runs the company could start now (the scheduler's `freeSlots`). No longer read by the "nothing is running" card's closer (BOS-2358). */
+  freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-2359: whether the ticket still holds a landing turn in the company; without it the landing-turn-late card stays open. */
+  landingTurnHeld?: (companyId: string, ticketId: string) => Promise<boolean>;
   /** The commit this server was built from (BOSSMAN_COMMIT); without it a "server has commit" condition never clears. */
   liveCommit?: () => string | null;
   now?: () => Date;
@@ -222,9 +282,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return image && image !== c.from ? "the runners were rebuilt" : null;
       }
       case "serverHasCommit": {
-        const live = deps.liveCommit?.()?.toLowerCase() ?? null;
-        if (!live || !/^[0-9a-f]{40}$/.test(live)) return null;
-        return imageContains(live, c.commit, await mergeCommitOrder(db, card.companyId)) ? "the server running now contains that change" : null;
+        // The recorded live commit decides; the commit this process was built from only stands in before any is recorded.
+        return (await commitIsLive(db, card.companyId, c.commit, "server", { serverFallback: deps.liveCommit?.() })) ? "the server running now contains that change" : null;
       }
       case "featureHasTicket": {
         const [f] = await db.select({ title: features.title }).from(features).where(eq(features.id, c.featureId));
@@ -273,6 +332,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       }
       case "signoffNotWaiting":
         return signoffClearedReason(db, c.ticketId);
+      case "noReviewerGone": {
+        const [t] = await db.select({ state: tickets.systemState, title: tickets.title }).from(tickets).where(eq(tickets.id, c.ticketId));
+        if (!t) return "the ticket is no longer on record";
+        if (t.state !== "review") return `the ticket "${t.title}" is ${t.state === "done" ? "finished" : `now ${t.state.replace("_", " ")}`}`;
+        const open = await db.select({ reviewer: reviewRequests.reviewerAgentId }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, c.ticketId), inArray(reviewRequests.status, ["pending", "approved"])));
+        return open.length && open.every((r) => r.reviewer) ? "a reviewer now has the review" : null;
+      }
       case "addonRunning": {
         const f = (await addonFacts())?.[c.addon];
         if (f?.state !== "running" || !f.since) return null;
@@ -282,6 +348,35 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       }
       case "serverCalm":
         return deps.serverCalm?.(c.rule) ?? null;
+      case "backupFresh":
+        return backupFreshReason(db, (deps.now ?? (() => new Date()))());
+      case "costBackInBand":
+        return backInBandReason(db, c.companyId, card.createdAt);
+      case "idleSlotsGone":
+        return idleSlotsGoneReason(db, c.companyId, (deps.now ?? (() => new Date()))());
+      case "sweepStepOk":
+        return sweepStepOkReason(db, c.step);
+      case "hostWarningGone":
+        return hostWarningGoneReason(db, c.key);
+      case "secretReplaced": {
+        const [s] = await db.select({ version: secrets.version, name: secrets.name }).from(secrets).where(eq(secrets.id, c.secretId));
+        if (!s) return "the secret is no longer on record";
+        return s.version > c.version ? `a new value was saved for ${s.name}` : null;
+      }
+      case "holdClosed": {
+        const [h] = await db.select({ status: reviewHolds.status, closedBy: reviewHolds.closedBy }).from(reviewHolds).where(eq(reviewHolds.id, c.holdId));
+        if (!h) return "the hold is no longer on record";
+        return h.status === "open" ? null : `the hold was ${h.status}${h.closedBy ? ` by ${h.closedBy}` : ""}`;
+      }
+      case "landingTurnEnded":
+        if (!deps.landingTurnHeld) return null;
+        return (await deps.landingTurnHeld(c.companyId, c.ticketId)) ? null : "that ticket no longer holds the landing turn";
+      case "mergeFailuresCalm": {
+        // Calm for the whole window, and the card itself is at least that old.
+        const since = new Date(now().getTime() - FAILURE_WINDOW_MS);
+        if (card.createdAt > since) return null;
+        return (await failedSince(db, c.companyId, c.reason, since)) ? null : "no merge has failed for that reason in the last 30 minutes";
+      }
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
         // ticks it on (a publish by hand or by the CEO/PM), or the feature goes from record. The keep-off

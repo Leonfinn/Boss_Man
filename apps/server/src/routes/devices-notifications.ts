@@ -4,16 +4,27 @@
 // rather than through app.register, which would add a new scope. phoneApproveRoutes opens its own
 // scope for the ntfy taps, exactly as app.ts did, so their own JSON parsers and error handler still
 // answer a bad body with plain JSON rather than the error handler's message.
+import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { deviceProfilesService } from "../services/device-profiles.js";
 import type { hostFactsService } from "../services/host-facts.js";
-import { NotifySettings, NtfyUrl, type notificationsService } from "../services/notifications.js";
+import { NotifySettings, NtfyTopic, NtfyUrl, type notificationsService } from "../services/notifications.js";
+import type { ownerPreferencesService } from "../services/owner-preferences.js";
+import { ShortcutSaveError } from "../services/owner-preferences.js";
 import type { phoneApproveService } from "../services/phone-approve.js";
+import type { phoneLoginService } from "../services/phone-login.js";
 import type { secretsService } from "../services/secrets.js";
 
 const Uuid = z.string().uuid();
 const IdParam = z.object({ id: Uuid });
+
+/** Behind requireOwner the cookie is a live session, so this is the owner; anything else can't be reached. */
+async function requireOwnerId(currentOwnerId: (req: FastifyRequest) => Promise<string | null>, req: FastifyRequest): Promise<string> {
+  const ownerId = await currentOwnerId(req);
+  if (!ownerId) throw Object.assign(new Error("not_signed_in"), { statusCode: 401 });
+  return ownerId;
+}
 
 // Phone Approve (BOS-243 rules 3, 4, 8): an ntfy http action posts {"token": "..."} here, with no
 // session. JSON in and out, never a page; request logging is off and the body is never logged or
@@ -101,6 +112,29 @@ export function deviceRoutes(
   });
 }
 
+// The owner's per-login preferences (BOS-2689, shared with BOS-2669): they follow the login, so a new
+// browser or a restart shows the same choice. Registers on the caller's owner scope (requireOwner).
+export function preferenceRoutes(
+  owner: FastifyInstance,
+  deps: {
+    ownerPreferences: ReturnType<typeof ownerPreferencesService>;
+    /** The signed-in owner's id, for rows kept per owner. Only valid behind requireOwner. */
+    currentOwnerId: (req: FastifyRequest) => Promise<string | null>;
+  },
+) {
+  const { ownerPreferences, currentOwnerId } = deps;
+  owner.get("/api/preferences", async (req) => ownerPreferences.get(await requireOwnerId(currentOwnerId, req)));
+  owner.patch("/api/preferences", async (req, reply) => {
+    try {
+      return await ownerPreferences.update(await requireOwnerId(currentOwnerId, req), req.body);
+    } catch (err) {
+      // A shortcut list that can't be saved comes back with the plain reason the page shows, not a generic error.
+      if (err instanceof ShortcutSaveError) return reply.code(400).send({ error: "invalid_request", message: err.message });
+      throw err;
+    }
+  });
+}
+
 // Notifications (R44): the feed.
 export function notificationRoutes(
   owner: FastifyInstance,
@@ -117,17 +151,46 @@ export function notificationRoutes(
         status: z.enum(["unread", "read"]).optional(),
         level: z.enum(["note", "flag", "page", "ask"]).optional(),
         company: z.union([z.literal("none"), Uuid]).optional(),
+        q: z.string().max(200).optional(),
       })
       .parse(req.query);
     return { items: await notes.list(q), unread: await notes.unread(), counts: await notes.unreadCounts() };
   });
   // The last 20 phone pushes, with why each was urgent and whether its card is still open (BOS-1097).
   owner.get("/api/notifications/pushes", async () => ({ items: await notes.recentPushes(20) }));
+  // BOS-2420: "Last 7 days" on Settings → Notifications.
+  owner.get("/api/notifications/week", async (req) => notes.weekSummary(z.object({ company: Uuid }).parse(req.query).company));
   owner.post("/api/notifications/read", async (req) => {
     const b = z.object({ ids: z.array(Uuid).max(500).optional(), all: z.boolean().optional() }).parse(req.body);
     await notes.markRead(b.all ? "all" : (b.ids ?? []));
     return { unread: await notes.unread() };
   });
+}
+
+/** The bundled ntfy's address on the private edge network, which Boss Man shares with it on every host (docs/31). */
+export const BUNDLED_NTFY_URL = "http://ntfy:80";
+const TOPIC_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/**
+ * BOS-1581: what the "Set up ntfy" button does with the answer. The token goes into the encrypted secrets store ("ntfy
+ * access token", rotated in place if one is saved) and its id into the settings; the topic and server address are kept if
+ * the owner already chose them. Nothing here returns or logs the token. A repeat with the same token changes nothing.
+ */
+export function ntfySetupSaver(deps: { notes: ReturnType<typeof notificationsService>; secretsSvc: ReturnType<typeof secretsService> }) {
+  const { notes, secretsSvc } = deps;
+  return async ({ token, topic }: { token: string; topic: string }) => {
+    const current = await notes.getSettings();
+    let tokenSecretId = current.ntfy?.tokenSecretId ?? null;
+    const saved = tokenSecretId ? await secretsSvc.reveal(tokenSecretId).catch(() => null) : null;
+    if (saved !== token) {
+      const rotated = tokenSecretId ? await secretsSvc.rotate(tokenSecretId, token, { acceptUnusualFormat: true }) : null;
+      tokenSecretId = rotated ? tokenSecretId : (await secretsSvc.create({ name: "ntfy access token", kind: "generic", value: token })).secret.id;
+    }
+    const url = current.ntfy?.url ?? BUNDLED_NTFY_URL;
+    const keptTopic = current.ntfy?.topic ?? topic;
+    if (current.ntfy?.url === url && current.ntfy.topic === keptTopic && current.ntfy.tokenSecretId === tokenSecretId) return;
+    await notes.setSettings({ ...current, ntfy: { url, topic: keptTopic, tokenSecretId } });
+  };
 }
 
 // Notifications settings (R44): what is on, which ntfy server and topic, and a test push (BOS-243).
@@ -138,9 +201,14 @@ export function notificationSettingsRoutes(
     phoneApprove: ReturnType<typeof phoneApproveService>;
     secretsSvc: ReturnType<typeof secretsService>;
     hostFacts: ReturnType<typeof hostFactsService>;
+    phoneLogin: ReturnType<typeof phoneLoginService>;
   },
 ) {
-  const { notes, phoneApprove, secretsSvc, hostFacts } = deps;
+  const { notes, phoneApprove, secretsSvc, hostFacts, phoneLogin } = deps;
+  const phoneLoginStatus = async () => {
+    const a = await phoneLogin.availability();
+    return a.ok ? { available: true } : { available: false, why: a.why };
+  };
 
   /** Whether phone Approve buttons are on, and if not why, for Notifications (BOS-243). */
   const approveStatus = async (s: NotifySettings) => {
@@ -152,12 +220,12 @@ export function notificationSettingsRoutes(
   const phoneNtfyContainer = async () => (await hostFacts.value("ntfy.container").catch(() => null)) ?? null;
   owner.get("/api/notification-settings", async () => {
     const s = await notes.getSettings();
-    return { ...s, ntfy: s.ntfy ? { url: s.ntfy.url, topic: s.ntfy.topic, hasToken: !!s.ntfy.tokenSecretId } : null, approve: await approveStatus(s), phoneAddress: await phoneNtfyAddress(), phoneContainer: await phoneNtfyContainer(), phoneTest: await notes.testStatus() };
+    return { ...s, ntfy: s.ntfy ? { url: s.ntfy.url, topic: s.ntfy.topic, hasToken: !!s.ntfy.tokenSecretId } : null, approve: await approveStatus(s), phoneAddress: await phoneNtfyAddress(), phoneContainer: await phoneNtfyContainer(), phoneTest: await notes.testStatus(), phoneLogin: await phoneLoginStatus() };
   });
   owner.put("/api/notification-settings", async (req) => {
     const b = NotifySettings.omit({ ntfy: true })
       .extend({
-        ntfy: z.object({ url: NtfyUrl, topic: z.string(), token: z.string().trim().min(1).max(500).nullable().optional() }).nullable(),
+        ntfy: z.object({ url: NtfyUrl, topic: NtfyTopic, token: z.string().trim().min(1).max(500).nullable().optional() }).nullable(),
       })
       .parse(req.body);
     const current = await notes.getSettings();
@@ -170,7 +238,24 @@ export function notificationSettingsRoutes(
         : (await secretsSvc.create({ name: "ntfy access token", kind: "generic", value: b.ntfy.token })).secret.id;
     }
     const saved = await notes.setSettings({ ...b, ntfy: b.ntfy ? { url: b.ntfy.url, topic: b.ntfy.topic, tokenSecretId } : null });
-    return { ...saved, ntfy: saved.ntfy ? { url: saved.ntfy.url, topic: saved.ntfy.topic, hasToken: !!saved.ntfy.tokenSecretId } : null, approve: await approveStatus(saved), phoneAddress: await phoneNtfyAddress(), phoneContainer: await phoneNtfyContainer(), phoneTest: await notes.testStatus() };
+    return { ...saved, ntfy: saved.ntfy ? { url: saved.ntfy.url, topic: saved.ntfy.topic, hasToken: !!saved.ntfy.tokenSecretId } : null, approve: await approveStatus(saved), phoneAddress: await phoneNtfyAddress(), phoneContainer: await phoneNtfyContainer(), phoneTest: await notes.testStatus(), phoneLogin: await phoneLoginStatus() };
+  });
+  // "Create phone login" (BOS-1004): ask the host to make the phone's read-only ntfy user, then poll for the answer. The
+  // password is in the poll answer once; nothing here logs a body or a response, and no cache may keep one.
+  owner.post("/api/notification-settings/phone-login", { logLevel: "silent" }, async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const { action } = z.object({ action: z.enum(["create", "reset", "setup"]) }).parse(req.body);
+    // Setup (BOS-1581) may pick the topic itself: 20 random letters and digits when none is saved, which is the guide's advice.
+    const saved = (await notes.getSettings()).ntfy?.topic ?? "";
+    const topic = saved || (action === "setup" ? Array.from(randomBytes(20), (b) => TOPIC_CHARS[b % TOPIC_CHARS.length]).join("") : "");
+    const r = await phoneLogin.begin(action, topic);
+    return r.ok ? { id: r.id } : reply.code(r.code === "busy" ? 409 : 400).send({ error: r.code, message: r.message });
+  });
+  owner.get("/api/notification-settings/phone-login/:id", { logLevel: "silent" }, async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const { id } = IdParam.parse(req.params);
+    const r = await phoneLogin.poll(id);
+    return r.status === "gone" ? reply.code(404).send({ status: "gone" }) : r;
   });
   owner.post("/api/notification-settings/test", async (_req, reply) => {
     try {

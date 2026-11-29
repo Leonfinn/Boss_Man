@@ -11,6 +11,7 @@ import { runners, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { setInfraRetryBase } from "../src/services/review.js";
 import { RunnerGone } from "../src/services/runners.js";
+import { fakeGitea, landByPullRequest, pushed } from "./helpers/pr-landing.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -21,10 +22,14 @@ afterEach(async () => {
 const DIFF = { baseCommit: "a".repeat(40), head: "b".repeat(40), commits: [{ sha: "b".repeat(40), subject: "Work" }], files: [{ path: "src/a.ts", added: 1, removed: 0 }], diff: "diff --git a/x b/x", truncated: false };
 const never = new Promise<void>(() => {});
 
-async function setup() {
+/**
+ * pr: land by pull request (helpers/pr-landing.ts). A swap mid-check is about the in-process gate's checks (workspace.verify),
+ * which since BOS-1503 only a pull-request landing runs; the push stands in for the merge there (behave.merge).
+ */
+async function setup(opts: { pr?: boolean } = {}) {
   setInfraRetryBase(1);
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", ...(opts.pr ? { fetch: fakeGitea() } : {}) });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const clients: Client[] = [];
   ctx = { close: async () => (await Promise.all(clients.map((c) => c.close())), await built.app.close(), await close()) };
@@ -34,18 +39,25 @@ async function setup() {
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json();
-  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
+  if (opts.pr) await landByPullRequest(req, project.id, company.id);
+  else await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
   const [runner] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
   /** What the fake runner does with each kind of request; a held one never answers, like a runner that was swapped. */
-  const behave = { verify: () => Promise.resolve() as Promise<void>, merge: () => Promise.resolve() as Promise<void>, running: 0, maxRunning: 0 };
+  const behave = { verify: () => Promise.resolve() as Promise<void>, merge: () => Promise.resolve() as Promise<void>, running: 0, maxRunning: 0, lockedDiffs: 0 };
   const connect = () =>
     built.runners.connect(reg.runnerId, (c) => {
       sent.push(c);
       const requestId = (c as { requestId: string }).requestId;
       const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
-      if (c.type === "workspace.diff") ok(DIFF);
+      if (c.type === "workspace.diff") {
+        // BOS-2089: a restarted runner whose repo lock is still held answers every diff with the lock time-out.
+        if (behave.lockedDiffs > 0) {
+          behave.lockedDiffs--;
+          queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error: `Timed out waiting for the lock on ${project.id}.` }));
+        } else ok(DIFF);
+      }
       if (c.type === "workspace.carried") ok({ carried: [] });
       if (c.type === "workspace.migrations") ok({ needed: false, reason: "none" });
       if (c.type === "workspace.verify") {
@@ -57,6 +69,7 @@ async function setup() {
         });
       }
       if (c.type === "workspace.merge") void behave.merge().then(() => ok({ status: "merged", commit: "c".repeat(40) }));
+      if (c.type === "workspace.push") void behave.merge().then(() => ok(pushed(c.ticketId, DIFF.head)));
       return true;
     }, ["carried-check"]);
   const ticket = async () => {
@@ -121,7 +134,7 @@ describe("a runner restart fails what it was handling", () => {
   });
 
   it("keeps merging after a swap when the sign-off was already given: the check is rerun and the ticket lands", async () => {
-    const c = await setup();
+    const c = await setup({ pr: true });
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     let first = true;
     c.behave.verify = () => (first ? ((first = false), never) : Promise.resolve());
@@ -137,7 +150,7 @@ describe("a runner restart fails what it was handling", () => {
   });
 
   it("27 queued merges survive a runner swap: every one still runs, two at a time", async () => {
-    const c = await setup();
+    const c = await setup({ pr: true });
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     const first = { done: false };
     let release!: () => void;
@@ -164,7 +177,7 @@ describe("a runner restart fails what it was handling", () => {
   }, 60_000);
 
   it("a runner that stays away longer than every retry pause: merges wait, then land in order, no card, two at a time", async () => {
-    const c = await setup();
+    const c = await setup({ pr: true });
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     let n = 0;
     let release!: () => void;
@@ -192,9 +205,53 @@ describe("a runner restart fails what it was handling", () => {
   }, 60_000);
 });
 
+describe("a runner still catching up after a restart (BOS-2089)", () => {
+  const cards = async (c: Awaited<ReturnType<typeof setup>>, id: string) => (await c.db.query.decisions.findMany()).filter((d) => (d.context as { ticketId?: string }).ticketId === id);
+
+  it("20 Nov: the diff hits the held repo lock more times than the retry budget, and the merge still lands with no card", async () => {
+    const c = await setup();
+    // 14:09-14:15 on 20 Nov: four tries in a row failed this way, then the card. Here it fails six times.
+    c.behave.lockedDiffs = 6;
+    c.connect();
+    const t = await c.ticket();
+    await c.built.review.landVisible(t.id, "the owner");
+    expect((await c.row(t.id)).systemState).toBe("done");
+    expect(c.sent.filter((x) => x.type === "workspace.diff").length).toBeGreaterThanOrEqual(7);
+    expect(await cards(c, t.id)).toHaveLength(0);
+    // Each failed try keeps the runner's own reason, so the next one of these can be explained from the records.
+    const fails = (await c.db.query.activity.findMany()).filter((a) => a.ticketId === t.id && (a.detail as { event?: string } | null)?.event === "attempt_failed");
+    expect(fails).toHaveLength(6);
+    for (const f of fails) expect(f.detail).toMatchObject({ reason: "restart", note: expect.stringContaining("Timed out waiting for the lock") });
+  });
+
+  it("a runner that has been back a while and still fails: the card comes after the usual tries", async () => {
+    const c = await setup();
+    c.behave.lockedDiffs = 100;
+    c.connect();
+    vi.spyOn(c.built.runners, "isSettling").mockReturnValue(false);
+    const t = await c.ticket();
+    await c.built.review.landVisible(t.id, "the owner").catch(() => undefined);
+    // One try plus INFRA_RETRY_ATTEMPTS (3) retries, as before.
+    expect(c.sent.filter((x) => x.type === "workspace.diff")).toHaveLength(4);
+    expect(await cards(c, t.id)).toHaveLength(1);
+    expect((await c.row(t.id)).systemState).toBe("review");
+  });
+
+  it("a runner that keeps reconnecting still ends at a card: uncounted tries are capped", async () => {
+    const c = await setup();
+    c.behave.lockedDiffs = 100;
+    c.connect();
+    const t = await c.ticket();
+    await c.built.review.landVisible(t.id, "the owner").catch(() => undefined);
+    // SETTLE_FREE_TRIES (8) uncounted, then the usual 3 retries: 1 + 8 + 3 diffs.
+    expect(c.sent.filter((x) => x.type === "workspace.diff")).toHaveLength(12);
+    expect(await cards(c, t.id)).toHaveLength(1);
+  });
+});
+
 describe("merge state on card lists", () => {
   it("names the merge's place: checking while the check runs, then finished", async () => {
-    const c = await setup();
+    const c = await setup({ pr: true });
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
     let release!: () => void;
     c.behave.verify = () => new Promise<void>((r) => (release = r));

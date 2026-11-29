@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ACT_LEVEL_AVAILABLE } from "@boss-man/shared";
 import { api, type Company } from "../../api";
+import { diffLines, foldDiff } from "../../line-diff";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
 import { clearDraft, readDraft } from "../../drafts";
@@ -8,6 +9,9 @@ import { DraftTextarea } from "../../components/DraftTextarea";
 import { ReadOnlyText } from "../../components/ReadOnlyText";
 import { Section, useAction } from "./shared";
 import { Loader } from "../../components/Loader";
+import { LoadError } from "../../components/LoadError";
+import { SaveButton } from "../../components/SaveButton";
+import { MoreAbout } from "../../components/MoreAbout";
 
 type Chapter = {
   id: string;
@@ -31,6 +35,7 @@ const ENDED: Record<string, string> = { context: "when its context was 70% full"
 /** The prefix in ticket references (HOL-12). Changing it renames every reference; the numbers stay. */
 export function TicketPrefix({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const [prefix, setPrefix] = useState(company.ticketPrefix ?? "");
+  const [saved, setSaved] = useState(false);
   const act = useAction();
   const value = prefix.trim().toUpperCase();
   const valid = /^[A-Z0-9]{1,10}$/.test(value);
@@ -42,21 +47,52 @@ export function TicketPrefix({ company, onChanged }: { company: Company; onChang
       <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
         <label htmlFor="ticket-prefix">Prefix</label>
         <input id="ticket-prefix" className="mono" maxLength={10} value={prefix} onChange={(e) => setPrefix(e.target.value)} style={{ width: 120, textTransform: "uppercase" }} />
-        <button
-          type="button"
-          className="btn"
-          disabled={act.busy || !valid || value === company.ticketPrefix}
+        <SaveButton
+          dirty={value !== (company.ticketPrefix ?? "")}
+          saved={saved}
+          busy={act.busy}
+          disabled={!valid}
           onClick={() =>
             void act.run(async () => {
               await api(`/api/companies/${company.id}`, { method: "PATCH", body: { ticketPrefix: value } });
+              setSaved(true);
               onChanged();
               return "Saved.";
             })
           }
-        >
-          Save
-        </button>
+        />
       </div>
+      {act.view}
+    </Section>
+  );
+}
+
+/** Pauses or resumes this one company (the server's POST /api/companies/:id/pause); other companies keep working. */
+export async function setCompanyPause(companyId: string, paused: boolean): Promise<void> {
+  await api(`/api/companies/${companyId}/pause`, { method: "POST", body: { paused } });
+}
+
+export function CompanyPause({ company, onChanged }: { company: Company; onChanged: () => void }) {
+  const act = useAction();
+  return (
+    <Section id="company-pause-h" title="Pause this company">
+      <p className="muted" style={{ fontSize: 14 }}>
+        {company.paused ? "This company is paused: nothing new starts until you resume it." : "Pausing stops this company from starting new runs. Runs already going finish by themselves, and other companies keep working."}
+      </p>
+      <button
+        type="button"
+        className="btn"
+        disabled={act.busy}
+        onClick={() =>
+          void act.run(async () => {
+            await setCompanyPause(company.id, !company.paused);
+            onChanged();
+            return company.paused ? "Resumed." : "Paused.";
+          })
+        }
+      >
+        {company.paused ? "Resume company" : "Pause company"}
+      </button>
       {act.view}
     </Section>
   );
@@ -65,6 +101,7 @@ export function TicketPrefix({ company, onChanged }: { company: Company; onChang
 /** CEO continuity: the CEO's current chapter, and the handoffs between chapters. */
 export function GoalCheck({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const [days, setDays] = useState(String(company.goalCheckDays ?? 14));
+  const [saved, setSaved] = useState(false);
   const act = useAction();
   const n = Number(days);
   const valid = Number.isInteger(n) && n >= 1 && n <= 365;
@@ -76,27 +113,69 @@ export function GoalCheck({ company, onChanged }: { company: Company; onChanged:
       <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
         <label htmlFor="goal-days">Ask after (days)</label>
         <input id="goal-days" type="number" min={1} max={365} value={days} onChange={(e) => setDays(e.target.value)} style={{ width: 80 }} />
-        <button
-          type="button"
-          className="btn"
-          disabled={act.busy || !valid}
+        <SaveButton
+          dirty={days !== String(company.goalCheckDays ?? 14)}
+          saved={saved}
+          busy={act.busy}
+          disabled={!valid}
           onClick={() =>
             void act.run(async () => {
               await api(`/api/companies/${company.id}`, { method: "PATCH", body: { goalCheckDays: n } });
+              setSaved(true);
               onChanged();
               return "Saved.";
             })
           }
-        >
-          Save
-        </button>
+        />
       </div>
       {act.view}
     </Section>
   );
 }
 
-type RetroStatus = { agentId: string | null; runner: { id: string; name: string; source: "chosen" | "default" | "ceo" } | null; last: { startedAt: string; doneCount: number; savedAt: string | null } | null; doneSince: number };
+type RetroStatus = { agentId: string | null; runner: { id: string; name: string; source: "chosen" | "default" | "ceo" } | null; last: { startedAt: string; doneCount: number; savedAt: string | null } | null; doneSince: number; history?: RetroHistoryRow[] };
+type RetroHistoryRow = {
+  id: string;
+  startedAt: string;
+  agentName: string | null;
+  doneCount: number;
+  findings: { failure: string; label: string; count: number }[];
+  changes: { applied: number; skipped: number; waiting: number; checked: number; met: number };
+};
+
+/** Past retros (BOS-2429): the last 8, newest first; a failure kind in 3 or more of them keeps coming up. */
+function PastRetros({ history }: { history: RetroHistoryRow[] }) {
+  if (!history.length)
+    return (
+      <details>
+        <summary>Past retros</summary>
+        <p className="muted" style={{ fontSize: 14 }}>No retros yet.</p>
+      </details>
+    );
+  const seen = new Map<string, number>();
+  for (const h of history) for (const f of h.findings) seen.set(f.failure, (seen.get(f.failure) ?? 0) + 1);
+  return (
+    <details>
+      <summary>Past retros</summary>
+      <ul style={{ fontSize: 14 }}>
+        {history.map((h) => (
+          <li key={h.id}>
+            {when(h.startedAt)}, run by {h.agentName ?? "an agent who has left"}; {h.doneCount} tickets finished.{" "}
+            {h.findings.length
+              ? h.findings.map((f, i) => (
+                  <span key={f.failure}>
+                    {i ? "; " : "Findings: "}
+                    {f.label} ({f.count}){(seen.get(f.failure) ?? 0) >= 3 ? " (keeps coming up)" : ""}
+                  </span>
+                ))
+              : "No findings saved."}{" "}
+            Changes: {h.changes.applied} applied, {h.changes.skipped} skipped, {h.changes.waiting} waiting; of {h.changes.checked} checked, {h.changes.met} met their target and {h.changes.checked - h.changes.met} missed.
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
 
 /** Workflow retros (docs/19): who runs the team's look-back, when it last ran, and a button to run one now. */
 export function WorkflowRetros({ company }: { company: Company }) {
@@ -139,6 +218,7 @@ export function WorkflowRetros({ company }: { company: Company }) {
       <p style={{ fontSize: 14 }}>
         {status.last ? `Last ran ${when(status.last.startedAt)}, over ${status.last.doneCount} finished tickets.` : "It has not run yet. The first one waits for 5 finished tickets."} {status.doneSince} finished since.
       </p>
+      <PastRetros history={status.history ?? []} />
       <div>
         <button
           type="button"
@@ -163,6 +243,7 @@ export function WorkflowRetros({ company }: { company: Company }) {
 /** How long the CEO has to act on a decision the owner asked for advice on. */
 export function AdviceTimeout({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const [minutes, setMinutes] = useState(String(company.adviceTimeoutMinutes ?? 120));
+  const [saved, setSaved] = useState(false);
   const act = useAction();
   const n = Number(minutes);
   const valid = Number.isInteger(n) && n >= 5 && n <= 1440;
@@ -174,23 +255,84 @@ export function AdviceTimeout({ company, onChanged }: { company: Company; onChan
       <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
         <label htmlFor="advice-timeout">Minutes the CEO has</label>
         <input id="advice-timeout" type="number" min={5} max={1440} value={minutes} onChange={(e) => setMinutes(e.target.value)} style={{ width: 80 }} />
-        <button
-          type="button"
-          className="btn"
-          disabled={act.busy || !valid}
+        <SaveButton
+          dirty={minutes !== String(company.adviceTimeoutMinutes ?? 120)}
+          saved={saved}
+          busy={act.busy}
+          disabled={!valid}
           onClick={() =>
             void act.run(async () => {
               await api(`/api/companies/${company.id}`, { method: "PATCH", body: { adviceTimeoutMinutes: n } });
+              setSaved(true);
               onChanged();
               return "Saved.";
             })
           }
-        >
-          Save
-        </button>
+        />
       </div>
       {act.view}
     </Section>
+  );
+}
+
+type RulesVersion = { id: string; at: string; by: string; added: number; removed: number; before: string; after: string };
+
+/** The last 20 changes to the standing rules; each opens a before/after line view and can be put back. */
+function PastVersions({ companyId, busy, reloadKey, onPutBack }: { companyId: string; busy: boolean; reloadKey: string; onPutBack: (v: RulesVersion) => void }) {
+  const [opened, setOpened] = useState(false);
+  const [versions, setVersions] = useState<RulesVersion[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!opened) return;
+    let live = true;
+    setFailed(false);
+    void api<{ versions: RulesVersion[] }>(`/api/companies/${companyId}/standing-rules/history`)
+      .then((r) => live && setVersions(r.versions))
+      .catch(() => live && setFailed(true));
+    return () => {
+      live = false;
+    };
+  }, [opened, companyId, reloadKey]);
+  return (
+    <details style={{ marginTop: 12 }} onToggle={(e) => setOpened((e.currentTarget as HTMLDetailsElement).open)}>
+      <summary>Past versions</summary>
+      {failed ? (
+        <p className="muted">Couldn't load the past versions.</p>
+      ) : !versions ? (
+        <Loader label="Loading the past versions" />
+      ) : versions.length === 0 ? (
+        <p className="muted">No past versions yet. Changes made from now on will be listed here.</p>
+      ) : (
+        <ul style={{ listStyle: "none", padding: 0, margin: "8px 0 0" }}>
+          {versions.map((v) => (
+            <li key={v.id} style={{ marginBottom: 8 }}>
+              <details>
+                <summary>
+                  {when(v.at)} by {v.by}: +{v.added} / −{v.removed} lines
+                </summary>
+                <div className="mono" style={{ fontSize: 13, margin: "6px 0" }} aria-label="Before and after">
+                  {foldDiff(diffLines(v.before, v.after), 2).map((b, i) =>
+                    b.kind === "folded" ? (
+                      <div key={i} className="muted">… {b.lines.length} unchanged lines</div>
+                    ) : (
+                      b.lines.map((l, j) => (
+                        <div key={`${i}-${j}`} style={{ whiteSpace: "pre-wrap", background: l.kind === "add" ? "rgba(46,160,67,0.18)" : l.kind === "del" ? "rgba(248,81,73,0.18)" : undefined }}>
+                          {l.kind === "add" ? "+ " : l.kind === "del" ? "− " : "  "}
+                          {l.text}
+                        </div>
+                      ))
+                    ),
+                  )}
+                </div>
+                <button type="button" className="btn" disabled={busy} onClick={() => onPutBack(v)}>
+                  Put this version back
+                </button>
+              </details>
+            </li>
+          ))}
+        </ul>
+      )}
+    </details>
   );
 }
 
@@ -236,10 +378,10 @@ export function StandingRules({ company, onChanged }: { company: Company; onChan
         <>
           <DraftTextarea draftKey={draftKey} aria-label="Standing rules" value={shown} onChange={(text) => { setShown(text); setKept(text); }} rows={8} style={{ width: "100%", boxSizing: "border-box", fontFamily: "inherit", fontSize: 14 }} />
           <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 8 }}>
-            <button
-              type="button"
-              className="btn"
-              disabled={act.busy}
+            <SaveButton
+              dirty={shown !== rules.text}
+              saved={false}
+              busy={act.busy}
               onClick={() =>
                 void act.run(async () => {
                   const saved = await api<Rules>(url, { method: "PUT", body: { text: shown } });
@@ -252,9 +394,7 @@ export function StandingRules({ company, onChanged }: { company: Company; onChan
                   return "Saved.";
                 })
               }
-            >
-              Save
-            </button>
+            />
             <button type="button" className="btn" disabled={act.busy} onClick={cancel}>
               Cancel
             </button>
@@ -325,6 +465,23 @@ export function StandingRules({ company, onChanged }: { company: Company; onChan
               Undo last change
             </button>
           </div>
+          <PastVersions
+            companyId={company.id}
+            busy={act.busy}
+            reloadKey={rules.at ?? ""}
+            onPutBack={(v) => {
+              if (!confirm(`Put back the rules as they were after the change on ${when(v.at)}? The rules now are replaced; you can undo this.`)) return;
+              void act.run(async () => {
+                const saved = await api<Rules>(`${url}/put-back`, { method: "POST", body: { changeId: v.id } });
+                setRules(saved);
+                clearDraft(draftKey);
+                setKept("");
+                setShown(saved.text);
+                onChanged();
+                return "Put back.";
+              });
+            }}
+          />
         </>
       )}
       {act.view}
@@ -372,6 +529,82 @@ export function PermissionJudgeSetting({ company, onChanged }: { company: Compan
           Act is not switched on yet, so this setting is treated as Advise. Pick Advise, Watch or Off to clear it.
         </p>
       ) : null}
+      {act.view}
+    </Section>
+  );
+}
+
+/** What the CEO may change about the team without asking (R62). Hires and model setup always wait, so "nothing" (no longer offered) means the same as "hires". */
+const APPROVALS: Array<[string, string]> = [
+  ["hires", "Hires and model changes wait; instructions apply at once"],
+  ["hires_and_edits", "Hires, model and instruction changes wait"],
+];
+
+export function CeoApprovals({ company }: { company: Company }) {
+  const companyId = company.id;
+  const current = usePoll((signal) => api<{ approvals: string }>(`/api/companies/${companyId}/agent-approvals`, { signal }), 300_000, `approvals-${companyId}`);
+  // A company still on the retired "nothing" setting behaves like "hires" now.
+  const approval = current.data?.approvals === "hires_and_edits" ? "hires_and_edits" : "hires";
+  const [error, setError] = useState<string | null>(null);
+  const set = async (approvals: string) => {
+    try {
+      await api(`/api/companies/${companyId}/agent-approvals`, { method: "PUT", body: { approvals } });
+      current.reload();
+      setError(null);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+  return (
+    <Section id="ceo-approvals-h" title="What the CEO can do without asking">
+      <div className="field" style={{ maxWidth: 560 }}>
+        <label htmlFor="ceo-approvals">What waits for you from the CEO</label>
+        <select id="ceo-approvals" value={approval} onChange={(e) => void set(e.target.value)}>
+          {APPROVALS.map(([v, label]) => (
+            <option key={v} value={v}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <MoreAbout lead="Choose whether the CEO's changes to an agent's instructions wait for you.">
+          <li>Hires and model changes always wait for you, whichever you choose. Each one is a card in Decisions showing four fields: harness, provider, model and paid from. You can approve, edit or reject it.</li>
+          <li>If instructions apply at once, you get a note each time the CEO changes them. You can see the change, or undo it, in Agents → the agent → History.</li>
+          <li>Any other change is not held for you either: you're told about it, and you can undo it from the agent's history.</li>
+        </MoreAbout>
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    </Section>
+  );
+}
+
+/** Plain /tmp cleanups are allowed by the rules with no card (BOS-1453). On by default; each one is logged in the permission history. */
+export function AutoTempCleanupSetting({ company, onChanged }: { company: Company; onChanged: () => void }) {
+  const act = useAction();
+  const on = company.autoTempCleanup !== false;
+  return (
+    <Section id="auto-temp-cleanup-h" title="Cleaning up temp files">
+      <p className="muted" style={{ fontSize: 14 }}>
+        When an agent only deletes its own scratch entries directly in /tmp (for example rm -rf /tmp/work-1), Boss Man allows it at once, with no card for you or the CEO, and records the command and the agent in the permission history. Anything else, such as a path with .., a variable or a wildcard, a deeper path, or files in an agent's working copy, still goes to the CEO first. Turn this off to have every cleanup go to the CEO first.
+      </p>
+      <label>
+        <input
+          type="checkbox"
+          checked={on}
+          disabled={act.busy}
+          onChange={(e) =>
+            void act.run(async () => {
+              await api(`/api/companies/${company.id}`, { method: "PATCH", body: { autoTempCleanup: e.target.checked } });
+              onChanged();
+              return "Saved.";
+            })
+          }
+        />{" "}
+        Allow plain /tmp cleanups without asking
+      </label>
       {act.view}
     </Section>
   );
@@ -438,6 +671,7 @@ export function Chapters({ company }: { company: Company }) {
       ) : (
         list.data && <p>No chapter yet. The first starts the next time the CEO is woken.</p>
       )}
+      {!list.data && list.error && <LoadError what="the CEO's chapters" message={list.error.message} onRetry={list.reload} />}
       {past.length > 0 && (
         <div>
           <p className="label">Earlier chapters</p>

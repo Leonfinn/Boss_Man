@@ -114,6 +114,18 @@ describe("watchdog rules (BOS-58)", () => {
     expect(rules([ready({ unblockedAt: ago(20), stateChangedAt: ago(60), assigneeAgentId: null })], [], [done])).toEqual(["t1:unassigned"]);
   });
 
+  it("BOS-2875: a ready ticket whose assignee is at their limit is queued, not flagged, until it has sat 24 h", () => {
+    const done: SnapHold = { blockedTicketId: "t1", kind: "ticket", holderTicketId: "x", resolved: true };
+    const queued = (min: number) => ticket({ state: "ready", stateChangedAt: ago(min + 10), unblockedAt: ago(min), queuedBehind: ["BOS-1", "BOS-2"] });
+    expect(rules([queued(20)], [], [done])).toEqual([]);
+    expect(rules([queued(5 * 60)], [], [done])).toEqual([]);
+    const late = evaluate({ tickets: [queued(24 * 60)], runs: [], holds: [done] }, s, NOW);
+    expect(late.map((x) => x.rule)).toEqual(["unstarted"]);
+    expect(late[0]!.detail.queuedBehind).toEqual(["BOS-1", "BOS-2"]);
+    // Under their limit (no queuedBehind): flagged as before.
+    expect(rules([ticket({ state: "ready", stateChangedAt: ago(30), unblockedAt: ago(20) })], [], [done])).toEqual(["t1:unstarted"]);
+  });
+
   it("flags a crashed run, and a run that ended without moving the ticket, after the grace and only if nothing is scheduled", () => {
     const crashed = run({ startedAt: ago(5 + RUN_ENDED_GRACE_MS / 60_000), endedAt: ago(RUN_ENDED_GRACE_MS / 60_000), outcome: "error: Out of memory" });
     expect(rules([ticket({ stateChangedAt: ago(200) })], [crashed])).toEqual(["t1:run_crashed"]);
@@ -183,5 +195,86 @@ describe("watchdog rules (BOS-58)", () => {
     expect(hours).toEqual([2, 4, 8, 16, 24, 24, 24]);
     // A limit already longer than a day is never shortened by the cap.
     expect(backoffGapMs("stale_in_progress", { ...s, inProgressHours: 30 }, 3) / 3_600_000).toBe(30);
+  });
+});
+
+describe("in progress waiting on the check queue (BOS-1760)", () => {
+  // The agent asked for a quick check and ended its run: the usual shape behind the retro's five false flags.
+  const asked = run({ startedAt: ago(300), endedAt: ago(290) });
+
+  it("stays quiet while a quick check or a merge is queued or running, however long", () => {
+    // Without the check, the same ticket is flagged.
+    expect(rules([ticket({ stateChangedAt: ago(310) })], [asked])).toEqual(["t1:run_ended_unmoved"]);
+    expect(rules([ticket({ stateChangedAt: ago(310), checks: [{ from: ago(291), to: null }] })], [asked])).toEqual([]);
+    // Never ran on it at all (the idle_agent shape), check queued for hours: quiet too.
+    expect(rules([ticket({ stateChangedAt: ago(600), checks: [{ from: ago(500), to: null }] })])).toEqual([]);
+    // Picked up, asked, ended normally: the short idle rule is quiet while the check waits.
+    expect(rules([ticket({ stateChangedAt: ago(40), checks: [{ from: ago(31), to: null }] })], [run({ startedAt: ago(39), endedAt: ago(30) })])).toEqual([]);
+    // A check queued before the ticket last moved but still live counts as well.
+    expect(rules([ticket({ stateChangedAt: ago(200), checks: [{ from: ago(220), to: null }] })], [run({ startedAt: ago(230), endedAt: ago(210) })])).toEqual([]);
+    // A check queued in the future (clock skew in the backtest) is not a wait yet.
+    expect(rules([ticket({ stateChangedAt: ago(310), checks: [{ from: new Date(NOW.getTime() + 60_000), to: null }] })], [asked])).toEqual(["t1:run_ended_unmoved"]);
+  });
+
+  it("restarts the clock when the check ends, and flags at the usual limits if no run follows the result", () => {
+    // Result 14 min ago, no run since: under the short limit, quiet.
+    expect(rules([ticket({ stateChangedAt: ago(310), checks: [{ from: ago(291), to: ago(14) }] })], [run({ startedAt: ago(309), endedAt: ago(290) })])).toEqual([]);
+    // Picked-up shape: 15 min after the result with no run, flagged as before.
+    const picked = run({ startedAt: ago(309), endedAt: ago(290) });
+    const trip = evaluate({ tickets: [ticket({ stateChangedAt: ago(310), checks: [{ from: ago(291), to: ago(15) }] })], runs: [picked], holds: [] }, s, NOW);
+    expect(trip.map((x) => x.rule)).toEqual(["idle_agent"]);
+    expect(trip[0]!.detail.idleMs).toBe(15 * 60_000);
+    // Never ran on it: the short limit counts from the result, not from the move.
+    expect(rules([ticket({ stateChangedAt: ago(600), checks: [{ from: ago(500), to: ago(14) }] })])).toEqual([]);
+    expect(rules([ticket({ stateChangedAt: ago(600), checks: [{ from: ago(500), to: ago(15) }] })])).toEqual(["t1:idle_agent"]);
+    // Past the 45-minute grace from the result: "ended without moving", as with no check.
+    expect(rules([ticket({ stateChangedAt: ago(310), checks: [{ from: ago(291), to: ago(45) }] })], [picked])).toEqual(["t1:run_ended_unmoved"]);
+    // A run that straddled the move: the long rule, 2 h from the result.
+    const straddle = run({ startedAt: ago(320), endedAt: ago(290) });
+    expect(rules([ticket({ stateChangedAt: ago(310), checks: [{ from: ago(291), to: ago(119) }] })], [straddle])).toEqual([]);
+    expect(rules([ticket({ stateChangedAt: ago(310), checks: [{ from: ago(291), to: ago(120) }] })], [straddle])).toEqual(["t1:stale_in_progress"]);
+    // The long rule doesn't count check time as idle: 5 h in progress, 4 h of it in the queue, 10 min of run.
+    const early = run({ startedAt: ago(300), endedAt: ago(290) });
+    expect(rules([ticket({ stateChangedAt: ago(300) })], [early])).toEqual(["t1:stale_in_progress"]);
+    expect(rules([ticket({ stateChangedAt: ago(300), checks: [{ from: ago(290), to: ago(50) }] })], [early])).toEqual([]);
+  });
+
+  it("a check that ended before the ticket last moved doesn't restart anything", () => {
+    expect(rules([ticket({ stateChangedAt: ago(15), checks: [{ from: ago(300), to: ago(20) }] })])).toEqual(["t1:idle_agent"]);
+  });
+
+  // BOS-2714: the hand-in path. Handed in to review as "Being checked", then the check failed and the hold sent it back.
+  it("Being checked, then a failed check sends it back: quiet in review, and the clock starts again from the bounce", () => {
+    const handedIn = run({ startedAt: ago(200), endedAt: ago(190) });
+    // In review, check queued for over an hour (under the 3 h "line backed up" note): nobody is chased.
+    expect(rules([ticket({ state: "review", stateChangedAt: ago(170), checks: [{ from: ago(170), to: null, position: 3 }] })], [run({ startedAt: ago(180), endedAt: ago(170) })])).toEqual([]);
+    // Bounced to In progress when the check failed, and the bounce wake has not started a run: its last run was before the
+    // move, so the long rule applies, counted from the bounce (the 3 hours in review are not idle time).
+    const bounced = (min: number) => ticket({ stateChangedAt: ago(min), checks: [{ from: ago(190), to: ago(min) }] });
+    expect(rules([bounced(119)], [handedIn])).toEqual([]);
+    const trip = evaluate({ tickets: [bounced(120)], runs: [handedIn], holds: [] }, s, NOW);
+    expect(trip.map((x) => x.rule)).toEqual(["stale_in_progress"]);
+    expect(trip[0]!.detail.idleMs).toBe(120 * 60_000);
+    // The bounce wake started a run that ended without moving it: the short rules, from that run's end, as for any run.
+    expect(rules([bounced(60)], [handedIn, run({ id: "r2", startedAt: ago(59), endedAt: ago(15) })])).toEqual(["t1:idle_agent"]);
+  });
+});
+
+describe("review tickets 'Being checked' (BOS-2416)", () => {
+  const review = (over: Partial<SnapTicket> = {}) => ticket({ state: "review", stateChangedAt: ago(300), ...over });
+  it("raises no stale-review alert while the quick check is queued or running", () => {
+    expect(rules([review()])).toEqual(["t1:stale_review"]);
+    expect(rules([review({ checks: [{ from: ago(115), to: null, position: 4 }] })])).toEqual([]);
+    expect(rules([review({ checks: [{ from: ago(100), to: null }] })])).toEqual([]);
+  });
+  it("raises one 'check line backed up' note, with the place in line, once a queued check passes the limit", () => {
+    const trips = evaluate({ tickets: [review({ checks: [{ from: ago(181), to: null, position: 7 }] })], runs: [], holds: [] }, s, NOW);
+    expect(trips.map((x) => x.rule)).toEqual(["check_line_backed_up"]);
+    expect(trips[0]!.detail.queuePosition).toBe(7);
+    // A check that is already running is not a line problem.
+    expect(rules([review({ checks: [{ from: ago(400), to: null }] })])).toEqual([]);
+  });
+  it("keeps the stale-review alert once the check has finished", () => {
+    expect(rules([review({ checks: [{ from: ago(250), to: ago(200) }] })])).toEqual(["t1:stale_review"]);
   });
 });

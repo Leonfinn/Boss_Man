@@ -11,25 +11,55 @@ cat >"$T/bin/docker" <<'FAKE'
 echo "docker $*" >>"$FAKE_LOG"
 case "$*" in
   "run --rm"*) exit "${CANARY_RC:-0}" ;;
+  "builder prune"*) echo "Total: 1GB"; exit "${PRUNE_RC:-0}" ;;
+  "image prune"*) echo "Total reclaimed space: 1GB"; exit "${IMAGE_PRUNE_RC:-0}" ;;
   "image inspect --format"*) echo sha256:oldguard ;;
+  "image inspect boss-man-runner:current") [[ ${HAVE_CURRENT:-1} == 1 ]] || exit 1 ;;
   "ps -q"*) [[ ${HAVE_LAUNCHER:-1} == 1 ]] && echo launcher-1 || true ;;
 esac
 FAKE
 chmod +x "$T/bin/docker"
 cp "$here/update-runner.sh" "$T/repo/"
+mkdir -p "$T/repo/scripts"; cp "$here/prune-build-cache.sh" "$here/prune-images.sh" "$T/repo/scripts/"
 export PATH="$T/bin:$PATH" FAKE_LOG="$T/docker.log" BOSSMAN_DEPLOYER="$T/deployer" COMPOSE_PROFILES=launcher
 cd "$T/repo"
-run() { : >"$FAKE_LOG"; rm -f "$T/deployer/inbox/drain.json"; ./update-runner.sh "$@" >"$T/out" 2>&1; }
+run() { : >"$FAKE_LOG"; rm -f "$T/deployer/inbox/drain.json" "$T/deployer/inbox/drain-cancel.json"; ./update-runner.sh "$@" >"$T/out" 2>&1; }
+# The reason in a request file the script wrote ("none" when it carries no reason).
+reason_of() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(j.reason ?? "none")' "$1"; }
 logged() { grep -qF -- "$1" "$FAKE_LOG"; }
 
 # Default: image promoted, drain requested, no runner touched, and the launcher rebuilt (BOS-335).
 run
 logged "docker tag boss-man-runner:candidate boss-man-runner:current" || fail "image not promoted"
-logged "docker tag sha256:oldguard boss-man-netguard:previous" || fail "the previous network guard image was not kept"
+logged "docker tag sha256:oldguard boss-man-netguard:pending-previous" || fail "the old network guard was not held before the build (BOS-1417)"
+logged "docker tag boss-man-netguard:pending-previous boss-man-netguard:previous" || fail "the previous network guard image was not kept"
 logged "recreate-all" && fail "default recreated the runners"
 logged "compose up -d --no-build" && fail "default restarted compose runners"
 logged "docker compose build launcher" || fail "default did not rebuild the launcher"
 logged "compose up -d --no-deps launcher" || fail "default did not recreate the launcher"
+# BOS-2924: the build cache is pruned once, after the runner image build finished and before the canary runs.
+[[ $(grep -c "docker builder prune --force --filter until=168h" "$FAKE_LOG") == 1 ]] || fail "didn't prune the build cache once"
+b=$(grep -n "docker build --pull" "$FAKE_LOG" | head -1 | cut -d: -f1); p=$(grep -n "docker builder prune" "$FAKE_LOG" | head -1 | cut -d: -f1); c=$(grep -n "docker run --rm" "$FAKE_LOG" | head -1 | cut -d: -f1)
+((b < p && p < c)) || fail "the prune was not between the image build and the canary ($b, $p, $c)"
+# A prune that fails changes nothing about the result.
+PRUNE_RC=1 run || fail "a failing build cache prune failed the update"
+logged "docker builder prune" || fail "the failing prune was not tried"
+logged "docker tag boss-man-runner:candidate boss-man-runner:current" || fail "image not promoted after a failing prune"
+logged "docker compose build launcher" || fail "launcher not rebuilt after a failing prune"
+# BOS-2925: old untagged images are pruned once, after :current and :previous are tagged (so both are tagged, never
+# dangling), and never with --all, so neither can be removed.
+[[ $(grep -c "docker image prune --force --filter until=72h" "$FAKE_LOG") == 1 ]] || fail "didn't prune images once"
+! grep -Eq "image prune.* (-a|--all)( |$)" "$FAKE_LOG" || fail "the image prune removes tagged images"
+t1=$(grep -n "docker tag boss-man-runner:candidate boss-man-runner:current" "$FAKE_LOG" | head -1 | cut -d: -f1); ip=$(grep -n "docker image prune" "$FAKE_LOG" | head -1 | cut -d: -f1)
+((t1 < ip)) || fail "the image prune ran before the new image was tagged current ($t1, $ip)"
+# A failed canary keeps the old image and prunes no images (the update did not finish).
+CANARY_RC=1 run || true
+logged "docker image prune" && fail "pruned images after a failed canary (BOS-2925)"
+# An image prune that fails changes nothing about the result.
+IMAGE_PRUNE_RC=1 run || fail "a failing image prune failed the update"
+logged "docker image prune" || fail "the failing image prune was not tried"
+logged "docker compose build launcher" || fail "launcher not rebuilt after a failing image prune"
+run
 [[ -s $T/deployer/inbox/drain.json ]] || fail "no drain request written"
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "$T/deployer/inbox/drain.json" || fail "drain.json is not JSON"
 [[ $(find "$T/deployer/inbox" -type f | wc -l) == 1 ]] || fail "temp file left in the inbox"
@@ -53,7 +83,7 @@ logged "exec launcher-1 node dist/main.js recreate-all" || fail "--now did not r
 # No deployer folder (manual run): tells the owner where to start the drain, recreates nothing.
 saved="$BOSSMAN_DEPLOYER"; unset BOSSMAN_DEPLOYER
 run
-grep -q "Settings > Server and runner > Updates > Runner update" "$T/out" || fail "no manual instructions"
+grep -qF "Settings > Server and runner > Updates > Update runners (finish runs first)" "$T/out" || fail "no manual instructions"
 logged "recreate-all" && fail "manual run recreated the runners"
 # ...unless .env names the deployer folder, which is how a hand run finds it.
 echo "BOSSMAN_DEPLOYER=$saved" >.env
@@ -111,10 +141,95 @@ logged "--build-arg BOSSMAN_IMAGE_COMMIT=$head " || fail "the build did not stam
 # ...and the stamp is the 40-character sha the runner and the server both require.
 [[ $head =~ ^[0-9a-f]{40}$ ]] || fail "the checkout commit is not a full sha: $head"
 
-# A failed canary promotes nothing and asks for nothing.
+# BOS-1583: runner add-ons. Hand-set RUNNER_ADDONS in .env keeps working until the owner saves the tick boxes; the saved
+# file (inbox/runner-addons, written by the server) then wins; what was built is recorded in outbox/runner-addons.built.
+mkdir -p "$T/deployer/outbox"
+echo "RUNNER_ADDONS=agent-browser" >>.env
+run
+logged "--build-arg RUNNER_ADDONS=agent-browser " || fail "RUNNER_ADDONS from .env was not built: $(grep 'docker build --pull' "$FAKE_LOG")"
+[[ $(cat "$T/deployer/outbox/runner-addons.built") == agent-browser ]] || fail "the built add-ons were not recorded"
+echo "webkit,agent-browser" >"$T/deployer/inbox/runner-addons"
+run
+logged "--build-arg RUNNER_ADDONS=webkit,agent-browser " || fail "the saved tick boxes did not win over .env"
+[[ $(cat "$T/deployer/outbox/runner-addons.built") == webkit,agent-browser ]] || fail "the built record does not follow the saved choice"
+# Everything unticked is a plain image, even with .env naming an add-on.
+echo "" >"$T/deployer/inbox/runner-addons"
+run
+logged "--build-arg RUNNER_ADDONS= " || fail "an empty saved choice did not build the plain image"
+# Anything that is not a plain id list (the server can write inbox) is ignored with a warning, never built or shell-expanded.
+echo 'webkit;touch /tmp/x' >"$T/deployer/inbox/runner-addons"
+run
+logged "--build-arg RUNNER_ADDONS=agent-browser " || fail "a bad saved file was not ignored"
+grep -q "not a plain list of add-on ids" "$T/out" || fail "no warning for a bad saved file"
+# A symlink at the saved name is never followed.
+rm -f "$T/deployer/inbox/runner-addons"; echo "webkit" >"$T/victim2"; ln -s "$T/victim2" "$T/deployer/inbox/runner-addons"
+run
+logged "--build-arg RUNNER_ADDONS=agent-browser " || fail "a symlinked saved file was followed"
+rm -f "$T/deployer/inbox/runner-addons" "$T/deployer/outbox/runner-addons.built" .env
+
+# BOS-1955: the early "building" hold. On a good run it is asked for before the first docker build, and the real drain
+# replaces it with no cancel file; no deployer folder or no launcher means nothing is written at all.
+hold_probe="$T/hold-probe"
+# A docker wrapper that records, at the first build, whether the building hold file already exists and what it says.
+mv "$T/bin/docker" "$T/bin/docker.real"
+cat >"$T/bin/docker" <<'WRAP'
+#!/usr/bin/env bash
+if [[ $1 == build && ! -e $HOLD_PROBE ]]; then
+  if [[ -f $BOSSMAN_DEPLOYER/inbox/drain.json ]]; then cat "$BOSSMAN_DEPLOYER/inbox/drain.json" >"$HOLD_PROBE"; else echo none >"$HOLD_PROBE"; fi
+fi
+exec "$(dirname "$0")/docker.real" "$@"
+WRAP
+chmod +x "$T/bin/docker"
+export HOLD_PROBE="$hold_probe"
+rm -f "$hold_probe"; run
+grep -q '"reason":"building"' "$hold_probe" || fail "the building hold was not on file before the first docker build: $(cat "$hold_probe")"
+[[ $(reason_of "$T/deployer/inbox/drain.json") == none ]] || fail "the real drain did not replace the building hold"
+[[ ! -e $T/deployer/inbox/drain-cancel.json ]] || fail "a good update left a cancel file"
+grep -q "hold new work while the image is built" "$T/out" || fail "no message about the early hold"
+# No launcher: no drain would follow, so no early hold either.
+rm -f "$hold_probe"; HAVE_LAUNCHER=0 run
+grep -q none "$hold_probe" || fail "an early hold was written with no launcher: $(cat "$hold_probe")"
+[[ ! -e $T/deployer/inbox/drain-cancel.json ]] || fail "a cancel file was written with no launcher"
+# No deployer folder: nothing written anywhere.
+saved="$BOSSMAN_DEPLOYER"; unset BOSSMAN_DEPLOYER
+rm -f "$hold_probe"; run
+[[ $(find "$T/deployer/inbox" "$T/deployer/state" -type f 2>/dev/null | wc -l) == 0 ]] || fail "request files were written without a deployer folder"
+export BOSSMAN_DEPLOYER="$saved"
+# A failed build (the docker build itself exits non-zero) cancels the hold by itself.
+mv "$T/bin/docker.real" "$T/bin/docker.real.ok"
+cat >"$T/bin/docker.real" <<'BAD'
+#!/usr/bin/env bash
+echo "docker $*" >>"$FAKE_LOG"
+if [[ $1 == build && $* == *apps/runner/Dockerfile* ]]; then exit 7; fi
+case "$*" in
+  "image inspect --format"*) echo sha256:oldguard ;;
+  "ps -q"*) echo launcher-1 ;;
+esac
+BAD
+chmod +x "$T/bin/docker.real"
+if run; then fail "a failed build succeeded"; fi
+[[ $(reason_of "$T/deployer/inbox/drain.json") == building ]] || fail "a failed build changed the hold request"
+[[ -s $T/deployer/inbox/drain-cancel.json ]] || fail "a failed build did not cancel the building hold"
+mv -f "$T/bin/docker.real.ok" "$T/bin/docker.real"
+
+# A failed canary promotes nothing and asks for nothing (the early hold is cancelled, never turned into a real drain).
 if CANARY_RC=1 run; then fail "a failed canary succeeded"; fi
 logged "docker tag boss-man-runner:candidate" && fail "a failed canary was promoted"
 logged "boss-man-netguard:previous" && fail "a failed canary moved the network guard's :previous tag"
-[[ ! -e $T/deployer/inbox/drain.json ]] || fail "a failed canary asked for a drain"
+[[ $(reason_of "$T/deployer/inbox/drain.json") == building ]] || fail "a failed canary asked for a real drain"
+[[ -s $T/deployer/inbox/drain-cancel.json ]] || fail "a failed canary did not cancel the building hold"
+grep -q "runners keep running it" "$T/out" || fail "an update's failed canary lost its message"
+logged "compose up" && fail "a failed canary on an existing install started services"
+# BOS-1893: on a first install (no :current image) a failed canary still starts db, server and launcher, says so, and exits non-zero.
+if HAVE_CURRENT=0 CANARY_RC=1 run; then fail "a failed first-install canary succeeded"; fi
+logged "docker compose up -d --no-build db server launcher" || fail "a failed first-install canary did not start db, server, launcher"
+grep -q "first install" "$T/out" || fail "no first-install message"
+grep -q "runners keep running it" "$T/out" && fail "first install got the existing-install message"
+logged "recreate-all" && fail "a failed first-install canary recreated runners"
 if ./update-runner.sh --bogus >/dev/null 2>&1; then fail "unknown flag accepted"; fi
+# BOS-1913: each step prints its own Timing line, including the switch, and a total.
+run
+for step in "network guard build" "runner image build" "canary" "launcher rebuild" "runner switch" "total"; do
+  grep -q "^Timing: $step" "$T/out" || fail "no Timing line for $step: $(cat "$T/out")"
+done
 echo "update-runner.test.sh: ok"

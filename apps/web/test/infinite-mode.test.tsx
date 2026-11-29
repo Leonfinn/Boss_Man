@@ -44,7 +44,7 @@ describe("model picker infinite group (BOS-279)", () => {
     };
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) => json(url.includes("agent-templates") ? { templates: [] } : url.includes("/models") ? models : url.includes("funding-sources") ? [{ id: "fs1", name: "Synthetic Big", kind: "subscription", provider: "synthetic" }] : url.includes("/history") ? [] : url.includes("/agents") ? [agent] : [])),
+      vi.fn(async (url: string) => json(url.includes("agent-templates") ? { templates: [] } : url.includes("/models") ? models : url.includes("funding-sources") ? [{ id: "fs1", name: "Synthetic Big", kind: "subscription", provider: "synthetic" }] : url.includes("/history") ? [] : url.includes("/record") ? { days: 30, finished: 0, passedFirstTime: 0, sendBacks: 0, medianMergeMs: null, costPerFinishedMicros: null, recent: [] } : url.includes("/agents") ? [agent] : [])),
     );
     render(<Agents company={company} onChanged={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: "Backend" }));
@@ -67,7 +67,7 @@ describe("background run limit in Settings (BOS-279)", () => {
       }),
     );
     render(<RunLimits />);
-    const field = (await screen.findByLabelText(/Background \(infinite mode\) runs at once/)) as HTMLInputElement;
+    const field = (await screen.findByLabelText(/^Background agents at once \(0 to 16\) infinite mode/)) as HTMLInputElement;
     expect(field.value).toBe("2");
     expect(screen.getByText(/default 2/)).toBeTruthy();
     fireEvent.change(field, { target: { value: "3" } });

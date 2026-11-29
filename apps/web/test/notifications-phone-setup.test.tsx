@@ -2,9 +2,12 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NotifySettings } from "../src/api";
-import { Notifications } from "../src/pages/Notifications";
+import { NotificationSettings } from "../src/pages/settings/Notifications";
 
-// BOS-995: the "Set up your phone" box on the Notifications page. jsdom does no layout, so this checks what the
+// BOS-2327: the settings moved off the feed page; the old calls below render Settings → Notifications.
+const Notifications = (_: { feed: unknown; onChanged: () => void }) => <NotificationSettings companies={null} />;
+
+// BOS-995: the "Set up your phone" box on Settings → Notifications. jsdom does no layout, so this checks what the
 // box says at a 360px phone window and that its long strings are set to wrap rather than push the page wide.
 
 afterEach(() => {
@@ -76,6 +79,23 @@ describe("iPhone Focus note", () => {
     render(<Notifications feed={{ items: [], unread: 0 }} onChanged={() => {}} />);
     await screen.findByRole("button", { name: /save/i });
     expect(screen.queryByTestId("phone-iphone-note")).toBeNull();
+  });
+});
+
+describe("Phone type (BOS-1484)", () => {
+  const notes = async (phoneType: NotifySettings["phoneType"]) => {
+    stub(settings({ phoneType }));
+    render(<Notifications feed={{ items: [], unread: 0 }} onChanged={() => {}} />);
+    await screen.findByLabelText("My phone");
+    const out = { iphone: !!screen.queryByTestId("phone-iphone-note"), android: !!screen.queryByTestId("phone-android-note") };
+    cleanup();
+    return out;
+  };
+  it("shows only the chosen phone's note; both or unset show both", async () => {
+    expect(await notes("android")).toEqual({ iphone: false, android: true });
+    expect(await notes("iphone")).toEqual({ iphone: true, android: false });
+    expect(await notes("both")).toEqual({ iphone: true, android: true });
+    expect(await notes(null)).toEqual({ iphone: true, android: true });
   });
 });
 

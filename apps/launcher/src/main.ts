@@ -2,7 +2,7 @@
 //   BOSSMAN_DATA           host folder for company data, mounted at the same path here
 //   BOSSMAN_RUNNER_NETWORK the compose network runners join (default boss-man_default)
 //   BOSSMAN_RUNNER_URL     where runners reach the server (default ws://server:3100/api/runner/connect)
-//   BOSSMAN_RUNNER_MEMORY  optional upper bound on a runner's memory, e.g. 8g. Normally unset: "Checks at once" in Settings sizes it (BOS-993)
+//   BOSSMAN_RUNNER_MEMORY  optional runner memory, e.g. 8g: an upper bound until the server sends Agents at once, then the size itself. Normally unset: "Agents at once" and "Checks at once" in Settings size it (BOS-993, BOS-1498)
 //   BOSSMAN_RUNNER_PIDS    process and thread limit per runner (default 4096)
 //   BOSSMAN_RUNNER_CPU_SHARES  CPU weight per runner against 1024 for the server and database (default 512)
 //   BOSSMAN_CHECK_SLOTS         optional upper bound on the full checks a runner may run at once. Normally unset: "Checks at once" in Settings decides (BOS-993)
@@ -16,15 +16,32 @@
 // `node dist/main.js recreate-all` puts every runner on the current image at once, cutting runs off (scripts/update-runner.sh --now).
 // For a setting change use scripts/update-runner.sh --settings, which drains first (BOS-594).
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { dropToUnprivileged, hostPathOfMount, noteSocketGroup } from "./startup.js";
 import { allowedThreads, formatCpuList, parseReservedThreads, planReserve, siblingsFromSysfs } from "./cpu-layout.js";
 import { dockerClient } from "./docker.js";
+import { sweepOwnVolumes } from "./volume-sweep.js";
+import { clearLegacyVolumes, renderResult } from "./legacy-volumes.js";
 import { watchGuardEvents } from "./guard-events.js";
 import { CHECKS_FILE, launcher, launcherServer } from "./launcher.js";
-import { listLabel, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, type LauncherConfig } from "./spec.js";
+import { releaseReader } from "./release-current.js";
+import { checkSetup, explainError } from "./selfcheck.js";
+import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parsePackVolume, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, type LauncherConfig } from "./spec.js";
 
 const env = process.env;
+// The image install (BOS-974) starts as root with SETUID/SETGID only; this joins the Docker socket's group and drops to uid 1000 before anything else.
+console.log(JSON.stringify({ at: new Date().toISOString(), msg: "privileges", detail: dropToUnprivileged(env.DOCKER_SOCKET ?? "/var/run/docker.sock") }));
+// Say so in the log if the socket's group is not the one the last start saw. Only a log line: a failure here never stops the launcher.
+try {
+  const sock = env.DOCKER_SOCKET ?? "/var/run/docker.sock";
+  const file = path.join(path.dirname(env.BOSSMAN_LAUNCHER_KEY_FILE ?? "/run/launcher/key"), "socket_gid");
+  const line = noteSocketGroup(file, statSync(sock).gid, (f) => (existsSync(f) ? readFileSync(f, "utf8") : null), (f, b) => writeFileSync(f, b));
+  if (line) console.log(JSON.stringify({ at: new Date().toISOString(), msg: "socket-group", detail: line }));
+} catch {
+  /* optional note only */
+}
 const dataRoot = env.BOSSMAN_DATA;
 if (!dataRoot || !path.isAbsolute(dataRoot)) {
   console.error("Set BOSSMAN_DATA to an absolute host folder, mounted at the same path in this container.");
@@ -39,15 +56,22 @@ function hostMemoryBytes(): number | undefined {
     return undefined;
   }
 }
-/** The "Checks at once" the server last sent, kept in a file under the data folder (BOS-993). */
-function savedSlots(): number | undefined {
+/** What the server last sent, kept in a file under the data folder: "Checks at once" (BOS-993), the agents number and the kept memory (BOS-1498). */
+function saved(): { slots?: number; agents?: number; kept?: KeptMemory } {
   try {
-    const n = Number((JSON.parse(readFileSync(path.join(dataRoot!, CHECKS_FILE), "utf8")) as { slots?: unknown }).slots);
-    return Number.isInteger(n) && n >= 1 && n <= 16 ? n : undefined;
+    const v = JSON.parse(readFileSync(path.join(dataRoot!, CHECKS_FILE), "utf8")) as { slots?: unknown; agents?: unknown; kept?: { bytes?: unknown; slots?: unknown; agents?: unknown } };
+    const whole = (x: unknown, lo: number, hi: number) => (typeof x === "number" && Number.isInteger(x) && x >= lo && x <= hi ? x : undefined);
+    const slots = whole(v.slots, 1, 16);
+    const agents = whole(v.agents, 0, MAX_AGENTS);
+    const k = v.kept;
+    const kept = k && whole(k.bytes, 1, Number.MAX_SAFE_INTEGER) !== undefined && whole(k.slots, 1, 16) !== undefined && whole(k.agents, 0, MAX_AGENTS) !== undefined ? (k as KeptMemory) : undefined;
+    return { ...(slots ? { slots } : {}), ...(agents !== undefined ? { agents } : {}), ...(kept ? { kept } : {}) };
   } catch {
-    return undefined;
+    return {};
   }
 }
+const savedChecks = saved();
+const savedSlots = () => savedChecks.slots;
 const cpuPlan = planReserve(parseReservedThreads(env.BOSSMAN_RESERVED_THREADS), allowedThreads(), siblingsFromSysfs);
 console.log(JSON.stringify({ at: new Date().toISOString(), msg: "cpu reserve", on: cpuPlan.on, reason: cpuPlan.reason }));
 const cfg: LauncherConfig = {
@@ -55,6 +79,8 @@ const cfg: LauncherConfig = {
   ...(cpuPlan.on ? { cpuset: formatCpuList(cpuPlan.runnerThreads) } : {}),
   dataRoot,
   stack: parseStack(env.BOSSMAN_STACK),
+  packVolume: parsePackVolume(env.BOSSMAN_CLAUDE_PACK_VOLUME),
+  installLabel: parseInstallLabel(env.BOSSMAN_INSTALL_LABEL),
   network: env.BOSSMAN_RUNNER_NETWORK ?? "boss-man_default",
   serverUrl: env.BOSSMAN_RUNNER_URL ?? "ws://server:3100/api/runner/connect",
   memoryBytes: parseMemory(env.BOSSMAN_RUNNER_MEMORY),
@@ -68,18 +94,44 @@ const cfg: LauncherConfig = {
   // Nothing saved yet: the default setting (1) sizes the runner when the host has no .env slot or memory value (the cleaned-up
   // state), so a runner made before the server's first push is not left on the old 4 GB. With .env values, they apply as before.
   ...(savedSlots() ? { requestedSlots: savedSlots() } : env.BOSSMAN_CHECK_SLOTS?.trim() || env.BOSSMAN_RUNNER_MEMORY?.trim() ? {} : { requestedSlots: 1 }),
+  // BOS-1498: the agents number and kept memory come only with saved slots, so a stray file can't size a runner on its own.
+  ...(savedSlots() && savedChecks.agents !== undefined ? { requestedAgents: savedChecks.agents } : {}),
+  ...(savedSlots() && savedChecks.kept ? { kept: savedChecks.kept } : {}),
   opencodeSessionDays: parseOpencodeSessionDays(env.BOSSMAN_OPENCODE_SESSION_DAYS),
   pnpmStoreDir: parsePnpmStoreDir(env.PNPM_STORE_DIR),
   cpus: parseCpus(env.BOSSMAN_RUNNER_CPUS),
   guardMode: parseGuardMode(env.BOSSMAN_NETGUARD),
   guardAllow: parseAllow(env.BOSSMAN_NETGUARD_ALLOW),
+  runnerImage: parseImageRef("BOSSMAN_RUNNER_IMAGE", env.BOSSMAN_RUNNER_IMAGE),
+  netguardImage: parseImageRef("BOSSMAN_NETGUARD_IMAGE", env.BOSSMAN_NETGUARD_IMAGE),
 };
-const docker = dockerClient(env.DOCKER_SOCKET ?? "/var/run/docker.sock");
+// BOS-1227: BOSSMAN_RELEASE_FILE names the updater's `release-current` file (a read-only volume); unset or missing = the environment images.
+cfg.release = releaseReader(env.BOSSMAN_RELEASE_FILE?.trim() || undefined, { runner: cfg.runnerImage, netguard: cfg.netguardImage }, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg })));
+const socketPath = env.DOCKER_SOCKET ?? "/var/run/docker.sock";
+const docker = dockerClient(socketPath);
+// BOSSMAN_DATA_HOST=auto: the data folder is a named volume; ask Docker where it is on the host (BOS-974). A path = use that. Empty = BOSSMAN_DATA is a host path too.
+if (env.BOSSMAN_DATA_HOST?.trim()) {
+  cfg.hostDataRoot = env.BOSSMAN_DATA_HOST.trim() === "auto" ? hostPathOfMount(await docker.inspect(os.hostname()), dataRoot) : env.BOSSMAN_DATA_HOST.trim();
+  console.log(JSON.stringify({ at: new Date().toISOString(), msg: "data folder", inside: dataRoot, onHost: cfg.hostDataRoot }));
+}
 const api = launcher(cfg, docker);
 
 if (process.argv[2] === "recreate-all") {
   const done = await api.recreateAll();
   console.log(done.length ? `Recreated: ${done.join(", ")}` : "No runners to recreate.");
+  process.exit(0);
+}
+
+// BOS-2936: `node dist/main.js clear-old-volumes` is a dry run that lists the old unlabelled orphan volumes it can prove are Boss Man's;
+// `... clear-old-volumes --approve <plan id>` removes exactly that approved list (legacy-volumes.ts).
+if (process.argv[2] === "clear-old-volumes") {
+  const flag = process.argv[3];
+  const approved = flag === "--approve" ? process.argv[4] : undefined;
+  if (flag && (flag !== "--approve" || !approved || !/^[0-9a-f]{16}$/.test(approved))) {
+    console.error("Usage: clear-old-volumes [--approve <16-character plan id from the dry run>]");
+    process.exit(2);
+  }
+  console.log(renderResult(await clearLegacyVolumes(docker, runnerImageOf(cfg), approved)));
   process.exit(0);
 }
 
@@ -91,7 +143,17 @@ if (key.length < 32) {
   process.exit(1);
 }
 
-const server = launcherServer(api, key);
+// BOS-1892: check the set-up at start and name each fix in the log; the compose healthcheck (dist/check.js) shows it in `docker compose ps`.
+const setup = { dataRoot, socketPath };
+// BOS-1227: a fresh data volume has no `companies` folder (the first launcher the updater makes starts on an empty one, and its health check
+// wants the folder). Make it; an existing one is left alone, and a folder it cannot make is reported by the check just below.
+try {
+  mkdirSync(path.join(dataRoot, "companies"), { recursive: true, mode: 0o755 });
+} catch {
+  /* checkSetup names the problem */
+}
+for (const p of checkSetup(setup)) console.error(JSON.stringify({ at: new Date().toISOString(), msg: "launcher set-up problem", problem: p.what, fix: p.message }));
+const server = launcherServer(api, key, undefined, (err) => explainError(err, setup));
 server.listen(Number(env.PORT ?? 3105), "0.0.0.0", () => console.log(JSON.stringify({ at: new Date().toISOString(), msg: "launcher listening", network: cfg.network })));
 // The network guard (BOS-324) must be in the runner's namespace. BOS-335: the 5 s timer is the backstop, and Docker's
 // own events make the common case (a runner restarted by itself) re-guard at once. Checks never overlap: one is
@@ -136,6 +198,19 @@ const heal = () =>
     (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "could not make runner again; will retry", error: String((err as Error)?.message ?? err) })),
   );
 setInterval(() => void heal(), 5_000).unref();
+// BOS-2926: once at start, then hourly, remove this stack's own unused anonymous volumes (see volume-sweep.ts for how ownership is proved).
+const sweepVolumes = async () => {
+  try {
+    const self = await docker.inspect(os.hostname());
+    const owner = { composeProject: self?.Config.Labels?.["com.docker.compose.project"] || undefined, stack: cfg.stack };
+    const removed = await sweepOwnVolumes(docker, owner);
+    if (removed.length) console.log(JSON.stringify({ at: new Date().toISOString(), msg: "removed unused anonymous volumes", count: removed.length }));
+  } catch (err) {
+    console.error(JSON.stringify({ at: new Date().toISOString(), msg: "unused volume sweep failed; will retry", error: String((err as Error)?.message ?? err) }));
+  }
+};
+void sweepVolumes();
+setInterval(() => void sweepVolumes(), 3_600_000).unref();
 const stop = () => {
   guardWatch.stop();
   server.close(() => process.exit(0));

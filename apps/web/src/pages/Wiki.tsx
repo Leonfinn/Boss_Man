@@ -1,7 +1,8 @@
 // The company wiki (R69): Markdown pages the owner and agents share. Pages written for a
 // ticket link back to it, and every save is kept, so an older version can be put back.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Menu as MenuIcon } from "lucide-react";
+import { Check, Link as LinkIcon, Menu as MenuIcon } from "lucide-react";
+import { NoCompany } from "../components/NoCompany";
 import { api, type Company } from "../api";
 import { useFormDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
@@ -12,11 +13,52 @@ import { when } from "./Runs";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { NotFoundBlock } from "../components/NotFoundBlock";
 import { Loader } from "../components/Loader";
+import { LoadError } from "../components/LoadError";
+import { DeletedNotice, DeletedPages } from "../components/DeletedPages";
+import { WikiCompare } from "../components/WikiCompare";
+import { download } from "../csv";
+import { COPIED_MS, CopyLinkButton } from "../components/CopyLinkButton";
+import { copyText } from "../clipboard";
+import { OUTLINE_MIN, headingAt, readOutline, sectionHash, sectionLink, type OutlineEntry } from "../wiki-outline";
 
 type PageRow = { id: string; slug: string; folder: string; title: string; ticketId: string | null; updatedAt: string; updatedBy: string | null };
 type Revision = { id: string; createdAt: string; agent: string | null; runId: string | null; size?: number };
 // revisionCount is every version, which can be more than the first page the page carries (BOS-496).
-type PageDetail = { id: string; slug: string; folder: string; title: string; body: string; updatedAt: string; updatedBy: string | null; revisions: Revision[]; revisionCount?: number; tickets: Array<{ id: string; title: string }> };
+type PageDetail = { id: string; slug: string; folder: string; title: string; body: string; updatedAt: string; updatedBy: string | null; createdAt?: string; createdBy?: string | null; editors?: number; revisions: Revision[]; revisionCount?: number; tickets: Array<{ id: string; title: string }>; links?: string[]; missingLinks?: string[]; linkedFrom?: string[] };
+
+/** Under the page body: the pages it links to, its [[slug]]s to no page, and the pages that link to it (BOS-2366). */
+/** "12 versions, 4 people"; just the count when the server did not say how many people edited. */
+function historyLabel(versions: number, editors?: number): string {
+  if (!editors) return String(versions);
+  return `${versions} ${versions === 1 ? "version" : "versions"}, ${editors} ${editors === 1 ? "person" : "people"}`;
+}
+
+function PageLinks({ companyId, p }: { companyId: string; p: PageDetail }) {
+  const rows: Array<[string, string[], boolean]> = [
+    ["Links to", p.links ?? [], true],
+    ["Missing pages", p.missingLinks ?? [], false],
+    ["Linked from", p.linkedFrom ?? [], true],
+  ];
+  if (rows.every(([, slugs]) => !slugs.length)) return null;
+  return (
+    <section aria-label="Links" style={{ borderTop: "1px solid var(--line)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }}>
+      <h3 style={{ fontSize: 15, fontWeight: 600 }}>Links</h3>
+      {rows.map(([label, slugs, live]) =>
+        slugs.length ? (
+          <p key={label}>
+            <span className="muted">{label}: </span>
+            {slugs.map((s, i) => (
+              <span key={s}>
+                {i > 0 && ", "}
+                {live ? <a href={`#/wiki/${companyId}/${s}`}>{s}</a> : <span title="No page has this address yet">{s} (no such page)</span>}
+              </span>
+            ))}
+          </p>
+        ) : null,
+      )}
+    </section>
+  );
+}
 type OldVersion = { id: string; title: string; body: string; createdAt: string; agent: string | null };
 
 type Draft = { title: string; body: string; folder: string };
@@ -146,8 +188,9 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
   // Versions opened from "Show older versions", older than the first page the page carries (BOS-496).
   const [older, setOlder] = useState<{ rows: Revision[]; busy: boolean; error: string | null }>({ rows: [], busy: false, error: null });
   const [old, setOld] = useState<OldVersion | null>(null);
+  const [cmp, setCmp] = useState<{ from: string; to: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => (setEditing(false), setHistory(false), setOlder({ rows: [], busy: false, error: null }), setOld(null)), [slug]);
+  useEffect(() => (setCmp(null), setEditing(false),setHistory(false), setOlder({ rows: [], busy: false, error: null }), setOld(null), setCopied(null)), [slug]);
   const p = page.data;
   const versions = [...(p?.revisions ?? []), ...older.rows];
   const hasMore = !!p && versions.length < (p.revisionCount ?? p.revisions.length);
@@ -170,6 +213,44 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
     heading?.scrollIntoView({ block: "start" });
   }, [p?.id, section]);
 
+  // "On this page" (BOS-2443): read from the rendered body, so its ids are the ones the headings carry.
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [outline, setOutline] = useState<OutlineEntry[]>([]);
+  const shownBody = (old ?? p)?.body;
+  useEffect(() => setOutline(bodyRef.current ? readOutline(bodyRef.current) : []), [shownBody, editing]);
+  // Indent from the page's top heading level, so a page that starts at ## isn't pushed in a step.
+  const topLevel = Math.min(...outline.map((o) => o.level));
+  // The address changes with replaceState, not location.hash: a hash change re-routes and remounts the page,
+  // which would load it again just to scroll. The landing effect above handles the same address when opened.
+  const jump = (e: OutlineEntry) => {
+    if (!p || !bodyRef.current) return;
+    headingAt(bodyRef.current, e.index)?.scrollIntoView({ block: "start" });
+    window.history.replaceState(window.history.state, "", sectionHash(companyId, p.slug, e.id));
+  };
+  const [copied, setCopied] = useState<{ id: string; ok: boolean; link: string; title: string } | null>(null);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(copiedTimer.current), []);
+  const copySection = async (id: string, title: string) => {
+    if (!p) return;
+    const link = sectionLink(companyId, p.slug, id);
+    const ok = await copyText(link);
+    clearTimeout(copiedTimer.current);
+    setCopied({ id, ok, link, title });
+    if (ok) copiedTimer.current = setTimeout(() => setCopied(null), COPIED_MS);
+  };
+  // Inside each heading: an icon only, so it adds nothing to the heading's text (the outline and landing read it).
+  // If copying fails here, the address shows beside the heading, selected, to copy by hand.
+  const sectionAction = (id: string, title: string) => (
+    <>
+      <button type="button" className="heading-link" aria-label={`Copy link to this section (${title.trim()})`} title="Copy link to this section" onClick={() => void copySection(id, title)}>
+        {copied?.id === id && copied.ok ? <Check size={15} aria-hidden /> : <LinkIcon size={15} aria-hidden />}
+      </button>
+      {copied?.id === id && !copied.ok && (
+        <input className="mono heading-link-field" aria-label="Section address" readOnly value={copied.link} autoFocus onFocus={(e) => e.currentTarget.select()} />
+      )}
+    </>
+  );
+
   const save = async (v: Draft) => {
     // The owner is replacing the page they just edited, so the agent shrink guard never blocks their own save.
     const saved = await api<{ slug: string }>(`/api/companies/${companyId}/wiki/${slug}`, { method: "PUT", body: { ...v, replace: true } });
@@ -181,7 +262,9 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
     else page.reload();
   };
   const remove = async () => {
-    if (!p || !window.confirm(`Delete "${p.title}" and its history? This can't be undone.`)) return;
+    const from = p?.linkedFrom?.length ?? 0;
+    const linkedHere = from ? ` ${from} ${from === 1 ? "page links" : "pages link"} here.` : "";
+    if (!p || !window.confirm(`Delete "${p.title}"?${linkedHere} It waits 30 days under Deleted pages, where you can restore it.`)) return;
     try {
       await api(`/api/companies/${companyId}/wiki/${slug}`, { method: "DELETE" });
       onChanged();
@@ -214,8 +297,9 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
     }
   };
 
-  if (page.error) return page.error.status === 404 ? <NotFound companyId={companyId} slug={slug} /> : away(page.error) ? null : <p className="error" role="alert">{page.error.message}</p>;
-  if (!p) return null;
+  if (page.error) return page.error.status === 404 ? <NotFound companyId={companyId} slug={slug} /> : away(page.error) ? null : <LoadError what="the page" message={page.error.message} onRetry={page.reload} />;
+  if (!p) return <Loader label="Loading the page" />;
+  if ("deleted" in p) return <DeletedNotice companyId={companyId} slug={slug} stub={p as never} onRestored={() => (onChanged(), page.reload())} />;
   if (editing) return <Editor draftKey={`wiki/${companyId}/${slug}`} initial={{ title: p.title, body: p.body, folder: p.folder }} folders={folders} onSave={save} onCancel={() => setEditing(false)} saveLabel="Save page" />;
   return (
     <article className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -228,6 +312,12 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
           )}
           <h2 style={{ fontSize: 22, fontWeight: 600 }}>{p.title}</h2>
           <p className="muted" style={{ fontSize: 13 }}>
+            {p.createdAt && (
+              <>
+                Created {new Date(p.createdAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}
+                {p.createdBy ? ` by ${p.createdBy}` : ""} ·{" "}
+              </>
+            )}
             Changed {when(p.updatedAt)} by {p.updatedBy ?? "you"}
             {p.tickets.length > 0 && (
               <>
@@ -242,15 +332,19 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
             )}
           </p>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "flex-start" }}>
           <button type="button" className="btn" onClick={() => setEditing(true)}>
             Edit
           </button>
+          <CopyLinkButton />
           <button type="button" className="btn" onClick={() => onNewHere(p.folder)}>
             New page here
           </button>
           <button type="button" className="btn" aria-expanded={history} onClick={() => setHistory((h) => !h)}>
-            History ({p.revisionCount ?? p.revisions.length})
+            History ({historyLabel(p.revisionCount ?? p.revisions.length, p.editors)})
+          </button>
+          <button type="button" className="btn" onClick={() => download(`${p.slug.replace(/\//g, "-")}.md`, p.body, "text/markdown;charset=utf-8")}>
+            Download
           </button>
           <button type="button" className="btn" onClick={() => void remove()}>
             Delete
@@ -268,6 +362,14 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
                 by {r.agent ?? "you"}
                 {typeof r.size === "number" && <span className="muted"> · {r.size.toLocaleString("en-GB")} characters</span>}
                 {i === 0 && " (current)"}
+                {versions[i + 1] && (
+                  <>
+                    {" · "}
+                    <button type="button" className="link" onClick={() => setCmp({ from: (versions[i + 1] as Revision).id, to: r.id })}>
+                      Compare
+                    </button>
+                  </>
+                )}
                 {r.runId && (
                   <>
                     {" · "}
@@ -290,6 +392,19 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
           )}
         </section>
       )}
+      {cmp && (
+        <WikiCompare
+          companyId={companyId}
+          versions={versions}
+          from={cmp.from}
+          to={cmp.to}
+          onClose={() => setCmp(null)}
+          onRestore={(id) => {
+            setCmp(null);
+            void restoreOld(id);
+          }}
+        />
+      )}
       {old && (
         <div className="banner" role="status" style={{ flexWrap: "wrap" }}>
           <span>
@@ -303,7 +418,33 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
           </button>
         </div>
       )}
-      <Markdown text={(old ?? p).body} linkContext={{ companyId }} />
+      {outline.length >= OUTLINE_MIN && (
+        <details className="wiki-outline">
+          <summary>On this page ({outline.length})</summary>
+          <ul>
+            {outline.map((e) => (
+              <li key={e.index} style={{ paddingLeft: (e.level - topLevel) * 16 }}>
+                <a
+                  href={sectionHash(companyId, p.slug, e.id)}
+                  onClick={(ev) => {
+                    ev.preventDefault();
+                    jump(e);
+                  }}
+                >
+                  {e.text}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      <span className="sr-only" role="status">
+        {copied ? (copied.ok ? `Link to "${copied.title.trim()}" copied.` : "Couldn't copy here. The address is shown beside the heading, selected, to copy by hand.") : ""}
+      </span>
+      <div ref={bodyRef}>
+        <Markdown text={(old ?? p).body} linkContext={{ companyId }} headingAction={sectionAction} />
+      </div>
+      {!old && <PageLinks companyId={companyId} p={p} />}
       {error && (
         <p className="error" role="alert">
           {error}
@@ -316,7 +457,7 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
 /** Not a stored page: the server builds it when asked (R84). "~" can't appear in a page address. */
 const BRIEF = "~brief";
 
-type Semantic = { enabled: boolean; baseUrl: string; model: string; dims: number; secretId: string | null; status?: { pages: number; indexed: number; lastError: { message: string; at: string } | null } };
+type Semantic = { enabled: boolean; baseUrl: string; model: string; dims: number; secretId: string | null; ownerAnswers: boolean; ticketMeaning: boolean; status?: { pages: number; indexed: number; lastError: { message: string; at: string } | null } };
 
 /** Semantic search: off by default. The key is a secret from the encrypted store. */
 function SemanticSettings({ companyId }: { companyId: string }) {
@@ -338,9 +479,9 @@ function SemanticSettings({ companyId }: { companyId: string }) {
   const save = (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
-    api(`/api/companies/${companyId}/wiki-semantic`, { method: "PUT", body: { enabled: v.enabled, baseUrl: v.baseUrl, model: v.model, secretId: v.secretId } })
+    api(`/api/companies/${companyId}/wiki-semantic`, { method: "PUT", body: { enabled: v.enabled, baseUrl: v.baseUrl, model: v.model, secretId: v.secretId, ownerAnswers: v.ownerAnswers, ticketMeaning: v.ticketMeaning } })
       .then(
-        () => (sv.markSaved(), setMsg(v.enabled ? "Saved. Pages are being embedded in the background." : "Saved.")),
+        () => (sv.markSaved(), setMsg(v.enabled || v.ownerAnswers || v.ticketMeaning ? "Saved. Embedding runs in the background." : "Saved.")),
         (err: Error) => setMsg(err.message),
       )
       .finally(() => setBusy(false));
@@ -353,6 +494,18 @@ function SemanticSettings({ companyId }: { companyId: string }) {
         <label>
           <input type="checkbox" checked={v.enabled} onChange={(e) => setV({ ...v, enabled: e.target.checked })} /> Search by meaning as well as words
         </label>
+        <label>
+          <input type="checkbox" checked={v.ownerAnswers} onChange={(e) => setV({ ...v, ownerAnswers: e.target.checked })} /> Also search your past answers by meaning
+        </label>
+        <small className="muted" style={{ marginTop: -8 }}>
+          Before anyone asks you something, Boss Man checks whether you already answered it (cards, ticket messages, chat and the CEO's notes). That check always matches by words. Tick this to also catch the same question in different words: your answers and messages are then sent to the provider below too. Off by default.
+        </small>
+        <label>
+          <input type="checkbox" checked={v.ticketMeaning} onChange={(e) => setV({ ...v, ticketMeaning: e.target.checked })} /> Also search tickets and the CEO's earlier advice by meaning
+        </label>
+        <small className="muted" style={{ marginTop: -8 }}>
+          Before the CEO creates a ticket, Boss Man checks for open or recently finished tickets with similar titles. Tick this to also catch the same idea in different words, and to show the CEO the closest tickets, wiki pages and its own earlier advice to you when you write to it. Ticket text and the CEO's replies are then sent to the provider below. Needs the API key below; it is saved with the rest. Off by default.
+        </small>
         <div className="field">
           <label htmlFor="sem-url">Provider address</label>
           <input id="sem-url" value={v.baseUrl} onChange={(e) => setV({ ...v, baseUrl: e.target.value })} />
@@ -407,11 +560,11 @@ function SemanticSettings({ companyId }: { companyId: string }) {
 
 function BriefView({ companyId }: { companyId: string }) {
   const brief = usePoll((signal) => api<{ markdown: string }>(`/api/companies/${companyId}/brief`, { signal }), 30_000, companyId);
-  if (brief.error && !away(brief.error)) return <p className="error" role="alert">{brief.error.message}</p>;
-  if (!brief.data) return null;
+  if (brief.error && !away(brief.error)) return <LoadError what="the company brief" message={brief.error.message} onRetry={brief.reload} />;
+  if (!brief.data) return <Loader label="Loading the company brief" />;
   return (
     <article className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <h2 style={{ fontSize: 22, fontWeight: 600 }}>Company brief</h2>
+      <h2 style={{ fontSize: 22, fontWeight: 600 }}>Agents' briefing</h2>
       <Markdown text={brief.data.markdown} linkContext={{ companyId }} />
     </article>
   );
@@ -449,6 +602,160 @@ type OpenFolders = Record<string, boolean>;
 /** Which folders are open. A folder the reader has touched keeps their choice; the rest open when the page in them is open. */
 function folderOpen(over: OpenFolders, key: string, currentFolder: string): boolean {
   return over[key] ?? `${currentFolder}/`.startsWith(`${key.slice(1)}/`);
+}
+
+const RECENT_KEY = "wiki-recent-open";
+
+const DAY_MS = 86_400_000;
+export const STALE_DAYS = 30;
+const STALE_SHOWN = 20;
+
+/** Pages last changed more than 30 days before `now`, oldest first, each with whole days since the change. */
+export function stalePages<T extends { updatedAt: string }>(pages: T[], now: number): { page: T; days: number }[] {
+  return pages
+    .map((page) => ({ page, at: Date.parse(page.updatedAt) }))
+    .filter((x) => Number.isFinite(x.at) && now - x.at > STALE_DAYS * DAY_MS)
+    .sort((a, b) => a.at - b.at)
+    .map((x) => ({ page: x.page, days: Math.floor((now - x.at) / DAY_MS) }));
+}
+
+/** "Not changed in 30 days (N)": the stalest pages first, 20 shown and the rest behind "Show all". */
+function StalePages({ pages, companyId, current, onPick }: { pages: PageRow[]; companyId: string; current: string | undefined; onPick: () => void }) {
+  const [all, setAll] = useState(false);
+  const stale = stalePages(pages, Date.now());
+  const shown = all ? stale : stale.slice(0, STALE_SHOWN);
+  return (
+    <details className="wiki-recent wiki-stale">
+      <summary>Not changed in {STALE_DAYS} days ({stale.length})</summary>
+      {stale.length === 0 && <p className="muted">No page is older than {STALE_DAYS} days.</p>}
+      <ul>
+        {shown.map(({ page: p, days }) => (
+          <li key={p.id}>
+            <a href={`#/wiki/${companyId}/${p.slug}`} aria-current={p.slug === current ? "page" : undefined} onClick={onPick} title={p.title}>
+              <span className="t">{p.title}</span>
+              <small>
+                {p.folder ? `${p.folder} · ` : ""}
+                {days} days ago by {p.updatedBy ?? "you"}
+              </small>
+            </a>
+          </li>
+        ))}
+      </ul>
+      {stale.length > STALE_SHOWN && (
+        <button type="button" className="chip" onClick={() => setAll(!all)}>
+          {all ? "Show fewer" : `Show all ${stale.length}`}
+        </button>
+      )}
+    </details>
+  );
+}
+
+/** The 10 pages changed last, newest first, above the folders. Collapsible; the choice is kept in this browser. */
+function RecentlyChanged({ pages, companyId, current, onPick }: { pages: PageRow[]; companyId: string; current: string | undefined; onPick: () => void }) {
+  const [open, setOpen] = useState(() => {
+    try {
+      return localStorage.getItem(RECENT_KEY) !== "closed";
+    } catch {
+      return true;
+    }
+  });
+  const recent = [...pages].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 10);
+  if (recent.length === 0) return null;
+  return (
+    <details
+      className="wiki-recent"
+      open={open || undefined}
+      onToggle={(e) => {
+        const now = (e.target as HTMLDetailsElement).open;
+        if (now === open) return;
+        setOpen(now);
+        try {
+          localStorage.setItem(RECENT_KEY, now ? "open" : "closed");
+        } catch {
+          // Private mode: the choice just isn't kept.
+        }
+      }}
+    >
+      <summary>Recently changed</summary>
+      <ul>
+        {recent.map((p) => (
+          <li key={p.id}>
+            <a href={`#/wiki/${companyId}/${p.slug}`} aria-current={p.slug === current ? "page" : undefined} onClick={onPick} title={p.title}>
+              <span className="t">{p.title}</span>
+              <small>
+                {p.folder ? `${p.folder} · ` : ""}changed {when(p.updatedAt)} by {p.updatedBy ?? "you"}
+              </small>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+type LinkHealthData = { missing: { slug: string; title: string; target: string }[]; missingTotal: number; orphans: { slug: string; title: string }[]; orphansTotal: number };
+
+const more = (shown: number, total: number) => (total > shown ? <p className="muted">and {total - shown} more</p> : null);
+
+/**
+ * The whole wiki's [[links]] to no page (with the page each is on) and pages nothing links to (BOS-2395).
+ * Closed by default and loads only once opened: it reads every page body on the server.
+ */
+export function LinkHealth({ companyId, onPick }: { companyId: string; onPick: () => void }) {
+  const [open, setOpen] = useState(false);
+  const empty: LinkHealthData = { missing: [], missingTotal: 0, orphans: [], orphansTotal: 0 };
+  const health = usePoll((signal) => (open ? api<LinkHealthData>(`/api/companies/${companyId}/wiki-link-health`, { signal }) : Promise.resolve(empty)), 60_000, `wiki-link-health/${companyId}/${open}`);
+  const d = open ? health.data : undefined;
+  const page = (slug: string) => `#/wiki/${companyId}/${slug}`;
+  return (
+    <details className="wiki-link-health" onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
+      <summary>Link health</summary>
+      {open && health.error && !away(health.error) && <LoadError what="link health" message={health.error.message} onRetry={health.reload} />}
+      {d && (
+        <>
+          <h3 style={{ fontSize: 14, margin: "8px 0 4px" }}>
+            {d.missingTotal} missing-page link{d.missingTotal === 1 ? "" : "s"}
+          </h3>
+          {d.missingTotal === 0 ? (
+            <p className="muted">No broken links</p>
+          ) : (
+            <ul>
+              {d.missing.map((m, i) => (
+                <li key={`${m.slug}\n${m.target}\n${i}`}>
+                  <a href={page(m.slug)} onClick={onPick} title={m.title}>
+                    <span className="t">{m.title}</span>
+                  </a>
+                  {/* The missing slug is plain text: there is no page to open. */}
+                  <small className="muted" style={{ display: "block", overflowWrap: "anywhere" }}>
+                    links to <code>{m.target}</code>
+                  </small>
+                </li>
+              ))}
+            </ul>
+          )}
+          {more(d.missing.length, d.missingTotal)}
+          <h3 style={{ fontSize: 14, margin: "8px 0 4px" }}>
+            {d.orphansTotal} page{d.orphansTotal === 1 ? "" : "s"} nothing links to
+          </h3>
+          {d.orphansTotal === 0 ? (
+            <p className="muted">Every page is linked from somewhere</p>
+          ) : (
+            <ul>
+              {d.orphans.map((o) => (
+                <li key={o.slug}>
+                  <a href={page(o.slug)} onClick={onPick} title={o.title}>
+                    <span className="t">{o.title}</span>
+                    <small>{o.slug}</small>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          )}
+          {more(d.orphans.length, d.orphansTotal)}
+        </>
+      )}
+    </details>
+  );
 }
 
 function TreeList({ folder, companyId, current, currentFolder, openAll, over, onToggle, onPick }: { folder: Folder; companyId: string; current: string | undefined; currentFolder: string; openAll: boolean; over: OpenFolders; onToggle: (key: string, open: boolean) => void; onPick: () => void }) {
@@ -530,6 +837,29 @@ export function Wiki({ companies, companyId, slug, go }: { companies: Company[];
     `${company?.id ?? "none"}/${q}`,
   );
   const pages = list.data ?? [];
+  // BOS-2828: the maintainer banner turns the agent on in one press (a plain un-pause, as on the Agents page).
+  const maintainer = company?.agents.find((a) => a.duty === "wiki" && a.paused);
+  const [turnedOn, setTurnedOn] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const turnOn = async () => {
+    if (!maintainer) return;
+    setStarting(true);
+    setStartError(null);
+    try {
+      await api(`/api/agents/${maintainer.id}`, { method: "PATCH", body: { paused: false } });
+      setTurnedOn(true);
+    } catch (e) {
+      setStartError(e instanceof Error ? e.message : "unknown error");
+    } finally {
+      setStarting(false);
+    }
+  };
+  // With no page chosen, open the owner's most recently changed page; the brief is a last resort, not the front door.
+  // Taken from the unfiltered list only: typing in the Search box must not swap the right pane to the best match.
+  const landingRef = useRef<string | null>(null);
+  if (!q.trim() && list.data) landingRef.current = [...pages].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0]?.slug ?? null;
+  const latest = landingRef.current ? { slug: landingRef.current } : undefined;
   const folders = [...new Set(pages.map((p) => p.folder).filter(Boolean))].sort();
   const create = async (v: Draft) => {
     const p = await api<{ slug: string }>(`/api/companies/${company!.id}/wiki`, { method: "POST", body: v });
@@ -546,15 +876,25 @@ export function Wiki({ companies, companyId, slug, go }: { companies: Company[];
           <p className="sub">The company's shared pages: research, specs, how-tos. Agents write here too, and a page written for a task shows on that task.</p>
         </div>
       </header>
-      {company?.agents.some((a) => a.duty === "wiki" && a.paused) && (
+      {maintainer && !turnedOn && (
         <p className="banner" role="status">
           <span>
-            The Wiki Maintainer is paused. To have it file finished work and keep an Index page, choose its model and press Start on the <a href="#/agents">Agents</a> page.
+            The Wiki Maintainer (keeps these pages tidy) is off.{" "}
+            <button type="button" className="btn" disabled={starting} onClick={() => void turnOn()}>
+              Turn it on
+            </button>{" "}
+            {startError ? (
+              <>
+                It didn't start ({startError}). Choose its model and press Start on the <a href="#/agents">Agents</a> page.
+              </>
+            ) : (
+              <>It files finished work and keeps an Index page. It runs on the same account as your CEO unless you change it on the <a href="#/agents">Agents</a> page.</>
+            )}
           </span>
         </p>
       )}
       {!company ? (
-        <p>Create a company on the Kanban first.</p>
+        <NoCompany />
       ) : (
         <div className="wiki">
           {narrow && (
@@ -583,18 +923,11 @@ export function Wiki({ companies, companyId, slug, go }: { companies: Company[];
               <label htmlFor="wiki-q">Search</label>
               <input id="wiki-q" type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Titles and text" />
             </div>
-            {!q.trim() && (
-              <ul>
-                <li>
-                  <a href={`#/wiki/${company.id}/${BRIEF}`} aria-current={(pageSlug === BRIEF || !pageSlug) && creating === null ? "page" : undefined} onClick={() => (setCreating(null), closeDrawer())}>
-                    Company brief
-                    <small>read-only, as of now</small>
-                  </a>
-                </li>
-              </ul>
-            )}
-            {list.data && pages.length === 0 && <p className="muted">{q.trim() ? "No page matches." : "Only the company brief so far."}</p>}
+            {list.error && !away(list.error) && <LoadError what="the page list" message={list.error.message} onRetry={list.reload} />}
+            {list.data && pages.length === 0 && <p className="muted">{q.trim() ? "No page matches." : "No pages yet."}</p>}
             <SemanticSettings companyId={company.id} />
+            {!q.trim() && <RecentlyChanged pages={pages} companyId={company.id} current={creating === null ? pageSlug : undefined} onPick={() => (setCreating(null), closeDrawer())} />}
+            {!q.trim() && pages.length > 0 && <StalePages pages={pages} companyId={company.id} current={creating === null ? pageSlug : undefined} onPick={() => (setCreating(null), closeDrawer())} />}
             <TreeList
               folder={tree(pages)}
               companyId={company.id}
@@ -605,15 +938,37 @@ export function Wiki({ companies, companyId, slug, go }: { companies: Company[];
               onToggle={onToggleFolder}
               onPick={() => (setCreating(null), closeDrawer())}
             />
+            {!q.trim() && (
+              <ul>
+                <li>
+                  <a href={`#/wiki/${company.id}/${BRIEF}`} aria-current={pageSlug === BRIEF && creating === null ? "page" : undefined} onClick={() => (setCreating(null), closeDrawer())}>
+                    Agents' briefing (written by Boss Man for your agents)
+                    <small>read-only, as of now</small>
+                  </a>
+                </li>
+              </ul>
+            )}
+            {!q.trim() && <LinkHealth companyId={company.id} onPick={() => (setCreating(null), closeDrawer())} />}
+            <DeletedPages companyId={company.id} go={go} onChanged={list.reload} />
           </nav>
           <div>
             {creating !== null ? (
               <Editor key={creating} draftKey={`wiki-new/${company.id}/${creating}`} initial={{ title: "", body: "", folder: creating }} folders={folders} onSave={create} onCancel={() => setCreating(null)} saveLabel="Create page" />
-            ) : pageSlug === BRIEF || !pageSlug ? (
-              // With no page chosen, the brief is the default: it is always there, so a new install isn't an empty pane.
+            ) : pageSlug === BRIEF ? (
               <BriefView companyId={company.id} />
+            ) : !pageSlug && !list.data ? (
+              <Loader label="Loading the pages" />
+            ) : !pageSlug && !latest ? (
+              <div className="card" role="status">
+                <p className="muted">Your agents' reports, research and how-tos will appear here.</p>
+                <button type="button" className="btn primary" onClick={() => setCreating("")}>
+                  New page
+                </button>
+              </div>
+            ) : !pageSlug && latest ? (
+              <PageView companyId={company.id} slug={latest.slug} section={section} folders={folders} go={go} onChanged={list.reload} onNewHere={setCreating} />
             ) : (
-              <PageView companyId={company.id} slug={pageSlug} section={section} folders={folders} go={go} onChanged={list.reload} onNewHere={setCreating} />
+              <PageView companyId={company.id} slug={pageSlug!} section={section} folders={folders} go={go} onChanged={list.reload} onNewHere={setCreating} />
             )}
           </div>
         </div>

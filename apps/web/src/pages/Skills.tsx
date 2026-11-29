@@ -1,11 +1,18 @@
 // Skills (R71): the company's library of Agent Skills, and who has each. A skill is added from
 // a GitHub link (pinned to a commit), written here, or uploaded as a folder, files or a zip.
-import { RUNNER_ADDONS } from "@boss-man/shared";
+import { harnessLabel, harnessLoadsSkills, RUNNER_ADDONS } from "@boss-man/shared";
+import { AddToShortcuts } from "../pinned-pages";
+import { NoCompany } from "../components/NoCompany";
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { unzipSync } from "fflate";
 import { api, ApiError, type Company } from "../api";
 import { Markdown } from "../components/Markdown";
-import { usePoll } from "../hooks";
+import { Loader } from "../components/Loader";
+import { LoadError } from "../components/LoadError";
+import { useOlder, usePoll } from "../hooks";
+import { ShowOlder } from "../components/ShowOlder";
+import { diffLines } from "../line-diff";
+import { buildCsv, download } from "../csv";
 import { away } from "../server-watch";
 import { when } from "./Runs";
 import { SaveButton } from "../components/SaveButton";
@@ -14,12 +21,12 @@ import { DraftTextarea } from "../components/DraftTextarea";
 import { Section, useAction } from "./settings/shared";
 
 type SkillInstructions = { path: string | null; body: string | null; empty: boolean; unreadable: boolean };
-type SkillRow = { id: string; name: string; description: string; source: "written" | "link" | "upload"; sourceUrl: string | null; sourceRef: string | null; pack: string | null; packUrl: string | null; sizeBytes: number; fileCount: number; hasInstructions?: boolean; instructionsPath?: string | null; instructionsUnreadable?: boolean; addedByOwner?: boolean; updatedAt: string; agents: Array<{ id: string; name: string }> };
+type SkillRow = { id: string; name: string; description: string; source: "written" | "link" | "upload" | "retro" | "builtin"; sourceUrl: string | null; sourceRef: string | null; pack: string | null; packUrl: string | null; sizeBytes: number; fileCount: number; hasInstructions?: boolean; instructionsPath?: string | null; instructionsUnreadable?: boolean; addedByOwner?: boolean; updatedAt: string; agents: Array<{ id: string; name: string }> };
 type SkillDetail = Omit<SkillRow, "fileCount"> & { files: Array<{ path: string; size: number; sha256?: string; text: string | null }>; requiresAddons: string[] | null; instructions?: SkillInstructions };
 type Upload = { path: string; content: string };
 type Elsewhere = { id: string; name: string; description: string; companyName: string; requiresAddons: string[] | null; fileCount: number; hasScripts: boolean };
 
-const SOURCE: Record<SkillRow["source"], string> = { link: "From a link", written: "Written here", upload: "Uploaded" };
+const SOURCE: Record<SkillRow["source"], string> = { link: "From a link", written: "Written here", upload: "Uploaded", retro: "From a workflow retro", builtin: "Built in to Boss Man" };
 const kb = (n: number) => (n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`);
 const stripFrontmatter = (md: string) => md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
 
@@ -102,7 +109,7 @@ function AddSkill({ companyId, onAdded }: { companyId: string; onAdded: (names: 
         <div className="field">
           <label htmlFor="skill-url">GitHub link to a repository, a folder or a SKILL.md</label>
           <input id="skill-url" type="url" placeholder="https://github.com/owner/repo/tree/main/skills" value={url} onChange={(e) => setUrl(e.target.value)} />
-          <small className="muted">Every skill under the link is added, pinned to the commit it points at now; several from one link become a pack you can give in one go. Public repositories only for now; a link straight to a SKILL.md file anywhere also works.</small>
+          <small className="muted">Every skill under the link is added, pinned to the commit it points at now; several from one link become a pack you can give in one go. Private repositories work when the company has a git token that can read them (Settings → Secrets); a link straight to a SKILL.md file anywhere also works.</small>
         </div>
       )}
       {tab === "written" && (
@@ -220,8 +227,8 @@ function SkillView({ company, id, onChanged, onClose }: { company: Company; id: 
   const editKey = `skill-edit/${id}`;
   const [editing, setEditing] = useState<{ name: string; description: string; body: string } | null>(null);
   const s = skill.data;
-  if (skill.error && !away(skill.error)) return <p className="error" role="alert">{skill.error.message}</p>;
-  if (!s) return null;
+  if (skill.error && !away(skill.error)) return <LoadError what="the skill" message={skill.error.message} onRetry={skill.reload} />;
+  if (!s) return <Loader label="Loading the skill" size={16} />;
   const chosen = holders ?? s.agents.map((a) => a.id);
   const run = async (f: () => Promise<string>) => {
     try {
@@ -238,9 +245,10 @@ function SkillView({ company, id, onChanged, onClose }: { company: Company; id: 
   const body = instructions ? instructions.body ?? "" : stripFrontmatter(md).trim();
   const unreadable = instructions?.unreadable ?? false;
   const noInstructions = instructions ? instructions.empty && !instructions.unreadable : !body;
-  // Only a skill that is just its SKILL.md can be edited here; a linked one follows its source.
+  // Only a skill that is just its SKILL.md can be edited here; a linked one follows its source, and a
+  // built-in one is fixed text Boss Man ships (BOS-2631), so neither is edited in place.
   // A SKILL.md that isn't text is never opened as an empty editor, so a save can't wipe it.
-  const editable = s.source !== "link" && s.files.length === 1 && !!mainPath && !unreadable;
+  const editable = s.source !== "link" && s.source !== "builtin" && s.files.length === 1 && !!mainPath && !unreadable;
   const save = (confirmed = false) =>
     void run(async () => {
       if (!editing) return "Nothing to save.";
@@ -310,16 +318,18 @@ function SkillView({ company, id, onChanged, onClose }: { company: Company; id: 
               Check for updates
             </button>
           )}
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              if (!window.confirm(`Delete ${s.name}? Agents that have it lose it.`)) return;
-              void api(`/api/companies/${company.id}/skills/${id}`, { method: "DELETE" }).then(() => (onChanged(), onClose()), (err: Error) => setNote({ ok: false, text: err.message }));
-            }}
-          >
-            Delete
-          </button>
+          {s.source !== "builtin" && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                if (!window.confirm(`Delete ${s.name}? Agents that have it lose it.`)) return;
+                void api(`/api/companies/${company.id}/skills/${id}`, { method: "DELETE" }).then(() => (onChanged(), onClose()), (err: Error) => setNote({ ok: false, text: err.message }));
+              }}
+            >
+              Delete
+            </button>
+          )}
         </div>
       </header>
 
@@ -331,6 +341,7 @@ function SkillView({ company, id, onChanged, onClose }: { company: Company; id: 
               <input type="checkbox" checked={chosen.includes(a.id)} onChange={(e) => setHolders(e.target.checked ? [...chosen, a.id] : chosen.filter((x) => x !== a.id))} />
               {a.name}
               {a.role === "ceo" && <span className="muted"> (CEO)</span>}
+              {!harnessLoadsSkills(a.agentKind) && <span className="tag red" title={`${harnessLabel(a.agentKind)} can't load skills, so giving it this one does nothing.`}>{harnessLabel(a.agentKind)} can't load skills</span>}
             </label>
           ))}
         </div>
@@ -338,7 +349,7 @@ function SkillView({ company, id, onChanged, onClose }: { company: Company; id: 
           <SaveButton dirty={!!holders} saved={savedHolders} style={{ marginTop: 10 }} onClick={() => void run(async () => (await api(`/api/companies/${company.id}/skills/${id}/agents`, { method: "PUT", body: { agentIds: holders } }), setHolders(null), setSavedHolders(true), "Saved. Agents get it from their next run."))} />
         )}
         <p className="muted" style={{ fontSize: 13, marginTop: 6 }}>
-          The CEO can also give and take skills; you're told when it does. Skills load for Claude agents.
+          The CEO can also give and take skills; you're told when it does. Skills load for agents on Claude Code and OpenCode; Codex agents can't load them.
         </p>
       </fieldset>
 
@@ -366,7 +377,7 @@ function SkillView({ company, id, onChanged, onClose }: { company: Company; id: 
           })}
         </div>
         <p className="muted" style={{ fontSize: 13, marginTop: 6 }}>
-          A skill that needs an add-on is left out of runs while the runner doesn't have it working, and you're told once. See Settings → Server and runner.
+          A skill that needs an add-on is left out of runs while the runner doesn't have it working, and you're told once. See Settings → Server and runner → Runner → Add-ons.
         </p>
       </fieldset>
 
@@ -439,7 +450,55 @@ function SkillView({ company, id, onChanged, onClose }: { company: Company; id: 
           </ul>
         </section>
       )}
+      <SkillHistory companyId={company.id} id={id} />
     </article>
+  );
+}
+
+type HistoryEntry = { id: string; at: string; what: string; who: string; summary: string; change: { before: string; after: string } | null };
+const DIFF_MARK = { add: "+", del: "−", same: " " } as const;
+
+// What changed in this skill and when (BOS-2376); an edit or revert folds out a line diff of SKILL.md.
+function SkillHistory({ companyId, id }: { companyId: string; id: string }) {
+  const history = usePoll((signal) => api<HistoryEntry[]>(`/api/companies/${companyId}/skills/${id}/history`, { signal }), 60_000, id);
+  return (
+    <section aria-labelledby="skill-history-h">
+      <h3 id="skill-history-h" style={{ fontWeight: 600, marginBottom: 6 }}>
+        History
+      </h3>
+      {history.error ? (
+        <LoadError what="the history" message={history.error.message} onRetry={history.reload} />
+      ) : !history.data ? (
+        <Loader />
+      ) : history.data.length === 0 ? (
+        <p className="muted">No changes recorded for this skill yet.</p>
+      ) : (
+        <ul className="link-list">
+          {history.data.map((h) => (
+            <li key={h.id} style={{ flexDirection: "column", alignItems: "stretch" }}>
+              <span>
+                <strong>{h.what}</strong> · {h.who} · <small className="muted">{when(h.at)}</small>
+              </span>
+              <small className="muted">{h.summary}</small>
+              {h.change && (
+                <details>
+                  <summary>What changed</summary>
+                  <div style={{ fontFamily: "var(--mono)", fontSize: 13, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                    {diffLines(h.change.before, h.change.after).map((l, i) => (
+                      <div key={i} style={l.kind === "add" ? { background: "var(--green-soft)", color: "var(--green-ink)" } : l.kind === "del" ? { background: "var(--red-soft)", color: "var(--red-ink)" } : undefined}>
+                        <span aria-hidden="true">{DIFF_MARK[l.kind]} </span>
+                        {l.kind !== "same" && <span className="sr-only">{l.kind === "add" ? "Added: " : "Removed: "}</span>}
+                        {l.text || " "}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -523,6 +582,7 @@ function PackView({ company, pack, rows, onChanged, onPick, onClose }: { company
                   onChange={(e) => setHolders(e.target.checked ? [...chosen, a.id] : chosen.filter((x) => x !== a.id))}
                 />
                 {a.name}
+                {!harnessLoadsSkills(a.agentKind) && <span className="tag red" title={`${harnessLabel(a.agentKind)} can't load skills, so giving it these does nothing.`}>{harnessLabel(a.agentKind)} can't load skills</span>}
                 {holders === null && n > 0 && n < rows.length && <span className="muted"> ({n} of {rows.length})</span>}
               </label>
             );
@@ -553,6 +613,7 @@ function PackView({ company, pack, rows, onChanged, onPick, onClose }: { company
   );
 }
 
+const PROPOSALS_PAGE = 50;
 type ProposalRow = { id: string; name: string; source: "draft" | "link" | "retro"; status: string; verdict: string | null; reviewRequired: boolean; overridden: boolean; createdAt: string };
 const PROPOSAL_STATUS: Record<string, string> = {
   proposed: "Waiting",
@@ -566,8 +627,11 @@ const PROPOSAL_STATUS: Record<string, string> = {
 
 /** Skills the CEO proposed, and where each one stands. The decision itself is answered in Decisions. */
 function Proposals({ companyId }: { companyId: string }) {
-  const list = usePoll((signal) => api<ProposalRow[]>(`/api/companies/${companyId}/skill-proposals`, { signal }), 30_000, companyId);
-  const rows = (list.data ?? []).slice(0, 10);
+  // The newest PROPOSALS_PAGE, then older ones on "Show older" (BOS-2165): the server never sends the files here.
+  // Paths written out inside api(…): the screen inventory (screen-scan.ts) only sees a read written there.
+  const list = usePoll((signal) => api<ProposalRow[]>(`/api/companies/${companyId}/skill-proposals?limit=${PROPOSALS_PAGE}`, { signal }), 30_000, companyId);
+  const older = useOlder(list.data, PROPOSALS_PAGE, (before) => api<ProposalRow[]>(`/api/companies/${companyId}/skill-proposals?limit=${PROPOSALS_PAGE}&before=${before}`), companyId);
+  const rows = older.rows ?? [];
   if (!rows.length) return null;
   return (
     <section className="card" aria-label="Skill proposals" style={{ marginBottom: 16 }}>
@@ -582,42 +646,145 @@ function Proposals({ companyId }: { companyId: string }) {
           </li>
         ))}
       </ul>
+      <ShowOlder older={older} />
     </section>
   );
 }
 
-export function Skills({ company }: { company: Company | undefined }) {
+type Upstream = { status: "current" | "unchecked" } | { status: "newer"; commit: string; date: string | null } | { status: "error"; reason: string };
+
+/** Why a skill needs a look (BOS-2518), from what the page already loads; the first one found names its row tag. */
+type Attention = "unreadable" | "no-instructions" | "newer" | "unchecked" | "nobody" | "unloadable" | "healthy";
+const needsAttention = (s: SkillRow, u: Upstream | undefined, whatHarness: (agentId: string) => string): Attention | null => {
+  if (s.instructionsUnreadable) return "unreadable";
+  if (s.hasInstructions === false) return "no-instructions";
+  if (u?.status === "newer") return "newer";
+  if (u?.status === "error") return "unchecked";
+  if (s.agents.length === 0) return "nobody";
+  if (s.agents.every((a) => !harnessLoadsSkills(whatHarness(a.id)))) return "unloadable";
+  return null;
+};
+/** The words BOS-2518's row tags use for each reason, so the CSV's "needs attention" column reads the same as the list. */
+export const ATTENTION_WORDS: Record<Attention, string> = {
+  unreadable: "Instructions unreadable",
+  "no-instructions": "No instructions",
+  newer: "Newer version available",
+  unchecked: "Couldn't check for updates",
+  nobody: "Nobody has it",
+  unloadable: "Only agents that can't load skills",
+  healthy: "",
+};
+
+/** Every reason a shown skill needs attention, in the order the row tag picks its first one (BOS-2518); empty when none. */
+export function attentionReasons(s: SkillRow, u: Upstream | undefined, whatHarness: (agentId: string) => string): string[] {
+  const out: string[] = [];
+  if (s.instructionsUnreadable) out.push(ATTENTION_WORDS.unreadable);
+  if (s.hasInstructions === false) out.push(ATTENTION_WORDS["no-instructions"]);
+  if (u?.status === "newer") out.push(u.date ? `${ATTENTION_WORDS.newer} (${u.date.slice(0, 10)})` : ATTENTION_WORDS.newer);
+  if (u?.status === "error") out.push(ATTENTION_WORDS.unchecked);
+  if (s.agents.length === 0) out.push(ATTENTION_WORDS.nobody);
+  else if (s.agents.every((a) => !harnessLoadsSkills(whatHarness(a.id)))) out.push(ATTENTION_WORDS.unloadable);
+  return out;
+}
+
+export const SKILLS_CSV_HEAD = ["Name", "Description", "Where from", "Source link", "Pack", "Files", "Size", "Updated", "Agents", "Needs attention"];
+
+/** One row per skill shown, in the order the list shows them (a pack's name, then its skills), from what the page already loads. */
+export function skillsToCsv(shown: SkillRow[], u: Record<string, Upstream>, whatHarness: (agentId: string) => string): string {
+  return buildCsv(
+    SKILLS_CSV_HEAD,
+    shown.map((s) => [
+      s.name,
+      s.description ?? "",
+      SOURCE[s.source],
+      s.sourceUrl ?? "",
+      s.pack ?? "",
+      s.fileCount,
+      kb(s.sizeBytes),
+      s.updatedAt.slice(0, 10),
+      s.agents.map((a) => a.name).join("; "),
+      attentionReasons(s, u[s.id], whatHarness).join("; "),
+    ]),
+  );
+}
+
+/** The tag on a row that needs attention; 1 and 2 keep the tags they already had. */
+function AttentionTag({ why }: { why: Attention }) {
+  if (why === "unreadable") return <span className="tag red" title="The SKILL.md isn't text, so its instructions can't be shown.">Instructions unreadable</span>;
+  if (why === "no-instructions") return <span className="tag red" title="No instructions: this skill does nothing when loaded.">No instructions</span>;
+  if (why === "nobody") return <span className="tag amber" title="Nobody has it: give it to the agents whose work calls for it.">Nobody has it</span>;
+  if (why === "unloadable") return <span className="tag red" title="Everyone who has it runs on a harness that can't load skills, so it does nothing.">Only agents that can't load skills</span>;
+  return null;
+}
+
+/** A text tag (no button): the Refresh button stays the only way to take a newer version. */
+function UpstreamTag({ u }: { u: Upstream | undefined }) {
+  if (u?.status === "newer") return <span className="tag amber">Newer version available{u.date ? ` (${u.date.slice(0, 10)})` : ""}</span>;
+  if (u?.status === "error") return <span className="tag" title={u.reason}>Couldn't check for updates: {u.reason}</span>;
+  return null;
+}
+
+export function Skills({ company, skillId }: { company: Company | undefined; skillId?: string }) {
+  // The server keeps each source's answer for 6 hours, so asking now and then costs GitHub nothing extra.
+  const updates = usePoll((signal) => (company ? api<Record<string, Upstream>>(`/api/companies/${company.id}/skills/updates`, { signal }) : Promise.resolve({})), 600_000, company?.id ?? "none");
+  const upstream: Record<string, Upstream> = updates.data ?? {};
   const list = usePoll((signal) => (company ? api<SkillRow[]>(`/api/companies/${company.id}/skills`, { signal }) : Promise.resolve([])), 30_000, company?.id ?? "none");
-  const [picked, setPicked] = useState<string | null>(null);
+  // #/skills/<id> (the search box, BOS-2347) shows that skill, its pack folded open. App remounts the page on every
+  // address change, so the first value is enough. On a phone the view sits under the list, so it is scrolled to.
+  const [picked, setPicked] = useState<string | null>(skillId ?? null);
+  useEffect(() => {
+    if (skillId && list.data?.some((s) => s.id === skillId)) document.getElementById("skill-view")?.scrollIntoView?.({ block: "start" });
+  }, [skillId, !!list.data]);
   const [pickedPack, setPickedPack] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [added, setAdded] = useState<string | null>(null);
-  if (!company) return <p>Create a company on the Kanban first.</p>;
+  const [filter, setFilter] = useState("");
+  // "Needs attention only" (BOS-2518): gathers the problem tags the page already shows into one switch and count.
+  const [attentionOnly, setAttentionOnly] = useState(false);
+  if (!company) return <NoCompany />;
   const rows = list.data ?? [];
-  const packs = [...new Set(rows.map((r) => r.pack).filter((p): p is string => !!p))].sort();
-  const loose = rows.filter((r) => !r.pack);
+  const needle = filter.trim().toLowerCase();
+  const hits = (s: SkillRow) => s.name.toLowerCase().includes(needle) || (s.description ?? "").toLowerCase().includes(needle);
+  const whatHarness = (agentId: string) => company.agents.find((c) => c.id === agentId)?.agentKind ?? "";
+  const why = (s: SkillRow) => needsAttention(s, upstream[s.id], whatHarness);
+  const needing = rows.filter((r) => why(r) !== null).length;
+  const wanted = (s: SkillRow) => !attentionOnly || why(s) !== null;
+  const allPacks = [...new Set(rows.map((r) => r.pack).filter((p): p is string => !!p))].sort();
+  // A pack whose name matches shows all its skills; otherwise only the matching ones. A pack with none
+  // needing attention is hidden under the switch (it shows when any of its skills needs attention).
+  const packRows = (p: string) => {
+    const all = rows.filter((r) => r.pack === p);
+    const named = !needle || p.toLowerCase().includes(needle) ? all : all.filter(hits);
+    return named.filter(wanted);
+  };
+  const packs = allPacks.filter((p) => packRows(p).length > 0);
+  const loose = rows.filter((r) => !r.pack && (!needle || hits(r)) && wanted(r));
+  // The skills the list shows, in its order (each pack's matching skills, then the loose ones), for the Download CSV.
+  const shown = [...packs.flatMap((p) => packRows(p)), ...loose];
   const pick = (id: string) => (setPicked(id), setPickedPack(null), setAdding(false));
-  const item = (s: SkillRow) => (
+  const item = (s: SkillRow) => {
+    const why1 = why(s);
+    return (
     <li key={s.id}>
       <a href="#/skills" aria-current={s.id === picked && !adding ? "page" : undefined} onClick={(e) => (e.preventDefault(), pick(s.id))}>
         <span className="mono">{s.name}</span>
-        {s.instructionsUnreadable ? (
-          <span className="tag red" title="The SKILL.md isn't text, so its instructions can't be shown.">Instructions unreadable</span>
-        ) : s.hasInstructions === false ? (
-          <span className="tag red" title="No instructions: this skill does nothing when loaded.">No instructions</span>
-        ) : null}
+        <AttentionTag why={why1 ?? "healthy"} />
+        {/* A pack shows "newer" once, on the pack; its skills show only their own read errors. */}
+        <UpstreamTag u={s.pack && upstream[s.id]?.status === "newer" ? undefined : upstream[s.id]} />
         <small>
-          {SOURCE[s.source]}{s.addedByOwner && s.source !== "written" ? " · added by the owner, not security-reviewed" : ""} · {s.agents.length ? s.agents.map((a) => a.name).join(", ") : "nobody yet"}
+          {SOURCE[s.source]}{s.addedByOwner && s.source !== "written" ? " · added by the owner, not security-reviewed" : ""} · {s.agents.length ? s.agents.map((a) => (company.agents.find((c) => c.id === a.id) && !harnessLoadsSkills(company.agents.find((c) => c.id === a.id)!.agentKind) ? `${a.name} (can't load skills)` : a.name)).join(", ") : "nobody yet"}
         </small>
       </a>
     </li>
-  );
+    );
+  };
   return (
     <>
       <header className="page-head">
         <div>
           <p className="label">{company.name}</p>
           <h1>Skills</h1>
+          <AddToShortcuts page="skills" />
           <p className="sub">Reusable instructions your agents load when they're relevant, in the Agent Skills format (a SKILL.md and any files it needs). Give each agent the skills its work calls for.</p>
         </div>
         <button type="button" className="btn primary" onClick={() => (setAdding(true), setPicked(null))}>
@@ -633,17 +800,39 @@ export function Skills({ company }: { company: Company | undefined }) {
       <div className="wiki">
         <nav className="card wiki-list" aria-label="Skills">
           {list.data && rows.length === 0 && <p className="muted">No skills yet.</p>}
+          {rows.length > 0 && (
+            <>
+              <div className="field">
+                <label htmlFor="skills-filter">Filter</label>
+                <input id="skills-filter" type="search" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Name or description" />
+              </div>
+              <div className="skills-attention">
+                <span className="skills-attention-count" id="skills-attention-count">
+                  {`${needing} ${needing === 1 ? "needs" : "need"} attention`}
+                </span>
+                <button type="button" role="switch" aria-checked={attentionOnly} aria-label="Needs attention only" className={`switch${attentionOnly ? " on" : ""}`} onClick={() => setAttentionOnly(!attentionOnly)}>
+                  <span className="switch-knob" aria-hidden="true" />
+                </button>
+                <span className="muted" aria-hidden="true">Needs attention only</span>
+                <button type="button" className="btn small" disabled={shown.length === 0} onClick={() => download(`skills-${new Date().toISOString().slice(0, 10)}.csv`, skillsToCsv(shown, upstream, whatHarness))}>
+                  Download CSV
+                </button>
+              </div>
+            </>
+          )}
+          {(needle || attentionOnly) && packs.length === 0 && loose.length === 0 && <p className="muted">{attentionOnly ? "Nothing needs attention." : "No skills match."}</p>}
           <ul>
             {packs.map((p) => {
-              const inPack = rows.filter((r) => r.pack === p);
+              const inPack = packRows(p);
               return (
                 <li key={`pack:${p}`}>
-                  <details open={inPack.some((r) => r.id === picked) || undefined}>
+                  <details open={needle ? true : inPack.some((r) => r.id === picked) || undefined}>
                     <summary>
                       <button type="button" className="link mono" aria-current={pickedPack === p && !adding ? "page" : undefined} onClick={(e) => (e.preventDefault(), setPickedPack(p), setPicked(null), setAdding(false))}>
                         {p}
                       </button>{" "}
                       <span className="muted">({inPack.length})</span>
+                      {rows.some((r) => r.pack === p && upstream[r.id]?.status === "newer") && <span className="tag amber">Newer version available</span>}
                     </summary>
                     <ul>{inPack.map(item)}</ul>
                   </details>
@@ -653,7 +842,7 @@ export function Skills({ company }: { company: Company | undefined }) {
             {loose.map(item)}
           </ul>
         </nav>
-        <div>
+        <div id="skill-view">
           {adding || (!picked && !pickedPack && rows.length === 0) ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
             <AddSkill

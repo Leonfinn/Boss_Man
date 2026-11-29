@@ -10,25 +10,50 @@ import { api } from "../api";
 import { usePoll, useRoute } from "../hooks";
 import { ago } from "./Dashboard";
 import { Loader } from "../components/Loader";
+import { checkDoneOnText, runningOnText, slotSplitText, SERVER_PLACE } from "../check-place";
+import { HeldBehindFixLine, heldSummary, inLineOf, pausedSlotsText, pausedSummary, pausedText, pausedWaitText, type HeldSummary, type MergeLine, type PausedSummary } from "../components/MergesStuckBanner";
+import { figureText, type OwnerFigureName } from "@boss-man/shared";
 
-type Phase = "queued" | "checking" | "merging" | "waiting_to_retry";
-type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean };
-type WaitingState = "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held";
+type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
+type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: { minutes: number; waiting: string[] }; ranOn?: string | null; statusLine?: StatusLine };
+type WaitingState = "waiting_for_seat" | "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held" | "waiting_for_ci" | "waiting_for_turn";
 /** Approved work held by the carried-work guard (BOS-130, BOS-766): the ticket(s) it waits for. */
 type CarriedHold = { ticketId: string | null; ref: string | null; title: string };
 /** The card a waiting merge is held by (BOS-1078): named, with who raised it and a link straight to it. */
 type HoldingCard = { id: string; kind: "sign_off" | "hold" | "merge"; question: string; raisedBy: string | null; raisedAt: string; staleHint: string | null };
-type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null };
-type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string };
-type MergeQueueData = { companyId: string; mode: "legacy" | "server"; slots: number; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number };
+type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; statusLine?: StatusLine };
+type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string; stageLine?: string };
+type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait };
 
-const PHASE: Record<Phase, string> = { queued: "waiting for a check slot", checking: "running the check", merging: "merging", waiting_to_retry: "trying again after the runner restarted" };
-const ACTOR: Record<NonNullable<WaitingRow["actor"]>, string> = { agent: "the agent", ceo: "the CEO", owner: "you", system: "Boss Man" };
+/**
+ * BOS-2861: while an update drains, the server's own list of which running checks that update waits for (the drain's
+ * waited and not-waited sets, runner-busy.ts updateCheckMarks). Absent when no update waits; an older server never sends it.
+ */
+export type UpdateWait = { update: "runner" | "server"; checks: Array<{ jobId: string; ticketId: string | null; kind: string; holdsUpdate: boolean }> };
+type UpdateMark = UpdateWait["checks"][number];
 
-/** "4 waiting to merge" for the side menu's badge, or null when nothing waits. */
-export function waitingLabel(n: number): string | null {
-  return n > 0 ? `${n} waiting to merge` : null;
+/**
+ * BOS-2861: where a running check runs, and whether the draining update waits for it. "Running on this server (Docker01).
+ * The runner update waits for this." / "Running on the check worker Truenas: doesn't hold up the runner update." Without a
+ * mark it is the plain place line. On 27 Nov the owner read a worker's new quick check, shown only as "Running", as another
+ * 20 minutes of the runner update.
+ */
+export function placeAndUpdateText(ranOn: string | null | undefined, serverHost: string | null | undefined, mark: UpdateMark | undefined, update: UpdateWait["update"] | undefined): string | null {
+  const place = runningOnText(ranOn, serverHost);
+  if (!mark || !update) return place;
+  if (mark.holdsUpdate) return `${place ? `${place} ` : ""}The ${update} update waits for this.`;
+  return place ? `${place.replace(/\.$/, "")}: doesn't hold up the ${update} update.` : `Doesn't hold up the ${update} update.`;
 }
+
+function PlaceLine({ ranOn, serverHost, mark, update, as = "p" }: { ranOn?: string | null; serverHost?: string | null; mark?: UpdateMark; update?: UpdateWait["update"]; as?: "p" | "span" }) {
+  const text = placeAndUpdateText(ranOn, serverHost, mark, update);
+  if (!text) return null;
+  const attrs = { "data-check-ran-on": ranOn ? (ranOn === SERVER_PLACE ? "server" : "worker") : undefined, "data-update-wait": mark && update ? (mark.holdsUpdate ? "waits" : "not-waited") : undefined };
+  return as === "span" ? <span {...attrs}> {text}</span> : <p className="mq-line" {...attrs}>{text}</p>;
+}
+
+const PHASE: Record<Phase, string> = { queued: "about to start the check", checking: "running the check", merging: "merging", waiting_to_retry: "trying again after the runner restarted", retrying_git: "retrying after a push/fetch failure to the git host" };
+const ACTOR: Record<NonNullable<WaitingRow["actor"]>, string> = { agent: "the agent", ceo: "the CEO", owner: "you", system: "Boss Man" };
 
 /** "12m", "1h 20m", "3h". */
 function waited(minutes: number): string {
@@ -38,11 +63,61 @@ function waited(minutes: number): string {
   return m ? `${h}h ${m}m` : `${h}h`;
 }
 
+/** BOS-1070: "Waiting for GitHub CI: images (arm64), check, 12 min so far." */
+export function ciWaitText(ci: { minutes: number; waiting: string[] }): string {
+  return `Waiting for GitHub CI${ci.waiting.length ? `: ${ci.waiting.join(", ")}` : ""}, ${Math.max(0, ci.minutes)} min so far. It merges only once CI passes.`;
+}
+
 /** "12:55" today, "9 Nov, 12:55" on another day. */
 export function clockText(iso: string, now = new Date()): string {
   const d = new Date(iso);
   const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
   return d.toDateString() === now.toDateString() ? time : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })}, ${time}`;
+}
+
+/** BOS-1517: the one status line of a ticket in the merge pipeline, from the server's live view (the queue and the ticket page show the same). */
+export type StatusLine = { step: string; since: string; next: string; blocker: string | null; /** BOS-2359: estimated land time (ISO), when the server could work one out. */ landsAt?: string };
+
+/** BOS-2359: " Expected to land about 15:12." or "" when no estimate. */
+function landsText(line: StatusLine): string {
+  return line.landsAt ? ` Expected to land about ${clockText(line.landsAt)}.` : "";
+}
+
+/** BOS-1546: the same line as one short sentence for a board card: "Waiting for a check slot (2 ahead) · since 09:10. In the way: BOS-7 must merge first." */
+export function statusLineText(line: StatusLine): string {
+  const blocker = line.blocker ? ` In the way: ${line.blocker.replace(/\.$/, "")}.` : "";
+  return `${upFirst(line.step)} · since ${clockText(line.since)}.${blocker}${landsText(line)}`;
+}
+
+/** BOS-2359: a project's landing turn: the holder, what it waits for, when it should land (see the server's LandingTurnView). */
+export type LandingTurn = {
+  projectId: string;
+  holder: { ticketId: string; ref: string | null; title: string | null; since: string; waitingFor: string; waitingSince: string | null; landsAt: string | null; overdue: boolean };
+  usualWaitMin: number | null;
+  samples: number;
+  line: Array<{ ticketId: string; ref: string | null; title: string | null; landsAt: string | null }>;
+};
+
+/** "BOS-2337 holds the landing turn since 14:50, waiting for the GitHub run, started 14:52. A landing usually waits about 23 min." */
+export function landingTurnText(t: LandingTurn): string {
+  const h = t.holder;
+  const who = h.ref ?? (h.title ? `"${h.title}"` : "A ticket");
+  const wait = `waiting for ${h.waitingFor === "GitHub run" ? "the GitHub run" : h.waitingFor}${h.waitingSince ? `, started ${clockText(h.waitingSince)}` : ""}`;
+  const usual = t.usualWaitMin === null ? "" : ` A landing usually waits about ${t.usualWaitMin} min for GitHub${h.overdue ? "; this one is well past that" : ""}.`;
+  const lands = h.landsAt ? ` Expected to land about ${clockText(h.landsAt)}.` : "";
+  return `${who} holds the landing turn since ${clockText(h.since)}, ${wait}.${usual}${lands}`;
+}
+
+/** "Waiting for a train seat · since 20:39 (12m). Next: …. In the way: …." */
+export function StatusLineView({ line }: { line: StatusLine }) {
+  return (
+    <p className="mq-line" data-status-line="true">
+      <strong>{upFirst(line.step)}</strong> · since {clockText(line.since)} ({waited(Math.max(0, Math.round((Date.now() - new Date(line.since).getTime()) / 60_000)))}).
+      {line.next ? <span className="mq-sl-part"> Next: {line.next.replace(/\.$/, "")}.</span> : null}
+      {line.blocker ? <span className="mq-sl-part" data-in-the-way="true"> In the way: {line.blocker.replace(/\.$/, "")}.</span> : null}
+      {line.landsAt ? <span className="mq-sl-part" data-lands-at="true">{landsText(line)}</span> : null}
+    </p>
+  );
 }
 
 /** Who is acting, in plain grammar: "you're acting", "the CEO is acting". */
@@ -51,7 +126,6 @@ export function actingText(actor: NonNullable<WaitingRow["actor"]>): string {
 }
 
 const upFirst = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
-const slotsText = (n: number) => `${n} ${n === 1 ? "slot" : "slots"}`;
 
 /** The one short state word on a waiting row (BOS-1207): the colour on its left edge only repeats it. */
 export function rowState(r: WaitingRow): { word: string; tone: "amber" | "red" | "grey" | "blue" } {
@@ -59,6 +133,8 @@ export function rowState(r: WaitingRow): { word: string; tone: "amber" | "red" |
   if (r.state === "check_failed_retrying") return { word: "Check failed", tone: "red" };
   if (r.stuck) return { word: "Stuck", tone: "red" };
   if (r.state === "checking") return { word: "Checking", tone: "blue" };
+  // BOS-2605: its check is over and it waits on GitHub's tests for its merge copy: under way, not queued for a slot.
+  if (r.state === "waiting_for_ci") return { word: "On GitHub", tone: "blue" };
   if (r.state === "held" || r.state === "waiting_host" || r.state === "waiting_for_other_ticket" || r.state === "waiting_for_decision") return { word: "Held", tone: "grey" };
   return { word: "Waiting", tone: "grey" };
 }
@@ -68,6 +144,15 @@ export function freeSlotsText(free: number, slots: number): string {
   if (free >= slots) return slots === 1 ? "The slot is free." : slots === 2 ? "Both slots are free." : `All ${slots} slots are free.`;
   if (free === 0) return slots === 1 ? "The slot is busy." : "No slot is free.";
   return `${free} of ${slots} slots are free.`;
+}
+
+/**
+ * BOS-1896: the empty Quick checks tab lists no checks, so a busy slot is a merge check's (the queue
+ * counts merge checks in `running` too). Name it rather than leave "the slot is busy" unexplained.
+ */
+export function emptyQuickChecksSlotText(free: number, slots: number): string {
+  if (free === 0) return slots === 1 ? "A merge check is using the slot." : `Merge checks are using all ${slots} slots.`;
+  return freeSlotsText(free, slots);
 }
 
 /** The Needs you button for a row, by the kind of card behind it. Null when there is no card to open. */
@@ -130,10 +215,11 @@ function SectionHead({ title, fact }: { title: string; fact: string }) {
   );
 }
 
-function Running({ rows, slots }: { rows: RunningNow[]; slots: number }) {
+export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait }: { rows: RunningNow[]; slots: number; paused?: PausedSummary | null; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; updateWait?: UpdateWait }) {
+  const split = slotSplitText(slotSplit, serverHost);
   return (
     <section>
-      <SectionHead title="Running now" fact={`${rows.length} of ${slotsText(slots)} busy · flagged after an hour`} />
+      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
       {!rows.length ? (
         <p className="muted">Nothing is checking or merging right now.</p>
       ) : (
@@ -144,9 +230,19 @@ function Running({ rows, slots }: { rows: RunningNow[]; slots: number }) {
                 <TicketLink id={r.ticketId} ref={r.ref} title={r.title} />
                 <span className={`tag ${r.overLimit ? "red" : "blue"}`}>{r.overLimit ? "over an hour" : "in progress"}</span>
               </div>
-              <p className="mq-line">
-                Slot {r.slot}: {PHASE[r.phase]} (the {r.what === "merge_check" ? "merge check" : "agent's own check"}). Started {waited(r.minutes)} ago at {new Date(r.startedAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })} by {r.startedBy}.
-              </p>
+              {r.statusLine ? (
+                <StatusLineView line={r.statusLine} />
+              ) : (
+                <p className="mq-line">
+                  Slot {r.slot}: {PHASE[r.phase]} (the {r.what === "merge_check" ? "merge check" : "agent's own check"}). Started {waited(r.minutes)} ago at {new Date(r.startedAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })} by {r.startedBy}.
+                </p>
+              )}
+              <PlaceLine ranOn={r.ranOn} serverHost={serverHost} mark={updateWait?.checks.find((m) => m.kind === "merge" && m.ticketId === r.ticketId)} update={updateWait?.update} />
+              {r.ci && (
+                <p className="mq-line" data-ci-wait>
+                  {ciWaitText(r.ci)}
+                </p>
+              )}
               {r.overLimit && <p className="mq-next">Next: Boss Man keeps trying by itself; if it can't finish, it puts a card in your Decisions.</p>}
             </article>
           ))}
@@ -214,7 +310,8 @@ function MoveToFront({ companyId, row, onMoved }: { companyId: string; row: Wait
   );
 }
 
-export function Waiting({ rows, companyId, onMoved }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void }) {
+/** `firstNumber` (BOS-2508): the running rows above are unnumbered, so the first waiting merge is (running shown + 1) and the last number equals the tab's count. */
+export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1 }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number }) {
   const firstFailed = rows.findIndex((r) => r.actor !== "owner" && r.state === "check_failed_retrying");
   const firstStuck = rows.findIndex((r) => r.actor !== "owner" && r.state !== "check_failed_retrying" && r.stuck);
   return (
@@ -231,19 +328,22 @@ export function Waiting({ rows, companyId, onMoved }: { rows: WaitingRow[]; comp
               <article key={r.ticketId} id={i === firstFailed ? "mq-first-failed" : i === firstStuck ? "mq-first-stuck" : undefined} tabIndex={i === firstFailed || i === firstStuck ? -1 : undefined} className={`card mq-item${edge}`} data-stuck={r.stuck ? "true" : undefined} data-state-word={s.word}>
                 <div className="mq-head">
                   <span className="mq-title">
-                    <span className="mq-pos">{i + 1}</span>
+                    <span className="mq-pos">{firstNumber + i}</span>
                     <TicketLink id={r.ticketId} ref={r.ref} title={r.title} />
                   </span>
-                  <span className="mq-wait">waiting {waited(r.minutes)}</span>
+                  <span className="mq-wait">{r.state === "waiting_for_ci" ? `on GitHub ${waited(r.minutes)}` : `waiting ${waited(r.minutes)}`}</span>
                 </div>
                 <p className="mq-line">
                   <span className={`tag ${s.tone}`}>{s.word}</span>
                   {r.urgent && <span className="tag blue"> urgent</span>}{" "}
-                  {upFirst(r.label)}.{r.next ? ` ${r.next}` : ""}
+                  {r.statusLine ? null : `${upFirst(r.label)}.${r.next ? ` ${r.next}` : ""}`}
                   {r.actor && r.actor !== "system" ? ` (${actingText(r.actor)})` : ""}
                   {r.why ? <span className="tag grey" data-why="true"> next because: {r.why}</span> : null}
-                  {companyId && onMoved && r.place && r.place > 1 && (r.state === "waiting_for_slot" || r.state === "waiting_for_check_capacity") ? <> <MoveToFront companyId={companyId} row={r} onMoved={onMoved} /></> : null}
+                  {companyId && onMoved && ((r.place && r.place > 1 && (r.state === "waiting_for_slot" || r.state === "waiting_for_check_capacity")) || r.state === "waiting_for_seat") ? <> <MoveToFront companyId={companyId} row={r} onMoved={onMoved} /></> : null}
                 </p>
+                {r.statusLine ? <StatusLineView line={r.statusLine} /> : null}
+                {/* BOS-1942: no check is running (it waits only for GitHub CI), so say where the finished check ran. */}
+                {r.ranOn && r.state === "waiting_for_ci" ? <p className="mq-line" data-check-ran-on={r.ranOn === SERVER_PLACE ? "server" : "worker"}>{checkDoneOnText(r.ranOn, serverHost)} Waiting for GitHub CI.</p> : null}
                 {/* A carried-work hold (BOS-130, BOS-766, BOS-819): name the ticket it waits for, from the typed
                     list, so the row never depends on reading a title out of the hold's sentence. */}
                 {r.carried?.length ? (
@@ -276,7 +376,7 @@ export function Waiting({ rows, companyId, onMoved }: { rows: WaitingRow[]; comp
 
 const RECENT_SHOWN = 3;
 
-function Recent({ rows }: { rows: RecentRow[] }) {
+export function Recent({ rows }: { rows: RecentRow[] }) {
   const [all, setAll] = useState(false);
   const shown = all ? rows : rows.slice(0, RECENT_SHOWN);
   const more = rows.length - shown.length;
@@ -296,6 +396,7 @@ function Recent({ rows }: { rows: RecentRow[] }) {
               <p className="mq-line">
                 {r.detail} · {ago(r.at)}
               </p>
+              {r.stageLine ? <p className="mq-line muted" data-stage-line="">{r.stageLine}</p> : null}
             </article>
           ))}
           {more > 0 && (
@@ -309,13 +410,30 @@ function Recent({ rows }: { rows: RecentRow[] }) {
   );
 }
 
-type CheckRow = { id: string; ticketId: string; ref: string | null; title: string; kind: "merge" | "quick" | "full"; requestedBy: string | null; state: "running" | "waiting"; position: number | null; minutes: number; fixesMain: boolean; why?: string | null; heldBy: string | null; heldByMain: boolean };
-type CheckQueueData = { mode: "legacy" | "server"; slots: number; running: number; rows: CheckRow[] };
+type CheckRow = { id: string; ticketId: string; ref: string | null; title: string; kind: "merge" | "quick" | "full"; requestedBy: string | null; state: "running" | "waiting"; position: number | null; minutes: number; fixesMain: boolean; why?: string | null; heldBy: string | null; heldByMain: boolean; ranOn?: string | null; seatPlace?: number | null; lane?: string | null };
+type IdleSlotRow = { machine: string; line: string; expected: boolean };
+type FinishedCheck = { id: string; ticketId: string; ref: string | null; title: string; passed: boolean; at: string; stageLine: string | null };
+type CheckQueueData = { slots: number; running: number; serverHost?: string | null; rows: CheckRow[]; idleSlots?: IdleSlotRow[]; finished?: FinishedCheck[]; updateWait?: UpdateWait };
 const KIND: Record<CheckRow["kind"], string> = { merge: "merge check", quick: "quick check", full: "full check" };
 
 /** The one "main is red" banner (BOS-1207): said once, naming the ticket that fixes main when one is queued. */
-function MainRedBanner({ held, rows }: { held: number; rows: CheckRow[] }) {
+function MainRedBanner({ held, rows, heldBehind }: { held: number; rows: CheckRow[]; heldBehind?: HeldSummary | null }) {
   const fix = rows.find((r) => r.fixesMain);
+  // The other red (R28): approved tickets held behind a marked fix before any check was queued. Same banner, same fact.
+  if (held === 0 && heldBehind) {
+    return (
+      <div className="mq-red" data-main-red="true">
+        <strong>Merges are held.</strong> {heldBehind.held} approved {heldBehind.held === 1 ? "ticket is" : "tickets are"} held until the fix{" "}
+        {heldBehind.fixes.map((f, i) => (
+          <span key={f.ticketId}>
+            {i > 0 ? " and " : ""}
+            (<a href={`#/tickets/${f.ticketId}`} title={f.title}>{f.ref ?? f.title}</a>, {f.stateText})
+          </span>
+        ))}{" "}
+        is merged and live. No new merge starts until then; checks that fix main, and merges already running, carry on.
+      </div>
+    );
+  }
   return (
     <div className="mq-red" data-main-red="true">
       <strong>Main is failing its check, so new checks wait.</strong>{" "}
@@ -332,27 +450,52 @@ function MainRedBanner({ held, rows }: { held: number; rows: CheckRow[] }) {
   );
 }
 
-/** The "Queued checks" tab (BOS-1174): every check running or waiting in the server's check queue. Read-only. */
-export function QueuedChecks({ data }: { data: CheckQueueData }) {
+/** BOS-1800: the checks the Quick checks tab lists and counts: everything in the check queue except merge checks (the Merges tab's). */
+export const quickChecksOf = (rows: CheckRow[]): CheckRow[] => rows.filter((r) => r.kind !== "merge");
+
+/**
+ * BOS-2507: the number on a waiting check = its place in the line shown, so the last one equals the tab count. The server's
+ * `position` counts every waiting check, merge checks too (which this tab leaves out), so it cannot be shown as it is.
+ * Running checks stay unnumbered; held ones (no position) too.
+ */
+export const quickCheckPlaces = (rows: CheckRow[]): Map<string, number> => {
+  let n = rows.filter((r) => r.state === "running").length;
+  const places = new Map<string, number>();
+  for (const r of rows) if (r.state === "waiting" && r.position) places.set(r.id, ++n);
+  return places;
+};
+
+/** The "Quick checks" tab (BOS-1174, BOS-1800): every non-merge check running or waiting in the server's check queue. Read-only. */
+export function QueuedChecks({ data, heldBehind, paused }: { data: CheckQueueData; heldBehind?: HeldSummary | null; paused?: PausedSummary | null }) {
   const held = data.rows.filter((r) => r.heldByMain).length;
   const free = Math.max(0, data.slots - data.running);
+  const rows = quickChecksOf(data.rows);
+  const places = quickCheckPlaces(rows);
   return (
     <section>
-      <SectionHead title="Queued checks" fact={`${data.running} of ${slotsText(data.slots)} busy · running first, then in start order`} />
-      {data.mode === "legacy" && <p className="muted" style={{ fontSize: 14 }}>The server-owned check queue is switched off, so only checks it already knows about are listed.</p>}
-      {held > 0 && <MainRedBanner held={held} rows={data.rows} />}
-      {!data.rows.length ? (
+      <SectionHead title="Quick checks" fact={`${data.running} of ${data.slots} check ${data.slots === 1 ? "slot" : "slots"} busy, shared with merge checks · running first, then in line order (Background lane after ordinary work)`} />
+      {(held > 0 || heldBehind) && <MainRedBanner held={held} rows={data.rows} heldBehind={heldBehind} />}
+      {paused && (
+        <p className="mq-held-fix" role="status" data-merge-paused="true"><strong>{pausedText(paused)}</strong> {pausedWaitText(paused)}</p>
+      )}
+      {(data.idleSlots ?? []).map((s) => (
+        <p key={s.line} className="muted" style={{ fontSize: 14 }} data-idle-slot={s.expected ? "expected" : "alarm"}>
+          {s.expected ? "" : <strong>Idle check capacity. </strong>}
+          {upFirst(s.line)}
+        </p>
+      ))}
+      {!rows.length ? (
         <div className="card mq-empty" data-checks-empty="true">
-          <strong>No checks queued.</strong> When an agent or the merge gate asks for a check, it shows here until it finishes.{" "}
-          {freeSlotsText(free, data.slots)}
+          <strong>No quick checks queued.</strong> When an agent asks for a quick check, it shows here until it finishes. Merge checks are on the Merges tab.{" "}
+          {emptyQuickChecksSlotText(free, data.slots)}
         </div>
       ) : (
         <div className="mq-list" data-checks-list="true">
-          {data.rows.map((r) => (
+          {rows.map((r) => (
             <article key={r.id} className="card mq-item" data-check-state={r.state}>
               <div className="mq-head">
                 <span className="mq-title">
-                  {r.position ? <span className="mq-pos">{r.position}</span> : null}
+                  {places.has(r.id) ? <span className="mq-pos">{places.get(r.id)}</span> : null}
                   <TicketLink id={r.ticketId} ref={r.ref} title={r.title} />
                 </span>
                 <span className="mq-wait">for {waited(r.minutes)}</span>
@@ -363,11 +506,35 @@ export function QueuedChecks({ data }: { data: CheckQueueData }) {
                 {r.why && !r.fixesMain ? <span className="tag grey"> {r.why}</span> : null}{" "}
                 {upFirst(KIND[r.kind])}
                 {r.requestedBy ? `, requested by ${r.requestedBy}` : ""}.
+                {/* BOS-1435, BOS-1942: where a running check runs, in the same words as the Merges tab; BOS-2861: and whether a draining update waits for it. */}
+                {r.state === "running" ? <PlaceLine as="span" ranOn={r.ranOn} serverHost={data.serverHost} mark={data.updateWait?.checks.find((m) => m.jobId === r.id)} update={data.updateWait?.update} /> : null}
+                {/* BOS-1602: why a waiting check waits, e.g. "waiting for a merge slot: 2 of 2 busy". */}
+                {r.state === "waiting" && r.heldBy ? <span className="muted" data-check-wait-why=""> {upFirst(r.heldBy)}{r.seatPlace ? ` (${r.seatPlace === 1 ? "next for a seat" : `${r.seatPlace - 1} ahead for a seat`})` : ""}.</span> : null}
+                {/* BOS-1803: a background-lane wait says so, and for how long newer ordinary work still goes first. */}
+                {r.lane ? <span className="muted" data-check-lane=""> {upFirst(r.lane)}.</span> : null}
               </p>
             </article>
           ))}
         </div>
       )}
+      {/* BOS-1938: the last finished quick and full checks, each with its stage line when step times were kept. */}
+      {data.finished?.length ? (
+        <>
+          <SectionHead title="Recently finished" fact="" />
+          <div className="mq-list" data-checks-finished="true">
+            {data.finished.map((f) => (
+              <article key={f.id} className="card mq-item">
+                <div className="mq-head">
+                  <TicketLink id={f.ticketId} ref={f.ref} title={f.title} />
+                  <span className={`tag ${f.passed ? "green" : "red"}`}>{f.passed ? "passed" : "failed"}</span>
+                </div>
+                <p className="mq-line">{ago(f.at)}</p>
+                {f.stageLine ? <p className="mq-line muted" data-stage-line="">{f.stageLine}</p> : null}
+              </article>
+            ))}
+          </div>
+        </>
+      ) : null}
     </section>
   );
 }
@@ -389,6 +556,8 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
   const failed = data ? data.waiting.filter((r) => r.actor !== "owner" && r.state === "check_failed_retrying").length : 0;
   const stuck = data ? data.waiting.filter((r) => r.actor !== "owner" && r.state !== "check_failed_retrying" && r.stuck).length : 0;
   const heldChecks = cq ? cq.rows.filter((r) => r.heldByMain).length : 0;
+  const heldBehind = heldSummary(data);
+  const pausedLine = pausedSummary(data);
   const base = `#/merge-queue/${companyId}`;
 
   const pick = (t: Tab) => go(t === "checks" ? `merge-queue/${companyId}/checks` : `merge-queue/${companyId}`);
@@ -409,16 +578,20 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
     el.scrollIntoView?.({ block: "start" });
   };
   const pills = [
-    needsYou.length > 0 && { key: "needs", tone: "amber", text: `${needsYou.length} need you`, href: tab === "merges" ? undefined : base, onClick: jump("mq-needs", "merges") },
-    heldChecks > 0 && { key: "red", tone: "red", text: `Main is red: ${heldChecks} ${heldChecks === 1 ? "check" : "checks"} held`, href: `${base}/checks`, onClick: undefined },
-    failed > 0 && { key: "failed", tone: "red", text: `${failed} check failed`, href: tab === "merges" ? undefined : base, onClick: jump("mq-first-failed", "merges") },
-    stuck > 0 && { key: "stuck", tone: "red", text: `${stuck} stuck over an hour`, href: tab === "merges" ? undefined : base, onClick: jump("mq-first-stuck", "merges") },
+    // R43 (BOS-1716): each pill's count is one figure under its one label from the shared list; none says "need you"
+    // (the Decisions figure) or "stuck" (the badge's line-stuck flag).
+    needsYou.length > 0 && { key: "needs", tone: "amber", text: figureText("mergeQueue.forYou", needsYou.length), href: tab === "merges" ? undefined : base, onClick: jump("mq-needs", "merges") },
+    heldChecks > 0 && { key: "red", tone: "red", text: `Main is red: ${figureText("checkQueue.onHold", heldChecks)}`, href: `${base}/checks`, onClick: undefined },
+    // R28: the other "main is red": approved tickets held behind a marked fix, before any check was queued. One pill per red.
+    heldBehind && heldChecks === 0 && { key: "red-fix", tone: "amber", text: `Merges are held: ${figureText("mergeQueue.heldBehindFix", heldBehind.held)} ${heldBehind.fixes.map((f) => f.ref ?? f.title).join(" and ")}`, href: tab === "merges" ? undefined : base, onClick: jump("mq-held-fix", "merges") },
+    failed > 0 && { key: "failed", tone: "red", text: figureText("mergeQueue.checkFailed", failed), href: tab === "merges" ? undefined : base, onClick: jump("mq-first-failed", "merges") },
+    stuck > 0 && { key: "stuck", tone: "red", text: figureText("mergeQueue.overAnHour", stuck), href: tab === "merges" ? undefined : base, onClick: jump("mq-first-stuck", "merges") },
   ].filter(Boolean) as { key: string; tone: string; text: string; href: string | undefined; onClick: ((e: MouseEvent<HTMLAnchorElement>) => void) | undefined }[];
 
-  const tabButton = (t: Tab, label: string, count: number | null, warn: boolean) => (
+  const tabButton = (t: Tab, label: string, count: number | null, figure: OwnerFigureName, warn: boolean) => (
     <button key={t} type="button" role="tab" id={`mq-tab-${t}`} aria-selected={tab === t} aria-controls={`mq-panel-${t}`} tabIndex={tab === t ? 0 : -1} onClick={() => pick(t)} onKeyDown={onKey}>
       {label}
-      {count !== null && <span className={`tab-count${warn ? " warn" : ""}`}>{count}</span>}
+      {count !== null && <span className={`tab-count${warn ? " warn" : ""}`} aria-label={figureText(figure, count)} title={figureText(figure, count)}>{count}</span>}
     </button>
   );
 
@@ -427,7 +600,7 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
       <header className="page-head">
         <div>
           <h1>Merge queue</h1>
-          {company && <p className="sub">{company.name}: approved work on its way to merge.</p>}
+          {company && <p className="sub">{company.name}: approved work on its way to merge. <a href="#/merge-history">Merge history</a></p>}
         </div>
       </header>
       {data &&
@@ -445,12 +618,12 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
           <p className="muted mq-calm">Nothing needs you. Everything here is moving by itself.</p>
         ))}
       <div className="tabs" role="tablist" aria-label="Merge queue views">
-        {tabButton("merges", "Merges", data ? data.waitingCount + data.running.length : null, needsYou.length > 0)}
-        {tabButton("checks", "Queued checks", cq ? cq.rows.length : null, heldChecks > 0)}
+        {tabButton("merges", "Merges", data ? inLineOf(data) : null, "mergeQueue.inLine", needsYou.length > 0)}
+        {tabButton("checks", "Quick checks", cq ? quickChecksOf(cq.rows).length : null, "checkQueue.queued", heldChecks > 0)}
       </div>
       {tab === "checks" ? (
         <div role="tabpanel" id="mq-panel-checks" aria-labelledby="mq-tab-checks">
-          {cqPoll.error && !cqPoll.data ? <p className="banner" role="alert">Couldn't load the queued checks. It will try again shortly.</p> : cq ? <QueuedChecks data={cq} /> : <Loader label="Loading the queued checks" />}
+          {cqPoll.error && !cqPoll.data ? <p className="banner" role="alert">Couldn't load the quick checks. It will try again shortly.</p> : cq ? <QueuedChecks data={cq} heldBehind={heldBehind} paused={pausedLine} /> : <Loader label="Loading the quick checks" />}
         </div>
       ) : (
         <div role="tabpanel" id="mq-panel-merges" aria-labelledby="mq-tab-merges">
@@ -459,9 +632,23 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
             <Loader label="Loading the merge queue" />
           ) : data ? (
             <>
+              {heldBehind && (
+                <div id="mq-held-fix" tabIndex={-1}>
+                  <HeldBehindFixLine held={heldBehind} />
+                </div>
+              )}
               <NeedsYou rows={needsYou} />
-              <Running rows={data.running} slots={data.slots} />
-              <Waiting rows={data.waiting} companyId={companyId} onMoved={() => { mq.reload(); cqPoll.reload(); }} />
+              {data.clearAt && !pausedLine ? (
+                <p className="muted" data-clear-at={data.clearAt}>Everything in the line is expected to have landed by about {clockText(data.clearAt)} (from the usual check time and GitHub wait).</p>
+              ) : null}
+              {pausedLine && (
+                <p className="mq-held-fix" role="status" data-merge-paused="true"><strong>{pausedText(pausedLine)}</strong> {pausedWaitText(pausedLine)}</p>
+              )}
+              {(data.landingTurns ?? []).map((t) => (
+                <p key={t.projectId} className="mq-held-fix" role="status" data-landing-turn="true">{landingTurnText(t)}</p>
+              ))}
+              <Running rows={data.running} slots={data.slots} paused={pausedLine} serverHost={data.serverHost} slotSplit={data.slotSplit} updateWait={data.updateWait} />
+              <Waiting serverHost={data.serverHost} firstNumber={data.running.length + 1} rows={data.waiting} companyId={companyId} onMoved={() => { mq.reload(); cqPoll.reload(); }} />
               <Recent rows={data.recent} />
             </>
           ) : null}

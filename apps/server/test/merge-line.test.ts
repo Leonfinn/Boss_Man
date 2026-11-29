@@ -10,13 +10,15 @@ import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, settings, tickets } from "../src/db/schema.js";
-import { lineEvent, MERGE_LINE_KIND, type MergeLineEvent } from "../src/services/merge-line.js";
+import { activity, checkJobs, tickets } from "../src/db/schema.js";
+import { clashWords, lineEvent, MERGE_LINE_KIND, type MergeLineEvent } from "../src/services/merge-line.js";
 import { buildBrief } from "../src/services/brief.js";
 import { approveAndWait } from "./helpers.js";
+import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
+let stopQueue: (() => void) | undefined;
 beforeAll(async () => {
   shared = await sharedDatabase();
 });
@@ -24,6 +26,7 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 50));
 });
 afterAll(async () => {
+  stopQueue?.();
   await (await app)?.app.close();
   await shared.close();
 });
@@ -39,10 +42,14 @@ const DIFF: WorkspaceDiff = {
 const PASS = { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 5 };
 const FAIL = { ok: false, exitCode: 1, timedOut: false, output: "FAIL src/limit.test.ts: expected 1 got 2", ms: 5 };
 
-type Answers = { verify?: unknown; merge?: unknown; carried?: unknown };
+// handQueue: the test moves the check job's rows itself, so the runner takes no check jobs and nothing pumps the queue.
+type Answers = { verify?: unknown; merge?: unknown; carried?: unknown; handQueue?: boolean };
 
 async function setup(answers: Answers = {}) {
-  const a: Answers = { verify: PASS, merge: { status: "merged", commit: "c".repeat(40) }, carried: { carried: [] }, ...answers };
+  // BOS-1503: every merge with checks is a queued job, so the runner answers a prepare with the tree to check, plays the
+  // queue's check.run with the verify answer, and pushes on finish.
+  const a: Answers = { verify: PASS, merge: (x: { phase?: string }) => (x.phase === "prepare" ? QUEUE_PREPARED : { status: "merged", commit: QUEUE_PREPARED.commit }), carried: { carried: [] }, ...answers };
+  stopQueue?.();
   await shared.reset();
   const { db } = shared;
   const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" }));
@@ -54,16 +61,19 @@ async function setup(answers: Answers = {}) {
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git", verifyCommand: "pnpm test" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
+  const queue = playQueue(built.checks, reg.runnerId, () => a.verify as CheckAnswer);
+  stopQueue = queue.stop;
+  if (a.handQueue) queue.stop();
   built.runners.connect(reg.runnerId, (c) => {
     sent.push(c);
     const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
     if (c.type === "workspace.diff") reply(DIFF);
-    if (c.type === "workspace.verify") reply(a.verify);
+    if (c.type === "check.run") queue.run(c);
     if (c.type === "workspace.merge") reply(typeof a.merge === "function" ? (a.merge as (c: unknown) => unknown)(c) : a.merge);
     if (c.type === "workspace.carried") reply(a.carried);
     if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
     return true;
-  }, ["carried-check"]);
+  }, a.handQueue ? ["carried-check"] : ["carried-check", CHECK_JOBS]);
   const newTicket = async (title: string) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
     await db.update(tickets).set({ branch: `bossman/${t.id}` }).where(eq(tickets.id, t.id));
@@ -84,7 +94,7 @@ describe("the merge line's timeline (BOS-769)", () => {
     const rows = await c.line();
     expect(events(rows)).toEqual(["approved", "attempt", "check_queued", "check_started", "check_ended", "merged"]);
     expect(rows[0]!.detail).toMatchObject({ event: "approved", by: "the owner" });
-    expect(rows.find((r) => r.detail.event === "check_ended")!.detail).toMatchObject({ check: "pnpm test", way: "gate", passed: true });
+    expect(rows.find((r) => r.detail.event === "check_ended")!.detail).toMatchObject({ check: "pnpm test", way: "queue", passed: true });
     expect(rows.at(-1)!.detail).toMatchObject({ event: "merged", commit: "c".repeat(40) });
     for (let i = 1; i < rows.length; i++) expect(rows[i]!.at.getTime()).toBeGreaterThanOrEqual(rows[i - 1]!.at.getTime());
     // No agent on the rows, so "what did this run do" readers never count them as an agent's work.
@@ -95,9 +105,10 @@ describe("the merge line's timeline (BOS-769)", () => {
     const c = await setup({ verify: FAIL });
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "verify_failed" });
     const rows = await c.line();
-    expect(events(rows)).toEqual(["approved", "attempt", "check_queued", "check_started", "check_ended", "left"]);
+    expect(events(rows)).toEqual(["approved", "attempt", "check_queued", "check_started", "check_ended", "left", "attempt_failed"]);
     expect(rows[4]!.detail).toMatchObject({ passed: false });
     expect(rows[5]!.detail).toMatchObject({ event: "left", to: "in_progress" });
+    expect(rows[6]!.detail).toMatchObject({ event: "attempt_failed", reason: "check_failed" });
   });
 
   it("records a carried-work hold with the tickets it waits on, once, and ends it when the merge goes ahead", async () => {
@@ -148,9 +159,8 @@ describe("the merge line's timeline (BOS-769)", () => {
   });
 
   it("takes a queued check's wait, start and end from its job in the server check queue", async () => {
-    const prepared = { status: "prepared", commit: "f".repeat(40), tree: "9".repeat(40), targetSha: "1".repeat(40) };
-    const c = await setup({ merge: (x: { phase?: string }) => (x.phase === "prepare" ? prepared : { status: "merged", commit: prepared.commit }) });
-    await c.db.insert(settings).values({ key: "check_queue_mode", value: "server" });
+    const prepared = { status: "prepared", commit: "f".repeat(40), tree: "9".repeat(40), targetSha: "1".repeat(40), branchSha: "b".repeat(40) };
+    const c = await setup({ handQueue: true, merge: (x: { phase?: string }) => (x.phase === "prepare" ? prepared : { status: "merged", commit: prepared.commit }) });
     const res = approveAndWait(c.req, c.ticket.id);
     let job: typeof checkJobs.$inferSelect | undefined;
     for (let i = 0; i < 100 && !job; i++) {
@@ -207,5 +217,33 @@ describe("the merge line's timeline (BOS-769)", () => {
     const brief = await buildBrief(c.db, { companyId: c.company.id, agentId: c.worker.id, role: "ceo", since: null, now: new Date() });
     expect(brief).toContain("Moved to in_progress by the owner");
     expect(brief).not.toContain("Merge line:");
+  });
+});
+
+describe("clashWords", () => {
+  it("says who clashed and nothing about files when there is no clash", () => {
+    expect(clashWords([], [])).toBe("the tickets ahead");
+    expect(clashWords([], [], 0)).toBe("the tickets ahead");
+  });
+
+  it("counts one file in the singular, naming the file", () => {
+    expect(clashWords(["BOS-1471"], ["src/limit.ts"])).toBe("BOS-1471 in 1 file (src/limit.ts)");
+  });
+
+  it("names several clashing tickets and files, counting and listing them", () => {
+    expect(clashWords(["BOS-1", "BOS-2"], ["a.ts", "b.ts"])).toBe("BOS-1, BOS-2 in 2 files (a.ts, b.ts)");
+  });
+
+  it("falls back to 'the tickets ahead' when no ticket is named, still counting the files", () => {
+    expect(clashWords([], ["a.ts", "b.ts", "c.ts"])).toBe("the tickets ahead in 3 files (a.ts, b.ts, c.ts)");
+  });
+
+  it("shows at most three files and marks the rest with an ellipsis", () => {
+    expect(clashWords(["main"], ["a.ts", "b.ts", "c.ts", "d.ts"])).toBe("main in 4 files (a.ts, b.ts, c.ts, …)");
+  });
+
+  it("uses the explicit total when only some files were kept, and counts even with none kept", () => {
+    expect(clashWords(["main"], ["a.ts", "b.ts"], 30)).toBe("main in 30 files (a.ts, b.ts, …)");
+    expect(clashWords(["main"], [], 7)).toBe("main in 7 files");
   });
 });

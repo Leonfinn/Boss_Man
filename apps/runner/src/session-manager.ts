@@ -17,9 +17,28 @@ import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
-import { gitAuthorEnv, isClone, RepoLockTimeout, type Workspaces } from "./workspace.js";
+import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
+
+/**
+ * A merge request's step. A step named without what it needs is "invalid" and refused: before BOS-1070 a "finish" with
+ * no commit fell through to a plain merge, which pushes to the target unchecked.
+ */
+export function mergePhaseOf(c: Extract<RunnerCommand, { type: "workspace.merge" }>): MergePhase | null | "invalid" {
+  switch (c.phase) {
+    case undefined:
+      return null;
+    case "prepare":
+      return { phase: "prepare", ...(c.base ? { base: c.base } : {}), ...(c.carryFrom ? { carryFrom: c.carryFrom } : {}) };
+    case "unpublish":
+      return { phase: "unpublish" };
+    case "publish":
+      return c.commit ? { phase: "publish", commit: c.commit, ...(c.mainWorkflows ? { mainWorkflows: true } : {}) } : "invalid";
+    case "finish":
+      return c.commit && c.tree ? { phase: "finish", commit: c.commit, tree: c.tree, ...(c.expectBase ? { expectBase: c.expectBase } : {}), ...(c.carry ? { carry: true } : {}) } : "invalid";
+  }
+}
 
 /** How long one preflight attempt may take before it counts as failed, and how many attempts a run makes. */
 const MCP_PREFLIGHT_TIMEOUT_MS = 10_000;
@@ -30,6 +49,8 @@ export type SessionManagerOptions = {
   emit: (event: RunnerEvent) => void;
   /** The company's granted secrets for this run, fetched from the server (which logs the access). */
   resolveEnv: (runId: string) => Promise<Record<string, string>>;
+  /** How long and how often a failed secrets fetch is tried again (BOS-2526); default 3 min, 1 s doubling to 10 s. Tests shorten it. */
+  secretsRetry?: { budgetMs?: number; delayMs?: number; maxDelayMs?: number };
   /** Boss Man's MCP endpoint as agents reach it. */
   mcpUrl: string;
   /** Wait up to this long for the MCP endpoint to answer before a turn starts, retrying once more after telling the owner (0 or unset: no preflight). */
@@ -53,6 +74,8 @@ export type SessionManagerOptions = {
   stateFile?: string;
   /** Git worktrees per ticket (R38). Without it, runs use the cwd they're given. */
   workspaces?: Workspaces;
+  /** BOS-1436: streams a check job's bundle to the server (PUT /api/check-bundles/<jobId>, runner token). */
+  uploadCheckBundle?: (jobId: string, file: string, meta: { bytes: number; sha256: string }) => Promise<void>;
   /** How long a run keeps retrying when only the repo lock timed out (default 30 minutes). */
   lockRetryMs?: number;
   /** The pause between those retries (default 5-10 seconds, random so queued runs don't move in step). */
@@ -76,6 +99,8 @@ export type SessionManagerOptions = {
   coordDir?: string;
   /** Runs and stops server-queued check jobs (BOS-316). */
   checkJobs?: import("./check-jobs.js").CheckJobs;
+  /** BOS-2182: holds a new run while the workspace volume is almost full. */
+  diskGuard?: import("./disk-guard.js").DiskGuard;
   log?: (msg: string) => void;
 };
 
@@ -227,7 +252,7 @@ export function infiniteProviderConfig(existing: Record<string, unknown> | undef
   };
 }
 
-export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny", infinite = false): NodeJS.ProcessEnv {
+export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny", infinite = false, skillsFolder?: string): NodeJS.ProcessEnv {
   let existing: Record<string, unknown> = {};
   try {
     existing = granted ? (JSON.parse(granted) as Record<string, unknown>) : {};
@@ -242,6 +267,9 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
       ...existing,
       ...(infinite ? { provider: infiniteProviderConfig(existing.provider as Record<string, unknown> | undefined) } : {}),
+      // The run's skills folder (BOS-2264): OpenCode reads skills from `skills.paths`. Its own reading of ~/.claude stays off (below),
+      // so this folder is the only place the run's skills come from. Paths the owner already granted are kept.
+      ...(skillsFolder ? { skills: { ...(existing.skills as object | undefined), paths: [...(((existing.skills as { paths?: string[] } | undefined)?.paths) ?? []), skillsFolder] } } : {}),
       autoupdate: false,
       share: "disabled",
       permission,
@@ -265,7 +293,7 @@ export const stderrTail = (stderr: string) =>
 
 // The add-ons' settings from the image (docs/12) go through too: without them an agent's agent-browser
 // can't find Chromium or start it without its sandbox, and Playwright can't find WebKit.
-export const BASE_ENV_KEYS = ["PATH", "HOME", "LANG", "TZ", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "CLAUDE_CODE_EXECUTABLE", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_ARGS", "PLAYWRIGHT_BROWSERS_PATH", "NODE_PATH"];
+export const BASE_ENV_KEYS = ["PATH", "HOME", "LANG", "TZ", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "CLAUDE_CODE_EXECUTABLE", "BOSSMAN_CLAUDE_PACK", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_ARGS", "PLAYWRIGHT_BROWSERS_PATH", "NODE_PATH"];
 
 /**
  * Claude Code keeps a project's auto-memory under its config folder, keyed by the git repo's
@@ -302,9 +330,18 @@ export function withoutGitCredentials(secrets: Record<string, string>): Record<s
 const require = createRequire(import.meta.url);
 /** OpenCode is its own ACP agent: `opencode acp`, from the opencode-ai npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
-export function defaultBin(agentKind: string): string {
+/**
+ * The ACP adapter to run for an agent kind. Claude's adapter lives in the ready Claude pack, not in the
+ * runner's node_modules (DR-050): the pack's bin comes in as `claudeAdapter` (from main.ts). Without a
+ * ready pack, a Claude run says Claude isn't installed here rather than failing on a missing module.
+ */
+export function defaultBin(agentKind: string, claudeAdapter?: string): string {
   if (agentKind === "opencode") return "opencode";
-  const pkg = agentKind === "claude" ? "@agentclientprotocol/claude-agent-acp" : agentKind === "codex" ? "@agentclientprotocol/codex-acp" : null;
+  if (agentKind === "claude") {
+    if (claudeAdapter) return claudeAdapter;
+    throw new Error("Claude Code isn't installed on this runner: there's no ready Claude pack yet (the runner installs it on first start; an air-gapped host has no Claude agents until it can reach npm).");
+  }
+  const pkg = agentKind === "codex" ? "@agentclientprotocol/codex-acp" : null;
   if (!pkg) throw new Error(`No ACP adapter is registered for agent kind "${agentKind}".`);
   const manifest = require(`${pkg}/package.json`) as { bin: Record<string, string> | string };
   const rel = typeof manifest.bin === "string" ? manifest.bin : Object.values(manifest.bin)[0]!;
@@ -360,6 +397,13 @@ export function killGroup(child: ChildProcess, graceMs = 5000) {
 
 export class SessionManager {
   private readonly runs = new Map<string, RunState>();
+  /** The last cumulative cost the agent reported per session id (BOS-1865): a resumed run counts from here. Capped, oldest dropped. */
+  private readonly sessionCosts = new Map<string, number>();
+  private rememberSessionCost(sessionId: string, costMicros: number) {
+    this.sessionCosts.delete(sessionId);
+    this.sessionCosts.set(sessionId, costMicros);
+    if (this.sessionCosts.size > 500) this.sessionCosts.delete(this.sessionCosts.keys().next().value as string);
+  }
   /** Short names of the temp folders live fenced runs use (BOS-1087), so two runs never share one and the sweep spares them. */
   private readonly liveTmpNames = new Set<string>();
   /** The model list last reported per agent kind, so it's sent only when it changes. */
@@ -542,6 +586,25 @@ export class SessionManager {
       case "check.ack":
         this.opts.checkJobs?.acknowledge(command.jobId);
         return;
+      case "check.bundle": {
+        // BOS-1436: pack a job's code for a check worker and upload it; the reply carries only sizes, hashes and refs.
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        const upload = this.opts.uploadCheckBundle;
+        if (!ws || !upload) {
+          reply(command.requestId, { ok: false, error: "This runner can't pack code for check workers." });
+          return;
+        }
+        const started = Date.now();
+        ws.makeCheckBundle(command, (file, meta) => upload(command.jobId, file, meta)).then(
+          (data) => {
+            this.opts.emit({ type: "runner.log", level: "info", message: `check job ${command.jobId}: ${data.empty ? "the worker already had the code" : `sent ${command.full || !command.haves.length ? "a full" : "a thin"} bundle of ${data.bytes} bytes`} (${Math.round((Date.now() - started) / 1000)} s)` });
+            reply(command.requestId, { ok: true, data });
+          },
+          (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+        );
+        return;
+      }
       case "run.cancel": {
         const run = this.runs.get(command.runId);
         if (!run) {
@@ -624,6 +687,51 @@ export class SessionManager {
           );
         return;
       }
+      case "workspace.mergeLine": {
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.mergeLineConflicts({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.branches, secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
+      case "workspace.mainLog": {
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.mainLog(command.projectId, command.target, command.max, command.filesFor ?? [], secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
+      case "workspace.secretScan": {
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.secretScan(command.projectId, command.target, secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
       case "workspace.clash": {
         const reply = this.opts.reply ?? (() => {});
         const ws = this.opts.workspaces;
@@ -672,10 +780,12 @@ export class SessionManager {
                 command.type === "workspace.detect"
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)
                   : command.type === "workspace.push"
-                    ? ws.pushForReview({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets)
+                    ? ws.pushForReview({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets, command.pin)
                     : command.type === "workspace.migrations"
                       ? ws.migrations({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.others, secrets)
-                      : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, command.checks?.length ? { commands: command.checks } : null, command.phase === "prepare" ? { phase: "prepare" } : command.phase === "finish" && command.commit && command.tree ? { phase: "finish", commit: command.commit, tree: command.tree } : null),
+                      : mergePhaseOf(command) === "invalid"
+                        ? Promise.reject(new Error(`The "${command.phase}" merge step needs its commit${command.phase === "finish" ? " and tree" : ""}; nothing was merged.`))
+                        : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, command.checks?.length ? { commands: command.checks } : null, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
               );
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
@@ -906,6 +1016,9 @@ export class SessionManager {
       skillsDir,
       real(onPath(bin)) && path.dirname(real(onPath(bin))!),
       real(base.CLAUDE_CODE_EXECUTABLE) && path.dirname(real(base.CLAUDE_CODE_EXECUTABLE)!),
+      // The Claude pack (DR-050): the adapter and Claude Code live here, mounted read-only into the
+      // container. Granted read-only, so an agent can't change the binary it runs (BOS-972).
+      real(base.BOSSMAN_CLAUDE_PACK),
       base.NPM_CONFIG_PREFIX,
       base.PLAYWRIGHT_BROWSERS_PATH,
       ...(base.NODE_PATH ?? "").split(":"),
@@ -918,6 +1031,7 @@ export class SessionManager {
   private async start(cmd: StartCommand) {
     const { emit } = this.opts;
     let lastCostMicros = 0;
+    let costBaselineNeeded = false;
     let lastContextUsed = -Infinity;
     let lastQuota = "";
     let messageText = "";
@@ -935,10 +1049,45 @@ export class SessionManager {
       return;
     }
 
+    // BOS-2182: no new run while the disk is almost full; it starts by itself once space is back. Runs already going are left alone.
+    if (this.opts.diskGuard) {
+      const room = await this.opts.diskGuard.waitForRoom({
+        cancelled: () => this.cancelledEarly.has(cmd.runId),
+        onHold: (reason) => {
+          emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: reason } });
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} is held: ${reason}` });
+        },
+      });
+      if (!room) {
+        this.cancelledEarly.delete(cmd.runId);
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
+        return;
+      }
+    }
+
     let env: NodeJS.ProcessEnv;
     let secrets: Record<string, string>;
     try {
-      secrets = await this.opts.resolveEnv(cmd.runId);
+      // BOS-2526: right after a server restart the server's address answers nothing for a minute or two, and a run
+      // dispatched in that gap used to end at once on "fetch failed". A network failure or a 5xx is tried again with a
+      // growing pause until the budget is up or the run is cancelled; a 4xx (refused, not a gap) fails at once.
+      const giveUpAt = Date.now() + (this.opts.secretsRetry?.budgetMs ?? 3 * 60_000);
+      for (let attempt = 1; ; attempt++) {
+        try {
+          secrets = await this.opts.resolveEnv(cmd.runId);
+          break;
+        } catch (err) {
+          if (/HTTP 4\d\d/.test(String(err)) || Date.now() >= giveUpAt) throw err;
+          if (this.cancelledEarly.has(cmd.runId)) {
+            this.cancelledEarly.delete(cmd.runId);
+            emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
+            return;
+          }
+          if (attempt === 1) emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} can't reach the server for its secrets (${String(err)}); trying again until it answers.` });
+          const base = this.opts.secretsRetry?.delayMs ?? 1_000;
+          await new Promise((r) => setTimeout(r, Math.min(base * 2 ** (attempt - 1), this.opts.secretsRetry?.maxDelayMs ?? 10_000)));
+        }
+      }
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't load the company's secrets: ${String(err)}` });
@@ -1000,9 +1149,11 @@ export class SessionManager {
     // Skills (R71) go in a folder of their own, passed to Claude as an extra directory, so its
     // .claude/skills are loaded without touching the repo's worktree or the shared home.
     let skillsDir: string | null = null;
-    if (cmd.skills?.length && cmd.agentKind === "claude") {
+    if (cmd.skills?.length && (cmd.agentKind === "claude" || cmd.agentKind === "opencode")) {
       try {
         skillsDir = writeSkills(path.join(this.opts.skillsRoot ?? path.join(tmpdir(), "bossman-skills"), cmd.runId), cmd.skills);
+        // OpenCode takes the folder through its config, the same files Claude gets (BOS-2264).
+        if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills")));
       } catch (err) {
         emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's skills: ${String((err as Error)?.message ?? err)}` });
         return;
@@ -1202,8 +1353,14 @@ export class SessionManager {
           const cost = parseAcpUsageCost(u);
           if (cost) {
             // Treated as cumulative per session; a drop means the counter reset (R34).
-            const delta = cost.costMicros >= lastCostMicros ? cost.costMicros - lastCostMicros : cost.costMicros;
+            // A reopened session carries its earlier total (BOS-1865): the first figure of a resumed run starts
+            // from where the session's last run ended. If this runner has no figure for the session (it restarted
+            // since), that first figure is only a baseline: counting it whole would charge the session's whole
+            // history again, so one turn's cost is lost rather than the history counted twice.
+            const delta = costBaselineNeeded ? 0 : cost.costMicros >= lastCostMicros ? cost.costMicros - lastCostMicros : cost.costMicros;
+            costBaselineNeeded = false;
             lastCostMicros = cost.costMicros;
+            if (state.sessionId) this.rememberSessionCost(state.sessionId, cost.costMicros);
             if (delta > 0) emit({ type: "run.cost", runId: cmd.runId, fundingSourceId: cmd.fundingSourceId, costMicrosDelta: delta, model: cost.model });
           }
           const meta = u._meta as Record<string, unknown> | undefined;
@@ -1390,6 +1547,11 @@ export class SessionManager {
       // Claude Code has read the file by now. Production runs are unfenced and share one user, so don't leave the token readable for the whole run (BOS-553 review).
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
+      if (session.resumed) {
+        const earlier = this.sessionCosts.get(session.sessionId);
+        if (earlier === undefined) costBaselineNeeded = true;
+        else lastCostMicros = earlier;
+      }
       state.cancel = () => void agent.notify(methods.agent.session.cancel, { sessionId: session.sessionId });
       // Steering (BOS-1016): claude-agent-acp and codex-acp advertise it; OpenCode doesn't, so its messages wait for the turn to end.
       // promptRequired makes the adapter hand an idle session's message back to us instead of starting a detached turn,

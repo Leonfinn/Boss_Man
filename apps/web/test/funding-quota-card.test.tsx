@@ -12,10 +12,10 @@ afterEach(() => {
 const soon = new Date(Date.now() + 36 * 3_600_000).toISOString();
 const later = new Date(Date.now() + 96 * 3_600_000).toISOString();
 
-function stubApi(forecast: Record<string, unknown>, overageInUse = false, reading?: { resetsAt: string; observedAt: string }) {
+function stubApi(forecast: Record<string, unknown>, overageInUse = false, reading?: { resetsAt: string; observedAt: string }, holdAt?: number) {
   const resetsAt = reading?.resetsAt ?? later;
   const status = {
-    source: { id: "s1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
+    source: { id: "s1", name: "Claude Max", kind: "subscription", provider: "anthropic", ...(holdAt ? { quotaHoldAt: holdAt } : {}) },
     credit: null,
     quota: [{ window: "seven_day_overage_included", utilization: 0.33, resetsAt, status: null, overageInUse, observedAt: reading?.observedAt ?? new Date().toISOString() }],
     windowsSeen: ["seven_day_overage_included"],
@@ -30,6 +30,22 @@ function stubApi(forecast: Record<string, unknown>, overageInUse = false, readin
   }));
 }
 
+describe("funding cards loading, error and empty states (BOS-2153)", () => {
+  it("shows a loader first, then the empty message for no sources", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("[]", { status: 200, headers: { "content-type": "application/json" } })));
+    render(<FundingCards />);
+    // The loader's words only appear after its first second; its status region is there at once.
+    expect(screen.getByRole("status")).toBeTruthy();
+    expect(await screen.findByText("No funding sources yet.")).toBeTruthy();
+  });
+
+  it("shows the error as an alert when the list fails", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ message: "Funding is down" }), { status: 500, headers: { "content-type": "application/json" } })));
+    render(<FundingCards />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Funding is down");
+  });
+});
+
 describe("quota card wording", () => {
   it("labels the Fable limit and shows the raw key only in the hold switches", async () => {
     stubApi({ runsOutAt: soon, beforeReset: true });
@@ -41,6 +57,22 @@ describe("quota card wording", () => {
     const day = new Date(soon).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
     expect(screen.getByText(new RegExp(`Runs out about ${day} at `))).toBeTruthy();
     expect(screen.queryByText(/own allowance/)).toBeNull();
+  });
+
+  // BOS-2670: a projected run-out already in the past is never shown.
+  it("says 'Held since' instead of a run-out time in the past when at the hold level", async () => {
+    const past = new Date(Date.now() - 6 * 3_600_000).toISOString();
+    stubApi({ runsOutAt: past, beforeReset: true }, false, undefined, 0.3);
+    render(<FundingCards />);
+    expect(await screen.findByText(/^Held since about /)).toBeTruthy();
+    expect(screen.queryByText(/Runs out about/)).toBeNull();
+  });
+
+  it("shows no run-out line at all for a past time when below the hold level", async () => {
+    stubApi({ runsOutAt: new Date(Date.now() - 6 * 3_600_000).toISOString(), beforeReset: true });
+    render(<FundingCards />);
+    expect(await screen.findByText("Fable (this week)")).toBeTruthy();
+    expect(screen.queryByText(/Runs out about|Held since/)).toBeNull();
   });
 
   it("shows the day and date for a time later today", async () => {

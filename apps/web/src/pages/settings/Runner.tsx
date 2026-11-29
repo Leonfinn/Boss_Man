@@ -3,9 +3,14 @@ import { RUNNER_ADDONS, type AddonReport } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
+import { buildCsv, download } from "../../csv";
+import { spanText } from "../../components/TicketStateHistory";
 import { when } from "../Runs";
 import { Section, useAction } from "./shared";
-import { UpdateHistory, type UpdateRow } from "./updates";
+import { GuideLink } from "../../guide-links";
+import type { UpdateRow } from "./updates";
+
+const csvDay = () => new Date().toISOString().slice(0, 10);
 
 /** The runner's container when the launcher runs it (R55); null when the launcher is off. */
 type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen" } | null; error?: string } | null;
@@ -13,18 +18,54 @@ type Launched = { slug: string; container: { state: string; status: string; imag
 type RunnerLiveState = "connected" | "updating" | "paused" | "failed" | "offline" | "none";
 type CompanyReport = { live: { ok: boolean; text: string; state?: RunnerLiveState }; last: UpdateRow | null };
 const liveTag = (l: CompanyReport["live"]) => (l.state === "updating" ? "tag amber" : l.ok ? undefined : "tag red");
-type RunnerStatus = ({ registered: false; report?: CompanyReport | null } | { registered: true; runnerId: string; connected: boolean; lastSeenAt: string | null; imageVersion: string | null; diskUsedBytes: number | null; addons: AddonReport[] | null; sandbox?: { guard?: { state: "on" | "absent"; reason: string } } | null; report?: CompanyReport | null }) & { launcher?: Launched };
+type RunnerStatus = ({ registered: false; report?: CompanyReport | null } | { registered: true; runnerId: string; connected: boolean; connection?: ConnectionHistory; lastSeenAt: string | null; imageVersion: string | null; diskUsedBytes: number | null; addons: AddonReport[] | null; sandbox?: { guard?: { state: "on" | "absent"; reason: string } } | null; safety?: Safety; report?: CompanyReport | null }) & { launcher?: Launched };
+
+/** BOS-1583: what the host knows of the add-on choice: the owner's saved ticks, and what the last build held (null = no file). */
+type AddonSelection = { enabled: boolean; saved: string[] | null; built: string[] | null; /** BOS-2935: an install from published images, where the choice is all or nothing and applies at the next installed release. */ imageInstall?: boolean };
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
 
 function RunnerAddons({ report }: { report: AddonReport[] | null }) {
+  const sel = usePoll((signal) => api<AddonSelection>("/api/self-deploy/runner-addons", { signal }), 30_000, "runner-addons");
+  const act = useAction();
+  const [edit, setEdit] = useState<string[] | null>(null);
+  const known = RUNNER_ADDONS.map((a) => a.id);
+  const choice = sel.data && typeof sel.data === "object" && "enabled" in sel.data ? sel.data : null;
+  // Where the boxes start: the saved choice, else what the last build held, else what the runner reports (an install set up
+  // by hand in .env before this panel existed), so the first save never drops an add-on that is already there.
+  const start = (choice?.saved ?? choice?.built ?? (report ?? []).map((r) => r.id)).filter((id) => known.includes(id));
+  const ticked = edit ?? start;
+  const installed = (report ?? []).map((r) => r.id).filter((id) => known.includes(id));
+  const enabled = choice?.enabled === true;
+  // No saved choice, no build record and no runner report (offline): the starting set is unknown, and a save would store
+  // an empty choice that drops add-ons set by hand in .env. Hold the boxes and Save until it is known (BOS-1656).
+  const unknownStart = enabled && choice?.imageInstall !== true && choice?.saved == null && choice?.built == null && report == null;
+  const dirty = edit !== null && !sameSet(edit, start);
+  // The choice differs from what the runner has now: it takes effect at the next Build and update runners.
+  const waiting = !dirty && enabled && choice?.saved != null && !sameSet(choice.saved.filter((id) => known.includes(id)), installed);
+  const image = choice?.imageInstall === true;
+  // An image install gets one runner image with every add-on in it, or the plain one: ticking one ticks them all.
+  const toggle = (id: string, on: boolean) => setEdit(image ? (on ? known : []) : (on ? [...ticked, id] : ticked.filter((x) => x !== id)).filter((x, i, all) => all.indexOf(x) === i));
+  const save = () =>
+    act.run(async () => {
+      await api("/api/self-deploy/runner-addons", { method: "PUT", body: { ids: ticked } });
+      setEdit(null);
+      sel.reload();
+      if (image) return "Saved. The next release you install (Settings → Server and runner → Updates) downloads the runner with the add-ons, and every release after that keeps it. Nothing else to do.";
+      return "Saved. The next Build and update runners (Settings → Server and runner → Updates) builds the runner with exactly these add-ons, and keeps them on every update after that.";
+    });
   return (
-    <div>
+    <div data-testid="runner-addons">
       <h3 style={{ fontSize: 15, fontWeight: 600, marginBottom: 6 }}>Add-ons</h3>
       <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 10 }}>
         {RUNNER_ADDONS.map((a) => {
           const r = report?.find((x) => x.id === a.id);
           return (
             <li key={a.id}>
-              <strong>{a.title}</strong> {r?.ok ? <span className="tag green">Working, {r.version}</span> : r ? <span className="tag red">Not working</span> : <span className="tag">Not installed</span>}
+              <label style={{ display: "inline-flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <input type="checkbox" checked={ticked.includes(a.id)} disabled={!enabled || unknownStart || act.busy} onChange={(e) => toggle(a.id, e.target.checked)} />
+                <strong>{a.title}</strong>
+              </label>{" "}
+              {r?.ok ? <span className="tag green">Working, {r.version}</span> : r ? <span className="tag red">Not working</span> : <span className="tag">Not installed</span>}
               <p className="muted" style={{ fontSize: 14, margin: "2px 0 0" }}>
                 {a.summary}{" "}
                 <a href={a.homepage} target="_blank" rel="noopener noreferrer">
@@ -32,15 +73,32 @@ function RunnerAddons({ report }: { report: AddonReport[] | null }) {
                 </a>
               </p>
               {r && !r.ok && r.detail && <p className="error" style={{ fontSize: 13, margin: "2px 0 0" }}>{r.detail}</p>}
-              {!r && (
+              {!r && ticked.includes(a.id) && (
                 <p className="muted" style={{ fontSize: 13, margin: "2px 0 0" }}>
-                  To add it, put <code className="mono">RUNNER_ADDONS={a.id}</code> in <code className="mono">.env</code> on the server, then run <code className="mono">scripts/update-runner.sh</code> as root in a root shell on that server. Skills that need it stay out of runs until then.
+                  Ticked, not built yet. Skills that need it are left out of runs until the runner is rebuilt.
                 </p>
               )}
             </li>
           );
         })}
       </ul>
+      {enabled ? (
+        <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+          <button type="button" className="btn" disabled={!dirty || unknownStart || act.busy} onClick={() => void save()}>
+            Save add-ons
+          </button>
+          <span className="muted" style={{ fontSize: 13 }}>
+            {image ? "All or nothing: the add-ons come as one much bigger runner image to download, so ticking one ticks them all, and clearing them goes back to the plain runner. It takes effect when you install the next release." : unknownStart ?"Can't tell which add-ons are on yet: the runner is offline and nothing has been built or saved. Saving now could drop add-ons you set in .env. This unlocks when the runner connects." : waiting ? "Saved. Not on the runner yet: press Build and update runners (Settings → Server and runner → Updates)." : "Tick the add-ons you want, then save. They are built in the next time you press Build and update runners, and stay on every update after."}
+          </span>
+        </div>
+      ) : (
+        sel.data && (
+          <p className="muted" style={{ fontSize: 13, marginTop: 8 }}>
+            Choosing add-ons here needs self-deploy set up on this server.
+          </p>
+        )
+      )}
+      {act.view}
     </div>
   );
 }
@@ -49,6 +107,86 @@ function RunnerAddons({ report }: { report: AddonReport[] | null }) {
 function Since({ connected, at }: { connected: boolean; at: string | null }) {
   if (!at) return null;
   return <span className="muted">{connected ? `since ${when(at)}` : `last connected ${when(at)}`}</span>;
+}
+
+/** BOS-2459: the last 7 days of the runner's connection: share of time connected, drops, longest gap and the last 10 gaps. */
+type ConnectionHistory = {
+  since: string | null;
+  percentConnected: number | null;
+  drops: number;
+  longestGapMs: number;
+  gaps: Array<{ from: string; to: string | null; ms: number; how: "dropped" | "stopped" | "server restart" | null }>;
+  shortGaps: number;
+};
+const HOW: Record<string, string> = { dropped: "Connection dropped", stopped: "Stopped by you", "server restart": "Boss Man restarted" };
+
+/** The gaps listed (gone, back, length, why), then a blank line and the summary the fold shows. Times are ISO; "back" is empty while still away. */
+export function connectionToCsv(h: ConnectionHistory): string {
+  const rows = h.gaps.map((g) => [g.from, g.to ?? "", Math.round(g.ms / 1000), spanText(g.ms), g.how ? HOW[g.how] ?? "Connection dropped" : "Connection dropped"]);
+  const summary = buildCsv(
+    ["percent_connected", "since", "times_dropped", "longest_gap_seconds", "longest_gap", "shorter_gaps_not_listed"],
+    [[h.percentConnected ?? "", h.since ?? "", h.drops, Math.round(h.longestGapMs / 1000), h.drops || h.longestGapMs ? spanText(h.longestGapMs) : "none", h.shortGaps]],
+  );
+  return `${buildCsv(["gone", "back", "length_seconds", "length", "why"], rows)}\r\n${summary}`;
+}
+
+export function ConnectionFold({ history }: { history: ConnectionHistory | undefined }) {
+  if (!history) return null;
+  return (
+    <details data-testid="runner-connection">
+      <summary style={{ fontSize: 14 }}>Connection, last 7 days{history.percentConnected != null ? `: ${history.percentConnected}% connected` : ""}</summary>
+      {history.percentConnected == null ? (
+        <p className="muted" style={{ fontSize: 14 }}>History starts from this update: nothing is recorded until the runner next connects.</p>
+      ) : (
+        <>
+          <dl className="facts">
+            <dt>Connected</dt>
+            <dd>{history.percentConnected}% of the time since {when(history.since!)}</dd>
+            <dt>Times it dropped</dt>
+            <dd>{history.drops}</dd>
+            <dt>Longest gap</dt>
+            <dd>{history.drops || history.longestGapMs ? spanText(history.longestGapMs) : "none"}</dd>
+          </dl>
+          {history.gaps.length === 0 ? (
+            <p className="muted" style={{ fontSize: 14 }}>No gaps of 30 seconds or more.</p>
+          ) : (
+            <table style={{ fontSize: 14 }}>
+              <thead>
+                <tr>
+                  <th>Gone</th>
+                  <th>Back</th>
+                  <th>Length</th>
+                  <th>Why</th>
+                </tr>
+              </thead>
+              <tbody>
+                {history.gaps.map((g) => (
+                  <tr key={g.from}>
+                    <td>{when(g.from)}</td>
+                    <td>{g.to ? when(g.to) : "Still away"}</td>
+                    <td>{spanText(g.ms)}</td>
+                    <td>{g.how ? HOW[g.how] : "Connection dropped"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {history.gaps.length > 0 && (
+            <div style={{ margin: "8px 0" }}>
+              <button type="button" className="btn" onClick={() => download(`runner-connection-${csvDay()}.csv`, connectionToCsv(history))}>
+                Download CSV
+              </button>
+            </div>
+          )}
+          {history.shortGaps > 0 && (
+            <p className="muted" style={{ fontSize: 14 }}>
+              {history.shortGaps} shorter gap{history.shortGaps === 1 ? "" : "s"} (under 30 seconds) counted, not listed.
+            </p>
+          )}
+        </>
+      )}
+    </details>
+  );
 }
 
 /**
@@ -76,7 +214,77 @@ function GuardWarning({ guard }: { guard: "off" | "unavailable" | "down" }) {
   );
 }
 
+type Safety = { fingerprint: string | null; fence: { proven: boolean; runWithout: boolean }; guard: { proven: boolean; runWithout: boolean; reason: string | null } } | null;
+
+/**
+ * One card per safety feature the runner hasn't proven (DR-049 point 1): agents stay stopped unless the owner chooses
+ * to run them without it. The choice is kept with the runner's platform, so a new host or kernel asks again.
+ */
+export function SafetyCards({ companyId, safety, connected, onChanged }: { companyId: string; safety: Safety | undefined; connected: boolean; onChanged: () => void }) {
+  const act = useAction();
+  if (!safety) return null;
+  const choose = (feature: "guard" | "fence", run: boolean) =>
+    act.run(async () => {
+      await api(`/api/companies/${companyId}/safety-choice`, { method: "POST", body: { feature, run } });
+      onChanged();
+      return run ? "Agents will run without it on this host." : "Agents stay stopped until it works.";
+    });
+  const cards = [
+    { feature: "guard" as const, state: safety.guard, name: "network guard", what: "keeps agents off your home network", note: safety.guard.reason ? `The runner's own check says: ${safety.guard.reason}.` : "The runner hasn't proven its network guard yet." },
+    { feature: "fence" as const, state: safety.fence, name: "fence", what: "keeps agents out of each other's files and keys", note: "The runner's own check says it can't fence agents (its kernel has no usable Landlock, or the container blocks it)." },
+  ].filter((f) => !f.state.proven);
+  if (!connected || cards.length === 0) return null;
+  return (
+    <div data-testid="safety-cards">
+      {cards.map((f) => (
+        <div key={f.feature} className="card" role="group" aria-label={`Missing: ${f.name}`} data-testid={`safety-card-${f.feature}`} style={{ marginTop: 12 }}>
+          <p>
+            <strong>This runner has no proven {f.name}.</strong> The {f.name} {f.what}. {f.note}{" "}
+            {f.state.runWithout ? "You chose to run agents without it on this host." : "Agents are stopped until it works or you choose otherwise."}
+          </p>
+          <p className="muted" style={{ fontSize: 13 }}>
+            Your choice is kept for this host{safety.fingerprint ? ` (${safety.fingerprint})` : ""}; a new host or kernel asks again.
+          </p>
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className={f.state.runWithout ? "btn" : "btn primary"} disabled={act.busy} onClick={() => void choose(f.feature, false)} aria-pressed={!f.state.runWithout}>
+              Keep agents stopped
+            </button>
+            <button type="button" className={f.state.runWithout ? "btn primary" : "btn"} disabled={act.busy} onClick={() => void choose(f.feature, true)} aria-pressed={f.state.runWithout}>
+              {f.feature === "guard" ? "Run agents without the network guard" : "Run agents without the fence"}
+            </button>
+          </div>
+        </div>
+      ))}
+      <p style={{ margin: "10px 0 0" }}>
+        <GuideLink slug="what-keeps-agents-fenced-in">What keeps agents fenced in</GuideLink>
+      </p>
+      {act.view}
+    </div>
+  );
+}
+
+/** While the setup wizard is still open, Settings → Runner offers the way back to it (BOS-2826). */
+export function BackToSetup() {
+  const progress = usePoll((signal) => api<{ dismissed: boolean; left?: boolean }>("/api/setup-progress", { signal }), 60_000, "runner-setup-progress");
+  const p = progress.data;
+  if (!p || p.dismissed || p.left) return null;
+  return (
+    <p style={{ margin: 0 }}>
+      <a href="#/setup">Back to setup</a>
+    </p>
+  );
+}
+
 export function Runner({ company, onChanged }: { company: Company; onChanged?: () => void }) {
+  return (
+    <>
+      <BackToSetup />
+      <RunnerPanel company={company} onChanged={onChanged} />
+    </>
+  );
+}
+
+function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () => void }) {
   const status = usePoll((signal) => api<RunnerStatus>(`/api/companies/${company.id}/runner`, { signal }), 10_000, company.id);
   const [token, setToken] = useState<string | null>(null);
   const act = useAction();
@@ -150,11 +358,7 @@ export function Runner({ company, onChanged }: { company: Company; onChanged?: (
           )}
         </dl>
         {c && (c.guard === "off" || c.guard === "unavailable" || c.guard === "down") && <GuardWarning guard={c.guard} />}
-        {s?.report?.last && (
-          <div data-testid="company-update-history">
-            <UpdateHistory r={s.report.last} />
-          </div>
-        )}
+        <SafetyCards companyId={company.id} safety={s?.registered ? s.safety : null} connected={!!connected} onChanged={status.reload} />
         {launched.error && (
           <p className="error" role="alert">
             {launched.error}
@@ -181,6 +385,7 @@ export function Runner({ company, onChanged }: { company: Company; onChanged?: (
             </>
           )}
         </div>
+        {s?.registered && <ConnectionFold history={s.connection} />}
         {s?.registered && <RunnerAddons report={s.addons} />}
         {act.view}
       </Section>
@@ -215,11 +420,6 @@ export function Runner({ company, onChanged }: { company: Company; onChanged?: (
           )}
         </dl>
       )}
-      {s?.registered && s.report?.last && (
-        <div data-testid="company-update-history">
-          <UpdateHistory r={s.report.last} />
-        </div>
-      )}
       {token ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <p>
@@ -241,6 +441,8 @@ export function Runner({ company, onChanged }: { company: Company; onChanged?: (
           {s?.registered ? "Issue a new runner token" : "Register a runner"}
         </button>
       )}
+      {s?.registered && <SafetyCards companyId={company.id} safety={s.safety} connected={s.connected} onChanged={status.reload} />}
+      {s?.registered && <ConnectionFold history={s.connection} />}
       {s?.registered && <RunnerAddons report={s.addons} />}
       {act.view}
     </Section>

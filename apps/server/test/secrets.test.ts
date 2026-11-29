@@ -1,10 +1,14 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { summariseUse } from "../src/services/secrets.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { decryptSecret, encryptSecret } from "../src/crypto.js";
-import { agents, runs, secretAccessLog, secrets } from "../src/db/schema.js";
+import { and, eq } from "drizzle-orm";
+import { activity, agents, runs, secretAccessLog, secrets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
-const TOKEN = "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+// Made-up key shapes, joined at run time so this file holds no key-shaped line for the secret scans (BOS-1932).
+const TOKEN = ["sk-ant-oat01", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("-");
+const PEM_BEGIN = ["-----BEGIN", "OPENSSH PRIVATE KEY-----"].join(" ");
 
 let t: TestApp;
 let cookie: string;
@@ -103,16 +107,72 @@ describe("secrets store", () => {
     expect(await t.secrets.resolveCompanyEnv(homelab, "run")).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: rotated });
   });
 
+  it("drops the old end date when a token's value is replaced without a new one, and takes a new date when given (BOS-2825)", async () => {
+    const saved = await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude setup-token date", kind: "claude_oauth_token", value: TOKEN, endsOn: "2027-11-27" } });
+    expect(saved.statusCode).toBe(201);
+    const secretId = saved.json().secret.id;
+    expect(saved.json().secret.expiresAt).toBe("2027-11-27");
+    // A new value with no date drops the old one: that date belonged to the token it replaced, and keeping it would
+    // raise a fresh "ends soon" card right after the owner replaced it.
+    const dropped = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}1111` } });
+    expect(dropped.json().secret.expiresAt).toBeNull();
+    expect(dropped.json().secret.version).toBe(2);
+    // A new date given with the new value is stored.
+    const changed = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}2222`, endsOn: "2028-01-15" } });
+    expect(changed.json().secret.expiresAt).toBe("2028-01-15");
+    // An empty date clears it, so the token stops reminding (e.g. one that never expires).
+    const cleared = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}3333`, endsOn: null } });
+    expect(cleared.json().secret.expiresAt).toBeNull();
+  });
+
   it("keeps companies' secrets apart and refuses two grants on one variable", async () => {
     const appCo = await company("App Co");
     const homelab = await company("Homelab Co");
-    const key = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Deploy key", kind: "ssh_private_key", value: "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----" } })).json().secret.id;
+    const key = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Deploy key", kind: "ssh_private_key", value: `${PEM_BEGIN}\nabc\n-----END OPENSSH PRIVATE KEY-----` } })).json().secret.id;
     await t.app.inject({ method: "POST", url: `/api/secrets/${key}/grants`, headers: { cookie }, payload: { companyId: homelab, envName: "DEPLOY_SSH_KEY" } });
     expect(await t.secrets.resolveCompanyEnv(appCo, "run")).toEqual({});
     const dup = await t.app.inject({ method: "POST", url: `/api/secrets/${key}/grants`, headers: { cookie }, payload: { companyId: homelab, envName: "DEPLOY_SSH_KEY" } });
     expect(dup.statusCode).toBe(409);
     const badName = await t.app.inject({ method: "POST", url: `/api/secrets/${key}/grants`, headers: { cookie }, payload: { companyId: homelab, envName: "deploy-key" } });
     expect(badName.statusCode).toBe(400);
+  });
+});
+
+describe("30-day use summary", () => {
+  it("counts per company, purpose and day, and tags a secret with no recent read", () => {
+    const now = new Date("2026-11-24T12:00:00Z");
+    const day = (n: number) => new Date(now.getTime() - n * 86_400_000);
+    const s = summariseUse(
+      [
+        { at: day(0), company: "A", purpose: "run" },
+        { at: day(0), company: "A", purpose: "deploy" },
+        { at: day(29), company: "B", purpose: "merge" },
+        { at: day(1), company: null, purpose: "github_watch" },
+        { at: day(30), company: "A", purpose: "run" },
+      ],
+      now,
+    );
+    expect(s.total).toBe(5);
+    expect(s.byPurpose).toEqual({ run: 2, deploy: 1, merge: 1, other: 1 });
+    expect(s.byCompany[0]).toEqual({ company: "A", reads: 3 });
+    expect(s.perDay[29]).toBe(2);
+    expect(s.perDay[28]).toBe(1);
+    expect(s.perDay[0]).toBe(1);
+    expect(s.perDay.reduce((a, b) => a + b, 0)).toBe(4);
+  });
+
+  it("list() gives last used and the unused tag, one query for all secrets", async () => {
+    const { secret } = await t.secrets.create({ name: "Idle", kind: "generic", value: "v-idle-value" });
+    const [row] = (await t.secrets.list()).filter((r) => r.id === secret.id);
+    expect(row!.lastUsedAt).toBeNull();
+    expect(row!.unusedIn30Days).toBe(true);
+    expect(JSON.stringify(row)).not.toContain("v-idle-value");
+    await t.db.insert(secretAccessLog).values({ secretId: secret.id, companyId: randomUUID(), purpose: "run", at: new Date(Date.now() - 40 * 86_400_000) });
+    expect((await t.secrets.list()).find((r) => r.id === secret.id)!.unusedIn30Days).toBe(true);
+    await t.db.insert(secretAccessLog).values({ secretId: secret.id, companyId: randomUUID(), purpose: "run" });
+    const after = (await t.secrets.list()).find((r) => r.id === secret.id)!;
+    expect(after.unusedIn30Days).toBe(false);
+    expect(after.lastUsedAt).toBeInstanceOf(Date);
   });
 });
 
@@ -147,12 +207,64 @@ describe("which agents get a key", () => {
     expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toHaveProperty("LIMITED_KEY");
   });
 
+  it("keeps GITHUB_WATCH_TOKEN out of agent runs and runner jobs; only the watcher purpose reads it (BOS-1450)", async () => {
+    const s = await setup();
+    await s.grant("Watch", "GITHUB_WATCH_TOKEN");
+    await s.grant("Open", "OPEN_KEY");
+    expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.ra)).toEqual({ OPEN_KEY: "v-OPEN_KEY" });
+    expect(await t.secrets.resolveCompanyEnv(s.c, "merge")).toEqual({ OPEN_KEY: "v-OPEN_KEY" });
+    expect(await t.secrets.resolveCompanyEnv(s.c, "github_watch")).toEqual({ GITHUB_WATCH_TOKEN: "v-GITHUB_WATCH_TOKEN", OPEN_KEY: "v-OPEN_KEY" });
+  });
+
   it("refuses an agent from another company, and an unknown grant", async () => {
     const s = await setup();
     const g = await s.grant("Key", "SOME_KEY");
     expect((await s.put(g, [s.a, s.foreign])).statusCode).toBe(400);
     expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()[0].agentIds).toEqual([]);
     expect((await s.put(crypto.randomUUID(), [])).statusCode).toBe(404);
+  });
+});
+
+describe("grant changes leave an activity line (BOS-2062)", () => {
+  const VALUE = "zq-activity-secret-value-91827";
+  async function lines(companyId: string) {
+    return (await t.db.select().from(activity).where(and(eq(activity.companyId, companyId), eq(activity.kind, "settings")))).map((r) => r.summary);
+  }
+
+  it("records grant, agent limit and revoke against the company, never the value", async () => {
+    const c = await company("App Co");
+    const other = await company("Homelab Co");
+    const [a, b] = await t.db.insert(agents).values([{ companyId: c, name: "A", role: "worker", agentKind: "claude" }, { companyId: c, name: "B", role: "worker", agentKind: "claude" }]).returning();
+    const sid = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Deploy key", kind: "generic", value: VALUE } })).json().secret.id;
+    const gid = (await t.app.inject({ method: "POST", url: `/api/secrets/${sid}/grants`, headers: { cookie }, payload: { companyId: c, envName: "DEPLOY_KEY" } })).json().id;
+    const put = (agentIds: string[]) => t.app.inject({ method: "PUT", url: `/api/grants/${gid}/agents`, headers: { cookie }, payload: { agentIds } });
+    await put([a!.id, b!.id]);
+    await put([]);
+    await t.app.inject({ method: "DELETE", url: `/api/grants/${gid}`, headers: { cookie } });
+    const got = await lines(c);
+    expect(got).toEqual([
+      "Owner gave App Co the secret Deploy key as DEPLOY_KEY",
+      "Owner limited DEPLOY_KEY to 2 agents",
+      "Owner limited DEPLOY_KEY to every agent",
+      "Owner took DEPLOY_KEY away from App Co",
+    ]);
+    expect(got.join(" ")).not.toContain(VALUE);
+    expect(await lines(other)).toEqual([]);
+  });
+
+  it("records nothing when the change is refused", async () => {
+    const c = await company("App Co");
+    const other = await company("Homelab Co");
+    const [foreign] = await t.db.insert(agents).values({ companyId: other, name: "F", role: "worker", agentKind: "claude" }).returning();
+    const sid = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Key", kind: "generic", value: VALUE } })).json().secret.id;
+    const gid = (await t.app.inject({ method: "POST", url: `/api/secrets/${sid}/grants`, headers: { cookie }, payload: { companyId: c, envName: "SOME_KEY" } })).json().id;
+    const before = await lines(c);
+    expect((await t.app.inject({ method: "PUT", url: `/api/grants/${gid}/agents`, headers: { cookie }, payload: { agentIds: [foreign!.id] } })).statusCode).toBe(400);
+    expect((await t.app.inject({ method: "PUT", url: `/api/grants/${crypto.randomUUID()}/agents`, headers: { cookie }, payload: { agentIds: [] } })).statusCode).toBe(404);
+    expect((await t.app.inject({ method: "DELETE", url: `/api/grants/${crypto.randomUUID()}`, headers: { cookie } })).statusCode).toBe(404);
+    expect((await t.app.inject({ method: "POST", url: `/api/secrets/${sid}/grants`, headers: { cookie }, payload: { companyId: c, envName: "SOME_KEY" } })).statusCode).toBeGreaterThanOrEqual(400);
+    expect(await lines(c)).toEqual(before);
+    expect(before).toEqual(["Owner gave App Co the secret Key as SOME_KEY"]);
   });
 });
 

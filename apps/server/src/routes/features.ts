@@ -9,7 +9,8 @@ import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { FEATURE_STATUSES, HORIZONS, IMPORTANCE, NOTE_SOURCES, OWNER_MESSAGE_MAX, RISK_TIERS, SYSTEM_STATES } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { projects } from "../db/schema.js";
+import { companies, projects } from "../db/schema.js";
+import { record } from "../services/activity.js";
 import { FeedbackError, type feedbackService } from "../services/feedback.js";
 import { logoType } from "../services/image-type.js";
 import type { workService } from "../services/work.js";
@@ -26,9 +27,11 @@ export function featureRoutes(
     work: ReturnType<typeof workService>;
     /** The public portal's address, as configured, so Settings can show it (trailing slashes trimmed). */
     portalUrl?: string;
+    /** Outgoing email (BOS-1387): "Confirm posts by email" can only be switched on once it is set up. */
+    mailer?: { isConfigured(): Promise<boolean> };
   },
 ) {
-  const { feedback, work, portalUrl } = deps;
+  const { feedback, work, portalUrl, mailer } = deps;
 
   // Feature requests: feedback notes, features and prioritisation.
   const Text = (max: number) => z.string().trim().min(1).max(max);
@@ -55,12 +58,23 @@ export function featureRoutes(
   owner.get("/api/companies/:id/feedback-settings", async (req) => {
     const { id } = IdParam.parse(req.params);
     const s = await feedback.settings(id);
-    return { ...s, portalUrl: portalUrl?.replace(/\/+$/, "") || null, drivers: await feedback.drivers(id), areas: await feedback.areas(id) };
+    return { ...s, portalUrl: portalUrl?.replace(/\/+$/, "") || null, emailReady: !!mailer && (await mailer.isConfigured()), drivers: await feedback.drivers(id), areas: await feedback.areas(id) };
   });
-  owner.patch("/api/companies/:id/feedback-settings", async (req) => {
+  owner.patch("/api/companies/:id/feedback-settings", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const b = z.object({ demandWeight: z.number().int().min(0).max(10), ceoTriage: z.boolean() }).partial().parse(req.body);
-    return feedback.setSettings(id, b);
+    const [company] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, id));
+    if (!company) return reply.code(404).send({ error: "not_found" });
+    const before = await feedback.settings(id);
+    const saved = await feedback.setSettings(id, b);
+    // One plain line per value that really changed, so the owner can see who moved the ranking or triage and when.
+    if (b.demandWeight !== undefined && b.demandWeight !== before.demandWeight) {
+      await record(db, { companyId: id, kind: "settings", summary: `Owner changed demand weight from ${before.demandWeight} to ${b.demandWeight}` });
+    }
+    if (b.ceoTriage !== undefined && b.ceoTriage !== before.ceoTriage) {
+      await record(db, { companyId: id, kind: "settings", summary: `Owner turned CEO triage ${b.ceoTriage ? "on" : "off"}` });
+    }
+    return saved;
   });
   owner.post("/api/companies/:id/feature-drivers", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
@@ -74,10 +88,23 @@ export function featureRoutes(
 
   owner.patch("/api/companies/:id/portal", async (req) => {
     const { id } = IdParam.parse(req.params);
-    const b = z.object({ enabled: z.boolean(), title: z.string().trim().max(120).nullable(), intro: z.string().trim().max(2000).nullable(), backUrl: z.string().trim().max(2000).nullable(), backText: z.string().trim().max(40).nullable() }).partial().parse(req.body);
+    const b = z.object({ enabled: z.boolean(), title: z.string().trim().max(120).nullable(), intro: z.string().trim().max(2000).nullable(), backUrl: z.string().trim().max(2000).nullable(), backText: z.string().trim().max(40).nullable(), confirmByEmail: z.boolean(), portalAtBareAddress: z.boolean(), confirmLinkHours: z.number().int().min(1).max(168), rememberAddressDays: z.number().int().min(1).max(365) }).partial().parse(req.body);
+    // BOS-1388: posts can only wait for an email once email can be sent, and a link needs the portal's own address.
+    if (b.confirmByEmail) {
+      if (!mailer || !(await mailer.isConfigured())) throw new FeedbackError(422, "Set up outgoing email first (Settings → Server and runner → Email): the confirmation links are sent from it.");
+      if (!portalUrl) throw new FeedbackError(422, "The confirmation links need the portal's public address: set BOSSMAN_PORTAL_URL (see the install guide).");
+    }
     // BOS-967: the back link must be a full https address, or empty for none.
     if (b.backUrl && !/^https:\/\/[^\s]+$/i.test(b.backUrl)) throw new FeedbackError(422, "Enter a full web address that starts with https://");
-    return feedback.setPortal(id, { ...b, ...(b.title === "" ? { title: null } : {}), ...(b.intro === "" ? { intro: null } : {}), ...(b.backUrl === "" ? { backUrl: null } : {}), ...(b.backText === "" ? { backText: null } : {}) });
+    const before = await feedback.settings(id);
+    const saved = await feedback.setPortal(id, { ...b, ...(b.title === "" ? { title: null } : {}), ...(b.intro === "" ? { intro: null } : {}), ...(b.backUrl === "" ? { backUrl: null } : {}), ...(b.backText === "" ? { backText: null } : {}) });
+    // BOS-2101: a line in Activity for each switch that really changed. Never the link's token.
+    const lines: string[] = [];
+    if (b.enabled !== undefined && b.enabled !== before.portalEnabled) lines.push(b.enabled ? "Owner turned the public portal on" : "Owner turned the public portal off");
+    if (b.portalAtBareAddress !== undefined && b.portalAtBareAddress !== before.portalAtBareAddress) lines.push(b.portalAtBareAddress ? "Owner made the portal the one the bare public address opens" : "Owner stopped the portal opening at the bare public address");
+    if (b.confirmByEmail !== undefined && b.confirmByEmail !== before.confirmByEmail) lines.push(b.confirmByEmail ? "Owner turned on email confirmation of portal posts, comments and votes" : "Owner turned off email confirmation of portal posts, comments and votes");
+    for (const summary of lines) await record(db, { companyId: id, kind: "settings", summary });
+    return saved;
   });
   owner.put("/api/companies/:id/feedback/portal-logo", { bodyLimit: 400 * 1024 }, async (req, reply) => {
     const { id } = IdParam.parse(req.params);
@@ -99,7 +126,12 @@ export function featureRoutes(
     return logo ? sendLogo(reply, logo) : reply.code(404).send({ error: "not_found", message: "No logo." });
   });
 
-  owner.post("/api/companies/:id/portal/rotate", async (req) => feedback.rotatePortal(IdParam.parse(req.params).id));
+  owner.post("/api/companies/:id/portal/rotate", async (req) => {
+    const { id } = IdParam.parse(req.params);
+    const saved = await feedback.rotatePortal(id);
+    await record(db, { companyId: id, kind: "settings", summary: "Owner made a new portal link; old links stop working" });
+    return saved;
+  });
   owner.get("/api/companies/:id/features", async (req) => feedback.scored(IdParam.parse(req.params).id));
   owner.post("/api/companies/:id/features", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
@@ -113,6 +145,8 @@ export function featureRoutes(
     const { id } = IdParam.parse(req.params);
     const b = z.object({ projectId: Uuid, title: Text(200).optional(), risk: z.enum(RISK_TIERS).optional(), assigneeAgentId: Uuid.optional(), state: z.enum(SYSTEM_STATES).optional(), noCode: z.boolean().optional() }).parse(req.body);
     const { feature: f, body } = await feedback.brief(id);
+    // BOS-2682: a released feature is baselined: a new ticket on it would keep it open for good. File the work as a new feature.
+    if (f.status === "released") throw new FeedbackError(409, `The feature "${f.title}" is released, so it is baselined. To deliver more, make a new feature and give it a ticket (Features → New feature), or reopen this one only if it never really shipped.`);
     const [p] = await db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, b.projectId));
     if (!p || p.companyId !== f.companyId) return reply.code(422).send({ error: "rejected", message: "Pick a project of the feature's company." });
     const t = await work.createTicket(b.projectId, { title: b.title ?? f.title, body, featureId: id, risk: b.risk, assigneeAgentId: b.assigneeAgentId, state: b.state, noCode: b.noCode });
@@ -124,9 +158,11 @@ export function featureRoutes(
   owner.get("/api/feedback/unprocessed", async () => feedback.unprocessedCount());
   owner.get("/api/companies/:id/feedback", async (req) => {
     const { id } = IdParam.parse(req.params);
-    const q = z.object({ state: z.enum(["unprocessed", "processed", "archived"]).optional(), q: z.string().max(200).optional(), before: z.coerce.date().optional(), limit: z.coerce.number().int().min(1).max(200).optional() }).parse(req.query);
-    return feedback.notes(id, q);
+    const q = z.object({ state: z.enum(["unprocessed", "processed", "archived"]).optional(), q: z.string().max(200).optional(), before: z.coerce.date().optional(), after: z.coerce.date().optional(), order: z.enum(["newest", "oldest"]).optional(), limit: z.coerce.number().int().min(1).max(200).optional(), delivered: z.enum(["true", "false"]).optional() }).parse(req.query);
+    const { order, ...rest } = q;
+    return feedback.notes(id, { ...rest, oldestFirst: order === "oldest", delivered: q.delivered === "true" });
   });
+  owner.get("/api/companies/:id/feedback-summary", async (req) => feedback.inboxSummary(IdParam.parse(req.params).id));
   owner.post("/api/companies/:id/feedback", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const b = z.object({ title: z.string().trim().max(200).nullable().optional(), text: Text(20_000), source: z.enum(NOTE_SOURCES).exclude(["portal", "agent", "chat"]).optional(), customerId: Uuid.nullable().optional(), customer: CustomerIn.nullable().optional() }).parse(req.body);

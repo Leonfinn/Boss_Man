@@ -2,13 +2,22 @@ import { Fragment, useState } from "react";
 import { api } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
-import { CHECK_OK, CHECK_TROUBLE, OWNER_FACT_LABELS, STOPPED_CONTAINERS_KEY, problemText, stoppedContainerNames, type HostFactsView } from "../../host-facts-display";
+import { isFailingCheck, NORMALLY_EMPTY_FACTS, OWNER_FACT_LABELS, STOPPED_CONTAINERS_KEY, problemText, stagingFaultLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../../host-facts-display";
 import { Section, useAction } from "./shared";
 
 type Health = { role: "leader" | "standby" | "single"; version: string; commit: string; colour: "blue" | "green" | null; startedAt: string };
 type Colour = { colour: "blue" | "green"; up: boolean; role: string | null; commit: string | null; startedAt: string | null };
+/** The daily database backup (BOS-2176): GET /api/daily-backup. */
+type DailyBackup = { lastAt: string | null; failed: { at: string; message: string } | null; stale: boolean };
+/** The "Last automatic backup" line: the time of the newest one, or plainly that there is none yet. */
+export function dailyBackupLine(d: DailyBackup | null | undefined): { text: string; warn: boolean } {
+  if (!d || typeof d !== "object" || !("lastAt" in d)) return { text: "No automatic backup yet", warn: false };
+  const text = d.lastAt ? `Last automatic backup: ${when(d.lastAt)}` : "No automatic backup yet";
+  return { text, warn: !!d.stale };
+}
 type BlueGreen = { enabled: false } | { enabled: true; self: "blue" | "green"; colours: Colour[] };
-const ROLE_NOTE = { leader: "", standby: " (another copy is in charge; changes here are refused)", single: " (no leader lock)" };
+/** The server's role in plain words (BOS-1494); the technical name follows in small boxed text. */
+const ROLE_LABEL = { leader: "In charge", standby: "Standing by: another copy is in charge, so changes here are refused", single: "The only server" };
 
 /** Kept in the browser (BOS-924): the owner folds the reported facts away, and the choice stays as they left it. */
 const HOST_FACTS_OPEN_KEY = "bossman.hostFacts.open";
@@ -35,17 +44,9 @@ function reportedProblems(d: HostFactsView): { missing: string[]; failing: strin
   const addonsDown: string[] = [];
   for (const [k, f] of Object.entries(d.facts)) {
     const v = f.value.trim();
-    if (!v) { if (!missing.includes(k)) missing.push(k); }
+    if (!v) { if (!NORMALLY_EMPTY_FACTS.has(k) && !missing.includes(k)) missing.push(k); }
     else if (k.startsWith("addon.") && v.toLowerCase() !== ADDON_RUNNING) addonsDown.push(k.slice("addon.".length));
-    else if (k.startsWith("check.")) {
-      const last = k.slice(k.lastIndexOf(".") + 1);
-      const wrong = CHECK_TROUBLE.test(last)
-        ? v !== "0"
-        : CHECK_OK.test(k)
-          ? !/^(ok|pass|passed|healthy)$/i.test(v)
-          : false;
-      if (wrong) failing.push(k);
-    }
+    else if (isFailingCheck(k, v)) failing.push(k);
   }
   for (const k of d.ownerFacts) if (!d.facts[k]?.value.trim() && !missing.includes(k)) missing.push(k);
   return { missing, failing, addonsDown };
@@ -58,6 +59,18 @@ function problemLine(p: { missing: string[]; failing: string[]; addonsDown: stri
   if (p.failing.length) bits.push(`${p.failing.length} check${p.failing.length === 1 ? "" : "s"} failing`);
   if (p.addonsDown.length) bits.push(`${p.addonsDown.length} add-on${p.addonsDown.length === 1 ? "" : "s"} not running`);
   return bits.length ? bits.join(" · ") : null;
+}
+
+/** BOS-2674: the three plain lines under a warning: does it matter, what Boss Man is doing, does the owner need to act. */
+export function AdviceLines({ k, d }: { k: string; d: HostFactsView }) {
+  const a = warningAdvice(k, d.impact, d.handling?.[k]);
+  return (
+    <ul data-testid="warning-advice" style={{ margin: "2px 0 6px", paddingLeft: 18, listStyle: "none" }}>
+      <li><strong>Does it matter?</strong> {a.matters}</li>
+      <li><strong>What Boss Man is doing:</strong> {a.doing}</li>
+      <li><strong>Do you need to do anything?</strong> {a.needs}</li>
+    </ul>
+  );
 }
 
 /** The "Deployer script" line of Settings → This host (BOS-990). */
@@ -82,6 +95,7 @@ export function ThisHost() {
   // code-host read failed comes with the probe result. Both are plain text the host wrote, shown as text only.
   const stopped = stoppedContainerNames(d.facts[STOPPED_CONTAINERS_KEY]?.value ?? "");
   const probeWhy = d.facts["repo.probeWhy"]?.value?.trim() ?? "";
+  const stagingLine = stagingFaultLine(d); // BOS-2781: a quiet info line, never a warning
   const problemTexts = [...problems.missing, ...problems.failing].map((k) => ({ key: k, text: problemText(k, d, stopped, probeWhy) }));
   const toggle = () => {
     const next = !open;
@@ -109,6 +123,11 @@ export function ThisHost() {
           <strong>Deployer script:</strong> {deployerScriptLine(d.deployerScript)}
         </p>
       )}
+      {stagingLine && (
+        <p className="muted" data-testid="staging-faults" style={{ fontSize: 14 }}>
+          {stagingLine}
+        </p>
+      )}
       {keys.length > 0 && (
         <div className="host-facts">
           <button type="button" className="host-facts-toggle" aria-expanded={open} aria-controls="host-facts-body" onClick={toggle}>
@@ -128,11 +147,15 @@ export function ThisHost() {
                 <p style={{ marginTop: 0, marginBottom: 4 }}>Worth a look. Raw keys are in the list below.</p>
                 <ul style={{ margin: 0, paddingLeft: 18 }}>
                   {problemTexts.map((p) => (
-                    <li key={p.key}>{p.text}</li>
+                    <li key={p.key}>
+                      {p.text}
+                      <AdviceLines k={p.key} d={d} />
+                    </li>
                   ))}
                   {problems.addonsDown.map((a) => (
                     <li key={`addon.${a}`}>
-                      The {ADDON_NAME[a] ?? a} add-on isn't running, so whatever uses it can't be reached. Turn it back on for this host and it starts again; its own log says why it stopped.
+                      The {ADDON_NAME[a] ?? a} add-on isn't running, so whatever uses it can't be reached. Turn it back on for this host and it starts again.
+                      <AdviceLines k={`addon.${a}`} d={d} />
                     </li>
                   ))}
                 </ul>
@@ -177,7 +200,7 @@ export function ThisHost() {
 
 type AutomaticEntryView = {
   address: string;
-  kind: "tool server" | "git host";
+  kind: "tool server" | "git host" | "Penpot";
   name: string;
   company: string | null;
   trusted: boolean;
@@ -197,6 +220,7 @@ type NetguardAllowView = {
 
 /** What an address the guard opens by itself is, in plain words. */
 function automaticLabel(e: AutomaticEntryView): string {
+  if (e.kind === "Penpot") return "Penpot (Settings → Tools)";
   return e.kind === "git host" ? `git host for the project "${e.name}"` : `tool server "${e.name}"`;
 }
 
@@ -221,12 +245,12 @@ export function NetguardAllow() {
       {r.mode === "off" && <p>The network guard is turned off (BOSSMAN_NETGUARD=off), so these lists aren't used.</p>}
       <h3 style={{ fontSize: 15, fontWeight: 600 }}>Allowed automatically</h3>
       <p className="muted" style={{ fontSize: 14 }}>
-        Addresses Boss Man opens itself: each company's tool servers and its projects' git hosts. A company's entries are only reachable from that company's own runners.
+        Addresses Boss Man opens itself: each company's tool servers, its projects' git hosts and its Penpot. A company's entries are only reachable from that company's own runners.
       </p>
       {r.automatic === null ? (
         <p className="muted" data-testid="netguard-automatic-unknown">Boss Man couldn't work out the addresses it opens by itself just now.</p>
       ) : automatic.length === 0 ? (
-        <p data-testid="netguard-automatic-empty">Boss Man opens no extra addresses by itself: no tool servers, no project git addresses.</p>
+        <p data-testid="netguard-automatic-empty">Boss Man opens no extra addresses by itself: no tool servers, no project git addresses, no Penpot.</p>
       ) : (
         <ul data-testid="netguard-automatic" style={{ fontSize: 14 }}>
           {automatic.map((e) => (
@@ -290,16 +314,17 @@ export function NetguardAllow() {
 export function ServerPanel() {
   const h = usePoll((signal) => api<Health>("/api/health", { signal }), 10_000, "server-role");
   const bg = usePoll((signal) => api<BlueGreen>("/api/bluegreen", { signal }), 10_000, "bluegreen");
+  const backup = usePoll((signal) => api<DailyBackup>("/api/daily-backup", { signal }), 60_000, "daily-backup");
   if (!h.data) return null;
   const { role, version, commit, startedAt } = h.data;
   const b = bg.data;
+  const bl = dailyBackupLine(backup.data);
   return (
     <Section id="server-h" title="Server">
       <dl className="facts" data-testid="server-role">
         <dt>Role</dt>
         <dd>
-          <strong>{role}</strong>
-          {ROLE_NOTE[role]}
+          <strong>{ROLE_LABEL[role]}</strong> <code className="mono">role: {role}</code>
         </dd>
         <dt>Version</dt>
         <dd>
@@ -307,6 +332,12 @@ export function ServerPanel() {
         </dd>
         <dt>Running since</dt>
         <dd>{when(startedAt)}</dd>
+        <dt>Backup</dt>
+        <dd data-testid="daily-backup">
+          {bl.text}
+          {bl.warn && <span className="muted"> · over 36 hours ago: check that the backup service is running (an alert is on your list)</span>}
+          {backup.data?.failed && <span className="muted"> · the last attempt failed: {backup.data.failed.message}</span>}
+        </dd>
         {b?.enabled && (
           <>
             <dt>Blue/green</dt>

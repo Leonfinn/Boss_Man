@@ -1,0 +1,89 @@
+// The updater container's entry point: verifies a release, downloads it, installs the Claude pack and (with the install's swap
+// settings) swaps the server colours through the Docker API, then updates itself last (design sections 5 and 8).
+import { loadConfig, UpdaterError } from "./config.js";
+import { dockerClient, socketTransport } from "./docker.js";
+import { converge, firstStart, installPinned, reconcile, relinkServer } from "./firststart.js";
+import { recover, runMove, type MoveDeps } from "./move.js";
+import { callHandover, newGate, OLD_SUFFIX } from "./selfupdate.js";
+import { createServer } from "./server.js";
+import { dropToUnprivileged, readKey } from "./startup.js";
+import { stateStore } from "./state.js";
+
+const log = (m: string) => console.log(`[updater] ${m}`);
+
+async function main() {
+  const cfg = loadConfig();
+  log(dropToUnprivileged(cfg.dockerSock));
+  const key = readKey(cfg.keyFile);
+  const sw = cfg.swap;
+  const docker = dockerClient(socketTransport(cfg.dockerSock), {
+    installLabel: cfg.installLabel,
+    volume: cfg.packVolume,
+    network: cfg.network,
+    networks: sw ? [cfg.network, sw.frontNetwork, sw.launcherNetwork, sw.selfNetwork] : [cfg.network],
+    volumes: sw ? [...sw.serverMounts, ...sw.selfMounts].map((m) => m.source) : [],
+    socketBind: sw ? `${sw.socketHostPath}:/var/run/docker.sock` : undefined,
+    launcherVolumes: sw?.helpers ? sw.helpers.launcherMounts.map((m) => m.source) : [],
+  });
+  const state = stateStore(cfg.stateDir);
+  const gate = newGate();
+  const deps: MoveDeps = { cfg, docker, state, gate };
+  // This updater was started by the previous one (section 8): pass its own checks (the Docker socket answers, the state volume is
+  // readable, the key was read above), then ask the old updater to hand over. If the old one never answers, stop.
+  const s = state.load();
+  if (sw && cfg.rawEnv["UPDATER_IS_NEXT"] === "1" && s.stage === "updating-updater" && s.nextUpdater) {
+    await docker.arch();
+    if (!(await callHandover({ ...cfg, swap: sw }, key, s.nextUpdater, (sw.handoverCallSeconds - 10) * 1000))) throw new UpdaterError("handover_refused", "The old updater did not hand over, so this one stopped.");
+    state.load();
+    log("took over from the previous updater");
+  } else if (sw) {
+    await docker.remove(`${sw.selfName}${OLD_SUFFIX}`).catch(() => undefined);
+  }
+  const resumed = await recover(deps);
+  const { server, idle } = createServer(deps, key, resumed ?? Promise.resolve());
+  server.listen(cfg.port, "0.0.0.0", () => log(`listening on ${cfg.port}, running release ${state.get().currentVersion ?? cfg.currentVersion}`));
+  const pending = state.get().pending;
+  if (sw && cfg.rawEnv["UPDATER_IS_NEXT"] === "1" && pending && state.get().stage === "idle") {
+    // A move that needed this newer updater: carry it on.
+    state.begin(pending.version, pending.serverDigest);
+    state.update({ pending: null });
+    void runMove(deps, pending);
+  }
+  void idle;
+  // BOS-1227: first start (the launcher and the first server colour, when compose did not make them), reconcile, and the retry of a
+  // deferred helper move. Never stops the updater: a failure is a note in the status and a retry.
+  if (sw) {
+    let settling = false;
+    const relinkTried = { done: false };
+    const pinnedTried = { done: false };
+    const settle = async (atStart: boolean) => {
+      // A tick that fires while the previous one still waits (a busy launcher is waited on for up to 10 minutes) is skipped.
+      if (settling) return;
+      settling = true;
+      try {
+        // Only at start: firstStart removes a half-made `launcher-next`, which at any other time could be a move's own.
+        if (atStart) for (const n of await firstStart(deps)) log(n);
+        for (const n of await reconcile(deps)) log(n);
+        await converge(deps);
+        // BOS-2896: a newer release pinned by the install file moves the server by itself.
+        for (const n of await installPinned(deps, pinnedTried)) log(n);
+        // BOS-2717: a server made before the Install button existed is given its link by itself.
+        for (const n of await relinkServer(deps, relinkTried)) log(n);
+      } catch (e) {
+        log(`reconcile failed: ${String((e as Error)?.message ?? e)}`);
+      } finally {
+        settling = false;
+      }
+    };
+    void settle(true);
+    setInterval(() => void settle(false), 5 * 60_000).unref();
+  }
+  const stop = () => server.close(() => process.exit(0));
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+}
+
+main().catch((e) => {
+  console.error(`[updater] ${e instanceof UpdaterError ? e.message : `could not start: ${String((e as Error)?.message ?? e)}`}`);
+  process.exit(1);
+});

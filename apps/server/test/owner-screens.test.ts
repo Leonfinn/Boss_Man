@@ -1,6 +1,9 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkAsk } from "../src/services/decisions.js";
-import { lintOwnerSteps } from "../src/services/steps.js";
+import { hasWalkingSettingsPath, walkingMenuRoot } from "../src/services/owner-screens.js";
+import { THIS_HOST_POINTER, lintOwnerSteps } from "../src/services/steps.js";
 
 // R8 (the screen a step sends the owner to) and R13 (the value of a field a step tells them to fill in), BOS-442.
 // The 3 Nov cards' own text isn't kept anywhere the tests can read, so their wording below is rebuilt from the
@@ -35,10 +38,10 @@ describe("R8: the screen a step sends the owner to", () => {
       expect(all([s]), s).toEqual([]);
   });
 
-  it("refuses the 7 Nov ntfy card: Notifications isn't a Settings tab", () => {
-    const [f] = r8(["Open Settings → Notifications and tick Send to my phone through my own ntfy server."]);
-    expect(f?.problem).toMatch(/Notifications isn't under Settings: it is Notifications/);
-    expect(all(["Open Notifications and tick Send to my phone through my own ntfy server."])).toEqual([]);
+  it("refuses a menu entry written as a Settings tab (Wiki), and passes Notifications since BOS-2327", () => {
+    const [f] = r8(["Open Settings → Wiki and tick Send to my phone through my own ntfy server."]);
+    expect(f?.problem).toMatch(/Wiki isn't under Settings: it is Wiki/);
+    expect(all(["Open Settings → Notifications and tick Send to my phone through my own ntfy server."])).toEqual([]);
   });
 
   it("sends the owner to Funding for a funding source (it moved there in BOS-1019)", () => {
@@ -69,6 +72,33 @@ describe("R8: the screen a step sends the owner to", () => {
       "Open Settings → Server and runner → Server: Role reads leader, and Settings → Reviews should look as expected.",
     ])
       expect(r8([s]), s).toEqual([]);
+  });
+
+  // BOS-2716: "Security" is also an Outgoing email field, so the Security reviewer's page was refused both ways.
+  it("accepts the review kinds as the Reviews page names them", () => {
+    for (const s of [
+      "Open Settings → Reviews and name a Security reviewer.",
+      "Open Settings → Reviews → Security review and pick an agent.",
+      "Open Settings → Reviews → Security and pick an agent.",
+      "Open Settings → Reviews → Infrastructure review and pick an agent.",
+      "Open Settings → Reviews → Adversarial review and pick an agent.",
+      "Open Settings → Reviews → Code and pick an agent.",
+      "Open Settings → Reviews for Security and pick an agent.",
+      "Open Settings > Reviews > Security review and pick an agent.",
+    ])
+      expect(r8([s]), s).toEqual([]);
+  });
+
+  it("still refuses a bare review kind straight under Settings, and Security's email field under Reviews' neighbour", () => {
+    expect(r8(["Open Settings → Security and pick an agent."])[0]?.problem).toContain("Server and runner");
+    expect(r8(["Open Settings → Server and runner → Reviews → Security review."])[0]?.problem).toContain("Settings → Reviews");
+  });
+
+  it("keeps skills propose's 'no Security Reviewer' text on a path the step check accepts", () => {
+    const src = readFileSync(join(import.meta.dirname, "../src/services/skill-proposals.ts"), "utf8");
+    const path = /name one in (Settings [^,]*?),/.exec(src)?.[1];
+    expect(path).toBe("Settings → Reviews → Security review");
+    expect(r8([`Open ${path} and pick an agent.`])).toEqual([]);
   });
 
   it("names the screen the path reaches when R7 refuses a button", () => {
@@ -126,11 +156,103 @@ describe("R13: a field the owner fills in has its value", () => {
 
 describe("R8 and R13 in checkAsk", () => {
   it("refuse a card, and the CEO can override them with a reason", () => {
-    const base = { triedFirst: "Read the Secrets page in the web app code." };
-    const steps = ["Open Settings → Notifications and fill in Topic."];
-    expect(checkAsk({ ...base, steps }).error).toMatch(/Notifications isn't under Settings/);
+    const base = { triedFirst: "Read the Secrets page in the web app code.", why: "The owner finds the right screen.", minutes: 2 };
+    const steps = ["Open Settings → Wiki and fill in Topic."];
+    expect(checkAsk({ ...base, steps }).error).toMatch(/Wiki isn't under Settings/);
     const ceo = checkAsk({ ...base, steps, lintOverride: "Checked the screen by hand; the list is behind.", byCeo: true });
     expect(ceo.error).toBeNull();
     expect(ceo.lint?.override?.findings.map((x) => x.rule).sort()).toEqual(["R13", "R8"]);
+  });
+});
+
+// BOS-1649 (16 Nov): an owner card sent the owner to "Settings → Server and runner → Network guard"-style paths whose last
+// part isn't on any page. R8 used to skip a word it didn't know; now a part after Settings, a Settings page or a project
+// tab must be a tab, a listed heading, a button or a field. These rows fail on the code before BOS-1649 (R8 and R17 passed them).
+describe("R8: a path part must exist (BOS-1649)", () => {
+  it("refuses a made-up part after Settings, a group or a page, and lists what is there", () => {
+    for (const s of [
+      "Open Settings → Server and runner → Network settings and look at the guard.",
+      "Open Settings → Network settings.",
+      "Open Settings → Reviews → Approval matrix.",
+      "Open Settings → Server and runner → This server → Facts nobody gave.",
+      "Open Projects → Development → Budget → Money box.",
+    ]) {
+      const [f, ...more] = r8([s]);
+      expect(more, s).toEqual([]);
+      expect(f?.problem, s).toMatch(/there is no ".+" under /);
+      expect(f?.problem, s).toContain("What is there:");
+    }
+    expect(r8(["Open Settings → Server and runner → Network settings."])[0]!.problem).toContain("Updates, Limits and checks, Runner");
+  });
+
+  it("passes real tabs, headings and buttons, and words in plain sentences", () => {
+    for (const s of [
+      "Open Settings → Server and runner → This server → Network guard.",
+      "Open Settings → Server and runner → Updates → Build and update runners.",
+      "Open Settings → Server and runner → Checks → Check workers.",
+      "Open Settings → Permissions → Agent fence → Setting up a host.",
+      "Open Settings → Server and runner → Checks lands tickets one at a time meanwhile.",
+      "Open Projects → Development → Budget → Spending limit.",
+      "Open Projects → Development → Config → Re-detect.",
+      "Open Settings and look around for the thing that suits you.",
+    ])
+      expect(r8([s]), s).toEqual([]);
+  });
+
+  it("does not hold a menu item without a page list to unknown words", () => {
+    expect(r8(["Open Dashboard → Overview."])).toEqual([]);
+  });
+});
+
+describe("R17 counts a Settings path only if it walks (BOS-1649)", () => {
+  const r17 = (step: string) => lintOwnerSteps([step]).refuse.filter((f) => f.rule === "R17");
+  it("refuses a host action whose only how-to is a path to nowhere, and passes a real one", () => {
+    expect(r17("Delete the NTFY_IMAGE line from the stack's .env file: Settings → Server and runner → Network settings.")).not.toEqual([]);
+    expect(r17("Restart the ntfy service (Settings → Server and runner → Updates).")).toEqual([]);
+  });
+  it("accepts Boss Man's own This server pointer", () => {
+    expect(r17(`Remove the NTFY_IMAGE line from the .env file the stack starts with (${THIS_HOST_POINTER} shows it).`)).toEqual([]);
+    expect(r8([`Open ${THIS_HOST_POINTER}.`])).toEqual([]);
+  });
+});
+
+// BOS-2266: the two path-reading helpers behind R8/R17/R21, tested directly so a break in them can't hide behind
+// lintOwnerSteps. hasWalkingSettingsPath is walkingMenuRoot limited to the Settings menu entry.
+describe("hasWalkingSettingsPath: a Settings path that walks (BOS-2266)", () => {
+  it("is true for a Settings path that reaches a real page, tab or heading", () => {
+    for (const s of [
+      "Open Settings → Secrets and press Save.",
+      "Restart the ntfy service (Settings → Server and runner → Updates).",
+      "Settings → Reviews should look as expected.",
+    ])
+      expect(hasWalkingSettingsPath(s), s).toBe(true);
+  });
+
+  it("is false for a refused path, a non-Settings path, or no path at all", () => {
+    for (const s of [
+      "Open Settings → Network settings.",
+      "Open Projects → Development → Config and press Save.",
+      "Open the dashboard → Overview.",
+      "Open Settings and look around.",
+    ])
+      expect(hasWalkingSettingsPath(s), s).toBe(false);
+  });
+});
+
+describe("walkingMenuRoot: the menu entry a walking path starts from (BOS-2117)", () => {
+  it("names the menu entry on the normal case, and finds a path that follows a plain sentence", () => {
+    expect(walkingMenuRoot("Open Settings → Secrets and press Save.")).toBe("Settings");
+    expect(walkingMenuRoot("Open Wiki → Deleted pages and check the list.")).toBe("Wiki");
+    expect(walkingMenuRoot("Open the log first. Then Settings → Secrets.")).toBe("Settings");
+  });
+
+  it("only limits it to the given menu entry, and a path starting at a tab (not the menu) gives null", () => {
+    expect(walkingMenuRoot("Open Settings → Secrets.", "settings")).toBe("Settings");
+    expect(walkingMenuRoot("Open Settings → Secrets.", "wiki")).toBeNull();
+    expect(walkingMenuRoot("Open Secrets → Add and choose Claude token.", "secrets")).toBeNull();
+  });
+
+  it("gives null for a menu entry whose path the walker refuses", () => {
+    expect(walkingMenuRoot("Open Settings → Wiki and tick the box.")).toBeNull();
   });
 });

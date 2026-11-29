@@ -1,4 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from "react";
+import { AddToShortcuts } from "../pinned-pages";
+import { NoCompany } from "../components/NoCompany";
+import { short } from "../short-date";
 import { featureHorizon, HORIZONS, portalTitle, type Horizon } from "@boss-man/shared";
 import {
   api,
@@ -22,6 +25,11 @@ import { DraftTextarea } from "../components/DraftTextarea";
 import { away } from "../server-watch";
 import { when } from "./Runs";
 import { NotFoundBlock } from "../components/NotFoundBlock";
+import { Loader } from "../components/Loader";
+import { LoadError } from "../components/LoadError";
+import { CopyLinkButton } from "../components/CopyLinkButton";
+import { buildCsv, download } from "../csv";
+import { STALL_DAYS, compareLastMoved, isStalled, lastMovedLabel, lastMovedTitle } from "../feature-stall";
 
 export const STATUS_TONE: Record<FeatureStatus, string> = { idea: "", considering: "blue", planned: "blue", in_progress: "amber", released: "green", declined: "red" };
 const EFFORT = ["", "Tiny", "Small", "Medium", "Large", "Huge"];
@@ -179,8 +187,14 @@ function PrioritySettings({ companyId, onChanged }: { companyId: string; onChang
   const [area, setArea] = useState("");
   const [error, setError] = useState<string | null>(null);
   const run = (p: Promise<unknown>) => void p.then(() => (setError(null), s.reload(), onChanged()), (err: Error) => setError(err.message));
-  if (!s.data) return null;
+  const [adding, setAdding] = useState<"driver" | "area" | null>(null);
+  if (!s.data) return s.error ? <LoadError what="the priority settings" message={s.error.message} onRetry={s.reload} /> :<Loader label="Loading settings" />;
   const d = s.data;
+  const add = (kind: "driver" | "area", start: () => Promise<unknown>) => {
+    if (adding) return;
+    setAdding(kind);
+    run(start().finally(() => setAdding(null)));
+  };
   return (
     <section className="card" aria-labelledby="prio-h" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <h2 id="prio-h" style={{ fontSize: 17, fontWeight: 600 }}>
@@ -231,7 +245,7 @@ function PrioritySettings({ companyId, onChanged }: { companyId: string; onChang
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            run(api(`/api/companies/${companyId}/feature-drivers`, { method: "POST", body: { name: driver.name.trim(), weight: driver.weight } }).then(() => setDriver({ name: "", weight: 1 })));
+            add("driver", () => api(`/api/companies/${companyId}/feature-drivers`, { method: "POST", body: { name: driver.name.trim(), weight: driver.weight } }).then(() => setDriver({ name: "", weight: 1 })));
           }}
           style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end", marginTop: 8 }}
         >
@@ -249,8 +263,8 @@ function PrioritySettings({ companyId, onChanged }: { companyId: string; onChang
               ))}
             </select>
           </div>
-          <button className="btn" type="submit">
-            Add
+          <button className="btn" type="submit" disabled={adding !== null}>
+            {adding === "driver" ? "Adding…" : "Add"}
           </button>
         </form>
       </div>
@@ -272,7 +286,7 @@ function PrioritySettings({ companyId, onChanged }: { companyId: string; onChang
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            run(api(`/api/companies/${companyId}/feature-areas`, { method: "POST", body: { name: area.trim() } }).then(() => setArea("")));
+            add("area", () => api(`/api/companies/${companyId}/feature-areas`, { method: "POST", body: { name: area.trim() } }).then(() => setArea("")));
           }}
           style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end", marginTop: 8 }}
         >
@@ -280,8 +294,8 @@ function PrioritySettings({ companyId, onChanged }: { companyId: string; onChang
             <label htmlFor="new-area">New area</label>
             <input id="new-area" required maxLength={80} placeholder="e.g. Billing, Reporting" value={area} onChange={(e) => setArea(e.target.value)} />
           </div>
-          <button className="btn" type="submit">
-            Add
+          <button className="btn" type="submit" disabled={adding !== null}>
+            {adding === "area" ? "Adding…" : "Add"}
           </button>
         </form>
       </div>
@@ -328,7 +342,7 @@ function AddFeature({ companyId, areas, onAdded }: { companyId: string; areas: A
   );
 }
 
-type Sort = "priority" | "demand" | "newest";
+type Sort = "priority" | "demand" | "newest" | "moved";
 const ACTIVE: FeatureStatus[] = ["idea", "considering", "planned", "in_progress"];
 
 // (BOS-956) Each feature's tasks are folded behind the arrow and the choice stays in this browser,
@@ -349,6 +363,35 @@ function saveFeatureOpen(state: { ids: string[] }) {
   } catch {}
 }
 
+/** BOS-2396: a feature's points and expected finish, as the server sends them (kept here, not in api.ts). */
+type FeatureForecastView = { pointsDone: number; pointsLeft: number; unsized: number; pace: number; expectedFinish: string | null };
+type FeatureWithPoints = Feature & { pointsDone?: number; pointsTotal?: number };
+
+/** "N of M points" for a feature card; empty when no task is sized. */
+export function cardPoints(f: Feature): string {
+  const p = f as FeatureWithPoints;
+  return p.pointsTotal ? `${p.pointsDone ?? 0} of ${p.pointsTotal} points` : "";
+}
+
+/** "3 Dec" from a YYYY-MM-DD date. */
+function dayMonth(date: string): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  return `${d.getUTCDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getUTCMonth()]}`;
+}
+
+/** The feature page's forecast lines in plain words; empty when nothing is sized and nothing is unsized. */
+export function forecastLines(fc: FeatureForecastView): string[] {
+  const lines: string[] = [];
+  const total = fc.pointsDone + fc.pointsLeft;
+  if (total > 0) {
+    const finish = fc.pointsLeft === 0 ? "" : fc.expectedFinish ? ` · at this pace about ${dayMonth(fc.expectedFinish)}` : "";
+    lines.push(`${fc.pointsDone} of ${total} points done · ${fc.pointsLeft} left${finish}`);
+  }
+  if (fc.unsized > 0) lines.push(fc.unsized === 1 ? "1 task has no size yet, so it isn't counted (the CEO sizes it)" : `${fc.unsized} tasks have no size yet, so they aren't counted (the CEO sizes them)`);
+  if (fc.pointsLeft > 0 && fc.pace === 0) lines.push("No finished work in the last 4 weeks to estimate from.");
+  return lines;
+}
+
 /** Done, all and blocked tasks of a feature (cancelled ones count for none). */
 function taskCounts(f: Feature) {
   const live = f.tickets.items.filter((t) => t.outcome !== "cancelled");
@@ -360,6 +403,43 @@ export function taskSummary(f: Feature): string {
   const { total, done, blocked } = taskCounts(f);
   if (!total) return "–";
   return `${done} of ${total} complete${blocked ? ` · ${blocked} blocked` : ""}`;
+}
+
+/** "Stalled" mark for a part-done, in-progress feature with no task movement for over 3 days (BOS-2454). */
+function StalledTag({ f }: { f: Feature }) {
+  return isStalled(f) ? (
+    <span className="tag amber" title={`In progress, part done, nothing moved for over ${STALL_DAYS} days`} style={{ marginLeft: 6 }}>
+      Stalled
+    </span>
+  ) : null;
+}
+
+/** What a feature still needs before it counts as set up (BOS-2521): a size, a place on the roadmap, and a portal
+ * decision (on the portal, or deliberately kept off it). A feature with none of these is set up. */
+export type SetupGap = "size" | "roadmap" | "portal";
+export const SETUP_GAP_LABEL: Record<SetupGap, string> = { size: "No size", roadmap: "Not on the roadmap", portal: "Portal not decided" };
+
+export function setupGaps(f: Pick<Feature, "effort" | "objectiveId" | "milestoneId" | "portalVisible" | "keepOffPortal">): SetupGap[] {
+  const gaps: SetupGap[] = [];
+  if (f.effort == null) gaps.push("size");
+  if (!f.objectiveId && !f.milestoneId) gaps.push("roadmap");
+  if (!f.portalVisible && !f.keepOffPortal) gaps.push("portal");
+  return gaps;
+}
+
+/** The small tags on a row naming what the feature still needs (BOS-2521); nothing once it is set up. */
+function SetupTags({ f }: { f: Feature }) {
+  const gaps = setupGaps(f);
+  if (!gaps.length) return null;
+  return (
+    <span className="feature-setup" style={{ display: "inline-flex", flexWrap: "wrap", gap: 4, marginLeft: 6 }}>
+      {gaps.map((g) => (
+        <span key={g} className="tag amber">
+          {SETUP_GAP_LABEL[g]}
+        </span>
+      ))}
+    </span>
+  );
 }
 
 /** A blocked task is said on its own line, with a mark so it isn't colour alone (BOS-1257). */
@@ -387,6 +467,20 @@ function VisitorsWillSee({ f }: { f: Feature }) {
 function PortalTick({ f, onPatch, word }: { f: Feature; onPatch: Patch; word?: boolean }) {
   const reason = f.portal?.reason ?? null;
   const hint = !f.portalVisible && (reason === "security" || reason === "sensitive") ? `kept off: ${reason}` : reason === "needs public summary" ? "needs public summary" : null;
+  // Ticked but the portal won't show it: say so, with the reason and the fix (BOS-1496).
+  const notShown = f.portalShow && !f.portalShow.shown && f.portalShow.ticked ? f.portalShow : null;
+  if (notShown) {
+    const fix = notShown.reason === "needs public summary" ? "write a public summary" : notShown.reason === "looks like security work" ? "reword the public summary" : notShown.reason === "kept off (sensitive)" ? "untick \"Keep off the portal\" in the feature" : "check the feature's status";
+    return (
+      <span style={{ display: "inline-flex", flexDirection: "column", gap: 2 }}>
+        <label className={word ? "portal-tick-word" : undefined} style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="Show on the feedback portal, where visitors can vote on it">
+          <input type="checkbox" aria-label={`On portal: ${f.title}`} checked={f.portalVisible} onChange={(e) => onPatch(f.id, { portalVisible: e.target.checked })} />
+          <span className="muted" style={{ fontSize: 13 }}>Not shown yet</span>
+        </label>
+        <small className="muted" style={{ fontSize: 11 }}>{notShown.reason}: {fix}</small>
+      </span>
+    );
+  }
   return (
     <span style={{ display: "inline-flex", flexDirection: "column", gap: 2 }}>
       <label className={word ? "portal-tick-word" : undefined} style={{ display: "inline-flex", alignItems: "center", gap: 4 }} title="Show on the feedback portal, where visitors can vote on it">
@@ -403,7 +497,7 @@ function FeatureRow({ f, drivers, maxDemand, sub, hasSubfeatures, open, onToggle
   const foldable = f.tickets.items.length > 0;
   return (
     <>
-    <tr>
+    <tr data-shortcut-card tabIndex={-1}>
       <td className="feature-name" style={{ paddingLeft: sub ? 28 : undefined }}>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
           {foldable && (
@@ -411,15 +505,20 @@ function FeatureRow({ f, drivers, maxDemand, sub, hasSubfeatures, open, onToggle
               <span className="pl-arrow" aria-hidden="true">{open ? "▾" : "▸"}</span>
             </button>
           )}
-          <a href={`#/features/${f.companyId}/${f.id}`}>{f.title}</a>
+          <a href={`#/features/${f.companyId}/${f.id}`} data-shortcut-open>{f.title}</a>
         </span>
         <VisitorsWillSee f={f} />
+        <SetupTags f={f} />
       </td>
       <td style={{ whiteSpace: "nowrap" }}>
         <PortalTick f={f} onPatch={onPatch} />
       </td>
       <td>
         <StatusSelect f={f} onPatch={onPatch} />
+        <StalledTag f={f} />
+      </td>
+      <td className="muted" style={{ whiteSpace: "nowrap" }} title={lastMovedTitle(f.lastMovedAt)}>
+        {lastMovedLabel(f.lastMovedAt)}
       </td>
       <td className="mono" style={{ whiteSpace: "nowrap" }}>
         <Bar value={f.demand} max={maxDemand} label={`Demand ${f.demand}`} /> {f.demand}
@@ -443,12 +542,13 @@ function FeatureRow({ f, drivers, maxDemand, sub, hasSubfeatures, open, onToggle
         ) : (
           "–"
         )}
+        {cardPoints(f) && <div style={{ fontSize: 12 }}>{cardPoints(f)}</div>}
         <BlockedLine n={counts.blocked} />
       </td>
     </tr>
     {foldable && (
       <tr id={`feature-tasks-${f.id}`} hidden={!open}>
-        <td colSpan={8 + drivers.length} style={{ paddingLeft: sub ? 56 : 32 }}>
+        <td colSpan={9 + drivers.length} style={{ paddingLeft: sub ? 56 : 32 }}>
           <ul className="link-list" aria-label={`Tasks of ${f.title}`}>
             {f.tickets.items.map((t) => (
               <li key={t.id}>
@@ -475,12 +575,15 @@ function FeatureCard({ f, drivers, sub, hasSubfeatures, open, onToggle, onPatch 
   const counts = taskCounts(f);
   const foldable = f.tickets.items.length > 0;
   return (
-    <li className={`fcard${sub ? " sub" : ""}`}>
+    <li className={`fcard${sub ? " sub" : ""}`} data-shortcut-card tabIndex={-1}>
       <div className="fcard-top">
         <div className="fcard-title">
-          <a href={`#/features/${f.companyId}/${f.id}`}>{f.title}</a>
+          <a href={`#/features/${f.companyId}/${f.id}`} data-shortcut-open>{f.title}</a>
           <VisitorsWillSee f={f} />
           <StatusSelect f={f} onPatch={onPatch} />
+          <StalledTag f={f} />
+          <SetupTags f={f} />
+          <small className="muted" title={lastMovedTitle(f.lastMovedAt)}>Last moved: {lastMovedLabel(f.lastMovedAt)}</small>
         </div>
         <div className="fcard-priority" title="Value × 3 ÷ effort">
           <b className="mono">{f.priority.toFixed(1)}</b>
@@ -543,6 +646,29 @@ function FeatureCard({ f, drivers, sub, hasSubfeatures, open, onToggle, onPatch 
   );
 }
 
+/** The features shown as a spreadsheet (BOS-2248): one row each in the list's order, sub-features under their parent with the
+ * parent's title in a column, one column per criterion, numbers as numbers (blank where unscored). */
+export function featuresToCsv(rows: Array<{ f: Feature; area: string }>, drivers: Driver[], all: Feature[]): string {
+  return buildCsv(
+    ["area", "feature", "parent", "portal", "status", "last_moved", "demand", ...drivers.map((x) => x.name), "effort", "value", "priority", "tasks_done", "tasks"],
+    rows.map(({ f, area }) => [
+      area,
+      f.title,
+      all.find((p) => p.id === f.parentId)?.title ?? "",
+      f.portalVisible ? "yes" : "no",
+      FEATURE_STATUS_LABEL[f.status],
+      f.lastMovedAt?.slice(0, 10) ?? "",
+      f.demand,
+      ...drivers.map((x) => f.driverScores[x.id] ?? ""),
+      f.effort ?? "",
+      f.value.toFixed(1),
+      f.priority.toFixed(1),
+      f.tickets.done,
+      f.tickets.total,
+    ]),
+  );
+}
+
 export function Features({ companies, companyId, featureId, go }: { companies: Company[]; companyId: string | undefined; featureId: string | undefined; go: (to: string) => void }) {
   const company = companies.find((c) => c.id === companyId) ?? companies[0];
   if (company && featureId) return <FeaturePage key={featureId} id={featureId} companyId={company.id} go={go} />;
@@ -555,6 +681,9 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
   const phone = useMediaQuery("(max-width: 640px)");
   const [sort, setSort] = useState<Sort>("priority");
   const [all, setAll] = useState(false);
+  const [stalledOnly, setStalledOnly] = useState(false);
+  const [unfinishedOnly, setUnfinishedOnly] = useState(false);
+  const [query, setQuery] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [fold, setFold] = useState(readFeatureOpen);
@@ -568,8 +697,25 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
   };
   const d = data.data;
   const areas = settings.data?.areas ?? [];
-  const order = (a: Feature, b: Feature) => (sort === "priority" ? b.priority - a.priority || b.demand - a.demand : sort === "demand" ? b.demand - a.demand || b.priority - a.priority : b.createdAt.localeCompare(a.createdAt));
-  const shown = (d?.features ?? []).filter((f) => all || ACTIVE.includes(f.status));
+  // "Last moved" puts the longest-quiet first and the features with no tasks last.
+  const order = (a: Feature, b: Feature) =>
+    sort === "priority" ? b.priority - a.priority || b.demand - a.demand : sort === "demand" ? b.demand - a.demand || b.priority - a.priority : sort === "moved" ? compareLastMoved(a, b) : b.createdAt.localeCompare(a.createdAt);
+  // "Unfinished setup" (BOS-2521) counts features missing a size, a roadmap place or a portal decision; it narrows the list
+  // with search and "Stalled only", and features with no parent stay under their parent as search does.
+  const needsSetup = (f: Feature) => setupGaps(f).length > 0;
+  const unfiltered = (d?.features ?? []).filter((f) => all || ACTIVE.includes(f.status));
+  const needsSetupCount = unfiltered.filter(needsSetup).length;
+  const listed = unfiltered.filter(
+    (f) =>
+      (!stalledOnly || isStalled(f)) &&
+      (!unfinishedOnly || needsSetup(f) || (f.parentId != null && unfiltered.some((p) => p.id === f.parentId && needsSetup(p)))),
+  );
+  // Search (BOS-2256): a feature matches on title or description; its subfeatures stay under it, and a matching subfeature brings its parent.
+  const needle = query.trim().toLowerCase();
+  const hit = (f: Feature) => `${f.title}\n${f.description ?? ""}`.toLowerCase().includes(needle);
+  const shown = needle
+    ? listed.filter((f) => hit(f) || (f.parentId && listed.some((p) => p.id === f.parentId && hit(p))) || listed.some((s) => s.parentId === f.id && hit(s)))
+    : listed;
   const top = shown.filter((f) => !f.parentId || !shown.some((p) => p.id === f.parentId)).sort(order);
   const groups = [...areas.map((a) => ({ id: a.id, name: a.name })), { id: "", name: areas.length ? "No area" : "" }]
     .map((g) => ({ ...g, features: top.filter((f) => (f.areaId ?? "") === g.id) }))
@@ -581,18 +727,24 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
     setFold(next);
     saveFeatureOpen(next);
   };
-  const cols = 8 + (d?.drivers.length ?? 0);
+  const cols = 9 + (d?.drivers.length ?? 0);
   return (
     <>
       <header className="page-head">
         <div>
           <h1>Features</h1>
+          <AddToShortcuts page="features" />
           <p className="sub">
             New features show on your feedback portal unless they look like security work.{" "}
             <button type="button" className="link" style={{ padding: 0 }} aria-expanded={showHelp} aria-controls="features-portal-help" onClick={() => setShowHelp(!showHelp)}>
               {showHelp ? "Less" : "How the portal works"}
             </button>
           </p>
+          {d && (() => {
+            const ticked = d.features.filter((f) => f.portalVisible).length;
+            const showing = d.features.filter((f) => f.portalShow?.shown).length;
+            return <p className="muted" style={{ fontSize: 13 }} data-testid="portal-count">{showing} of {ticked} ticked showing on the portal</p>;
+          })()}
           {showHelp && (
             <ul id="features-portal-help" className="muted" style={{ fontSize: 13, marginTop: 4, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 6 }}>
               <li>Tick "On portal" on a row to put a feature on the portal or take it off.</li>
@@ -604,19 +756,33 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
         </div>
       </header>
       {!company ? (
-        <p>Create a company on the Kanban first.</p>
+        <NoCompany />
       ) : (
         <>
           <section className="card features-toolbar">
             <AddFeature companyId={company.id} areas={areas} onAdded={(id) => go(`features/${company.id}/${id}`)} />
             <div className="features-toolbar-tools">
               <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                Search features
+                <input type="search" className="mini" placeholder="Title or description" value={query} onChange={(e) => setQuery(e.target.value)} />
+              </label>
+              <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                 Sort by
                 <select className="mini" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
                   <option value="priority">Priority</option>
                   <option value="demand">Demand</option>
                   <option value="newest">Newest</option>
+                  <option value="moved">Last moved</option>
                 </select>
+              </label>
+              <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <input type="checkbox" checked={stalledOnly} onChange={(e) => setStalledOnly(e.target.checked)} />
+                Stalled only
+              </label>
+              <label style={{ display: "flex", gap: 6, alignItems: "center" }} title="Features with no size, no place on the roadmap, or no portal decision">
+                <input type="checkbox" checked={unfinishedOnly} onChange={(e) => setUnfinishedOnly(e.target.checked)} />
+                Unfinished setup
+                {d && <span className="muted" data-testid="needs-setup-count">{needsSetupCount} feature{needsSetupCount === 1 ? " needs" : "s need"} setup</span>}
               </label>
               <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                 <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} />
@@ -631,6 +797,20 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
               <a href={`#/feedback/${company.id}`} style={{ marginLeft: "auto" }}>
                 Feedback inbox
               </a>
+              <button
+                type="button"
+                className="btn small"
+                disabled={!d || !shown.length}
+                onClick={() => {
+                  if (!d) return;
+                  const rows = groups.flatMap((g) =>
+                    g.features.flatMap((f) => [f, ...shown.filter((s) => s.parentId === f.id).sort(order)]).map((f) => ({ f, area: g.name })),
+                  );
+                  download(`features-${company.name.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase() || "company"}-${new Date().toISOString().slice(0, 10)}.csv`, featuresToCsv(rows, d.drivers, d.features));
+                }}
+              >
+                Download CSV
+              </button>
               <button type="button" className="btn small" aria-expanded={showSettings} onClick={() => setShowSettings(!showSettings)}>
                 Criteria and areas
               </button>
@@ -638,7 +818,25 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
           </section>
           {showSettings && <PrioritySettings companyId={company.id} onChanged={() => (data.reload(), settings.reload())} />}
           {error && <p className="error">{error}</p>}
-          {d && !shown.length ? (
+          {!d && data.error && <LoadError what="your features" message={data.error.message} onRetry={data.reload} />}
+          {!d && !data.error && <Loader label="Loading features" />}
+          {d && needle && listed.length > 0 && (
+            <p className="muted" style={{ fontSize: 13 }} data-testid="search-count">
+              {shown.length} of {listed.length} features
+            </p>
+          )}
+          {d && !shown.length && needle && listed.length > 0 ? (
+            <p className="muted">
+              No feature matches "{query.trim()}"{" "}
+              <button type="button" className="btn small" onClick={() => setQuery("")}>
+                Clear
+              </button>
+            </p>
+          ) : d && !shown.length && (unfinishedOnly || stalledOnly) && !needle ? (
+            <p className="muted" data-testid="setup-empty">
+              {unfinishedOnly ? "Every feature is set up" : "No stalled features"}
+            </p>
+          ) : d && !shown.length ? (
             <p className="muted">No features yet. Add one above, or create one while linking feedback in the inbox.</p>
           ) : d && phone ? (
             <div className="fcards">
@@ -665,6 +863,7 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
                     <th className="feature-name">Feature</th>
                     <th title="Show on the feedback portal, where visitors can vote on it">Portal</th>
                     <th>Status</th>
+                    <th title="When one of its tasks last changed state">Last moved</th>
                     <th title="Importance from linked feedback; each customer counts once. In brackets: how many people.">Demand</th>
                     {d.drivers.map((x) => (
                       <th key={x.id} className="num" title={`${x.name} (weight ${x.weight})`}>
@@ -780,7 +979,7 @@ export function GoalSelect({ id, tree, value, onChange }: { id: string; tree: Tr
           {o.milestones.map((m) => (
             <option key={m.id} value={`m:${m.id}`}>
               {m.title}
-              {m.targetDate ? ` (${m.targetDate})` : ""}
+              {m.targetDate ? ` (${short(m.targetDate)})` : ""}
             </option>
           ))}
         </optgroup>
@@ -789,8 +988,56 @@ export function GoalSelect({ id, tree, value, onChange }: { id: string; tree: Tr
   );
 }
 
+type FeatureTask = { id: string; title: string; state: string; outcome: string | null; assignee: string | null };
+const TASK_FILTERS: Array<{ key: string; label: string; match: (t: FeatureTask) => boolean }> = [
+  { key: "all", label: "All", match: () => true },
+  { key: "open", label: "Open", match: (t) => t.state !== "done" },
+  { key: "backlog", label: "Backlog", match: (t) => t.state === "backlog" },
+  { key: "ready", label: "Ready", match: (t) => t.state === "ready" },
+  { key: "in_progress", label: "In progress", match: (t) => t.state === "in_progress" },
+  { key: "blocked", label: "Blocked", match: (t) => t.state === "blocked" },
+  { key: "review", label: "Review", match: (t) => t.state === "review" },
+  { key: "done", label: "Done", match: (t) => t.state === "done" && t.outcome !== "cancelled" },
+  { key: "cancelled", label: "Cancelled", match: (t) => t.state === "done" && t.outcome === "cancelled" },
+];
+
+/** A feature's tasks with status chips and counts. The list arrives whole, so it is filtered here. */
+export function TaskList({ tasks }: { tasks: FeatureTask[] }) {
+  const [pick, setPick] = useState("all");
+  const filters = TASK_FILTERS.filter((f) => f.key !== "cancelled" || tasks.some(f.match));
+  const active = filters.find((f) => f.key === pick) ?? filters[0]!;
+  const shown = tasks.filter(active.match);
+  return (
+    <>
+      <div role="group" aria-label="Filter tasks by status" style={{ display: "flex", flexWrap: "wrap", gap: 8, margin: "6px 0" }}>
+        {filters.map((f) => {
+          const n = tasks.filter(f.match).length;
+          return (
+            <button key={f.key} type="button" className="chip" aria-pressed={active.key === f.key} style={n === 0 && f.key !== "all" ? { opacity: 0.55 } : undefined} onClick={() => setPick(f.key)}>
+              {f.label} {n}
+            </button>
+          );
+        })}
+      </div>
+      {shown.length === 0 ? (
+        <p className="muted">No tasks with this status</p>
+      ) : (
+        <ul className="link-list">
+          {shown.map((t) => (
+            <li key={t.id}>
+              <a href={`#/tickets/${t.id}`}>{t.title}</a>
+              <span className={`tag ${t.state === "done" ? "green" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
+              <span className="muted">{t.assignee ?? "unassigned"}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
 function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go: (to: string) => void }) {
-  const data = usePoll((signal) => api<FeatureDetail>(`/api/features/${id}`, { signal }), 30_000, `feature-${id}`);
+  const data = usePoll((signal) => api<FeatureDetail & { forecast?: FeatureForecastView | null }>(`/api/features/${id}`, { signal }), 30_000, `feature-${id}`);
   const list = usePoll((signal) => api<ScoredFeatures>(`/api/companies/${companyId}/features`, { signal }), 60_000, `fl-${companyId}`);
   const settings = usePoll((signal) => api<FeedbackSettingsView>(`/api/companies/${companyId}/feedback-settings`, { signal }), 60_000, `fs-page-${companyId}`);
   const tree = usePoll((signal) => api<Tree>(`/api/companies/${companyId}/objectives`, { signal }), 120_000, `tree-f-${companyId}`);
@@ -815,6 +1062,26 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
   const keepOffReasonDraftKey = `feature-keep-off-reason/${id}`;
   const [keepOffReasonDraft, setKeepOffReasonDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Priority 1 (BOS-2091): off while the request runs, and the reply's count is shown after it.
+  const [p1Busy, setP1Busy] = useState(false);
+  const [p1Note, setP1Note] = useState<string | null>(null);
+  const setPriorityOne = (on: boolean, title: string, openTasks: number) => {
+    if (p1Busy) return;
+    if (on && !window.confirm(`Put all ${openTasks} open task${openTasks === 1 ? "" : "s"} of "${title}" first? They go ahead of other work and past the usage-limit hold.`)) return;
+    setP1Busy(true);
+    void api<{ tickets?: number }>(`/api/features/${id}/priority-one`, { method: "PUT", body: { on } })
+      .then(
+        (r) => {
+          const n = r?.tickets ?? 0;
+          const s = n === 1 ? "" : "s";
+          setError(null);
+          setP1Note(on ? `Priority 1 on: ${n} task${s} marked to go first.` : `Priority 1 off: ${n} task${s} back to normal order.`);
+          data.reload();
+        },
+        (err: Error) => (setP1Note(null), setError(err.message)),
+      )
+      .finally(() => setP1Busy(false));
+  };
   const patch = (body: Record<string, unknown>) => void api(`/api/features/${id}`, { method: "PATCH", body }).then(() => (setError(null), data.reload()), (err: Error) => setError(err.message));
   const saveKeepOffReason = (reason: string) =>
     void api(`/api/features/${id}`, { method: "PATCH", body: { keepOffPortal: true, keepOffReason: reason.trim() || null } }).then(
@@ -826,9 +1093,9 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
       () => (setError(null), setSummaryDraft(null), clearDraft(summaryDraftKey), clearDraft(publicTitleDraftKey), setPublicTitleDraft(null), data.reload()),
       (err: Error) => setError(err.message),
     );
-  if (data.error && !away(data.error)) return data.error.status === 404 ? <NotFoundBlock title="Feature not found" backHref="#/features" backLabel="Back to Features">This feature doesn't exist any more, or the link is wrong.</NotFoundBlock> : <p className="error">{data.error.message}</p>;
+  if (data.error && !away(data.error)) return data.error.status === 404 ? <NotFoundBlock title="Feature not found" backHref="#/features" backLabel="Back to Features">This feature doesn't exist any more, or the link is wrong.</NotFoundBlock> : <LoadError what="the feature" message={data.error.message} onRetry={data.reload} />;
   const d = data.data;
-  if (!d) return null;
+  if (!d) return <Loader label="Loading feature" />;
   const f = d.feature;
   const parents = (list.data?.features ?? []).filter((x) => !x.parentId && x.id !== id);
   const hasChildren = d.subfeatures.length > 0;
@@ -862,7 +1129,14 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
             </span>
             {f.releasedAt && <span>Released {when(f.releasedAt)}</span>}
           </p>
+          {d.forecast &&
+            forecastLines(d.forecast).map((line) => (
+              <p key={line} className="sub feature-forecast" style={{ margin: "2px 0 0" }}>
+                {line}
+              </p>
+            ))}
         </div>
+        <CopyLinkButton />
       </header>
 
       {f.goalCheckAnswer ? (
@@ -1019,6 +1293,18 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
           </div>
         </div>
         <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 14 }}>
+          <input
+            type="checkbox"
+            checked={!!f.priorityOne}
+            disabled={p1Busy}
+            onChange={(e) => setPriorityOne(e.target.checked, f.title, d.tickets.filter((t) => t.state !== "done").length)}
+          />
+          Priority 1: every open task of it goes first, and you get one page when all of it has merged
+        </label>
+        <p role="status" className="muted" style={{ fontSize: 13, margin: 0 }}>
+          {p1Note}
+        </p>
+        <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 14 }}>
           <input type="checkbox" checked={f.portalVisible} onChange={(e) => patch({ portalVisible: e.target.checked })} />
           Show on the feedback portal, where visitors can vote on it
         </label>
@@ -1094,13 +1380,7 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
           >
             Save summary
           </button>
-          <label style={{ display: "flex", gap: 6, alignItems: "center", minHeight: 44, fontSize: 14 }}>
-            <input type="checkbox" checked={f.showPublicly} disabled={!(f.publicSummary ?? "").trim()} onChange={(e) => patch({ showPublicly: e.target.checked })} />
-            Show publicly
-          </label>
-          {f.showPublicly && <span className="tag green">On</span>}
         </div>
-        {!(f.publicSummary ?? "").trim() && <p className="muted" style={{ fontSize: 13 }}>Write and save a public summary before showing it publicly.</p>}
       </section>
 
       <section className="card" aria-labelledby="f-insights-h" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1164,15 +1444,7 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
           {d.tickets.length > 0 && (
             <div>
               <p className="label">Tasks delivering it</p>
-              <ul className="link-list">
-                {d.tickets.map((t) => (
-                  <li key={t.id}>
-                    <a href={`#/tickets/${t.id}`}>{t.title}</a>
-                    <span className={`tag ${t.state === "done" ? "green" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
-                    <span className="muted">{t.assignee ?? "unassigned"}</span>
-                  </li>
-                ))}
-              </ul>
+              <TaskList tasks={d.tickets} />
             </div>
           )}
         </section>

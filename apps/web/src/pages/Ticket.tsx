@@ -1,16 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { TASK_SIZES, windowLabel } from "@boss-man/shared";
+import { POINTS_EXPLAINED, TASK_SIZES, windowLabel } from "@boss-man/shared";
 import { api, ApiError, RISKS, type Company, type Risk, type TicketDetail, type WorkspaceDiff } from "../api";
 import { RiskLevels, useRiskTiers } from "../components/RiskHelp";
 import { FieldHelp } from "../components/FieldHelp";
+import { GuideLink } from "../guide-links";
 import { Markdown } from "../components/Markdown";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
 import { names, TicketReviews, useTicketReviews } from "../components/TicketReviews";
 import { TicketActivity } from "../components/TicketActivity";
 import { TicketLinks, useTicketLinks } from "../components/TicketLinks";
+import { BranchOverlaps } from "../components/BranchOverlaps";
 import { TicketOpenCards } from "../components/TicketOpenCards";
 import { TicketRelated } from "../components/TicketRelated";
+import { TicketRecord } from "../components/TicketRecord";
+import { TicketChecks } from "../components/TicketChecks";
+import { TicketStateHistory } from "../components/TicketStateHistory";
 import { ScrumMasterLog } from "../components/ScrumMasterLog";
 import { TicketOutputs, type Artifact } from "../components/TicketOutputs";
 import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, readVerdicts, type Criterion } from "@boss-man/shared";
@@ -18,11 +23,19 @@ import { usePoll } from "../hooks";
 import { clearDraft, readDraft, saveDraft as keepDraftText } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { NotFoundBlock } from "../components/NotFoundBlock";
+import { Loader } from "../components/Loader";
+import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
 import { when } from "./Runs";
 import { ago } from "./Dashboard";
+import { StatusLineView, type StatusLine } from "./MergeQueue";
+import { CopyLinkButton } from "../components/CopyLinkButton";
+import { RecurringTag } from "../components/RecurringTag";
+import { TicketDownloadButton } from "../components/TicketDownloadButton";
+import { holdWords } from "../hold-words";
+import { ReviewHeldNote, ReviewHoldBanner } from "../components/ReviewHold";
 
 /** The mark for one verdict on a "Done when" checklist row. */
 const VERDICT_MARK: Record<string, string> = { pass: "✓ pass", fail: "✗ fail", none: "not reported" };
@@ -62,7 +75,7 @@ function DiffView({ diff }: { diff: WorkspaceDiff }) {
 }
 
 /** A section that folds away behind an arrow (R76); closed unless it's asked to start open. */
-function Fold({ title, hint, open, className, children }: { title: string; hint?: string; open?: boolean; className?: string; children: React.ReactNode }) {
+export function Fold({ title, hint, open, className, children }: { title: string; hint?: string; open?: boolean; className?: string; children: React.ReactNode }) {
   return (
     <details className={`card fold${className ? ` ${className}` : ""}`} open={open || undefined}>
       <summary>
@@ -216,23 +229,46 @@ function CriteriaEdit({ draftKey, initial, save, busy }: { draftKey: string; ini
 /** The owner's setup steps (DR-011): what they do once this change is live, written by whoever built it. */
 function OwnerSetup({ t, patch, busy }: { t: TicketDetail; patch: (body: Record<string, unknown>) => Promise<boolean>; busy: boolean }) {
   const steps = (t.ownerSetup ?? "").trim();
+  const why = (t.ownerSetupWhy ?? "").trim();
+  const ifSkipped = (t.ownerSetupIfSkipped ?? "").trim();
   const n = steps.split("\n").filter(Boolean).length;
   return (
     <DetailRow title="After it goes live" count={n ? `${n} step${n === 1 ? "" : "s"} for you` : "nothing for you"} tone={n ? "amber" : undefined}>
-      <OwnerSetupEdit draftKey={`ticket-owner-setup/${t.id}`} key={steps} initial={steps} busy={busy} save={(v) => patch({ ownerSetup: v }).then((ok) => ok ?? false)} />
+      <OwnerSetupEdit
+        draftKey={`ticket-owner-setup/${t.id}`}
+        key={`${steps}\u0000${why}\u0000${ifSkipped}`}
+        initial={steps}
+        initialWhy={why}
+        initialIfSkipped={ifSkipped}
+        busy={busy}
+        save={(body) => patch(body).then((ok) => ok ?? false)}
+      />
     </DetailRow>
   );
 }
 
-/** One step per line; saving nothing clears them. The typing is kept in this browser (DR-045). */
-function OwnerSetupEdit({ draftKey, initial, save, busy }: { draftKey: string; initial: string; save: (v: string) => Promise<boolean>; busy: boolean }) {
+/** One step per line; saving nothing clears them. The "why" and "if skipped" lines sit above, one line each. The typing is kept in this browser (DR-045). */
+function OwnerSetupEdit({ draftKey, initial, initialWhy, initialIfSkipped, save, busy }: { draftKey: string; initial: string; initialWhy: string; initialIfSkipped: string; save: (body: Record<string, unknown>) => Promise<boolean>; busy: boolean }) {
   const [text, setText] = useState(() => readDraft(draftKey) || initial);
+  const whyKey = `${draftKey}/why`;
+  const skipKey = `${draftKey}/if-skipped`;
+  const [why, setWhy] = useState(() => readDraft(whyKey) || initialWhy);
+  const [skip, setSkip] = useState(() => readDraft(skipKey) || initialIfSkipped);
   // What Save should send: the box's text, unless it still shows a kept draft from before this edit.
-  const shown = readDraft(draftKey);
-  const [open, setOpen] = useState(!initial && !shown);
+  const shown = readDraft(draftKey) || readDraft(whyKey) || readDraft(skipKey);
+  const [open, setOpen] = useState(!initial && !initialWhy && !initialIfSkipped && !shown);
+  const oneLine = { padding: "8px 12px", border: "1px solid var(--line-strong)", borderRadius: 8, font: "inherit", width: "100%", resize: "vertical" as const };
   return open ? (
     <div className="field">
-      <label htmlFor="t-owner-setup" style={{ fontWeight: 600 }}>
+      <label htmlFor="t-owner-setup-why" style={{ fontWeight: 600 }}>
+        Why it matters (opens the card)
+      </label>
+      <DraftTextarea draftKey={whyKey} id="t-owner-setup-why" rows={1} maxLength={240} placeholder="What this setup changes for you" value={why} onChange={setWhy} style={oneLine} />
+      <label htmlFor="t-owner-setup-skip" style={{ fontWeight: 600, marginTop: 6 }}>
+        If you skip it
+      </label>
+      <DraftTextarea draftKey={skipKey} id="t-owner-setup-skip" rows={1} maxLength={240} placeholder="What happens if you leave this undone" value={skip} onChange={setSkip} style={oneLine} />
+      <label htmlFor="t-owner-setup" style={{ fontWeight: 600, marginTop: 6 }}>
         What you have to do, one step per line
       </label>
       <DraftTextarea
@@ -250,15 +286,24 @@ function OwnerSetupEdit({ draftKey, initial, save, busy }: { draftKey: string; i
         <button
           type="button"
           className="btn primary"
-          disabled={busy || text === initial}
+          disabled={busy || (text === initial && why === initialWhy && skip === initialIfSkipped)}
           onClick={() => {
-            // Clear only once the server has taken the steps; a failed save keeps them.
-            void save(text.trim()).then((ok) => ok && clearDraft(draftKey));
+            // Send only what changed; empty clears it. Clear drafts only once the server has taken them; a failed save keeps them.
+            const body: Record<string, unknown> = {};
+            if (text !== initial) body.ownerSetup = text.trim();
+            if (why !== initialWhy) body.ownerSetupWhy = why.trim() || null;
+            if (skip !== initialIfSkipped) body.ownerSetupIfSkipped = skip.trim() || null;
+            void save(body).then((ok) => {
+              if (!ok) return;
+              clearDraft(draftKey);
+              clearDraft(whyKey);
+              clearDraft(skipKey);
+            });
           }}
         >
           Save steps
         </button>
-        {initial && (
+        {(initial || initialWhy || initialIfSkipped) && (
           <button type="button" className="btn" onClick={() => setOpen(false)}>
             Done
           </button>
@@ -266,9 +311,21 @@ function OwnerSetupEdit({ draftKey, initial, save, busy }: { draftKey: string; i
       </div>
     </div>
   ) : (
-    <button type="button" className="link" style={{ alignSelf: "flex-start", padding: 0 }} onClick={() => setOpen(true)}>
-      Edit steps
-    </button>
+    <>
+      {initialWhy && (
+        <p style={{ margin: "0 0 4px" }}>
+          <strong>Why:</strong> {initialWhy}
+        </p>
+      )}
+      {initialIfSkipped && (
+        <p style={{ margin: "0 0 4px" }}>
+          <strong>If you skip it:</strong> {initialIfSkipped}
+        </p>
+      )}
+      <button type="button" className="link" style={{ alignSelf: "flex-start", padding: 0 }} onClick={() => setOpen(true)}>
+        Edit steps and lines
+      </button>
+    </>
   );
 }
 
@@ -305,7 +362,7 @@ type Landing =
 const elapsed = (ms: number) => `${Math.floor(Math.max(0, ms) / 60_000)}:${String(Math.floor(Math.max(0, ms) / 1000) % 60).padStart(2, "0")}`;
 const atTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 /** Who started a merge, in the owner's words. */
-const PHASE_WORDS: Record<string, string> = { queued: "Queued for a check slot", checking: "Checking and merging", merging: "Merging", waiting_to_retry: "Trying again after the runner restarted" };
+const PHASE_WORDS: Record<string, string> = { queued: "Queued for a check slot", checking: "Checking and merging", merging: "Merging", waiting_to_retry: "Trying again after the runner restarted", retrying_git: "Retrying after a push/fetch failure to the git host" };
 const startedByLabel = (who: string) => (/interrupted merge/i.test(who) ? "the automatic retry" : who);
 const ALREADY_LANDING = /already being checked and merged|merge is running now/i;
 const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", review: "In review", done: "Done" };
@@ -394,6 +451,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const startEdit = () => setDraft(readDraft(editDraftKey) || (t?.body ?? ""));
   const [descOpen, setDescOpen] = useState(false);
   const tiers = useRiskTiers(ticket.data?.companyId);
+  // BOS-1517: the same live status line the Merge queue shows; asked only while the ticket is in review (where it can be merging).
+  const inReview = ticket.data?.systemState === "review";
+  const statusLine = usePoll((signal) => (inReview && ticket.data ? api<{ statusLine: StatusLine | null }>(`/api/companies/${ticket.data.companyId}/merge-queue/${id}/status`, { signal }) : Promise.resolve({ statusLine: null })), 20_000, `sl-${id}-${inReview}`);
   const outputs = usePoll((signal) => api<Artifact[]>(`/api/tickets/${id}/artifacts`, { signal }), 20_000, id);
   const images = usePoll((signal) => api<TicketImage[]>(`/api/tickets/${id}/images`, { signal }), 30_000, `img-${id}`);
   // Fetched here so the Details card's Roadmap row can count what it waits on (BOS-1195).
@@ -657,8 +717,8 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
     }
   };
 
-  if (ticket.error && !away(ticket.error)) return ticket.error.status === 404 ? <NotFoundBlock title="Ticket not found" backHref="#/board" backLabel="Back to Tickets">This ticket doesn't exist any more, or the link is wrong.</NotFoundBlock> : <p className="error" role="alert">{ticket.error.message}</p>;
-  if (!t) return null;
+  if (ticket.error && !away(ticket.error)) return ticket.error.status === 404 ? <NotFoundBlock title="Ticket not found" backHref="#/board" backLabel="Back to Tickets">This ticket doesn't exist any more, or the link is wrong.</NotFoundBlock> : <LoadError what="the ticket" message={ticket.error.message} onRetry={ticket.reload} />;
+  if (!t) return <Loader label="Loading the ticket" />;
   const made = outputs.data ?? [];
   // Collapsed, a long description still shows its first 8 lines.
   const longBody = (t.body?.split("\n").length ?? 0) > 8 || (t.body?.length ?? 0) > 800;
@@ -675,6 +735,10 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       : `Approving runs ${t.verifyCommand ? `\`${t.verifyCommand}\`` : "the project's check"} and, if it passes, merges ${t.branch ?? "its branch"} into ${t.defaultBranch} of ${repo}. The change is under Changes above.`;
   // One hold notice, computed once, so the headline and detail always agree.
   const hold = holdBanner(t);
+  // BOS-2870: a reviewer's (or Boss Man's) hold, in one set of words for the banner and the Review box.
+  const reviewHold = t.hold ? holdWords(t.hold, now) : null;
+  // The owner's turn only when their sign-off is owed: a held ticket that doesn't need it waits on the holder, not on them.
+  const heldNotOwner = !!reviewHold && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing";
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
     setBusy(true);
@@ -737,29 +801,34 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
           </p>
           <h1>{t.title}</h1>
         </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <TicketDownloadButton t={t} />
+          <CopyLinkButton />
+        </div>
       </header>
 
-      {t.hold && t.systemState === "review" && (
-        <div className="card review-hold" role="status" style={{ marginBottom: 16, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-          <span style={{ flex: "1 1 320px" }}>
-            <strong>Held: {t.hold.label}</strong> <span className="muted">· by {t.hold.reviewer ?? "a reviewer"}</span>
-            <br />
-            <span className="muted">
-              {t.hold.reason} The review passed; the merge starts only after the hold is released.
-              {t.hold.ready ? " What it waited for is done, so the reviewer has been asked to re-check it." : ""}
-            </span>
-          </span>
-          <button type="button" className="btn primary" disabled={busy} onClick={() => void endReviewHold("release")}>
-            Release hold
-          </button>
-          <button type="button" className="btn" disabled={busy} onClick={() => void endReviewHold("cancel")}>
-            Cancel hold and review again
-          </button>
+      {statusLine.data?.statusLine && (
+        <div className="card" role="status" data-ticket-status-line="true" style={{ marginBottom: 16 }}>
+          <StatusLineView line={statusLine.data.statusLine} />
         </div>
       )}
 
+      {t.goLiveNote && (
+        <div className="card" role="status" data-ticket-go-live-note="true" style={{ marginBottom: 16 }}>
+          <strong>{t.goLiveNote.text}</strong>{" "}
+          {t.goLiveNote.cardId && <a href={`#/decisions/${t.goLiveNote.cardId}`}>Open the card</a>}
+        </div>
+      )}
+
+      {t.hold && t.systemState === "review" && <ReviewHoldBanner hold={t.hold} now={now} busy={busy} onRelease={() => void endReviewHold("release")} onCancel={() => void endReviewHold("cancel")} />}
+
       {/* Only when the ticket's next step really needs its agent to run (BOS-471): in review, waiting on the
           owner, or done, the hold changes nothing for this ticket, so it is not shown. */}
+      {t.workingHoursNote && (t.systemState === "backlog" || t.systemState === "ready" || t.systemState === "in_progress") && (
+        <div className="card" role="status" data-testid="ticket-working-hours-note" style={{ marginBottom: 16 }}>
+          <strong>{t.workingHoursNote}.</strong> <span className="muted">It starts by itself when the hours open. Urgent tickets and your replies still start it now.</span>
+        </div>
+      )}
       {t.quotaHeldUntil && (t.systemState === "ready" || t.systemState === "in_progress") && (
         <div className="card quota-hold" role="status" style={{ marginBottom: 16, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
           <span style={{ flex: "1 1 320px" }}>
@@ -771,7 +840,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
               Run now
             </button>
             <button type="button" className="btn" disabled={busy || !!t.urgent} onClick={() => void patch({ urgent: true })}>
-              {t.urgent ? "Marked urgent" : "Mark urgent"}
+              {t.urgent ? "Priority 1 is on" : "Make Priority 1"}
             </button>
           </div>
         </div>
@@ -780,6 +849,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       <div className={`ticket-layout${propsCollapsed ? " props-collapsed" : ""}`}>
         <div className="ticket-main">
           <TicketOpenCards ticketId={t.id} />
+          <TicketRecord ticketId={t.id} />
+          <TicketChecks ticketId={t.id} />
+          <TicketStateHistory ticketId={t.id} />
           <section className="card" aria-labelledby="desc-h" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
               <h2 id="desc-h" style={{ fontSize: 17, fontWeight: 600 }}>
@@ -854,11 +926,21 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
           )}
 
           <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
-            <input type="checkbox" checked={!!t.urgent} disabled={busy} onChange={(e) => patch({ urgent: e.target.checked })} />
+            <input type="checkbox" checked={!!t.recurring} disabled={busy} onChange={(e) => patch({ recurring: e.target.checked })} />
             <span>
-              Urgent <span className="muted">(always runs through the subscription quota hold)</span>
+              Recurring <span className="muted">(a standing job that stays on the board; shows a Recurring label, changes nothing else)</span>
             </span>
           </label>
+
+          <details className="more-options" open={!!t.urgent || undefined}>
+            <summary>More options</summary>
+            <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
+              <input type="checkbox" checked={!!t.urgent} disabled={busy} onChange={(e) => patch({ urgent: e.target.checked })} />
+              <span>
+                Priority 1<span className="muted">: goes first everywhere (runs past the subscription limit, first in the check queue and the merge line, keeps its place after a send-back) and you get one page when it has merged and is ready to put live</span>
+              </span>
+            </label>
+          </details>
 
           {/* Done when to Changes are rows of one Details card (BOS-1195), each with a count on the right;
               Review, the description and the conversation stay their own cards, and so does the live-fix note. */}
@@ -868,6 +950,12 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
               // BOS-639: set by the CEO, the author or a reviewer. When it merges, the deploy card says it is urgent.
               <p className="fixes-live" style={{ margin: 0 }}>
                 <strong>Fixes a live problem:</strong> {t.fixesLive.trim()}. When this merges, its update card is marked urgent.
+              </p>
+            )}
+            {t.ceoPlan?.trim() && (
+              // BOS-1509: the CEO's plan, so the assignee and the owner see what the ticket is held to.
+              <p className="ceo-plan" style={{ margin: 0 }}>
+                <strong>CEO plan{t.ceoPlanDeadline ? ` (due ${new Date(t.ceoPlanDeadline).toLocaleString()})` : ""}:</strong> {t.ceoPlan.trim()}
               </p>
             )}
             <OwnerSetup t={t} patch={patch} busy={busy} />
@@ -917,6 +1005,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             <DetailRow title="Roadmap and dependencies" count={links.data?.waitsOn.length ? `waits on ${links.data.waitsOn.length}` : links.error ? "couldn't load" : links.data ? "none" : ""}>
               <TicketLinks t={t} onChanged={ticket.reload} bare links={links} />
             </DetailRow>
+            <BranchOverlaps t={t} />
 
             {t.repoUrl && (
               <DetailRow title="Changes" count={buildWord(ci) ?? (t.mergeCommit ? `merged as ${t.mergeCommit.slice(0, 7)}` : t.branch ? "on its branch" : "")}>
@@ -984,6 +1073,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 staleCheck ? "the merge check looks stuck; you can try again" :
                 t.pullRequestNumber && t.pullRequestNote ? "waiting on the pull request" :
                 open.length ? `waiting for ${who}${t.ownerSignoff ? ", then you" : ""}` :
+                heldNotOwner ? reviewHold!.hint :
                 // Said from the decisions themselves (BOS-503), not guessed from the policy.
                 t.signoff === "waiting" || t.signoff === "missing" ? "waiting for your sign-off" :
                 t.signoff === "signed_off" ? "you signed it off; it merges next" :
@@ -1036,7 +1126,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                     {decide}
                   </details>
                 </>
-              ) : checking ? null : (
+              ) : checking ? null : heldNotOwner ? (
+                <ReviewHeldNote hold={t.hold!} now={now} />
+              ) : (
                 decide
               )}
             </Fold>
@@ -1085,10 +1177,11 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
           <dl>
             <dt>
               Status
-              <FieldHelp label="Status">Done closes it without merging. In review asks the reviewers. Ready and In progress wake the assignee.</FieldHelp>
+              <FieldHelp label="Status">Done closes it without merging. In review asks the reviewers. Ready and In progress wake the assignee. <GuideLink slug="board-and-decisions">Read more</GuideLink></FieldHelp>
             </dt>
             <dd>
               <span className={`tag ${t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? "")}`}>{t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[t.systemState] ?? t.systemState)}</span>
+              {t.recurring && <RecurringTag />}
               <select aria-label="Change status" value="" onChange={(e) => e.target.value && void moveTo(e.target.value)}>
                 <option value="">Change…</option>
                 {Object.entries(STATE_LABEL).map(([k, label]) => (
@@ -1127,10 +1220,18 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
               </select>
               {open.length > 0 && t.systemState === "review" && <small className="muted" style={{ display: "block" }}>Reviewed by {who}.</small>}
             </dd>
+          </dl>
+          {/* Day-1 pages (BOS-2828): Risk, Size and Watcher sit under a fold, each with its own "?" line. It starts open when a watcher is set. */}
+          <details className="more-options" open={!!t.watcherAgentId || undefined}>
+            <summary>More options</summary>
+          <dl>
             <dt>
               <label htmlFor="t-risk">Risk</label>
               <FieldHelp label="Risk">
                 <RiskLevels tiers={tiers} current={t.risk} />
+                <p style={{ margin: "6px 0 0" }}>
+                  <GuideLink slug="review-and-risk">Read more</GuideLink>
+                </p>
               </FieldHelp>
             </dt>
             <dd>
@@ -1147,7 +1248,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             <dt>
               <label htmlFor="t-size">Size</label>
               <FieldHelp label="Size">
-                How big this task is compared with others: 1, 2, 3, 5 or 8. Whoever creates a task sets it. The Workflow page shows what each size really takes. <a href="#/workflow">What each size really takes, on the Workflow page</a>
+                {POINTS_EXPLAINED} Whoever creates a task sets it, and you can change it here. <a href="#/workflow">What each size really takes, on the Workflow page</a>
               </FieldHelp>
             </dt>
             <dd>
@@ -1155,7 +1256,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 <option value="">Not sized</option>
                 {TASK_SIZES.map((n) => (
                   <option key={n} value={n}>
-                    {n}
+                    {n === 1 ? "1 point" : `${n} points`}
                   </option>
                 ))}
               </select>
@@ -1166,6 +1267,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 <p>An agent, such as a scrum master, that posts a short status update on this task and what it depends on.</p>
                 <p>The watcher reports on this task and its sub-tasks, and steps in when all of them have stalled.</p>
                 <p>Updates appear in Activity and your notifications.</p>
+                <p style={{ margin: "6px 0 0" }}>
+                  <GuideLink slug="the-watchdog">Read more</GuideLink>
+                </p>
               </FieldHelp>
             </dt>
             <dd>
@@ -1190,6 +1294,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 </>
               )}
             </dd>
+          </dl>
+          </details>
+          <dl>
             <dt>Check again</dt>
             <dd>
               {mon ? (

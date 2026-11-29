@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
-import { checkDispatcher } from "../src/services/check-dispatcher.js";
+import { checkDispatcher, MACHINE_FAULT_MARKER, MACHINE_FAULT_RETRIES } from "../src/services/check-dispatcher.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -15,7 +16,8 @@ async function setup(
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
-  if (mode === "server") await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: "server" });
+  // BOS-1503: the row is no longer read; "legacy" seeds an old install's row to prove it changes nothing.
+  await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: mode });
   const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}` }).returning();
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
   const [r] = await db.insert(runners).values({ companyId: co!.id, tokenHash: `h${Math.random()}` } as never).returning();
@@ -29,7 +31,9 @@ async function setup(
   const sent: Array<{ runnerId: string; command: any }> = [];
   const woken: Array<{ agentId: string; note: string }> = [];
   let connected = true;
+  let drain = false;
   const d = checkDispatcher(db, {
+    drainPending: async () => drain,
     send: (runnerId, command) => (connected ? (sent.push({ runnerId, command }), true) : false),
     isConnected: () => connected,
     can: () => true,
@@ -40,15 +44,60 @@ async function setup(
   const q = checkQueue(db);
   const req = async (tree: string, extra: Record<string, unknown> = {}) =>
     (await q.enqueue({ companyId: co!.id, projectId: p!.id, ticketId: await ticket(), kind: "pre_review", scope: "quick", commit: `c-${tree}`, tree, requestedBy: a!.id, ...extra } as never)).job;
-  return { db, d, q, req, sent, woken, runner: r!, setConnected: (v: boolean) => (connected = v) };
+  return { db, d, q, req, sent, woken, runner: r!, setConnected: (v: boolean) => (connected = v), setDrain: (v: boolean) => (drain = v) };
 }
 
 describe("check dispatcher", () => {
-  it("does nothing in legacy mode", async () => {
+  it("hands no new check to a runner while a drain is pending, and starts it once the drain ends (BOS-1471)", async () => {
+    const s = await setup();
+    await s.req("dr1");
+    s.setDrain(true);
+    await s.d.pump();
+    expect(s.sent).toHaveLength(0);
+    expect((await s.q.list(s.runner.companyId)).rows.some((r) => r.state === "waiting")).toBe(true);
+    s.setDrain(false);
+    await s.d.pump();
+    expect(s.sent).toHaveLength(1);
+  });
+
+  it("starts at most min(check_slots, the runner's reported slots) checks (BOS-1471)", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: "check_slots", value: 3 });
+    await s.d.onHello(s.runner.id, [], 1); // the runner runs one at a time, the setting says three
+    await s.req("sl-a");
+    await s.req("sl-b");
+    await s.req("sl-c");
+    await s.d.pump();
+    expect(s.sent).toHaveLength(1);
+    expect(s.d.runnerSlots(s.runner.id)).toBe(1);
+    // After the runner is recreated and says 3, the other two start.
+    await s.d.onHello(s.runner.id, [s.sent[0]!.command.jobId], 3);
+    expect(s.sent).toHaveLength(3);
+    // A runner that reports nothing (older image) is not capped.
+    await s.d.onHello(s.runner.id, s.sent.map((x) => x.command.jobId));
+    expect(s.d.runnerSlots(s.runner.id)).toBeUndefined();
+  });
+
+  it("R46: a free runner slot held by the update pause is listed as idle with its reason, keeps its start time, and clears once the job starts", async () => {
+    const s = await setup();
+    const job = await s.req("idle1");
+    await s.db.insert(settings).values({ key: "deploy_wait", value: { phase: "waiting", approvedAt: new Date().toISOString() } });
+    await s.d.pump();
+    const [first] = s.d.idleSlots(s.runner.companyId);
+    expect(first).toMatchObject({ jobId: job.id, code: "update_hold", expected: true, machine: "the company runner" });
+    await s.d.pump();
+    expect(s.d.idleSlots(s.runner.companyId)[0]!.since.getTime()).toBe(first!.since.getTime());
+    await s.db.delete(settings).where(eq(settings.key, "deploy_wait"));
+    await s.d.pump();
+    expect(s.sent).toHaveLength(1);
+    expect(s.d.idleSlots(s.runner.companyId)).toEqual([]);
+  });
+
+  it("starts jobs on an install whose stored setting still says legacy (BOS-1503)", async () => {
     const s = await setup("legacy");
     await s.req("t1");
     await s.d.pump();
-    expect(s.sent).toHaveLength(0);
+    expect(s.sent).toHaveLength(1);
   });
 
   it("hands the owner's private-details list to the runner with the job (BOS-979), and still runs without one", async () => {
@@ -156,6 +205,35 @@ describe("check dispatcher", () => {
     expect(s.woken[0]!.note).toContain("passed");
     expect(s.sent.map((m) => m.command.type)).toEqual(["check.run", "check.ack", "check.run"]);
     expect(s.sent[2]!.command.jobId).toBe(b.id);
+  });
+
+  it("puts a check back in line when its install stopped on a machine fault, a few times, then lets it fail (BOS-1628)", async () => {
+    const s = await setup();
+    const a = await s.req("mf1");
+    await s.d.pump();
+    const fault = (n: number) => `ERR_PNPM_EAGAIN (try ${n})\n${MACHINE_FAULT_MARKER} (exit 75)`;
+    for (let i = 1; i <= MACHINE_FAULT_RETRIES; i++) {
+      await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail: fault(i) });
+      // Back in line and started again, and the agent was not woken with a failure.
+      expect(s.woken).toHaveLength(0);
+      const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+      expect(row!.state).toBe("running");
+    }
+    expect(s.sent.filter((m) => m.command.type === "check.run")).toHaveLength(MACHINE_FAULT_RETRIES + 1);
+    // One more: the retries are used up, so it ends as a failed check with its log.
+    await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail: fault(4) });
+    const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    expect(row!.state).toBe("failed");
+    expect(s.woken).toHaveLength(1);
+  });
+
+  it("does not retry an exit 75 without the machine-fault marker (the lock wait has its own handling)", async () => {
+    const s = await setup();
+    const a = await s.req("mf2");
+    await s.d.pump();
+    await s.d.onDone(s.runner.id, { jobId: a.id, commit: a.commit, exitCode: 75, timedOut: false, tail: "check-all: gave up waiting for the heavy-phase lock" });
+    const [row] = await (await shared).db.select().from(checkJobs).where(eq(checkJobs.id, a.id));
+    expect(row!.state).toBe("failed");
   });
 
   it("ignores an answer for another commit, and still acknowledges it", async () => {

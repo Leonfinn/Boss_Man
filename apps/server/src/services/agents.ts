@@ -1,11 +1,13 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem } from "@boss-man/shared";
+import { builtinSkillsForTemplate } from "./builtin-skills.js";
+import { giveBuiltinsToAgent } from "./skills.js";
 import type { Db } from "../db/client.js";
-import { agentAvatars, agentChanges, agents, ceoChapters, costEvents, decisions, fundingSources, paAnswers, projects, runs, settings, skills, ticketImages, tickets, wakes } from "../db/schema.js";
+import { agentAvatars, agentChanges, agents, ceoChapters, companies, costEvents, decisions, fundingSources, paAnswers, projects, runs, settings, skills, ticketImages, tickets, wakes } from "../db/schema.js";
 import { record as logActivity } from "./activity.js";
-import { readWipLimits } from "./agent-wip.js";
+import { cantMoveSql, isWorkingRun, readWipLimits } from "./agent-wip.js";
 import { pictureType } from "./company-import.js";
 import { shrinkPicture } from "./picture-shrink.js";
 import { MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT, TEAM_HIRE, TEAM_NOT_NOW, type AgentModelConfig, type HireProposal, type TeamHire } from "./decisions.js";
@@ -22,7 +24,7 @@ export class AgentError extends Error {
 }
 
 type AgentRow = typeof agents.$inferSelect;
-export type AgentPatch = Partial<Pick<AgentRow, "name" | "title" | "instructions" | "model" | "thinking" | "fundingSourceId" | "agentKind" | "paused" | "starred">>;
+export type AgentPatch = Partial<Pick<AgentRow, "name" | "title" | "instructions" | "model" | "thinking" | "fundingSourceId" | "agentKind" | "paused" | "starred" | "workingHours">>;
 /** Fields whose changes are kept, and can be undone, under the name the history shows. */
 const TRACKED: Array<[keyof AgentPatch, string]> = [
   ["name", "name"],
@@ -33,6 +35,7 @@ const TRACKED: Array<[keyof AgentPatch, string]> = [
   ["fundingSourceId", "funding"],
   ["agentKind", "kind"],
   ["paused", "paused"],
+  ["workingHours", "working_hours"],
 ];
 const FIELD_COLUMN = Object.fromEntries(TRACKED.map(([col, field]) => [field, col])) as Record<string, keyof AgentPatch>;
 const OPEN = ["backlog", "ready", "in_progress", "blocked", "review"] as const;
@@ -63,6 +66,23 @@ const HARNESS_PROVIDERS: Record<string, readonly string[]> = {
 };
 const labelConfig = (c: AgentModelConfig) => `Harness: ${harnessLabel(c.harness)} · Provider: ${c.provider ? providerLabel(c.provider) : "not set"} · Model: ${c.model || "default"} · Paid from: ${c.fundingSourceName || (c.fundingSourceId ? c.fundingSourceId : "not set")}`;
 
+/**
+ * One plain line saying whether a team plan costs the owner anything extra (BOS-2824): a subscription
+ * pays for the time the agents work, and pay-as-you-go sources bill it. A mix says what fits when
+ * that is one line; otherwise each hire's own line carries the facts, in "Technical details".
+ */
+export function teamCostLine(kinds: string[], names: string[]): string {
+  if (kinds.length && kinds.every((k) => k === "subscription")) return `On your ${names[0]}: no extra cost`;
+  // A source that isn't a subscription bills by how long the agents work (an API key or usage credits).
+  const payg = (kind: string) => kind !== "subscription";
+  const paygNames = [...new Set(names.filter((_, i) => payg(kinds[i]!)))];
+  const subNames = [...new Set(names.filter((_, i) => kinds[i] === "subscription"))];
+  if (!subNames.length) return `Pay as you go: you pay for the time they work${paygNames.length === 1 ? `, on ${paygNames[0]}` : ""}`;
+  if (!paygNames.length) return `On your ${subNames.join(" and ")}, no extra cost`;
+  if (paygNames.length === 1) return `On your ${subNames.join(" and ")}, no extra cost; ${paygNames[0]} is pay as you go, so you pay for the time they work`;
+  return `On your ${subNames.join(" and ")}, no extra cost; the rest are pay as you go, so you pay for the time they work`;
+}
+
 export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify; assignPlanned?: (companyId: string, hired: AgentRow, ticketIds: string[]) => Promise<unknown>; catalog?: Catalog } = {}) {
   const now = opts.now ?? (() => new Date());
   const notify: Notify = opts.notify ?? (async () => undefined);
@@ -77,9 +97,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     await db.insert(agentChanges).values({ companyId: a.companyId, agentId: a.id, byAgentId, field, before: before ?? null, after: after ?? null });
   }
 
-  /** Refuses a skill or pack the library doesn't have, so a hire never names one that can't be given. */
-  async function checkSkills(companyId: string, names: string[]) {
+  /** Refuses a skill or pack the library doesn't have, so a hire never names one that can't be given. A template's own default skills are allowed even before the library has them (they are seeded on give, BOS-2631). */
+  async function checkSkills(companyId: string, names: string[], defaults: string[] = []) {
     for (const name of names) {
+      if (defaults.includes(name)) continue;
       const [hit] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), or(eq(skills.name, name), eq(skills.pack, name)))).limit(1);
       if (!hit) throw new AgentError(422, `There's no skill or pack called ${name} in the library.`);
     }
@@ -179,8 +200,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     modelOptions,
 
     approvals,
+    /** Saves the setting and logs it; null when the company doesn't exist (nothing is written). */
     async setApprovals(companyId: string, value: AgentApprovals) {
+      const [company] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
+      if (!company) return null;
       await db.insert(settings).values({ key: `agent_approvals:${companyId}`, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+      await logActivity(db, { companyId, kind: "settings", summary: `Owner set agent changes to ${value}`, detail: { setting: "agent_approvals", value } });
       return value;
     },
 
@@ -193,7 +218,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const tpl = p.template ? AGENT_TEMPLATES.find((x) => x.id === p.template) : undefined;
       if (p.template && !tpl) throw new AgentError(422, `There's no template called ${p.template}. Templates: ${AGENT_TEMPLATES.map((x) => x.id).join(", ")}.`);
       const config = await validateModelConfig(companyId, p);
-      await checkSkills(companyId, p.skills ?? []);
+      await checkSkills(companyId, p.skills ?? [], builtinSkillsForTemplate(p.template));
       const job = p.title ?? tpl?.title ?? "agent";
       const instructions = p.instructions !== undefined ? p.instructions : (tpl?.instructions ?? null);
       const [d] = await db
@@ -487,15 +512,19 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const hires: TeamHire[] = [];
       for (const h of plan.hires) {
         if (h.template && !AGENT_TEMPLATES.some((x) => x.id === h.template)) throw new AgentError(422, `There's no template called ${h.template}. Templates: ${AGENT_TEMPLATES.map((x) => x.id).join(", ")}.`);
-        await checkSkills(companyId, h.skills ?? []);
+        await checkSkills(companyId, h.skills ?? [], builtinSkillsForTemplate(h.template));
         const config = await validateModelConfig(companyId, h);
-        hires.push({ ...h, ...config, harness: config.harness, provider: config.provider, model: config.model, fundingSourceId: config.fundingSourceId, fundingSourceName: config.fundingSourceName });
+        const [source] = await db.select({ kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, config.fundingSourceId));
+        hires.push({ ...h, ...config, harness: config.harness, provider: config.provider, model: config.model, fundingSourceId: config.fundingSourceId, fundingSourceName: config.fundingSourceName, fundingSourceKind: source?.kind });
       }
       const [project] = plan.projectId ? await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.id, plan.projectId), eq(projects.companyId, companyId))) : [];
       if (plan.projectId && !project) throw new AgentError(422, "No project with that ID in this company.");
       const open = await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open")));
       if (open.some((d) => (d.context as { type?: string; projectId?: string | null } | null)?.type === "team_plan" && ((d.context as { projectId?: string | null }).projectId ?? null) === (project?.id ?? null))) throw new AgentError(409, "A team plan for this is already waiting for the owner.");
-      const lines = hires.map((h, i) => `${i + 1}. ${h.name}${h.title ? `, ${h.title}` : ""}${h.template ? ` (${h.template})` : ""} ${labelConfig({ harness: h.harness!, provider: h.provider!, model: h.model!, fundingSourceId: h.fundingSourceId!, fundingSourceName: h.fundingSourceName })}: ${h.reason}${h.skills?.length ? ` Skills: ${h.skills.join(", ")}.` : ""}`);
+      // BOS-2824: one plain row per hire (name, role, what they will do), a line on cost, and the model
+      // setup folded into "Technical details" by the card instead of leading every row with it.
+      const rows = hires.map((h) => [h.name + ((h.title ?? h.template) ? `: ${[h.title, h.template].filter(Boolean).join(" · ")}` : ""), h.reason, h.skills?.length ? `Gets from the start: ${h.skills.join(", ")}.` : null].filter(Boolean).join("\n"));
+      const cost = teamCostLine(hires.map((h) => h.fundingSourceKind ?? ""), hires.map((h) => h.fundingSourceName ?? "an account"));
       const [d] = await db
         .insert(decisions)
         .values({
@@ -503,10 +532,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           raisedByAgentId: ceoId,
           kind: "approval",
           tier: "owner",
-          question: [`Team plan for ${project ? project.name : "the company"}: the CEO proposes ${hires.length === 1 ? "1 hire" : `${hires.length} hires`}.`, `Already covered: ${plan.covered}`, ...lines].join("\n\n"),
+          question: [`Hire ${hires.length === 1 ? "1 agent" : `${hires.length} agents`} for ${project ? project.name : "the company"}?`, plan.covered ? `Already covered: ${plan.covered}` : null, cost, ...rows].filter(Boolean).join("\n\n"),
           options: [TEAM_HIRE, TEAM_NOT_NOW],
           recommendedOption: TEAM_HIRE,
-          context: { type: "team_plan", projectId: project?.id ?? null, covered: plan.covered, hires, byAgentId: ceoId },
+          context: { type: "team_plan", projectId: project?.id ?? null, covered: plan.covered, costLine: cost, hires, byAgentId: ceoId },
         })
         .returning({ id: decisions.id });
       return { decisionId: d!.id };
@@ -520,6 +549,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         try {
           const config = await validateModelConfig(companyId, h);
           const a = await this.hire(companyId, { name: h.name, template: h.template, title: h.title ?? undefined, agentKind: config.harness, model: config.model, fundingSourceId: config.fundingSourceId }, ceoId);
+          // hire() gives the template's built-ins; here only the skills the CEO named (BOS-2631 review).
           for (const sk of h.skills ?? []) await give(a.id, sk).catch((err: Error) => failed.push(`${h.name} didn't get ${sk}: ${err.message}`));
           hired.push(h.name);
         } catch (err) {
@@ -539,9 +569,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         const config = await validateModelConfig(companyId, ctx.proposal);
         // Check the skills again before hiring, so a throw still means nobody was hired: a card can sit
         // open while a skill is deleted, and the caller reopens it and says so (BOS-889 review).
-        await checkSkills(companyId, ctx.proposal.skills ?? []);
+        await checkSkills(companyId, ctx.proposal.skills ?? [], builtinSkillsForTemplate(ctx.proposal.template));
         const hired = await this.hire(companyId, { ...ctx.proposal, agentKind: config.harness, model: config.model, fundingSourceId: config.fundingSourceId }, ctx.byAgentId);
         // The skills go on before the new agent can be woken, so its first run starts with them (BOS-889).
+        // hire() gives the template's built-ins; here only the skills the CEO named (BOS-2631 review).
         // A give that still fails after the hire never throws: the agent exists, so a retry would hire a
         // duplicate. The failures are flagged to the owner instead, the way hireTeam does it.
         const failures: string[] = [];
@@ -603,7 +634,17 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const wip = await db
         .select({ agentId: tickets.assigneeAgentId, n: sql<number>`count(*)::int` })
         .from(tickets)
-        .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "in_progress")))
+        .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "in_progress"), sql`not ${cantMoveSql}`))
+        .groupBy(tickets.assigneeAgentId);
+      // BOS-1909: the groups that count toward no limit, per agent, for "0 of 2 tickets in progress · 2 being checked".
+      const standing = await db
+        .select({
+          agentId: tickets.assigneeAgentId,
+          beingChecked: sql<number>`(count(*) filter (where ${tickets.systemState} = 'review' and ${tickets.checkHoldAt} is not null))::int`,
+          nextUp: sql<number>`(count(*) filter (where ${tickets.systemState} = 'ready' and ${tickets.nextUpAt} is not null))::int`,
+        })
+        .from(tickets)
+        .where(eq(tickets.companyId, companyId))
         .groupBy(tickets.assigneeAgentId);
       const [pa] = await db
         .select({ total: sql<number>`count(*)::int`, posted: sql<number>`(count(*) filter (where ${paAnswers.outcome} = 'posted'))::int`, wrong: sql<number>`(count(*) filter (where ${paAnswers.verdict} = 'wrong'))::int` })
@@ -611,17 +652,24 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .where(eq(paAnswers.companyId, companyId));
       return rows
         .map(({ a, funding, fundingKind }) => {
-          const working = live.find((r) => r.agentId === a.id && r.purpose !== "chat");
+          const working = live.find((r) => r.agentId === a.id && isWorkingRun(r));
           return {
             ...a,
             funding,
             fundingKind,
+            // BOS-2200: while the agent is outside its working hours, when they open ("Mon 08:00") and the instant.
+            offUntil: (() => {
+              const next = a.retiredAt ? null : nextWorkingStart(t, a.workingHours);
+              return next ? { at: next.toISOString(), label: startLabel(next, a.workingHours!.timeZone) } : null;
+            })(),
             status: a.retiredAt ? "retired" : working ? "working" : a.paused ? "paused" : "idle",
             current: working?.ticketId ? { ticketId: working.ticketId, title: working.ticket } : null,
             pa: a.duty === "assistant" ? { posted: pa!.posted, escalated: pa!.total - pa!.posted, wrong: pa!.wrong } : null,
             openTickets: assigned.find((r) => r.agentId === a.id)?.n ?? 0,
             wipCount: wip.find((r) => r.agentId === a.id)?.n ?? 0,
             wipLimit,
+            beingChecked: standing.find((r) => r.agentId === a.id)?.beingChecked ?? 0,
+            nextUp: standing.find((r) => r.agentId === a.id)?.nextUp ?? 0,
             month: {
               costMicros: Number(money.find((m) => m.agentId === a.id)?.micros ?? 0),
               runs: used.find((u) => u.agentId === a.id)?.runs ?? 0,
@@ -659,6 +707,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           instructions: input.instructions !== undefined ? input.instructions : (tpl?.instructions ?? null),
         })
         .returning();
+      // Built-ins belong to the template (a product manager's skills), so every hire route gets them
+      // before the new agent can be woken, not only the CEO's propose_hire and team-plan paths (BOS-2631 review).
+      await giveBuiltinsToAgent(db, companyId, a!.id, tpl?.id);
       await record(a!, "hired", null, { name: a!.name, title: a!.title, template: a!.template }, byAgentId);
       return a!;
     },
@@ -667,7 +718,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     async update(agentId: string, patch: AgentPatch, byAgentId: string | null = null) {
       const before = await agent(agentId);
       if (before.retiredAt && patch.paused === false) throw new AgentError(409, `${before.name} is retired. Rehire them first.`);
-      const changed = TRACKED.filter(([col]) => patch[col] !== undefined && patch[col] !== before[col]);
+      if (patch.workingHours) {
+        const problem = workingHoursProblem(patch.workingHours);
+        if (problem) throw new AgentError(422, problem);
+      }
+      // Compared by value: working hours is an object.
+      const changed = TRACKED.filter(([col]) => patch[col] !== undefined && JSON.stringify(patch[col]) !== JSON.stringify(before[col]));
       // Starring is the owner's own tidy-up, so it isn't kept in the history.
       if (!changed.length && (patch.starred === undefined || patch.starred === before.starred)) return before;
       const harnessOrProvider = changed.some(([col]) => col === "agentKind" || col === "fundingSourceId");
@@ -675,6 +731,18 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       // A Claude Code session must never be reopened on OpenCode, or under another provider.
       if (harnessOrProvider) await clearResumeSessions(agentId);
       for (const [col, field] of changed) await record(before, field, before[col], after![col], byAgentId);
+      if (changed.some(([col]) => col === "workingHours")) {
+        const wh = after!.workingHours;
+        const summary = wh
+          ? `${before.name}'s working hours were set: ${wh.days.map((d) => DAY_NAMES[d]).join(", ")}, ${wh.start} to ${wh.end} (${wh.timeZone})`
+          : `${before.name}'s working hours were turned off: available at any time`;
+        await logActivity(db, { companyId: before.companyId, agentId: byAgentId, kind: "agent_working_hours", summary, detail: { before: before.workingHours ?? null, after: wh ?? null } });
+        // Hours that are now open (or off) free the work that was waiting for them: don't make it wait for the old start time.
+        const held = and(eq(wakes.agentId, agentId), eq(wakes.status, "deferred"), eq(wakes.statusReason, WORKING_HOURS_REASON), isNull(wakes.runId));
+        const next = nextWorkingStart(now(), wh);
+        if (!next) await db.update(wakes).set({ status: "queued", statusReason: null, notBefore: null }).where(held);
+        else await db.update(wakes).set({ notBefore: next }).where(held);
+      }
       return after!;
     },
 

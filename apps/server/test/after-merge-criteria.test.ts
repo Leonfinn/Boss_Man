@@ -5,12 +5,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { DEFAULT_REVIEW_POLICY, afterMergeLint, cardAnswerLine, carryFailedOver, criteriaForCard, failedAfterMerge, isAfterMerge, mentionsCriterion, missingVerdicts, readCriteria, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
+import { DEFAULT_REVIEW_POLICY, afterMergeLint, cardAnswerLine, carriedCriteria, carryFailedOver, criteriaForCard, failedAfterMerge, isAfterMerge, mentionsCriterion, missingVerdicts, readCriteria, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { agents, companies, decisions, projects, reviewRequests, settings, ticketDependencies, ticketImages, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { landingText } from "../src/services/review.js";
+import { type OpenCheck, holdableUnreported, tiedCriteria, unreportedUntied } from "../src/services/after-merge-check-tickets.js";
 import { type StandInReplies, standInRunner } from "./helpers/stand-in-runner.js";
 
 let server: Awaited<ReturnType<typeof boot>>;
@@ -140,6 +141,85 @@ describe("after-merge criteria: the rules", () => {
 
   it("a merge with only before-merge criteria closes the ticket as it always did", async () => {
     expect(landingText({ outcome: "merged" }, { branch: "main", assignee: "Dev" })).toBe("Merged into main.");
+  });
+});
+
+// BOS-2564: tiedCriteria and unreportedUntied decide which after-merge criteria an open check ticket
+// settles (BOS-2417) and which are still genuinely missing from the done gate. Pure calls: no database.
+describe("after-merge criteria: check tickets tie their criteria (BOS-2417)", () => {
+  const OTHER_LIVE = { text: "The owner's phone gets the test push", after: "merge" as const };
+  const check = (criterion: number): OpenCheck => ({ id: `check-${criterion}`, number: null, criterion, assigneeAgentId: null, watchingFor: null, watchTrigger: null });
+
+  it("ties the criteria named by open check tickets, and only the after-merge ones", () => {
+    expect([...tiedCriteria([BEFORE, LIVE, OTHER_LIVE], [check(2)])]).toEqual([1]);
+    // More than one open check may tie more than one criterion.
+    expect([...tiedCriteria([BEFORE, LIVE, OTHER_LIVE], [check(2), check(3)])].sort()).toEqual([1, 2]);
+    // A number that names a before-merge criterion, or is past the end, ties nothing.
+    expect(tiedCriteria([BEFORE, LIVE], [check(1)])).toEqual(new Set());
+    expect(tiedCriteria([BEFORE, LIVE], [check(9)])).toEqual(new Set());
+    // No criteria at all: nothing can be tied.
+    expect(tiedCriteria([], [check(1)])).toEqual(new Set());
+  });
+
+  it("leaves tied criteria out of the unreported list, and lists the rest as before", () => {
+    const note = `${BEFORE} pass`;
+    expect(unreportedUntied([BEFORE, LIVE, OTHER_LIVE], note, new Set())).toEqual([LIVE.text, OTHER_LIVE.text]);
+    expect(unreportedUntied([BEFORE, LIVE, OTHER_LIVE], note, new Set([1]))).toEqual([OTHER_LIVE.text]);
+    // All tied, or all reported: nothing is missing.
+    expect(unreportedUntied([BEFORE, LIVE, OTHER_LIVE], note, new Set([1, 2]))).toEqual([]);
+    expect(unreportedUntied([BEFORE, LIVE, OTHER_LIVE], `${note}. ${LIVE.text} pass. ${OTHER_LIVE.text} pass`, new Set())).toEqual([]);
+    // No criteria: no unreported list.
+    expect(unreportedUntied([], null, new Set())).toEqual([]);
+  });
+});
+
+// BOS-2599 (cock-ups G1): a ticket that never merged and has no changes of its own (BOS-2069 closed done with all
+// four criteria "[not reported]") has no after-merge criterion to skip the done gate, so every criterion is held.
+describe("after-merge criteria: a never-merged ticket holds every unreported criterion (BOS-2599)", () => {
+  const note = `${BEFORE} pass`;
+
+  it("holds a ticket with no branch and no changes of its own, unless a check ticket is tied to it", async () => {
+    const { db, close } = await openPglite();
+    const company = (await db.insert(companies).values({ name: `Never merged ${randomUUID()}`, ticketPrefix: "NM" }).returning())[0]!;
+    const project = (await db.insert(projects).values({ companyId: company.id, name: "Board" }).returning())[0]!;
+    const made = async (patch: Record<string, unknown>) => (await db.insert(tickets).values({ companyId: company.id, projectId: project.id, title: "Never merged", ...patch }).returning())[0]!;
+    const t = await made({ acceptanceCriteria: [BEFORE, LIVE], stateNote: note });
+    expect(await holdableUnreported(db, { id: t.id, mergeCommit: t.mergeCommit, criteria: t.acceptanceCriteria, note: t.stateNote }, false)).toBe(true);
+    // A ticket with changes waiting to merge, or one already merged, keeps the after-merge rule.
+    expect(await holdableUnreported(db, { id: t.id, mergeCommit: t.mergeCommit, criteria: t.acceptanceCriteria, note: t.stateNote }, true)).toBe(false);
+    expect(await holdableUnreported(db, { id: t.id, mergeCommit: "a".repeat(40), criteria: t.acceptanceCriteria, note: t.stateNote }, false)).toBe(false);
+    // Every criterion reported: nothing to hold.
+    expect(await holdableUnreported(db, { id: t.id, mergeCommit: null, criteria: [LIVE], note: `${LIVE.text} pass` }, false)).toBe(false);
+    // A check ticket tied to it settles that criterion: the close is allowed, as it always was (BOS-2417).
+    await made({ title: "The check", checksTicketId: t.id, checksCriterion: 2, systemState: "ready" });
+    expect(await holdableUnreported(db, { id: t.id, mergeCommit: t.mergeCommit, criteria: t.acceptanceCriteria, note: t.stateNote }, false)).toBe(false);
+    await close();
+  });
+});
+
+// BOS-2599 (cock-ups G1): which criteria a hand-on carries into its follow-up. Pure calls: no database.
+describe("acceptance criteria: a hand-on carries the outcome it came from (BOS-2599)", () => {
+  const REPORT = { text: "Report filed on the wiki", after: "merge" as const };
+
+  it("carries every criterion not reported pass, unchanged, and leaves the passes behind", () => {
+    const criteria = [BEFORE, LIVE, REPORT];
+    // 1 failed, 2 never reported, 3 pass: the fail and the one never shown go with the work.
+    expect(carriedCriteria(criteria, "1 fail: no sitemap; 3 pass: filed")).toEqual([BEFORE, LIVE]);
+    // Nothing reported at all: everything goes (BOS-2069's four).
+    expect(carriedCriteria(criteria, null)).toEqual(criteria);
+    // Every one passes: nothing is handed on.
+    expect(carriedCriteria(criteria, "1 pass; 2 pass; 3 pass")).toEqual([]);
+    // No criteria at all: nothing to carry.
+    expect(carriedCriteria([], "anything")).toEqual([]);
+  });
+
+  it("names exactly the criteria a follow-up picks, and refuses a number it can't carry", () => {
+    const criteria = [BEFORE, LIVE, REPORT];
+    expect(carriedCriteria(criteria, "1 fail; 2 pass; 3 pass", [1])).toEqual([BEFORE]);
+    expect(carriedCriteria(criteria, "1 fail", [3])).toEqual([REPORT]);
+    // Past the end, or a criterion already reported pass: the caller refuses the move (null).
+    expect(carriedCriteria(criteria, "1 fail", [9])).toBeNull();
+    expect(carriedCriteria(criteria, "1 fail; 2 pass", [2])).toBeNull();
   });
 });
 
@@ -622,6 +702,103 @@ describe("after-merge criteria", () => {
     expect(f).not.toBeNull();
     expect((await ctx.row(f!.id)).assigneeAgentId).toBe(ctx.co.ceo.id);
     expect(await ctx.review.followUpFailedChecks(orphan.id, [], "", null)).toBeNull();
+  });
+
+  // BOS-1586: BOS-986 closed on "pass" while the panel showed repo.probe = failed.
+  describe("a fact clause is settled by the host's report, not by a pass", () => {
+    const FACT = { text: "On our host the panel shows no failing check (fact: no failing check)", after: "merge" as const };
+    const report = async (reportedAt: string, facts: Record<string, string>) => {
+      const rec = { facts: Object.fromEntries(Object.entries(facts).map(([k, value]) => [k, { value, source: "host", at: reportedAt }])), hostName: "nas01", reportedAt };
+      await ctx.db.insert(settings).values({ key: "host_facts", value: rec }).onConflictDoUpdate({ target: settings.key, set: { value: rec } });
+    };
+    const fact = (patch: Record<string, unknown> = {}) => ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [FACT], mergeCommit: "e".repeat(40), mergedAt: new Date("2026-11-15T10:00:00Z"), liveAt: new Date("2026-11-15T12:00:00Z"), ...patch });
+    const close = async (id: string, summary: string, as = ctx.dev.id, outcome?: string) =>
+      textOf(await (await ctx.agent(as)).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "done", summary, ...(outcome ? { outcome } : {}) } }));
+
+    it("refuses a pass while the newest report shows a failing check, quoting the value and its time", async () => {
+      await report("2026-11-15T16:12:00Z", { "check.repo.probe": "failed", "check.container_status.notRunning": "1" });
+      const t = await fact();
+      const r = await close(t.id, "1 pass");
+      expect(r).toContain("check.repo.probe = failed");
+      expect(r).toContain("2026-11-15 16:12 UTC");
+      expect(r).toMatch(/cancelled/);
+      expect((await ctx.row(t.id)).systemState).not.toBe("done");
+    });
+
+    it("refuses a report taken before the ticket went live", async () => {
+      await report("2026-11-15T11:00:00Z", { "check.repo.probe": "ok" });
+      const t = await fact();
+      expect(await close(t.id, "1 pass")).toContain("before this ticket went live");
+    });
+
+    it("closes on a pass once a report taken after go-live shows no failing check", async () => {
+      await report("2026-11-15T13:00:00Z", { "check.repo.probe": "ok", "check.container_status.notRunning": "0" });
+      const t = await fact();
+      expect(await close(t.id, "1 pass")).toContain("is now done");
+    });
+
+    it("lets the assignee report the criterion as fail, and the CEO cancel, whatever the host says", async () => {
+      await report("2026-11-15T16:12:00Z", { "check.repo.probe": "failed" });
+      const failed = await fact();
+      expect(await close(failed.id, "1 fail: the probe still fails")).toMatch(/is now done/);
+      const cancelled = await fact();
+      expect(await close(cancelled.id, "1 fail: dropped, superseded", ctx.co.ceo.id, "cancelled")).toContain("is now done");
+    });
+
+    it("an 'or a card was raised' pass must cite the open card's id", async () => {
+      const OR = { text: "The panel shows no failing check, or names one the owner must fix with a card raised for it", after: "merge" as const };
+      const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [OR], mergeCommit: "f".repeat(40) });
+      expect(await close(t.id, "1 pass")).toMatch(/open card/);
+      const [card] = await ctx.db.insert(decisions).values({ companyId: ctx.co.company.id, kind: "question", question: "Fix the probe?", options: ["Yes"], recommendedOption: "Yes", context: { ticketId: t.id } }).returning();
+      expect(await close(t.id, `1 pass: card ${card!.id.slice(0, 8)} covers it`)).toContain("is now done");
+    });
+  });
+
+  // R37 (BOS-1682): roadmap.example "This link is incomplete" passed on "302 → 200, title Feedback".
+  describe("a page clause closes only on a cited screenshot taken since go-live", () => {
+    const PAGE = { text: 'The portal link opens the roadmap (page: https://roadmap.example.com/ shows "Planned next")', after: "merge" as const };
+    const live = new Date("2026-11-15T12:00:00Z");
+    const page = () => ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [PAGE], mergeCommit: "e".repeat(40), mergedAt: new Date("2026-11-15T10:00:00Z"), liveAt: live });
+    const shot = async (ticketId: string, createdAt: Date) =>
+      (await ctx.db.insert(ticketImages).values({ companyId: ctx.co.company.id, ticketId, name: "roadmap.png", type: "image/png", size: 4, bytes: Buffer.from("png!"), createdAt }).returning())[0]!.id;
+    const close = async (id: string, summary: string) => textOf(await (await ctx.agent(ctx.dev.id)).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "done", summary } }));
+
+    it("refuses the status-code pass that closes today", async () => {
+      const t = await page();
+      const r = await close(t.id, "1 pass: 302 → 200, title Feedback");
+      expect(r).toContain("a status code and title can't show what a visitor sees");
+      expect((await ctx.row(t.id)).systemState).not.toBe("done");
+    });
+
+    it("refuses a screenshot attached before go-live, and one cited without the page's words", async () => {
+      const t = await page();
+      const old = await shot(t.id, new Date("2026-11-15T11:00:00Z"));
+      expect(await close(t.id, `1 pass: shot ${old.slice(0, 8)} shows "Planned next"`)).toContain("before this ticket went live");
+      const fresh = await shot(t.id, new Date("2026-11-15T12:30:00Z"));
+      expect(await close(t.id, `1 pass: shot ${fresh.slice(0, 8)}, page looks right`)).toContain(`doesn't quote "Planned next"`);
+    });
+
+    it("doesn't count another ticket's screenshot", async () => {
+      const t = await page();
+      const other = await ctx.ticket();
+      const theirs = await shot(other.id, new Date("2026-11-15T13:00:00Z"));
+      expect(await close(t.id, `1 pass: shot ${theirs} shows "Planned next"`)).toContain("no screenshot");
+    });
+
+    it("closes on a pass citing a screenshot since go-live that quotes the text, and a fail always closes", async () => {
+      const t = await page();
+      const fresh = await shot(t.id, new Date("2026-11-15T12:30:00Z"));
+      expect(await close(t.id, `1 pass: screenshot ${fresh.slice(0, 8)} shows “Planned next”`)).toContain("is now done");
+      const failed = await page();
+      expect(await close(failed.id, "1 fail: the page says This link is incomplete")).toContain("is now done");
+    });
+
+    it("create_ticket refuses a page clause that quotes the site's name, and warns on a page criterion without one", async () => {
+      const c = await ctx.agent(ctx.co.ceo.id);
+      const make = (text: string) => c.callTool({ name: "create_ticket", arguments: { title: "Roadmap link", project: "Customer app", size: 1, acceptanceCriteria: [{ text, after: "merge" }] } });
+      expect(textOf(await make('Opens (page: https://roadmap.example.com shows "Roadmap")'))).toContain("<title>");
+      expect(textOf(await make("The roadmap page opens from https://roadmap.example.com"))).toMatch(/can close on a status code/);
+    });
   });
 
   it("the diff checklist a reviewer reads separates the two kinds", async () => {

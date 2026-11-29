@@ -25,14 +25,18 @@ describe("feature roadmap", () => {
     const growth = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Grow revenue", priority: 2 })).json();
     const beta = (await c.req("POST", `/api/objectives/${launch.id}/milestones`, { title: "Beta", targetDate: "2026-12-01" })).json();
 
+    // BOS-2682: tickets can't be filed on a released feature through the route, so the work is made first and the
+    // feature kept in progress; going to released here releases it with its tickets already on it.
     const building = await c.feature({ title: "Dark mode", status: "in_progress", milestoneId: beta.id, rank: 2 });
     const planned = await c.feature({ title: "CSV export", status: "planned", objectiveId: growth.id });
     const idea = await c.feature({ title: "Mobile app", status: "idea" });
     const shipped = await c.feature({ title: "Sign-in", status: "released", objectiveId: launch.id });
     const dropped = await c.feature({ title: "Not this", status: "declined", objectiveId: launch.id });
 
-    await c.ticket({ title: "Build the toggle", featureId: building.id, milestoneId: beta.id, state: "done" });
+    // BOS-2682: both tickets go on the feature while it is still in progress (a release takes the open one with it), and
+    // the done one is created second so the feature is not released after the first (which would refuse the second).
     await c.ticket({ title: "Persist the choice", featureId: building.id, state: "in_progress" });
+    await c.ticket({ title: "Build the toggle", featureId: building.id, milestoneId: beta.id, state: "done" });
 
     const board = (await c.req("GET", "/api/roadmap/features")).json();
     const [co] = board.filter((x: { id: string }) => x.id === c.company.id);
@@ -74,5 +78,38 @@ describe("feature roadmap", () => {
     expect((await c.req("PATCH", `/api/features/${f.id}`, { publicSummary: null })).statusCode).toBe(422);
     expect((await c.req("PATCH", `/api/features/${f.id}`, { showPublicly: false })).json().showPublicly).toBe(false);
     expect((await c.req("PATCH", `/api/features/${f.id}`, { publicSummary: null })).json().publicSummary).toBeNull();
+  });
+
+  // The YYYY-MM-DD pattern let 2026-02-30 through to Postgres, which refused it with a 500 (BOS-1968).
+  it("refuses a date that doesn't exist with a plain 400, and still takes a real one like 29 February in a leap year", async () => {
+    const c = await setup();
+    const goal = (await c.req("POST", `/api/companies/${c.company.id}/objectives`, { title: "Launch", priority: 1 })).json();
+    const plain = "That date doesn't exist. Use YYYY-MM-DD.";
+    const refused = async (res: Promise<{ statusCode: number; json: () => { error: string; message: string } }>) => {
+      const r = await res;
+      expect(r.statusCode).toBe(400);
+      expect(r.json().message).toContain(plain);
+    };
+
+    await refused(c.req("POST", `/api/objectives/${goal.id}/milestones`, { title: "Beta", targetDate: "2026-02-30" }));
+    await refused(c.req("POST", `/api/objectives/${goal.id}/milestones`, { title: "Beta", targetDate: "2026-13-01" }));
+    const beta = (await c.req("POST", `/api/objectives/${goal.id}/milestones`, { title: "Beta", targetDate: "2028-02-29" })).json();
+    expect(beta.targetDate).toBe("2028-02-29");
+    await refused(c.req("PATCH", `/api/milestones/${beta.id}`, { targetDate: "2027-02-29" }));
+    await refused(c.req("GET", "/api/roadmap?today=2026-04-31"));
+
+    await refused(c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Due never", dueDate: "2026-02-30" }));
+    const tk = await c.ticket({ dueDate: "2026-02-28" });
+    expect(tk.dueDate).toBe("2026-02-28");
+    await refused(c.req("PATCH", `/api/tickets/${tk.id}`, { dueDate: "2026-06-31" }));
+    const leap = await c.req("PATCH", `/api/tickets/${tk.id}`, { dueDate: "2028-02-29" });
+    expect(leap.statusCode).toBe(200);
+    expect(leap.json().dueDate).toBe("2028-02-29");
+
+    // A wrong shape still gets the format hint, not the "doesn't exist" one.
+    const shape = await c.req("PATCH", `/api/tickets/${tk.id}`, { dueDate: "30/02/2026" });
+    expect(shape.statusCode).toBe(400);
+    expect(shape.json().message).toContain("Use YYYY-MM-DD");
+    expect(shape.json().message).not.toContain("doesn't exist");
   });
 });
