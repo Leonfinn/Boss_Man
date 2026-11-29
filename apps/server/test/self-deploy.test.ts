@@ -3823,6 +3823,9 @@ describe("a queued runner update, its cancel and the deploys behind it (BOS-1086
     expect(await read()).toBe("by_hand");
     await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, todo!.id));
     expect(await read()).toBe("unknown");
+    // The server now runs that commit: the row is a finished update.
+    await c.available({ deployed: D, tip: D, commits: [] });
+    expect(await read()).toBe("deployed");
   });
 });
 
