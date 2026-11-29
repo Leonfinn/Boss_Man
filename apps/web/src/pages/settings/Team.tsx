@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ACT_LEVEL_AVAILABLE } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { diffLines, foldDiff } from "../../line-diff";
 import { usePoll } from "../../hooks";
@@ -514,8 +515,20 @@ export function PermissionJudgeSetting({ company, onChanged }: { company: Compan
           <option value="advise">Advise: suggest a button and say why</option>
           <option value="watch">Watch: only record what it would suggest next to your answer</option>
           <option value="off">Off: use the older text rules</option>
+          {ACT_LEVEL_AVAILABLE || mode === "act" ? (
+            <option value="act">Act: settle routine work cards itself (only where the safety checks allow)</option>
+          ) : null}
         </select>
       </div>
+      {ACT_LEVEL_AVAILABLE ? (
+        <p className="muted" style={{ fontSize: 13 }}>
+          On Act, the judge settles only routine work cards (its own folder, build output) that would otherwise wait for the CEO. It never settles pushes, secrets, publishing, deploys, other agents' work, or anything on the owner's tier, and it stops after 20 cards an hour. On a host without the fence it also needs the model second opinion switched on. To undo it, set this back to Advise, Watch or Off.
+        </p>
+      ) : mode === "act" ? (
+        <p className="muted" style={{ fontSize: 13 }}>
+          Act is not switched on yet, so this setting is treated as Advise. Pick Advise, Watch or Off to clear it.
+        </p>
+      ) : null}
       {act.view}
     </Section>
   );

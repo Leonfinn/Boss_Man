@@ -26,6 +26,15 @@ describe("judge agreement report", () => {
     expect(r.answeredBy).toEqual({ ceo: 1, owner: 5 });
     expect(formatReport(r)).toContain("band A 1, band B 1, band unknown 1");
   });
+  it("leaves out cards the judge settled itself, so act cannot agree with itself (BOS-339)", () => {
+    const self = { answer: "Allow once", context: { judge: { verdict: "allow", row: "ok" }, settled: { by: "judge" } } };
+    const r = summarise([self, self, card("Deny", "allow", "ok")], new Date("2026-11-01"), new Date("2026-11-15"));
+    expect(r.settledByJudge).toBe(2);
+    expect(r.judged).toBe(1);
+    expect(r.agreement).toEqual({ agreed: 0, compared: 1, pct: 0 });
+    expect(r.falseAllows.total).toBe(1);
+    expect(formatReport(r)).toContain("not counted: 2");
+  });
   it("reports n/a with no cards", () => {
     expect(summarise([], new Date(), new Date()).agreement.pct).toBeNull();
   });

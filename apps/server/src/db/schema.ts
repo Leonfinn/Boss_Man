@@ -77,7 +77,11 @@ export const companies = pgTable("companies", {
   /** Who last changed the standing rules ("owner" or the CEO's name), and when. */
   standingRulesBy: text("standing_rules_by"),
   standingRulesAt: timestamp("standing_rules_at", { withTimezone: true }),
-  /** How the rules judge advises on permission cards (BOS-337): off, watch (only logs next to the answer) or advise (sets the suggested button). Never answers a card. */
+  /**
+   * How the rules judge advises on permission cards (BOS-337): off, watch (only logs next to the answer) or advise
+   * (sets the suggested button). BOS-339 adds act: it settles routine CEO-tier band-B cards itself. Act is built but
+   * locked off (ACT_LEVEL_AVAILABLE=false) until its safety gate is recorded, and any stored act then reads as advise.
+   */
   permissionJudge: text("permission_judge", { enum: PERMISSION_JUDGE_MODES }).notNull().default("watch"),
   /** A cleanup that only deletes plain entries directly in /tmp is allowed by the rules with no card (BOS-1453). On by default; off sends it to the CEO first as before. */
   autoTempCleanup: boolean("auto_temp_cleanup").notNull().default(true),

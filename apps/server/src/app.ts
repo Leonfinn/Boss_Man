@@ -6,7 +6,7 @@ import websocket from "@fastify/websocket";
 import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
-import { RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE } from "@boss-man/shared";
+import { RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel } from "@boss-man/shared";
@@ -1869,6 +1869,19 @@ export async function buildApp(opts: AppOptions) {
       }
       // A fence mode sent from Settings is the owner's choice (BOS-940): Boss Man never changes it, and its card goes.
       const chosenAt = b.fenceMode ? new Date() : null;
+      // The act level is built but locked off until its safety gate is recorded (BOS-339). The stored setting could only
+      // be "act" from a future unlock, so refusing it here is the first of the two locks (the other reads any stored act as advise).
+      if (b.permissionJudge === "act") {
+        if (!actLevelAvailable()) return reply.code(400).send({ error: "The \"act\" level is not switched on yet: it waits for two weeks of watch data, a passed blind attack set and the adversarial reviews. Use advise for now." });
+        // A company whose fence is on (watch or enforce) has fenced runs, so the rules judge may act alone. One with
+        // the fence off is unfenced: act then needs the model second opinion switched on, so both judges must allow.
+        const [c] = await db.select({ fenceMode: companies.fenceMode }).from(companies).where(eq(companies.id, id));
+        const fenced = c?.fenceMode != null && c.fenceMode !== "off";
+        if (!fenced) {
+          const modelAllowed = await secondOpinion.enabled(id).catch(() => false);
+          if (!modelAllowed) return reply.code(400).send({ error: "On a host without the fence, the \"act\" level needs the model second opinion switched on (so both judges must allow). Turn it on first, or use advise." });
+        }
+      }
       const patch = { ...rest, ...(diskCapGb !== undefined ? { diskCapBytes: diskCapGb === null ? null : Math.round(diskCapGb * 1024 ** 3) } : {}), ...(chosenAt ? { fenceModeChosenAt: chosenAt, fenceOffFingerprint: null } : {}) };
       const [before] = await db.select({ fenceMode: companies.fenceMode, permissionJudge: companies.permissionJudge, maxRunMinutes: companies.maxRunMinutes }).from(companies).where(eq(companies.id, id));
       const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
@@ -1886,7 +1899,7 @@ export async function buildApp(opts: AppOptions) {
         if (b[key] !== undefined) await record(db, { companyId: id, kind: "settings", summary: b[key] === null ? `Owner turned off holding new starts on ${offLabel}` : `Owner set new starts to be held while ${b[key]} or more ${label}`, detail: { [key]: b[key] } });
       // The agent fence, permission-card advice and the run time limit change what agents may do (BOS-2063): record each one the request changed.
       const FENCE_WORDS = { off: "Off", watch: "Watch", enforce: "Enforce" } as const;
-      const JUDGE_WORDS = { off: "Off", watch: "Watch", advise: "Advise" } as const;
+      const JUDGE_WORDS = { off: "Off", watch: "Watch", advise: "Advise", act: "Act" } as const;
       if (b.fenceMode !== undefined && b.fenceMode !== before?.fenceMode) await record(db, { companyId: id, kind: "settings", summary: `Owner set the agent fence to ${FENCE_WORDS[b.fenceMode]}`, detail: { fenceMode: b.fenceMode } });
       if (b.permissionJudge !== undefined && b.permissionJudge !== before?.permissionJudge) await record(db, { companyId: id, kind: "settings", summary: `Owner set permission-card advice to ${JUDGE_WORDS[b.permissionJudge]}`, detail: { permissionJudge: b.permissionJudge } });
       if (b.maxRunMinutes !== undefined && b.maxRunMinutes !== before?.maxRunMinutes) await record(db, { companyId: id, kind: "settings", summary: b.maxRunMinutes === null ? "Owner removed the run time limit" : `Owner set runs to end after ${b.maxRunMinutes} minutes`, detail: { maxRunMinutes: b.maxRunMinutes } });

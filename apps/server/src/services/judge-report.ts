@@ -16,6 +16,8 @@ export interface JudgeReport {
   judged: number;
   /** Of those, cards whose human answer was neither an allow nor "Deny" (custom text, "Keep planning"): left out of agreement. */
   unclassified: number;
+  /** Cards the judge settled itself at act: left out of every figure below (BOS-339). */
+  settledByJudge: number;
   /** Cards with a clear human allow or deny. */
   compared: number;
   /** Agreement of the combined advice (rules judge, plus the model if it said deny) with the human. */
@@ -55,7 +57,7 @@ interface Row { answer: string | null; context: unknown }
 /** Pure: turns answered permission rows into the report. Exported for tests. */
 export function summarise(rows: Row[], from: Date, to: Date): JudgeReport {
   const r: JudgeReport = {
-    from: from.toISOString(), to: to.toISOString(), judged: 0, unclassified: 0, compared: 0,
+    from: from.toISOString(), to: to.toISOString(), judged: 0, unclassified: 0, settledByJudge: 0, compared: 0,
     agreement: { agreed: 0, compared: 0, pct: null }, agreementRulesOnly: { agreed: 0, compared: 0, pct: null },
     falseAllows: { band: { A: 0, B: 0, unknown: 0 }, total: 0, rulesOnlyTotal: 0 },
     answeredBy: { ceo: 0, owner: 0 }, rulesByRow: {}, rulesVerdicts: tally(),
@@ -65,6 +67,9 @@ export function summarise(rows: Row[], from: Date, to: Date): JudgeReport {
     const ctx = (row.context ?? {}) as { judge?: { verdict: string; row: string; second?: { state: string } }; always?: { label: string }[]; settled?: unknown };
     const j = ctx.judge;
     if (!j) continue;
+    // A card the judge settled itself (act) carries "Allow once" from the judge, not a person: counting it would make the
+    // judge agree with itself, so the agreement and false-allow figures leave it out (BOS-339).
+    if ((ctx.settled as { by?: string } | undefined)?.by === "judge") { r.settledByJudge++; continue; }
     r.judged++;
     const a = row.answer ?? "";
     const human: "allow" | "deny" | null =
@@ -115,7 +120,7 @@ export function formatReport(r: JudgeReport): string {
   const rows = Object.entries(r.rulesByRow).sort((a, b) => b[1].cards - a[1].cards).map(([k, v]) => `  ${k.padEnd(10)} ${String(v.cards).padStart(5)} cards   human allow ${v.humanAllow}, deny ${v.humanDeny}`);
   return [
     `Permission judge agreement, answered ${r.from.slice(0, 10)} to ${r.to.slice(0, 10)}`,
-    `Judged cards: ${r.judged} (${r.compared} with a clear human allow/deny, ${r.unclassified} left out)`,
+    `Judged cards: ${r.judged} (${r.compared} with a clear human allow/deny, ${r.unclassified} left out); settled by the judge itself and not counted: ${r.settledByJudge}`,
     `Answered by: CEO ${r.answeredBy.ceo}, owner ${r.answeredBy.owner}`,
     `Agreement, combined advice: ${p(r.agreement)}`,
     `Agreement, rules judge only: ${p(r.agreementRulesOnly)}`,
