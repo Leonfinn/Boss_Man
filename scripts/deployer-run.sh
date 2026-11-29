@@ -5,8 +5,9 @@
 #
 #   deployer-run.sh [host-deployer.sh arguments]   run the deployer once, as it would be run directly
 #
-# What it adds: when scripts/install-deployer.sh swapped a new deployer copy in within the last hour (state/self-swap holds
-# "<epoch> <commit>"), a run of that copy that exits non-zero, or leaves no fresh state/tick heartbeat, counts as a failure
+# What it adds: while a deployer copy swapped in by scripts/install-deployer.sh is on watch (state/self-swap holds
+# "<epoch> <commit>"; the watch ends at the first request the copy handles successfully, or after 24 hours, whichever
+# comes first; DEPLOYER_SWAP_WINDOW_SECONDS changes the 24 hours), a run of that copy that exits non-zero, or leaves no fresh state/tick heartbeat, counts as a failure
 # (state/self-fails). The second failure puts host-deployer.sh.prev back (written beside, then renamed: atomic), removes the
 # swap record and writes outbox/self-update.json {"result":"restored","failedCommit":...,"reason":...,"restoredAt":...}
 # for Boss Man, which turns it into a card. A tick that finds another run holding the deployer lock changes nothing.
@@ -14,8 +15,8 @@
 set -uo pipefail
 
 D="${BOSSMAN_DEPLOYER:-$(cd "$(dirname "$0")" && pwd)}"
-MAX_AGE="${DEPLOYER_SWAP_WINDOW_SECONDS:-3600}"
-[[ $MAX_AGE =~ ^[0-9]{1,6}$ ]] || MAX_AGE=3600
+MAX_AGE="${DEPLOYER_SWAP_WINDOW_SECONDS:-86400}"
+[[ $MAX_AGE =~ ^[0-9]{1,6}$ ]] || MAX_AGE=86400
 SWAP="$D/state/self-swap" FAILS="$D/state/self-fails" TICK="$D/state/tick"
 # BOS-2961: a run that found a request waiting (inbox/*.json or inbox/check) counts in its own tally. An idle run's success
 # clears FAILS only, so a copy that is fine idle but crashes on requests is still restored after two request failures in
@@ -51,7 +52,9 @@ fresh=0
 if [[ -f $TICK ]] && (($(stat -c %Y "$TICK") >= $(stat -c %Y "$mark"))); then fresh=1; fi
 if ((rc == 0 && fresh)); then
   rm -f "$FAILS"
-  ((req)) && rm -f "$RFAILS"
+  # BOS-2982: the watch stays open through idle successes and ends here, at the first request the new copy handled well
+  # (or when the window runs out). The next swap then keeps this copy as .prev.
+  ((req)) && rm -f "$RFAILS" "$SWAP"
   exit 0
 fi
 

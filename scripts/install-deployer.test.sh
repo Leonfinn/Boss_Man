@@ -100,6 +100,6 @@ twice() { printf '#!/usr/bin/env bash\necho %s\n' "$1" >"$T/src/scripts/host-dep
 twice v2; grep -q v1 "$R/deployer/host-deployer.sh.prev" || fail "first swap did not keep v1"
 twice v3; grep -q v1 "$R/deployer/host-deployer.sh.prev" || fail "a second swap in the window overwrote .prev"
 grep -q v3 "$R/deployer/host-deployer.sh" || fail "second swap not installed"
-printf '%s abc\n' "$(($(date +%s) - 4000))" >"$R/deployer/state/self-swap"
+printf '%s abc\n' "$(($(date +%s) - 100000))" >"$R/deployer/state/self-swap"
 twice v4; grep -q v3 "$R/deployer/host-deployer.sh.prev" || fail ".prev did not move on after the window"
 echo "install-deployer.test.sh: ok"

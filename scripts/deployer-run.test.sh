@@ -54,8 +54,8 @@ good; swap "$(date +%s)"; printf '1\n' >"$D/state/self-fails"
 [[ ! -e $D/state/self-fails && ! -e $D/outbox/self-update.json ]] || fail "a healthy copy was touched"
 grep -q 'echo ok' "$D/host-deployer.sh" || fail "healthy copy replaced"
 
-# 5. A swap older than an hour is no longer watched.
-bad; swap "$(($(date +%s) - 4000))"
+# 5. A swap older than the 24-hour window is no longer watched; one a few hours old still is (BOS-2982).
+bad; swap "$(($(date +%s) - 100000))"
 "$D/deployer-run.sh" || true; "$D/deployer-run.sh" || true
 grep -q 'exit 3' "$D/host-deployer.sh" || fail "an old swap was undone"
 [[ ! -e $D/state/self-swap ]] || fail "old swap record kept"
@@ -89,5 +89,16 @@ rm -f "$D/inbox/request.json"
 # 7b. A request that succeeds clears the request tally.
 good; swap "$(date +%s)"; printf '1\n' >"$D/state/self-req-fails"; printf '{}\n' >"$D/inbox/request.json"
 "$D/deployer-run.sh"; [[ ! -e $D/state/self-req-fails ]] || fail "a good request kept the tally"
+[[ ! -e $D/state/self-swap ]] || fail "the watch stayed open after a request was handled well"
+rm -f "$D/inbox/request.json"
+
+# 8. BOS-2982: hours after the swap (idle runs fine), the first request crashes twice: still restored. An idle success does
+# not end the watch.
+# shellcheck disable=SC2016 # the stub copy expands the variables, not this test
+printf '#!/usr/bin/env bash\nshopt -s nullglob\nr=("%s"/inbox/*.json)\n((${#r[@]})) && exit 3\n: >"%s/state/tick"\n' "$D" "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"
+prev; swap "$(($(date +%s) - 20000))"; rm -f "$D/state/self-req-fails" "$D/state/self-failed-hash"
+"$D/deployer-run.sh"; [[ -e $D/state/self-swap ]] || fail "an idle success ended the watch"
+printf '{}\n' >"$D/inbox/request.json"; "$D/deployer-run.sh" || true; "$D/deployer-run.sh" || true
+cmp -s "$D/host-deployer.sh" "$D/host-deployer.sh.prev" || fail "request crash hours after the swap not restored"
 rm -f "$D/inbox/request.json"
 echo "deployer-run.test.sh: ok"
