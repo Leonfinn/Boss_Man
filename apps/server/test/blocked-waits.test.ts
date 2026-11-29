@@ -320,6 +320,24 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     expect((await c.row(t.id)).systemState).toBe("in_progress");
   });
 
+  // BOS-3042: an agent's own non-plan card answered Allow after its run ended queues no wake, so the note must not promise one.
+  it("Allow on the assignee's own non-plan card whose run ended: the note says it starts at a free slot, not that a wake was queued", async () => {
+    const c = await setup();
+    const t = await c.ticket();
+    await c.put(t.id, { systemState: "in_progress" });
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId: t.id, startedAt: new Date(Date.now() - 60_000), endedAt: new Date(), outcome: "done" });
+    const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "approval", question: "Run npm test?", options: ["Allow once", "Deny"], recommendedOption: "Allow once", tier: "ceo", raisedByAgentId: c.worker.id, context: { type: "permission", ticketId: t.id, runnerId: randomUUID(), runId, requestId: randomUUID() } }).returning();
+    expect(await c.block(await c.mcp(c.worker.id), t.id)).toContain("is now blocked");
+    await c.db.update(runs).set({ endedAt: new Date() }).where(isNull(runs.endedAt));
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Allow once" });
+    const r = await c.row(t.id);
+    expect(r.systemState).toBe("ready");
+    expect(r.stateNote).not.toMatch(/woken/);
+    expect(r.stateNote).toMatch(/Starts when Engineer has a free slot\.$/);
+  });
+
   it("keeping planning on an ended plan card wakes the assignee too, with the feedback and without the start line", async () => {
     const c = await setup();
     const t = await c.ticket({ planFirst: true });

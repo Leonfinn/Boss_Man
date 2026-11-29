@@ -1228,16 +1228,18 @@ const UNBLOCKED_POINTER = "The whole answer and note are on this ticket's conver
  * The plain state note for a ticket Boss Man frees from Blocked (BOS-1209), so it never keeps "waiting on the owner"
  * after the owner answered. Names the answer when there is one.
  */
-export async function releasedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; keepNote?: boolean }) {
+export async function releasedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; keepNote?: boolean; raisedByAgentId?: string | null }) {
   // A card linked to after-merge criteria carries the criterion record on the note (a "none" answer writes nothing): leave it.
   if (answered?.keepNote) return undefined;
-  const [r] = await db.select({ name: agents.name, note: tickets.stateNote }).from(tickets).leftJoin(agents, eq(agents.id, tickets.assigneeAgentId)).where(eq(tickets.id, ticketId));
+  const [r] = await db.select({ name: agents.name, note: tickets.stateNote, assignee: tickets.assigneeAgentId }).from(tickets).leftJoin(agents, eq(agents.id, tickets.assigneeAgentId)).where(eq(tickets.id, ticketId));
   // This answer already wrote its own line on the note (the owner's check of an after-merge criterion): keep it.
   if (answered && r?.note?.includes(`Owner answered "${answered.question.split("\n")[0]!.replace(/[.;,\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)}"`)) return undefined;
   const cut = (s: string, n: number) => { const x = s.replace(/\s+/g, " ").trim(); return x.length > n ? `${x.slice(0, n - 1)}…` : x; };
   const what = answered ? `the owner answered "${cut(answered.question, 80)}" (${cut(answered.answer, 80)})` : "what it was waiting on is settled";
   // BOS-3000: an approved plan is not a wait: the assignee is woken to build it, and the note says so.
-  if (answered && (answered.answer === APPROVE_PLAN || answered.answer === ALLOW)) return `Ready: ${what}. ${r?.name ?? "Its assignee"} is woken to start building it as soon as there is a free slot.`;
+  // BOS-3042: an Allow on a non-plan card wakes the assignee only through the "unblocked" wake, which skips the asker's own card.
+  const wokenByAllow = answered?.answer === ALLOW && !!answered.raisedByAgentId && answered.raisedByAgentId === r?.assignee ? false : true;
+  if (answered && (answered.answer === APPROVE_PLAN || answered.answer === ALLOW) && (answered.answer === APPROVE_PLAN || wokenByAllow)) return `Ready: ${what}. ${r?.name ?? "Its assignee"} is woken to start building it as soon as there is a free slot.`;
   return `Ready: ${what}. Starts when ${r?.name ?? "its assignee"} has a free slot.`;
 }
 
@@ -1470,7 +1472,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   }
 
   /** A blocked ticket whose blockers are all resolved moves to ready, and its assignee is woken. */
-  async function releaseIfFree(ticketId: string, wakeAssignee = true, answered?: { question: string; answer: string; keepNote?: boolean }) {
+  async function releaseIfFree(ticketId: string, wakeAssignee = true, answered?: { question: string; answer: string; keepNote?: boolean; raisedByAgentId?: string | null }) {
     // DR-061 Q2a: the same "held in Blocked" rule Blocked is accepted by (a date ahead, an open blocker, another open card, unreported after-merge checks, a go-live wait).
     if ((await blockedHolds(db, ticketId, { now: now() })).length) return null;
     const t = await systemMoveTicket(db, { ticketId, from: ["blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now(), stateNote: await releasedNote(db, ticketId, answered) });
@@ -4038,7 +4040,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (freed.length > 0) {
         await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, id));
         for (const f of freed) {
-          const t = await releaseIfFree(f.ticketId, false, { question: d.question, answer, keepNote: !!(ctx as { criterionIndexes?: number[] }).criterionIndexes?.length });
+          const t = await releaseIfFree(f.ticketId, false, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId, keepNote: !!(ctx as { criterionIndexes?: number[] }).criterionIndexes?.length });
           if (t) unblocked.push(t);
         }
         const rest = [...new Set(freed.map((f) => f.ticketId))].filter((tid) => !unblocked.some((u) => u.id === tid));
