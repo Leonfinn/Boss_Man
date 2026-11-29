@@ -1231,6 +1231,8 @@ export async function releasedNote(db: Db, ticketId: string, answered?: { questi
   if (answered && r?.note?.includes(`Owner answered "${answered.question.split("\n")[0]!.replace(/[.;,\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)}"`)) return undefined;
   const cut = (s: string, n: number) => { const x = s.replace(/\s+/g, " ").trim(); return x.length > n ? `${x.slice(0, n - 1)}…` : x; };
   const what = answered ? `the owner answered "${cut(answered.question, 80)}" (${cut(answered.answer, 80)})` : "what it was waiting on is settled";
+  // BOS-3000: an approved plan is not a wait: the assignee is woken to build it, and the note says so.
+  if (answered && (answered.answer === APPROVE_PLAN || answered.answer === ALLOW)) return `Ready: ${what}. ${r?.name ?? "Its assignee"} is woken to start building it as soon as there is a free slot.`;
   return `Ready: ${what}. Starts when ${r?.name ?? "its assignee"} has a free slot.`;
 }
 
@@ -3705,6 +3707,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
       let delivered: boolean | null = null;
       let endedHere = false;
+      // BOS-3000: set when a plan card's run had already ended, so the answer reached nobody and the ticket's assignee must be woken.
+      let planRunEnded = false;
       if (ctx.type === "permission") {
         const allowed = answer === ALLOW || answer === APPROVE_PLAN;
         if (ctx.plan && allowed && ctx.ticketId) await db.update(tickets).set({ planApprovedAt: now() }).where(eq(tickets.id, ctx.ticketId));
@@ -3728,6 +3732,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (!delivered && permRun?.endedAt) {
           // The agent has finished, so there is nothing to deliver to: record that and don't alarm the owner (BOS-342).
           await db.update(decisions).set({ context: mergeContext({ ...(repeatsNow ? { repeats: repeatsNow } : {}), delivered: "run_ended" }) }).where(eq(decisions.id, id));
+          planRunEnded = !!ctx.plan;
         } else if (!delivered) {
           // Never fail silently (R22): flag it, and re-send when the runner reconnects.
           await db.update(decisions).set({ context: mergeContext({ repeats: repeatsNow, delivered: false }) }).where(eq(decisions.id, id));
@@ -4034,6 +4039,28 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       }
       for (const t of unblocked) {
         if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }) });
+      }
+      // BOS-3000: a plan card (ExitPlanMode) answered after its run ended reached nobody, and it is no "question" card, so
+      // nothing above woke anyone. The ticket's assignee is woken on that ticket, as the owner-answer wake the question cards get.
+      if (wake && planRunEnded && ctx.type === "permission" && ctx.ticketId) {
+        try {
+          const [pt] = await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState, merged: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ctx.ticketId));
+          const woken = unblocked.some((u) => u.id === ctx.ticketId && u.assigneeAgentId && u.assigneeAgentId !== d.raisedByAgentId);
+          if (pt?.assignee && !woken && pt.state !== "done" && !pt.merged) {
+            const who = extra.by === "ceo" ? "The CEO settled" : "The owner answered";
+            const approved = answer === ALLOW || answer === APPROVE_PLAN;
+            await wake({
+              agentId: pt.assignee,
+              ticketId: ctx.ticketId,
+              reason: "decision answered",
+              note: approved
+                ? `The owner approved your plan: start building it now.${extra.note ? ` Their note: ${extra.note}` : ""}`
+                : `${who} your plan card: ${answer}.${extra.note ? ` Feedback: ${extra.note}` : ""} Revise the plan and present it again.`,
+            });
+          }
+        } catch (err) {
+          log(`answering plan card ${id} was saved, but waking the ticket's assignee failed: ${(err as Error).message}`);
+        }
       }
       // The owner refused (BOS-1094): a "Send it back" / "Deny" / "Reject" button on an agent's card about a ticket in
       // review stops its merge. The card no longer holds it, so without this the merge went on (BOS-1071).

@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, runners, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, runners, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { agentWipCount } from "../src/services/agent-wip.js";
 import { wakeWatchers } from "../src/services/watch-triggers.js";
@@ -285,7 +285,58 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Approve plan" });
     const r = await c.row(t.id);
     expect(r.systemState).toBe("ready");
-    expect(r.stateNote).toMatch(/^Ready: the owner answered "Plan\?" \(Approve plan\)\. Starts when Engineer has a free slot\.$/);
+    expect(r.stateNote).toMatch(/^Ready: the owner answered "Plan\?" \(Approve plan\)\. Engineer is woken to start building it as soon as there is a free slot\.$/);
+  });
+
+  // BOS-3000: a plan card answered after its run ended reached nobody: the ticket went to Ready and no wake was queued.
+  const endedPlanRun = async (c: Awaited<ReturnType<typeof setup>>, ticketId: string) => {
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId, startedAt: new Date(Date.now() - 60_000), endedAt: new Date(), outcome: "done" });
+    const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "approval", question: "Plan?", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", tier: "ceo", raisedByAgentId: c.worker.id, context: { type: "permission", plan: true, ticketId, runnerId: randomUUID(), runId, requestId: randomUUID() } }).returning();
+    return d!;
+  };
+
+  it("approving a plan card whose run has ended wakes the assignee on that ticket, and the note no longer says wait", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true });
+    await c.put(t.id, { systemState: "in_progress" });
+    const d = await endedPlanRun(c, t.id);
+    expect(await c.block(await c.mcp(c.worker.id), t.id)).toContain("is now blocked");
+    await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Approve plan" });
+    const r = await c.row(t.id);
+    expect(r.systemState).toBe("ready");
+    expect(r.stateNote).not.toMatch(/Starts when/);
+    const rows = await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+    const w = rows.find((x) => x.reason === "decision answered");
+    expect(w?.agentId).toBe(c.worker.id);
+    expect(w?.note).toContain("The owner approved your plan: start building it now.");
+  });
+
+  it("keeping planning on an ended plan card wakes the assignee too, with the feedback and without the start line", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true });
+    await c.put(t.id, { systemState: "in_progress" });
+    const d = await endedPlanRun(c, t.id);
+    expect(await c.block(await c.mcp(c.worker.id), t.id)).toContain("is now blocked");
+    await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Keep planning", note: "split it in two" });
+    const w = (await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).find((x) => x.reason === "decision answered");
+    expect(w?.note).toContain("split it in two");
+    expect(w?.note).not.toContain("start building it now");
+  });
+
+  it("a finished run offers the agent's oldest approved Ready ticket, and skips one whose plan isn't approved", async () => {
+    const c = await setup();
+    const approved = await c.ticket({ planFirst: true });
+    const unapproved = await c.ticket({ planFirst: true });
+    await c.put(approved.id, { systemState: "ready", planApprovedAt: new Date(Date.now() - 120_000) });
+    await c.put(unapproved.id, { systemState: "ready" });
+    const runId = randomUUID();
+    // A ticketless re-check run: it must not stand in for the ticket's own wake.
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, startedAt: new Date(Date.now() - 30_000), endedAt: new Date(), outcome: "done" });
+    await c.scheduler.afterRunOffersApprovedPlan(runId);
+    const rows = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
+    expect(rows.filter((x) => x.ticketId === approved.id && x.reason === "decision answered")).toHaveLength(1);
+    expect(rows.some((x) => x.ticketId === unapproved.id)).toBe(false);
   });
 
   it("the sweep frees a Blocked ticket nothing holds, but not one with a card, a date or an unreported after-merge check", async () => {
