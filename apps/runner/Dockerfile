@@ -55,9 +55,9 @@ RUN set -eu; \
       *) echo "unsupported architecture" >&2; exit 1;; \
     esac; \
     t="$(mktemp -d)"; \
-    curl -fsSL --retry 3 -o "$t/docker.tgz" "https://download.docker.com/linux/static/stable/$da/docker-${DOCKER_CLI_VERSION}.tgz"; \
-    curl -fsSL --retry 3 -o "$t/compose" "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-$da"; \
-    curl -fsSL --retry 3 -o "$t/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_$aa.tar.gz"; \
+    curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$t/docker.tgz" "https://download.docker.com/linux/static/stable/$da/docker-${DOCKER_CLI_VERSION}.tgz"; \
+    curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$t/compose" "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-$da"; \
+    curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$t/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_$aa.tar.gz"; \
     printf '%s  %s\n' "$docker_sha" "$t/docker.tgz" "$compose_sha" "$t/compose" "$actionlint_sha" "$t/actionlint.tgz" | sha256sum -c -; \
     tar -xzf "$t/docker.tgz" -C /usr/local/bin --strip-components=1 docker/docker; \
     tar -xzf "$t/actionlint.tgz" -C /usr/local/bin actionlint; \
