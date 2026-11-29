@@ -148,7 +148,13 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     columnId,
     outcome: target === "done" ? (opts.outcome ?? (t.systemState === "done" ? t.outcome : null) ?? "completed") : null,
     ...(target === "done" ? { monitorAt: null } : {}),
-    ...(target === "blocked" && opts.blockedUntil !== undefined ? { blockedUntil: opts.blockedUntil, blockedUntilReason: opts.blockedUntil ? (opts.blockedUntilReason ?? null) : null } : {}),
+    // BOS-2997: Backlog takes the re-check date too (the sweep wakes the assignee when it passes). A date left over from a
+    // Blocked stay is dropped on the way into Backlog, so it can never fire a wake nobody asked for.
+    ...((target === "blocked" || target === "backlog") && opts.blockedUntil !== undefined
+      ? { blockedUntil: opts.blockedUntil, blockedUntilReason: opts.blockedUntil ? (opts.blockedUntilReason ?? null) : null }
+      : target === "backlog" && t.systemState !== "backlog" && t.blockedUntil
+        ? { blockedUntil: null, blockedUntilReason: null }
+        : {}),
     lastActivityAt: at,
   };
   // The version and the allowed states go in the same statement as the write, so nothing changes if another write landed after the read above.
@@ -163,7 +169,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
   }
 
   if (changed) {
-    const until = target === "blocked" && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
+    const until = (target === "blocked" || target === "backlog") && updated.blockedUntil && opts.blockedUntil ? ` (until ${updated.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${updated.blockedUntilReason ? `: ${updated.blockedUntilReason}` : ""})` : "";
     await record(db, { companyId: t.companyId, agentId: opts.by ?? undefined, ticketId: t.id, kind: "state", summary: `${t.systemState} -> ${target}${opts.note?.trim() ? `: ${opts.note.trim()}` : ""}${until}${urgentOver ? " (urgent: started over the WIP limit)" : ""}`, at });
     // Out of review without a merge (sent back, cancelled, closed by hand) ends its pass through the merge line (BOS-769).
     // A merge records "merged" first, and an unapproved ticket was never in the line, so lineEvent writes nothing for either.

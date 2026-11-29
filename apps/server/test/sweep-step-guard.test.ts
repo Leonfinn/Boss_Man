@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite, type Db } from "../src/db/client.js";
-import { companies } from "../src/db/schema.js";
+import { agents, companies, projects, tickets } from "../src/db/schema.js";
 import { sweepService } from "../src/services/sweeps.js";
 import { sweepStepGuard, sweepStepKey, sweepStepOkReason } from "../src/services/sweep-step-guard.js";
 import type { AlertInput } from "../src/services/alert-ladder.js";
@@ -101,6 +101,21 @@ describe("the sweep pass", () => {
     expect(milestoneRan).toBe(1);
     // Before, the pass rejected before guard.finish(), so the owner card's counter never saw the failure.
     expect(await sweepStepOkReason(db, "close cards")).toBeNull();
+  });
+
+  it("BOS-2997: the Backlog re-check step is guarded: its wake throwing is named and the later steps still run", async () => {
+    const { db, companyId } = await setup();
+    const [project] = await db.insert(projects).values({ companyId, name: "Site" } as never).returning({ id: projects.id });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Eng", role: "worker", agentKind: "claude" } as never).returning({ id: agents.id });
+    await db.insert(tickets).values({ companyId, projectId: project!.id, title: "Gated", systemState: "backlog", assigneeAgentId: agent!.id, blockedUntil: new Date(Date.now() - 60_000) } as never);
+    let milestoneRan = 0;
+    const sweeps = sweepService(db, {
+      wake: async () => { throw new Error("wake failed"); }, isConnected: () => true, alert: async () => null, endRun: async () => ({}), endUnconfirmedCancels: async () => ({}),
+      milestoneRisk: async () => void milestoneRan++,
+    });
+    const pass = await sweeps.run(async () => ({ raised: 0 }));
+    expect(pass.failedSteps).toContain("backlog re-check");
+    expect(milestoneRan).toBe(1);
   });
 });
 
