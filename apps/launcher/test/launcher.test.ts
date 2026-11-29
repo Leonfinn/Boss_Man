@@ -34,7 +34,7 @@ function fakeDocker() {
     async inspect(name) {
       calls.push(`inspect ${name}`);
       const c = containers.get(name);
-      return c ? ({ Id: c.id, Name: `/${name}`, Config: { Labels: c.labels, Env: (c.spec as { Env?: string[] }).Env }, HostConfig: (c.spec as { HostConfig?: ContainerInfo["HostConfig"] }).HostConfig, State: { Status: c.state, StartedAt: new Date(c.startedAt).toISOString(), ExitCode: c.exitCode, ...(c.health ? { Health: { Status: c.health } } : {}) }, NetworkSettings: { Networks: Object.fromEntries([...c.networks].map((n) => [n, {}])) } } as ContainerInfo) : null;
+      return c ? ({ Id: c.id, Name: `/${name}`, Config: { Labels: c.labels, Env: (c.spec as { Env?: string[] }).Env }, HostConfig: (c.spec as { HostConfig?: ContainerInfo["HostConfig"] }).HostConfig, Mounts: ((c.spec as { HostConfig?: { Binds?: string[] } }).HostConfig?.Binds ?? []).map((b) => ({ Source: b.split(":")[0] })), State: { Status: c.state, StartedAt: new Date(c.startedAt).toISOString(), ExitCode: c.exitCode, ...(c.health ? { Health: { Status: c.health } } : {}) }, NetworkSettings: { Networks: Object.fromEntries([...c.networks].map((n) => [n, {}])) } } as ContainerInfo) : null;
     },
     async createVolume() {},
     async unusedVolumes() {
@@ -478,6 +478,20 @@ describe("the runner launcher (R55)", () => {
         expect(fake.containers.has("boss-man-netguard-app-co")).toBe(true);
         await api.remove("app-co");
         expect(fake.containers.has("boss-man-runner-app-co")).toBe(true);
+      }
+    });
+
+    it("BOS-3015: a label-less old runner is replaced when it mounts this install's company folder, left alone when it mounts another's", async () => {
+      for (const [root, replaced] of [["own", true], ["elsewhere", false]] as const) {
+        const cfg = mkCfg();
+        const fake = fakeDocker();
+        legacy(fake, {});
+        const dir = root === "own" ? path.join(cfg.dataRoot, "companies", "app-co") : "/srv/other-install/companies/app-co";
+        for (const n of ["boss-man-runner-app-co", "boss-man-netguard-app-co"]) fake.containers.get(n)!.spec = { HostConfig: { Binds: [`${path.join(dir, "netguard")}:/etc/netguard:ro`] } };
+        seedToken(cfg);
+        await launcher(cfg, fake.docker).healMissing(1_000);
+        expect(fake.containers.has("boss-man-runner-app-co")).toBe(!replaced);
+        expect(fake.containers.has(`boss-man-${cfg.stack}-runner-app-co`)).toBe(true);
       }
     });
 
