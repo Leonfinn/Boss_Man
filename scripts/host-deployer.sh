@@ -719,11 +719,28 @@ refresh_available() {
 report_script() { printf '%s/scripts/host-report.sh' "$REPO"; }
 # BOS-2890: the facts the reporter cannot read for itself. The probe cache (`state/`) and the docker socket are root's,
 # so root does the one `git ls-remote` and the docker reads the reporter used to do, into files the reporter reads.
-report_probe() { # args: cache, seconds. Sets REPORT_PROBE (ok|failed), REPORT_PROBE_AT and REPORT_PROBE_ENC (the reason,
-                # base64) and writes the cache file the reporter's block reads back
-  local cache=$1 seconds=${2:-3600} errf="$STATE/repo-probe.err" rc=0 ok=0 now_s url ohost="" sshbase probe_ssh why=""
+report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPORT_PROBE_AT and REPORT_PROBE_ENC (the
+                # reason, base64) and writes the cache file. As root (uid/gid given) every git read of the checkout runs
+                # as that owner (setpriv), never as root, so the checkout's .git and deploy key are read with its rights.
+  local cache=$1 seconds=${2:-3600} uid=${3:-} gid=${4:-} errf="$STATE/repo-probe.err" rc=0 ok=0 now_s url ohost="" sshbase probe_ssh why=""
   REPORT_PROBE=failed REPORT_PROBE_AT="" REPORT_PROBE_ENC=""
-  url="$(g remote get-url origin 2>/dev/null)" || url=""
+  # Run git as the checkout's owner when asked (root), else as the current user. HOME is neutralised to the owner's own
+  # (or /nonexistent) so root's HOME never reaches it; the deploy key's UserKnownHostsFile is named in core.sshCommand.
+  local home_dir=""
+  if [[ -n $uid && $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]]; then
+    home_dir="$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)"
+    [[ -n $home_dir && -d $home_dir ]] || home_dir=/nonexistent
+  fi
+  git_owner() { # timeout_secs git-args: run git as the owner when uid is set (root), else as the current user; $REPO is the checkout
+    local tmo=$1
+    shift
+    if [[ -n $uid && $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]]; then
+      (umask 022; env HOME="$home_dir" timeout "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@")
+    else
+      (umask 022; timeout "$tmo" git -C "$REPO" "$@")
+    fi
+  }
+  url="$(git_owner 20 remote get-url origin 2>/dev/null)" || url=""
   case $url in
     https://* | http://* | ssh://* | *@*:*) ;;
     *) return 0 ;; # no origin, or one we don't probe: leave it "failed" and let the reporter's own case say so
@@ -736,12 +753,12 @@ report_probe() { # args: cache, seconds. Sets REPORT_PROBE (ok|failed), REPORT_P
   fi
   # BOS-1584: the probe must reach origin exactly as a deploy's `g fetch` does (the checkout's core.sshCommand holds
   # the deploy key), so start from it and add only the no-prompt options; ssh keeps the first value of an option.
-  sshbase="$(g config --get core.sshCommand 2>/dev/null || true)"
+  sshbase="$(git_owner 10 config --get core.sshCommand 2>/dev/null || true)"
   [[ -n $sshbase ]] || sshbase="ssh"
   probe_ssh="$sshbase -o BatchMode=yes -o ConnectTimeout=10"
   : >"$errf" 2>/dev/null || true
-  if (GIT_SSH_COMMAND="$probe_ssh" timeout 20 git -C "$REPO" ls-remote origin refs/heads/main >/dev/null 2>"$errf"); then ok=1; else rc=$?; fi
-  if ((!ok)) && (GIT_SSH_COMMAND="$probe_ssh" timeout 20 git -C "$REPO" ls-remote origin HEAD >/dev/null 2>"$errf"); then ok=1; else ((ok)) || rc=$?; fi
+  if (GIT_SSH_COMMAND="$probe_ssh" git_owner 20 ls-remote origin refs/heads/main >/dev/null 2>"$errf"); then ok=1; else rc=$?; fi
+  if ((!ok)) && (GIT_SSH_COMMAND="$probe_ssh" git_owner 20 ls-remote origin HEAD >/dev/null 2>"$errf"); then ok=1; else ((ok)) || rc=$?; fi
   ((ok)) && REPORT_PROBE=ok
   REPORT_PROBE_AT="$(now)"
   # The reason, secret-free, exactly as the reporter's block made it: the host is replaced, tokens are cut, one line.
@@ -850,7 +867,8 @@ report_env_block() {
   {
     for k in REPO BOSSMAN_BACKUP_DIR BOSSMAN_DATA DOCKER_HOST NTFY_BASE_URL REPO_PROBE_SECONDS COMPOSE_FILE \
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
-      BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC; do
+      BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
+      BOSSMAN_REPORT_HOLD_SIZE; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
@@ -896,37 +914,45 @@ report_publish() { # a whole report file
 # The reporter as root's own copy: taken from the checkout (which root just deployed) each tick into a fresh folder
 # ROOT owns, files root 755, so that user only reads and runs them and nothing root writes passes through a folder the
 # user could change, and a folder they could have swapped is never used. Returns its path; empty with a line on error.
-report_make_copy() { # uid base: writes <base>/copy/host-report.sh (root 755), traversable to the run's owner
-  local uid=$1 base=$2 src stage
+report_make_copy() { # uid gid base: writes <base>/copy/host-report.sh (root 755), traversable to the run's owner
+  local uid=$1 gid=$2 base=$3 src stage dst rc=0 as_owner
   src="$(report_script)"
-  [[ -f $src ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$src" >&2; return 1; }
-  # Freddy: cp follows a symlink, so a merged change that made the reporter a link to a root-only file would have root
-  # copy that file into a root-owned copy the checkout's owner can read and run. Refuse a symlink: it never runs.
-  [[ ! -L $src ]] || { printf 'host reporting skipped: %s is a symlink; only a plain file is copied.\n' "$src" >&2; report_stale "the reporter in the checkout is a symlink"; return 1; }
-  stage="$base/copy"
-  if ! mkdir "$stage" 2>/dev/null || ! cp "$src" "$stage/host-report.sh" || ! chmod 755 "$stage/host-report.sh" || ! chown -R 0:0 "$stage" 2>/dev/null; then
-    rm -rf "$stage"; printf 'host reporting skipped: could not copy %s.\n' "$src" >&2; return 1
+  # CEO/Jane (round 6): root never opens, stats-then-uses or copies a path inside the checkout. Everything below that
+  # touches the source runs as the checkout's owner (`setpriv`), so a symlink, a hardlink or a check-then-use race can
+  # only ever yield what that owner can already read, never a root-only file. The read is `cat` into a file root opened
+  # itself (root 755); security rests on that, not on any check-then-use by root.
+  as_owner() { setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- "$@"; }
+  # The existence test is the owner's too, only to choose the message: if it is not there yet, say so (the next update
+  # brings it); if it is a symlink, say so for the log line. Neither decides what is copied — the `cat` below does.
+  as_owner test -e "$src" 2>/dev/null || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$src" >&2; return 1; }
+  if as_owner test -L "$src" 2>/dev/null; then
+    printf 'host reporting skipped: %s is a symlink; only a plain file is read (as the checkout owner).\n' "$src" >&2
+    report_stale "the reporter in the checkout is a symlink"; return 1
   fi
-  chmod 755 "$stage" 2>/dev/null || true
+  stage="$base/copy"
+  dst="$stage/host-report.sh"
+  if ! mkdir "$stage" 2>/dev/null || ! : >"$dst" || ! chmod 755 "$stage" 2>/dev/null || ! chmod 755 "$dst" 2>/dev/null; then
+    rm -rf "$stage"; printf 'host reporting skipped: could not open %s.\n' "$dst" >&2; return 1
+  fi
+  as_owner cat -- "$src" >"$dst" 2>/dev/null || rc=$?
+  # Cannot read it as the owner (perm removed, a link to a root-only file, a folder): root lets go and says why; nothing
+  # is run and the destination stays empty, so the caller pokes the stale line and keeps the last good report.
+  if ((rc != 0)) || [[ ! -s $dst ]]; then
+    rm -rf "$stage"; printf 'host reporting skipped: root could not read %s as the checkout owner (exit %s).\n' "$src" "$rc" >&2
+    report_stale "root could not read the reporter as the checkout owner"; return 1
+  fi
+  if ! chown -R 0:0 "$stage" 2>/dev/null; then rm -rf "$stage"; printf 'host reporting skipped: could not own %s.\n' "$stage" >&2; return 1; fi
   printf '%s' "$stage"
 }
 write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
   local src s rc=0 uid="" gid="" warn="" stage="" out_file="" pgid="" run="" so_file="" se_file=""
   if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $(report_script)"; return 0; fi
   src="$(report_script)" s="$src"
-  # The facts root reads for it: the repo probe (the same hour-long cache, in state/) and the docker chain (under the
-  # state folder, root 700). Both are handed over by name, so the reporter never has to open `state/`.
-  mkdir -p "$STATE/report-docker" 2>/dev/null || true
-  chmod 700 "$STATE/report-docker" 2>/dev/null || true
-  rm -f "$STATE/report-docker"/*.txt 2>/dev/null || true
-  REPORT_PROBE="" REPORT_PROBE_AT="" REPORT_PROBE_ENC=""
-  report_probe "$STATE/repo-probe" "${REPO_PROBE_SECONDS:-3600}"
-  [[ -e $STATE/repo-probe ]] || printf '%s %s %s\n' "$REPORT_PROBE" "$REPORT_PROBE_AT" "$REPORT_PROBE_ENC" >"$STATE/repo-probe" 2>/dev/null || true
-  report_docker_facts "$STATE/report-docker"
-  BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
+  # CEO/Jane (round 6): root never opens a path inside the checkout as root. The reporter is read as the checkout's
+  # owner (report_make_copy), and the repo probe's git runs as that owner too (report_probe), so the checkout's .git and
+  # its deploy key are only ever read with the owner's own rights, exactly as that user's `git fetch` would. Read the
+  # owner by number first, and refuse uid 0 and any docker-group uid before anything runs (below).
   if ((EUID == 0)); then
-    # As root: run it as the checkout's owner, by NUMBER, and refuse the two owners that would be a way back to root or
-    # to the docker socket. Both are a log line and no report, never a run.
     uid="$(stat -c %u "$REPO" 2>/dev/null)" || uid=""
     gid="$(stat -c %g "$REPO" 2>/dev/null)" || gid=""
     [[ $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]] || { printf 'host reporting skipped: the checkout %s has no owner this script can read by number.\n' "$REPO" >&2; report_stale "the checkout's owner could not be read"; return 1; }
@@ -934,6 +960,24 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       printf 'host reporting skipped: the checkout %s is owned by root (uid 0), and a report run as root would be code a merged change controls run as root.\n' "$REPO" >&2
       report_stale "the checkout is owned by root; the report is not run as root"; return 1
     fi
+  fi
+  # The facts root reads for it: the repo probe (the same hour-long cache, in state/) and the docker chain (under the
+  # state folder, root 700). Both are handed over by name, so the reporter never has to open `state/`.
+  mkdir -p "$STATE/report-docker" 2>/dev/null || true
+  chmod 700 "$STATE/report-docker" 2>/dev/null || true
+  rm -f "$STATE/report-docker"/*.txt 2>/dev/null || true
+  REPORT_PROBE="" REPORT_PROBE_AT="" REPORT_PROBE_ENC=""
+  report_probe "$STATE/repo-probe" "${REPO_PROBE_SECONDS:-3600}" "$uid" "$gid"
+  [[ -e $STATE/repo-probe ]] || printf '%s %s %s\n' "$REPORT_PROBE" "$REPORT_PROBE_AT" "$REPORT_PROBE_ENC" >"$STATE/repo-probe" 2>/dev/null || true
+  report_docker_facts "$STATE/report-docker"
+  # Rod (round 5): `state/hold` is root 700, so the reporter cannot stat it; root reads its size (it is root's own file,
+  # never the owner's) and hands it over, so the panel keeps the "hold" size when a release is held after a rollback.
+  BOSSMAN_REPORT_HOLD_SIZE="$(stat -c %s "$STATE/hold" 2>/dev/null)" || BOSSMAN_REPORT_HOLD_SIZE=""
+  [[ $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]] || BOSSMAN_REPORT_HOLD_SIZE=""
+  BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
+  if ((EUID == 0)); then
+    # As root: run it as the checkout's owner, by NUMBER, and refuse the docker-group owners that would be a way back to
+    # root or to the docker socket. Both are a log line and no report, never a run. (uid 0 was refused above, first.)
     local docker_gid=""
     docker_gid="$(stat -c %g /var/run/docker.sock 2>/dev/null || true)"
     if [[ -z $docker_gid || ! $docker_gid =~ ^[0-9]{1,10}$ ]]; then docker_gid="$(getent group docker 2>/dev/null | cut -d: -f3 || true)"; fi
@@ -946,7 +990,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     # owner could not even open its own copy of the reporter. Removed after the run.
     run="$(mktemp -d "$D/.report-run.XXXXXX" 2>/dev/null)" || { report_stale "root could not make a report folder in $D"; return 1; }
     chmod 711 "$run" 2>/dev/null || true
-    stage="$(report_make_copy "$uid" "$run")" || { rm -rf "$run"; report_stale "root could not make its copy of the reporter"; return 1; }
+    stage="$(report_make_copy "$uid" "$gid" "$run")" || { rm -rf "$run"; report_stale "root could not make its copy of the reporter"; return 1; }
     s="$stage/host-report.sh"
     # The docker reads root made live in the root-700 state/report-docker, which the reporter (run as the checkout's
     # owner) could not open; hand their text over in a folder root owns inside $run (root 711), readable to the owner

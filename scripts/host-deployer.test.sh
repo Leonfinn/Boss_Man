@@ -610,6 +610,30 @@ if [[ $(id -u) == 0 ]]; then
   rm -f "$RO/deployer/outbox/host.json"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root with a root-only host.conf, --report failed (BOS-2890)"; }
   [[ -s $RO/deployer/outbox/host.json && $(stat -c %u "$RO/deployer/outbox/host.json") == 0 ]] || fail "a root-only host.conf stopped the report being written (BOS-2890)"
+  # Rod (round 5): state/hold is root 700, so the reporter cannot stat it; root reads its size and hands it over, so the
+  # panel keeps the "hold" size while a release is held after a rollback. A root-owned hold of known size must show up.
+  printf 'held\n' >"$RO/deployer/state/hold"; chmod 600 "$RO/deployer/state/hold"; chown root:root "$RO/deployer/state/hold"
+  rm -f "$RO/deployer/outbox/host.json"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "as root with a state/hold, --report failed (BOS-2890)"; }
+  node -e 'const h=require(process.argv[1]);const s=h.checks&&h.checks.state_file_sizes;if(!s||s.hold!==5){console.error("hold size: "+(s&&s.hold));process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "the held-release size (state/hold) was not reported (BOS-2890, Rod's round 5)"
+  rm -f "$RO/deployer/state/hold"
+  # CEO/Jane round 6: root never reads the checkout as root. The repo probe's git runs as the checkout's OWNER too, so a
+  # fake core.sshCommand records the uid it ran as and it must be the owner's, never 0. A git repo owned by the owner,
+  # an ssh origin, and the fake ssh (owner-executable) is what git runs.
+  owner_uid="$(id -u "$TEST_OWNER")"
+  printf '#!/usr/bin/env bash\nid -u >"%s/probe-as-uid"\nexit 255\n' "$T" >"$T/probe-ssh"; chmod +x "$T/probe-ssh"
+  chown "$TEST_OWNER" "$T/probe-ssh"
+  chmod 777 "$T"
+  env HOME="$T" git -C "$RO/src" init -q 2>/dev/null
+  env HOME="$T" git -C "$RO/src" config core.sshCommand "$T/probe-ssh"
+  env HOME="$T" git -C "$RO/src" remote add origin "ssh://someone@git.example.test/repo.git" 2>/dev/null
+  chown -R "$TEST_OWNER" "$RO/src"
+  rm -f "$T/probe-as-uid" "$RO/deployer/state/repo-probe"
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  [[ $(cat "$T/probe-as-uid" 2>/dev/null) == "$owner_uid" ]] || fail "the repo probe's git ran as uid '$(cat "$T/probe-as-uid" 2>/dev/null)', not the checkout owner $owner_uid (BOS-2890, CEO round 6)"
+  rm -f "$T/probe-as-uid" "$T/probe-ssh" "$RO/deployer/state/repo-probe"
+  rm -rf "$RO/src/.git"
+  chown -R "$TEST_OWNER" "$RO/src"
   # Jane's blocking 1: a reporter that leaves a detached child behind must not keep the deploy lock, and must not make
   # the tick outlast its limit. Replace root's copy of the reporter with one that detaches a long sleep, then run a
   # tick: the next tick's flock -n must succeed, and this one must finish within its limit.
@@ -660,20 +684,39 @@ if [[ $(id -u) == 0 ]]; then
   fi
   [[ $(cat "$RO/docker-target" 2>/dev/null) == root-only ]] || fail "a planted link let the owner's run change a root file (BOS-2890, Jane's symlink hole)"
   rm -f "$RO/docker-target"
-  # Freddy (round 4, medium blocker): cp follows a symlink, so root must refuse a reporter in the checkout that is a link
-  # (a merged change could point it at a root-only file for root to copy). Point the checkout's reporter at a root-only
-  # file; root's run must publish nothing with it and say why, and the target must be untouched.
-  printf 'root-only\n' >"$RO/link-target"; chmod 600 "$RO/link-target"
+  # Freddy (round 4) + CEO round 6: a merged change could point the checkout's reporter at a root-only file for root to
+  # read. Root must never open it as root: it reads the reporter as the owner, so a link to a root-only file yields
+  # nothing. The root-only file's bytes must reach NEITHER the copy, the run's stderr, nor the deployer log.
+  secret="ROOTONLYSECRET$(date +%s)$$"
+  printf '%s\n' "$secret" >"$RO/link-target"; chmod 600 "$RO/link-target"
   rm -f "$RO/src/scripts/host-report.sh"
   ln -s "$RO/link-target" "$RO/src/scripts/host-report.sh"
   chown -h "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   rm -f "$RO/deployer/outbox/host.json"
+  : >"$RO/deployer/deployer.log"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a symlinked reporter still published a report (BOS-2890, Freddy's symlink blocker)"
   has "$T/out" "is a symlink"
-  [[ $(cat "$RO/link-target" 2>/dev/null) == root-only ]] || fail "root followed the symlinked reporter and changed its target (BOS-2890, Freddy's symlink blocker)"
+  [[ $(cat "$RO/link-target" 2>/dev/null) == "$secret" ]] || fail "root followed the symlinked reporter and changed its target (BOS-2890, Freddy's symlink blocker)"
+  hasnt "$T/out" "$secret"
+  hasnt "$RO/deployer/deployer.log" "$secret"
+  # No leftover copy of the reporter anywhere root would run again, and the secret is not in one.
+  while IFS= read -r leftover; do hasnt "$leftover" "$secret"; done < <(find "$RO/deployer" -name 'host-report.sh' -type f 2>/dev/null)
   rm -f "$RO/link-target"
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+  # Jane (round 5): the -L check and a root cp are two steps, so a background process as the owner could swap the file
+  # between them. Root now READS the reporter as the owner (setpriv ... cat) into a file it opened itself, so what root
+  # gets is only ever what the owner could read. Prove it reads as the owner and not as root: a REGULAR reporter file
+  # (so -L passes) that root could read but the owner cannot (mode 000) must be refused, not published. If root read it
+  # as root, the report would appear.
+  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+  chmod 000 "$RO/src/scripts/host-report.sh"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "root published a reporter the owner cannot read, so root read it as root (BOS-2890, Jane's round 5)"
+  has "$T/out" "as the checkout owner"
+  [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a reporter the owner cannot read left no stale line (BOS-2890, Jane's round 5)"
+  chmod 755 "$RO/src/scripts/host-report.sh"; cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane's condition 3: only fds 0, 1 and 2 reach the reporter. Root keeps a lock (fd 9) and a test fd (fd 4); the
   # reporter lists its own /proc/self/fd into its report, and root's report must never name 4 or 9.
   # shellcheck disable=SC2016 # this text is the fake reporter's own script body: its "$(...)" expands when it runs
