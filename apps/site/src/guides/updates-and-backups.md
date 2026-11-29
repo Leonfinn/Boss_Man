@@ -34,7 +34,7 @@ Move the file off the machine. Tested steps to restore one of these backups on a
 
 ### Copy the two keys
 
-The master key is in the volume `boss-man_config` and the database password in `boss-man_db-secret`. Without the master key, Boss Man cannot read your stored secrets again. Without the database password, the server cannot reach its database. This copies both into one file, `boss-man-keys.tgz`, in the folder you are in. It is the same command the setup step prints at the end of [step 5 of the install](/guides/install-boss-man#5-make-the-keys).
+The master key is in the volume `boss-man_config` and the database password in `boss-man_db-secret`. Without the master key, Boss Man cannot read your stored secrets again. Without the database password, the server cannot reach its database. This copies both into one file, `boss-man-keys.tgz`, in the folder you are in. It is the same command the setup step prints at the end of the "Make the keys" step of the install (pick your machine's page under [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on)).
 
 ```sh Run in the folder with images.env
 docker run --rm -v boss-man_config:/from/config:ro -v boss-man_db-secret:/from/db-secret:ro -v "$PWD":/to pgvector/pgvector:0.8.7-pg17-bookworm tar czf /to/boss-man-keys.tgz -C /from .

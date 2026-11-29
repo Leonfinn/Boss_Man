@@ -1289,7 +1289,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
           {board.error.message}
         </p>
       )}
-      {waiting.length > 0 && <OwnerAsksStrip waiting={waiting} decisionsOpen={decisionsOpen} />}
+      {waiting.length > 0 && <OwnerAsksStrip waiting={waiting} decisionsOpen={decisionsOpen} refOf={(n) => ticketRef(company?.ticketPrefix, n)} />}
       {!!board.data?.withoutTicket?.length && (
         <section className="unticketed" aria-label="Working on something other than a ticket">
           <strong>Working on something other than a ticket</strong>

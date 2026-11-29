@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { askCount, asksWords, cardsWithoutTask, noTaskWords } from "../src/components/OwnerAsks";
+import { askCount, asksWords, cardsWithoutTask, noTaskWords, oldestWords } from "../src/components/OwnerAsks";
 
 // BOS-2638: the pure counts and wording behind the board's "Your review" strip and lane head.
 // Made-up tickets and card ids only; nothing renders and no server is involved.
@@ -117,6 +117,16 @@ describe("cardsWithoutTask", () => {
       ticket({ id: "c", ownerQuestionId: "question-3" }),
     ];
     expect(cardsWithoutTask(waiting, 1)).toBe(0);
+  });
+});
+
+describe("oldestWords", () => {
+  const ref = (n: number) => `FERN-${n}`;
+  it("labels the task, gives its reference and ends with a full stop", () => {
+    expect(oldestWords({ title: "Move the site to the new host", number: 5 }, ref)).toBe("Oldest: FERN-5, Move the site to the new host.");
+  });
+  it("leaves out the reference when the task has no number, and doubles no full stop", () => {
+    expect(oldestWords({ title: "Move the site.", number: null }, ref)).toBe("Oldest: Move the site.");
   });
 });
 

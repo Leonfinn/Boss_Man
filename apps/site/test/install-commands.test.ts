@@ -1,7 +1,9 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { expandIncludes } from "../scripts/build.mjs";
 
 // BOS-2272: every command the website's install guide tells a new user to run must also be a command in the repo's
 // install docs on the same commit. A command changed in docs/ but not on the site fails here, naming the guide line,
@@ -11,8 +13,19 @@ import { describe, expect, it } from "vitest";
 //  - a value the text already knows, written as a placeholder (`<owner>/<repo>` on 26 Nov). A placeholder is allowed
 //    only if it is on PLACEHOLDERS below: a value only the reader can know.
 //  - "repeat with ..." prose just after a command. Say it as a command block instead, or the reader's copy is wrong.
+//
+// BOS-3067: the install guide is a chooser plus one page per host, built from shared blocks (`{{> install/name}}` pulls
+// in src/guides/_shared/install/name.md). Every check below runs on the page as it is built, with its blocks put in,
+// and the shared blocks are also checked on their own. A host page may not name another host's steps, and a shared
+// block may not name a host or branch on one.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-const guide = "apps/site/src/guides/install-boss-man.md";
+const guidesRel = "apps/site/src/guides";
+const guidesDir = path.join(root, guidesRel);
+// The paths the install guide is built as: the chooser (it holds Build from source) and one page per host.
+const builtPaths = ["install-boss-man.md", "install-on-truenas.md", "install-on-proxmox.md", "install-on-linux.md"];
+const builtText = (file: string) => expandIncludes(readFileSync(path.join(guidesDir, file), "utf8"), guidesDir, file).text;
+const sharedDir = path.join(guidesDir, "_shared", "install");
+const sharedFiles = readdirSync(sharedDir).filter((f) => f.endsWith(".md")).sort();
 const docFiles = ["docs/35-install-from-images.md", "docs/00-first-time-install.md"];
 
 // The site names the real repository; the docs may name it too or use a placeholder. Both sides compare as REPO_URL.
@@ -100,25 +113,31 @@ export function repeatProse(text: string): { line: number; text: string }[] {
   return out;
 }
 
-const files = [{ file: guide, guide: true }, ...docFiles.map((file) => ({ file, guide: false }))];
+// Every text the rules below run on: each built path (blocks put in) and each shared block on its own.
+const files = [
+  ...builtPaths.map((p) => ({ file: `${guidesRel}/${p} (built)`, text: builtText(p) })),
+  ...sharedFiles.map((f) => ({ file: `${guidesRel}/_shared/install/${f}`, text: readFileSync(path.join(sharedDir, f), "utf8") })),
+  ...docFiles.map((f) => ({ file: f, text: readFileSync(path.join(root, f), "utf8") })),
+];
 
 describe("install guide commands match the repo docs", () => {
-  const cmds = guideCommands(readFileSync(path.join(root, guide), "utf8"));
   const docs = docFiles.map((f) => ({ f, lines: docLines(readFileSync(path.join(root, f), "utf8")) }));
 
-  it("finds the guide's commands", () => {
-    expect(cmds.length).toBeGreaterThan(10);
+  it("finds the commands on every built path", () => {
+    for (const p of builtPaths) expect(guideCommands(builtText(p)).length, p).toBeGreaterThan(5);
   });
 
-  it("every command is in docs/35 or docs/00", () => {
-    const missing = cmds
-      .filter((c) => !docs.some((d) => d.lines.has(c.cmd)))
-      .map((c) => {
-        // Point at the doc line that starts the same way, the one the site should now match.
-        const head = c.cmd.split(" ").slice(0, 3).join(" ");
-        const near = docs.flatMap((d) => [...d.lines].filter(([l]) => l.startsWith(head)).map(([l, n]) => `${d.f}:${n} says "${l}"`));
-        return `${guide}:${c.line}: "${c.cmd}" is not a command in ${docFiles.join(" or ")}. ${near.join("; ") || "No similar doc line."}`;
-      });
+  it("every command on every built path is in docs/35 or docs/00", () => {
+    const missing = builtPaths.flatMap((p) =>
+      guideCommands(builtText(p))
+        .filter((c) => !docs.some((d) => d.lines.has(c.cmd)))
+        .map((c) => {
+          // Point at the doc line that starts the same way, the one the site should now match.
+          const head = c.cmd.split(" ").slice(0, 3).join(" ");
+          const near = docs.flatMap((d) => [...d.lines].filter(([l]) => l.startsWith(head)).map(([l, n]) => `${d.f}:${n} says "${l}"`));
+          return `${guidesRel}/${p} (built, line ${c.line}): "${c.cmd}" is not a command in ${docFiles.join(" or ")}. ${near.join("; ") || "No similar doc line."}`;
+        }),
+    );
     expect(missing, missing.join("\n")).toEqual([]);
   });
 
@@ -129,9 +148,7 @@ describe("install guide commands match the repo docs", () => {
 });
 
 describe("no known value is left as a placeholder, and no command is changed by hand", () => {
-  for (const { file } of files) {
-    const text = readFileSync(path.join(root, file), "utf8");
-
+  for (const { file, text } of files) {
     it(`${file}: every placeholder in a command is one the reader fills in`, () => {
       const bad = commandLines(text)
         .map(({ line, cmd }) => ({ line, names: badPlaceholders(cmd) }))
@@ -155,7 +172,7 @@ describe("no known value is left as a placeholder, and no command is changed by 
     const sigDoc = "```\ncosign verify-blob --bundle images.env.sigstore.json --certificate-identity https://github.com/Leonfinn/Boss_Man/.github/workflows/release.yml@refs/heads/main images.env\n```\n";
     expect(commandLines(sigDoc).flatMap(({ cmd }) => badPlaceholders(cmd))).toEqual([]);
     // Before BOS-2734 the guide's signature check read `<owner>/<repo>`, so the rule failed on it.
-    const before = readFileSync(path.join(root, guide), "utf8").replaceAll("Leonfinn/Boss_Man", "<owner>/<repo>");
+    const before = builtText("install-on-linux.md").replaceAll("Leonfinn/Boss_Man", "<owner>/<repo>");
     expect(badPlaceholders(before).length).toBeGreaterThan(0);
   });
 
@@ -164,5 +181,93 @@ describe("no known value is left as a placeholder, and no command is changed by 
     expect(repeatProse(fails).map((r) => r.line)).toEqual([5]);
     const passes = "```sh Run on the host\ncurl -sS http://x/api/health\n```\n\nA good answer is a short line of JSON.\n";
     expect(repeatProse(passes)).toEqual([]);
+  });
+});
+
+// BOS-3067: one machine, one path. What each host page may not mention, and what a shared block may not say.
+export const FORBIDDEN_ON_HOST_PAGE: Record<string, RegExp[]> = {
+  "install-on-truenas.md": [/Proxmox/, /apt-get/, /\bssh /, /~\/boss-man/],
+  "install-on-proxmox.md": [/TrueNAS/, /\/mnt\b/, /System → Shell/],
+  "install-on-linux.md": [/TrueNAS/, /Proxmox/, /\/mnt\b/],
+};
+export const FORBIDDEN_IN_SHARED_BLOCK: RegExp[] = [
+  /TrueNAS/,
+  /Proxmox/,
+  /\bNAS\b/,
+  /Docker Desktop/,
+  /if you(?:'|’)re on/i,
+  /if you are on/i,
+  /\bon TrueNAS\b/i,
+  /\bon Proxmox\b/i,
+  /skip this step on/i,
+];
+const hits = (text: string, rules: RegExp[]) => rules.filter((r) => r.test(text)).map(String);
+
+describe("each host page shows only its own machine's steps", () => {
+  for (const [page, rules] of Object.entries(FORBIDDEN_ON_HOST_PAGE)) {
+    it(`${page} names nothing from another host`, () => {
+      expect(hits(builtText(page), rules), `${page} (built) names another host's steps`).toEqual([]);
+    });
+  }
+
+  it("a host page that names another host fails (failure case)", () => {
+    const truenasWithProxmox = builtText("install-on-truenas.md") + "\nOn Proxmox, use a VM.\n";
+    expect(hits(truenasWithProxmox, FORBIDDEN_ON_HOST_PAGE["install-on-truenas.md"])).toEqual(["/Proxmox/"]);
+    const linuxWithMnt = builtText("install-on-linux.md") + "\ncd /mnt && ls\n";
+    expect(hits(linuxWithMnt, FORBIDDEN_ON_HOST_PAGE["install-on-linux.md"])).toEqual(["/\\/mnt\\b/"]);
+  });
+
+  it("the chooser links to all three host pages", () => {
+    const chooser = builtText("install-boss-man.md");
+    for (const p of ["install-on-truenas", "install-on-proxmox", "install-on-linux"]) expect(chooser).toContain(`](/guides/${p})`);
+  });
+});
+
+describe("shared blocks read the same on every page", () => {
+  it("there are shared blocks to check", () => {
+    expect(sharedFiles.length).toBeGreaterThan(10);
+  });
+
+  for (const f of sharedFiles) {
+    it(`_shared/install/${f} names no host and has no "if you're on" branch`, () => {
+      expect(hits(readFileSync(path.join(sharedDir, f), "utf8"), FORBIDDEN_IN_SHARED_BLOCK)).toEqual([]);
+    });
+  }
+
+  it("a block that names a host or branches on one fails (failure case)", () => {
+    expect(hits("If you're on TrueNAS, skip this step on Proxmox.", FORBIDDEN_IN_SHARED_BLOCK).length).toBeGreaterThan(3);
+    expect(hits("Run the command in the boss-man folder.", FORBIDDEN_IN_SHARED_BLOCK)).toEqual([]);
+  });
+
+  it("every block is used by at least one page", () => {
+    const used = new Set(builtPaths.flatMap((p) => [...readFileSync(path.join(guidesDir, p), "utf8").matchAll(/\{\{>\s*install\/([a-z0-9-]+)\s*\}\}/g)].map((m) => `${m[1]}.md`)));
+    expect(sharedFiles.filter((f) => !used.has(f))).toEqual([]);
+  });
+});
+
+describe("the include line", () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "site-include-"));
+  mkdirSync(path.join(tmp, "_shared", "x"), { recursive: true });
+  writeFileSync(path.join(tmp, "_shared", "x", "one.md"), "Block one.\n");
+  writeFileSync(path.join(tmp, "_shared", "x", "nest.md"), "{{> x/one}}\n");
+
+  it("puts the block's text in, and names the file it used", () => {
+    const { text, used } = expandIncludes("Before\n\n{{> x/one}}\n\nAfter\n", tmp, "t.md");
+    expect(text).toBe("Before\n\nBlock one.\n\nAfter\n");
+    expect(used).toEqual([path.join(tmp, "_shared", "x", "one.md")]);
+  });
+
+  it("an unknown include is a build error that names the page and the block", () => {
+    expect(() => expandIncludes("{{> x/missing}}", tmp, "t.md")).toThrow(/t\.md: unknown include \{\{> x\/missing\}\}/);
+  });
+
+  it("a block may not include another block, and a path may not climb out of _shared", () => {
+    expect(() => expandIncludes("{{> x/nest}}", tmp, "t.md")).toThrow(/may not nest/);
+    expect(() => expandIncludes("{{> ../secret}}", tmp, "t.md")).toThrow(/bad include/);
+  });
+
+  it("leaves {{name}} values and Docker format strings alone", () => {
+    expect(expandIncludes("{{install-test}} {{.Names}}", tmp, "t.md").text).toBe("{{install-test}} {{.Names}}");
+    rmSync(tmp, { recursive: true, force: true });
   });
 });

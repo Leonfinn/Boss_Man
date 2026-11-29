@@ -1,0 +1,77 @@
+---
+title: Install Boss Man on a Linux machine
+description: Take a 64-bit Linux machine to the Boss Man web page, from ready-made images: Docker, two files, the keys, start, and your owner account.
+group: Start here
+order: 2
+lead: This page takes you from a 64-bit Linux machine to the Boss Man web page in your browser, from ready-made images. Nothing is built on your machine.
+---
+
+{{install-test}} A person has also installed it this way on plain x86 Linux (27 November 2026). On arm64 only the automatic test has run it so far: a person's install there is not yet confirmed. Choosing another machine? Go back to [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on).
+
+## Install from ready-made images
+
+{{> install/what-you-need}}
+- a 64-bit Linux machine (x86-64 or arm64) with at least 4 GB of memory, kernel 5.19 or newer. Size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
+
+### 1. Open a terminal on the machine
+
+A terminal is a window where you paste a command and press Enter. To paste, right-click or press Ctrl+Shift+V.
+
+- **A machine with a screen.** Open its Terminal app.
+- **From your laptop.** Open Terminal (macOS) or PowerShell (Windows), and connect with the user name and address you gave the machine:
+
+```sh Run on your laptop
+ssh <your user name>@<host-ip>
+```
+
+For example, `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then type its password.
+
+Check the kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer gives the full agent fence.
+
+### 2. Install Docker
+
+{{> install/install-docker}}
+
+### 3. Make the folder
+
+{{> install/home-folder}}
+
+### 4. Get the files
+
+{{> install/get-the-files}}
+
+### 5. Pick a registry (you can skip this)
+
+{{> install/pick-a-registry}}
+
+### 6. Make the keys
+
+{{> install/make-the-keys}}
+
+### 7. Let other computers reach it
+
+{{> install/let-others-reach-it}}
+
+Skip this step only if you will open Boss Man in a browser on this same machine.
+
+### 8. Start Boss Man
+
+{{> install/start}}
+
+### 9. Make the owner account
+
+{{> install/find-the-address}}
+
+On the machine itself you can also open `http://localhost:3100`.
+
+{{> install/owner-account}}
+
+{{> install/after-the-install}}
+
+### If something goes wrong
+
+{{> install/if-something-goes-wrong}}
+{{> install/docker-install-problems}}
+{{> install/page-does-not-open}}
+
+{{> install/no-port-forward}}

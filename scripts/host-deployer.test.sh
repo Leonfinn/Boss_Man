@@ -905,7 +905,8 @@ order "$DL" "pg_dump" "ensure backup service" "build green commit=$b1" "migrate 
 hasnt "$DL" "build blue" # only the idle colour is built
 # BOS-2924: the build cache is pruned once, after the build finished and before the migration.
 order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h" "migrate tag=green"
-[[ $(grep -c "builder prune" "$DL") == 1 ]] || fail "expected one build cache prune in a swap"
+[[ $(grep -c "builder prune --force --filter" "$DL") == 1 ]] || fail "expected one build cache prune in a swap"
+[[ $(grep -c "builder prune --force --keep-storage 20GB" "$DL") == 1 ]] || fail "expected one build cache size trim in a swap (BOS-3054)"
 # BOS-2925: old untagged images are pruned once, after the hand-over to the new colour, and never with --all.
 order "$DL" "signal USR2 green" "image image prune --force --filter until=72h"
 [[ $(grep -c "image prune" "$DL") == 1 ]] || fail "expected one image prune in a swap"

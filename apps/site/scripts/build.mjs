@@ -226,16 +226,38 @@ ${footer(vars)}
 `;
 }
 
+/**
+ * Puts shared blocks into a guide: a line `{{> install/get-the-files}}` becomes the text of
+ * `<guidesDir>/_shared/install/get-the-files.md`. Files under `_shared` are not pages. An unknown include is a build
+ * error, and a block may not include another block. Returns the text and the files it used.
+ */
+export function expandIncludes(text, guidesDir, name) {
+  const used = [];
+  const out = text.replace(/\{\{>\s*([^}]*?)\s*\}\}/g, (_, ref) => {
+    if (!/^[a-z0-9-]+(\/[a-z0-9-]+)*$/.test(ref)) throw new Error(`${name}: bad include {{> ${ref}}}`);
+    const file = path.join(guidesDir, "_shared", `${ref}.md`);
+    if (!existsSync(file)) throw new Error(`${name}: unknown include {{> ${ref}}}: no file _shared/${ref}.md`);
+    const block = readFileSync(file, "utf8").replace(/\s+$/, "");
+    if (/\{\{>/.test(block)) throw new Error(`${name}: _shared/${ref}.md includes another block; blocks may not nest`);
+    used.push(file);
+    return block;
+  });
+  return { text: out, used };
+}
+
 /** Reads src/guides/*.md into { slug, meta, source } sorted by `order`. */
 export function readGuides(guidesDir) {
   if (!existsSync(guidesDir)) return [];
   const guides = [];
   for (const file of readdirSync(guidesDir).filter((f) => f.endsWith(".md")).sort()) {
-    const { meta, body } = parsePage(readFileSync(path.join(guidesDir, file), "utf8"), file, ["title", "description"]);
+    const parsed = parsePage(readFileSync(path.join(guidesDir, file), "utf8"), file, ["title", "description"]);
+    const { meta } = parsed;
+    const included = expandIncludes(parsed.body, guidesDir, file);
+    const body = included.text;
     for (const key of ["group", "order", "lead"]) if (!meta[key]) throw new Error(`${file}: front matter needs "${key}"`);
     if (!GROUPS.includes(meta.group)) throw new Error(`${file}: group "${meta.group}" is not one of ${GROUPS.join(", ")}`);
     if (!/^\d+$/.test(meta.order)) throw new Error(`${file}: order must be a number`);
-    guides.push({ file, slug: file.replace(/\.md$/, ""), meta, source: body, order: +meta.order });
+    guides.push({ file, slug: file.replace(/\.md$/, ""), meta, source: body, order: +meta.order, includes: included.used });
   }
   return guides.sort((a, b) => a.order - b.order);
 }
@@ -548,8 +570,8 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     const indexMeta = { title: "Guides: Boss Man", description: "Guides for installing and running Boss Man: install it, set up your first company, and use the board, Decisions, reviews, notifications and add-ons.", path: "/guides/", nav: "guides", body: "guide-page" };
     write(indexMeta, guidesIndex(guides, { vars }), "guides/index.html", guides.map((g) => path.join(srcDir, "guides", g.file)));
     for (const g of guides) {
-      const meta = { title: `${g.meta.title}: Boss Man guides`, description: g.meta.description ?? g.meta.lead, path: g.meta.path, nav: g.meta.path === "/faq" ? "faq" : g.meta.path === "/guides/install-boss-man" ? "install" : "guides", body: "guide-page" };
-      write(meta, guidePage(g, guides, { vars }), `${g.meta.path.slice(1)}.html`, [path.join(srcDir, "guides", g.file)]);
+      const meta = { title: `${g.meta.title}: Boss Man guides`, description: g.meta.description ?? g.meta.lead, path: g.meta.path, nav: g.meta.path === "/faq" ? "faq" : /^\/guides\/install-(boss-man|on-[a-z]+)$/.test(g.meta.path) ? "install" : "guides", body: "guide-page" };
+      write(meta, guidePage(g, guides, { vars }), `${g.meta.path.slice(1)}.html`, [path.join(srcDir, "guides", g.file), ...g.includes]);
     }
   }
 
