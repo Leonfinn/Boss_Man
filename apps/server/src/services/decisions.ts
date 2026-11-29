@@ -1290,10 +1290,12 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
 }
 
 /**
- * The owner's answer to a card that was holding a ticket up, written on that ticket's conversation (BOS-951).
+ * The answer to a card that was holding a ticket up, written on that ticket's conversation (BOS-951).
  * The wake that follows is short, so this is where the assignee reads the whole answer and note. Attributed to
- * the owner on the ticket, as it is their words. Returns the tickets it wrote to; it never throws into the
- * answer path, as the answer is already saved by then.
+ * the owner on the ticket when it is their words (or the CEO settling for them), and to the system when the
+ * permission judge settled it at act (BOS-3010): the owner never saw that card, so the conversation must not
+ * read "The owner answered". Returns the tickets it wrote to; it never throws into the answer path, as the
+ * answer is already saved by then.
  */
 async function postAnswerOnTickets(
   db: Db,
@@ -1303,6 +1305,7 @@ async function postAnswerOnTickets(
   note: string | undefined,
   log: (message: string) => void,
   now: () => Date,
+  author: "owner" | "system" = "owner",
 ) {
   if (!ticketIds.length) return [];
   const answer = (d.answer ?? "").trim();
@@ -1314,11 +1317,11 @@ async function postAnswerOnTickets(
   const wrote: string[] = [];
   for (const ticketId of [...new Set(ticketIds)]) {
     try {
-      await db.insert(ticketMessages).values({ companyId: d.companyId, ticketId, author: "owner", agentId: null, runId: null, delivery: null, text });
-      await record(db, { companyId: d.companyId, ticketId, kind: "message", summary: `The owner's answer was posted here: ${answer}` });
+      await db.insert(ticketMessages).values({ companyId: d.companyId, ticketId, author, agentId: null, runId: null, delivery: null, text });
+      await record(db, { companyId: d.companyId, ticketId, kind: "message", summary: `${author === "owner" ? "The owner's" : `${who}'s`} answer was posted here: ${answer}` });
       wrote.push(ticketId);
     } catch (err) {
-      log(`answering decision was saved, but the owner's answer couldn't be posted on ticket ${ticketId}: ${(err as Error).message}`);
+      log(`answering decision was saved, but the answer couldn't be posted on ticket ${ticketId}: ${(err as Error).message}`);
     }
   }
   return wrote;
@@ -3582,13 +3585,16 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
       // The server's own guard (BOS-149): a CEO answer may never settle an owner-only card, whatever the tool text says.
-      // The permission judge (BOS-339) is not the CEO and never reaches this path with an owner-tier card (the caller
-      // checks tier "ceo"), so its own refusal rules are enforced where it is wired, not here.
-      // The judge settles in the background (the model's answer lands up to 5 s after the card was inserted), and a
-      // dropped CEO wake in that window moves the card to the owner. Re-read here, so the judge can never settle a
-      // card that has left the CEO's tier or ladder (BOS-339 review).
-      if (extra.settledByJudge && (d.tier !== "ceo" || (d.context as { ladder?: { rung?: string } }).ladder?.rung !== undefined && (d.context as { ladder?: { rung?: string } }).ladder?.rung !== "ceo")) {
-        throw new AnswerError("The permission judge only settles a card on the CEO's tier and ladder rung.");
+      // The permission judge (BOS-339) is not the CEO, so it is checked here too, on the card as it is now when the
+      // answer lands (BOS-3010). It settles in the background (the model's answer lands up to 5 s after the card was
+      // inserted), and a dropped CEO wake in that window moves the card to the owner or up the ladder. Re-read the row
+      // here, so a judge answer can only close a plain permission card that is still on the CEO's tier and ladder rung,
+      // and only with an Allow: never a deny, a question, a sign-off, or an owner-tier card.
+      if (extra.settledByJudge) {
+        const judgeLadder = (d.context as { ladder?: { rung?: string } }).ladder?.rung;
+        if (d.tier !== "ceo" || (judgeLadder !== undefined && judgeLadder !== "ceo") || (d.context as { type?: string }).type !== "permission" || answer !== ALLOW) {
+          throw new AnswerError("The permission judge only settles an Allow on a permission card on the CEO's tier and ladder rung.");
+        }
       }
       if (extra.settledBy) {
         // The Scrum Master settles its own alerts through `settledBy` too, so the "not yours yet" rung
@@ -3726,12 +3732,14 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // The card is settled, so its notification is read now rather than on the next feed poll (BOS-413).
       await markDecisionNotificationRead(db, id, now());
 
-      // The owner's answer goes on the conversation of every ticket the card was about (BOS-951): the wake
-      // that follows is short, so this is where the assignee reads the whole answer and note, whether the
-      // card was a plain question or a system one (a host check, a sign-off, a review loop).
+      // The answer goes on the conversation of every ticket the card was about (BOS-951): the wake that
+      // follows is short, so this is where the assignee reads the whole answer and note, whether the card was
+      // a plain question or a system one (a host check, a sign-off, a review loop). A card the permission judge
+      // settled at act (BOS-3010) never reached the owner, so it is posted as the judge, never as the owner.
       if (!extra.settledBy) {
+        const judge = !!extra.settledByJudge;
         try {
-          await postAnswerOnTickets(db, { companyId: d.companyId, question: d.question, answer }, await decisionTicketIds(db, d), extra.by === "ceo" ? "The CEO" : "The owner", extra.note, log, now);
+          await postAnswerOnTickets(db, { companyId: d.companyId, question: d.question, answer }, await decisionTicketIds(db, d), judge ? "The permission judge" : extra.by === "ceo" ? "The CEO" : "The owner", extra.note, log, now, judge ? "system" : "owner");
         } catch (err) {
           log(`answering decision ${id} was saved, but posting it on its tickets failed: ${(err as Error).message}`);
         }
