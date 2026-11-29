@@ -614,14 +614,18 @@ if [[ $(id -u) == 0 ]]; then
   # the tick outlast its limit. Replace root's copy of the reporter with one that detaches a long sleep, then run a
   # tick: the next tick's flock -n must succeed, and this one must finish within its limit.
   cp "$RO/src/scripts/host-report.sh" "$T/fd-report.keep"
-  printf '#!/usr/bin/env bash\nsetsid sleep 600 &\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": []}\\n"\n' >"$RO/src/scripts/host-report.sh"
+  # A unique marker (this test run's PID) as a fractional part, so the cleanup kills only this test's child and never
+  # an unrelated `sleep 600` on a shared machine (Freddy's round-4 note). `600.<pid>` is a valid sleep (~600 s) and
+  # leaves a unique, digits-only command line for pkill to match.
+  detach_marker="$$"
+  printf '#!/usr/bin/env bash\nsetsid sleep 600.%s &\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": []}\\n"\n' "$detach_marker" >"$RO/src/scripts/host-report.sh"
   chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   t0="$(date +%s)"
   "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true # a tick takes the lock first
   took=$(($(date +%s) - t0))
   flock -n "$RO/deployer/lock" true || fail "a leftover reporter child kept the deploy lock (BOS-2890, Jane's blocking 1)"
   ((took < 120)) || fail "a leftover reporter child stretched the tick past its limit ($took s) (BOS-2890)"
-  pkill -f 'sleep 600' 2>/dev/null || true
+  pkill -f "sleep 600\.$detach_marker" 2>/dev/null || true
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane's blocking 2: a checkout owned by root, and one owned by a docker-group user, publish nothing and say why.
   rm -f "$RO/deployer/outbox/host.json"

@@ -110,7 +110,10 @@ mv "$I/deployer/outbox.keep" "$I/deployer/outbox"
 # 5. A rebuild never leaves a half-written file: it writes beside and renames, so whoever reads host.json always
 # sees a whole report (the server parses it on every sync).
 old1="$(cat "$I/deployer/outbox/host.json")"
-sleep 1.1 # writtenAt is to the second: the next runs must differ in it for the comparison to mean anything
+# writtenAt is to the second, so wait for the wall clock's second to change (a poll, not a fixed sleep: a fixed one
+# flakes when the machine is slow and the second has not ticked). Ten seconds is far past a second, so it can't spin.
+sec0="$(date +%s)"; waited=0
+while [[ $(date +%s) == "$sec0" ]]; do sleep 0.05; waited=$((waited + 1)); ((waited < 200)) || fail "the wall clock did not move on in 10 s"; done
 (cd "$I/src" && bash scripts/host-report.sh) || fail "the second run failed"
 [[ $(cat "$I/deployer/outbox/host.json") != "$old1" ]] || fail "the report was not replaced"
 [[ -z $(find "$I/deployer/outbox" -name 'host.json.tmp*') ]] || fail "a temp file was left beside host.json"
