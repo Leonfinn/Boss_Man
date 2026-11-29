@@ -34,7 +34,7 @@ if NETGUARD_ALLOW='' sh netguard.sh --print 2>/dev/null; then fail "NETGUARD_ALL
 # "host(192.168.65.7)" in the ExtServers comment. They must stay open on port 53; host.docker.internal (192.168.65.254)
 # is not a resolver and stays blocked, on every port.
 printf 'search example.test\nnameserver 127.0.0.11\n# ExtServers: [host(192.168.65.7) 192.168.65.8]\n' >"$tmp/resolv-dd"
-dd="$(NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_RESOLV="$tmp/resolv-dd" sh netguard.sh --print 2>/dev/null)"
+dd="$(NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_RESOLV="$tmp/resolv-dd" sh netguard.sh --print 2>"$tmp/dd.err")" || { cat "$tmp/dd.err"; fail "--print failed with the Docker Desktop resolv.conf"; }
 for ip in 192.168.65.7 192.168.65.8; do
   for p in udp tcp; do grep -qF "ip daddr $ip $p dport 53 accept" <<<"$dd" || fail "Docker Desktop resolver $ip $p/53 should stay open"; done
 done
