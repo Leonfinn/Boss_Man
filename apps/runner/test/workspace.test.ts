@@ -347,7 +347,7 @@ describe("git workspaces (R38)", () => {
     expect((await ws.diff(spec)).staleBase).toBeUndefined();
   });
 
-  it("lists only the branch's own files when it was moved onto a newer main after it started (BOS-2984)", async () => {
+  it("lists only the branch's own file when it was moved onto a newer main, and again after main is merged into it (BOS-2984)", async () => {
     // BOS-2956 on 29 Nov: the copy was made on an old main, the agent reset it onto the current main, committed one test
     // file, and main moved again. Measured from the recorded start, main's files in between counted as the branch's.
     const r = remote();
@@ -369,6 +369,14 @@ describe("git workspaces (R38)", () => {
     expect(d.staleBase).toBeUndefined();
     // The recorded start is still the old main, which is what a diff with no base branch measures from.
     expect((await ws.diff(spec)).files.map((f) => f.path).sort()).toEqual(["main-before.txt", "ticket.test.ts"]);
+
+    // Then main is merged into the branch (the shape of Boss Man's pre-review CI merge, 4ff1ceeb): still only its own file.
+    mainFile("main-later.txt");
+    git(w.path, "fetch", "-q", "origin");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-edit", "origin/main");
+    const merged = await ws.diff(spec, undefined, "main");
+    expect(merged.files.map((f) => f.path)).toEqual(["ticket.test.ts"]);
+    expect(merged.staleBase).toBeUndefined();
   });
 
   it("reports the tree of the head it read, even when a commit lands mid-diff", async () => {
