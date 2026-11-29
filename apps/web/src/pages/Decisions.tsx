@@ -220,8 +220,29 @@ export function inProjectFilter(d: Pick<Decision, "projects">, pf: string | null
   return pf === COMPANY_WIDE ? ps.length === 0 : ps.some((p) => p.id === pf);
 }
 
+/**
+ * BOS-3070: the open cards a filter is keeping off the page, named in plain sight. The project chip is remembered in
+ * the browser (BOS-1744) and the kind link lives in the address (BOS-2434), so a choice made days ago can still be
+ * on; the server's queue (and the CEO's "Owner sees it" record, built from it) can't see either. Without this line a
+ * remembered "Company-wide" chip hid a ticket's owner card while the page looked complete.
+ */
+export function FilterHiddenLine({ count, filterName, onShowAll }: { count: number; filterName: string; onShowAll: () => void }) {
+  if (count <= 0) return null;
+  return (
+    <p role="status" data-testid="filter-hidden" className="strip amber stack-narrow" style={{ margin: "12px 0" }}>
+      <span className="strip-title">
+        <strong>{count} more card{count === 1 ? "" : "s"} not shown:</strong> the {filterName} filter is on.
+      </span>
+      <button type="button" onClick={onShowAll}>Show all</button>
+    </p>
+  );
+}
+
+// (BOS-3070) The chip lasts for this tab only (sessionStorage), no longer across visits (localStorage): a "Company-wide"
+// chosen days ago kept a ticket's owner card off the page while the owner and the CEO both believed the list was whole.
+// A reload keeps it; opening the app afresh shows every card. A value an older build left in localStorage is ignored.
 function readProjectFilter(): string | null {
-  try { return localStorage.getItem(PROJECT_FILTER_KEY) || null; } catch { return null; }
+  try { return sessionStorage.getItem(PROJECT_FILTER_KEY) || null; } catch { return null; }
 }
 
 function ProjectLabel({ d }: { d: Pick<Decision, "projects"> }) {
@@ -595,7 +616,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const [savedProject, setSavedProject] = useState<string | null>(readProjectFilter);
   const pickProject = (v: string | null) => {
     setSavedProject(v);
-    try { if (v) localStorage.setItem(PROJECT_FILTER_KEY, v); else localStorage.removeItem(PROJECT_FILTER_KEY); } catch { /* private browsing: the choice just isn't kept */ }
+    try {
+      if (v) sessionStorage.setItem(PROJECT_FILTER_KEY, v); else sessionStorage.removeItem(PROJECT_FILTER_KEY);
+      localStorage.removeItem(PROJECT_FILTER_KEY); // an older build's remembered chip (BOS-3070)
+    } catch { /* private browsing: the choice just isn't kept */ }
   };
   // A link straight to one card (#/decisions/<id>, BOS-1078: the Merge queue names the card holding a merge):
   // that card is scrolled to and marked once it is on the page.
@@ -746,6 +770,17 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const kindChoice = queueView.kind && summary.kinds.some((k) => k.key === queueView.kind) ? queueView.kind : null;
   const byKind = kindChoice ? openCards.filter((d) => kindKeyOf(d) === kindChoice) : openCards;
   const queueCards = queueView.oldestFirst ? [...byKind].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()) : byKind;
+  // (BOS-3070) Every card of this company the project chip or the kind link keeps off the page, counted from the same
+  // queue the server sends, so the page always accounts for each card the CEO's record says the owner sees.
+  const hiddenByFilter = decisions.filter((d) => !filter || d.companyId === filter).length - shown.length + (openCards.length - byKind.length);
+  const filterName = [
+    projectFilter === COMPANY_WIDE ? '"Company-wide"' : projectFilter ? `"${projectOptions.find(([id]) => id === projectFilter)?.[1] ?? "project"}"` : null,
+    kindChoice ? `"${(KIND[kindChoice]?.label ?? kindChoice.replace(/_/g, " ")).toLowerCase()}"` : null,
+  ].filter(Boolean).join(" and ");
+  const showAllCards = () => {
+    pickProject(null);
+    if (kindChoice) window.location.hash = queueViewHref({ kind: null, oldestFirst: queueView.oldestFirst });
+  };
   // (BOS-1691) A card folded away while its author re-checks it leaves a line in the main list, never a silent gap.
   const recheckCards = shown.filter((d) => !!d.waiting && !!d.rechecking?.hidden);
   const waitingCards = shown.filter((d) => !!d.waiting && !d.rechecking?.hidden);
@@ -920,6 +955,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         )}
       </header>
       <StartBlockBar block={startBlock} />
+      {loaded && <FilterHiddenLine count={hiddenByFilter} filterName={filterName} onShowAll={showAllCards} />}
       {typeof banner === "function" ? (queueCards.length > 0 ? null : banner(false)) : banner}
       {withTeam.length > 0 && (
         // Alerts the Scrum Master or CEO still hold: listed so nothing is hidden, but not the owner's to answer yet.
@@ -944,7 +980,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       {!loaded && (loadError
         ? <p className="banner" role="alert">Couldn't load your decisions. It will try again shortly.</p>
         : <Loader label="Loading decisions" />)}
-      {loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 ? (
+      {/* (BOS-3070) Cards hidden by a filter are still open: never say "Nothing needs you" over them. */}
+      {loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 ? (
         startBlock && startBlock.items.length > 0 ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
