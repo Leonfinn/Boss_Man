@@ -3,7 +3,9 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Company } from "../src/api";
 import { Ticket } from "../src/pages/Ticket";
-import { waitLine } from "../src/ticket-wait-line";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { waitLine, watchingWords } from "../src/ticket-wait-line";
 import { stubFetchByUrl } from "./stub-fetch";
 
 // BOS-3077: the ticket page says at the top what the ticket waits for, as the Board card does.
@@ -54,6 +56,19 @@ describe("ticket page wait line (BOS-3077)", () => {
     show({});
     await screen.findByText("Fix typo");
     expect(screen.queryByTestId("ticket-wait-line")).toBeNull();
+  });
+});
+
+describe("page and Board card use the same words (BOS-3077)", () => {
+  it("the ticket page's watching line contains exactly the words the Board card builds from the same facts", () => {
+    const facts = { watchingFor: "No spam reaches the inbox", watchUntil: "2026-12-01T09:00:00Z" };
+    const page = waitLine({ systemState: "blocked", mergeCommit: "a", ...facts }, false)!;
+    expect(page.text).toContain(watchingWords({ ...facts, watchEndsAt: facts.watchUntil }));
+    const noDate = waitLine({ systemState: "blocked", mergeCommit: "a", watchingFor: "x", mergedAt: "2026-11-20T00:00:00Z" }, false)!;
+    expect(noDate.text).toMatch(/\(14-day default\)/);
+  });
+  it("the Board card builds its words with the same function, so they cannot drift", () => {
+    expect(readFileSync(resolve(process.cwd(), "src/pages/Board.tsx"), "utf8")).toContain("`${watchingWords(t)}.");
   });
 });
 
