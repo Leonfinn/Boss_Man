@@ -7,6 +7,7 @@ import { ImagePreviews, useImageAttach, withAttachments } from "../components/Im
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
 import { art } from "../brand";
+import { watchingWords } from "../ticket-wait-line";
 import { RiskHelp, useRiskTiers, type RiskTiers } from "../components/RiskHelp";
 import { State } from "../components/State";
 import { Loader } from "../components/Loader";
@@ -850,7 +851,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
                 Merged and live. Waiting for your answer on a card. <a href={`#/decisions/${t.ownerQuestionId}`}>Open the card</a>
               </>
             ) : (
-              `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${t.watchEndsAt ? ` · until ${new Date(t.watchEndsAt).toLocaleDateString()}${t.watchUntil ? "" : " (14-day default)"}` : ""}.${watchNoDateDays(t) !== null ? " Past 14 days with no date. The watchdog and then the CEO are told, not you." : ""}`
+              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past 14 days with no date. The watchdog and then the CEO are told, not you." : ""}`
             )}
           </span>
         </span>

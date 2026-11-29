@@ -1,0 +1,101 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, describe, expect, it } from "vitest";
+import { TicketWaitLine } from "../src/components/TicketWaitLine";
+import { waitLine, type WaitLineTicket } from "../src/ticket-wait-line";
+
+// BOS-3077: the ticket page says at the top what the ticket waits for. This lays the real line out with the real
+// styles.css under the page heading, in a headless browser at the owner's two devices and a 390 phone, and checks the
+// line is on the first screen (its bottom is above the viewport's bottom), is not cut off, and the page doesn't grow
+// sideways. Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
+
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+
+type Page = {
+  setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
+  evaluate: <T>(fn: () => T) => Promise<T>;
+  screenshot: (opts: { path: string }) => Promise<unknown>;
+  close: () => Promise<void>;
+};
+type Browser = {
+  newPage: (opts?: { viewport?: { width: number; height: number }; deviceScaleFactor?: number; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>;
+  close: () => Promise<void>;
+};
+
+async function launch(): Promise<Browser | null> {
+  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+  try {
+    chromium = createRequire(import.meta.url)("playwright").chromium;
+  } catch {
+    return null;
+  }
+  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
+    try {
+      return await chromium.launch(executablePath ? { executablePath } : {});
+    } catch {
+      // try the next one
+    }
+  }
+  return null;
+}
+
+const browser = await launch();
+afterAll(async () => {
+  await browser?.close();
+});
+const scratch = process.env.BOSSMAN_SCRATCH;
+
+const merged: WaitLineTicket = { systemState: "blocked", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: "2026-12-01T09:00:00Z" };
+const blockedUntil: WaitLineTicket = { systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "the vendor ships the fix on 12/2, then the agent retries the import" };
+const checking: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" };
+const states = { watching: merged, "blocked-until": blockedUntil, checking };
+
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${Object.entries(states)
+  .map(([k, t]) => `<section data-state="${k}"><header class="page-head"><div><p class="label">Fernleaf · task · FERN-18</p><h1>A ticket title</h1></div></header>${renderToStaticMarkup(<TicketWaitLine wait={waitLine(t, false)!} />)}</section>`)
+  .join("")}</main></body></html>`;
+
+const read = () =>
+  [...document.querySelectorAll("section[data-state]")].map((s) => {
+    const line = s.querySelector("[data-testid=ticket-wait-line]") as HTMLElement;
+    const r = line.getBoundingClientRect();
+    return {
+      state: s.getAttribute("data-state"),
+      text: line.innerText,
+      bottom: r.bottom + window.scrollY,
+      overflow: line.scrollWidth - line.clientWidth,
+      pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      inside: r.left >= -0.5 && r.right <= window.innerWidth + 0.5,
+    };
+  });
+
+const devices = [
+  { name: "brave-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
+  { name: "safari-1550x1611", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
+  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+];
+
+describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-3077)", () => {
+  for (const d of devices) {
+    it(`${d.name}: is on the first screen and fits`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(html, { waitUntil: "load" });
+        const got = await page.evaluate(read);
+        const first = got[0]!;
+        // Only the first block's position is "the top of the page"; the others sit below it in this test page.
+        expect(first.state).toBe("watching");
+        expect(first.bottom).toBeLessThanOrEqual(d.viewport.height);
+        for (const g of got) {
+          expect(g.text).toMatch(/Nothing|Reviewers are woken/);
+          expect(g.overflow).toBeLessThanOrEqual(1);
+          expect(g.pageOverflow).toBeLessThanOrEqual(1);
+          expect(g.inside).toBe(true);
+        }
+        if (scratch) await page.screenshot({ path: `${scratch}/ticket-wait-line-${d.name}.png` });
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
