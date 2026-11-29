@@ -22,7 +22,7 @@ import { record } from "./activity.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
-import { agentWipHold, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
+import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
 import { effectivePolicy } from "./review-policy.js";
 import { endedNormally, handOverReviews, requeueUnansweredReviews, REVIEW_REASON, requestReviews, reviewTicketsOf, wakeReviewers } from "./review-kinds.js";
@@ -125,6 +125,8 @@ export const noCheckoutNote = (folder: string) =>
 export const MISSED_REASON = "missed work";
 /** An urgent ticket in progress that nobody is working on, found by the sweep (BOS-346). */
 export const URGENT_IDLE_REASON = "urgent idle";
+/** BOS-3000: the one prompt line for the first run on a ticket whose plan the owner has approved. */
+export const APPROVED_PLAN_LINE = "The owner approved your plan: start building it now.";
 /** A free run slot given to an in-progress ticket nobody is working on (BOS-574, DR-029). */
 export const IDLE_SLOT_REASON = "idle slot";
 /** Free run slots and idle agents with nothing ready: the CEO is asked to hand out work (BOS-615). */
@@ -886,6 +888,11 @@ export function schedulerService(
         lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
         if (t.t.planFirst && !t.t.planApprovedAt) lines.push("", planFirstText(agent.agentKind));
         else if (t.t.plan && t.t.planApprovedAt) lines.push("", "The approved plan for this ticket:", cut(t.t.plan, 8000, () => "read the full ticket with tickets read"));
+        // BOS-3000: the first run since the owner approved the plan says so, so a "Starts when ... has a free slot" note isn't read as "wait".
+        if (t.t.planFirst && t.t.planApprovedAt && (t.t.systemState === "ready" || t.t.systemState === "in_progress")) {
+          const [since] = await db.select({ n: sql<number>`count(*)::int` }).from(runs).where(and(eq(runs.ticketId, t.t.id), gt(runs.startedAt, t.t.planApprovedAt), isNotNull(runs.endedAt)));
+          if (!since?.n) lines.push("", APPROVED_PLAN_LINE);
+        }
         // The ticket's conversation with the owner (R65).
         const talk = await conversationLines(db, t.t.id);
         if (talk.length) lines.push("", "The ticket's conversation so far, oldest first:", ...talk);
@@ -1766,6 +1773,29 @@ export function schedulerService(
       const listed = reviewTicketsOf(w?.note);
       if (listed.length < 2) return [];
       return requeueUnansweredReviews(db, { reviewerAgentId: run.agentId, ticketIds: listed, causedByRunId: runId }, (agentId, i) => this.notify(agentId, i));
+    },
+
+    /**
+     * BOS-3000: a run ended, so the agent's slot is free. Its oldest Ready ticket whose plan the owner approved (and that is
+     * waiting for exactly this slot) is woken now, instead of after the idle-slot sweep's quiet time. Runs for any ticket or none.
+     */
+    async afterRunOffersApprovedPlan(runId: string) {
+      const [run] = await db.select({ agentId: runs.agentId, purpose: runs.purpose, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, runId));
+      if (!run?.agentId || run.purpose === "chat" || run.purpose === REPLY_PURPOSE) return null;
+      const ready = await db
+        .select()
+        .from(tickets)
+        .where(and(eq(tickets.assigneeAgentId, run.agentId), eq(tickets.systemState, "ready"), eq(tickets.planFirst, true), isNotNull(tickets.planApprovedAt)))
+        .orderBy(asc(tickets.planApprovedAt));
+      for (const t of ready) {
+        if (!(await canStartNow(db, t))) continue;
+        const [queued] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.agentId, run.agentId), eq(wakes.ticketId, t.id), inArray(wakes.status, ["queued", "deferred"]))).limit(1);
+        if (queued) continue;
+        const [{ name } = { name: "the agent" }] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, run.agentId));
+        await record(db, { companyId: t.companyId, agentId: run.agentId, ticketId: t.id, kind: "plan_slot_wake", summary: `Woke ${name} to start this ticket: the owner approved its plan and their run slot is free again.`, at: now() });
+        return this.wake({ agentId: run.agentId, ticketId: t.id, reason: "decision answered", note: `${APPROVED_PLAN_LINE} Your slot is free.` });
+      }
+      return null;
     },
 
     async afterTicketRun(runId: string) {

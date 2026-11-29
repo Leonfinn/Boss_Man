@@ -897,6 +897,8 @@ export async function buildApp(opts: AppOptions) {
         .then(() => ownerReplies.afterRunEnded(event.runId))
         .then(() => (event.interrupted ? null : scheduler.afterTicketRun(event.runId)))
         .then(() => (event.interrupted ? null : scheduler.afterReviewRun(event.runId)))
+        // BOS-3000: the agent's slot is free: its oldest approved-plan Ready ticket starts now.
+        .then(() => (event.interrupted ? null : scheduler.afterRunOffersApprovedPlan(event.runId)))
         .then(() => scheduler.tick())
         .catch((err) => app.log.error({ err, companyId: runner.companyId }, "run-ended handling failed"));
       // A run ended; ask for a quota refresh. Any provider ends here, but the reading is cached for
