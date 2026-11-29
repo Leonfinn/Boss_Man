@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { checkSetup, dataAdvice, explainError, socketAdvice, type CheckFs } from "../src/selfcheck.js";
+import { checkSetup, dataAdvice, eciAdvice, explainError, socketAdvice, type CheckFs } from "../src/selfcheck.js";
 
 const opts = { dataRoot: "/srv/example/data", socketPath: "/var/run/docker.sock" };
 const err = (c: string) => Object.assign(new Error(c), { code: c });
@@ -80,6 +80,21 @@ describe("launcher self-check advice (BOS-2134)", () => {
       expect(socketAdvice(socketPath, err("EPERM"))).toBe(
         `The launcher is not allowed to use the Docker socket at ${socketPath}: its group does not match. Set BOSSMAN_DOCKER_GID=the number printed by: stat -c %g /var/run/docker.sock in .env (the socket's group number), then run: docker compose up -d`,
       );
+    });
+  });
+
+  describe("Docker Desktop Enhanced Container Isolation (BOS-1033)", () => {
+    it("explains a refused socket mount in plain words, with what to change", () => {
+      const msg = explainError(new Error("Creating the runner failed: enhanced container isolation: docker.sock mount denied"), opts, fakeFs({}));
+      expect(msg).toContain("Enhanced Container Isolation");
+      expect(msg).toContain("turn it off");
+      expect(msg).not.toContain("Error:");
+    });
+
+    it("leaves unrelated errors alone, including a plain denied with no socket", () => {
+      expect(eciAdvice(new Error("Creating the runner failed: image not found"))).toBeUndefined();
+      expect(eciAdvice(new Error("permission denied on the data folder"))).toBeUndefined();
+      expect(eciAdvice(undefined)).toBeUndefined();
     });
   });
 

@@ -905,7 +905,8 @@ order "$DL" "pg_dump" "ensure backup service" "build green commit=$b1" "migrate 
 hasnt "$DL" "build blue" # only the idle colour is built
 # BOS-2924: the build cache is pruned once, after the build finished and before the migration.
 order "$DL" "build green commit=$b1" "builder prune --force --filter until=168h" "migrate tag=green"
-[[ $(grep -c "builder prune" "$DL") == 1 ]] || fail "expected one build cache prune in a swap"
+[[ $(grep -c "builder prune --force --filter" "$DL") == 1 ]] || fail "expected one build cache prune in a swap"
+[[ $(grep -c "builder prune --force --keep-storage 20GB" "$DL") == 1 ]] || fail "expected one build cache size trim in a swap (BOS-3054)"
 # BOS-2925: old untagged images are pruned once, after the hand-over to the new colour, and never with --all.
 order "$DL" "signal USR2 green" "image image prune --force --filter until=72h"
 [[ $(grep -c "image prune" "$DL") == 1 ]] || fail "expected one image prune in a swap"
@@ -1382,6 +1383,16 @@ auto "$rbase" "a deploy.sh that was fixed before the card's range ends"
 # the deployer script is not parse-checked here: install-deployer.sh does that and keeps the old copy
 pushc scripts/host-deployer.sh '#!/bin/bash' 'if true; then' >/dev/null
 auto "$rbase" "a deployer script (it has its own way back)"
+# BOS-3022: a single-server deploy that fails after its range changed a root-run script other than the deployer's names
+# that script and the one command that puts the checkout back on the version that was running.
+rm -f "$D/state/last-server"
+before_fail="$(git -C "$T/src" rev-parse HEAD)"
+c9="$(pushc scripts/update-runner.sh '#!/bin/bash' 'echo run-time failure')"
+req server "$c9"; STUB_RC=1 STUB_RESULT=failed host
+[[ $(status result) == failed ]] || fail "BOS-3022: $(cat "$D/outbox/status.json")"
+has "$D/outbox/status.json" "This version changed daily-backup.sh, deploy.sh, update-runner.sh, which run from the checkout"
+hasnt "$D/outbox/status.json" "host-deployer.sh, which"
+has "$D/outbox/status.json" "no automatic way back. If one of them is the cause, go back by hand: cd $T/src && git reset --hard $before_fail"
 unset BOSSMAN_RUN_WRAPPER
 }
 

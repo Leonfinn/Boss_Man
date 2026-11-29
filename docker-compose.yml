@@ -17,7 +17,7 @@
 #   BOSSMAN_LAUNCHER=1
 #   COMPOSE_PROFILES=launcher
 #   BOSSMAN_DATA=/absolute/host/folder          # company data lives in $BOSSMAN_DATA/companies
-#   BOSSMAN_DOCKER_GID=<stat -c %g /var/run/docker.sock>
+#   BOSSMAN_DOCKER_GID=<stat -c %g /var/run/docker.sock>   (on Docker Desktop for Mac or Windows: 0)
 # then: mkdir -p "$BOSSMAN_DATA/companies" && sudo chown 1000:1000 "$BOSSMAN_DATA/companies"
 # The launcher is the only container that can reach Docker, and it accepts only "start, stop or
 # restart company X's runner"; it builds the locked-down container spec itself.

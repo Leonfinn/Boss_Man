@@ -82,6 +82,42 @@ describe("same-question wording", () => {
   });
 });
 
+// BOS-3073: the strip names the oldest waiting task with a label and full stops, so a title never reads as an order.
+const fern = (n: number) => `FERN-${n}`;
+const stripOf = (w: typeof waiting, open: number) =>
+  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+    <OwnerAsksStrip waiting={w} decisionsOpen={open} refOf={fern} />,
+  )}</main></body></html>`;
+const one: typeof waiting = [{ id: "x", number: 5, title: "Move the site to the new host", ownerQuestionId: null as unknown as string }];
+const several: typeof waiting = [
+  { id: "x", number: 5, title: "Move the site to the new host", ownerQuestionId: null as unknown as string },
+  { id: "y", number: 9, title: "Pick a mail provider", ownerQuestionId: null as unknown as string },
+];
+const CASES = [
+  { name: "one task", w: one, open: 0, text: "1 1 task is waiting on you. Oldest: FERN-5, Move the site to the new host." },
+  { name: "several tasks", w: several, open: 0, text: "2 2 tasks are waiting on you. Oldest: FERN-5, Move the site to the new host." },
+  { name: "several tasks plus questions with no task", w: several, open: 4, text: "2 2 tasks are waiting on you. Oldest: FERN-5, Move the site to the new host. 4 more questions have no task: see Decisions." },
+];
+
+describe.skipIf(!browser)("Board owner strip names the oldest task (BOS-3073)", () => {
+  for (const width of [390, 1550, 1667]) {
+    for (const c of CASES) {
+      it(`${width}px, ${c.name}: the title is labelled, ends with a full stop and nothing scrolls sideways`, async () => {
+        const page = await browser!.newPage({ viewport: { width, height: 900 } });
+        try {
+          await page.setContent(stripOf(c.w, c.open), { waitUntil: "load" });
+          const got = await page.evaluate(() => ({ t: (document.querySelector("a.strip > span") as HTMLElement).innerText.replace(/\s+/g, " ").trim(), overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth }));
+          expect(got.t).toBe(c.text);
+          expect(got.overflow).toBeLessThanOrEqual(1);
+          if (scratch) await page.screenshot({ path: `${scratch}/board-strip-after-${width}-${c.name.replace(/\W+/g, "-")}.png` });
+        } finally {
+          await page.close();
+        }
+      });
+    }
+  }
+});
+
 describe.skipIf(!browser)("Board owner asks in a real browser (BOS-2578)", () => {
   for (const width of [380, 724, 1667]) {
     it(`${width}px: one question holding three tasks is said once, and each ticket names the others`, async () => {

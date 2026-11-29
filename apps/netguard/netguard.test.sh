@@ -30,6 +30,18 @@ grep -q 'fc00::/7' <<<"$rules" || fail "IPv6 private range missing"
 # (The script reads /etc/resolv.conf; only check that the output is still valid when that file lists none we can inject.)
 NETGUARD_ALLOW=10.1.2.3:3100 sh netguard.sh --print >/dev/null || fail "--print failed without NETGUARD_DNS"
 if NETGUARD_ALLOW='' sh netguard.sh --print 2>/dev/null; then fail "NETGUARD_ALLOW is required"; fi
+# BOS-1033, Docker Desktop: its resolvers are on 192.168.65.0/24 (inside the blocked 192.168.0.0/16) and are listed as
+# "host(192.168.65.7)" in the ExtServers comment. They must stay open on port 53; host.docker.internal (192.168.65.254)
+# is not a resolver and stays blocked, on every port.
+printf 'search example.test\nnameserver 127.0.0.11\n# ExtServers: [host(192.168.65.7) 192.168.65.8]\n' >"$tmp/resolv-dd"
+dd="$(NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_RESOLV="$tmp/resolv-dd" sh netguard.sh --print 2>"$tmp/dd.err")" || { cat "$tmp/dd.err"; fail "--print failed with the Docker Desktop resolv.conf"; }
+for ip in 192.168.65.7 192.168.65.8; do
+  for p in udp tcp; do grep -qF "ip daddr $ip $p dport 53 accept" <<<"$dd" || fail "Docker Desktop resolver $ip $p/53 should stay open"; done
+done
+if grep -qF 'daddr 192.168.65.254' <<<"$dd"; then fail "host.docker.internal (192.168.65.254) must stay blocked"; fi
+grep -qF '192.168.0.0/16' <<<"$dd" || fail "192.168.0.0/16 must still be rejected, so 192.168.65.254 is"
+# Docker's own loopback resolver is never put in the ruleset.
+if grep -qF 'daddr 127.0.0.11' <<<"$dd"; then fail "the loopback resolver should be skipped"; fi
 # Hex-only names (cafe, dead) are looked up, not put in the ruleset as if they were addresses.
 r2="$(NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_EXTRA="dead:1 ::1:2" NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_DNS="" sh netguard.sh --print 2>/dev/null)" || true
 if grep -qE 'daddr (dead|cafe) ' <<<"$r2"; then fail "a hex-only name reached the ruleset as an address"; fi

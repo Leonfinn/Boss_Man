@@ -2,7 +2,7 @@
 
 This page is for owners who want to run Boss Man on a Proxmox VE server.
 
-**Use a VM, not an LXC container.** Make a Linux VM, install Docker in it, then follow [docs/00-first-time-install.md](00-first-time-install.md) inside the VM as on any Linux host.
+**Use a VM, not an LXC container.** Make a Linux VM, install Docker in it, then follow [docs/35-install-from-images.md](35-install-from-images.md) inside the VM as on any Linux host. To build from source instead, follow [docs/00-first-time-install.md](00-first-time-install.md).
 
 ## Why a VM
 

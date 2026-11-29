@@ -90,7 +90,8 @@ echo "$cfg" | jq -r '.services.backup.command[0]' | sed 's/\$\$/$/g' | bash -n &
 # them by inspecting each container's install label, because Docker has no "no label" filter — `--filter label=com.bossman.install`
 # (with no value) would match every labelled container, including a second install's. Checked in both guides: the docs and the website's.
 guide_cmds=('--filter label=com.bossman.install=boss-man | xargs -r docker rm -f' '--filter label=com.bossman.install=boss-man --filter label=boss-man.launcher=1 | xargs' '--filter label=com.bossman.install=boss-man --filter label=boss-man.netguard=1 | xargs' 'docker ps -aq --filter label=boss-man.launcher=1 | xargs -r docker inspect -f' 'docker ps -aq --filter label=boss-man.netguard=1 | xargs -r docker inspect -f' 'down -v --remove-orphans' 'docker volume ls -q --filter label=com.bossman.install=boss-man' 'docker volume ls -q --filter name=boss-man-claude-pack' 'docker volume ls -q --filter name=^boss-man_ | xargs')
-for guide in docs/35-install-from-images.md apps/site/src/guides/install-boss-man.md; do
+# BOS-3067: the website's removal steps are one shared block, put into each host page.
+for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install/after-the-install.md; do
   [ -f "$guide" ] || { bad "$guide is missing"; continue; }
   prev=0; order_ok=1
   for c in "${guide_cmds[@]}"; do
@@ -107,7 +108,8 @@ done
 echo "$cfg" | jq -r '.services.updater.environment.UPDATER_LAUNCHER_ENV' | grep -q '^BOSSMAN_INSTALL_LABEL=com.bossman.install=' && ok "the launcher gets the install label to stamp on runners, guards and the pack volume" || bad "UPDATER_LAUNCHER_ENV lacks BOSSMAN_INSTALL_LABEL"
 # BOS-2788: docker-compose.images.yml is not a default Compose file name, so every guide step that runs compose with images.env must
 # pass -f docker-compose.images.yml, as this test does. Both guides are read; a step with --env-file images.env and no -f fails.
-for guide in docs/35-install-from-images.md apps/site/src/guides/install-boss-man.md; do
+# BOS-3067: the website's image-install commands are in the shared blocks (every host page is built from them).
+for guide in docs/35-install-from-images.md apps/site/src/guides/_shared/install/*.md; do
   [ -f "$guide" ] || { bad "$guide is missing"; continue; }
   nof="$(grep -n 'docker compose .*--env-file images\.env' "$guide" | grep -v -- '-f docker-compose\.images\.yml' || true)"
   [ -z "$nof" ] && ok "$guide: every image-install compose command names -f docker-compose.images.yml" || bad "$guide: compose command without -f docker-compose.images.yml: $nof"
