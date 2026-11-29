@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { ACT_LEVEL_AVAILABLE, __setActLevelUnlockedForTests, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { companies, decisions, runners } from "../src/db/schema.js";
+import { activity, companies, decisions, projects, runs, runners, ticketMessages, tickets } from "../src/db/schema.js";
 
 // BOS-339: the act level. The owner approved "build now, disabled": the code is present and tested, but while
 // ACT_LEVEL_AVAILABLE is false the setting is refused and any stored "act" reads as "advise". These tests drive
@@ -44,16 +44,24 @@ async function setup(reply: () => Promise<Response> = answerAllow) {
   // Writes the fence mode straight into the row, past the PATCH guard (enforce is locked until BOS-323).
   const forceFence = (mode: string) => db.update(companies).set({ fenceMode: mode as never }).where(eq(companies.id, companyId));
   const turnOnModel = () => req("PUT", `/api/companies/${companyId}/second-opinion`, { enabled: true, baseUrl: "https://models.example/v1/", model: "some/model", secretId: null });
-  const ask = async (command: string, opts: { fenced?: boolean } = {}) => {
+  const ask = async (command: string, opts: { fenced?: boolean; ticketId?: string } = {}) => {
     const runId = randomUUID();
     const requestId = randomUUID();
     const at = new Date().toISOString();
     await built.runners.ingest(runner!, { seq: ++seq, at, event: { type: "run.started", runId, agentId: dev.id, acpSessionId: "s", model: null, ...(opts.fenced ? { fenced: true } : {}) } });
+    // The card is about a ticket when its run is working one (decisionTicketIds reads runs.ticketId).
+    if (opts.ticketId) await db.update(runs).set({ ticketId: opts.ticketId }).where(eq(runs.id, runId));
     await built.runners.ingest(runner!, { seq: ++seq, at, event: { type: "run.permission_request", runId, requestId, title: "Clean up", kind: "execute", rawInput: { command }, options: [] } as never });
     const [d] = await db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`));
     return d!;
   };
-  return { ...built, db, close, req, companyId, ask, sent, forceMode, forceFence, turnOnModel };
+  // A ticket in this company the agent's run can be working, so the card settles against a real conversation.
+  const makeTicket = async () => {
+    const [project] = await db.insert(projects).values({ companyId, name: "App" }).returning();
+    const [ticket] = await db.insert(tickets).values({ companyId, projectId: project!.id, title: "Build the thing", assigneeAgentId: dev.id }).returning();
+    return ticket!;
+  };
+  return { ...built, db, close, req, companyId, dev, ask, makeTicket, sent, forceMode, forceFence, turnOnModel };
 }
 
 beforeEach(async () => {
@@ -213,6 +221,42 @@ describe("act level: settling a card (BOS-339)", () => {
     await ctx.db.update(decisions).set({ context }).where(eq(decisions.id, d.id));
     release();
     await ctx.decisions.drainSecondOpinions();
+    expect((await reload(d.id)).status).toBe("open");
+  });
+});
+
+describe("act level: the judge and the audit (BOS-3010)", () => {
+  // Jane's review of BOS-339: a card the judge settles on a run working a ticket must not post on that ticket as
+  // the owner. The owner never saw it; only the card's own "the permission judge" label was right.
+  it("a judge-settled card about a ticket posts as the judge, never as the owner", async () => {
+    __setActLevelUnlockedForTests(true);
+    await ctx.forceMode("act");
+    const ticket = await ctx.makeTicket();
+    const d = await ctx.ask(BAND_B_CEO, { fenced: true, ticketId: ticket.id });
+    const after = await reload(d.id);
+    expect(after.status).toBe("answered");
+    expect((after.context as { settled?: { by?: string } }).settled?.by).toBe("judge");
+    const messages = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, ticket.id));
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ author: "system" });
+    expect(messages[0]!.text).toContain("The permission judge answered your card on this ticket: Allow once");
+    expect(messages[0]!.text).not.toContain("The owner");
+    // The activity line says it was the judge's answer too, never "The owner's answer".
+    const lines = await ctx.db.select().from(activity).where(eq(activity.ticketId, ticket.id));
+    expect(lines.some((l) => /permission judge/i.test(l.summary))).toBe(true);
+    expect(lines.some((l) => /The owner's answer was posted here/.test(l.summary))).toBe(false);
+  });
+
+  // The act path calls answer() with the same guard the caller set; these check answer() itself, so no other
+  // caller can use settledByJudge to do what the act path never does: deny, or settle anything but a permission.
+  it("answer() refuses a judge deny, and a judge answer on a non-permission card", async () => {
+    const ticket = await ctx.makeTicket();
+    const d = await ctx.ask(BAND_B_CEO, { fenced: true, ticketId: ticket.id });
+    await expect(ctx.decisions.answer(d.id, "Deny", { settledByJudge: true } as never)).rejects.toThrow(/permission judge/i);
+    // Turn the same card into a question card: a judge answer is still refused.
+    const context = { ...(d.context as object), type: "question" };
+    await ctx.db.update(decisions).set({ context }).where(eq(decisions.id, d.id));
+    await expect(ctx.decisions.answer(d.id, "Allow once", { settledByJudge: true } as never)).rejects.toThrow(/permission judge/i);
     expect((await reload(d.id)).status).toBe("open");
   });
 });
