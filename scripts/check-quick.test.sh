@@ -39,6 +39,8 @@ if [ "$1" = "-p" ]; then
   exit 0
 fi
 echo "node $*" >>"$LOG"
+# REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
+if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 # scripts/rebase-migrations.mjs: REBASE_OUT is what it prints, REBASE_RC its exit code (BOS-1048).
 if [[ "$1" == *rebase-migrations.mjs ]]; then printf '%s\n' "${REBASE_OUT:-none: nothing to renumber.}"; exit "${REBASE_RC:-0}"; fi
 if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then echo "boom"; exit 1; fi
@@ -46,6 +48,7 @@ S
 chmod +x "$t/bin/pnpm" "$t/bin/node"
 unset BOSSMAN_MERGE_CHECK CHECK_QUICK_FORCE_RELATED CHECK_QUICK_BROAD_FILES CHECK_ALL_FORCE
 unset CHECK_ALL_SLOT_LOG
+REAL_NODE="$(command -v node)"; export REAL_NODE
 # Most cases re-run one tree with different settings, so they switch off reuse; the reuse cases below set CHECK_QUICK_RERUN= .
 export PATH="$t/bin:$PATH" LOG="$t/log" CHECK_ALL_LOCK="$t/lock" CHECK_ALL_PAIR_PROOF="$t/proof" CHECK_ALL_QUEUE_REPORT=1 CHECK_QUICK_RERUN=1
 
@@ -720,6 +723,53 @@ mig mine2 "$start" mine2 "my line"
 run 1 "real clash" env REBASE_RC=1 REBASE_OUT="refused: real code conflicts too: README"
 grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "real clash: merge step not FAIL: $(cat "$t/out")"
 grep -q "refused: real code conflicts too" "$t/out" || fail "real clash: refusal reason not shown: $(cat "$t/out")"
+
+# BOS-3007: the ratchet also reads the branch merged with main. Main adds hidden-stderr lines to x.test.sh under its old, higher
+# baseline (a higher baseline passes); the branch removes two and lowers the baseline to 1. The text merges cleanly, the branch
+# alone passes, and the merge has 3 hits against 1, as BOS-2890 had 18 against 12 on GitHub.
+cp "$here/check-test-lines.mjs" "$repo/scripts/"
+# test-lines-ok: fixture text written into the scratch repo's x.test.sh, never run
+hs='2>/dev/null'
+g checkout -q -B tlbase origin/main
+printf '%s\n' "a $hs" "b $hs" "c $hs" >"$repo/scripts/x.test.sh"
+# The earlier cases left test files with hits of their own: the real --update counts them, then x's entry is raised to 5.
+g add -A; "$REAL_NODE" "$repo/scripts/check-test-lines.mjs" --root "$repo" --update >/dev/null
+grep -q '"scripts/x.test.sh": 3' "$repo/scripts/test-lines-baseline.json" || fail "fixture baseline: $(cat "$repo/scripts/test-lines-baseline.json")"
+sed -i 's#"scripts/x.test.sh": 3#"scripts/x.test.sh": 5#' "$repo/scripts/test-lines-baseline.json"
+g add -A; g commit -q -m "x: 3 hits, baseline 5"; tl_base="$(g rev-parse HEAD)"
+printf '%s\n' "a $hs" "b $hs" "c $hs" "" "" "d $hs" "e $hs" >"$repo/scripts/x.test.sh"
+g commit -q -am "main: 5 hits"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B tlbranch "$tl_base"
+printf '%s\n' a b "c $hs" >"$repo/scripts/x.test.sh"
+sed -i 's#"scripts/x.test.sh": 5#"scripts/x.test.sh": 1#' "$repo/scripts/test-lines-baseline.json"
+g commit -q -am "branch: 1 hit, baseline 1"
+run 1 "ratchet on the merge" env REAL_TEST_LINES=1
+grep -q "^PASS  test-lines ratchet$" "$t/out" || fail "merged ratchet: the branch alone should pass: $(cat "$t/out")"
+grep -q "^FAIL  test-lines ratchet (on your branch merged with origin/main)" "$t/out" || fail "merged ratchet: no FAIL on the merge: $(cat "$t/out")"
+grep -q "scripts/x.test.sh has 3 hidden-stderr line(s), the baseline allows 1" "$t/out" || fail "merged ratchet: counts not named: $(cat "$t/out")"
+grep -q "on your branch merged with origin/main, which is what GitHub tests" "$t/out" || fail "merged ratchet: cause not named: $(cat "$t/out")"
+grep -q "^      the merged-tree ratchet took [0-9]* ms" "$t/out" || fail "merged ratchet: no time line: $(cat "$t/out")"
+# A branch whose own count fails gets only the branch's failure, not a second one from the merge.
+printf '%s\n' "a $hs" b "c $hs" >"$repo/scripts/x.test.sh"; g commit -q -am "branch over its own baseline"
+run 1 "own ratchet failure" env REAL_TEST_LINES=1
+grep -q "^FAIL  test-lines ratchet (exit 1)" "$t/out" || fail "own ratchet failure not shown: $(cat "$t/out")"
+! grep -q "ratchet (on your branch merged" "$t/out" || fail "merged ratchet ran after the branch's own failure: $(cat "$t/out")"
+# No clash: a branch behind main that changes another test file passes both, with the time printed.
+g checkout -q -B tlok "$tl_base"; commit apps/server/test/tl.test.ts
+run 0 "ratchet on a clean merge" env REAL_TEST_LINES=1
+grep -q "^PASS  test-lines ratchet (on your branch merged with origin/main)" "$t/out" || fail "clean merge: no PASS: $(cat "$t/out")"
+grep -q "^      the merged-tree ratchet took [0-9]* ms" "$t/out" || fail "clean merge: no time line: $(cat "$t/out")"
+# Up to date with main: the merge is the branch's own tree, so there is nothing more to read.
+g checkout -q -B tlnew origin/main; commit apps/server/test/tl2.test.ts
+run 0 "ratchet, up to date with main" env REAL_TEST_LINES=1
+grep -q "^PASS  test-lines ratchet$" "$t/out" || fail "up to date: ratchet not run: $(cat "$t/out")"
+! grep -q "ratchet (on your branch merged" "$t/out" || fail "up to date: merged ratchet ran on the same tree: $(cat "$t/out")"
+# A conflict with main fails the merge step and the merged ratchet is not run.
+g checkout -q -B tlclash "$tl_base"
+printf '%s\n' "a $hs" "b $hs" "c $hs" "" "" zz >"$repo/scripts/x.test.sh"; g commit -q -am "clash with main"
+run 1 "ratchet, merge conflict" env REAL_TEST_LINES=1
+grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "conflict: merge step not FAIL: $(cat "$t/out")"
+! grep -q "ratchet (on your branch merged" "$t/out" || fail "conflict: merged ratchet ran: $(cat "$t/out")"
 
 # BOS-2484: the report-only squeeze. A fresh repo with a stub scripts/squeeze-test.sh that logs its file and answers by name.
 repo="$t/sq"; mkdir -p "$repo/scripts"

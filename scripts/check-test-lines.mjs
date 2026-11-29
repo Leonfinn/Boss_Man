@@ -65,12 +65,14 @@ export function sanitize(src, { shell = false } = {}) {
       if (/test-lines-ok:/.test(src.slice(i, j))) markers.add(line);
       out += " ".repeat(j - i); i = j; continue;
     }
-    if (c === "/" && d === "/") {
+    // Shell has no `//` or `/* */` comments: a glob like `"$d"/*.test.ts` would open one and blank (or, with a test-lines-ok
+    // inside, exempt) every line up to the next `*/` (BOS-3007 found 350 lines of check-quick.test.sh exempted so).
+    if (!shell && c === "/" && d === "/") {
       let j = src.indexOf("\n", i); if (j < 0) j = n;
       if (/test-lines-ok:/.test(src.slice(i, j))) markers.add(line);
       out += " ".repeat(j - i); i = j; continue;
     }
-    if (c === "/" && d === "*") {
+    if (!shell && c === "/" && d === "*") {
       let j = src.indexOf("*/", i + 2); j = j < 0 ? n : j + 2;
       const cm = src.slice(i, j), has = /test-lines-ok:/.test(cm);
       for (const ch of cm) { if (has) markers.add(line); blank(ch); }
@@ -246,15 +248,47 @@ const TEST_FILE = /(?:^|\/)test\/.*\.(?:ts|tsx|mjs|js)$|\.(?:test|spec)\.(?:ts|t
 // This lint's own tests quote the patterns on purpose.
 const SKIP_FILE = /^scripts\/check-test-lines\.test\.mjs$/;
 
-export function scanRepo(root) {
-  const listed = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 }).split("\0").filter(Boolean);
-  /** @type {Record<string, Record<string, { line: number, text: string }[]>>} rule -> file -> hits */
+const scanned = (rel) => TEST_FILE.test(rel) && !SKIP_FILE.test(rel) && !/(^|\/)node_modules\//.test(rel);
+
+/** @param {Iterable<[string, string]>} files [repo path, text] @returns {Record<string, Record<string, { line: number, text: string }[]>>} rule -> file -> hits */
+function scanFiles(files) {
   const found = {};
-  for (const rel of listed) {
-    if (!TEST_FILE.test(rel) || SKIP_FILE.test(rel) || /(^|\/)node_modules\//.test(rel) || !existsSync(path.join(root, rel))) continue;
-    for (const h of scanText(readFileSync(path.join(root, rel), "utf8"), { shell: rel.endsWith(".test.sh") })) ((found[h.rule] ??= {})[rel] ??= []).push(h);
+  for (const [rel, text] of files) {
+    for (const h of scanText(text, { shell: rel.endsWith(".test.sh") })) ((found[h.rule] ??= {})[rel] ??= []).push(h);
   }
   return found;
+}
+
+export function scanRepo(root) {
+  const listed = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 }).split("\0").filter(Boolean);
+  return scanFiles(listed.filter((rel) => scanned(rel) && existsSync(path.join(root, rel))).map((rel) => [rel, readFileSync(path.join(root, rel), "utf8")]));
+}
+
+/**
+ * BOS-3007: the test files of a git tree (check-quick passes the tree `git merge-tree --write-tree` built for the branch merged
+ * with main), read from git's object store, so no folder has to be written. One `git cat-file --batch` reads them all.
+ * Symlinks (mode 120000) and submodules are left out, as the working-tree scan never reads them as files either.
+ * @returns {Map<string, string>} repo path -> text
+ */
+export function readTree(root, tree) {
+  const listing = execFileSync("git", ["ls-tree", "-r", "-z", "--full-tree", tree], { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 });
+  const want = [];
+  for (const entry of listing.split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    const [mode, type, oid] = entry.slice(0, tab).split(" ");
+    const rel = entry.slice(tab + 1);
+    if (type === "blob" && mode !== "120000" && (scanned(rel) || rel === "scripts/test-lines-baseline.json")) want.push([rel, oid]);
+  }
+  const out = execFileSync("git", ["cat-file", "--batch"], { cwd: root, input: want.map(([, oid]) => oid).join("\n") + "\n", maxBuffer: 1 << 30 });
+  const files = new Map();
+  let at = 0;
+  for (const [rel] of want) {
+    const nl = out.indexOf(10, at);
+    const size = Number(out.toString("utf8", at, nl).split(" ")[2]);
+    files.set(rel, out.toString("utf8", nl + 1, nl + 1 + size));
+    at = nl + 1 + size + 1; // the content is followed by one newline
+  }
+  return files;
 }
 
 export function compare(found, baseline) {
@@ -289,27 +323,43 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const update = args.includes("--update");
   const ri = args.indexOf("--root");
   const root = ri >= 0 ? path.resolve(args[ri + 1]) : path.resolve(HERE, "..");
+  // --tree <id> [--merged-with <base>] (BOS-3007): scan that git tree instead of the working tree; check-quick passes the tree of
+  // the branch merged with main, since a clean text merge can still put a file over the branch's own lowered baseline.
+  const ti = args.indexOf("--tree");
+  const tree = ti >= 0 ? args[ti + 1] : null;
+  const mi = args.indexOf("--merged-with");
+  const mergedWith = mi >= 0 ? args[mi + 1] : "main";
+  if (tree && update) { console.error("check-test-lines: --update writes the working tree's baseline; it can't be used with --tree"); process.exit(2); }
   const baselineFile = path.join(root, "scripts", "test-lines-baseline.json");
-  const found = scanRepo(root);
+  let treeFiles = null;
+  if (tree) {
+    try { treeFiles = readTree(root, tree); } catch (e) { console.error(`check-test-lines: cannot read tree ${tree}: ${e.message}`); process.exit(1); }
+  }
+  const found = treeFiles ? scanFiles([...treeFiles].filter(([rel]) => scanned(rel))) : scanRepo(root);
   if (update) {
     writeFileSync(baselineFile, JSON.stringify(toBaseline(found), null, 2) + "\n");
     console.log(`check-test-lines: baseline written to ${path.relative(root, baselineFile)}`);
     process.exit(0);
   }
   let baseline = {};
-  try { baseline = JSON.parse(readFileSync(baselineFile, "utf8")); } catch (e) {
-    console.error(`check-test-lines: cannot read ${baselineFile}: ${e.message}`); process.exit(1);
+  try { baseline = JSON.parse(treeFiles ? treeFiles.get("scripts/test-lines-baseline.json") ?? "" : readFileSync(baselineFile, "utf8")); } catch (e) {
+    console.error(`check-test-lines: cannot read ${treeFiles ? `scripts/test-lines-baseline.json in tree ${tree}` : baselineFile}: ${e.message}`); process.exit(1);
   }
   const { failures, lower } = compare(found, baseline);
   const total = Object.values(found).reduce((n, f) => n + Object.values(f).reduce((m, h) => m + h.length, 0), 0);
-  console.log(`check-test-lines: ${total} flagged test lines (baseline ${Object.values(baseline).reduce((n, f) => n + Object.values(f).reduce((m, c) => m + c, 0), 0)})`);
+  console.log(`check-test-lines: ${total} flagged test lines (baseline ${Object.values(baseline).reduce((n, f) => n + Object.values(f).reduce((m, c) => m + c, 0), 0)})${tree ? ` in your branch merged with ${mergedWith}` : ""}`);
   for (const f of failures) {
     console.error(`check-test-lines: ${f.file} has ${f.hits.length} ${f.rule} line(s), the baseline allows ${f.allowed}. Fix: ${RULES[f.rule].fix}.`);
     for (const h of f.hits) console.error(`  ${f.file}:${h.line}: ${h.text}`);
+  }
+  if (failures.length && tree) {
+    // The branch alone passed (check-quick runs this only then): the count comes from the merge.
+    console.error(`check-test-lines: these counts are on your branch merged with ${mergedWith}, which is what GitHub tests: ${mergedWith} changed these files since your branch left it, and with your branch's baseline the merged file is over. Merge ${mergedWith} into your branch, fix or mark the lines, and run \`node scripts/check-test-lines.mjs --update\`.`);
   }
   if (failures.length) {
     console.error(`check-test-lines: see ${DOC}. A false hit: add \`// test-lines-ok: <why>\` on or above the line. Never raise the baseline to make this pass.`);
     process.exit(1);
   }
-  if (lower.length) console.log(`check-test-lines: ${lower.length} file(s) have fewer hits than the baseline: run \`node scripts/check-test-lines.mjs --update\` and commit it so the count stays down.`);
+  // On a merged tree a lower count is the merge's business, not something to --update on the branch.
+  if (lower.length && !tree) console.log(`check-test-lines: ${lower.length} file(s) have fewer hits than the baseline: run \`node scripts/check-test-lines.mjs --update\` and commit it so the count stays down.`);
 }
