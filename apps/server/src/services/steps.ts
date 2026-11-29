@@ -425,7 +425,7 @@ export function unboundedLogRead(command: string): boolean {
 const RUNNER_RECREATE: Array<[RegExp, string]> = [
   [/\brecreate-all\b/, "recreates every runner at once"],
   [/\bupdate-runner\.sh\b[^\n|;&]*\s--now\b/, "recreates every runner at once (--now)"],
-  [/\bdocker\s+(?:restart|stop|rm(?:\s+-f)?)\s+[^\n|;&]*\bboss-man-runner-/, "restarts or removes a runner container directly"],
+  [/\bdocker\s+(?:restart|stop|rm(?:\s+-f)?)\s+[^\n|;&]*\bboss-man(?:-[\w.]+)*?-runner-/, "restarts or removes a runner container directly"],
 ];
 const HEDGES = /\b(?:probably|should be|if it'?s still|i think|maybe|hopefully|might need)\b/i;
 const LINK = /\[\[|#\/(?:wiki|tickets)\/|\b[A-Z]{2,6}-\d+\b/;

@@ -74,7 +74,7 @@ Open **Settings > Server and runner** and find **Runner**.
 3. Build-from-source install only: if the runner image was never built, or its safety check failed during the install, run `scripts/update-runner.sh` again, then choose **Start runner**. An image install downloads its runner image with each release, so this step does not apply.
 4. Choose **Reconnect runner** to give the runner a new token and a new container. Work in progress carries on afterwards.
 
-To see what the runner says, run `docker ps -a --filter name=boss-man-runner` and then `docker logs --tail 50 boss-man-runner-<slug>`. The settings page shows the full container name.
+To see what the runner says, run `docker ps -a --filter label=boss-man.company=<slug>` and then `docker logs --tail 50 <container name from that list>`. The name starts with `boss-man` and ends in `-runner-<slug>`; an install with its own project name has more in the middle, so copy the name from the list. The settings page shows the exact `docker ps` command for your company.
 
 From: [Guide 3](/guides/first-company-and-ticket).
 

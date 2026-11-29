@@ -157,16 +157,18 @@ List what is still running, then stop each remaining service except `db` by name
 docker compose ps --services --filter status=running
 ```
 
-That list misses runner containers, which the launcher starts outside Compose. The launcher keeps one `boss-man-runner-<company>` container per company running (restart policy `unless-stopped`), and it stays up after the CEO's "all runs ended, merges frozen" message, with the company data folder mounted. Stopping the launcher does not stop it. First check that no run is in progress (the CEO's "all runs ended" message); if unsure, stop and ask the CEO. Then stop the runners (skip if the list is empty):
+That list misses runner containers, which the launcher starts outside Compose. The launcher keeps one runner container per company (named `boss-man-runner-<company>`, with the install project's name added for a non-default install) running (restart policy `unless-stopped`), and it stays up after the CEO's "all runs ended, merges frozen" message, with the company data folder mounted. Stopping the launcher does not stop it. First check that no run is in progress (the CEO's "all runs ended" message); if unsure, stop and ask the CEO. Then stop the runners (skip if the list is empty):
 
 ```sh
-docker stop $(docker ps -q --filter name=boss-man-runner-)
+docker stop $(docker ps -q --filter label=boss-man.company)
 ```
+
+The label filter finds runners whatever the install project is called (a name filter misses runners of a non-default install). It also lists each company's netguard and claude-pack containers; stopping those too is fine for a move.
 
 Re-run the check; it must now print nothing:
 
 ```sh
-docker ps --filter name=boss-man-runner- --format '{{.Names}}'
+docker ps --filter label=boss-man.company --format '{{.Names}}'
 ```
 
 The launcher starts the runners again by itself on the new host, so you do not start them by hand.

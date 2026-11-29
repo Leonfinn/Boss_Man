@@ -92,6 +92,11 @@ describe("the lint and the card read fences the same way (BOS-550)", () => {
 
 describe("R15: no runner recreate that skips the drain (BOS-594)", () => {
   const block = (cmd: string) => `Do it.\n\n\`\`\`sh host="boss-man" as="root"\n${cmd}\n\`\`\``;
+  it("also refuses a direct restart of a runner named for a non-default install (BOS-3014)", () => {
+    const block2 = (cmd: string) => `Do it.\n\n\`\`\`sh host="boss-man" as="root"\n${cmd}\n\`\`\``;
+    const r = lintOwnerSteps([block2("docker restart boss-man-staging-runner-app-co"), block2("docker rm -f boss-man-ab12cd-runner-app-co")]).refuse.filter((f) => f.rule === "R15");
+    expect(r.map((f) => f.step)).toEqual([1, 2]);
+  });
   it("refuses the 6 Nov 16:00 card's recreate-all step, --now and a direct container restart", () => {
     const steps = [
       block(`docker exec "$(docker ps -q --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=launcher)" node dist/main.js recreate-all`),
