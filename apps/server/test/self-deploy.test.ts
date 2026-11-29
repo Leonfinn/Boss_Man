@@ -2870,6 +2870,8 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect((await byId(c, todo!.id)).status).toBe("open");
       expect(await handLeft(c)).toHaveLength(0);
       expect(await serverCards(c)).toHaveLength(0);
+      // The approved to-do holds the rebuild: no finish-the-update card beside it (BOS-3039).
+      expect(await finish(c)).toHaveLength(0);
       // rebuild-live.sh finished: the process in charge is the B build. Now the to-do closes and the rest moves on.
       process.env.BOSSMAN_COMMIT = B;
       await c.available({ ...HAND, deployed: B, tip: B });
@@ -2891,6 +2893,116 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       await deployer(c, OLD, { deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], infraPaths: [], runnerChanged: false });
       await c.selfDeploy.sync();
       expect((await serverCards(c)).map((d) => d.id)).toEqual([card.id]);
+      // The open hand card covers the rebuild: no finish-the-update card beside it (BOS-3039).
+      expect(await finish(c)).toHaveLength(0);
+    });
+
+    // BOS-3039: the checkout moved ahead with no card open (pinned by hand, its card dismissed, or closed before BOS-2783
+    // went live): nothing said the server still needed rebuilding. One card now does, once per checkout commit.
+    const finish = async (c: Awaited<ReturnType<typeof setup>>) => (await c.todos()).filter((d) => d.dedupeKey?.startsWith("self-deploy:finish-rebuild:"));
+    /** The checkout at B with main's tip there too, the server running its A build, the runners built from A. No card. */
+    const pinnedByHand = async (over: Record<string, unknown> = {}, beforeSync?: () => void) => {
+      const c = (ctx = await setup());
+      const [co] = await c.db.select().from(companies).limit(1);
+      await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
+      process.env.BOSSMAN_COMMIT = A;
+      // After setup: buildApp wires its own card-check facts (setOwnerTodoFacts).
+      beforeSync?.();
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT, ...over });
+      await c.selfDeploy.sync();
+      return { c, co: co! };
+    };
+
+    it("raises one card with the rebuild and runner steps, never a second on later passes, and closes it once the server runs the commit", async () => {
+      const { c } = await pinnedByHand();
+      const [card] = await finish(c);
+      expect(card).toBeDefined();
+      expect(card!.question).toContain("Finish the update: the machine's copy of Boss Man's code is at bbbbbbbb, but the server still runs aaaaaaaa");
+      const steps = (card!.context as { steps: string[] }).steps.join("\n");
+      expect(steps).toContain("cd /srv/bm/src && scripts/rebuild-live.sh");
+      expect(steps).toContain("Build and update runners");
+      // Only the steps left: the checkout is already pinned, so no pin step.
+      expect(steps).not.toContain("git merge --ff-only");
+      expect(card!.context).toMatchObject({ commit: B, fromCommit: A });
+      expect(await serverCards(c)).toHaveLength(0);
+      // The minute pass runs again: still the one card.
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect((await finish(c)).map((d) => d.id)).toEqual([card!.id]);
+      // rebuild-live.sh finished: the B build is in charge, and the card closes by itself.
+      process.env.BOSSMAN_COMMIT = B;
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(0);
+      const [closed] = await c.db.select().from(decisions).where(eq(decisions.id, card!.id));
+      expect(closed!.status).toBe("answered");
+      expect(closed!.answer).toContain("The server runs bbbbbbbb now");
+    });
+
+    it("is raised at most once per checkout commit: the owner's Done is not undone while the server still lags", async () => {
+      const { c } = await pinnedByHand();
+      const [card] = await finish(c);
+      expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(0);
+      // The checkout moves on to another commit: that one gets its card.
+      await c.available({ deployed: C, tip: C, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      const [next] = await finish(c);
+      expect(next!.question).toContain("is at cccccccc, but the server still runs aaaaaaaa");
+    });
+
+    it("on a single server the step rebuilds with deploy.sh --force at the checkout commit", async () => {
+      const { c } = await pinnedByHand({ bluegreen: false });
+      const [card] = await finish(c);
+      const steps = (card!.context as { steps: string[] }).steps.join("\n");
+      expect(steps).toContain(`(umask 022 && cd /srv/bm/src && scripts/deploy.sh --commit ${B} --force)`);
+      expect(steps).not.toContain("rebuild-live.sh");
+      expect(card!.question).toContain("This card holds only those steps");
+    });
+
+    it("raises nothing when the server runs the checkout, or a newer card from the checkout covers it", async () => {
+      // A dev build (no BOSSMAN_COMMIT): what runs is the checkout, so nothing is behind.
+      const c = (ctx = await setup());
+      delete process.env.BOSSMAN_COMMIT;
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(0);
+      // main moved on to C: the one-click card raised from the checkout deploys C, which rebuilds the server.
+      process.env.BOSSMAN_COMMIT = A;
+      await c.available({ deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect((await serverCards(c)).map((d) => (d.context as { commit: string }).commit)).toEqual([C]);
+      expect(await finish(c)).toHaveLength(0);
+    });
+
+    it("holds the finish-the-update card on an R6 refusal, once: the owner gets none and the CEO gets the fix card", async () => {
+      try {
+        const { c } = await pinnedByHand({}, () => setOwnerTodoFacts(async () => ({ serverHost: "other-box", hosts: [{ name: "other-box", ownership: [] }] })));
+        expect(await finish(c)).toHaveLength(0);
+        const fixes = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey === `owner-todo-fix:self-deploy:finish-rebuild:${B}`);
+        expect(await fixes()).toHaveLength(1);
+        expect((await fixes())[0]!.question).toContain(`but Boss Man runs on "other-box"`);
+        // The next minute's pass doesn't try again for the same commit.
+        await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
+        await c.selfDeploy.sync();
+        expect(await finish(c)).toHaveLength(0);
+        expect(await fixes()).toHaveLength(1);
+      } finally {
+        setOwnerTodoFacts(null);
+      }
+    });
+
+    it("a card already open closes when a newer update card takes over the rebuild", async () => {
+      const { c } = await pinnedByHand();
+      const [card] = await finish(c);
+      await c.available({ deployed: B, tip: C, commits: [{ sha: C, subject: "Add a button" }], paths: ["apps/server/src/x.ts"], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await serverCards(c)).toHaveLength(1);
+      expect(await finish(c)).toHaveLength(0);
+      const [closed] = await c.db.select().from(decisions).where(eq(decisions.id, card!.id));
+      expect(closed!.answer).toContain("Another update card now holds the rebuild");
     });
   });
 

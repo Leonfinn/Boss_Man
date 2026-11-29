@@ -170,6 +170,14 @@ const DEPLOYER_COPY_GRACE_MS = 15 * 60_000;
 /** BOS-2783: the one card holding a by-hand update's steps the host hasn't confirmed once its server part is live. */
 const HAND_LEFT_CARD = "self-deploy:hand-left";
 const HAND_LEFT_LABEL = "Finish the by-hand update";
+/**
+ * BOS-3039: the card for a source checkout moved ahead of the running server with no other card covering it, keyed per
+ * checkout commit (`<prefix>:<commit>`): an owner's answer keeps a card's key, so one fixed key would block every later one.
+ */
+const FINISH_REBUILD_CARD = "self-deploy:finish-rebuild";
+const FINISH_REBUILD_LABEL = "Finish the update";
+/** The checkout commit that card was last raised for, so it is raised at most once per commit (and never stacked). */
+const FINISH_REBUILD_SEEN = "self_deploy_finish_rebuild_seen";
 export type DeployerScriptState = { state: "current" | "behind" | "unknown" | "none"; since?: string };
 // Never a guide's folder (BOS-417): docs/06 is TrueNAS-only, and an owner card must not send them to a doc.
 const NO_SRC = "Boss Man can't tell where it is installed, because the machine hasn't reported its install folder, so no command is shown here. Ask us on this ticket for the exact commands.";
@@ -1887,6 +1895,85 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
 
   /**
+   * BOS-3039: since BOS-2783 a by-hand card stays open while the checkout is pinned ahead of the running server. But a
+   * checkout moved ahead another way (pinned by hand, its card dismissed, or the card closed before BOS-2783 went live)
+   * left nothing saying the server still needs rebuilding. This raises one card with only the steps left, closes it once
+   * the server runs (or contains) its commit, and raises it at most once per checkout commit, so the minute pass can't
+   * stack copies. Runs after the offers, so a card raised in the same pass counts as cover.
+   *
+   * Cover is a card whose steps rebuild the server: an open by-hand card or server to-do (handUnderway), or a one-click
+   * card for a later merge than the checkout. A one-click card for the checkout's own commit is not: the host deployer
+   * compares the checkout's HEAD with it and answers "nothing new" (host-deployer.sh), so pressing it rebuilds nothing.
+   */
+  async function syncFinishRebuild(a: Available | null, s: DeployStatus | null) {
+    const live = runningServer(a, s);
+    const checkout = a?.deployed?.toLowerCase() ?? null;
+    const ahead = checkoutAheadOfServer(a, s);
+    const companyId = await homeCompany();
+    if (!companyId) return;
+    const order = await allMergeOrder(db, companyId);
+    // A card raised from this checkout (fromCommit) is for main's tip, which the host lists as ahead of it: a fast-forward.
+    const covered = async (commit: string) =>
+      (await handUnderway()) ||
+      (await openFor("server")).some((d) => {
+        const ctx = d.context as SelfDeployContext;
+        const c = ctx.commit.toLowerCase();
+        return c !== commit && (ctx.fromCommit?.toLowerCase() === commit || serverContains(c, commit, order));
+      });
+    const [open] = await db
+      .select({ key: decisions.dedupeKey, context: decisions.context })
+      .from(decisions)
+      .where(and(sql`${decisions.dedupeKey} like ${`${FINISH_REBUILD_CARD}:%`}`, eq(decisions.status, "open")))
+      .limit(1);
+    if (open?.key) {
+      const close = (why: string) => clearOwnerTodo(db, open.key!, `${why} Marked done.`);
+      const was = ((open.context as TodoCtx).commit ?? "").toLowerCase();
+      if (live && was && serverContains(live, was, order)) return void (await close(`The server runs ${short(live)} now, so the rebuild is done.`));
+      if (!ahead) return void (await close(`The machine's copy of the code is back on the version the server runs${live ? ` (${short(live)})` : ""}, so there is nothing to rebuild.`));
+      if (was !== checkout) await close(`The machine's copy of the code moved on to ${short(checkout!)}; a new card holds the steps for it.`);
+      else if (await covered(was)) return void (await close("Another update card now holds the rebuild."));
+      else return;
+    }
+    if (!ahead || !live || !checkout || s?.result === "running" || (await pending())) return;
+    if ((await getSetting<{ commit: string }>(FINISH_REBUILD_SEEN))?.commit === checkout) return;
+    if (await covered(checkout)) return;
+    const c = await finishRebuildCard(a!, checkout, live);
+    // Marked seen even when the card check holds the card (the CEO gets the fix card then): never one per minute.
+    await putSetting(FINISH_REBUILD_SEEN, { commit: checkout });
+    await raiseOwnerTodo(db, { companyId, question: c.question, key: `${FINISH_REBUILD_CARD}:${checkout}`, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", commit: checkout, fromCommit: live });
+    deps.log?.(`self-deploy: the checkout is at ${short(checkout)} but the server runs ${short(live)} and no card covers it; raised "${FINISH_REBUILD_LABEL}"`);
+  }
+
+  /** The finish-the-update card's text and steps, on the recorded host and folders (the same commands as a hand card's). */
+  async function finishRebuildCard(a: Available, checkout: string, live: string) {
+    const rec = (await deps.facts?.().catch(() => ({} as Record<string, string>))) ?? {};
+    const host = (await deps.hosts?.())?.[0]?.name ?? null;
+    const src = folder(a.srcDir ?? rec["paths.src"]);
+    const bg = a.bluegreen ?? (rec["compose.bluegreen"] === "true" ? true : rec["compose.bluegreen"] === "false" ? false : undefined);
+    const cmd = (c: string) => sh(c, { host: host!, as: "root" });
+    const steps: string[] = [];
+    if (!src) steps.push(NO_SRC);
+    else if (!host) steps.push(NO_HOST);
+    else if (bg === undefined) steps.push("Boss Man can't tell whether this install runs blue/green or a single server, so the rebuild command is not shown. Ask us on this ticket.");
+    // Blue/green: rebuild-live.sh builds what is checked out and swaps it in. A single server: deploy.sh at the same commit
+    // says "nothing new" unless --force, which rebuilds what is checked out and recreates the server (BOS-647).
+    else steps.push(bg
+      ? step("On the machine that runs Boss Man, rebuild the server from the code already checked out with this command:", cmd(`cd ${src} && scripts/rebuild-live.sh`))
+      : step(`On the machine that runs Boss Man, rebuild the server from the code already checked out (${short(checkout)}) with this command:`, cmd(`(umask 022 && cd ${src} && scripts/deploy.sh --commit ${checkout} --force)`)));
+    // Runners are built from what the server runs, so this comes after the rebuild; only while their image lacks the commit.
+    const runner = (await runnerNeed(a)) !== null && !(await imageHas(checkout));
+    if (runner) steps.push(`${RUNNER_STEP[0]!.toUpperCase()}${RUNNER_STEP.slice(1)}.`);
+    const question = `${FINISH_REBUILD_LABEL}: the machine's copy of Boss Man's code is at ${short(checkout)}, but the server still runs ${short(live)}, and no other card covers it. The server has to be rebuilt from that copy${runner ? ", then the runners" : ""}. This card holds only ${runner ? "those steps" : "that step"} and closes by itself once the server runs ${short(checkout)}.`;
+    const rollback = src && host && bg !== undefined
+      ? step(
+          "To go back, run this on the machine that runs Boss Man (code only, never the database):",
+          cmd(bg ? `(umask 022 && cd ${src} && git checkout ${live} && scripts/rebuild-live.sh)` : `(umask 022 && cd ${src} && git checkout ${live} && docker compose build server && docker compose up -d --no-deps server)`),
+        )
+      : undefined;
+    return { question, steps, check: `This card closes by itself once Settings → Server and runner → Updates shows the server on ${short(checkout)}.`, ...(rollback ? { rollback } : {}) };
+  }
+
+  /**
    * BOS-2884: the host's run wrapper put the old deployer copy back after a new one failed twice (outbox/self-update.json).
    * One owner note per restore, naming the version that failed; the restore's time is the mark that it was told.
    */
@@ -2115,6 +2202,14 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (await unchanged()) return;
       const s = await status();
       const a = await available();
+      const woken = await this.syncPass(s, a);
+      // BOS-3039: after the offers, so a card this pass raised counts as cover and the two never sit side by side.
+      await syncFinishRebuild(a, s).catch((err: Error) => deps.log?.(`self-deploy: the finish-the-update card failed: ${err.message}`));
+      return woken;
+    },
+
+    /** The body of one sync pass, on the host files it read; sync() runs it, then the finish-the-update card (BOS-3039). */
+    async syncPass(s: DeployStatus | null, a: Available | null) {
       if (s && s.result !== "running") await finished(s, a);
       // BOS-2554 (DR-076 A): a hold nobody released in time goes to the owner as "cause unknown" (Not now recommended),
       // and the CEO is woken, so a hold never lasts for ever.
