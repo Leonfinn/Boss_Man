@@ -900,6 +900,9 @@ report_make_copy() { # uid base: writes <base>/copy/host-report.sh (root 755), t
   local uid=$1 base=$2 src stage
   src="$(report_script)"
   [[ -f $src ]] || { printf 'host reporting skipped: %s is not in the checkout yet (the next server update brings it).\n' "$src" >&2; return 1; }
+  # Freddy: cp follows a symlink, so a merged change that made the reporter a link to a root-only file would have root
+  # copy that file into a root-owned copy the checkout's owner can read and run. Refuse a symlink: it never runs.
+  [[ ! -L $src ]] || { printf 'host reporting skipped: %s is a symlink; only a plain file is copied.\n' "$src" >&2; report_stale "the reporter in the checkout is a symlink"; return 1; }
   stage="$base/copy"
   if ! mkdir "$stage" 2>/dev/null || ! cp "$src" "$stage/host-report.sh" || ! chmod 755 "$stage/host-report.sh" || ! chown -R 0:0 "$stage" 2>/dev/null; then
     rm -rf "$stage"; printf 'host reporting skipped: could not copy %s.\n' "$src" >&2; return 1

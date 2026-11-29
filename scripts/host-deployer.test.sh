@@ -656,6 +656,19 @@ if [[ $(id -u) == 0 ]]; then
   fi
   [[ $(cat "$RO/docker-target" 2>/dev/null) == root-only ]] || fail "a planted link let the owner's run change a root file (BOS-2890, Jane's symlink hole)"
   rm -f "$RO/docker-target"
+  # Freddy (round 4, medium blocker): cp follows a symlink, so root must refuse a reporter in the checkout that is a link
+  # (a merged change could point it at a root-only file for root to copy). Point the checkout's reporter at a root-only
+  # file; root's run must publish nothing with it and say why, and the target must be untouched.
+  printf 'root-only\n' >"$RO/link-target"; chmod 600 "$RO/link-target"
+  rm -f "$RO/src/scripts/host-report.sh"
+  ln -s "$RO/link-target" "$RO/src/scripts/host-report.sh"
+  chown -h "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+  rm -f "$RO/deployer/outbox/host.json"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a symlinked reporter still published a report (BOS-2890, Freddy's symlink blocker)"
+  has "$T/out" "is a symlink"
+  [[ $(cat "$RO/link-target" 2>/dev/null) == root-only ]] || fail "root followed the symlinked reporter and changed its target (BOS-2890, Freddy's symlink blocker)"
+  rm -f "$RO/link-target"
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane's condition 3: only fds 0, 1 and 2 reach the reporter. Root keeps a lock (fd 9) and a test fd (fd 4); the
   # reporter lists its own /proc/self/fd into its report, and root's report must never name 4 or 9.
