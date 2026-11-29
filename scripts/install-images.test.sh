@@ -333,7 +333,9 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out="$(call PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the launcher started a runner from the published image" || bad "runner start: $out"
-img="$(docker inspect --format '{{.Config.Image}}' "boss-man-${P}-runner-smoke" 2>/dev/null)"
+# BOS-2904: names can carry a hash, so a project's runner and guard are found by label, never by a built name.
+find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "label=boss-man.company=smoke" --filter "label=$2" --format '{{.Names}}' | head -n1; }
+img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
 # BOS-2528 (BOS-1227 criterion 4): with INSTALL_HELPER_MOVE=1 the live stack is used once more, before the runner is removed: the updater's
@@ -394,13 +396,13 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out2="$(call2 PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the second launcher started a runner with the same company name as the first install's" || bad "second install runner start: $out2"
-R1="boss-man-${P}-runner-smoke"; R2="boss-man-${P2}-runner-smoke"
+R1="$(find_name "$P" boss-man.launcher=1)"; R2="$(find_name "$P2" boss-man.launcher=1)"; G1="$(find_name "$P" boss-man.netguard=1)"; G2="$(find_name "$P2" boss-man.netguard=1)"
 mounts1="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R1" || true)"
 mounts2="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R2" || true)"
 # BOS-2904 criterion 1: same company, two installs, two runners and two guards, each stamped with its own install label, each launcher
 # listing only its own; stopping and removing the second's leaves the first's alone (checked again after remove_second below).
-[ "$R1" != "$R2" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R1")" = "$P" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R2")" = "$P2" ] && ok "same company in both installs: two runners, each with its own install label" || bad "runner names or labels: $R1 / $R2"
-[ "$(docker inspect --format '{{.State.Running}}' "boss-man-${P}-netguard-smoke" "boss-man-${P2}-netguard-smoke" 2>&1 | tr '\n' ' ')" = "true true " ] && ok "each runner has its own running guard" || bad "the two guards: $(docker ps -a --format '{{.Names}} {{.Status}}' --filter label=boss-man.netguard=1 | tr '\n' ';')"
+[ -n "$R1" ] && [ "$R1" != "$R2" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R1")" = "$P" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R2")" = "$P2" ] && ok "same company in both installs: two runners, each with its own install label" || bad "runner names or labels: $R1 / $R2"
+[ -n "$G1" ] && [ "$G1" != "$G2" ] && [ "$(docker inspect --format '{{.State.Running}}' "$G1" "$G2" 2>&1 | tr '\n' ' ')" = "true true " ] && ok "each runner has its own running guard" || bad "the two guards: $(docker ps -a --format '{{.Names}} {{.Status}}' --filter label=boss-man.netguard=1 | tr '\n' ';')"
 l2="$(call2 GET /runners 2>&1)"; l1="$(call GET /runners 2>&1)"
 { [ "$(echo "$l1" | grep -o '"slug"' | wc -l)" = 1 ] && [ "$(echo "$l2" | grep -o '"slug"' | wc -l)" = 1 ]; } && ok "each launcher lists exactly one runner (its own)" || bad "launcher listings: first [$l1] second [$l2]"
 case " $mounts1" in *" ${P}_claude-pack "*) ok "the first install's runner mounts ${P}_claude-pack" ;; *) bad "the first install's runner mounts: $mounts1" ;; esac
