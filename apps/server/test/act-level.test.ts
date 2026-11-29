@@ -118,9 +118,47 @@ describe("act level: settling a card (BOS-339)", () => {
     await ctx.forceMode("act");
     await ctx.turnOnModel();
     const d = await ctx.ask(BAND_B_CEO);
+    // The model is asked in the background (the runner's events don't wait on it); the card settles when it answers.
+    await ctx.decisions.drainSecondOpinions();
     const after = await reload(d.id);
     expect(after.status).toBe("answered");
     expect((after.context as { settled?: { by?: string } }).settled?.by).toBe("judge");
+  });
+
+  it("on an unfenced run the handler returns before a slow model answers, and the card then settles", async () => {
+    __setActLevelUnlockedForTests(true);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    ctx.close && (await ctx.close());
+    ctx = await setup(async () => (await gate, answerAllow()));
+    await ctx.forceMode("act");
+    await ctx.turnOnModel();
+    // ask() resolves only if the permission handler returned while the model call was still held.
+    const d = await ctx.ask(BAND_B_CEO);
+    expect((await reload(d.id)).status).toBe("open");
+    release();
+    await ctx.decisions.drainSecondOpinions();
+    expect((await reload(d.id)).status).toBe("answered");
+  });
+
+  it("on an unfenced run a model deny leaves the card open", async () => {
+    __setActLevelUnlockedForTests(true);
+    ctx.close && (await ctx.close());
+    ctx = await setup(() => Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: '{"verdict":"deny","reason":"no"}' } }] }), { status: 200, headers: { "content-type": "application/json" } })));
+    await ctx.forceMode("act");
+    await ctx.turnOnModel();
+    const d = await ctx.ask(BAND_B_CEO);
+    await ctx.decisions.drainSecondOpinions();
+    expect((await reload(d.id)).status).toBe("open");
+  });
+
+  it("a runner's fenced claim does not count when the company's fence is off", async () => {
+    __setActLevelUnlockedForTests(true);
+    await ctx.forceMode("act");
+    await ctx.forceFence("off");
+    const d = await ctx.ask(BAND_B_CEO, { fenced: true });
+    // Treated as unfenced with the model off: stays open.
+    expect((await reload(d.id)).status).toBe("open");
   });
 
   it("on an unfenced run with the model off the card stays open", async () => {

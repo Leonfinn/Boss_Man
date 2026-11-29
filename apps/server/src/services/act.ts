@@ -41,6 +41,9 @@ export function actVerdict(i: ActInput): ActResult {
   const band = bandOf({ explain: i.explain });
   if (band === "A") return { act: false, why: "band A (a hard gate)" };
   if (band === "unknown") return { act: false, why: "band unknown (no explanation to read)" };
+  // Act settles only what the judge actually saw: a shell command. A card for a tool Boss Man doesn't recognise
+  // (a company tool server's tool) carries no arguments in its text, so neither judge saw what it sends (Jane, BOS-339).
+  if (!i.explain?.command?.trim()) return { act: false, why: "no shell command on the card, so the judge did not see what it does" };
   if (i.judgeVerdict !== "allow") return { act: false, why: `the rules judge said ${i.judgeVerdict}` };
   if (i.fenced) return { act: true, why: "band B on a fenced run, the rules judge allowed" };
   // Unfenced: the model must be switched on and allow too. Off, failed, pending or denied all mean advise.
@@ -69,5 +72,10 @@ export function createActCap(opts: { perHour?: number; now?: () => Date } = {}) 
     hits.set(companyId, kept);
     return true;
   }
-  return { take, cap: perHour };
+  /** Gives back the slot `take` spent, when the card could not be settled after all. */
+  function refund(companyId: string): void {
+    const list = hits.get(companyId);
+    list?.pop();
+  }
+  return { take, refund, cap: perHour };
 }

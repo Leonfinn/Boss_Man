@@ -31,6 +31,11 @@ describe("actVerdict (BOS-339)", () => {
     expect(actVerdict({ ...base, explain: BAND_B, ladderRung: "owner" })).toMatchObject({ act: false });
     expect(actVerdict({ ...base, explain: BAND_B, ladderRung: "scrum_master" })).toMatchObject({ act: false });
   });
+  it("never acts on a card with no shell command (a tool-server tool whose arguments no judge saw)", () => {
+    const tool = { title: "scrapling make_request", summary: "Runs mcp__scrapling__make_request." };
+    expect(actVerdict({ ...base, explain: tool, fenced: true, second: undefined })).toMatchObject({ act: false });
+    expect(actVerdict({ ...base, explain: { ...tool, command: "  " }, fenced: true, second: undefined })).toMatchObject({ act: false });
+  });
   it("never acts when the rules judge did not allow", () => {
     expect(actVerdict({ ...base, explain: BAND_B, judgeVerdict: "deny" })).toMatchObject({ act: false });
   });
@@ -54,5 +59,12 @@ describe("createActCap (BOS-339)", () => {
     // An hour later, room again.
     t += 60 * 60 * 1000;
     expect(cap.take("a")).toBe(true);
+  });
+  it("gives a slot back with refund, so a failed answer does not use up the hour", () => {
+    const cap = createActCap({ perHour: 1, now: () => new Date(0) });
+    expect(cap.take("a")).toBe(true);
+    cap.refund("a");
+    expect(cap.take("a")).toBe(true);
+    expect(cap.take("a")).toBe(false);
   });
 });
