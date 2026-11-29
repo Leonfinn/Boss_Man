@@ -579,7 +579,8 @@ describe("stale blockers (R21)", () => {
     const [d] = await ctx.db.select().from(decisions).where(eq(decisions.id, row!.id));
     expect(d).toMatchObject({ status: "open", tier: "ceo" });
     expect((d!.context as { ladder: { rung: string } }).ladder.rung).toBe("ceo");
-    expect(await ctx.db.select().from(wakes)).toEqual([expect.objectContaining({ agentId: ctx.ceo.id, reason: "decision" })]);
+    // The worker's own Backlog ticket now makes the idle-agents ask fire (BOS-2997); that wake isn't what this test is about.
+    expect(await ctx.db.select().from(wakes).where(and(ne(wakes.reason, "idle agents"), ne(wakes.reason, "ceo reply")))).toEqual([expect.objectContaining({ agentId: ctx.ceo.id, reason: "decision" })]);
     expect((await ctx.sweep()).staleBlockers.raised).toBe(0); // not raised a second time
 
     // The CEO's answer carries out the owner's options.
