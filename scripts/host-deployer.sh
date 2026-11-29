@@ -950,7 +950,7 @@ report_publish() { # a whole report file
 # ROOT owns, files root 755, so that user only reads and runs them and nothing root writes passes through a folder the
 # user could change, and a folder they could have swapped is never used. Returns its path; empty with a line on error.
 report_make_copy() { # uid gid base: writes <base>/copy/host-report.sh (root 755), traversable to the run's owner
-  local uid=$1 gid=$2 base=$3 src stage dst rc=0 as_owner
+  local uid=$1 gid=$2 base=$3 src stage dst rc=0
   src="$(report_script)"
   # CEO/Jane (round 6): root never opens, stats-then-uses or copies a path inside the checkout. Everything below that
   # touches the source runs as the checkout's owner (`setpriv`), so a symlink, a hardlink or a check-then-use race can
