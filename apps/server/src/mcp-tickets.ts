@@ -571,7 +571,8 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           if (!has) await addTicketDependency(db, { companyId: scope.companyId, blockedTicketId: ticketId, blockerDecisionId: cardId, actor: { type: "agent", agentId: scope.agentId ?? null }, hold: true });
           waitsLines.push(`waits on card ${cardId}`);
         }
-        // BOS-2643: criteria set at assignment (BOS-2302's were) get the same split as at creation; only on an unmerged code ticket.
+        // BOS-2643: criteria set at assignment (BOS-2302's were) get the same split as at creation, on a code ticket not done;
+        // BOS-3016: after its merge too, then the check waits for the build's close instead of its merge.
         const [nowAssigned] = acceptanceCriteria !== undefined ? await db.select({ id: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
         const longWatches = acceptanceCriteria !== undefined ? await openLongWatchChecks(db, work, ticketId, { byAgentId: scope.agentId, assigneeAgentId: nowAssigned?.id ?? null }) : [];
         const [me] = scope.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
