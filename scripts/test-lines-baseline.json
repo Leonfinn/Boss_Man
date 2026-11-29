@@ -121,7 +121,7 @@
     "scripts/check-quick.test.sh": 7,
     "scripts/deploy-staging.test.sh": 3,
     "scripts/deploy.test.sh": 6,
-    "scripts/host-deployer.test.sh": 32,
+    "scripts/host-deployer.test.sh": 5,
     "scripts/install-deployer.test.sh": 2,
     "scripts/install-images.test.sh": 7,
     "scripts/install.test.sh": 2,

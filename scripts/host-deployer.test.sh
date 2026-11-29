@@ -116,6 +116,13 @@ fdfacts() { # dir: writes <dir>/host-report.sh
   mkdir -p "$1"
   sed "s#^export PATH=.*#export PATH=$1:\$PATH#" "$here/host-report.sh" >"$1/host-report.sh"; chmod +x "$1/host-report.sh"
 }
+# A recorded docker read, or nothing when that read was not made (a failed read records no fact). Kept out of the
+# <(...) process substitutions below: ShellCheck counts a redirect there for the whole script (SC2312), and this
+# helper says the same thing once (BOS-2890, Rod's must-fix).
+fct() { # dir: every read recorded under <dir>, one read per line (a missing read contributes nothing)
+  local f t
+  for f in "$1"/docker.*.txt; do t="$(cat "$f" || true)"; printf '%s\n' "$t"; done
+}
 # BOS-2890: the docker socket is root's, so root reads the docker facts and hands them over. Stands in for root's read:
 # it makes the same docker calls the reporter's block makes, in the same order, and records each under the same
 # <verb>.<sha256 of args> name (dk_key in both scripts) that docker_read looks up. <dir>-facts is then handed over.
@@ -133,10 +140,10 @@ fdreport_facts() { # dir: fills <dir>-facts from the fake docker, as root's read
   # BOS-2890: the two reads are joined with a newline, exactly as the deployer and the reporter join them. A recorded
   # read has no trailing newline, so `cat`-ing the files back to back would glue the last Compose row to the first
   # launcher row, which is the bug Rod's review found.
-  done < <(printf '%s\n' "$(cat "$fdir/docker.$(printf '%s\0' ps -a --filter label=com.docker.compose.project --format "$fmt_ps" | sha256sum | cut -c1-24).txt" 2>/dev/null)" "$(cat "$fdir/docker.$(printf '%s\0' ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps" | sha256sum | cut -c1-24).txt" 2>/dev/null)")
+  done < <(fct "$fdir")
   # Health reads for every id (a running container can be unhealthy); exit code and restart policy for the stopped ones.
   local allids="" lst
-  lst="$(printf '%s\n' "$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter label=com.docker.compose.project --format "$fmt_ps" | sha256sum | cut -c1-24)").txt" 2>/dev/null)" "$(cat "$fdir/$(printf 'docker.%s' "$(printf '%s\0' ps -a --filter label=boss-man.launcher=1 --format "$fmt_ps" | sha256sum | cut -c1-24)").txt" 2>/dev/null)")"
+  lst="$(fct "$fdir")"
   while IFS=$'\t' read -r cid _ _ _; do
     [[ $cid =~ ^[0-9a-f]{6,64}$ ]] || continue
     case " $allids " in *" $cid "*) continue ;; esac
@@ -636,13 +643,15 @@ if [[ $(id -u) == 0 ]]; then
   printf '#!/usr/bin/env bash\nid -u >"%s/probe-as-uid"\nexit 255\n' "$T" >"$T/probe-ssh"; chmod +x "$T/probe-ssh"
   chown "$TEST_OWNER" "$T/probe-ssh"
   chmod 777 "$T"
-  env HOME="$T" git -C "$RO/src" init -q 2>/dev/null
+  env HOME="$T" git -C "$RO/src" init -q
   env HOME="$T" git -C "$RO/src" config core.sshCommand "$T/probe-ssh"
+  # test-lines-ok: a second `remote add` for an origin that already exists should fail, and its message is not the subject
   env HOME="$T" git -C "$RO/src" remote add origin "ssh://someone@git.example.test/repo.git" 2>/dev/null
   chown -R "$TEST_OWNER" "$RO/src"
   rm -f "$T/probe-as-uid" "$RO/deployer/state/repo-probe"
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
-  [[ $(cat "$T/probe-as-uid" 2>/dev/null) == "$owner_uid" ]] || fail "the repo probe's git ran as uid '$(cat "$T/probe-as-uid" 2>/dev/null)', not the checkout owner $owner_uid (BOS-2890, CEO round 6)"
+  probe_uid="$(cat "$T/probe-as-uid" || true)"
+  [[ $probe_uid == "$owner_uid" ]] || fail "the repo probe's git ran as uid '$probe_uid', not the checkout owner $owner_uid (BOS-2890, CEO round 6)"
   rm -f "$T/probe-as-uid" "$T/probe-ssh" "$RO/deployer/state/repo-probe"
   rm -rf "$RO/src/.git"
   chown -R "$TEST_OWNER" "$RO/src"
@@ -661,7 +670,7 @@ if [[ $(id -u) == 0 ]]; then
   took=$(($(date +%s) - t0))
   flock -n "$RO/deployer/lock" true || fail "a leftover reporter child kept the deploy lock (BOS-2890, Jane's blocking 1)"
   ((took < 120)) || fail "a leftover reporter child stretched the tick past its limit ($took s) (BOS-2890)"
-  pkill -f "sleep 600\.$detach_marker" 2>/dev/null || true
+  pkill -f "sleep 600\.$detach_marker" || true
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane's blocking 2: a checkout owned by root publishes nothing and says why. A docker-group owner DOES publish: the
   # reporter runs with `--clear-groups`, so it never has the docker group and cannot reach the socket (BOS-2890, Dougal
@@ -672,14 +681,14 @@ if [[ $(id -u) == 0 ]]; then
   [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a root-owned checkout still published a report (BOS-2890)"
   has "$T/out" "owned by root"
   chown -R "$TEST_OWNER" "$RO/src"
-  if ! getent group docker >/dev/null 2>&1; then groupadd -g 99 docker 2>/dev/null || true; fi
-  usermod -aG docker "$TEST_OWNER" 2>/dev/null || true
+  getent group docker >/dev/null 2>&1 || groupadd -g 99 docker
+  usermod -aG docker "$TEST_OWNER"
   rm -f "$RO/deployer/outbox/host.json"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
-  if id -nG "$TEST_OWNER" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+  if id -nG "$TEST_OWNER" | tr ' ' '\n' | grep -qx docker; then
     [[ -e $RO/deployer/outbox/host.json ]] || fail "a docker-group checkout owner published no report (BOS-2890, the run clears groups, so it is safe)"
     hasnt "$T/out" "docker group"
-    gpasswd -d "$TEST_OWNER" docker >/dev/null 2>&1 || true
+    gpasswd -d "$TEST_OWNER" docker
   fi
   # Jane's blocking (symlink hole): the reporter runs as the checkout's owner and must not be able to write into, or
   # replace, the folder root hands the docker facts over in. Root makes and fills $run/docker itself (755, files 644)
@@ -689,6 +698,7 @@ if [[ $(id -u) == 0 ]]; then
   printf 'docker.keep\n' >"$RO/deployer/state/report-docker/docker.keep.txt"
   printf 'root-only\n' >"$RO/docker-target"; chmod 600 "$RO/docker-target"
   # shellcheck disable=SC2016,SC2183 # the fake reporter's own script body: its "$(...)" runs when it does, as the owner; its printf has the 2 args on its own line
+  # test-lines-ok: this fake reporter is SUPPOSED to fail to write and to swap the folder, and records that it did not
   printf '#!/usr/bin/env bash\nd="${BOSSMAN_REPORT_DOCKER_DIR:-}"; have=no; w=no; s=no\n[ -n "$d" ] && [ -d "$d" ] && have=yes\n[ -n "$d" ] && [ -w "$d" ] && w=yes\n[ -n "$d" ] && printf x >>"$d/docker.keep.txt" 2>/dev/null && w=wrote\nrm -f "$d" 2>/dev/null && ln -s "$(dirname "$d")/target" "$d" 2>/dev/null && s=swapped\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": [], \\"dockerHanded\\": \\"%s\\", \\"dockerWrite\\": \\"%s\\", \\"dockerSwap\\": \\"%s\\"}\\n" "$have" "$w" "$s"\n' >"$RO/src/scripts/host-report.sh"
   chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   rm -f "$RO/deployer/outbox/host.json"
@@ -696,7 +706,7 @@ if [[ $(id -u) == 0 ]]; then
   if [[ -s $RO/deployer/outbox/host.json ]] && grep -q '"dockerWrite"' "$RO/deployer/outbox/host.json"; then
     node -e 'const h=require(process.argv[1]);if(h.dockerHanded!=="yes"||h.dockerWrite!=="no"||h.dockerSwap!=="no"){console.error("docker handover folder: handed="+h.dockerHanded+" write="+h.dockerWrite+" swap="+h.dockerSwap);process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "the docker handover folder was not handed over read-only (BOS-2890, Jane's symlink hole)"
   fi
-  [[ $(cat "$RO/docker-target" 2>/dev/null) == root-only ]] || fail "a planted link let the owner's run change a root file (BOS-2890, Jane's symlink hole)"
+  [[ $(cat "$RO/docker-target") == root-only ]] || fail "a planted link let the owner's run change a root file (BOS-2890, Jane's symlink hole)"
   rm -f "$RO/docker-target"
   # Freddy (round 4) + CEO round 6: a merged change could point the checkout's reporter at a root-only file for root to
   # read. Root must never open it as root: it reads the reporter as the owner, so a link to a root-only file yields
@@ -711,11 +721,11 @@ if [[ $(id -u) == 0 ]]; then
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a symlinked reporter still published a report (BOS-2890, Freddy's symlink blocker)"
   has "$T/out" "is a symlink"
-  [[ $(cat "$RO/link-target" 2>/dev/null) == "$secret" ]] || fail "root followed the symlinked reporter and changed its target (BOS-2890, Freddy's symlink blocker)"
+  [[ $(cat "$RO/link-target") == "$secret" ]] || fail "root followed the symlinked reporter and changed its target (BOS-2890, Freddy's symlink blocker)"
   hasnt "$T/out" "$secret"
   hasnt "$RO/deployer/deployer.log" "$secret"
   # No leftover copy of the reporter anywhere root would run again, and the secret is not in one.
-  while IFS= read -r leftover; do hasnt "$leftover" "$secret"; done < <(find "$RO/deployer" -name 'host-report.sh' -type f 2>/dev/null)
+  while IFS= read -r leftover; do hasnt "$leftover" "$secret"; done < <(find "$RO/deployer" -name 'host-report.sh' -type f)
   rm -f "$RO/link-target"
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane (round 5): the -L check and a root cp are two steps, so a background process as the owner could swap the file
@@ -738,6 +748,7 @@ if [[ $(id -u) == 0 ]]; then
   chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   rm -f "$RO/deployer/outbox/host.json"
   # shellcheck disable=SC2016 # this tiny shell is the one run by bash -c: its $1 is for it to expand
+  # test-lines-ok: fd 4 is opened on /dev/null on purpose, a spare descriptor the reporter must not inherit
   env BOSSMAN_DEPLOYER="$RO/deployer" bash -c 'exec 4>/dev/null; exec "$1" --report' _ "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true
   if [[ -s $RO/deployer/outbox/host.json ]]; then
     node -e 'const h=require(process.argv[1]);const f=" "+(h.fdlist||"")+" ";if(/ 4 | 9 /.test(f)){console.error("fds: "+f);process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "a fd other than 0/1/2 reached the reporter (BOS-2890, Jane's condition 3)"
@@ -1098,17 +1109,17 @@ if [[ $1 == stats ]]; then # stats --no-stream --format {{.MemUsage}} <id>
 fi
 if [[ $1 == inspect && $3 == *compose.project* ]]; then echo bmtest; exit 0; fi # the project label (BOS-487)
 if [[ $1 == inspect && $3 == "{{.State.StartedAt}}" ]]; then # the start time of the database (BOS-487)
-  echo "docker inspect $*" >>"$DL"; cat "$W/started.db" 2>/dev/null || true; exit 0
+  echo "docker inspect $*" >>"$DL"; cat "$W/started.db" || true; exit 0
 fi
 if [[ $1 == inspect ]]; then # inspect -f <format> cid<service>: id, start, restarts, oom, running, exit code (BOS-488)
-  s=${4#cid}; f() { cat "$W/$1.$s" 2>/dev/null || echo "$2"; }
+  s=${4#cid}; f() { cat "$W/$1.$s" || echo "$2"; }
   r=false; [[ -e $W/running.$s ]] && r=true
   echo "cid$s $(f start 2026-11-07T08:00:00Z) $(f restarts 0) $(f oom false) $r $(f exit 0)"; exit
 fi
 if [[ $1 == builder ]]; then echo "builder $*" >>"$DL"; echo "Total: 1GB"; exit "${FAKE_PRUNE_RC:-0}"; fi # BOS-2924
 [[ $1 == compose ]] || exit 99
 shift; a="$*"; echo "docker $a" >>"$DL"
-role() { cat "$W/role.$1" 2>/dev/null || echo down; }
+role() { cat "$W/role.$1" || echo down; }
 ready() { # colour: the JSON /api/ready would print
   [[ -e $W/running.$1 ]] || exit 1
   printf '{"ok": true, "db": true, "version": "1", "commit": "%s", "role": "%s"}\n' "$(cat "$W/commit.$1")" "$(role "$1")"
@@ -1116,7 +1127,7 @@ ready() { # colour: the JSON /api/ready would print
 case "$a" in
   "ps -q "*) x=${a#ps -q }; x=${x#server-}; if [[ -e $W/cid.$x ]]; then cat "$W/cid.$x"; elif [[ -e $W/running.$x ]]; then echo cid; fi ;;
   "ps -aq "*) x=${a#ps -aq }; x=${x#server-}; [[ -e $W/running.$x || -e $W/exists.$x ]] && echo "cid$x" || true ;;
-  "exec -T db psql"*) cat "$W/pgstart" 2>/dev/null || echo "2026-11-07 08:00:00.5+00" ;;
+  "exec -T db psql"*) cat "$W/pgstart" || echo "2026-11-07 08:00:00.5+00" ;;
   "--project-name "*" config --hash"*) # one line per svc-<name> file in the unpacked commit, as Compose's --hash prints them
     [[ -z ${FAKE_NO_HASH:-} ]] || { echo "unknown flag: --hash" >&2; exit 1; }
     [[ -z ${FAKE_NO_RENDER:-} ]] || exit 1
@@ -1145,7 +1156,7 @@ case "$a" in
   "exec -T proxy wget -q -T 3 -O /dev/null http://server-"*-front:*)
     echo "front-check" >>"$DL"
     [[ -z ${FAKE_NO_FRONT:-} ]] || exit 1
-    if [[ -n ${FAKE_FRONT_FLAKY:-} ]]; then n=$(cat "$W/flaky" 2>/dev/null || echo 0); echo $((n + 1)) >"$W/flaky"; ((n >= FAKE_FRONT_FLAKY)) || exit 1; fi ;;
+    if [[ -n ${FAKE_FRONT_FLAKY:-} ]]; then n=$(cat "$W/flaky" || echo 0); echo $((n + 1)) >"$W/flaky"; ((n >= FAKE_FRONT_FLAKY)) || exit 1; fi ;;
   "exec -T proxy wget"*)
     live=$(sed -n 's/^[[:space:]]*reverse_proxy server-\(blue\|green\)\(-front\)\{0,1\}:.*/\1/p' "$BOSSMAN_DEPLOYER/proxy/active.caddy")
     [[ ${FAKE_VERIFY_FAIL:-} != "$live" ]] || exit 1
@@ -1158,7 +1169,7 @@ esac
 FAKE
 chmod +x "$T/bin/docker"
 export DL W
-live_is() { grep -q "Live colour: $1" "$D/proxy/active.caddy" || fail "proxy include should name $1: $(cat "$D/proxy/active.caddy") OUT: $(cat "$T/out" "$D/deployer.log" 2>/dev/null | tail -15)"; }
+live_is() { grep -q "Live colour: $1" "$D/proxy/active.caddy" || fail "proxy include should name $1: $(cat "$D/proxy/active.caddy") OUT: $(cat "$T/out" "$D/deployer.log" | tail -15)"; }
 order() { # log-file pattern...: each pattern must appear after the previous one
   local f=$1 n=0 m; shift
   for pat in "$@"; do
@@ -1251,7 +1262,7 @@ order "$DL" "signal USR2 green" "image image prune --force --filter until=72h"
 ! grep -Eq "image prune.* (-a|--all)( |$)" "$DL" || fail "the image prune removes tagged images"
 order "$DL" "daily folder ready" "ensure backup service" # BOS-2221: folder exists before the service starts
 [[ $(stat -c %u "$BOSSMAN_BACKUP_DIR/daily") == "$(stat -c %u "$BOSSMAN_BACKUP_DIR")" ]] || fail "daily folder owner differs from the backup folder"
-ls "$BOSSMAN_BACKUP_DIR"/bossman-*.sql.gz >/dev/null 2>&1 || fail "no backup written"
+ls "$BOSSMAN_BACKUP_DIR"/bossman-*.sql.gz >/dev/null || fail "no backup written"
 for f in "$BOSSMAN_BACKUP_DIR"/bossman-*.sql.gz; do [[ $(stat -c %a "$f") == 600 ]] || fail "backup $f is not mode 600"; done
 live_is green
 [[ $(cat "$W/built.green") == "$b1" && $(git -C "$T/src" rev-parse HEAD) == "$b1" ]] || fail "idle colour not built at the commit / checkout not moved"
@@ -1485,7 +1496,7 @@ hasnt "$DL" "signal"; live_is blue
 
 # 30. A run that was cut off (status stuck on "running"): the next tick marks it failed, puts the checkout back on what answers,
 # drops a trial window for a version that is not running, and touches no container (BOS-494).
-reset_world blue "$P"; git -C "$T/src" fetch -q origin 2>/dev/null || true; git -C "$T/src" reset -q --hard "$b1"
+reset_world blue "$P"; git -C "$T/src" fetch -q origin || true; git -C "$T/src" reset -q --hard "$b1"
 printf '{"id": "%s", "target": "server", "result": "running", "message": "Running", "from_commit": "%s", "to_commit": "%s", "started": "2026-11-04T23:05:00Z", "ended": "", "at": "2026-11-04T23:05:00Z", "backup": ""}\n' "11111111-1111-1111-1111-111111111111" "$P" "$b1" >"$D/outbox/status.json"
 printf 'old=blue new=green deadline=%s commit=%s prev=%s\n' "$(($(date +%s) + 900))" "$b1" "$P" >"$D/state/soak"
 : >"$DL"; bg
@@ -2022,7 +2033,7 @@ if [[ $1 == ps ]]; then printf '%s' "${PL_CIDS-abc123def456}" | tr ' ' '\n' | gr
 shift 3; cid=$1; shift; [[ $1 == ntfy ]] || exit 98; shift
 if [[ -n ${PL_FAIL:-} && $1 == "$PL_FAIL" ]]; then echo "boom: the password is ${NTFY_PASSWORD:-none}" >&2; exit 1; fi
 case "$1 $2" in
-  "token list") grep -q . "$PLW/tokens.$3" 2>/dev/null && printf 'user %s (role: user, tier: none)\n- %s (no label), never expires\n' "$3" "$(cat "$PLW/tokens.$3")" || printf 'user %s (role: user, tier: none)\n' "$3" ;;
+  "token list") grep -q . "$PLW/tokens.$3" && printf 'user %s (role: user, tier: none)\n- %s (no label), never expires\n' "$3" "$(cat "$PLW/tokens.$3")" || printf 'user %s (role: user, tier: none)\n' "$3" ;;
   "token add") [[ $3 == bossman-publish ]] || exit 97; printf 'tk_%s' "$(printf 'a%.0s' $(seq 1 29))" >"$PLW/tokens.$3"; printf 'token %s created for user %s, never expires\n' "$(cat "$PLW/tokens.$3")" "$3" ;;
   "user list") [[ -n ${PL_NOPUB:-} ]] || printf 'user bossman-publish (role: user, tier: none)\n- write-only access to topic x\n'; sed 's/.*/user & (role: user, tier: none)/' "$PLW/users" ;;
   "user add") [[ $3 == --role=user && ${NTFY_PASSWORD:-} =~ ^[A-Za-z0-9]{24}$ ]] || exit 97; echo "$4" >>"$PLW/users"; printf '%s' "$NTFY_PASSWORD" >"$PLW/pw.$4" ;;
@@ -2033,8 +2044,8 @@ esac
 FAKE
 chmod +x "$PL/bin/docker"
 export PLLOG PLW
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$PL/key.pem" 2>/dev/null
-pubb64() { openssl pkey -in "$1" -pubout -outform DER 2>/dev/null | base64 -w0; }
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$PL/key.pem"
+pubb64() { openssl pkey -in "$1" -pubout -outform DER | base64 -w0; }
 PUB="$(pubb64 "$PL/key.pem")"
 plreq() { # action user topic pubkey [id]: write a request the way the server does; sets PLID
   PLID="${5:-$(node -e 'console.log(crypto.randomUUID())')}"
@@ -2047,7 +2058,7 @@ plres() { jget "$PD/outbox/phone-login.json" "$1"; }
 unseal() { jget "$PD/outbox/phone-login.json" sealed | base64 -d | openssl pkeyutl -decrypt -inkey "$PL/key.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256; }
 no_plaintext() { # the password must be in nothing the deployer or the log wrote, nor on any command line
   [[ -n $1 ]] || fail "empty password"
-  ! grep -rqF -- "$1" "$PD" "$PLLOG" "$T/out" "$T/hook.out" 2>/dev/null || fail "the password is in the clear in: $(grep -rlF -- "$1" "$PD" "$PLLOG" "$T/out" 2>/dev/null)"
+  ! grep -rqF -- "$1" "$PD" "$PLLOG" "$T/out" "$T/hook.out" || fail "the password is in the clear in: $(grep -rlF -- "$1" "$PD" "$PLLOG" "$T/out" "$T/hook.out")"
 }
 # PL1. Create: the user is added with the role and access fixed here, and the password comes back sealed only.
 plreq create phone-read alerts "$PUB"; plhost
@@ -2081,8 +2092,8 @@ echo owner-admin >>"$PLW/users"
 plreq reset owner-admin alerts "$PUB"; : >"$PLLOG"; plhost
 [[ $(plres result) == rejected ]] || fail "PL4b: $(cat "$PD/outbox/phone-login.json")"; [[ $(plx) == 0 ]] || fail "PL4b: the container was used: $(cat "$PLLOG")"
 # PL5. Bad fields are refused before docker is touched: user, reserved user, topic, key (bad, tiny, not RSA), action.
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024 -out "$PL/small.pem" 2>/dev/null
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$PL/ec.pem" 2>/dev/null
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024 -out "$PL/small.pem"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$PL/ec.pem"
 for bad in "create Bad_User alerts $PUB" "create ab alerts $PUB" "create admin alerts $PUB" "create bossman-publish alerts $PUB" "create phone-two alerts $PUB" "reset phone-reader alerts $PUB" "create phone-read al/erts $PUB" "create phone-read alerts.x $PUB" \
   "create phone-read alerts bm90LWEta2V5" "create phone-read alerts $(pubb64 "$PL/small.pem")" "create phone-read alerts $(pubb64 "$PL/ec.pem")" "delete phone-read alerts $PUB"; do
   # shellcheck disable=SC2086 # the words are split on purpose
