@@ -125,7 +125,9 @@ beforeAll(async () => {
   await new Promise<void>((r) => server!.listen(0, "127.0.0.1", () => r()));
   const addr = server!.address();
   base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
-});
+  // The hook may run the web build above, which has its own 240 s deadline; vitest's 30 s default hook limit cut it
+  // off on a slow GitHub runner (BOS-2983). This still fails a build that hangs, at the build's limit plus a margin.
+}, 300_000);
 afterAll(async () => {
   await new Promise<void>((r) => (server ? server.close(() => r()) : r()));
 });
