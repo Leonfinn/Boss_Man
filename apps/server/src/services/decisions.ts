@@ -3582,6 +3582,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // The server's own guard (BOS-149): a CEO answer may never settle an owner-only card, whatever the tool text says.
       // The permission judge (BOS-339) is not the CEO and never reaches this path with an owner-tier card (the caller
       // checks tier "ceo"), so its own refusal rules are enforced where it is wired, not here.
+      // The judge settles in the background (the model's answer lands up to 5 s after the card was inserted), and a
+      // dropped CEO wake in that window moves the card to the owner. Re-read here, so the judge can never settle a
+      // card that has left the CEO's tier or ladder (BOS-339 review).
+      if (extra.settledByJudge && (d.tier !== "ceo" || (d.context as { ladder?: { rung?: string } }).ladder?.rung !== undefined && (d.context as { ladder?: { rung?: string } }).ladder?.rung !== "ceo")) {
+        throw new AnswerError("The permission judge only settles a card on the CEO's tier and ladder rung.");
+      }
       if (extra.settledBy) {
         // The Scrum Master settles its own alerts through `settledBy` too, so the "not yours yet" rung
         // rule only applies when the settler is the CEO (BOS-64) — the rest of the refusal does not.
@@ -3697,7 +3703,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                 ? { context: mergeContext({ answerNote: ownerNote }) }
                 : {}),
         })
-        .where(and(eq(decisions.id, id), eq(decisions.status, "open"), eq(decisions.tier, d.tier), ...(extra.by === "ceo" ? [sql`${decisions.context}->'advice'->>'state' = 'asking'`] : [])))
+        .where(and(eq(decisions.id, id), eq(decisions.status, "open"), eq(decisions.tier, d.tier), ...(extra.settledByJudge ? [eq(decisions.tier, "ceo")] : []), ...(extra.by === "ceo" ? [sql`${decisions.context}->'advice'->>'state' = 'asking'`] : [])))
         .returning({ id: decisions.id });
       // Only the request that closed the card saves the rule, so a double tap or retry cannot save it twice.
       if (row) await saveRule?.(h);

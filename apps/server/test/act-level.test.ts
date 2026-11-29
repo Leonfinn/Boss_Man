@@ -177,4 +177,42 @@ describe("act level: settling a card (BOS-339)", () => {
     expect((await reload(push.id)).tier).toBe("owner");
     expect((await reload(secret.id)).status).toBe("open");
   });
+
+  // BOS-339 review: the judge settles in the background (the model answers up to 5 s after the card was inserted),
+  // and a dropped CEO wake in that window moves the card to the owner. answer() re-reads the tier and ladder then,
+  // and the close is also guarded on tier "ceo", so the judge's answer refuses and the owner's card stays open.
+  async function slowModelAsk() {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    ctx.close && (await ctx.close());
+    ctx = await setup(async () => (await gate, answerAllow()));
+    await ctx.forceMode("act");
+    await ctx.turnOnModel();
+    const d = await ctx.ask(BAND_B_CEO);
+    expect((await reload(d.id)).status).toBe("open");
+    return { d, release };
+  }
+
+  it("the judge never settles a card that moved to the owner's tier before its answer landed", async () => {
+    __setActLevelUnlockedForTests(true);
+    const { d, release } = await slowModelAsk();
+    // The CEO's wake is dropped while the model is still answering: the ladder hands the card to the owner.
+    await ctx.db.update(decisions).set({ tier: "owner" }).where(eq(decisions.id, d.id));
+    release();
+    await ctx.decisions.drainSecondOpinions();
+    const after = await reload(d.id);
+    expect(after.status).toBe("open");
+    expect(after.tier).toBe("owner");
+    expect((after.context as { settled?: unknown }).settled).toBeUndefined();
+  });
+
+  it("the judge refuses a card whose stored ladder rung moved past the CEO", async () => {
+    __setActLevelUnlockedForTests(true);
+    const { d, release } = await slowModelAsk();
+    const context = { ...(d.context as object), ladder: { rung: "owner", since: new Date().toISOString(), ticketId: null, about: [], hops: [] } };
+    await ctx.db.update(decisions).set({ context }).where(eq(decisions.id, d.id));
+    release();
+    await ctx.decisions.drainSecondOpinions();
+    expect((await reload(d.id)).status).toBe("open");
+  });
 });
