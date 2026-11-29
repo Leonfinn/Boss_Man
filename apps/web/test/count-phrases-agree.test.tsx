@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WATCH_WORDS } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Board } from "../src/pages/Board";
 import { Dashboard } from "../src/pages/Dashboard";
@@ -19,7 +20,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const sha = "a".repeat(40);
+/** The page's text with a space between elements. body.textContent runs them together ("3 watchingHow the board works"), and the helper then finds no number for the phrase. */
+function pageText(): string {
+  const parts: string[] = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) parts.push(n.textContent ?? "");
+  return parts.join(" ");
+}
+
+const sha ="a".repeat(40);
 const company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] } as unknown as Company;
 const card = (over: Record<string, unknown>) => ({ systemState: "ready", outcome: null, assigneeAgentId: null, assignedToOwner: false, dueDate: null, blockedBy: [], branch: null, risk: null, planFirst: false, plan: null, planApprovedAt: null, ...over });
 
@@ -55,14 +64,19 @@ describe("one count phrase, one number (BOS-3043)", () => {
       "/api/risk-tiers": [],
     });
     render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
-    const lane = await screen.findByRole("region", { name: "Merged" });
-    const total = Number(within(lane).getByTestId("lane-merged-total").textContent);
+    // Found by its count, not its name, so a changed heading still reaches the phrase check below.
+    const totalEl = await screen.findByTestId("lane-merged-total");
+    const lane = totalEl.closest("header")!;
+    const total = Number(totalEl.textContent);
     expect(total).toBe(5);
     // The fixture really shows the phrases, so a pass is not an empty page.
     expect(screen.getByTestId("standing-watching").textContent).toContain("3 watching");
     expect(screen.getByTestId("standing-waitingGoLive").textContent).toContain("2 waiting for go-live");
-    const text = document.body.textContent ?? "";
-    expect(phrasesWithTwoNumbers(text, [{ phrase: within(lane).getByRole("heading", { level: 2 }).textContent ?? "", n: total }])).toEqual([]);
+    const text = pageText();
+    // A heading like "Merged, watching" names each of its comma parts with the heading's number.
+    const heading = within(lane).getByRole("heading", { level: 2 }).textContent ?? "";
+    const heads = heading.split(",").map((p) => ({ phrase: p.trim(), n: total }));
+    expect(phrasesWithTwoNumbers(text, heads)).toEqual([]);
   });
 
   it("Dashboard", async () => {
@@ -81,6 +95,6 @@ describe("one count phrase, one number (BOS-3043)", () => {
     await screen.findByTestId("standing-watching");
     expect(screen.getByTestId("standing-watching").textContent).toContain("3 watching");
     expect(screen.getByTestId("standing-waitingGoLive").textContent).toContain("2 waiting for go-live");
-    expect(phrasesWithTwoNumbers(document.body.textContent ?? "")).toEqual([]);
+    expect(phrasesWithTwoNumbers(pageText())).toEqual([]);
   });
 });
