@@ -116,6 +116,23 @@ describe("check dispatcher", () => {
     expect(broken.sent[0]!.command).not.toHaveProperty("scanList");
   });
 
+  it("tells the runner each job's kind, read at dispatch, so a lifted pre-review job goes out as merge (BOS-2977)", async () => {
+    const s = await setup();
+    await s.req("kd1");
+    const merge = await s.req("kd2", { kind: "merge" });
+    // A full pre-review job still queued is lifted to merge by a merge request for its tree (enqueueIn).
+    const lifted = await s.req("kd3", { scope: "full" });
+    const lift = await s.q.enqueue({ companyId: s.runner.companyId, projectId: lifted.projectId, ticketId: lifted.ticketId, kind: "merge", scope: "full", commit: lifted.commit, tree: "kd3" });
+    expect(lift).toMatchObject({ reused: "live", job: { id: lifted.id, kind: "merge" } });
+    await s.db.insert(settings).values({ key: "check_slots", value: 3 });
+    await s.d.pump();
+    const kindOf = (tree: string) => s.sent.find((x) => x.command.commit === `c-${tree}`)?.command.kind;
+    expect(kindOf("kd1")).toBe("pre_review");
+    expect(kindOf("kd2")).toBe("merge");
+    expect(merge.kind).toBe("merge");
+    expect(kindOf("kd3")).toBe("merge");
+  });
+
   it("says so once when a set private-details list can't be read (BOS-1093)", async () => {
     const logs: string[] = [];
     const told: Array<{ title: string; body: string }> = [];

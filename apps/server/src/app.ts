@@ -1579,7 +1579,12 @@ export async function buildApp(opts: AppOptions) {
     },
   });
   ciPreflightLate = ciPreflight;
-  const checkRequests = checkRequestService(db, { preflight: ciPreflight, command: async (scope, projectId) => { if (scope === "quick") return "scripts/check-quick.sh"; const [p] = await db.select({ v: projects.verifyCommand }).from(projects).where(eq(projects.id, projectId)); return p?.v ?? "scripts/check-all.sh"; }, diff: (runnerId, projectId, ticketId) => runners.request<WorkspaceDiff>(runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId }), 60_000) });
+  const checkRequests = checkRequestService(db, { preflight: ciPreflight, command: async (scope, projectId) => { if (scope === "quick") return "scripts/check-quick.sh"; const [p] = await db.select({ v: projects.verifyCommand }).from(projects).where(eq(projects.id, projectId)); return p?.v ?? "scripts/check-all.sh"; }, diff: async (runnerId, projectId, ticketId) => {
+    // BOS-2984: measured from the merge-base with the default branch, like the review diff. From the recorded start, a branch
+    // moved onto a newer main counted main's CI and image files as its own and got GitHub's CI run before review for them.
+    const [p] = await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, projectId));
+    return runners.request<WorkspaceDiff>(runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId, ...(p?.defaultBranch ? { baseRef: p.defaultBranch } : {}) }), 60_000);
+  } });
   // A restart loses the in-memory GitHub-CI pre-flight runs; start those again once runners have had time to reconnect.
   // Runners may come back later than 60 s after an update, so tickets skipped for want of one are retried every 2 minutes for 30 minutes.
   const stopPreflightRecover = ciPreflight.recoverRepeatedly({ firstMs: 60_000, everyMs: 120_000, forMs: 30 * 60_000 });

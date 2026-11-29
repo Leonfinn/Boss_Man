@@ -4,6 +4,21 @@
 
 export const DIFF_PAGE_CHARS = 60_000;
 
+/**
+ * BOS-2986: the warning that heads a review diff the runner couldn't measure from the default branch (BOS-2984's
+ * `staleBase`). The runner fell back to the ticket's recorded start, which can sit hours behind the branch's real base,
+ * so main's own changes show up as the branch's: BOS-2956's one-file branch listed 120 files. Empty when the base is good.
+ */
+export function staleBaseWarning(staleBase: string | undefined): string {
+  if (!staleBase) return "";
+  return `WARNING: this diff could not be measured from the main branch (${staleBase}). It is measured from the ticket's recorded start instead, so the files and patch below can include changes main made after that start, not only this branch's own. Don't judge the branch's scope from this list: ask for the diff again, or read the files you need with tickets file.\n\n`;
+}
+
+/** The header over the file list: says plainly when the list isn't only the branch's own changes. */
+export function diffFilesHeading(staleBase: string | undefined): string {
+  return staleBase ? "Files changed since the recorded start (may include main's changes, not only this branch's):" : "Files:";
+}
+
 type Section = { path: string; start: number };
 
 /** Where each file's part of a unified diff starts (a "diff --git a/x b/y" line). */

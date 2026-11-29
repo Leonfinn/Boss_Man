@@ -52,6 +52,19 @@ describe("CheckJobs", () => {
     expect(done.tail).toContain("FAIL  step");
   });
 
+  it("marks only a pre-review job BOSSMAN_PRE_REVIEW_CHECK, so a merge job or a kind-less one stays strict (BOS-2977)", () => {
+    const envs: Array<Record<string, string> | undefined> = [];
+    const ws = { runCommitCheck: (_s: unknown, _c: string, _t: number, hooks: { limitsEnv?: Record<string, string> }) => (envs.push(hooks.limitsEnv), new Promise<never>(() => {})) };
+    const jobs = new CheckJobs(ws as never, () => {});
+    const ids = ["31111111-1111-4111-8111-111111111111", "32111111-1111-4111-8111-111111111111", "33111111-1111-4111-8111-111111111111"];
+    jobs.run({ jobId: ids[0]!, projectId: P, commit: "abc1234", command: "x", kind: "pre_review" });
+    jobs.run({ jobId: ids[1]!, projectId: P, commit: "abc1234", command: "x", kind: "merge" });
+    jobs.run({ jobId: ids[2]!, projectId: P, commit: "abc1234", command: "x" });
+    expect(envs[0]).toMatchObject({ BOSSMAN_PRE_REVIEW_CHECK: "1" });
+    expect(envs[1]).not.toHaveProperty("BOSSMAN_PRE_REVIEW_CHECK");
+    expect(envs[2]).not.toHaveProperty("BOSSMAN_PRE_REVIEW_CHECK");
+  });
+
   it("a second check.run for the same job does not start it twice", () => {
     const f = fake();
     f.jobs.run({ jobId: J, projectId: P, commit: "abc1234", command: "x" });

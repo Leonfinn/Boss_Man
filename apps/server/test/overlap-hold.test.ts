@@ -9,7 +9,8 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
-import { OVERLAP_HOLD_KIND, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { recordDiffFiles } from "../src/services/branch-overlaps.js";
+import { OVERLAP_HOLD_KIND, overlapHold, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -117,6 +118,46 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect(await deps(b.id)).toEqual([]);
     expect((await row(b.id)).systemState).toBe("ready");
     expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} left the merge line without merging`);
+  });
+});
+
+describe("the hold reads the branch's own files, never main's (BOS-2984)", () => {
+  // review.recordFiles is "ask the runner for the diff, then recordDiffFiles": here the runner's answer is given, and the
+  // rest is the real path the scheduler takes before a ticket's reviews open.
+  const files = (...paths: string[]) => paths.map((path) => ({ path, added: 1, removed: 0 }));
+  const answering = (d: { files: ReturnType<typeof files>; staleBase?: string }) => ({ recordFiles: (id: string) => recordDiffFiles(ctx.db, id, d) });
+  const sameFilesNotes = async (id: string) => (await notes(id)).filter((n) => n.startsWith("Changes the same files"));
+
+  it("two branches that really change the same file: the same-files note on both and the hold, as before", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Deployer log line");
+    const held = await overlapHold(ctx.db, b.id, answering({ files: files("scripts/host-deployer.sh", "apps/server/src/y.ts") }));
+    expect(held.behind).toEqual([a.id]);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await deps(b.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
+    expect((await sameFilesNotes(b.id))[0]).toContain("scripts/host-deployer.sh");
+    expect(await sameFilesNotes(a.id)).toHaveLength(1);
+  });
+
+  it("a test-only branch whose diff came back from a stale base (main's files listed as its own): no note, no hold", async () => {
+    // BOS-2956 on 29 Nov: one test file, but the runner's diff from the copy's old start also listed main's deployer files.
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Tests for updater helpers", { diffFiles: ["apps/updater/test/x.test.ts"] });
+    const stale = answering({ files: files("apps/updater/test/x.test.ts", ...DEPLOYER), staleBase: "fetching origin failed: timed out" });
+    const held = await overlapHold(ctx.db, b.id, stale);
+    expect(held.held).toBe(false);
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await row(b.id)).diffFiles).toEqual(["apps/updater/test/x.test.ts"]);
+    expect(await deps(b.id)).toEqual([]);
+    expect(await sameFilesNotes(b.id)).toEqual([]);
+    expect(await sameFilesNotes(a.id)).toEqual([]);
+    // Nothing recorded before either (its first move): still nothing to hold on.
+    const c = await mk("More tests");
+    expect((await overlapHold(ctx.db, c.id, stale)).held).toBe(false);
+    expect((await row(c.id)).systemState).toBe("review");
+    expect(await sameFilesNotes(c.id)).toEqual([]);
   });
 });
 

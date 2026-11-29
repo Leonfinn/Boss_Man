@@ -1661,9 +1661,24 @@ handed "$live" apps/synH/Dockerfile ""
 ln -s evil.txt "$T/w/apps/synH/app.Dockerfile"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm "synH second symlink"; gpush "$T/w" origin HEAD:main
 handed "$live" apps/synH/app.Dockerfile ""
-# take the symlinks out again so later sections start clean
+# BOS-2946 (Jane): a Dockerfile turned into a symlink to a name-free symlink, which points at a name-free file
 git -C "$T/w" rm -qf apps/synH/Dockerfile apps/synH/app.Dockerfile apps/synH/evil.txt
-git -C "$T/w" commit -qm "synH removed"; gpush "$T/w" origin HEAD:main
+pushc apps/synI/plain.txt '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+pushc apps/synI/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+rm -f "$T/w/apps/synI/Dockerfile"; ln -s hop "$T/w/apps/synI/Dockerfile"; ln -s plain.txt "$T/w/apps/synI/hop"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "synI Dockerfile becomes a symlink chain"; gpush "$T/w" origin HEAD:main
+handed "$live" apps/synI/Dockerfile ""
+# a new symlink with no Dockerfile name in a build folder is hand too, and listed
+ln -s plain.txt "$T/w/apps/synI/other"
+git -C "$T/w" add -A; git -C "$T/w" commit -qm "synI new plain symlink"; gpush "$T/w" origin HEAD:main
+handed "$live" apps/synI/other ""
+# take the symlinks out again so later sections start clean
+git -C "$T/w" rm -qf apps/synI/Dockerfile apps/synI/hop apps/synI/other apps/synI/plain.txt
+git -C "$T/w" commit -qm "synI removed"; gpush "$T/w" origin HEAD:main
+# an ordinary Dockerfile edit that keeps its syntax line is automatic again after the symlinks are gone
+pushc apps/synJ/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
+live2="$(git -C "$T/w" rev-parse HEAD)"
+pushc apps/synJ/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' 'RUN echo d' >/dev/null; auto "$live2" "an ordinary edit after the symlink cases"
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)
