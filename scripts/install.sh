@@ -127,7 +127,7 @@ fi
 # 4. Build and start. update-runner.sh builds the runner image and guard, runs the canary, then starts everything.
 cd "$repo"
 say "building the server and launcher (a few minutes the first time)"
-docker compose build server launcher
+BOSSMAN_COMMIT="$(git rev-parse HEAD)" docker compose build server launcher # the image carries its commit (BOS-3037)
 say "building the runner image, running the safety check and starting everything"
 scripts/update-runner.sh
 

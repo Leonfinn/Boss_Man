@@ -448,7 +448,7 @@ Run every `docker compose` command from `$B/src`.
 
 ```sh Run on the Linux machine, as root
 cd $B/src
-docker compose build server launcher
+BOSSMAN_COMMIT=$(git rev-parse HEAD) docker compose build server launcher
 scripts/update-runner.sh
 ```
 

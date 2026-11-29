@@ -41,6 +41,7 @@ mkdir "$t/bin"; cat >"$t/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 echo "docker $*" >>"$FAKE_LOG"
 case "$*" in
+  "compose build"*) echo "build-commit=${BOSSMAN_COMMIT:-unset}" >>"$FAKE_LOG" ;;
   *"builder prune"*) echo "Total: 1GB"; exit "${FAKE_PRUNE_RC:-0}" ;;
   *"image prune"*) echo "Total reclaimed space: 1GB"; exit "${FAKE_IMAGE_PRUNE_RC:-0}" ;;
   *pg_dump*) echo dump ;; *"config --services"*) printf 'server\nbackup\n' ;; *"ps -q"*) echo cid ;; *inspect*) echo "${FAKE_HEALTH:-healthy}" ;;
@@ -55,6 +56,8 @@ PATH="$t/bin:$PATH" scripts/deploy.sh --yes --no-runner --commit "$two" >/dev/nu
 grep -q '"result":"deployed"' "$t/backups/deploy-status.json" || { echo "FAIL: status result"; exit 1; }
 grep -q "\"to_commit\":\"$two\"" "$t/backups/deploy-status.json" || { echo "FAIL: status commit"; exit 1; }
 grep -q "compose up -d" "$FAKE_LOG" || { echo "FAIL: did not restart"; exit 1; }
+# BOS-3037: the server image is built with the commit the checkout is at, so the server knows what it runs.
+grep -qx "build-commit=$two" "$FAKE_LOG" || { echo "FAIL: the build did not get BOSSMAN_COMMIT=$two"; exit 1; }
 # BOS-2924: the build cache is pruned once, after the build finished and before anything restarts.
 [[ $(grep -c "builder prune --force --filter until=168h" "$FAKE_LOG") == 1 ]] || { echo "FAIL: did not prune the build cache once"; exit 1; }
 b=$(grep -n "compose build" "$FAKE_LOG" | head -1 | cut -d: -f1); p=$(grep -n "builder prune" "$FAKE_LOG" | head -1 | cut -d: -f1); u=$(grep -n "compose up -d" "$FAKE_LOG" | head -1 | cut -d: -f1)
