@@ -64,8 +64,22 @@ export function checkSetup(opts: { dataRoot: string; socketPath: string }, fs: C
   return out;
 }
 
+/**
+ * Docker Desktop's Enhanced Container Isolation refuses a container that mounts the Docker socket (BOS-1033). Boss Man's helpers do.
+ * The refusal's exact wording is not confirmed on a real machine, so this matches the mention of isolation, or of the socket being
+ * refused, in either order. Returns the plain message, or undefined for any other error.
+ */
+export function eciAdvice(err: unknown): string | undefined {
+  const text = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const refusedSocket = /docker\.?sock/i.test(text) && /(denied|not allowed|forbidden|refused|blocked)/i.test(text);
+  if (!/enhanced container isolation/i.test(text) && !refusedSocket) return undefined;
+  return "Docker Desktop refused to start a Boss Man container that uses the Docker socket. This is its Enhanced Container Isolation setting. Open Docker Desktop, go to Settings, then Security (or Enhanced Container Isolation), and turn it off, or allow the Boss Man images there. Then run: docker compose up -d";
+}
+
 /** Turns an error from a request into a message that names the fix, or undefined when it is not a permission or missing-path error. */
 export function explainError(err: unknown, opts: { dataRoot: string; socketPath: string }, fs: CheckFs = realFs): string | undefined {
+  const eci = eciAdvice(err);
+  if (eci) return eci;
   const c = code(err);
   if (!denied(err) && c !== "ENOENT") return undefined;
   const found = checkSetup(opts, fs);
