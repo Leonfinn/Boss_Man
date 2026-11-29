@@ -7,6 +7,11 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 D="$T/deployer"; mkdir -p "$D/outbox" "$D/state"; chmod 755 "$D"
 cp "$here/deployer-run.sh" "$D/deployer-run.sh"; chmod 755 "$D/deployer-run.sh"
 export BOSSMAN_DEPLOYER="$D"
+# BOS-2976: the wrapper asks `docker info` before it restores. A stub docker first on PATH says whether the daemon answers
+# (default: yes, so cases 1-8 judge the copy alone); a file "down" in the stub folder makes it fail.
+mkdir -p "$T/bin"
+printf '#!/usr/bin/env bash\n[[ ! -e "%s/bin/down" ]]\n' "$T" >"$T/bin/docker"; chmod 755 "$T/bin/docker"
+export PATH="$T/bin:$PATH"
 good() { printf '#!/usr/bin/env bash\necho ok >"%s/outbox/host.json"\n: >"%s/state/tick"\n' "$D" "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"; }
 # A healthy tick whose report failed: the heartbeat is touched, host.json is not (BOS-2890 moves reporting out of the deployer).
 noreport() { printf '#!/usr/bin/env bash\n: >"%s/state/tick"\n' "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"; }
@@ -103,4 +108,25 @@ printf '{}\n' >"$D/inbox/request.json"; "$D/deployer-run.sh" || true; "$D/deploy
 cmp -s "$D/host-deployer.sh" "$D/host-deployer.sh.prev" || fail "request crash days after the swap not restored"
 grep -q "while handling a request" "$D/outbox/self-update.json" || fail "reason does not say request (late)"
 rm -f "$D/inbox/request.json"
+
+# 9. BOS-2976: the copy passes --self-check (exit 0) but its runs exit 3 while docker is down: the host's fault, not counted
+# towards a restore, no flag, watch kept, tally back to 1.
+# shellcheck disable=SC2016 # the stub copy expands the variable, not this test
+printf '#!/usr/bin/env bash\n[[ ${1:-} == --self-check ]] && exit 0\nexit 3\n' >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"
+prev; swap "$(date +%s)"; rm -f "$D/state/self-req-fails" "$D/state/self-failed-hash"; : >"$T/bin/down"
+"$D/deployer-run.sh" || true; "$D/deployer-run.sh" || true; "$D/deployer-run.sh" || true
+grep -q 'exit 3' "$D/host-deployer.sh" || fail "a host failure (docker down) restored a healthy copy"
+[[ ! -e $D/outbox/self-update.json && ! -e $D/state/self-failed-hash ]] || fail "a failed flag was raised for a host failure"
+[[ -e $D/state/self-swap && $(cat "$D/state/self-fails") == 1 ]] || fail "watch not kept / tally not reset"
+# 10. Docker answers again and the copy still fails: judged as before, two failures restore.
+rm -f "$T/bin/down"
+"$D/deployer-run.sh" || true
+cmp -s "$D/host-deployer.sh" "$D/host-deployer.sh.prev" || fail "copy at fault with docker up not restored"
+[[ -e $D/outbox/self-update.json ]] || fail "no flag for a copy at fault"
+# 11. A copy that fails its own --self-check is restored even while docker is down.
+printf '#!/usr/bin/env bash\nexit 3\n' >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"
+prev; swap "$(date +%s)"; : >"$T/bin/down"
+"$D/deployer-run.sh" || true; "$D/deployer-run.sh" || true
+cmp -s "$D/host-deployer.sh" "$D/host-deployer.sh.prev" || fail "a copy failing --self-check was kept because docker was down"
+rm -f "$T/bin/down"
 echo "deployer-run.test.sh: ok"

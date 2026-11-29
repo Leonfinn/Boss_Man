@@ -10,7 +10,9 @@
 # 24 hours only, DEPLOYER_SWAP_WINDOW_SECONDS changes that), a run of that copy that exits non-zero, or leaves no fresh state/tick heartbeat, counts as a failure
 # (state/self-fails). The second failure puts host-deployer.sh.prev back (written beside, then renamed: atomic), removes the
 # swap record and writes outbox/self-update.json {"result":"restored","failedCommit":...,"reason":...,"restoredAt":...}
-# for Boss Man, which turns it into a card. A tick that finds another run holding the deployer lock changes nothing.
+# for Boss Man, which turns it into a card. BOS-2976: not when the new copy passes its own --self-check and the docker daemon
+# does not answer `docker info`: that is the host's fault more likely than the copy's, so the failure is not counted towards a
+# restore (tally back to 1, watch kept). A tick that finds another run holding the deployer lock changes nothing.
 # Every folder comes from this host's own settings: BOSSMAN_DEPLOYER (environment), else the folder this file is in.
 set -uo pipefail
 
@@ -69,6 +71,17 @@ n=0
 n=$((n + 1))
 printf '%s\n' "$n" >"$cf"
 ((n >= 2)) || exit "$rc"
+
+# BOS-2976: before putting .prev back, tell a bad copy from a bad host. A copy that still passes its own --self-check (reads the
+# settings, writes nothing) while the docker daemon does not answer is not shown to be at fault: the failures are probably the
+# host's (the deployer's unguarded docker calls stop it under `set -e`), so nothing is restored and no failed flag is raised.
+# The tally goes back to 1 and the watch stays open: once docker answers, two more failures restore as before. Without docker
+# or timeout on PATH there is no way to tell, and the run is judged as before.
+if BOSSMAN_DEPLOYER="$D" "$D/host-deployer.sh" --self-check >/dev/null 2>&1 &&
+  command -v docker >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 && ! timeout 15 docker info >/dev/null 2>&1; then
+  printf '1\n' >"$cf"
+  exit "$rc"
+fi
 
 if [[ -f $D/host-deployer.sh.prev ]]; then
   reason="the new copy exited with $rc"; ((rc != 0)) || reason="the new copy did not finish a tick"
