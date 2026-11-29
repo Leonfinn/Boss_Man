@@ -308,12 +308,7 @@ function DeployUpdateView({ u }: { u: DeployUpdate }) {
           </ul>
         </details>
       )}
-      {u.handBecause && (
-        <p style={{ margin: "6px 0 2px" }}>
-          {u.handBecause}
-          {u.handFiles?.length ? <> Files changed: <span className="mono" style={{ overflowWrap: "anywhere" }}>{u.handFiles.join(", ")}</span>.</> : null}
-        </p>
-      )}
+      {/* BOS-3074: why it is by hand is said once, on the card ("data-hand-why"), not again here. */}
       {u.handEffect && <p style={{ margin: "2px 0" }}>{HAND_EFFECT[u.handEffect]}</p>}
       {u.needsDeployerCopy !== undefined && (
         <p style={{ margin: "2px 0" }}>Deployer copy: {u.needsDeployerCopy ? "needed" : "not needed"}.</p>

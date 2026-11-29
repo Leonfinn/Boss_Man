@@ -151,6 +151,8 @@ describe("decision queue", () => {
     render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     expect(screen.getByText("This update brings 2 changes across 5 files since the live version (aaaaaaaa → bbbbbbbb).")).toBeTruthy();
     expect(screen.getByText(/This changes both the script that runs deploys/)).toBeTruthy();
+    // BOS-3074: why it is by hand is said once (the card's own line), not again in the update block.
+    expect(screen.queryByText(/Needs applying by hand/)).toBeNull();
     expect(screen.getByText("Deployer copy: needed.")).toBeTruthy();
     expect(screen.getByText("Runner update afterwards: not needed.")).toBeTruthy();
   });

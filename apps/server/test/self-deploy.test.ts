@@ -529,7 +529,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(remaining).toBeUndefined();
     const answered = (await c.db.select().from(decisions)).find((d) => (d.context as { type: string; commit?: string }).type === "owner_todo" && (d.context as { commit?: string }).commit === C);
     expect(answered!.status).toBe("answered");
-    expect(answered!.answer).toContain(`Covered by the newer update card ("Main has moved to ${B.slice(0, 8)}")`);
+    expect(answered!.answer).toContain(`Covered by the newer update card ("Apply update ${B.slice(0, 8)} on the machine that runs Boss Man")`);
     expect(answered!.answer).toContain("BOS-490");
   });
 
@@ -705,7 +705,12 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.sync();
     const [d] = await c.open();
     expect(d).toMatchObject({ options: ["Approve", "Not now"], context: { infra: true } });
-    expect(d!.question).toContain("applied by hand");
+    // BOS-3074: a plain question first, then what Approve does; the reason it is by hand is said once, on the web card.
+    expect(d!.question.split("\n\n")[0]).toBe(`Apply update ${B.slice(0, 8)} on the machine that runs Boss Man?`);
+    expect(d!.question).toContain("Pressing Approve doesn't change anything yet");
+    expect(d!.question).not.toContain("applied by hand");
+    // The numbered list holds only steps: no layout line before them, no "no copy needed" line after.
+    expect((d!.context as { handSteps: string[] }).handSteps.join("\n")).not.toMatch(/single-server steps|blue\/green steps|no copy needed/);
     // Only the server's deployment files changed: no deployer copy or runner update is needed (BOS-218).
     expect((d!.context as { update: { handEffect?: string; needsDeployerCopy?: boolean; needsRunnerUpdate?: boolean } }).update).toMatchObject({ handEffect: "server", needsDeployerCopy: false, needsRunnerUpdate: false });
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Approve" })).statusCode).toBe(200);
@@ -723,13 +728,17 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(steps.join("\n")).toContain(B);
     expect(steps.join("\n")).not.toContain("origin/main");
     expect(todo!.context).toMatchObject({ check: expect.stringContaining(B.slice(0, 8)), rollback: expect.stringContaining(A) });
-    expect(todo!.question).toContain("waiting for you to apply it by hand");
+    // BOS-3074: the second card is a next step, not the first card again: no quoted headline, and it says what the buttons do.
+    expect(todo!.question).toContain("Next step: run the update");
+    expect(todo!.question).toContain("nothing has run yet");
+    expect(todo!.question).toContain(`answer "Quiet the machine first" first`);
+    expect(todo!.question).not.toContain("was approved");
     // Every command is written in full, with the folders the host reported.
     expect(steps.join("\n")).toContain("cd /srv/bm/src && git checkout main");
     // git runs in a umask 022 subshell (DR-028): under a root shell's 077 the checkout came out unreadable on 6 Nov.
     expect(steps.join("\n")).toContain("\n(umask 022 && cd /srv/bm/src && git checkout main && git fetch origin && git merge --ff-only " + B + " && git rev-parse HEAD)\n");
     // This change touches neither the deployer nor the launcher.
-    expect(steps.join("\n")).toContain("host-deployer.sh didn't change; no copy needed.");
+    expect(steps.join("\n")).not.toContain("no copy needed");
     expect(steps.join("\n")).not.toContain("chown root:root");
     expect(steps.join("\n")).not.toContain("docker compose build launcher");
     // No step names a colour (R31c, BOS-2619): rebuild-live.sh waits for the new copy and tells it to take charge.

@@ -1542,7 +1542,7 @@ export function gitUmaskFindings(step: number, command: string): LintFinding[] {
 
 // ---------------------------------------------------------------------------------------------------
 // R15 (DR-036, the 7 Nov duplicate update cards). The machine's own update, pinning it to a commit,
-// rebuilding it and rolling it back are Boss Man's job: its "Main has moved" card is pinned, kept current
+// rebuilding it and rolling it back are Boss Man's job: its "Apply update" card is pinned, kept current
 // and cleared by itself. An agent card that also does it has no commit behind it, so nothing supersedes
 // it, and the owner is asked twice. So that card is refused here, pointed at Boss Man's own.
 // ---------------------------------------------------------------------------------------------------
@@ -1654,7 +1654,7 @@ export function updateCardFindings(step: number, commands: string[], facts: Self
 
 /** Where an agent's update work goes instead: Boss Man's own card, named when one is open. */
 function updateCardHint(facts: SelfDeployFacts): string {
-  const open = facts.openCommit ? `the open "Main has moved to ${facts.openCommit.slice(0, 8)}" card` : `Boss Man's own "Main has moved" card (one is raised when main moves past what runs)`;
+  const open = facts.openCommit ? `the open "Apply update ${facts.openCommit.slice(0, 8)} on the machine that runs Boss Man" card` : `Boss Man's own "Apply update" card (one is raised when main moves past what runs)`;
   return `Updating the machine that runs Boss Man is Boss Man's own job: approve ${open}, which is pinned to the commit and clears itself once applied. Fix the steps to leave the update out, and raise this card again${facts.openCommit ? "" : " if it has another purpose"}. If the update card's steps are missing something, have the change make it into the server's step builder (self-deploy.ts) rather than around it.`;
 }
 
