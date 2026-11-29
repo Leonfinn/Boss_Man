@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq, isNull } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { WATCH_DAILY_CHECKS, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, decisions, runners, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
@@ -209,6 +209,9 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     const r = await c.row(none.id);
     expect(r.watchTrigger).toBeNull();
     expect(r.monitorNote).toMatch(/Daily re-read of your watch: a week of real use/);
+    // BOS-3049: the count the reply promises is the count booked, which the scheduler then re-books day by day.
+    expect(reply).toContain(`up to ${WATCH_DAILY_CHECKS} times`);
+    expect(r.monitorMax).toBe(WATCH_DAILY_CHECKS);
     // test-lines-ok: the booking is a day ahead, so a 23 h margin holds on any machine speed
     expect(r.monitorAt!.getTime()).toBeGreaterThan(Date.now() + 23 * 3_600_000);
 

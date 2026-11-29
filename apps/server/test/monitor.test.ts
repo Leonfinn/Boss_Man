@@ -299,6 +299,16 @@ describe("daily watch re-read (BOS-3049)", () => {
     expect(last.monitorAt).toBeNull();
   });
 
+  it("books nothing once the ticket has left the watch", async () => {
+    const t = await working();
+    await ctx.db.update(tickets).set({ watchingFor: "a quiet week", monitorNote: `${DAILY_WATCH_NOTE}a quiet week`, monitorMax: 5 }).where(eq(tickets.id, t.id));
+    await ctx.work.updateTicket(t.id, { state: "done" });
+    await due(t.id);
+    await ctx.scheduler.slow();
+    expect(await checkWakes(t.id)).toHaveLength(0);
+    expect((await row(t.id)).monitorAt).toBeNull();
+  });
+
   it("does not re-book an ordinary check", async () => {
     const t = await working();
     await ctx.db.update(tickets).set({ watchingFor: "x", monitorNote: "CI on the PR", monitorMax: 5 }).where(eq(tickets.id, t.id));
