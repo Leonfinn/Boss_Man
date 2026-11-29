@@ -10,7 +10,8 @@
 #   NETGUARD_ALLOW_FILE  optional file with one host:port per line, read again every cycle
 #                        (the company's tool servers; default /etc/netguard/allow)
 #   NETGUARD_DNS         optional, space-separated resolver addresses (default: read from /etc/resolv.conf)
-#   NETGUARD_EVERY       seconds between re-resolving the allowed addresses (default 15); a USR1 does it at once
+#   NETGUARD_RESOLV      optional, the resolv.conf to read (default /etc/resolv.conf; for tests)
+#   NETGUARD_EVERY      seconds between re-resolving the allowed addresses (default 15); a USR1 does it at once
 # It loads a "hold" table first (private networks blocked, no lookups), so it is healthy even while the
 # launcher keeps the runner off its network; the full table (with the allowed addresses) replaces it.
 # Exit code 3 means nf_tables itself doesn't work here (a probe table can't be made): the
@@ -114,10 +115,13 @@ allow_rules() {
 # a private resolver (a router, a Pi-hole) must stay reachable on port 53.
 dns_servers() {
   if [ -n "${NETGUARD_DNS:-}" ]; then printf '%s\n' "$NETGUARD_DNS" | tr ' ' '\n'; return 0; fi
-  [ -r /etc/resolv.conf ] || return 0
+  resolv="${NETGUARD_RESOLV:-/etc/resolv.conf}"
+  [ -r "$resolv" ] || return 0
+  # Docker writes the upstream list as "# ExtServers: [host(192.168.65.7)]" (BOS-1033: Docker Desktop's resolver sits on
+  # 192.168.65.0/24, inside the blocked 192.168.0.0/16); older or other setups write the bare address. Both are read.
   {
-    awk '$1 == "nameserver" {print $2}' /etc/resolv.conf
-    sed -n 's/^# *ExtServers: *\[\(.*\)\].*/\1/p' /etc/resolv.conf | tr ' ' '\n'
+    awk '$1 == "nameserver" {print $2}' "$resolv"
+    sed -n 's/^# *ExtServers: *\[\(.*\)\].*/\1/p' "$resolv" | tr ' ' '\n' | sed 's/^host(\(.*\))$/\1/'
   } | grep -E '^[0-9a-fA-F:.]+$' | grep -Ev '^127\.|^::1$' | sort -u || true
 }
 

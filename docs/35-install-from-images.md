@@ -55,7 +55,7 @@ The last line lets you run Docker without `sudo`; it takes effect at your next l
 | | Platform |
 |---|---|
 | **Supported** | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer. Kernel 6.12 or newer gives the full agent fence. |
-| **Preview** | Docker Desktop 4.60 or newer on macOS and Windows. Not yet proven on a real machine; expect rough edges. Docker Desktop's enhanced container isolation must be off, or the Boss Man images allowed. |
+| **Preview** | Docker Desktop 4.60 or newer on macOS and Windows. **Apple silicon Mac: preview, fence and guard proven** (Docker Desktop 4.99, tested on a real Mac on 29 Nov 2026). Intel Mac and Windows: expected to work, not yet proven. Expect rough edges. Docker Desktop's Enhanced Container Isolation must be off, or the Boss Man images allowed. |
 | **Not yet** | Podman, rootless Docker, Docker Desktop before 4.60, **Proxmox LXC containers** (use a full virtual machine), and **32-bit ARM** (Raspberry Pi OS 32-bit; use a 64-bit OS). |
 
 On a setup that is not in the first list, Boss Man still refuses to run agents unless the network guard and the agent fence are proven on that machine, or you choose otherwise in Settings → Server and runner.
@@ -318,7 +318,15 @@ Use **System → Shell** (a root shell), make the folder on a dataset as section
 
 ### Docker Desktop (macOS, Windows) — preview
 
-Install [Docker Desktop](https://docs.docker.com/desktop/) in place of "Install Docker", then follow sections 1 to 3 in a terminal. `hostname -I` does not work on macOS: open `http://localhost:3100` on the same computer. The launcher finds where Docker keeps its data volume inside Docker Desktop's own virtual machine, so no shared folders are needed. This has not been tried yet.
+Install [Docker Desktop](https://docs.docker.com/desktop/) 4.60 or newer in place of "Install Docker", start it, then follow sections 1 to 3 in a terminal. Check these first:
+
+- **Version:** Docker Desktop 4.60 or newer (Docker Desktop → About).
+- **Enhanced Container Isolation off:** Settings → Security (Enhanced Container Isolation), untick it, or allow the Boss Man images there. Boss Man's helpers mount the Docker socket, and with this on, Docker Desktop refuses them. If that happens, the launcher says so in plain words and names this setting.
+- **Where the files go:** on a Mac, keep the Boss Man folder inside a folder Docker Desktop shares (Settings → Resources → File sharing; your home folder is shared by default). On Windows, keep it inside the WSL 2 file system (for example `~/boss-man` in your Linux terminal), not under `C:\`: it is much faster and avoids file-permission problems. Run the commands from that Linux terminal.
+- **Socket group:** nothing to set. The launcher joins the socket's group itself, and on Docker Desktop that group is root (0). If you build from source instead, set `BOSSMAN_DOCKER_GID=0` ([docs/00](00-first-time-install.md)); `stat -c %g` is a Linux command and does not work on a Mac.
+- **Address:** `hostname -I` does not work on macOS: open `http://localhost:3100` on the same computer.
+
+The launcher finds where Docker keeps its data volume inside Docker Desktop's own virtual machine, so no shared folders are needed for Boss Man's own data. Status: the agent fence and the network guard were proven on an Apple silicon Mac (Docker Desktop 4.99, 29 Nov 2026, recorded in DR-049); the full install has not been run end to end on a Mac, and nothing here is proven on Windows yet.
 
 ## If something goes wrong
 
