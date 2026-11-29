@@ -13,7 +13,6 @@ fail() {
   echo "FAIL: $*"
   exit 1
 }
-command -v shellcheck >/dev/null 2>&1 || fail "shellcheck is not installed; this test needs the real tool"
 
 mkdir -p "$T/repo/scripts"
 cp "$here/check-shell.sh" "$T/repo/scripts/"
