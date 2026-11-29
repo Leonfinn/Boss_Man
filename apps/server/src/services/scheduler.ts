@@ -1791,6 +1791,8 @@ export function schedulerService(
         if (!(await canStartNow(db, t))) continue;
         const [queued] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.agentId, run.agentId), eq(wakes.ticketId, t.id), inArray(wakes.status, ["queued", "deferred"]))).limit(1);
         if (queued) continue;
+        const [{ name } = { name: "the agent" }] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, run.agentId));
+        await record(db, { companyId: t.companyId, agentId: run.agentId, ticketId: t.id, kind: "plan_slot_wake", summary: `Woke ${name} to start this ticket: the owner approved its plan and their run slot is free again.`, at: now() });
         return this.wake({ agentId: run.agentId, ticketId: t.id, reason: "decision answered", note: `${APPROVED_PLAN_LINE} Your slot is free.` });
       }
       return null;

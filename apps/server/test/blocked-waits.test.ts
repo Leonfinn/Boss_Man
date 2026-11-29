@@ -3,7 +3,7 @@
 // Blocked by itself; and blocked tickets never count toward the in-progress limits.
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, isNull } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
@@ -22,7 +22,7 @@ afterEach(async () => {
 
 async function setup() {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, answerBatchMs: 0 }, workspaceRoot: "/ws" });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const clients: Client[] = [];
@@ -302,6 +302,8 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     await c.put(t.id, { systemState: "in_progress" });
     const d = await endedPlanRun(c, t.id);
     expect(await c.block(await c.mcp(c.worker.id), t.id)).toContain("is now blocked");
+    // The MCP call above opened a run row for the agent; the agent's real run is over by the time the owner answers.
+    await c.db.update(runs).set({ endedAt: new Date() }).where(isNull(runs.endedAt));
     await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Approve plan" });
     const r = await c.row(t.id);
     expect(r.systemState).toBe("ready");
@@ -310,6 +312,12 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     const w = rows.find((x) => x.reason === "decision answered");
     expect(w?.agentId).toBe(c.worker.id);
     expect(w?.note).toContain("The owner approved your plan: start building it now.");
+    // The wake is named in the ticket's activity: who was woken.
+    const acts = await c.db.select().from(activity).where(eq(activity.ticketId, t.id));
+    expect(acts.find((a) => a.kind === "plan_answer_wake")?.summary).toContain("Woke Engineer");
+    // The next pass launches it: Ready -> In progress.
+    await c.scheduler.tick();
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
   });
 
   it("keeping planning on an ended plan card wakes the assignee too, with the feedback and without the start line", async () => {
@@ -318,6 +326,7 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     await c.put(t.id, { systemState: "in_progress" });
     const d = await endedPlanRun(c, t.id);
     expect(await c.block(await c.mcp(c.worker.id), t.id)).toContain("is now blocked");
+    await c.db.update(runs).set({ endedAt: new Date() }).where(isNull(runs.endedAt));
     await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Keep planning", note: "split it in two" });
     const w = (await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).find((x) => x.reason === "decision answered");
     expect(w?.note).toContain("split it in two");
@@ -340,6 +349,9 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     const unapproved = await c.ticket({ planFirst: true });
     await c.put(approved.id, { systemState: "ready", planApprovedAt: new Date(Date.now() - 120_000) });
     await c.put(unapproved.id, { systemState: "ready" });
+    // A second approved plan, seconds later: it waits in Ready while the first one's wake holds the slot.
+    const second = await c.ticket({ planFirst: true });
+    await c.put(second.id, { systemState: "ready", planApprovedAt: new Date(Date.now() - 110_000) });
     const runId = randomUUID();
     // A ticketless re-check run: it must not stand in for the ticket's own wake.
     await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, startedAt: new Date(Date.now() - 30_000), endedAt: new Date(), outcome: "done" });
@@ -347,6 +359,11 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     const rows = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
     expect(rows.filter((x) => x.ticketId === approved.id && x.reason === "decision answered")).toHaveLength(1);
     expect(rows.some((x) => x.ticketId === unapproved.id)).toBe(false);
+    expect(rows.some((x) => x.ticketId === second.id)).toBe(false);
+    const acts = await c.db.select().from(activity).where(eq(activity.ticketId, approved.id));
+    expect(acts.find((a) => a.kind === "plan_slot_wake")?.summary).toContain("Woke Engineer");
+    await c.scheduler.tick();
+    expect((await c.row(approved.id)).systemState).toBe("in_progress");
   });
 
   it("the sweep frees a Blocked ticket nothing holds, but not one with a card, a date or an unreported after-merge check", async () => {

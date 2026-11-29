@@ -4057,6 +4057,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                 ? `The owner approved your plan: start building it now.${extra.note ? ` Their note: ${extra.note}` : ""}`
                 : `${who} your plan card: ${answer}.${extra.note ? ` Feedback: ${extra.note}` : ""} Revise the plan and present it again.`,
             });
+            const [who2] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, pt.assignee));
+            await record(db, { companyId: d.companyId, ticketId: ctx.ticketId, kind: "plan_answer_wake", summary: `Woke ${who2?.name ?? "the assignee"} on this ticket: the plan card was answered "${answer}" after its run had ended.`, at: now() });
           }
         } catch (err) {
           log(`answering plan card ${id} was saved, but waking the ticket's assignee failed: ${(err as Error).message}`);
