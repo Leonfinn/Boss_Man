@@ -739,6 +739,10 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const reviewHold = t.hold ? holdWords(t.hold, now) : null;
   // The owner's turn only when their sign-off is owed: a held ticket that doesn't need it waits on the holder, not on them.
   const heldNotOwner = !!reviewHold && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing";
+  // BOS-3076: Being checked (quick check queued or running, nobody asked yet) and approved-and-merging are Boss Man's turn, as the Board says.
+  const beingChecked = !!t.checkHoldAt && !open.length;
+  const approvedMerging = !beingChecked && !open.length && !heldNotOwner && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing" && !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
+  const earlyDecide = beingChecked || approvedMerging;
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
     setBusy(true);
@@ -1073,6 +1077,8 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 staleCheck ? "the merge check looks stuck; you can try again" :
                 t.pullRequestNumber && t.pullRequestNote ? "waiting on the pull request" :
                 open.length ? `waiting for ${who}${t.ownerSignoff ? ", then you" : ""}` :
+                beingChecked ? "being checked; nobody is asked until it passes" :
+                approvedMerging ? "approved; Boss Man merges it" :
                 heldNotOwner ? reviewHold!.hint :
                 // Said from the decisions themselves (BOS-503), not guessed from the policy.
                 t.signoff === "waiting" || t.signoff === "missing" ? "waiting for your sign-off" :
@@ -1126,7 +1132,19 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                     {decide}
                   </details>
                 </>
-              ) : checking ? null : heldNotOwner ? (
+              ) : checking ? null : earlyDecide ? (
+                <>
+                  <p>
+                    {beingChecked
+                      ? "Its quick check is queued or running. Reviewers are woken when it passes, so nothing is needed from you now."
+                      : "Every reviewer approved. Boss Man checks and merges it itself, so nothing is needed from you."}
+                  </p>
+                  <details>
+                    <summary style={{ cursor: "pointer", color: "var(--link)" }}>{beingChecked ? "Decide now instead" : "Decide it yourself anyway"}</summary>
+                    {decide}
+                  </details>
+                </>
+              ) : heldNotOwner ? (
                 <ReviewHeldNote hold={t.hold!} now={now} />
               ) : (
                 decide
