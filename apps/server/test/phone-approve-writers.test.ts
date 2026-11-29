@@ -146,7 +146,7 @@ const WRITERS: Record<string, { counts: Record<string, number>; why: string }> =
   "src/services/signoff.ts": { counts: { insert: 1 }, why: "kind approval: risk_review (moved here from review.ts)" },
   "src/services/runners.ts": { counts: { insert: 1 }, why: "kind budget" },
   "src/services/scheduler.ts": { counts: { insert: 4, question: 1 }, why: "kind budget: budget_limit, project_cap, ticket_cap; unblocked-but-unassigned notice (no raising agent, one option)" },
-  "src/services/self-deploy.ts": { counts: { insert: 1, todo: 3 }, why: "kind approval: self_deploy; the changed database/proxy settings card (BOS-487), the deployer-script-behind card (BOS-990) and a by-hand update's remaining steps card (BOS-2783) are owner to-dos (type owner_todo, steps, ownerMustDo)" },
+  "src/services/self-deploy.ts": { counts: { insert: 1, todo: 4 }, why: "kind approval: self_deploy; the changed database/proxy settings card (BOS-487), the deployer-script-behind card (BOS-990), a by-hand update's remaining steps card (BOS-2783) and the finish-the-update card for a checkout ahead of the server (BOS-3039) are owner to-dos (type owner_todo, steps, ownerMustDo)" },
    "src/services/sweeps.ts": { counts: { insert: 2, question: 1 }, why: "stale_blocker kind (tier ceo); released-unblocked catch-up notice (tier ceo, no raising agent). The gave-up and CEO-plan deadline-passed cards now go through the alert ladder (BOS-1015: tier ceo, ladder key)" },
    "src/services/token-expiry.ts": { counts: { raise: 1 }, why: "type token_expiry (BOS-2825): a reminder a week before a saved token ends, with the two steps to replace it; no raising agent, no approveSummary" },
 };
