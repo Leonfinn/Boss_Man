@@ -7,6 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, companies, decisions, runs, tickets, wakes } from "../src/db/schema.js";
 import { CARRY_ON_NOTE } from "../src/services/scheduler.js";
+import { DAILY_WATCH_NOTE } from "../src/services/check-wording.js";
 import { issueRunToken } from "../src/mcp.js";
 
 const clients: Client[] = [];
@@ -278,5 +279,31 @@ describe("carry on after a run", () => {
     await due(t.id);
     await ctx.scheduler.slow();
     expect(await checkWakes(t.id)).toHaveLength(1);
+  });
+});
+
+describe("daily watch re-read (BOS-3049)", () => {
+  it("books the next day when a daily re-read fires, until the count is used up", async () => {
+    const t = await working();
+    await ctx.db.update(tickets).set({ watchingFor: "a quiet week", monitorNote: `${DAILY_WATCH_NOTE}a quiet week`, monitorMax: 2, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
+    await due(t.id);
+    await ctx.scheduler.slow();
+    expect(await checkWakes(t.id)).toHaveLength(1);
+    const first = await row(t.id);
+    expect(first.monitorAttempts).toBe(1);
+    expect(first.monitorAt!.getTime()).toBeGreaterThan(Date.now() + 23 * 3_600_000);
+    await due(t.id);
+    await ctx.scheduler.slow();
+    const last = await row(t.id);
+    expect(last.monitorAttempts).toBe(2);
+    expect(last.monitorAt).toBeNull();
+  });
+
+  it("does not re-book an ordinary check", async () => {
+    const t = await working();
+    await ctx.db.update(tickets).set({ watchingFor: "x", monitorNote: "CI on the PR", monitorMax: 5 }).where(eq(tickets.id, t.id));
+    await due(t.id);
+    await ctx.scheduler.slow();
+    expect((await row(t.id)).monitorAt).toBeNull();
   });
 });
