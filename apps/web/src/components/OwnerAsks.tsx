@@ -46,14 +46,21 @@ export function noTaskWords(n: number): string {
   return `${n === 1 ? "1 more question has" : `${n} more questions have`} no task: see Decisions.`;
 }
 
-export function OwnerAsksStrip({ waiting, decisionsOpen }: { waiting: Waiter[]; decisionsOpen?: number | null }) {
+/** BOS-3073: names the first waiting task with a label and full stops, so its title never reads as an order. */
+export function oldestWords(first: Pick<Waiter, "title" | "number">, ref: (n: number) => string | null | undefined): string {
+  const name = first.number ? ref(first.number) : null;
+  const title = first.title.trim().replace(/[.!?]+$/, "");
+  return `Oldest: ${name ? `${name}, ` : ""}${title}.`;
+}
+
+export function OwnerAsksStrip({ waiting, decisionsOpen, refOf }: { waiting: Waiter[]; decisionsOpen?: number | null; refOf?: (n: number) => string | null | undefined }) {
   const extra = cardsWithoutTask(waiting, decisionsOpen);
   return (
     <a className="strip" href="#your-review" onClick={(e) => { e.preventDefault(); document.getElementById("your-review")?.scrollIntoView?.({ behavior: "smooth", inline: "center" }); }}>
       <span>
         <span className="count-badge">{askCount(waiting)}</span>
         <span>
-          <strong data-testid="owner-asks-words">{asksWords(waiting)}</strong> {waiting[0]!.title}
+          <strong data-testid="owner-asks-words">{asksWords(waiting)}</strong> <span data-testid="owner-asks-oldest">{oldestWords(waiting[0]!, refOf ?? (() => null))}</span>
           {extra > 0 && <span data-testid="owner-asks-no-task"> {noTaskWords(extra)}</span>}
         </span>
       </span>
