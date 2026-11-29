@@ -2978,6 +2978,22 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect(await finish(c)).toHaveLength(0);
     });
 
+    it("raises no rebuild card while that commit's failed update is held for diagnosis (DR-076 A), and raises it once the hold ends", async () => {
+      const c = (ctx = await setup());
+      const [co] = await c.db.select().from(companies).limit(1);
+      await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
+      process.env.BOSSMAN_COMMIT = A;
+      await c.db.insert(ownerHolds).values({ subject: "server_deploy", commit: B, result: "failed", reason: "The trial build crashed", createdAt: new Date(), releaseBy: new Date(Date.now() + 60 * 60_000) });
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(0);
+      // The diagnosis ends the hold: the card comes on the next pass (the held pass did not mark the commit seen).
+      await c.db.update(ownerHolds).set({ endedAt: new Date() });
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(1);
+    });
+
     it("holds the finish-the-update card on an R6 refusal, once: the owner gets none and the CEO gets the fix card", async () => {
       try {
         const { c } = await pinnedByHand({}, () => setOwnerTodoFacts(async () => ({ serverHost: "other-box", hosts: [{ name: "other-box", ownership: [] }] })));

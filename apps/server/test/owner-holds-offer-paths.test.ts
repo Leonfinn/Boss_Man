@@ -33,7 +33,8 @@ function body(name: string): string {
 
 // caller → how it respects the hold. Keep the reason in words: it is what a reviewer checks.
 const RAISE_SERVER: Record<string, string> = {
-  sync: "the automatic card: heldFor(server_deploy) returns before raise",
+  // BOS-3039: sync() runs syncPass, then syncFinishRebuild (its hold check is pinned below)
+  syncPass: "the automatic card: heldFor(server_deploy) returns before raise",
   deployLatest: "the owner's own press: raise() heads the card Held and recommends Not now (holdCardLead)",
 };
 const RAISE_RUNNER: Record<string, string> = {
@@ -63,7 +64,9 @@ describe("every update offer path asks the owner hold (DR-076 A)", () => {
   });
 
   it("the guards named above are really there", () => {
-    expect(body("sync")).toMatch(/heldFor\(db, "server_deploy"[\s\S]*raise\("server"/);
+    expect(body("syncPass")).toMatch(/heldFor\(db, "server_deploy"[\s\S]*raise\("server"/);
+    // BOS-3039: the finish-the-update card says "rebuild", so it waits on the hold too (raised via raiseOwnerTodo)
+    expect(body("syncFinishRebuild")).toMatch(/heldFor\(db, "server_deploy", checkout\)[\s\S]*raiseOwnerTodo\(/);
     expect(body("raise")).toContain("holdCardLead(");
     expect(body("runnerBlocker")).toContain('heldFor(db, "runner_update"');
     expect(body("raiseRunner")).toMatch(/runnerBlocker\(a\)[\s\S]*raise\("runner"/);

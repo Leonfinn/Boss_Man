@@ -1943,6 +1943,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     }
     if (!ahead || !live || !checkout || s?.result === "running" || (await pending())) return;
     if ((await getSetting<{ commit: string }>(FINISH_REBUILD_SEEN))?.commit === checkout) return;
+    // DR-076 A: no "rebuild" card for a commit whose failed update is being diagnosed. Not marked seen, so it comes once the hold lifts.
+    if (await heldFor(db, "server_deploy", checkout)) return;
     if (await covered(checkout)) return;
     const c = await finishRebuildCard(a!, checkout, live);
     // Marked seen even when the card check holds the card (the CEO gets the fix card then): never one per minute.
