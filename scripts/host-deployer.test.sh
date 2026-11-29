@@ -22,9 +22,13 @@ hasnt() { ! grep -qF -- "$2" "$1" 2>/dev/null || fail "$1 should not have: $2"; 
 jget() { node -e 'const fs=require("fs");const o=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(o[process.argv[2]]))' "$1" "$2"; }
 
 # --- fixture: origin, a working clone that moves main, and the checkout the host deploys ---
+# The bare origin has no commit when it is first cloned, and a clone of an empty repository prints "warning: You appear
+# to have cloned an empty repository." on stderr. That is expected here, and it is dropped so any other warning stands
+# out instead of being lost among it (BOS-2890).
+empty_repo_noise='warning: You appear to have cloned an empty repository'
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 git init -q --bare -b main "$T/origin.git"
-git clone -q "$T/origin.git" "$T/w"
+git clone -q "$T/origin.git" "$T/w" 2> >(grep -vF -- "$empty_repo_noise" >&2)
 mkdir -p "$T/w/scripts" "$T/w/apps/server"
 cat >"$T/w/scripts/deploy.sh" <<'STUB'
 #!/usr/bin/env bash
