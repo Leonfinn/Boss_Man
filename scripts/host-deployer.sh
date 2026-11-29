@@ -499,8 +499,22 @@ syntax_symlinks() { # head commit: Dockerfile-named symlinks at either commit, o
   done | sort -u
 }
 
+# BOS-2974: with ROOT_SCRIPTS=approve, a root-run script in the range that bash cannot parse is not taken in. Only the deployer
+# script has a copy to put back; the others run from the checkout, so a broken deploy.sh would sit there and be the first thing
+# the fixing deploy runs. Refusing the range before the checkout moves is the way back. Read-only; same parser the script runs under.
+root_unparsable_files() { # head commit: changed root-run scripts (at commit) that fail bash -n, one path per line
+  [[ $ROOT_SCRIPTS == approve ]] || return 0
+  local p
+  while IFS= read -r p; do
+    [[ $p =~ $ROOT_RE ]] || continue
+    [[ $p == scripts/host-deployer.sh ]] && continue # install-deployer.sh parses it and keeps the old copy
+    g cat-file -e "$2:$p" 2>/dev/null || continue # deleted in the range: nothing to parse
+    g show "$2:$p" 2>/dev/null | bash -n 2>/dev/null || printf '%s\n' "$p"
+  done < <(g diff --name-only "$1" "$2")
+}
+
 needs_hand() { # head commit
-  local head=$1 commit=$2 paths cand syn key="$1 $2"
+  local head=$1 commit=$2 paths cand syn bad key="$1 $2"
   if [[ -n ${HAND_CACHE[$key]+x} ]]; then
     HAND_FILES="${HAND_CACHE[$key]%%$'\x01'*}" HAND_REASON="${HAND_CACHE[$key]#*$'\x01'}"
     [[ -n $HAND_FILES ]]; return
@@ -514,6 +528,11 @@ needs_hand() { # head commit
     HAND_FILES+="${HAND_FILES:+$'\n'}$cand"
   else
     HAND_REASON=""
+  fi
+  bad="$(root_unparsable_files "$head" "$commit")"
+  if [[ -n $bad ]]; then
+    HAND_FILES+="${HAND_FILES:+$'\n'}$bad"
+    HAND_REASON+="${HAND_REASON:+; }$(paste -sd, - <<<"$bad") does not parse (bash -n fails), so it was not taken in; no way back is needed because nothing moved"
   fi
   HAND_CACHE[$key]="$HAND_FILES"$'\x01'"$HAND_REASON"
   [[ -n $HAND_FILES ]]

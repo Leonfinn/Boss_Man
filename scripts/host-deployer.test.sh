@@ -1337,6 +1337,23 @@ handed "$live" apps/synH/app.Dockerfile ""
 # take the symlinks out again so later sections start clean
 git -C "$T/w" rm -qf apps/synH/Dockerfile apps/synH/app.Dockerfile apps/synH/evil.txt
 git -C "$T/w" commit -qm "synH removed"; gpush "$T/w" origin HEAD:main
+# BOS-2974: with ROOT_SCRIPTS=approve (the run wrapper set) a root-run script that bash cannot parse is not taken in: only the
+# deployer script has a copy to put back, so a broken deploy.sh in the checkout would be the first thing the fixing deploy runs.
+export BOSSMAN_RUN_WRAPPER=1
+rbase="$(pushc docs/root-parse-base.md "x$RANDOM")"
+pushc scripts/update-runner.sh '#!/bin/bash' 'echo fine' >/dev/null; pushc scripts/daily-backup.sh '#!/bin/bash' 'echo fine' >/dev/null
+auto "$rbase" "root-run scripts that parse"; auto "$rbase" "root-run scripts that parse (second run)"
+pushc scripts/deploy.sh '#!/bin/bash' 'if true; then' 'echo broken' >/dev/null
+handed "$rbase" scripts/deploy.sh "scripts/deploy.sh does not parse"
+handed "$rbase" scripts/deploy.sh "scripts/deploy.sh does not parse" # safe to run twice
+[[ $(avail rootPaths) == *scripts/deploy.sh* ]] || fail "the card should still name the root-run file: $(cat "$D/outbox/available.json")"
+# a commit that fixes it: the range from the base is clean again
+pushc scripts/deploy.sh '#!/bin/bash' 'if true; then' 'echo fixed' 'fi' >/dev/null
+auto "$rbase" "a deploy.sh that was fixed before the card's range ends"
+# the deployer script is not parse-checked here: install-deployer.sh does that and keeps the old copy
+pushc scripts/host-deployer.sh '#!/bin/bash' 'if true; then' >/dev/null
+auto "$rbase" "a deployer script (it has its own way back)"
+unset BOSSMAN_RUN_WRAPPER
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)
