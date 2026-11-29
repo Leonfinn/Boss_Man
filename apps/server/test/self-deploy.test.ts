@@ -372,7 +372,49 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(d!.question).not.toMatch(/\b(\w+) \1\b/);
   });
 
-  it("while the host's schedule does not run the run wrapper, the card stays on the by-hand path and says the one step that turns approve on (BOS-2884)", async () => {
+  it("the phone Deploy card names only the root-run scripts up to phoneTip, not a later commit's (BOS-2975)", async () => {
+    const c = (ctx = await setup());
+    // Newest first: tip C (a hand change that also changes deploy.sh), phoneTip B (changes daily-backup.sh), D.
+    const D = "d".repeat(40);
+    const commits = [{ sha: C, subject: "Compose and deploy script" }, { sha: B, subject: "Backup script" }, { sha: D, subject: "Tidy" }];
+    await c.available({
+      tip: C, commits,
+      paths: ["docker-compose.images.yml", "scripts/deploy.sh", "scripts/daily-backup.sh"],
+      infraPaths: ["docker-compose.images.yml"],
+      rootScripts: "approve",
+      rootPaths: ["scripts/deploy.sh", "scripts/daily-backup.sh"],
+      phoneTip: B, phonePaths: ["scripts/daily-backup.sh"], phoneRootPaths: ["scripts/daily-backup.sh"],
+    });
+    await c.selfDeploy.sync();
+    const cards = await c.open();
+    const phone = cards.find((d) => (d.context as { commit: string }).commit === B)!;
+    expect(phone.options).toContain("Deploy");
+    expect(phone.question).toContain("daily-backup.sh");
+    expect(phone.question).not.toContain("deploy.sh and");
+    expect(phone.question).not.toMatch(/scripts\/deploy\.sh|\bdeploy\.sh\b(?!\w)/);
+    expect((phone.context as { update: { risks: string[] } }).update.risks.join(" ")).not.toMatch(/\bdeploy\.sh\b/);
+  });
+
+  it("an older host without phoneRootPaths: the phone card keeps only the root-run scripts inside its own paths (BOS-2975)", async () => {
+    const c = (ctx = await setup());
+    const D = "d".repeat(40);
+    const commits = [{ sha: C, subject: "Compose and deploy script" }, { sha: B, subject: "Backup script" }, { sha: D, subject: "Tidy" }];
+    await c.available({
+      tip: C, commits,
+      paths: ["docker-compose.images.yml", "scripts/deploy.sh", "scripts/daily-backup.sh"],
+      infraPaths: ["docker-compose.images.yml"],
+      rootScripts: "approve",
+      rootPaths: ["scripts/deploy.sh", "scripts/daily-backup.sh"],
+      phoneTip: B, phonePaths: ["scripts/daily-backup.sh"],
+    });
+    await c.selfDeploy.sync();
+    const cards = await c.open();
+    const phone = cards.find((d) => (d.context as { commit: string }).commit === B)!;
+    expect(phone.question).toContain("daily-backup.sh");
+    expect(phone.question).not.toMatch(/\bdeploy\.sh\b/);
+  });
+
+  it("while the host's schedule does not run the run wrapper,the card stays on the by-hand path and says the one step that turns approve on (BOS-2884)", async () => {
     const c = (ctx = await setup());
     await c.available({
       commits: [{ sha: B, subject: "Change the deployer" }],

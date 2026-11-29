@@ -79,6 +79,8 @@ const Available = z.object({
   // needs none (the phone can deploy it), with its changed paths and runner flag. Absent from an older host script.
   phoneTip: z.string().optional(),
   phonePaths: z.array(z.string()).optional(),
+  /** BOS-2975: the root-run scripts changed between what runs and phoneTip. Absent from a host script from before this: the phone card then names none. */
+  phoneRootPaths: z.array(z.string()).optional(),
   phoneRunnerChanged: z.boolean().optional(),
 });
 export type Available = z.infer<typeof Available>;
@@ -2175,7 +2177,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // anything else (an older host script, a stale file) raises the one card as before.
       const at = a.phoneTip ? a.commits.findIndex((c) => c.sha === a.phoneTip) : -1;
       if (a.infraPaths.length > 0 && a.phoneTip && a.phoneTip !== a.tip && a.phoneTip !== a.deployed && at > 0) {
-        const phoneOffer: Available = { ...a, tip: a.phoneTip, commits: a.commits.slice(at), paths: a.phonePaths ?? [], infraPaths: [], runnerChanged: a.phoneRunnerChanged ?? false, changedServices: [] };
+        const phoneOffer: Available = { ...a, tip: a.phoneTip, commits: a.commits.slice(at), paths: a.phonePaths ?? [], rootPaths: a.phoneRootPaths ?? (a.phonePaths ?? []).filter((p) => (a.rootPaths ?? []).includes(p)), infraPaths: [], runnerChanged: a.phoneRunnerChanged ?? false, changedServices: [] };
         const handOffer: Available = { ...a, commits: a.commits.slice(0, at) };
         const phoneHeld = await heldFor(db, "server_deploy", a.phoneTip);
         if (!phoneHeld) await raise("server", a.phoneTip, a.deployed, phoneOffer, false, false, { phone: true });

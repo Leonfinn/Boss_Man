@@ -638,13 +638,15 @@ refresh_available() {
     HAND_FILES="$keep_files" HAND_REASON="$keep_reason"
     if [[ -n $phone ]]; then
       phonepaths="$(g diff --name-only "$head" "$phone" 2>/dev/null | while IFS= read -r p; do [[ -n $p ]] && printf '%s\n' "$p"; done || true)"
-      local pr=false
+      local pr=false prlist=""
       while IFS= read -r p; do
         [[ -n $p ]] || continue
         pplist+="${pplist:+, }$(jstr "$p")"
         if [[ $p =~ $RUNNER_PATHS ]]; then pr=true; fi
+        # BOS-2975: the root-run scripts the phone deploy takes (head..phone), not the whole waiting range up to the tip.
+        if [[ $p =~ $ROOT_RE ]]; then prlist+="${prlist:+, }$(jstr "$p")"; fi
       done <<<"$phonepaths"
-      hreason+=", \"phoneTip\": $(jstr "$phone"), \"phonePaths\": [$pplist], \"phoneRunnerChanged\": $pr"
+      hreason+=", \"phoneTip\": $(jstr "$phone"), \"phonePaths\": [$pplist], \"phoneRootPaths\": [$prlist], \"phoneRunnerChanged\": $pr"
     fi
   fi
   # What this install really looks like, so the owner's hand-apply steps never guess a folder (BOS-269).
