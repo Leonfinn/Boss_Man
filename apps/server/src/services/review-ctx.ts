@@ -63,6 +63,16 @@ export type ReviewDeps = {
     onLive?: (ticketId: string) => Promise<unknown>;
 };
 
+/**
+ * BOS-3050 (N4c): what a message to the assignee did, worded from what its wake booked. A dropped wake wakes nobody, so it
+ * never says "will be woken"; queued, deferred and merged wakes all start a run later.
+ */
+export function deliveredWords(w: { status: string; statusReason?: string | null }): string {
+  if (w.status === "steered") return "sent to the running agent";
+  if (w.status === "dropped") return `not delivered: the assignee's wake was dropped (${w.statusReason ?? "no reason given"}), so nothing will wake them with it`;
+  return "the assignee will be woken with it";
+}
+
 export function reviewContext(db: Db, deps: ReviewDeps) {
   const state: { wake: NotifyHook | null; missedSweep: Promise<void> | null } = {
     wake: null,
@@ -563,8 +573,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   /** Tells the ticket's assignee: into its live run if it has one, otherwise by waking it (notify decides). */
   async function tellAgent(ticket: typeof tickets.$inferSelect, text: string, reason: string, causedByRunId?: string | null) {
     if (!ticket.assigneeAgentId || !state.wake) throw new ReviewError(409, "The ticket has no assignee to send this to.");
-    const w = (await state.wake(ticket.assigneeAgentId, { ticketId: ticket.id, reason, priority: 3, note: text, causedByRunId })) as { status: string };
-    return w.status === "steered" ? "sent to the running agent" : "the assignee will be woken with it";
+    return deliveredWords((await state.wake(ticket.assigneeAgentId, { ticketId: ticket.id, reason, priority: 3, note: text, causedByRunId })) as { status: string; statusReason?: string | null });
   }
 
   /** BOS-1070: whether the merge gate waits for the git host's CI on the merge commit. Off until the owner turns it on; off keeps today's path. */

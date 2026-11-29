@@ -568,11 +568,14 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         if (reviewWrite) return fail(reviewWrite);
         // BOS-1021: no owner card on a merged ticket until the merge is running. Judged from merge order, so a
         // ticket merged before the wait existed is covered too.
-        const [m] = await db.select({ companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt, deploysNothing: tickets.deploysNothing }).from(tickets).where(eq(tickets.id, blocksTicketId));
+        const [m] = await db.select({ companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt, deploysNothing: tickets.deploysNothing, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, blocksTicketId));
         const notLive = m ? await goLiveWaitOf(db, m) : null;
         // Only a card that settles an after-merge criterion is held (it can't pass before the merge runs; the
         // criterion check below holds it too). Any other card is posted with a server-written "not live" line.
-        if (notLive && criterion !== undefined) return fail(`This ticket's merge isn't live yet (${goLiveWaitWords(notLive)}), so its after-merge checks can't pass and the owner is not asked. Boss Man wakes you when it is live; don't raise this card before then.`);
+        // BOS-3050 (N4a): "not live" is read from merge order, but only the goLiveWait column books the go-live wake
+        // (releaseGoLiveWaiters), so the wake is promised only when that column is set.
+        const liveWake = m?.goLiveWait ? "Boss Man wakes you when it is live" : "Nothing will wake you when it goes live (no go-live wait is booked for it), so call schedule_check to look again later";
+        if (notLive && criterion !== undefined) return fail(`This ticket's merge isn't live yet (${goLiveWaitWords(notLive)}), so its after-merge checks can't pass and the owner is not asked. ${liveWake}; don't raise this card before then.`);
         if (notLive) notLiveLine = `This ticket's code isn't live yet (waiting for ${goLiveWaitWords(notLive)}).`;
       }
       const alsoIds = [...new Set(alsoBlocks ?? [])].filter((id) => id !== blocksTicketId);

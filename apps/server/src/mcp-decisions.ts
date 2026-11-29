@@ -209,7 +209,8 @@ export function registerDecisionTools(
                     `${r.id}: ${ctx.tempCleanup ? "TEMP-FILE CLEANUP: " : ctx.workingCopy ? "WORKING-COPY CLEANUP: " : ""}[${r.kind}/${r.tier}]`,
                     ownerLine(r),
                     `Question: ${untrusted("decision card", r.question)}`,
-                    `Ticket: ${tickets.join(", ") || "none"} · Raised by: ${r.agentName ?? "Boss Man"} · Age: ${ago(r.createdAt)} · Score: ${Math.round(r.score)}`,
+                    // (BOS-3070) The project the page's filter chips sort it under, so "the owner can't see it" can be matched to a chip.
+                    `Ticket: ${tickets.join(", ") || "none"} · Project: ${(r.projects ?? []).map((p) => p.name).join(", ") || "Company-wide"} · Raised by: ${r.agentName ?? "Boss Man"} · Age: ${ago(r.createdAt)} · Score: ${Math.round(r.score)}`,
                     ...(merge ? [`Merge state: ${merge}`] : []),
                     ...(signoff ? [signoff] : []),
                     ...(r.reasons?.length ? [`Why it ranks here: ${r.reasons.join("; ")}`] : []),
@@ -228,6 +229,8 @@ export function registerDecisionTools(
                 })))
                 .join("\n\n"),
               `Showing cards ${offset + 1}–${offset + shown.length} of ${rows.length}, ${input.view === "owner" ? "in the owner's order" : "newest first"}.`,
+              // (BOS-3070) The page's filters live in the owner's browser, out of the server's sight: say so, and what they see when one is on.
+              `"Owner sees it: yes" means the card is in the owner's queue. Their Decisions page can be narrowed by a project chip or a kind link they chose earlier; then the top of the page says "N more cards not shown" with a Show all button.`,
               ...(more > 0
                 ? [`${more} older open card${more === 1 ? "" : "s"} after these; call list again with offset: ${offset + shown.length} to see them.`]
                 : []),

@@ -1012,30 +1012,45 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    */
   async function wakeDueBacklog(t: Date) {
     const rows = await db
-      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, number: tickets.number, prefix: companies.ticketPrefix, assigneeAgentId: tickets.assigneeAgentId, reason: tickets.blockedUntilReason })
+      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, number: tickets.number, prefix: companies.ticketPrefix, assigneeAgentId: tickets.assigneeAgentId, reason: tickets.blockedUntilReason, blockedUntil: tickets.blockedUntil })
       .from(tickets)
       .innerJoin(companies, eq(companies.id, tickets.companyId))
       .where(and(eq(tickets.systemState, "backlog"), isNotNull(tickets.blockedUntil), lte(tickets.blockedUntil, t), eq(companies.paused, false)));
     let woken = 0;
+    let firstError: unknown;
     for (const r of rows) {
+      // BOS-3041: find who to wake before claiming, so a ticket nobody can be woken for keeps its date (the next pass retries).
+      const [owner] = r.assigneeAgentId ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, r.assigneeAgentId), eq(agents.paused, false), isNull(agents.retiredAt))) : [];
+      const [ceo] = owner ? [] : await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, r.companyId), eq(agents.role, "ceo"), eq(agents.paused, false), isNull(agents.retiredAt)));
+      const who = owner?.id ?? ceo?.id;
+      if (!who) continue;
       const [claimed] = await db
         .update(tickets)
         .set({ blockedUntil: null, blockedUntilReason: null })
         .where(and(eq(tickets.id, r.id), eq(tickets.systemState, "backlog"), isNotNull(tickets.blockedUntil), lte(tickets.blockedUntil, t)))
         .returning({ note: tickets.stateNote });
       if (!claimed) continue;
-      const [owner] = r.assigneeAgentId ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, r.assigneeAgentId), eq(agents.paused, false), isNull(agents.retiredAt))) : [];
-      const [ceo] = owner ? [] : await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, r.companyId), eq(agents.role, "ceo"), eq(agents.paused, false), isNull(agents.retiredAt)));
-      const who = owner?.id ?? ceo?.id;
-      if (!who) continue;
-      await opts.wake({
-        agentId: who,
-        ticketId: r.id,
-        reason: "backlog re-check",
-        note: `${ticketRef(r.prefix, r.number) ?? r.id} "${r.title}" has sat in Backlog with a re-check date, and the date has passed${r.reason ? ` (it was parked for: ${r.reason})` : ""}. Read its note: ${claimed.note?.trim() || "(none)"}. If what it waited for has happened, assign it and move it to ready (or start it); if not, move it to Backlog again with a new blocked_until, or close it. Boss Man moved nothing.${owner ? "" : " It has no active assignee, so you are asked."}`,
-      });
+      try {
+        await opts.wake({
+          agentId: who,
+          ticketId: r.id,
+          reason: "backlog re-check",
+          note: `${ticketRef(r.prefix, r.number) ?? r.id} "${r.title}" has sat in Backlog with a re-check date, and the date has passed${r.reason ? ` (it was parked for: ${r.reason})` : ""}. Read its note: ${claimed.note?.trim() || "(none)"}. If what it waited for has happened, assign it and move it to ready (or start it); if not, move it to Backlog again with a new blocked_until, or close it. Boss Man moved nothing.${owner ? "" : " It has no active assignee, so you are asked."}`,
+        });
+      } catch (err) {
+        // The wake failed: put the date and reason back (only if nobody set a new one meanwhile) so the next pass tries again.
+        opts.log?.(`backlog re-check wake failed for ${r.id}: ${String((err as Error)?.message ?? err).slice(0, 200)}`);
+        await db
+          .update(tickets)
+          .set({ blockedUntil: r.blockedUntil, blockedUntilReason: r.reason })
+          .where(and(eq(tickets.id, r.id), eq(tickets.systemState, "backlog"), isNull(tickets.blockedUntil)));
+        firstError ??= err;
+        continue;
+      }
       woken++;
     }
+    // Re-throw after the loop so the step guard (BOS-2997) still names the failed step; other tickets were handled first.
+    if (firstError) throw firstError;
     return woken;
   }
 
