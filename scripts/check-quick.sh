@@ -611,6 +611,13 @@ if whole_repo_on; then
   # shellcheck disable=SC2086  # one argument per file; tracked shell test paths have no spaces
   [ -z "$shell_tests" ] || step "shell tests ($(grep -c . <<<"$shell_tests"): $(tr '\n' ' ' <<<"$shell_tests" | sed 's/ $//'))" scripts/test-shell.sh $shell_tests
 fi
+# BOS-3008: GitHub runs the shell tests as root; no machine of ours can (the runner and the check-worker image run as uid 1000 with
+# every capability dropped and no-new-privileges, and `unshare -r` is refused), so the root-only cases of the host deployer tests
+# first run on GitHub (BOS-2890: a root-owned test checkout failed GitHub where both merge checks passed). Say so, so the author knows.
+root_only_files="$(grep -E '^scripts/(host-deployer|host-report)(\.test)?\.sh$' <<<"$changed" || true)"
+if [ -n "$root_only_files" ]; then
+  echo "SKIP  root-only cases (first run is GitHub): $(tr '\n' ' ' <<<"$root_only_files" | sed 's/ $//')"
+fi
 # At the gate the heavy phase already built the web app when apps/web has whole-repo tests (web_built_early).
 web_built_early=0
 if [ "$need_slot" -eq 1 ] && whole_repo_on && [ -n "$(whole_repo_tests apps/web "${pkgs[@]}")" ]; then

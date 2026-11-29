@@ -789,4 +789,14 @@ grep -q "^SQUEEZE  no answer (stopped before it finished; neither pass nor fail)
 grep -q "^SQUEEZE  could not run (exit 2; not a finding): apps/web/src/errors.test.ts" "$t/out" || fail "squeeze error line: $(cat "$t/out")"
 grep -q "0 failed, 1 no answer, 1 could not run" "$t/out" || fail "squeeze counts: $(cat "$t/out")"
 
+# BOS-3008: a change to the host deployer scripts or their tests says the root-only cases first run on GitHub; other changes don't.
+g reset -q --hard origin/main
+commit scripts/host-deployer.sh scripts/host-report.test.sh
+run 0 "root-only skip line" env
+grep -qxF "SKIP  root-only cases (first run is GitHub): scripts/host-deployer.sh scripts/host-report.test.sh" "$t/out" || fail "root-only SKIP line: $(cat "$t/out")"
+g reset -q --hard origin/main
+commit scripts/other.sh
+run 0 "no root-only skip line" env
+! grep -q "root-only cases" "$t/out" || fail "root-only SKIP line for an unrelated change: $(cat "$t/out")"
+
 echo "check-quick.test.sh: ok"
