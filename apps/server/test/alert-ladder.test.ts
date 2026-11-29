@@ -357,7 +357,7 @@ describe("the alert ladder (BOS-64)", () => {
   it("being handled: shows the alert's owner line, or its own first line whole, never cut at 300 (BOS-3075)", async () => {
     await ctx.switchOn();
     const long = `Your company's runner is offline. The owner's fix: ${"open the page and click the button. ".repeat(12)}If it goes offline again, tell the CEO.`;
-    const owner = "Your runner is offline. The CEO is looking into it; nothing for you to do yet.";
+    const owner = "Your runner is offline. The CEO has this card too; nothing for you to do yet.";
     const a = (await handRaise({ companyId: ctx.companyId, kind: "owner", question: long, from: "scrum_master", context: { ownerLine: owner } }))!;
     const b = (await handRaise({ companyId: ctx.companyId, kind: "owner", question: `${long}\nsecond line`, from: "scrum_master", dedupeKey: "bos-3075-b" }))!;
     const team = (await ctx.req("GET", "/api/decisions/with-team")).json() as Array<{ id: string; question: string; ownerLine: string | null }>;

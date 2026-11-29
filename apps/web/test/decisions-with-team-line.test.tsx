@@ -17,7 +17,7 @@ const since = "2026-11-29T17:41:00.000Z";
 const ceoText =
   'Your company\'s runner is offline (3+ minutes), so your agents cannot start work. Boss Man has told the owner. The owner\'s fix: Open Settings > Server and runner, find Fernleaf\'s runner and click "Reconnect runner" (or "Start runner" if it is stopped). Do not use "Update runners" for this. If it goes offline again, tell the CEO what the page says. This card clears by itself when the runner reconnects.';
 const ownerLine =
-  'Fernleaf\'s runner is offline (3+ minutes), so agents cannot start work until you open Settings → Server and runner → Runner and click "Reconnect runner" (or "Start runner" if it is stopped). The CEO has been told too. This clears by itself when the runner reconnects.';
+  'Fernleaf\'s runner is offline (3+ minutes), so agents cannot start work until you open Settings → Server and runner → Runner and click "Reconnect runner" (or "Start runner" if it is stopped). The CEO has this card too. This clears by itself when the runner reconnects.';
 
 const rows = (withTeam: TeamAlert[]) => {
   stubFetchByUrl({ "/api/decisions/tally*": { open: 0, waiting: 0 }, "/api/decisions/answered*": [] });
