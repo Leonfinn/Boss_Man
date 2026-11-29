@@ -238,8 +238,11 @@ export function FilterHiddenLine({ count, filterName, onShowAll }: { count: numb
   );
 }
 
+// (BOS-3070) The chip lasts for this tab only (sessionStorage), no longer across visits (localStorage): a "Company-wide"
+// chosen days ago kept a ticket's owner card off the page while the owner and the CEO both believed the list was whole.
+// A reload keeps it; opening the app afresh shows every card. A value an older build left in localStorage is ignored.
 function readProjectFilter(): string | null {
-  try { return localStorage.getItem(PROJECT_FILTER_KEY) || null; } catch { return null; }
+  try { return sessionStorage.getItem(PROJECT_FILTER_KEY) || null; } catch { return null; }
 }
 
 function ProjectLabel({ d }: { d: Pick<Decision, "projects"> }) {
@@ -613,7 +616,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const [savedProject, setSavedProject] = useState<string | null>(readProjectFilter);
   const pickProject = (v: string | null) => {
     setSavedProject(v);
-    try { if (v) localStorage.setItem(PROJECT_FILTER_KEY, v); else localStorage.removeItem(PROJECT_FILTER_KEY); } catch { /* private browsing: the choice just isn't kept */ }
+    try {
+      if (v) sessionStorage.setItem(PROJECT_FILTER_KEY, v); else sessionStorage.removeItem(PROJECT_FILTER_KEY);
+      localStorage.removeItem(PROJECT_FILTER_KEY); // an older build's remembered chip (BOS-3070)
+    } catch { /* private browsing: the choice just isn't kept */ }
   };
   // A link straight to one card (#/decisions/<id>, BOS-1078: the Merge queue names the card holding a merge):
   // that card is scrolled to and marked once it is on the page.
