@@ -157,6 +157,7 @@ import { skillRoutes } from "./routes/skills.js";
 import { policyRoutes } from "./routes/policy.js";
 import { projectRoutes } from "./routes/projects.js";
 import { spendReportRoutes } from "./routes/spend-report.js";
+import { judgeReportRoutes } from "./routes/judge-report.js";
 import { featureRoutes } from "./routes/features.js";
 import { DateStr, companyExists, objectiveRoutes, roadmapRoutes } from "./routes/roadmap.js";
 import { searchRoutes } from "./routes/search.js";
@@ -2340,6 +2341,9 @@ export async function buildApp(opts: AppOptions) {
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
     spendReportRoutes(owner, db, { now: opts.now });
+
+    // The permission judge's agreement report (BOS-3001): routes/judge-report.ts, read-only.
+    judgeReportRoutes(owner, db, { now: opts.now });
 
     owner.get("/api/projects/:id/board", async (req) => work.board(IdParam.parse(req.params).id, { doneAll: (req.query as { done?: string }).done === "all", withText: (req.query as { text?: string }).text === "1" }));
 
