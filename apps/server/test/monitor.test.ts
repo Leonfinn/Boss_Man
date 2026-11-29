@@ -291,7 +291,8 @@ describe("daily watch re-read (BOS-3049)", () => {
     expect(await checkWakes(t.id)).toHaveLength(1);
     const first = await row(t.id);
     expect(first.monitorAttempts).toBe(1);
-    expect(first.monitorAt!.getTime()).toBeGreaterThan(Date.now() + 23 * 3_600_000);
+    const nowMs = Date.now();
+    expect(first.monitorAt!.getTime()).toBeGreaterThan(nowMs + 23 * 3_600_000);
     await due(t.id);
     await ctx.scheduler.slow();
     const last = await row(t.id);
