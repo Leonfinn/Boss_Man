@@ -160,7 +160,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     # Double weight: the proxy is tiny and must never wait for CPU (BOS-412).
     cpu_shares: 2048
-    mem_limit: 128m
+    # BOS-3069: 256m (was 128m, 87% used on a busy host) and GOMEMLIMIT at 75% so Go collects before the cap; see docker-compose.images.yml.
+    environment:
+      GOMEMLIMIT: 192MiB
+    mem_limit: 256m
     mem_reservation: 64m
     # The proxy is the last thing the kernel may kill: when it dies, the UI is gone.
     oom_score_adj: -900
