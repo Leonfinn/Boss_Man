@@ -77,6 +77,8 @@ describe("sweepStepGuard", () => {
     const started = Date.now();
     const out = await g.step("milestone at risk", () => new Promise<string>(() => {}), "fallback", 30);
     expect(out).toBe("fallback");
+    // The 30 ms limit is what ends the call: the fallback came back, and it answered before the test's 2 s ceiling.
+    // test-lines-ok: a loose 2 s ceiling on a 30 ms limit, so a slow GitHub runner only makes it stricter, not a clock comparison
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(g.failed()).toEqual(["milestone at risk"]);
     expect(logs).toEqual(['sweep step "milestone at risk" timed out after 0 s']);
