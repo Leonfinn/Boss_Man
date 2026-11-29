@@ -69,8 +69,8 @@ describe("runner watch (BOS-467)", () => {
     expect(s.alertsRaised.every((a) => a.from === "ceo")).toBe(true);
     // BOS-3075: the card text is written to the CEO; the owner's "being handled" fold reads ownerLine, which is for the owner.
     const ownerLine = String(s.alertsRaised[0]!.context?.ownerLine);
-    expect(ownerLine).toContain("The CEO is looking into it");
-    expect(ownerLine).toContain("Settings → Server and runner → Runner");
+    // The owner has to act, so the first sentence says what to do.
+    expect(ownerLine.split(". ")[0]).toContain('open Settings → Server and runner → Runner and click "Reconnect runner"');
     expect(ownerLine).not.toMatch(/the owner/i);
     expect(s.alertsRaised[0]!.question).not.toContain("Settings > Server and runner");
     s.up.add(s.rows[1]!.id);

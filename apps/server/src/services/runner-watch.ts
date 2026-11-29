@@ -169,7 +169,7 @@ export function runnerWatchService(db: Db, deps: RunnerWatchDeps) {
             context: {
               ownerLine: fault
                 ? `${r.name}'s runner is paused on purpose because its network guard will not start, so agents cannot start work. Nothing is lost and it carries on by itself once the guard works. The CEO is looking into it; nothing for you to do yet. This clears by itself.`
-                : `${r.name}'s runner is offline (${minutes}+ minutes), so agents cannot start work. The CEO is looking into it, and you were sent a notice. To fix it yourself now: open Settings → Server and runner → Runner and click "Reconnect runner" (or "Start runner" if it is stopped). This clears by itself when the runner reconnects.`,
+                : `${r.name}'s runner is offline (${minutes}+ minutes), so agents cannot start work until you open Settings → Server and runner → Runner and click "Reconnect runner" (or "Start runner" if it is stopped). The CEO has been told too. This clears by itself when the runner reconnects.`,
             },
           });
           carded.add(r.id);

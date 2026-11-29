@@ -360,10 +360,10 @@ describe("the alert ladder (BOS-64)", () => {
     const owner = "Your runner is offline. The CEO is looking into it; nothing for you to do yet.";
     const a = (await handRaise({ companyId: ctx.companyId, kind: "owner", question: long, from: "scrum_master", context: { ownerLine: owner } }))!;
     const b = (await handRaise({ companyId: ctx.companyId, kind: "owner", question: `${long}\nsecond line`, from: "scrum_master", dedupeKey: "bos-3075-b" }))!;
-    const team = (await ctx.req("GET", "/api/decisions/with-team")).json() as Array<{ id: string; question: string; forOwner: boolean }>;
-    expect(team.find((t) => t.id === a.id)).toMatchObject({ question: owner, forOwner: true });
+    const team = (await ctx.req("GET", "/api/decisions/with-team")).json() as Array<{ id: string; question: string; ownerLine: string | null }>;
     expect(long.length).toBeGreaterThan(300);
-    expect(team.find((t) => t.id === b.id)).toMatchObject({ question: long, forOwner: false });
+    expect(team.find((t) => t.id === a.id)).toMatchObject({ question: long, ownerLine: owner });
+    expect(team.find((t) => t.id === b.id)).toMatchObject({ question: long, ownerLine: null });
   });
 
   it("an alert answered while the sweep is moving it is left alone, and nobody is woken for it", async () => {

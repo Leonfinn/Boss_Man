@@ -964,8 +964,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           <ul>
             {withTeam.map((a) => (
               <li key={a.id} data-testid="with-team-row">
-                {/* BOS-3075: a card without an owner line is the team's own text, so say who it was written to and who acts. */}
-                {a.forOwner ? a.question : `${a.holder.charAt(0).toUpperCase()}${a.holder.slice(1)} was told: "${a.question}" Nothing for you to do yet.`}{" "}
+                {teamAlertLine(a)}{" "}
                 <span className="muted">· with {a.holder} since {when(a.since)}</span>
               </li>
             ))}
@@ -2069,6 +2068,21 @@ function RolledTitle({ text }: { text: string }) {
       )}
     </span>
   );
+}
+
+/**
+ * BOS-3075: one row of "Being handled by the team". The card's own text is written to the CEO or the Scrum Master
+ * ("Boss Man has told the owner. The owner's fix: …") and was shown cut at 300 characters. A row now shows the
+ * alert's owner line when it has one; otherwise only what the matter is (the first sentence, so it ends at a
+ * sentence end) and that the owner need not act. A first sentence that itself speaks of the owner is not shown.
+ * Who holds it and since when is the muted text after it.
+ */
+export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): string {
+  if (a.ownerLine?.trim()) return a.ownerLine.trim();
+  const first = a.question.replace(/\s+/g, " ").trim();
+  const sentence = first.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? first;
+  const matter = !sentence || /\bowner\b/i.test(sentence) ? "Boss Man raised a matter for the team." : sentence;
+  return `${matter} Nothing for you to do yet.`;
 }
 
 /**
