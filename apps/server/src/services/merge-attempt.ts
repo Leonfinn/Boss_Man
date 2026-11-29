@@ -22,7 +22,7 @@ import { checkNeverFinished, checkQueueStuck, checkWaitedForLock, FULL_CHECK_NEX
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { ciStep } from "./merge-ci-step.js";
-import { recordBranchFiles } from "./branch-overlaps.js";
+import { recordDiffFiles } from "./branch-overlaps.js";
 import { failedQuickCheck } from "./review-holds.js";
 import { mergeRounds } from "./merge-rounds.js";
 import { recordTicketMerge } from "./ticket-merges.js";
@@ -188,7 +188,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // the retries fail too (BOS-1396).
   if (!changed && t.branch) throw new RunnerGone(`The runner couldn't say which files the ticket changes${diffError ? ` (${diffError})` : ""}.`);
   // Keep the files it changes, so the overlap warnings can read them without a runner call (BOS-1411, BOS-2179). Never fails a merge.
-  if (changed?.files.length) await recordBranchFiles(db, ticketId, changed.files.map((f) => f.path));
+  await recordDiffFiles(db, ticketId, changed);
   const ownerFiles = ownerApprovedFiles(changed?.files.map((f) => f.path) ?? []);
   let because: string | undefined;
   if (ownerFiles.length) {
