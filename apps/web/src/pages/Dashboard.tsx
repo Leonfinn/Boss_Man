@@ -1,6 +1,7 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
 import { NoCompany } from "../components/NoCompany";
@@ -14,6 +15,7 @@ import { WorkStands } from "../components/WorkStands";
 import { NeedsYou, RightNow, healthLines, type HealthData } from "../components/DashboardPanels";
 import { MergesStuckBanner, brakeOffSummary, pausedSummary, slowSummary, stuckSummary, type MergeHealthView } from "../components/MergesStuckBanner";
 import { RunLabelLink } from "./Runs";
+import { StartBlockBar, useStartBlock } from "../components/StartBlock";
 
 type Result = "running" | "succeeded" | "failed" | "other";
 type AgentCard = {
@@ -27,7 +29,7 @@ type AgentCard = {
 type Day = { day: string } & Record<string, number | string>;
 type DashboardData = {
   agents: AgentCard[];
-  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
+  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
   runsByDay: Day[];
   ticketsByDay: Day[];
   recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string }>;
@@ -36,6 +38,11 @@ type DashboardData = {
 };
 
 /** "just now", "5 min ago", "3h ago", "2d ago": age.ts's words, so every page agrees. */
+/** The "Tasks in progress" small line: what moves by itself. BOS-2965: the words come from WATCH_WORDS, as on the Board. */
+export function uncountedLine(s: { nextUp?: number; beingChecked?: number; waitingGoLive?: number; watching?: number }): string {
+  return [s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.waitingGoLive ? `${s.waitingGoLive} ${WATCH_WORDS.goLive}` : "", s.watching ? `${s.watching} ${WATCH_WORDS.watching}` : ""].filter(Boolean).join(" · ") || "Nothing else is waiting";
+}
+
 export function ago(iso: string, now = Date.now()) {
   return raisedAgo(iso, now);
 }
@@ -182,6 +189,8 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   const data = usePoll((signal) => (company ? api<DashboardData>(`/api/companies/${company.id}/dashboard`, { signal }) : Promise.resolve(null)), 10_000, company?.id ?? "none");
   // The Merges line and the banner share one read of the Merge queue; a failed read leaves the line "couldn't check".
   const merges = usePoll((signal) => (company ? api<MergeHealthView>(`/api/companies/${company.id}/merge-queue`, { signal }).catch(() => null) : Promise.resolve(null)), 20_000, `dash-merges-${company?.id ?? "none"}`);
+  const startBlock = useStartBlock(company?.id);
+  const cantStart = !!startBlock && startBlock.items.length > 0;
   const hasCode = useHasCode();
   if (!company) return <NoCompany />;
   if (data.error && !away(data.error)) return <LoadError what="the dashboard" message={data.error.message} onRetry={data.reload} />;
@@ -193,7 +202,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   const stuck = merges.data && !company.paused ? stuckSummary(merges.data) : null;
   const slow = merges.data && !company.paused ? slowSummary(merges.data) : null;
   const paused = merges.data && !company.paused ? pausedSummary(merges.data) : null;
-  const lines = healthLines({ health: d.health ?? {}, merges: merges.data, stuck, slow, running: s.running, companyId: company.id, hasCode });
+  const lines = healthLines({ health: d.health ?? {}, merges: merges.data, stuck, slow, running: s.running, companyId: company.id, hasCode, cantStart });
   return (
     <>
       <header className="page-head">
@@ -203,14 +212,16 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
         </div>
       </header>
 
+      <StartBlockBar block={startBlock} />
+
       {hasCode && <MergesStuckBanner stuck={stuck} slow={slow} paused={paused} brakeOff={merges.data && !company.paused ? brakeOffSummary(merges.data) : null} companyId={company.id} />}
 
 
-      {s.inProgressCounted != null && <WorkStands counts={{ inProgress: s.inProgressCounted, nextUp: s.nextUp ?? 0, beingChecked: s.beingChecked ?? 0, watching: s.watching ?? 0 }} hrefFor="#/board" working={s.running} />}
+      {s.inProgressCounted != null && <WorkStands counts={{ inProgress: s.inProgressCounted, nextUp: s.nextUp ?? 0, beingChecked: s.beingChecked ?? 0, waitingGoLive: s.waitingGoLive ?? 0, watching: s.watching ?? 0 }} hrefFor="#/board" working={s.running} />}
 
       <div className="dash-lead">
         <RightNow lines={lines} paused={company.paused} companyId={company.id} onResume={onChanged ? async () => { await setCompanyPause(company.id, false); onChanged(); } : undefined} />
-        <NeedsYou decisions={decisions} tally={tally} />
+        <NeedsYou decisions={decisions} tally={tally} cantStart={cantStart} />
       </div>
 
       <section aria-labelledby="dash-agents">
@@ -264,8 +275,8 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
           <strong>{s.inProgressCounted ?? s.inProgress}</strong>
           <span>Tasks in progress</span>
           {s.inProgressCounted != null && (
-            <small className="muted" data-testid="dash-uncounted">
-              {[s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.watching ? `${s.watching} merged, watching` : ""].filter(Boolean).join(" · ") || "Nothing else is waiting"}
+            <small className="muted" data-testid="dash-uncounted" title={[s.waitingGoLive ? `Waiting for go-live: ${GO_LIVE_EXPLAINED}` : "", s.watching ? `Watching: ${WATCHING_EXPLAINED}` : ""].filter(Boolean).join(" ") || undefined}>
+              {uncountedLine(s)}
               {" · none counted"}
             </small>
           )}

@@ -47,7 +47,7 @@ const PASS = /\b(pass|passed|passes|passing|ok|done|yes|green|✓|✔)\b/i;
 const FAIL = /\b(fail|failed|fails|failing|broken|red|✗|✘)\b/i;
 
 /** "1 pass", "C2 fail: why", "3: ok": a criterion's number (in criteria order) then its verdict word. */
-const NUMBERED = /^c?(\d{1,2})\s*[:=)-]?\s*(pass(?:ed|es|ing)?|ok|done|yes|green|✓|✔|fail(?:ed|s|ing)?|broken|red|✗|✘)(?!\w)/i;
+const NUMBERED = /^(?:criterion\s+|c)?(\d{1,2})\s*[:=)-]?\s*(pass(?:ed|es|ing)?|ok|done|yes|green|✓|✔|fail(?:ed|s|ing)?|broken|red|✗|✘)(?!\w)/i;
 
 /** Verdicts given by number; only where a segment (split on . ; , and newlines) starts with the number, so
  * "Suite: 3 passed" is not criterion 3. The first one stated for a number wins, numbers out of range are ignored. */
@@ -61,6 +61,16 @@ function numberedVerdicts(count: number, segments: readonly string[]): Map<numbe
     found.set(n, { verdict: FAIL.test(m[2]!) ? "fail" : "pass", at });
   });
   return found;
+}
+
+/**
+ * BOS-2942: only the verdicts given by number ("1 pass", "Criterion 4 passed"), one per criterion in criteria order,
+ * null where none is stated. No word reading, so a check-ticket close can tell a stated verdict from a guessed one.
+ */
+export function readNumberedVerdicts(count: number, note: string | null | undefined): Verdict[] {
+  const segs = (note ?? "").split(/[.;\n]/).map((s) => s.trim()).filter(Boolean).flatMap((s) => s.split(","));
+  const found = numberedVerdicts(count, segs);
+  return Array.from({ length: count }, (_, i) => found.get(i + 1)?.verdict ?? null);
 }
 
 /**
@@ -356,6 +366,30 @@ export function eventWatchPhrase(text: string): string | null {
   return null;
 }
 
+/** Words in an event phrase that don't change which event it is ("the next real update" is "the next update"). */
+const EVENT_FILLER = new Set(["the", "a", "an", "one", "another", "real", "live", "published", "public", "official", "full", "routine", "boss", "man", "own"]);
+const EVENT_NOUN: Record<string, string> = { releases: "release", updates: "update", upgrade: "update", upgrades: "update", installs: "install", installation: "install", installations: "install", deploys: "deploy", deployment: "deploy", deployments: "deploy", rebuilds: "rebuild", publishes: "publish" };
+
+/**
+ * BOS-2855: which event a criterion waits on, as a key two criteria share when one reading settles both, or null when
+ * it waits on no event. A duration watch ("over 3 days live") gives null even when it also names an event: each one
+ * starts at its own build's go-live, so two of them are never the same watch. The key is the EVENT_WATCH phrase without
+ * filler words and plurals; "server" is dropped before "update", since an update here is a server update unless it says
+ * runner, host, image or app.
+ */
+export function eventKey(text: string): string | null {
+  if (longWatchPhrase(text)) return null;
+  const phrase = eventWatchPhrase(text);
+  if (!phrase) return null;
+  const words = phrase
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .split(/[\s-]+/)
+    .filter((w) => w && !EVENT_FILLER.has(w))
+    .map((w) => EVENT_NOUN[w] ?? w);
+  return words.filter((w, i) => !(w === "server" && words[i + 1] === "update")).join(" ");
+}
+
 /**
  * BOS-2864: wordings of something no agent can read from the runner (it has no Docker daemon, no host logs, no
  * owner-only panel). An after-merge criterion that matches can never be reported, so it would sit in "Merged, watching"
@@ -420,6 +454,13 @@ export const longWatchIndexes = (criteria: readonly Criterion[]): number[] => cr
 
 /** Words that mean a check can only be settled once the work is live, not in a review. */
 const LIVE = /\b(after (the )?merg(?:e|ing)|once (it'?s |it is )?(merged|live|deployed|in production)|post-?merge|standby window|live deploy|on a real host|on the (real|production) host|on your (own )?(host|machine|server)|on the (owner'?s )?(host|machine|server))\b/i;
+
+/**
+ * BOS-2927: a criterion that can only be settled on live work: marked after merge, or worded as a watch, a future event
+ * or a live-host check. A follow-up carrying one gets it as an after-merge criterion tied to a check ticket, never as a
+ * before-merge criterion of its own.
+ */
+export const needsLiveCheck = (c: Criterion): boolean => isAfterMerge(c) || !!watchPhrase(criterionText(c)) || LIVE.test(criterionText(c));
 
 /**
  * The warning the author sees when a criterion reads like a live check but isn't marked after merge:

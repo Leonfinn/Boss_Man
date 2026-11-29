@@ -14,7 +14,7 @@ export function boardCardFields(t: typeof tickets.$inferSelect) {
   const { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit } = t;
   return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit };
 }
-import { addsUsabilityCriterion, watchEndsAt, withUsabilityCriterion,columnProblems, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, isLiveCheckWait, watchEndsAt, withUsabilityCriterion,columnProblems, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -29,8 +29,8 @@ import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
-import { cantMoveSql, isWorkingRun, wipExemptKind } from "./agent-wip.js";
-import { agents, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
+import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
+import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
 import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
@@ -518,6 +518,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const hoursNotes = await workingHoursNotes(db, rows.filter((r) => r.t.systemState === "backlog" || r.t.systemState === "ready" || r.t.systemState === "in_progress").map((r) => ({ id: r.t.id, assigneeAgentId: r.t.assigneeAgentId })), now());
       const blocker = (id: string | null) => (id ? byId.get(id) : undefined);
       const doneIds = new Set([...byId.values()].filter((t) => t.systemState === "done").map((t) => t.id));
+      // BOS-2911: a Ready ticket whose assignee is at their in-progress limit says which tickets it is queued behind (the same rule the watchdog uses).
+      const readyRows = rows.filter((r) => r.t.systemState === "ready" && r.t.assigneeAgentId).map((r) => r.t);
+      const [prefixRow] = readyRows.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
+      const queuedBehind = readyRows.length ? await queuedBehindByTicket(db, readyRows, prefixRow?.prefix, (await readWipLimits(db)).agent) : new Map<string, string[]>();
       const updateCards = rows.some((r) => r.t.goLiveWait && r.t.systemState !== "done") ? await openUpdateCards(db, p.companyId) : { server: null, runner: null };
       const cards = rows.map(({ t, milestoneTarget }) => {
         const waitingDecisionId = t.systemState === "review" ? (deps.find((d) => d.blockedTicketId === t.id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))?.blockerDecisionId ?? null) : null;
@@ -565,6 +569,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         busyOnTicketId: t.systemState === "in_progress" ? (busyOn(t)?.id ?? null) : null,
         busyOnNumber: t.systemState === "in_progress" ? (busyOn(t)?.number ?? null) : null,
         nextUp: t.systemState === "ready" && !!t.nextUpAt,
+        queuedBehind: queuedBehind.get(t.id) ?? null,
         quotaHeldUntil: heldFor(t)?.until?.toISOString() ?? null,
         quotaHeldReason: heldFor(t)?.reason ?? null,
         quotaHeldAgent: heldByAgent(t),
@@ -577,6 +582,14 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
           // BOS-2417: a parent closed at go-live leaves its check here; a cancelled parent takes it out.
           return !!parent?.mergeCommit && !(parent.systemState === "done" && parent.outcome === "cancelled");
+        })(),
+        // BOS-2934: the lane's two counts. Waiting for go-live: merged, and it or (for a check ticket) its build still
+        // waits for the update. A check whose build is itself still in the lane counts with the build, not again.
+        // Sent only when true: false on every card would push the 10 s refresh past its size budget (board-card-fields test).
+        ...(t.mergeCommit ? t.goLiveWait : t.checksTicketId && byId.get(t.checksTicketId)?.mergeCommit && byId.get(t.checksTicketId)?.goLiveWait) ? { goLiveWaiting: true as const } : {},
+        ...(() => {
+          const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
+          return parent && isLiveCheckWait(parent) ? { countedWithParent: true as const } : {};
         })(),
         watchEndsAt: t.mergeCommit ? (watchEndsAt(t)?.toISOString() ?? null) : null,
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.

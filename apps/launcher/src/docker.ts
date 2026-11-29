@@ -81,6 +81,27 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       const r = await call("POST", "/volumes/create", { Name: name, Labels: labels });
       if (r.status !== 201 && r.status !== 200) fail(r, "Creating the volume failed");
     },
+    /** Volumes no container uses (Docker's own "dangling" filter), with their labels (BOS-2926). */
+    async unusedVolumes(): Promise<{ Name: string; Labels: Record<string, string> | null; CreatedAt?: string }[]> {
+      const r = await call<{ Volumes: { Name: string; Labels: Record<string, string> | null; CreatedAt?: string }[] | null }>("GET", `/volumes?filters=${encodeURIComponent(JSON.stringify({ dangling: ["true"] }))}`);
+      if (r.status !== 200) fail(r, "Listing unused volumes failed");
+      return r.json?.Volumes ?? [];
+    },
+    /** Disk used per volume name in bytes, from Docker's disk-usage report (slow on a big host; the one-off clear-up reads it once). Missing or -1 sizes are left out (BOS-2936). */
+    async volumeSizes(): Promise<Record<string, number>> {
+      const r = await call<{ Volumes: { Name: string; UsageData?: { Size?: number } | null }[] | null }>("GET", "/system/df?type=volume");
+      if (r.status !== 200) fail(r, "Reading volume sizes failed");
+      const out: Record<string, number> = {};
+      for (const v of r.json?.Volumes ?? []) if (typeof v.UsageData?.Size === "number" && v.UsageData.Size >= 0) out[v.Name] = v.UsageData.Size;
+      return out;
+    },
+    /** Removes one volume. No force: Docker refuses one a container uses (409), which is the safe answer. Gone already is fine. */
+    async removeVolume(name: string): Promise<boolean> {
+      const r = await call("DELETE", `/volumes/${encodeURIComponent(name)}`);
+      if (r.status === 204 || r.status === 404) return true;
+      if (r.status === 409) return false;
+      return fail(r, "Removing the volume failed");
+    },
     /**
      * Waits for a container to stop and returns how it ended: its exit code, or null when it didn't stop
      * within `timeoutMs` (the caller then kills it). Used for the one-shot Claude pack installer (BOS-972).
@@ -141,13 +162,16 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       if (r.status !== 204 && r.status !== 304) fail(r, "Stopping the runner failed");
     },
     /**
-     * Stops (30 s for the runner to finish its journal write) and removes it. Volumes and binds stay.
+     * Stops (30 s for the runner to finish its journal write) and removes it. Named volumes and binds stay.
+     * Its anonymous volumes go with it (`v=1`, BOS-2926): the runner image declares VOLUME lines, so a container that
+     * doesn't mount all of them (the pack installer) gets a fresh anonymous volume per path, orphaned for good when
+     * the container is removed without `v=1`. `v=1` never touches a named volume or a bind.
      * Another removal finishing it ("already in progress") is not a failure: waits for it to be gone, then returns.
      */
     async remove(id: string): Promise<void> {
       const stop = await call("POST", `/containers/${encodeURIComponent(id)}/stop?t=30`);
       if (stop.status !== 204 && stop.status !== 304 && stop.status !== 404) fail(stop, "Stopping the runner failed");
-      const r = await call("DELETE", `/containers/${encodeURIComponent(id)}?force=1`);
+      const r = await call("DELETE", `/containers/${encodeURIComponent(id)}?force=1&v=1`);
       if (r.status === 204 || r.status === 404) return;
       // Another remove (a deploy, compose recreating the container) got there first: Docker answers
       // 409 "removal of container X is already in progress". That is not a failure; wait for the

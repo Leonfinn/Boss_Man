@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
 import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, recheckBackBy as backByAt, recheckLine, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
 import type { NotifyInput } from "./notifications.js";
+import { answerWakeTarget } from "./answer-wake-target.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
@@ -95,6 +96,7 @@ import { LESSONS_CAP, LESSON_DONT_ADD, LESSON_EDIT, LESSON_DROP, LESSON_MAX, les
 import { agents, budgetPolicies, companies, decisions, deploys, engagementMessages, engagements, keyResults, milestones, notifications, objectives, policyRules, projects, runnerEvents, runners, runs, ticketArtifacts, ticketDependencies, ticketImages, ticketMessages, tickets, wakes, watchdogActions, wikiPages } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
+import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
 import { openAlertsLine } from "./go-live-card.js";
 import { askedQuestion, decisionTicketIds, ownerActed, recentOwnerAnswer, quotedAnswer, similarQuestion } from "./stale-requests.js";
 import { infoAskOf, ownContentOf, reportBackNote, startedInfoAnswer } from "./owner-result.js";
@@ -287,7 +289,7 @@ export type DecisionContext =
    * commit differs, the hand-apply reached the host (BOS-122). `lastFailure` keeps the owner's note from
    * "A step failed" on the card.
    */
-  | { type: "owner_todo"; ofDecisionId: string; steps: string[]; ownerMustDo?: true; check?: string; rollback?: string; /** BOS-2742: options that need a screenshot attached (the R19 "My screen looks different" stop). */ attachOptions?: string[];/** What the to-do applies: a self-deploy's target and commit, or a deploy target's deploy id. */ target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; lastFailure?: { note: string; at: string }; /** What the approved update contains, so the to-do says the same as the card (BOS-213). */ update?: DeployUpdate; /** Owner cards that must be done first, because this update restarts the server (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** A server update's quiet-machine check, while the owner waits to apply it by hand (BOS-420). */ quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** BOS-2783: the steps of a by-hand update still to do after its server part went live (no target: it isn't an update of its own). */ handLeft?: { deployer: boolean; runner: boolean } }
+  | { type: "owner_todo"; ofDecisionId: string; steps: string[]; ownerMustDo?: true; check?: string; rollback?: string; /** BOS-2742: options that need a screenshot attached (the R19 "My screen looks different" stop). */ attachOptions?: string[];/** What the to-do applies: a self-deploy's target and commit, or a deploy target's deploy id. */ target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; lastFailure?: { note: string; at: string }; /** What the approved update contains, so the to-do says the same as the card (BOS-213). */ update?: DeployUpdate; /** Owner cards that must be done first, because this update restarts the server (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** A server update's quiet-machine check, while the owner waits to apply it by hand (BOS-420). */ quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** BOS-2783: the steps of a by-hand update still to do after its server part went live (no target: it isn't an update of its own). */ handLeft?: { deployer: boolean; runner: boolean }; /** BOS-2887: the owner approved with APPROVE_HAND_APPLY_AND_RUNNERS, so the runner update is queued once the host runs the commit; `runnersQueued` marks it done, once. */ thenRunners?: true; runnersQueued?: true }
   /**
    * The owner's setup steps for a ticket, raised by Boss Man once the ticket's change is live (DR-011).
    * `ticketId` links it back; `commit` is the live commit it was raised on, so a later switch-back to
@@ -297,7 +299,7 @@ export type DecisionContext =
    */
   | { type: "owner_setup"; ticketId: string; tickets?: { ticketId: string; title: string; why?: string | null; ifSkipped?: string | null }[]; steps: string[]; commit: string }
   /** Boss Man updating itself through the host deployer; `infra` ones are only an alert (the owner deploys those by hand on the host). */
-  | { type: "self_deploy"; target: "server" | "runner"; commit: string; fromCommit: string; runnerChanged?: boolean; /** Runner card only (DR-042 point 5): the live tickets whose only setup step is the runner update and whose merge the runners lack, named when the card was raised. */ tickets?: { ticketId: string; title: string }[]; /** Runner card only: raised by the owner's Build and update runners button, so it is never closed under them. */ requested?: boolean; infra?: boolean; /** Commit subjects, so the "updated" note says what changed. */ changes?: string[]; /** For an infra change the owner applies by hand: numbered steps, how to check it worked, and how to roll back. */ handSteps?: string[]; check?: string; rollback?: string; /** What the update contains, in plain words (BOS-213). */ update?: DeployUpdate; /** It carries the fix for a live problem (BOS-639): headed, paged once and sorted first. */ urgent?: DeployUrgent; result?: { result: string; message: string; at: string; /** R59: on a "replaced" end, the id of the card that replaced this one. */ by?: string }; /** Owner cards to do first, because this update restarts Boss Man (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its hand-apply steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** BOS-2554 (DR-076 A): the owner hold (id and state) the card was raised under after a failed update; a card whose hold has moved on is replaced. */ holdStamp?: string }
+  | { type: "self_deploy"; target: "server" | "runner"; commit: string; fromCommit: string; runnerChanged?: boolean; /** Runner card only (DR-042 point 5): the live tickets whose only setup step is the runner update and whose merge the runners lack, named when the card was raised. */ tickets?: { ticketId: string; title: string }[]; /** Runner card only: raised by the owner's Build and update runners button, so it is never closed under them. */ requested?: boolean; infra?: boolean; /** Commit subjects, so the "updated" note says what changed. */ changes?: string[]; /** For an infra change the owner applies by hand: numbered steps, how to check it worked, and how to roll back. */ handSteps?: string[]; check?: string; rollback?: string; /** What the update contains, in plain words (BOS-213). */ update?: DeployUpdate; /** It carries the fix for a live problem (BOS-639): headed, paged once and sorted first. */ urgent?: DeployUrgent; result?: { result: string; message: string; at: string; /** R59: on a "replaced" end, the id of the card that replaced this one. */ by?: string }; /** Owner cards to do first, because this update restarts Boss Man (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its hand-apply steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** BOS-2554 (DR-076 A): the owner hold (id and state) the card was raised under after a failed update; a card whose hold has moved on is replaced. */ holdStamp?: string; /** BOS-2901: a hand card that follows a phone Deploy card for this commit ("after the phone update"); the two cards are kept side by side. */ afterPhone?: string }
   /** The runner update's deadline question (services/maintenance.ts): stop the rest, wait more, or cancel. */
   | { type: "maintenance"; since: string; /** BOS-1377: the runs the card listed; "Stop these" touches no others. Absent on an older card. */ runIds?: string[] }
   /** An approved server update still waiting for a quiet machine (services/deploy-wait.ts, BOS-420): keep waiting, update now, or cancel. */
@@ -368,6 +370,16 @@ export const TODO_DONE = "Done, it's applied";
 export const TODO_FAILED = "A step failed";
 /** The approval for a change that has to be applied by hand: approving it leaves a to-do rather than deploying. */
 export const APPROVE_HAND_APPLY = "Approve";
+/**
+ * BOS-2887: on a hand-apply server card whose change needs a runner rebuild: approve, and the runner update is queued by
+ * itself once the host runs the applied commit (it still waits for the trial and the drain), as DEPLOY_AND_RUNNERS does.
+ */
+export const APPROVE_HAND_APPLY_AND_RUNNERS = "Approve, then update runners after the trial";
+/**
+ * The hand steps a queued runner update does itself (self-deploy.ts writes them): the runner rebuild, and the launcher
+ * rebuild, which scripts/update-runner.sh runs too (BOS-335). Dropped from the to-do when the owner chose the combined answer.
+ */
+const RUNNER_UPDATE_DOES = /^(?:Rebuild the runners: Settings → Server and runner → Updates → Build and update runners\.$|Rebuild the launcher with this command|The launcher changed and has to be rebuilt)/;
 /** A hand-applied server update's to-do (BOS-420): make room on the machine before the owner applies it. */
 export const QUIET_FIRST = "Quiet the machine first";
 
@@ -610,7 +622,7 @@ export function ceoFirstMergeNote(title: string, cardId: string, what: string) {
  */
 export async function raiseOwnerTodo(
   db: Db,
-  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean } },
+  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean },
 ) {
   // BOS-2336: Boss Man's own cards pass the same step checks as an agent's card and a ticket's setup (R19, R19b, R19c,
   // the host fences). A refused step list never reaches the owner: the CEO gets a card with the findings instead.
@@ -632,7 +644,7 @@ export async function raiseOwnerTodo(
       tier: "owner",
       raisedByAgentId: t.raisedByAgentId ?? null,
       dedupeKey: t.key,
-      context: { type: "owner_todo", ofDecisionId: t.ofDecisionId, steps, ownerMustDo: true, ...(sendsToSite ? { attachOptions: [SCREEN_DIFFERENT_OPTION] } : {}), ...(t.check ? { check: t.check } : {}), ...(t.rollback ? { rollback: t.rollback } : {}), ...(t.target ? { target: t.target } : {}), ...(t.commit ? { commit: t.commit } : {}), ...(t.fromCommit ? { fromCommit: t.fromCommit } : {}), ...(t.deployId ? { deployId: t.deployId } : {}), ...(t.update ? { update: t.update } : {}), ...(t.doAfter?.length ? { doAfter: t.doAfter } : {}), ...(t.handLeft ? { handLeft: t.handLeft } : {}) } satisfies DecisionContext,
+      context: { type: "owner_todo", ofDecisionId: t.ofDecisionId, steps, ownerMustDo: true, ...(sendsToSite ? { attachOptions: [SCREEN_DIFFERENT_OPTION] } : {}), ...(t.check ? { check: t.check } : {}), ...(t.rollback ? { rollback: t.rollback } : {}), ...(t.target ? { target: t.target } : {}), ...(t.commit ? { commit: t.commit } : {}), ...(t.fromCommit ? { fromCommit: t.fromCommit } : {}), ...(t.deployId ? { deployId: t.deployId } : {}), ...(t.update ? { update: t.update } : {}), ...(t.doAfter?.length ? { doAfter: t.doAfter } : {}), ...(t.handLeft ? { handLeft: t.handLeft } : {}), ...(t.thenRunners ? { thenRunners: true as const } : {}) } satisfies DecisionContext,
     })
     .onConflictDoNothing()
     .returning({ id: decisions.id });
@@ -659,12 +671,14 @@ export function currentHandSteps(steps: string[]): string[] {
     .map((s) => s.replace(/^cp -v (\S+\/host-deployer\.sh) (\S+) && chown root:root \2 && chmod 750 \2$/m, "install -v -m 0750 -o root -g root $1 $2"));
 }
 /** The hand-apply to-do of an approved infra update (BOS-122), raised when the owner approves and again by reraiseHeldHandApply. */
-export async function raiseHandApplyTodo(db: Db, d: { id: string; companyId: string; question: string; raisedByAgentId: string | null }, ctx: SelfDeployCtx, quietFirst: boolean) {
+export async function raiseHandApplyTodo(db: Db, d: { id: string; companyId: string; question: string; raisedByAgentId: string | null }, ctx: SelfDeployCtx, quietFirst: boolean, thenRunners = false) {
+  const steps = ctx.handSteps?.length ? currentHandSteps(ctx.handSteps).filter((s) => !(thenRunners && RUNNER_UPDATE_DOES.test(s))) : [];
   return raiseOwnerTodo(db, {
     companyId: d.companyId,
-    question: `"${d.question.split("\n\n")[0]}" was approved. It's waiting for you to apply it by hand on the machine that runs Boss Man.`,
+    question: `"${d.question.split("\n\n")[0]}" was approved. It's waiting for you to apply it by hand on the machine that runs Boss Man.${thenRunners ? " Once the server runs it, Boss Man updates the runners (and the launcher) by itself after the trial; you don't need to press Build and update runners." : ""}`,
     key: `${HAND_APPLY_KEY}${ctx.commit}`,
-    steps: ctx.handSteps?.length ? currentHandSteps(ctx.handSteps) : ["Apply the approved change by hand on the server that runs Boss Man."],
+    steps: steps.length ? steps : ["Apply the approved change by hand on the server that runs Boss Man."],
+    ...(thenRunners ? { thenRunners: true } : {}),
     check: ctx.check,
     rollback: ctx.rollback,
     ofDecisionId: d.id,
@@ -688,10 +702,10 @@ export async function reraiseHeldHandApply(db: Db) {
   let raised = 0;
   for (const h of held) {
     const commit = h.key!.slice(ownerTodoFixKey(HAND_APPLY_KEY).length);
-    const [d] = await db.select().from(decisions).where(and(eq(decisions.status, "answered"), eq(decisions.answer, APPROVE_HAND_APPLY), sql`${decisions.context}->>'type' = 'self_deploy' and ${decisions.context}->>'commit' = ${commit}`)).orderBy(desc(decisions.answeredAt)).limit(1);
+    const [d] = await db.select().from(decisions).where(and(eq(decisions.status, "answered"), inArray(decisions.answer, [APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS]), sql`${decisions.context}->>'type' = 'self_deploy' and ${decisions.context}->>'commit' = ${commit}`)).orderBy(desc(decisions.answeredAt)).limit(1);
     if (!d) continue;
     const ctx = d.context as SelfDeployCtx;
-    if (await raiseHandApplyTodo(db, d, ctx, ctx.target === "server")) raised++;
+    if (await raiseHandApplyTodo(db, d, ctx, ctx.target === "server", d.answer === APPROVE_HAND_APPLY_AND_RUNNERS && ctx.target === "server")) raised++;
   }
   return raised;
 }
@@ -1227,7 +1241,7 @@ export async function releasedNote(db: Db, ticketId: string, answered?: { questi
  */
 export async function unblockedNote(db: Db, ticketId: string, answered?: { question: string; answer: string; raisedByAgentId?: string | null }) {
   const blockers = await db
-    .select({ id: tickets.id, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
+    .select({ id: tickets.id, number: tickets.number, title: tickets.title, note: tickets.stateNote, question: decisions.question, answer: decisions.answer, raisedBy: decisions.raisedByAgentId })
     .from(ticketDependencies)
     .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
@@ -1248,7 +1262,11 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
         .where(inArray(ticketArtifacts.ticketId, ids))
     : [];
   const asked = (question: string) => `${question.replace(/\s+/g, " ").trim().slice(0, UNBLOCKED_QUESTION_MAX)}${question.length > UNBLOCKED_QUESTION_MAX ? "…" : ""}`;
+  // BOS-2968: blockers an overlap hold waited on before review say what to do now, not only that they finished.
+  const overlap = ids.length ? await overlapHoldBlockers(db, ticketId) : new Set<string>();
+  const [co] = overlap.size ? await db.select({ prefix: companies.ticketPrefix }).from(companies).innerJoin(tickets, eq(tickets.companyId, companies.id)).where(eq(tickets.id, ticketId)) : [];
   const lines = blockers.flatMap((b) => {
+    if (b.id && overlap.has(b.id)) return [overlapReleasedLine([{ ref: ticketRef(co?.prefix, b.number), title: b.title ?? "" }])];
     if (b.id) {
       const outs = made.filter((m) => m.ticketId === b.id).map((m) => m.slug ?? m.title);
       return [`- "${b.title}" is done.${b.note ? ` Its note: ${b.note}` : ""}${outs.length ? ` It produced: ${outs.join(", ")}.` : ""}`];
@@ -3733,11 +3751,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       } else if (ctx.type === "deploy") {
         await onDeploy?.(ctx.deployId, answer === "Approve");
       } else if (ctx.type === "self_deploy") {
-        if (ctx.infra && answer === APPROVE_HAND_APPLY) {
+        if (ctx.infra && (answer === APPROVE_HAND_APPLY || answer === APPROVE_HAND_APPLY_AND_RUNNERS)) {
           // The change touches deployment files, so Boss Man can't deploy it. Approval doesn't clear it:
           // it leaves an owner to-do with the steps, the check and the rollback (BOS-122).
           // A hold by the card check is retried by reraiseHeldHandApply on each deployer pass.
-          await raiseHandApplyTodo(db, d, ctx, ctx.target === "server" && !!deployWait);
+          // BOS-2887: the combined answer marks the to-do, and self-deploy.ts queues the runner update once it is applied.
+          await raiseHandApplyTodo(db, d, ctx, ctx.target === "server" && !!deployWait, answer === APPROVE_HAND_APPLY_AND_RUNNERS && ctx.target === "server");
         } else if (answer === DEPLOY || answer === UPDATE_RUNNERS || answer === DEPLOY_AND_RUNNERS) {
           try {
             // A server update waits for a quiet machine (BOS-420); it is sent at once when the machine is quiet already.
@@ -3993,13 +4012,16 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // the ticket's work, so its current assignee hears it; the raiser is woken only while still the assignee. A card with
         // no ticket, the CEO's own card, and a ticket in review or done (the raiser may be its reviewer) wake the raiser as before.
         const [assignedNow] = onTicket?.id ? await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState, number: tickets.number }).from(tickets).where(eq(tickets.id, onTicket.id)) : [];
-        const [raisedBy] = await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, d.raisedByAgentId));
-        // Handed over means the raiser worked the ticket before (a run of theirs on it): an architect, PM or QA agent asking
-        // about a peer's ticket never owned it, and still hears its answer.
-        const couldHaveMoved = !!assignedNow?.assignee && !!d.raisedByAgentId && assignedNow.assignee !== d.raisedByAgentId && raisedBy?.role !== "ceo" && assignedNow.state !== "review" && assignedNow.state !== "done";
-        const [workedIt] = couldHaveMoved && onTicket?.id ? await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, onTicket.id), eq(runs.agentId, d.raisedByAgentId!))).limit(1) : [];
-        const moved = couldHaveMoved && !!workedIt;
-        if (moved && onTicket) {
+        const [raisedBy] = await db.select({ role: agents.role, name: agents.name, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.id, d.raisedByAgentId));
+        // BOS-2738: the ordered table in answer-wake-target.ts decides. "Worked it" is a run of the raiser's on the ticket.
+        const mightHandOver = !!assignedNow?.assignee && assignedNow.assignee !== d.raisedByAgentId && raisedBy?.role !== "ceo" && assignedNow.state !== "review" && assignedNow.state !== "done";
+        const [workedIt] = mightHandOver && onTicket?.id ? await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, onTicket.id), eq(runs.agentId, d.raisedByAgentId!))).limit(1) : [];
+        const target = answerWakeTarget({ hasTicket: !!onTicket?.id, raiserActive: !!raisedBy && !raisedBy.retiredAt, raiserIsCeo: raisedBy?.role === "ceo", ticketState: assignedNow?.state ?? null, assigneeIsRaiser: assignedNow?.assignee === d.raisedByAgentId, hasAssignee: !!assignedNow?.assignee, raiserWorkedTicket: !!workedIt });
+        const moved = target.wake === "assignee";
+        if (target.wake === "ceo") {
+          const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+          if (ceo) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket?.id ?? null, note: `${answerNote}\n(${raisedBy?.name ?? "The agent that raised card " + id} has left the company, so the answer comes to you.)` });
+        } else if (moved && onTicket) {
           // A released or kept ticket's assignee is already woken below ("unblocked" / "Not your card"); wake only when neither applies.
           if (![...unblocked, ...kept].some((t) => t.id === onTicket!.id)) await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}` });
           try {

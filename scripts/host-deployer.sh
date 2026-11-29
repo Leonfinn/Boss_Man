@@ -5,9 +5,9 @@
 #
 #   host-deployer.sh              handle one request, if there is one
 #   host-deployer.sh --dry-run    run every check and say what would happen; changes nothing
-#   host-deployer.sh --facts      write outbox/host.json once, the way a tick does, and stop (BOS-986)
-#   host-deployer.sh --self-check read the settings, write nothing, exit 0: what a new copy is checked with
-#                                 before it replaces the one that runs (BOS-2884)
+#   host-deployer.sh --report     write outbox/host.json once, the way a tick does, and stop (BOS-986, BOS-2890)
+#                                 (--facts is its old name)
+#   host-deployer.sh --self-check read the settings and exit 0; writes nothing (BOS-2884: the old copy runs it on a new copy before the swap)
 #   host-deployer.sh --rollback   blue/green only, by hand on the host, as root: go back to the other colour (the
 #                                 previous release), also after the 15-minute window. With --dry-run it only checks.
 #
@@ -26,6 +26,10 @@
 #   BOSSMAN_DEPLOYER   the deployer folder       (the folder this copy is in)
 #   REPO               the git checkout          ($BOSSMAN_DEPLOYER/../src)
 #   WEBHOOK_URL        POSTed on failure; empty = off
+#   ROOT_SCRIPTS       approve (default) = a change to the scripts root runs (deploy.sh, rebuild-live.sh, update-runner.sh,
+#                      host-deployer.sh, install-deployer.sh, daily-backup.sh) is deployed after Approve, and this copy replaces
+#                      itself from the deployed commit (BOS-2884); hand = the owner applies those by hand, as before.
+#                      approve only takes effect when deployer-run.sh started this run (BOSSMAN_RUN_WRAPPER=1): that is the way back.
 #   WEBHOOK_ON_SUCCESS 1 = also POST on success  (0)
 #   RATE_LIMIT_SECONDS min gap between two runs of the same target (600)
 #   AVAILABLE_REFRESH_SECONDS  how often to look for a new commit on main (300); sooner when the server
@@ -55,14 +59,14 @@
 # Without that, nothing under the "Blue/green" heading runs.
 set -euo pipefail
 
-DRY=0 ROLLBACK=0 ACK=0 FACTS=0 SELF_CHECK=0
+DRY=0 ROLLBACK=0 ACK=0 FACTS=0 SELFCHECK=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=1 ;;
     --rollback) ROLLBACK=1 ;;
     --ack-health) ACK=1 ;;
     --facts | --report) FACTS=1 ;;
-    --self-check) SELF_CHECK=1 ;;
+    --self-check) SELFCHECK=1 ;;
     *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --report | --self-check" >&2; exit 2 ;;
   esac
 done
@@ -85,6 +89,7 @@ deployer_sha() {
   printf '%s' "$s"
 }
 WEBHOOK_URL="" WEBHOOK_ON_SUCCESS=0 RATE_LIMIT_SECONDS=600 AVAILABLE_REFRESH_SECONDS=300
+ROOT_SCRIPTS=approve # BOS-2884: approve = a change to the root-run scripts goes in with Approve; hand = the owner applies it (as before)
 STAGING_DIR="" STAGING_RATE_LIMIT_SECONDS=300 STAGING_TIMEOUT_SECONDS=1800 # the staging lane (BOS-1472); off while STAGING_DIR is empty
 BG_STOP_SECONDS="${BG_STOP_SECONDS:-60}" # a planned stop's grace before Docker sends SIGKILL (BOS-794); the server's shutdown drains work
 [[ $BG_STOP_SECONDS =~ ^[0-9]{1,4}$ ]] || BG_STOP_SECONDS=60
@@ -103,29 +108,37 @@ if [[ -e $CONF ]]; then
   source "$CONF"
 fi
 INBOX="$D/inbox" OUTBOX="$D/outbox" STATE="$D/state" LOG="$D/deployer.log"
-# BOS-2884: a new copy of this script is checked with this before it replaces the one that runs: the settings are read
-# (above, so a bad host.conf fails here too), nothing is written and nothing is run. It says what it read, so the
-# first run of a new copy can be checked from the log alone.
-if ((SELF_CHECK)); then
-  # The one setting a bad value would only show up later is the standby window (it goes into available.json); the rest
-  # are checked where they are used, so a bad one never stops a deploy.
-  problems=""
-  [[ $SOAK_SECONDS =~ ^[0-9]{1,6}$ ]] || problems+="SOAK_SECONDS is not a whole number of seconds. "
-  [[ $SOAK_CHECK_SECONDS =~ ^[0-9]{1,4}$ ]] || problems+="SOAK_CHECK_SECONDS is not a whole number of seconds. "
-  if [[ -n $problems ]]; then printf 'self-check failed: %s\n' "$problems" >&2; exit 1; fi
-  printf 'self-check ok: %s, repo %s, folders %s and %s, staging %s\n' \
-    "$(id -un)" "$([[ -d $REPO ]] && echo present || echo missing)" "$([[ -d $INBOX ]] && echo present || echo missing)" \
-    "$([[ -d $OUTBOX ]] && echo present || echo missing)" "$([[ -n $STAGING_DIR ]] && echo on || echo off)"
-  exit 0
-fi
 # Files that change how Boss Man runs or deploys. Build-only scripts (make-app-icons, check-*, test-*, lint-migrations, backups) and the "This host" report
 # (host-report.sh, BOS-2890: it runs without root and updates like an app file) are not on it (BOS-269);
 # docs/09-self-deploy.md lists the same files. scripts/host-deployer.sh stays on the list (BOS-1588, security review): it is
 # what root runs, so a change to it is applied by the owner on the hand-apply card; that hand deploy then refreshes the copy
 # itself with scripts/install-deployer.sh (also on the list, as it runs as root).
-INFRA='^(docker-compose[^/]*\.ya?ml$|deploy/|scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$|\.dockerignore$|\.npmrc$|\.env|(.*/)?Dockerfile[^/]*$)'
+#
+# BOS-2885: INFRA is only what is hand-only whatever the host's settings say: the deploy scripts, .env*, and the files under
+# deploy/ that are not Compose files (the Caddyfile, the Tailscale serve file: mounted into a container, so a change to them is
+# invisible in the rendered settings). Compose files and deploy/*.yml/yaml (COMPOSE_FILES) are hand only when this host's
+# rendered settings change in a way the swap can't apply (compose_hand_reason). Dockerfiles and .npmrc are build inputs of the
+# images the deploy builds itself, so they are not on the list (but a changed "# syntax=" line is hand-only, BOS-2910). .dockerignore stays on it (BOS-2908): it keeps the host's .env
+# out of every image, so a merged change to it is applied by the owner's hand. So does any *.dockerignore in a folder, such as
+# apps/runner/Dockerfile.dockerignore: Docker lets it replace the top-level one for that build.
+INFRA='^(scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$|([^/]*/)*[^/]*\.dockerignore$|\.env|deploy/)' # deploy/ files that are Compose files are taken out again in needs_hand (COMPOSE_FILES)
+COMPOSE_FILES='^(docker-compose[^/]*\.ya?ml$|deploy/([^/]+/)*[^/]*\.ya?ml$)'
 # Under deploy/ but never used by Boss Man's own containers: the Penpot add-on is its own Compose project (docs/15).
 NOT_INFRA='^deploy/(penpot|ntfy|ntfy-bluegreen)\.yml$'
+# BOS-2884: the scripts root runs. With ROOT_SCRIPTS=approve (the default; host.conf) they are no longer "by hand": Approve takes
+# them in, and the deployer then swaps its own copy from the deployed commit (self_update). ROOT_RE is also what the card names.
+ROOT_RE='^scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$'
+ROOT_REASON=""
+case $ROOT_SCRIPTS in approve | hand) ;; *) echo "ERROR: ROOT_SCRIPTS in host.conf must be approve or hand." >&2; exit 1 ;; esac
+# The way back (deployer-run.sh) is what makes approve safe: it puts the old copy back when a new one fails. A tick that
+# deployer-run.sh did not start (it sets BOSSMAN_RUN_WRAPPER=1) has no way back, so it treats approve as hand and says why.
+if [[ $ROOT_SCRIPTS == approve && ${BOSSMAN_RUN_WRAPPER:-0} != 1 ]]; then
+  ROOT_SCRIPTS=hand ROOT_REASON="the run wrapper (deployer-run.sh) is not what the schedule runs yet, so a bad new deployer copy would have no way back"
+fi
+[[ $ROOT_SCRIPTS != approve ]] || NOT_INFRA="$NOT_INFRA|$ROOT_RE"
+# BOS-2884: --self-check reads the settings above (a bad host.conf or ROOT_SCRIPTS already stopped us) and writes nothing.
+# self_update runs the new copy with it before swapping it in.
+if ((SELFCHECK)); then echo "host-deployer: self-check ok (ROOT_SCRIPTS=$ROOT_SCRIPTS)"; exit 0; fi
 # Same rule as needs_runner in scripts/deploy.sh (scripts/host-deployer.test.sh keeps them equal) and RUNNER_CODE_PATHS in
 # packages/shared/src/go-live.ts: what the runner, launcher and netguard images COPY in, read from their Dockerfiles (BOS-1648).
 RUNNER_PATHS='^(apps/runner/Dockerfile$|apps/runner/package\.json$|apps/runner/src/|apps/runner/claude-pack/|apps/launcher/Dockerfile$|apps/launcher/package\.json$|apps/launcher/tsconfig\.json$|apps/launcher/tsconfig\.build\.json$|apps/launcher/src/|apps/netguard/Dockerfile$|apps/netguard/netguard\.sh$|packages/shared/package\.json$|packages/shared/src/|packages/shared/src/secret-rules\.mjs$|scripts/check-slot\.sh$|scripts/scan-added-lines\.mjs$|scripts/scan-allow\.txt$|package\.json$|pnpm-workspace\.yaml$|pnpm-lock\.yaml$|tsconfig\.base\.json$|NOTICE$)'
@@ -189,6 +202,18 @@ mkdir -p "$STATE"
 exec 9>"$D/lock"
 if ((ROLLBACK)); then flock -w 120 9 || { echo "ERROR: another deployer run holds the lock; try again in a minute." >&2; exit 1; }
 else flock -n 9 || exit 0; fi # a run is already going; the next minute tries again
+# BOS-2884: the heartbeat. A tick that got the lock and ended without an error touches state/tick on its way out. Only the
+# deployer writes it, and it is separate from reporting (host.json), so deployer-run.sh judges a new copy by this file and a
+# failing report never counts against it. MINE is the request file a tick took, removed on the way out as before.
+MINE=""
+# shellcheck disable=SC2317 # run by the EXIT trap below
+on_exit() {
+  local rc=$?
+  [[ -z $MINE ]] || rm -f "$MINE"
+  if ((rc == 0 && !DRY)); then : >"$STATE/tick.tmp" && mv -f "$STATE/tick.tmp" "$STATE/tick"; fi
+  return 0
+}
+trap on_exit EXIT
 
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
@@ -247,14 +272,16 @@ checked_list() {
 # and that needs no hand-apply. None: the approved commit itself, which is still on main and is what was approved.
 # Sets COMMIT and PICK_NOTE. Every later check (fast-forward, deployment files, rate limit) still runs on the result.
 pick_newest_checked() { # head approved tip
-  local head=$1 approved=$2 tip=$3 c checked unchecked=0 hand=0 why="" infra
+  local head=$1 approved=$2 tip=$3 c checked unchecked=0 hand=0 why=""
   checked="$(checked_list)"
   # Newest first; never a commit the running version already contains, so whatever is picked is a fast-forward of it.
   while IFS= read -r c; do
     [[ -n $c ]] || continue
     if ! grep -qxF "$c" <<<"$checked"; then unchecked=$((unchecked + 1)); continue; fi
-    infra="$(g diff --name-only "$head" "$c" | grep -E "$INFRA" | { grep -Ev "$NOT_INFRA" || true; } || true)"
-    if [[ -n $infra ]]; then hand=$((hand + 1)); continue; fi
+    if needs_hand "$head" "$c"; then hand=$((hand + 1)); continue; fi
+    # BOS-2884: with approve the root-run scripts are not "by hand", but the owner's card named only what the approved
+    # range changes. A newer commit that changes a root-run script after it was never shown to the owner: skip it.
+    if [[ $ROOT_SCRIPTS == approve && $c != "$approved" ]] && g diff --name-only "$approved" "$c" | grep -qE "$ROOT_RE"; then hand=$((hand + 1)); continue; fi
     COMMIT=$c
     break
   done < <(g rev-list --first-parent "$tip" "^$approved" "^$head" 2>/dev/null || true)
@@ -328,8 +355,8 @@ compose_project() {
 # rendered under the live project's name and a pinned BOSSMAN_COMMIT, so nothing differs but the settings themselves.
 # Nothing in the checkout is touched. Returns non-zero (and logs why) when it can't render.
 unpack_commit() { (set -o pipefail; g archive "$1" | tar -x -C "$RENDER_DIR"); } # commit: into $RENDER_DIR
-render_hashes() { # commit project
-  local commit=$1 project=$2 out="" rc=0
+prepare_render() { # commit project: unpack into $RENDER_DIR with the host's .env; non-zero (logged) when it can't
+  local commit=$1 project=$2
   [[ -n $project ]] || { log "Service compare: could not tell the compose project name."; return 1; }
   rm -rf "$RENDER_DIR"; mkdir -p "$RENDER_DIR"
   # A function and not `if ! ( … ) 2>>"$LOG"`: bash does not apply the `!` when a group's or subshell's own redirect
@@ -344,6 +371,10 @@ render_hashes() { # commit project
   rm -rf "$RENDER_DIR/.env" "$RENDER_DIR/secrets"
   [[ ! -f $REPO/.env ]] || cp "$REPO/.env" "$RENDER_DIR/.env"
   [[ ! -d $REPO/secrets ]] || ln -s "$REPO/secrets" "$RENDER_DIR/secrets"
+}
+render_hashes() { # commit project
+  local commit=$1 project=$2 out="" rc=0
+  prepare_render "$commit" "$project" || return 1
   out="$(cd "$RENDER_DIR" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT=compare timeout 120 docker compose --project-name "$project" config --hash '*' 2>>"$LOG")" || rc=$?
   if ((rc != 0)) || ! grep -qE '^[A-Za-z0-9_.-]+ [0-9a-f]{8,}$' <<<"$out"; then
     # An older Compose has no --hash: hash each service's block of the rendered file instead.
@@ -358,6 +389,161 @@ render_hashes() { # commit project
 # Names whose hash differs between two "service hash" lists, including services that were added or removed.
 changed_between() { # old-file new-file
   LC_ALL=C join -a1 -a2 -e MISSING -o 0,1.2,2.2 <(LC_ALL=C sort "$1") <(LC_ALL=C sort "$2") | awk '$2 != $3 { print $1 }'
+}
+
+# ---------------------------------------------------------------------------------------------------
+# BOS-2885: is a change to Compose files hand-only on THIS host? Decided from the rendered settings of the live commit and of
+# the candidate, never from file names. Hand when: either render fails; a service other than the server colours changes (db,
+# proxy and the rest keep their own owner card); a top-level volume, network or secret changes (a volume can bind a host
+# folder); or a server service gains host reach: a bind mount from the host, privileged, cap_add, devices, host network_mode,
+# pid, ipc or userns_mode, or security_opt. No change at all, or ordinary server settings, is automatic.
+# needs_hand sets HAND_FILES (newline-separated paths) and HAND_REASON (plain words, empty for a deploy-script verdict).
+# ---------------------------------------------------------------------------------------------------
+SERVER_SERVICES='^server(-blue|-green)?$'
+declare -A CFG_CACHE=() HAND_CACHE=()
+RCFG="" HAND_FILES="" HAND_REASON=""
+
+# stdin: rendered config. One "service|kind|detail" line per host-reach setting of every service, sorted.
+reach_facts() {
+  LC_ALL=C awk '
+    function emit(k, v) { print svc "|" k "|" v }
+    function flush(   src) {
+      if (key == "volumes" && item != "") {
+        if (item ~ /(^|\n) *(- )?type: bind/) { src = item; sub(/^.*source: /, "", src); sub(/\n.*$/, "", src); emit("bind", src) }
+        else if (item ~ /^      - [\/.~]/) { src = item; sub(/^      - /, "", src); emit("bind", src) }
+      }
+      item = ""
+    }
+    /^[^ ]/ { flush(); key = ""; svc = ""; ins = ($0 ~ /^services:/); next }
+    !ins { next }
+    /^  [A-Za-z0-9_.-]+:[ ]*$/ { flush(); key = ""; svc = $1; sub(/:$/, "", svc); next }
+    /^    [A-Za-z_]+:/ {
+      flush(); key = $1; sub(/:$/, "", key); v = $0; sub(/^    [A-Za-z_]+:[ ]*/, "", v); gsub(/["\047]/, "", v)
+      if (key == "privileged" && v == "true") emit("privileged", "true")
+      if ((key == "network_mode" || key == "pid" || key == "ipc" || key == "userns_mode") && v == "host") emit(key, "host")
+      next
+    }
+    key == "volumes" { if ($0 ~ /^      - /) { flush(); item = $0 } else if (item != "") item = item "\n" $0; next }
+    (key == "cap_add" || key == "devices" || key == "security_opt") && /^      - / {
+      v = $0; sub(/^      - /, "", v)
+      if (v !~ /^no-new-privileges[:=]true$/) emit(key, v) # that one takes reach away
+    }
+    END { flush() }
+  ' | LC_ALL=C sort -u
+}
+# Allow-list (BOS-2885 security review): the only keys of a server service that may change on the automatic path. Any other
+# key added, changed or removed (volumes_from, group_add, build, env_file, cgroup, uts, user, ports, a key Compose adds later...)
+# goes by hand. volumes stays on the list because ordinary volume changes are common; reach_facts still refuses a host bind.
+SERVER_KEYS_OK='^(environment|image|labels|healthcheck|deploy|command|entrypoint|restart|stop_grace_period|stop_signal|mem_limit|mem_reservation|cpus|pids_limit|expose|depends_on|volumes|networks)$'
+# stdin: rendered config. One "service|key|block" line per top-level key of every service (block's newlines turned into "~"), sorted.
+server_key_blocks() {
+  LC_ALL=C awk '
+    function flush() { if (svc != "" && key != "") print svc "|" key "|" blk; key = ""; blk = "" }
+    /^[^ ]/ { flush(); svc = ""; ins = ($0 ~ /^services:/); next }
+    !ins { next }
+    /^  [A-Za-z0-9_.-]+:[ ]*$/ { flush(); svc = $1; sub(/:$/, "", svc); next }
+    /^    [A-Za-z_0-9.-]+:/ { flush(); key = $1; sub(/:$/, "", key); blk = $0; next }
+    { if (key != "") blk = blk "~" $0 }
+    END { flush() }
+  ' | LC_ALL=C sort
+}
+# stdin: rendered config. Everything that is not under services: (top-level volumes, networks, secrets).
+non_service_text() { awk '/^[^ ]/ { ins = ($0 ~ /^services:/) } !ins { print }'; }
+
+render_config() { # commit project: sets RCFG to the rendered config of a commit, cached by commit (a failure is cached too)
+  local commit=$1 project=$2 out="" rc=0
+  RCFG=""
+  [[ -z ${CFG_CACHE[$commit]+x} ]] || { [[ ${CFG_CACHE[$commit]} != FAIL ]] || return 1; RCFG=${CFG_CACHE[$commit]}; return 0; }
+  if prepare_render "$commit" "$project"; then
+    out="$(cd "$RENDER_DIR" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT=compare timeout 120 docker compose --project-name "$project" config 2>>"$LOG")" || rc=$?
+  else
+    rc=1
+  fi
+  rm -rf "$RENDER_DIR"
+  if ((rc != 0)) || ! grep -q '^services:' <<<"$out"; then
+    log "Could not render the compose settings of ${commit:0:8}."; CFG_CACHE[$commit]=FAIL; return 1
+  fi
+  CFG_CACHE[$commit]=$out RCFG=$out
+}
+
+# Sets HAND_REASON; returns 0 when the change has to be applied by hand, 1 when the swap can apply it.
+compose_hand_reason() { # head commit
+  local head=$1 commit=$2 project old new f1 f2 n gained odd
+  HAND_REASON=""
+  project="$(compose_project)"
+  if render_config "$head" "$project"; then old=$RCFG; else old=""; fi
+  if [[ -z $old ]] || ! render_config "$commit" "$project"; then
+    HAND_REASON="the host could not compare this update's Compose settings with the running ones"; return 0
+  fi
+  new=$RCFG
+  [[ $old != "$new" ]] || return 1
+  f1="$STATE/hand.old" f2="$STATE/hand.new"
+  split_hash <<<"$old" >"$f1"; split_hash <<<"$new" >"$f2"
+  for n in $(changed_between "$f1" "$f2"); do
+    if [[ ! $n =~ $SERVER_SERVICES ]]; then rm -f "$f1" "$f2"; HAND_REASON="it changes the $n service"; return 0; fi
+  done
+  rm -f "$f1" "$f2"
+  if [[ $(non_service_text <<<"$old") != "$(non_service_text <<<"$new")" ]]; then
+    HAND_REASON="it changes the volumes, networks or secrets"; return 0
+  fi
+  odd="$(LC_ALL=C comm -3 <(server_key_blocks <<<"$old") <(server_key_blocks <<<"$new") | tr -d '\t' | awk -F'|' -v ok="$SERVER_KEYS_OK" '$1 ~ /^server(-blue|-green)?$/ && $2 !~ ok { print $2 }' | sort -u | head -3 | tr '\n' ',')"
+  gained="$(LC_ALL=C comm -13 <(reach_facts <<<"$old") <(reach_facts <<<"$new") | { grep -E '^server(-blue|-green)?\|' || true; } | head -3 | tr '\n' ';')"
+  if [[ -n $gained ]]; then HAND_REASON="the server gains access to the host (${gained%;})"; return 0; fi
+  if [[ -n $odd ]]; then HAND_REASON="it changes the server's ${odd%,} setting, which the host does not apply by itself"; return 0; fi
+  return 1
+}
+
+# BOS-2910: the "# syntax=" line of a Dockerfile names the image BuildKit runs as the build frontend; that image reads the
+# build context, the host's .env included. So a change to that line (added, removed or edited, in any Dockerfile) is hand-only.
+# Case and spaces are ignored on purpose (the directive is case-insensitive); a wider match only sends more to the hand path.
+# BuildKit also accepts a leading UTF-8 BOM and a "//syntax=" form, and keeps the first directive it sees, so the match is
+# any line with the word "syntax" in it, whatever precedes it (BOS-2910 round 2). Any file whose name has "dockerfile" or
+# "containerfile" in it counts (case-insensitive), as compose can point build.dockerfile at any name. Paths are read with
+# -z and --no-renames so non-ASCII names are not quoted and a rename shows both names.
+SYNTAX_LINE='syntax'
+syntax_lines() { # commit path: the lines mentioning "syntax" in that file at that commit, empty if the file is absent
+  g show "$1:$2" 2>/dev/null | { grep -aiE "$SYNTAX_LINE" || true; }
+}
+syntax_changed_files() { # head commit: Dockerfiles whose syntax lines differ, one path per line
+  local p
+  while IFS= read -r -d '' p; do
+    [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]] || continue
+    if [[ $(syntax_lines "$1" "$p") != "$(syntax_lines "$2" "$p")" ]]; then printf '%s\n' "$p"; fi
+  done < <(g -c core.quotepath=off diff --no-renames --name-only -z "$1" "$2")
+  syntax_symlinks "$1" "$2"
+}
+# Round 3 (Freddy): "git show" of a symlink prints the link's target text, not the file it points at, so a Dockerfile that
+# becomes a symlink to a file holding a syntax line would look unchanged. Any Dockerfile-named symlink (mode 120000) in
+# either commit goes by hand: a wider match only sends more to the hand path, and the repo has none today.
+syntax_symlinks() { # head commit: Dockerfile-named symlinks at either commit, one path per line
+  local c ent p
+  for c in "$1" "$2"; do
+    while IFS= read -r -d '' ent; do
+      [[ $ent == 120000\ * ]] || continue
+      p="${ent#*$'\t'}"
+      if [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]]; then printf '%s\n' "$p"; fi
+    done < <(g ls-tree -r -z "$c")
+  done | sort -u
+}
+
+needs_hand() { # head commit
+  local head=$1 commit=$2 paths cand syn key="$1 $2"
+  if [[ -n ${HAND_CACHE[$key]+x} ]]; then
+    HAND_FILES="${HAND_CACHE[$key]%%$'\x01'*}" HAND_REASON="${HAND_CACHE[$key]#*$'\x01'}"
+    [[ -n $HAND_FILES ]]; return
+  fi
+  paths="$(g diff --name-only "$head" "$commit" | { grep -Ev "$NOT_INFRA" || true; })"
+  HAND_FILES="$(grep -E "$INFRA" <<<"$paths" | { grep -Ev "$COMPOSE_FILES" || true; } || true)" HAND_REASON=""
+  syn="$(syntax_changed_files "$head" "$commit")"
+  if [[ -n $syn ]]; then HAND_FILES+="${HAND_FILES:+$'\n'}$syn"; fi
+  cand="$(grep -E "$COMPOSE_FILES" <<<"$paths" || true)"
+  if [[ -n $cand ]] && compose_hand_reason "$head" "$commit"; then
+    HAND_FILES+="${HAND_FILES:+$'\n'}$cand"
+  else
+    HAND_REASON=""
+  fi
+  HAND_CACHE[$key]="$HAND_FILES"$'\x01'"$HAND_REASON"
+  [[ -n $HAND_FILES ]]
 }
 
 service_container() { compose ps -q "$1" 2>/dev/null | head -n 1 || true; } # service: its container id, empty if none
@@ -434,16 +620,47 @@ refresh_available() {
     [[ -n ${line//[[:space:]]/} ]] || continue
     sha="${line%% *}"; out+="$sep{\"sha\": $(jstr "$sha"), \"subject\": $(jstr "${line#* }")}"; sep=", "
   done <"$commits"
-  local clist="[$out]" plist="" ilist="" runner=false
+  local clist="[$out]" plist="" ilist="" rlist="" runner=false
   sep="" out=""
   # Every changed path, uncapped (BOS-1826): the card counts files and migrations from this list and looks in it for
   # scripts/host-deployer.sh, which git lists late (paths are sorted), so the old 300-path cap could hide the copy step.
   while IFS= read -r p; do
     [[ -n ${p//[[:space:]]/} ]] || continue
     plist+="$sep$(jstr "$p")"; sep=", "
-    if [[ $p =~ $INFRA && ! $p =~ $NOT_INFRA ]]; then ilist+="${ilist:+, }$(jstr "$p")"; fi
+    if [[ $p =~ $ROOT_RE ]]; then rlist+="${rlist:+, }$(jstr "$p")"; fi # BOS-2884: the root-run scripts this range changes
     if [[ $p =~ $RUNNER_PATHS ]]; then runner=true; fi
   done <"$paths"
+  # Only what really sends the update to the hand path (BOS-2885): the same verdict as the refusal and pick_newest_checked.
+  local hreason="" phone="" phonepaths="" pplist=""
+  if [[ $tip != "$head" ]] && needs_hand "$head" "$tip"; then
+    while IFS= read -r p; do
+      [[ -n $p ]] || continue
+      ilist+="${ilist:+, }$(jstr "$p")"
+    done <<<"$HAND_FILES"
+    [[ -z $HAND_REASON ]] || hreason=", \"handReason\": $(jstr "$HAND_REASON")"
+    # BOS-2901: the update needs hands, but the commits before the first hand change may not. Walk main's own history
+    # (first parents) from the tip back, newest first, and publish the newest one whose net change from what runs needs no
+    # hand: the server then offers a phone Deploy card for it and a hand card for the rest. The same needs_hand verdict as
+    # above (no second copy of the rule); the tip's own HAND_FILES/HAND_REASON are put back so they still publish.
+    local keep_files="$HAND_FILES" keep_reason="$HAND_REASON" c
+    while IFS= read -r c; do
+      [[ -n $c && $c != "$tip" ]] || continue
+      grep -q "^$c " "$commits" || continue # only commits the card lists
+      if needs_hand "$head" "$c"; then continue; fi
+      phone="$c"; break
+    done < <(g rev-list --first-parent "$tip" "^$head" 2>/dev/null || true)
+    HAND_FILES="$keep_files" HAND_REASON="$keep_reason"
+    if [[ -n $phone ]]; then
+      phonepaths="$(g diff --name-only "$head" "$phone" 2>/dev/null | while IFS= read -r p; do [[ -n $p ]] && printf '%s\n' "$p"; done || true)"
+      local pr=false
+      while IFS= read -r p; do
+        [[ -n $p ]] || continue
+        pplist+="${pplist:+, }$(jstr "$p")"
+        if [[ $p =~ $RUNNER_PATHS ]]; then pr=true; fi
+      done <<<"$phonepaths"
+      hreason+=", \"phoneTip\": $(jstr "$phone"), \"phonePaths\": [$pplist], \"phoneRunnerChanged\": $pr"
+    fi
+  fi
   # What this install really looks like, so the owner's hand-apply steps never guess a folder (BOS-269).
   local srcdir deployerdir bg=false colour="" soak=""
   srcdir="$(cd "$REPO" 2>/dev/null && pwd)" || srcdir=""
@@ -459,8 +676,9 @@ refresh_available() {
   local svc
   svc=", \"changedServices\": $(json_names "$SVC_CHANGED"), \"servicesChecked\": $SVC_CHECKED, \"pendingServices\": $(json_names "$SVC_PENDING")"
   if [[ -n $DB_CID ]]; then svc+=", \"dbContainerId\": $(jstr "$DB_CID"), \"dbStartedAt\": $(jstr "$DB_STARTED")"; fi
-  printf '{"version": 1, "checkedAt": %s, "deployed": %s, "tip": %s, "commits": %s, "paths": [%s], "infraPaths": [%s], "runnerChanged": %s, "srcDir": %s, "deployerDir": %s, "bluegreen": %s, "liveColour": %s%s%s}' \
-    "$(jstr "$(now)")" "$(jstr "$head")" "$(jstr "$tip")" "$clist" "$plist" "$ilist" "$runner" "$(jstr "$srcdir")" "$(jstr "$deployerdir")" "$bg" "$(jstr "$colour")" "$soak" "$svc" >"$f.tmp"
+  svc+="$hreason"
+  printf '{"version": 1, "checkedAt": %s, "deployed": %s, "tip": %s, "commits": %s, "paths": [%s], "infraPaths": [%s], "rootScripts": %s, "rootReason": %s, "rootPaths": [%s], "runnerChanged": %s, "srcDir": %s, "deployerDir": %s, "bluegreen": %s, "liveColour": %s%s%s}' \
+    "$(jstr "$(now)")" "$(jstr "$head")" "$(jstr "$tip")" "$clist" "$plist" "$ilist" "$(jstr "$ROOT_SCRIPTS")" "$(jstr "$ROOT_REASON")" "$rlist" "$runner" "$(jstr "$srcdir")" "$(jstr "$deployerdir")" "$bg" "$(jstr "$colour")" "$soak" "$svc" >"$f.tmp"
   chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
 }
 
@@ -1807,6 +2025,8 @@ do_deploy_bluegreen() {
   rm -f "$bout"
   if ((brc == 124 || brc == 137)); then pre_fail "Building $BG_IDLE did not finish within $((BG_BUILD_SECONDS / 60)) minutes, so it was stopped."; return 1; fi
   ((brc == 0)) || { pre_fail "Building $BG_IDLE failed.${bneterr:+ The first attempt failed on a registry or network error ($bneterr) and the retry failed too.}"; return 1; }
+  # BOS-2924: drop build cache older than the keep age (never fails the deploy; skipped if the checkout has no script).
+  [[ ! -f $REPO/scripts/prune-build-cache.sh ]] || (cd "$REPO" && timeout 300 bash scripts/prune-build-cache.sh) >>"$LOG" 2>&1 || true
   mem_sample after-build
   # Expand-only migrations: the live colour keeps working on the new schema.
   BOSSMAN_MIGRATE_TAG="$BG_IDLE" compose run --rm --no-deps migrate >>"$LOG" 2>&1 || { pre_fail "The migration failed (the database rolled it back)."; return 1; }
@@ -1832,6 +2052,9 @@ do_deploy_bluegreen() {
     return 1
   fi
   mem_sample after-handover
+  # BOS-2925: the swap is finished and the old colour stays up as the standby (its image is in use, so it stays). Drop old
+  # untagged images; never fails the deploy.
+  [[ ! -f $REPO/scripts/prune-images.sh ]] || (cd "$REPO" && timeout 300 bash scripts/prune-images.sh) >>"$LOG" 2>&1 || true
 
   printf 'old=%s new=%s deadline=%s commit=%s prev=%s\n' "$BG_LIVE" "$BG_IDLE" "$(($(date +%s) + SOAK_SECONDS))" "$COMMIT" "$BG_PREV" >"$STATE/soak"
   BG_RESULT=deployed
@@ -2323,7 +2546,7 @@ main() {
   # moved as a symlink rather than followed.
   local mine="$STATE/request.$$.json"
   if ((DRY)); then cp -P "$req" "$mine"; else mv -T "$req" "$mine"; fi
-  trap 'rm -f "$mine"' EXIT
+  MINE=$mine
   STARTED="$(now)"; FROM="$(g rev-parse HEAD 2>/dev/null || true)"
 
   [[ -f $mine && ! -L $mine && $(stat -c %s "$mine") -le 4096 ]] || finish rejected "Rejected: the request file is not a plain file under 4 KB."
@@ -2415,9 +2638,11 @@ main() {
     g fetch --quiet origin main || finish rejected "Rejected: git fetch from GitHub failed."
     g cat-file -e "$COMMIT^{commit}" 2>/dev/null || finish rejected "Rejected: commit ${COMMIT:0:8} is not in the repository after fetching."
     g merge-base --is-ancestor "$head" "$COMMIT" || finish rejected "Rejected: ${COMMIT:0:8} is not a fast-forward of the deployed ${head:0:8}."
-    local infra
-    infra="$(g diff --name-only "$head" "$COMMIT" | grep -E "$INFRA" | { grep -Ev "$NOT_INFRA" || true; } | head -5 | paste -sd, - || true)"
-    [[ -z $infra ]] || finish rejected "Rejected: this change touches deployment files ($infra). Deploy it by hand on the host: scripts/deploy.sh"
+    if needs_hand "$head" "$COMMIT"; then
+      local infra
+      infra="$(head -5 <<<"$HAND_FILES" | paste -sd, - || true)"
+      finish rejected "Rejected: this change touches deployment files ($infra${HAND_REASON:+; $HAND_REASON}). Deploy it by hand on the host: scripts/deploy.sh"
+    fi
     # Whether the runners need rebuilding for what really goes out (BOS-753): the card only knew its own range.
     if ((${#REQ_KV[@]})); then
       local rp
@@ -2442,7 +2667,7 @@ main() {
     do_deploy_bluegreen >>"$LOG" 2>&1 || rc=$?
     # A good swap keeps measuring through the standby window (soak_tick); anything else ends here.
     # BOS-1588: a good swap also refreshes this deployer's own copy (it takes effect on the next run); a failure only warns.
-    if [[ $BG_RESULT == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
+    if [[ $BG_RESULT == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" --commit "$COMMIT" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
     [[ $BG_RESULT == deployed ]] || { mem_report; BG_MSG="${BG_MSG:-The blue/green ${TARGET/server/swap} stopped with an error (exit $rc).} See $LOG on the host."; }
     finish "${BG_RESULT:-failed}" "$BG_MSG" "$BG_BACKUP"
   fi
@@ -2459,6 +2684,8 @@ main() {
   fi
   if ((rc == 0)); then
     [[ $result == nothing_new ]] || result=deployed
+    # BOS-2884: a single-server deploy swaps the deployer's own copy here too (deploy.sh does the same; the second call finds it current).
+    if [[ $TARGET == server && $result == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" --commit "$COMMIT" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
     if [[ $TARGET == restart ]]; then msg="Restarted at ${COMMIT:0:8}: the server was rebuilt from what is checked out and is healthy again."
     elif [[ $TARGET == server ]]; then msg="Deployed ${head:0:8} to ${COMMIT:0:8}."; else msg="New runner image ready (commit ${COMMIT:0:8}${REQ_KV[0]:+, built from the version the server runs now; the card named ${ASKED_SHORT}, which that includes}); Boss Man is waiting for runs to finish, then swaps the runners and reports the result."; fi
   else

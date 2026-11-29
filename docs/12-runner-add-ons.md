@@ -7,6 +7,8 @@
 
 The add-on shows as Working once the runners are on the new image. To remove one, take its id out of the line and update again.
 
+**On an install from published images** (no source checkout) there is no `.env` line and no build: tick the add-ons in Settings and install the next release, which downloads a ready-made runner image with both add-ons in it. See "Runner add-ons" in [docs/35-install-from-images.md](35-install-from-images.md).
+
 The rest of this page is the design.
 
 Status: built (steps 1 to 4 below). The owner chose this over a browser running as a separate tool server, because browser checks are central to their projects (24 Oct 2026).

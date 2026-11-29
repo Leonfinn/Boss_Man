@@ -119,6 +119,45 @@ describe("release log: the Release Manager is woken when the live commit changes
     expect(w!.note).not.toContain("the host deployer");
   });
 
+  it("BOS-2898: a hand rebuild with no card at all is a hand-apply: the live commit is not the deployer's last deploy", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, rm } = await withReleaseManager(c);
+    await c.releaseLog.note(companyId, A);
+    // The deployer last deployed B (long before this process started); the owner then rebuilt by hand onto C: no card, no deployer status.
+    await deployResult(c, { from: A, to: B, ended: "2026-10-31T12:05:00Z" });
+    const before = process.env.BOSSMAN_COMMIT;
+    process.env.BOSSMAN_COMMIT = C;
+    try {
+      await c.selfDeploy.sync();
+    } finally {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    }
+    const [w] = await c.db.select().from(wakes).where(eq(wakes.agentId, rm!.id));
+    expect(w!.note).toContain("a hand-apply");
+    expect(w!.note).not.toContain("the host deployer");
+  });
+
+  it("BOS-2783 (28 Nov): a runner update ending under the server never makes the checkout the live commit", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId } = await withReleaseManager(c);
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.releaseManagerWakes("restarted");
+    // The server runs its A build. A by-hand card's first step pinned the checkout at B, and a runner update just ended.
+    await writeFile(availableFile(c), JSON.stringify({ checkedAt: new Date().toISOString(), deployed: B, tip: B, commits: [], paths: [], infraPaths: [], runnerChanged: false }));
+    await writeFile(statusFile(c), JSON.stringify({ id: randomUUID(), target: "runner", result: "deployed", message: "Runners updated.", from_commit: A, to_commit: B, started: new Date().toISOString(), ended: new Date(Date.now() + 1000).toISOString(), backup: "" }));
+    const before = process.env.BOSSMAN_COMMIT;
+    process.env.BOSSMAN_COMMIT = A;
+    try {
+      await c.selfDeploy.sync();
+    } finally {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    }
+    expect(await c.db.select().from(wakes)).toHaveLength(0);
+    expect((await c.db.select().from(tickets)).filter((x) => x.title.startsWith("Release log:"))).toHaveLength(0);
+  });
+
   it("does NOT wake for a restart on the same commit", async () => {
     const c = (ctx = await setupApp());
     const { companyId } = await withReleaseManager(c);

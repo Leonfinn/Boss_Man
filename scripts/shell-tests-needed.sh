@@ -16,12 +16,15 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || { echo "run: cannot enter the repo"; e
 needed_path() {
   case "$1" in
     *.sh) return 0 ;;
-    scripts/* | deploy/* | apps/runner/* | apps/netguard/* | skills/penpot/* | .github/workflows/*) return 0 ;;
+    scripts/* | deploy/* | apps/runner/* | apps/updater/* | apps/netguard/* | skills/penpot/* | .github/workflows/*) return 0 ;;
     docker-compose*.yml | */docker-compose*.yml) return 0 ;;
     Dockerfile* | */Dockerfile*) return 0 ;;
+    .dockerignore) return 0 ;; # scripts/host-deployer.test.sh checks it IS a hand-apply path and excludes .env
     package.json | pnpm-lock.yaml | pnpm-workspace.yaml) return 0 ;;
     docs/35-install-from-images.md) return 0 ;; # scripts/install-images.test.sh checks the guide exists
     apps/site/src/guides/install-boss-man.md) return 0 ;; # scripts/install-images.test.sh checks its compose commands
+    apps/site/scripts/build.mjs) return 0 ;; # scripts/release-pick.test.sh checks the notes match its "Built from source" box
+    apps/launcher/src/launcher.ts) return 0 ;; # scripts/install-images.test.sh checks its guard-missing compose command
     CHANGELOG.md) return 0 ;; # scripts/changelog-label.test.sh reads the real changelog's label rules
   esac
   return 1

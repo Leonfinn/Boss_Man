@@ -19,7 +19,7 @@ import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisi
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
-import { CHECK_REPORTED_REASON, reportCheckTicket } from "./after-merge-check-tickets.js";
+import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { agentWipHold, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
@@ -159,6 +159,7 @@ import { CARRY_ON_NOTE } from "./check-wording.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
+import { overlapHold } from "./overlap-hold.js";
 
 /**
  * True while the agent has its own check job queued or running on the ticket (request_check, DR-003).
@@ -294,6 +295,8 @@ export function schedulerService(
     limits?: Partial<Limits>;
     /** BOS-2780: ends a run (the per-run Stop); used for an idle run that holds the slot a Ready ticket is waiting for. */
     cancelRun?: (runId: string, reason?: string) => Promise<unknown>;
+    /** BOS-2968: records the files a ticket's branch changes (the runner diff), read by the overlap hold before reviews open. */
+    recordFiles?: (ticketId: string) => Promise<unknown>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;
@@ -2379,6 +2382,8 @@ export function schedulerService(
 
     /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, unless they moved it or have it themselves (R85). */
     async onTicketReview(ticketId: string, byAgentId: string | null, causedByRunId?: string | null) {
+      // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
+      if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
       const rows = await requestReviews(db, t);
@@ -2489,6 +2494,8 @@ export function schedulerService(
       // so the parent's "unblocked" note already reads the recorded verdict.
       const reported = await reportCheckTicket(db, ticketId, now());
       if (reported) await this.notify(reported.agentId, { ticketId: reported.ticketId, reason: CHECK_REPORTED_REASON, note: reported.note, causedByRunId });
+      // BOS-2855: the builds whose criteria were folded into this check get their own criterion's result.
+      for (const f of await reportFoldedChecks(db, ticketId, now())) await this.notify(f.agentId, { ticketId: f.ticketId, reason: CHECK_REPORTED_REASON, note: f.note, causedByRunId });
       // R52 (BOS-1911): a ticket asked for in chat is reported back in that chat: one chat wake, whose run (or Boss Man's own line) tells the owner.
       const owed = await dueChatReport(db, ticketId, now(), causedByRunId);
       if (owed) await this.notify(owed.agentId, { reason: CHAT_REASON, priority: 4, causedByRunId });

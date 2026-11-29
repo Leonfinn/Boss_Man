@@ -241,6 +241,7 @@ docker build --pull -f apps/runner/Dockerfile \
   --build-arg RUNNER_ADDONS="$addons" \
   -t "$IMAGE:candidate" .
 lap "runner image build"
+bash scripts/prune-build-cache.sh || true # BOS-2924: drop build cache older than the keep age
 
 echo "Running the canary (no network): Codex, OpenCode and each add-on. Claude is proven by its pack installer, not here (DR-050)..."
 if ! docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
@@ -276,6 +277,7 @@ if [[ -n "$NETGUARD_PREV" ]]; then
 fi
 docker tag "$IMAGE:candidate" "$IMAGE:current"
 docker rmi "$IMAGE:candidate" >/dev/null
+timeout 300 bash scripts/prune-images.sh || true # BOS-2925: :current and :previous are tagged, so only older untagged builds go
 # BOS-1583: tell the server which add-ons this image holds (outbox/runner-addons.built, one line, may be empty), so the tick boxes
 # start from what is really built, including add-ons that were only ever set by hand in .env. Written in the root-only state
 # folder, then renamed in, like the drain request.

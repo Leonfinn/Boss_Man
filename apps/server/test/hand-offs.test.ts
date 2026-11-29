@@ -42,7 +42,8 @@ async function setup() {
     clients.push(c);
     return c;
   };
-  return { db, req, co, dev, project, ticket, agent, done: async () => { await Promise.all(clients.map((c) => c.close())); } };
+  const mine = async () => (await db.select().from(tickets)).filter((x) => x.projectId === project.id);
+  return { db, req, co, dev, project, ticket, agent, mine, done: async () => { await Promise.all(clients.map((c) => c.close())); } };
 }
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
 
@@ -187,7 +188,7 @@ describe("set_ticket_state done with hand-off wording", () => {
   it("followUps opens a linked ticket for the CEO in the same project, with no feature by default (BOS-2682), and the move goes through", async () => {
     const t = await ctx.ticket();
     const c = await ctx.agent(ctx.dev.id);
-    const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Done. The CEO will attach them.", followUps: [{ title: "Attach the 34 features", assignee: "CEO", why: "BOS-958 listed them but nothing attached them." }] } });
+    const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Done. The CEO will attach them.", followUps: [{ title: "Attach the 34 features", assignee: "CEO", why: "BOS-958 listed them but nothing attached them.", size: 2, criteria: ["All 34 features show their tickets"] }] } });
     expect((r as { isError?: boolean }).isError).toBeFalsy();
     expect(textOf(r)).toContain("opened the follow-up");
     const made = (await ctx.db.select().from(tickets)).find((x) => x.title === "Attach the 34 features")!;
@@ -203,7 +204,7 @@ describe("set_ticket_state done with hand-off wording", () => {
     const other = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/agents`, { name: "Other" })).json() as { id: string };
     const t = await ctx.ticket();
     const c = await ctx.agent(ctx.dev.id);
-    const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Wrote the page.", followUps: [{ title: "Look at infra", assignee: "Other", why: "Please check." }] } });
+    const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Wrote the page.", followUps: [{ title: "Look at infra", assignee: "Other", why: "Please check.", size: 1, criteria: ["Infra reviewed"] }] } });
     expect((r as { isError?: boolean }).isError).toBeFalsy();
     const made = (await ctx.db.select().from(tickets)).find((x) => x.title === "Look at infra")!;
     expect(made.assigneeAgentId).toBe(ctx.co.ceo.id);
@@ -215,7 +216,7 @@ describe("set_ticket_state done with hand-off wording", () => {
     const other = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/agents`, { name: "Other" })).json() as { id: string };
     const t = await ctx.ticket({ assigneeAgentId: ctx.co.ceo.id });
     const c = await ctx.agent(ctx.co.ceo.id);
-    const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Wrote the page.", followUps: [{ title: "CEO routes to a colleague", assignee: "Other", why: "Please check." }] } });
+    const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Wrote the page.", followUps: [{ title: "CEO routes to a colleague", assignee: "Other", why: "Please check.", size: 1, criteria: ["Routed and checked"] }] } });
     expect((r as { isError?: boolean }).isError).toBeFalsy();
     expect((await ctx.db.select().from(tickets)).find((x) => x.title === "CEO routes to a colleague")!.assigneeAgentId).toBe(other.id);
   });
@@ -306,14 +307,14 @@ describe("set_ticket_state done with hand-off wording", () => {
       const ONCE = { text: "One go-live reading shows the run", after: "merge" as const };
       const t = await ctx.ticket({ acceptanceCriteria: ["Workflow change written", WATCH, ONCE] });
       const c = await ctx.agent(ctx.co.ceo.id);
-      const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Inventory done; handing the fix on.", followUps: [{ title: "Stop cancelling main runs", assignee: "Dev", why: "Main runs are cancelled." }] } });
+      const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Inventory done; handing the fix on.", followUps: [{ title: "Stop cancelling main runs", assignee: "Dev", why: "Main runs are cancelled.", size: 2 }] } });
       expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
       const all = await ctx.db.select().from(tickets);
       const made = all.find((x) => x.title === "Stop cancelling main runs")!;
       const checks = all.filter((x) => x.checksTicketId === made.id);
-      expect(checks).toHaveLength(1);
-      const check = checks[0]!;
-      expect(check.checksCriterion).toBe(2);
+      // BOS-2927: the one-time reading (criterion 3) is split out too, so both are checks and neither is a before-merge criterion.
+      expect(checks.map((x) => x.checksCriterion).sort()).toEqual([2, 3]);
+      const check = checks.find((x) => x.checksCriterion === 2)!;
       expect(check.acceptanceCriteria).toEqual([WATCH.text]);
       expect([check.assigneeAgentId, check.systemState, check.noCode]).toEqual([ctx.dev.id, "blocked", true]);
       // One way only: the check waits on the follow-up's merge, and the follow-up waits on nothing, so it can start.
@@ -321,9 +322,9 @@ describe("set_ticket_state done with hand-off wording", () => {
       expect(deps.filter((d) => d.blockedTicketId === check.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
       expect(deps.filter((d) => d.blockedTicketId === made.id)).toEqual([]);
       expect(await openBlockers(ctx.db, made.id)).toEqual([]);
-      expect(textOf(r)).toMatch(/with its long watch on check ticket [A-Z]+-\d+/);
+      expect(textOf(r)).toMatch(/with its long watch on check tickets [A-Z]+-\d+, [A-Z]+-\d+/);
       // The closing ticket's note names both, so whoever reads it finds the watch.
-      expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.stateNote).toMatch(/for Dev, .*with check ticket [A-Z]+-\d+ for its long watch/);
+      expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.stateNote).toMatch(/for Dev, .*with check tickets [A-Z]+-\d+, [A-Z]+-\d+ for its long watch/);
     });
 
     // BOS-2797: a carried criterion that waits on a future event is split the same way.
@@ -331,7 +332,7 @@ describe("set_ticket_state done with hand-off wording", () => {
       const EVENT = { text: "After the next beta release, a real image install shows the new-release note within a day", after: "merge" as const };
       const t = await ctx.ticket({ acceptanceCriteria: ["Note written", EVENT] });
       const c = await ctx.agent(ctx.co.ceo.id);
-      const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Note written; handing the check on.", followUps: [{ title: "Show the release note", assignee: "Dev", why: "Needs a release." }] } });
+      const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Note written; handing the check on.", followUps: [{ title: "Show the release note", assignee: "Dev", why: "Needs a release.", size: 2 }] } });
       expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
       const all = await ctx.db.select().from(tickets);
       const made = all.find((x) => x.title === "Show the release note")!;
@@ -341,14 +342,128 @@ describe("set_ticket_state done with hand-off wording", () => {
       expect(deps.filter((d) => d.blockedTicketId === checks[0]!.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
     });
 
-    it("a follow-up whose carried criteria need no long watch opens no check ticket", async () => {
+    // BOS-2927 item 2: any carried after-merge criterion (not only a watch) is a check ticket, never a before-merge criterion.
+    it("BOS-2927: a carried one-time after-merge criterion opens a check ticket too", async () => {
       const t = await ctx.ticket({ acceptanceCriteria: ["Workflow change written", { text: "One go-live reading shows the run", after: "merge" }] });
       const c = await ctx.agent(ctx.co.ceo.id);
-      const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Done; handing the rest on.", followUps: [{ title: "Read it once live", assignee: "Dev", why: "x" }] } });
+      const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Done; handing the rest on.", followUps: [{ title: "Read it once live", assignee: "Dev", why: "x", size: 2 }] } });
       expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
-      const made = (await ctx.db.select().from(tickets)).find((x) => x.title === "Read it once live")!;
-      expect((await ctx.db.select().from(tickets)).filter((x) => x.checksTicketId === made.id)).toEqual([]);
-      expect(textOf(r)).not.toContain("long watch");
+      const all = await ctx.mine();
+      const made = all.find((x) => x.title === "Read it once live")!;
+      const checks = all.filter((x) => x.checksTicketId === made.id);
+      expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria])).toEqual([[2, ["One go-live reading shows the run"]]]);
+      // The follow-up keeps it as an after-merge criterion, not a before-merge one.
+      expect(made.acceptanceCriteria).toEqual(["Workflow change written", { text: "One go-live reading shows the run", after: "merge" }]);
+    });
+
+    it("BOS-2927: a carried before-merge criterion that needs a real host is marked after merge and split out", async () => {
+      const t = await ctx.ticket({ acceptanceCriteria: ["Code written", "Works on the owner's host, one real install"] });
+      const c = await ctx.agent(ctx.co.ceo.id);
+      const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Done; handing the rest on.", followUps: [{ title: "Check on a host", assignee: "Dev", why: "x", size: 1 }] } });
+      expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
+      const all = await ctx.mine();
+      const made = all.find((x) => x.title === "Check on a host")!;
+      expect(made.acceptanceCriteria).toEqual(["Code written", { text: "Works on the owner's host, one real install", after: "merge" }]);
+      expect(all.filter((x) => x.checksTicketId === made.id)).toHaveLength(1);
+    });
+  });
+
+  // BOS-2927 item 1: BOS-2822's one failed criterion spanned BOS-2912, 2913 and 2914, and each got the whole text.
+  describe("BOS-2927: a handed-on criterion goes to exactly one follow-up", () => {
+    const CRITERIA = ["Page loads", "Owner can find the card on a phone"];
+    const failed = async () => {
+      const t = await ctx.ticket({ acceptanceCriteria: CRITERIA });
+      await ctx.db.update(tickets).set({ stateNote: "1 pass; 2 fail: card is hidden on narrow screens" }).where(eq(tickets.id, t.id));
+      return t;
+    };
+    const move = async (t: { id: string }, followUps: unknown[]) => (await ctx.agent(ctx.co.ceo.id)).callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "1 pass; 2 fail: the card is hidden on narrow screens", followUps } });
+
+    it("refuses a failed criterion no follow-up carries, and opens nothing", async () => {
+      const t = await failed();
+      const r = await move(t, [{ title: "Fix the card A", assignee: "Dev", why: "x", size: 1, criteria: ["A done"] }, { title: "Fix the card B", assignee: "Dev", why: "x", size: 1, criteria: ["B done"] }]);
+      expect((r as { isError?: boolean }).isError).toBe(true);
+      expect(textOf(r)).toContain("no follow-up carries it");
+      expect((await ctx.mine()).filter((x) => x.title.startsWith("Fix the card"))).toEqual([]);
+    });
+
+    it("refuses one criterion given to two follow-ups with no shares", async () => {
+      const t = await failed();
+      const r = await move(t, [{ title: "Fix the card A", assignee: "Dev", why: "x", criterion: 2, size: 1 }, { title: "Fix the card B", assignee: "Dev", why: "x", criterion: 2, size: 1 }]);
+      expect((r as { isError?: boolean }).isError).toBe(true);
+      expect(textOf(r)).toContain("give each its own share");
+      expect((await ctx.mine()).filter((x) => x.title.startsWith("Fix the card"))).toEqual([]);
+    });
+
+    it("refuses two follow-ups whose shares are the same text", async () => {
+      const t = await failed();
+      const r = await move(t, [{ title: "Fix the card A", assignee: "Dev", why: "x", criterion: 2, size: 1, criteria: ["Card shows"] }, { title: "Fix the card B", assignee: "Dev", why: "x", criterion: 2, size: 1, criteria: ["card  shows"] }]);
+      expect((r as { isError?: boolean }).isError).toBe(true);
+      expect(textOf(r)).toContain("same share text");
+    });
+
+    it("lets each follow-up carry its own share, and not the original text", async () => {
+      const t = await failed();
+      const r = await move(t, [{ title: "Fix the card A", assignee: "Dev", why: "x", criterion: 2, size: 1, criteria: ["Card shows at 375 px"] }, { title: "Fix the card B", assignee: "Dev", why: "x", criterion: 2, size: 1, criteria: ["Card shows at 768 px"] }]);
+      expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
+      const all = await ctx.mine();
+      expect(all.find((x) => x.title === "Fix the card A")!.acceptanceCriteria).toEqual(["Card shows at 375 px"]);
+      expect(all.find((x) => x.title === "Fix the card B")!.acceptanceCriteria).toEqual(["Card shows at 768 px"]);
+    });
+
+    it("a follow-up that names no criterion carries none when there are several", async () => {
+      const t = await failed();
+      const r = await move(t, [{ title: "Fix the card A", assignee: "Dev", why: "x", criterion: 2, size: 1 }, { title: "Fix the card B", assignee: "Dev", why: "x", size: 1, criteria: ["B done"] }]);
+      expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
+      const all = await ctx.mine();
+      expect(all.find((x) => x.title === "Fix the card A")!.acceptanceCriteria).toEqual([CRITERIA[1]]);
+      expect(all.find((x) => x.title === "Fix the card B")!.acceptanceCriteria).toEqual(["B done"]);
+    });
+  });
+
+  // BOS-2927 item 3: BOS-2890 opened with only the usability gate and no size, and went three review rounds.
+  describe("BOS-2927: a follow-up with no criteria of its own or no size is not ready to build", () => {
+    const open = async (extra: Record<string, unknown>) => {
+      const t = await ctx.ticket();
+      const c = await ctx.agent(ctx.co.ceo.id);
+      const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Wrote the page.", followUps: [{ title: "Needs work", assignee: "Dev", why: "x", ...extra }] } });
+      expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
+      return { r, made: (await ctx.db.select().from(tickets)).find((x) => x.title === "Needs work" && x.projectId === ctx.project.id)! };
+    };
+
+    it("no criteria: stays in backlog unassigned with the line, and assign_ticket refuses it", async () => {
+      const { r, made } = await open({ size: 2 });
+      expect([made.systemState, made.assigneeAgentId]).toEqual(["backlog", null]);
+      expect(made.body).toContain("Needs criteria and size");
+      expect(textOf(r)).toContain("needs criteria and size");
+      const ceo = await ctx.agent(ctx.co.ceo.id);
+      const a = await ceo.callTool({ name: "assign_ticket", arguments: { ticketId: made.id, agent: "Dev", note: "please build" } });
+      expect((a as { isError?: boolean }).isError).toBe(true);
+      expect(textOf(a)).toContain("needs criteria and size");
+      expect(textOf(a)).toContain("acceptance criteria of its own");
+    });
+
+    it("no size: stays in backlog, and assign_ticket refuses it until update_ticket sets the size", async () => {
+      const { made } = await open({ criteria: ["It works"] });
+      expect([made.systemState, made.assigneeAgentId]).toEqual(["backlog", null]);
+      const ceo = await ctx.agent(ctx.co.ceo.id);
+      const a = await ceo.callTool({ name: "assign_ticket", arguments: { ticketId: made.id, agent: "Dev", note: "please build" } });
+      expect((a as { isError?: boolean }).isError).toBe(true);
+      expect(textOf(a)).toContain("a size");
+      await ctx.db.update(tickets).set({ size: 2 }).where(eq(tickets.id, made.id));
+      const ok = await ceo.callTool({ name: "assign_ticket", arguments: { ticketId: made.id, agent: "Dev", note: "please build" } });
+      expect((ok as { isError?: boolean }).isError, textOf(ok)).toBeFalsy();
+    });
+
+    it("criteria and size: ready and assigned", async () => {
+      const { made } = await open({ criteria: ["It works"], size: 3 });
+      expect([made.systemState, made.assigneeAgentId, made.size]).toEqual(["ready", ctx.dev.id, 3]);
+    });
+
+    it("a ticket not opened from followUps is not held by the rule", async () => {
+      const plain = await ctx.ticket({ systemState: "backlog", assigneeAgentId: null });
+      const ceo = await ctx.agent(ctx.co.ceo.id);
+      const a = await ceo.callTool({ name: "assign_ticket", arguments: { ticketId: plain.id, agent: "Dev", note: "please build" } });
+      expect((a as { isError?: boolean }).isError, textOf(a)).toBeFalsy();
     });
   });
 });

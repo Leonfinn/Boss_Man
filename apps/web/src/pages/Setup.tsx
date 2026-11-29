@@ -7,19 +7,23 @@ import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
 import { clearDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
-import { Credentials } from "./settings/Credentials";
 import { useAction } from "./settings/shared";
 import { Funding } from "./settings/Funding";
 import { ProjectRow } from "./settings/Projects";
-import { ClaudeStep, RunnerStep } from "./SetupClaude";
+import { ClaudeStep, fundingHint, RunnerStep } from "./SetupClaude";
+import { useStartBlock } from "../components/StartBlock";
+import { GuideLink, type GuideSlug } from "../guide-links";
 
 type Progress = { dismissed: boolean; left?: boolean; step: number; companyId: string | null; firstMerge?: { ref: string; minutes: number } | null; work?: "docs" | "code" };
 export type ChecklistItem = { id: string; label: string; done: boolean };
 
+/** The connect step's title (BOS-2815), also used as the wizard's heading so it reads the same in both places. */
+export const CONNECT_TITLE = "How do you want to connect your first agent?";
+
 const STEPS = [
   { id: "company", title: "Your company", why: "Name it and say what it's for. Boss Man hires a CEO for you, and the CEO plans the work from this." },
   { id: "project", title: "What will your team work on?", why: "Pick the kind of work your team does and name its first project. You can change this later in Settings." },
-  { id: "credential", title: "Claude account", why: "Agents need something to run on. Paste the sign-in code from your Claude Pro or Max subscription: it also pays for the CEO. Or use an API key instead." },
+  { id: "credential", title: CONNECT_TITLE, why: "Your agents need an account to run on, and that account is what you pay for their work. Pick whichever you already have; saving an API key sets what pays for the CEO." },
   { id: "runner", title: "Your agents' workspace", why: "This is the private space on your machine where your agents do their work. It usually takes under 2 minutes. When it is ready you will see a green Connected." },
   { id: "git", title: "A git token", why: "So agents can clone, push, and open pull requests on the project's repo." },
   { id: "checks", title: "Checks before merging", why: "Boss Man looks at the repo, through the runner, and proposes the check that runs before work merges. High-risk work can add a slower one." },
@@ -27,6 +31,14 @@ const STEPS = [
   { id: "ticket", title: "First task", why: "Optional: something for the team to start on." },
   { id: "before", title: "Before you go", why: "What is ready, what still stops agents starting, and how Boss Man reaches you." },
 ] as const;
+
+/** The explainer a step's subtitle links to (BOS-2832), right after the line it explains. */
+const STEP_GUIDE: Partial<Record<(typeof STEPS)[number]["id"], { slug: GuideSlug; text: string }>> = {
+  company: { slug: "the-ceo", text: "What does the CEO do?" },
+  credential: { slug: "connect-a-claude-account", text: "Plan or API key: which is right for me?" },
+  runner: { slug: "the-runner", text: "What's the runner?" },
+  funding: { slug: "what-agents-cost", text: "What's a funding source?" },
+};
 
 /** The saved step number keeps its old meaning (2 = the workspace, 3 = Claude) so an owner mid-wizard when the Claude step moved ahead of the workspace resumes on the same step. The swap is its own inverse: use it on read and on write. */
 const savedStep = (n: number) => (n === 2 ? 3 : n === 3 ? 2 : n);
@@ -173,6 +185,9 @@ function ProjectStep({ company, work, onWork, onChanged }: { company: Company; w
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <WorkChoice work={work} onWork={onWork} />
+      <p style={{ margin: 0 }}>
+        <GuideLink slug="work-that-isnt-code">Work that isn't code: what you can skip</GuideLink>
+      </p>
       {list.length === 0 && (
         <form onSubmit={add} style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
           <div className="field" style={{ flex: "1 1 240px" }}>
@@ -204,6 +219,11 @@ function ProjectStep({ company, work, onWork, onChanged }: { company: Company; w
           The checks that run before merging are chosen at the "Checks before merging" step, once the runner and git token are set up.
         </p>
       )}
+      {work === "code" && (
+        <p style={{ margin: 0 }}>
+          <GuideLink slug="code-words">Merge or pull request? Code words in plain words</GuideLink>
+        </p>
+      )}
     </div>
   );
 }
@@ -228,7 +248,7 @@ function TokenHelp({ projects }: { projects: Project[] }) {
   const repo = projects.find((p) => p.repoUrl)?.name ?? "the project";
   const both = hosts.size !== 1;
   return (
-    <details className="token-help" style={{ fontSize: 14 }}>
+    <details className="token-help" style={{ fontSize: 14 }} open>
       <summary style={{ cursor: "pointer", color: "var(--link)" }}>How do I get a token?</summary>
       {(both || hosts.has("github")) && (
         <section aria-label="GitHub token steps">
@@ -261,34 +281,92 @@ function TokenHelp({ projects }: { projects: Project[] }) {
 
 function GitStep({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-git-${company.id}`);
+  const grants = usePoll((signal) => api<{ id: string; envName: string; secretName: string }[]>(`/api/companies/${company.id}/grants`, { signal }), 30_000, `setup-git-grants-${company.id}`);
   const [result, setResult] = useState<{ ok: boolean; canPush: boolean; message: string } | null>(null);
+  const [value, setValue] = useState("");
+  const act = useAction();
+  // What a half-finished save already made, so a retry doesn't make a second secret.
+  const made = useRef<{ secretId?: string }>({});
   const withRepo = (projects.data ?? []).filter((p) => p.repoUrl);
+  const connected = grants.data?.find((g) => g.envName === "GIT_TOKEN");
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    void act.run(async () => {
+      if (!made.current.secretId) made.current.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} git token`, kind: "generic", value: value.trim() } })).secret.id;
+      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN" } });
+      made.current = {};
+      setValue("");
+      grants.reload();
+      onChanged();
+      return "Saved. The token is stored encrypted and is not shown again. Now use \"Check the token\".";
+    });
+  };
+  const check = (p: Project) =>
+    void act.run(async () => {
+      const r = await api<{ ok: boolean; canPush: boolean; defaultBranch?: string; message: string }>(`/api/projects/${p.id}/check-git-token`, { method: "POST" });
+      setResult(r);
+      // Ask the repo once what its main branch is called, so the owner doesn't have to know.
+      if (r.ok && r.defaultBranch && r.defaultBranch !== p.defaultBranch) {
+        await api(`/api/projects/${p.id}`, { method: "PATCH", body: { defaultBranch: r.defaultBranch } });
+        projects.reload();
+      }
+      onChanged();
+    });
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <Credentials company={company} onChanged={onChanged} />
-      {projects.data && <TokenHelp projects={withRepo} />}
-      {withRepo.map((p) => (
-        <p key={p.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: 0 }}>
-          <button type="button" className="btn" onClick={() => void api<{ ok: boolean; canPush: boolean; message: string }>(`/api/projects/${p.id}/check-git-token`, { method: "POST" }).then(setResult, (err) => setResult({ ok: false, canPush: false, message: (err as Error).message })).finally(onChanged)}>
-            Check the token against {p.name}
-          </button>
-          {result && (
-            <span role="status" className={result.ok && result.canPush ? "" : "error"}>
-              {result.message}
-            </span>
-          )}
+    <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
+      <p style={{ margin: 0 }}>Lets your agents save their work to your GitHub repository.</p>
+      {connected ? (
+        <p role="status">
+          <span className="tag green">Saved</span> The git token is saved as <strong>{connected.secretName}</strong>. To change it, use Settings → Secrets.
         </p>
-      ))}
+      ) : (
+        <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="field">
+            <label htmlFor="setup-git-token">Git token</label>
+            <input id="setup-git-token" type="password" autoComplete="off" spellCheck={false} required value={value} onChange={(e) => {
+              made.current = {};
+              setValue(e.target.value);
+            }} />
+          </div>
+          <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
+            Save the token
+          </button>
+        </form>
+      )}
+      {projects.data && <TokenHelp projects={withRepo} />}
+      {connected &&
+        withRepo.map((p) => (
+          <p key={p.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: 0 }}>
+            <button type="button" className="btn" disabled={act.busy} onClick={() => check(p)}>
+              Check the token against {p.name}
+            </button>
+            {result && (
+              <span role="status" className={result.ok && result.canPush ? "" : "error"}>
+                {result.message}
+              </span>
+            )}
+          </p>
+        ))}
+      {act.view}
+      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+        Three words you will see: the <strong>default branch</strong> is the main copy of your code that approved work is added to. To <strong>merge</strong> is to add approved work into that copy. A <strong>pull request</strong> is a proposal to merge that you read and accept on GitHub first. Other kinds of key and the full form are in Settings → Secrets.
+      </p>
     </div>
   );
 }
 
-function FundingStep({ company, onChanged }: { company: Company; onChanged: () => void }) {
+function FundingStep({ company, onChanged, goTo, saved }: { company: Company; onChanged: () => void; goTo: (to: number) => void; saved: boolean }) {
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 15_000, "setup-sources");
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      {/* Nothing saved from the connect step yet: say where it is set up, above the general form (BOS-2815). */}
+      {!saved && !ceo?.fundingSourceId && (
+        <p className="banner" data-testid="setup-funding-hint" style={{ margin: 0 }}>
+          <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Go back to the connect step</button>
+        </p>
+      )}
       <Funding company={company} onChanged={() => (sources.reload(), onChanged())} />
       {ceo && (
         <div className="field" style={{ maxWidth: 420 }}>
@@ -320,6 +398,9 @@ function FundingStep({ company, onChanged }: { company: Company; onChanged: () =
 function TicketStep({ company }: { company: Company }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
+  // BOS-2814: "starts straight away" only when Claude, what pays for the CEO and the runner are all in place.
+  const block = useStartBlock(company.id);
+  const ready = block !== null && block.items.length === 0;
   const [form, setForm] = useState({ title: "", body: "", toCeo: false });
   // The task description is kept in this browser as it is typed (DR-045); it goes once the task is added.
   const bodyKey = `setup-ticket-body/${company.id}`;
@@ -354,7 +435,7 @@ function TicketStep({ company }: { company: Company }) {
       {ceo && (
         <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
           <input type="checkbox" checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
-          Give it to {ceo.name} now (it starts straight away)
+          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once Claude is connected and the runner is running.`}
         </label>
       )}
       <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!form.title.trim()}>
@@ -442,8 +523,9 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
   const progress = usePoll((signal) => api<Progress>("/api/setup-progress", { signal }), 0x7fffffff, "setup-progress-page");
   const [step, setStep] = useState<number | null>(null);
   const [companyId, setCompanyId] = useState<string | null>(null);
-  // Saving the Claude setup token also made the funding source, so "What pays for the CEO" is skipped (BOS-1495).
-  const [tokenPath, setTokenPath] = useState(false);
+  // Saving any option in the connect step also made the funding source, so "What pays for the CEO" is skipped
+  // (BOS-1495 for the setup token, BOS-2815 for every option); until an earlier load shows the checklist item done.
+  const [connected, setConnected] = useState(false);
   const [chosen, setChosen] = useState<Work | null>(null);
   useEffect(() => {
     if (progress.data && step === null) {
@@ -487,9 +569,9 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
   const s = STEPS[step]!;
   const done = (id: string) => list.data?.find((i) => i.id === id)?.done ?? false;
   const FUNDING = STEPS.findIndex((x) => x.id === "funding");
-  // Going forward steps over the funding step when the token path already did it; Back and the stepper still reach it.
+  // Going forward steps over the funding step once the connect step has done it; Back and the stepper still reach it.
   const after = (from: number) => visible.find(({ i }) => i > from)?.i ?? from + 1;
-  const next = after(step) === FUNDING && tokenPath && done("funding") ? after(FUNDING) : after(step);
+  const next = after(step) === FUNDING && connected && done("funding") ? after(FUNDING) : after(step);
   const pos = Math.max(0, visible.findIndex(({ i }) => i === step));
   const last = visible[visible.length - 1]!.i;
   return (
@@ -500,6 +582,11 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
           <progress className="setup-bar" aria-label="Setup progress" max={visible.length} value={pos + 1} />
           <h1>{s.title}</h1>
           <p className="sub">{s.why}</p>
+          {STEP_GUIDE[s.id] && (
+            <p style={{ marginTop: 4 }}>
+              <GuideLink slug={STEP_GUIDE[s.id]!.slug}>{STEP_GUIDE[s.id]!.text}</GuideLink>
+            </p>
+          )}
         </div>
       </header>
       <ol className="stepper" aria-label="Setup steps">
@@ -524,11 +611,11 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
           />
         )}
         {step === 1 && company && <ProjectStep company={company} work={work} onWork={setWork} onChanged={refresh} />}
-        {step === 2 && company && <ClaudeStep company={company} onChanged={refresh} onTokenSaved={() => setTokenPath(true)} />}
+        {step === 2 && company && <ClaudeStep company={company} onChanged={refresh} onSaved={() => setConnected(true)} />}
         {step === 3 && company && <RunnerStep company={company} onChanged={refresh} />}
         {step === 4 && company && <GitStep company={company} onChanged={refresh} />}
         {step === 5 && company && <ChecksStep company={company} onChanged={refresh} />}
-        {step === 6 && company && <FundingStep company={company} onChanged={refresh} />}
+        {step === 6 && company && <FundingStep company={company} onChanged={refresh} goTo={move} saved={connected} />}
         {step === 7 && company && <TicketStep company={company} />}
         {step === 8 && company && <BeforeStep items={list.data ?? []} onFix={(id) => move(STEPS.findIndex((x) => x.id === id))} />}
         <div className="setup-nav">

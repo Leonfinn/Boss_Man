@@ -40,11 +40,22 @@ concurrency:
   group: release-images
   cancel-in-progress: false
 
+# BOS-2935: three jobs. `resolve` picks and checks the commit (everything that can refuse a release, before any build time is
+# spent). `addons` builds the runner image with the browser add-ons for that commit, on both architectures (publish.yml, called
+# with the sha); it may fail without stopping the release, which then leaves the image out of release.json. `release` is the
+# rest: it tags, signs and publishes what the registries hold.
 jobs:
-  release:
+  resolve:
     # The signature names this workflow on main, and the updater trusts only that.
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
+    outputs:
+      skip: ${{ steps.out.outputs.skip }}
+      sha: ${{ steps.out.outputs.sha }}
+      tag: ${{ steps.out.outputs.tag }}
+      version: ${{ steps.out.outputs.version }}
+      prev_sha: ${{ steps.out.outputs.prev_sha }}
+      held: ${{ steps.out.outputs.held }}
     # BOS-2097: no green run yet to time. It builds nothing, only re-tags, signs and uploads (publish.yml's similar
     # "publish" job: longest 1.3 min), so 15 minutes; a hung step would otherwise hold the release-images group for 6 hours.
     timeout-minutes: 15
@@ -58,6 +69,12 @@ jobs:
       IMAGE_PREFIXES: ${{ vars.IMAGE_PREFIXES }}
       PUBLISH_IMAGES: ${{ vars.PUBLISH_IMAGES }}
       DOCKERHUB_PUBLISH: ${{ vars.DOCKERHUB_PUBLISH }}
+      # BOS-2903: the release notes' pointer line needs the site's address. The website publish reads it from the `site`
+      # environment, which this job (environment: publish) cannot see, so it comes from the repository variable instead
+      # (Settings > Secrets and variables > Actions > Variables). This job-level env takes precedence over any SITE_URL
+      # on the `publish` environment, so set the repository variable. Empty on a fork with no website:
+      # scripts/release-notes.sh then leaves the pointer line out.
+      SITE_URL: ${{ vars.SITE_URL }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
       GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
@@ -241,8 +258,95 @@ jobs:
               echo "::notice::$p/$name:$VERSION is already on this commit's image: resuming a half-finished release."
             done
           done
+      - name: Hand what was decided to the next jobs
+        id: out
+        run: |
+          set -euo pipefail
+          {
+            printf 'skip=%s\n' "${RELEASE_SKIP:-}"
+            printf 'sha=%s\n' "${RELEASE_SHA:-}"
+            printf 'tag=%s\n' "${RELEASE_TAG:-}"
+            printf 'version=%s\n' "${VERSION:-}"
+            printf 'prev_sha=%s\n' "${RELEASE_PREV_SHA:-}"
+            printf 'held=%s\n' "${HELD:-}"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          HELD: ${{ steps.c.outputs.held }}
+
+  # BOS-2935: the runner image with the browser add-ons, built for the commit being released (never on a merge: it is large). The
+  # same build, merge, signing and checks as publish.yml's other images; it only builds boss-man-runner-addons here.
+  addons:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.skip == '' }}
+    uses: ./.github/workflows/publish.yml
+    with:
+      sha: ${{ needs.resolve.outputs.sha }}
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+  release:
+    needs: [resolve, addons]
+    # The add-ons image may fail or be skipped: the release goes on without it (and says so). Only a failed `resolve` stops it.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.skip == '' }}
+    runs-on: ubuntu-24.04
+    # BOS-2097: no green run yet to time. It builds nothing, only re-tags, signs and uploads (publish.yml's similar
+    # "publish" job: longest 1.3 min), so 15 minutes; a hung step would otherwise hold the release-images group for 6 hours.
+    timeout-minutes: 15
+    environment: publish
+    permissions:
+      contents: write # the GitHub release that carries release.json
+      packages: write
+      id-token: write
+    env:
+      IMAGE_PREFIXES: ${{ vars.IMAGE_PREFIXES }}
+      PUBLISH_IMAGES: ${{ vars.PUBLISH_IMAGES }}
+      DOCKERHUB_PUBLISH: ${{ vars.DOCKERHUB_PUBLISH }}
+      SITE_URL: ${{ vars.SITE_URL }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+      GH_TOKEN: ${{ github.token }}
+      # 1 only when the add-ons build and every check in it passed: scripts/publish-images.sh then lists the image in release.json.
+      RELEASE_ADDONS: ${{ needs.addons.result == 'success' && '1' || '0' }}
+      # What `resolve` decided, put in the environment the steps below were written against.
+      VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_PREV_SHA: ${{ needs.resolve.outputs.prev_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@v3
+      - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
+        run: scripts/install-cosign.sh v2.4.1
+      - name: Read the publishing settings
+        id: s
+        run: |
+          set -euo pipefail
+          prefixes="$(scripts/publish-images.sh prefixes)"
+          {
+            echo "ghcr=$(if echo "$prefixes" | grep -q '^ghcr.io/'; then echo true; else echo false; fi)"
+            echo "hub=$(if echo "$prefixes" | grep -q '^docker.io/'; then echo true; else echo false; fi)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        if: ${{ steps.s.outputs.ghcr == 'true' }}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        if: ${{ steps.s.outputs.hub == 'true' }}
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Say plainly when the release has no add-ons runner image
+        if: ${{ needs.addons.result != 'success' }}
+        run: echo "::warning title=No add-ons runner image in this release::The add-ons runner image build ended '${{ needs.addons.result }}', so release.json does not list it. Installs with runner add-ons on keep the plain runner and are told so."
       - name: Check every image in every registry (identical digest, signature, SBOM, provenance)
-        if: ${{ env.RELEASE_SKIP == '' }}
         env:
           TAG: ${{ env.RELEASE_TAG }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -250,7 +354,7 @@ jobs:
           set -euo pipefail
           first="$(scripts/publish-images.sh prefixes | head -n 1)"
           : > "$RUNNER_TEMP/verified-digests"
-          for name in $(scripts/publish-images.sh images); do
+          for name in $(scripts/publish-images.sh release-images "$TAG"); do
             digest="$(docker buildx imagetools inspect "$first/$name:$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
             scripts/publish-images.sh copy "$name" "$TAG" "$digest"
             scripts/publish-images.sh verify "$name" "$digest"
@@ -294,7 +398,7 @@ jobs:
           set -euo pipefail
           # A scheduled run may release a commit older than main's head, which is what is checked out: take the compose
           # file as it was at the released commit, so it matches that release's images. (A pressed run is unchanged.)
-          if [ "$GITHUB_EVENT_NAME" = schedule ]; then git checkout "$RELEASE_SHA" -- docker-compose.images.yml; fi
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml deploy/penpot.yml; fi
           # The image install needs all four images. Until the runner image is published (BOS-972) a release has no images.env;
           # say so and carry on, so the existing beta release is not held up.
           # BOS-1227: the updater is in the default stack, so the install files need it too.
@@ -305,7 +409,12 @@ jobs:
           # images.env is only release.json's digests in the form docker-compose.images.yml reads.
           scripts/render-image-env.sh release.json > images.env
           # The compose file is the one checked out at this commit, signed as it is.
-          for f in images.env docker-compose.images.yml; do
+          # BOS-2912: docker-compose.ntfy.images.yml (phone notifications for an image install) has no image digests of ours, so it
+          # is signed as it is, like the compose file.
+          # BOS-2913: the same for the public portal tunnel (docker-compose.cloudflared.images.yml) and Penpot, which is
+          # deploy/penpot.yml as it is, published as penpot.yml (a build install uses it from the checkout).
+          cp deploy/penpot.yml penpot.yml
+          for f in images.env docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml penpot.yml; do
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
             cosign verify-blob --bundle "$f.sigstore.json" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -325,7 +434,7 @@ jobs:
           flags=(--prerelease)
           [ "$(scripts/release-docs-gate.sh stage-of "$VERSION")" != stable ] || flags=()
           assets=(release.json release.json.sigstore.json)
-          if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json); fi
+          if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json docker-compose.cloudflared.images.yml docker-compose.cloudflared.images.yml.sigstore.json penpot.yml penpot.yml.sigstore.json); fi
           # BOS-2601: this step failed in 1 s on release #3 and the job log is not readable by agents. Name any missing
           # file, and put GitHub's own error text in an annotation (annotations are readable without the log).
           for f in "${assets[@]}"; do

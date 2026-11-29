@@ -68,6 +68,11 @@ p { margin: 0; }
 .mono { font-family: var(--mono); }
 .muted { color: var(--muted); overflow-wrap: anywhere; }
 .label { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+/* "What's this?" guide links (BOS-2832): 14 px in the link colour, right after the line they explain.
+   On touch the row is at least 44 px tall, so it is easy to hit. */
+.guide-link { display: inline-block; font-size: 14px; color: var(--link); }
+.guide-link:hover { color: var(--link-hover); }
+@media (pointer: coarse) { .guide-link { min-height: 44px; padding: 12px 0; } }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* ---------- Buttons ---------- */
@@ -169,6 +174,9 @@ p { margin: 0; }
 .state p { color: var(--muted); max-width: 46ch; }
 @media (max-width: 640px) { .state img { max-height: 160px; } }
 .banner { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-radius: 8px; background: var(--amber-soft); color: var(--amber-ink); font-size: 14px; }
+/* BOS-2814: "Your agents can't start yet" and a task's "Not started" line: red, text beside a button, wrapping on a phone. */
+.banner.start-block { background: var(--red-soft); color: var(--red-ink); flex-wrap: wrap; justify-content: space-between; margin: 0 0 12px; }
+.banner.start-block .btn { flex: none; }
 .error { color: var(--red-ink); font-size: 14px; }
 .bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .bar > span { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
@@ -345,6 +353,11 @@ p { margin: 0; }
 .lane-empty { margin: 0; font-size: 13px; color: var(--muted); }
 .lane-hint { font-size: 12px; color: var(--muted); }
 .lane-head .lane-oldest { white-space: nowrap; }
+/* BOS-2934: "N waiting for go-live · M watching": each count stays whole on a narrow lane. */
+/* A wrapping flex row, not inline text: Chrome took no line break at the space beside a nowrap count, so with a wider
+   fallback font (GitHub's runners) the whole line ran past the lane. Here each count is its own item and wraps whole. */
+.lane-watch-counts { color: var(--head); display: flex; flex-wrap: wrap; column-gap: 0.3em; }
+.lane-watch-counts > span { white-space: nowrap; }
 .lane-title h2 { min-width: 0; overflow-wrap: normal; }
 /* BOS-1909: lanes that move by themselves (Being checked, Merged watching) read as parked: a dashed edge, flat cards. */
 .lane.parked { background: transparent; border: 1px dashed var(--line-strong); }
@@ -721,6 +734,8 @@ details > summary { cursor: pointer; font-size: 14px; }
 .chat-log { display: flex; flex-direction: column; gap: 10px; padding: 18px 20px; max-height: 60vh; min-height: 240px; overflow-y: auto; }
 .chat-msg { max-width: min(640px, 90%); display: flex; flex-direction: column; gap: 3px; }
 .chat-msg p { padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+/* A reply with a fenced command (BOS-2853): the bubble is a div so the code box may sit inside it. */
+.chat-msg .msg-text { padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; max-width: 100%; box-sizing: border-box; }
 .chat-msg small { font-size: 12px; color: var(--muted); padding: 0 4px; }
 .chat-msg.owner { align-self: flex-end; align-items: flex-end; }
 .chat-msg .msg-link-btn { font-size: 12px; padding: 0 4px; align-self: inherit; }
@@ -733,9 +748,13 @@ details > summary { cursor: pointer; font-size: 14px; }
 .chat-msg .remember-box textarea { width: 100%; box-sizing: border-box; font: inherit; }
 .chat-msg .remember-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .chat-msg.owner p { background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+.chat-msg.owner .msg-text { background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
 .chat-msg.owner p a { color: #fff; }
+.chat-msg.owner .msg-text a { color: #fff; }
 .chat-msg.assistant p { background: var(--ground); border-bottom-left-radius: 4px; }
+.chat-msg.assistant .msg-text { background: var(--ground); border-bottom-left-radius: 4px; }
 .chat-msg.system p { background: var(--amber-soft); color: var(--amber-ink); }
+.chat-msg.system .msg-text { background: var(--amber-soft); color: var(--amber-ink); }
 .chat-state { font-size: 14px; }
 .chat-form { display: flex; gap: 10px; align-items: flex-end; padding: 0 20px 18px; }
 .chat-form textarea { flex: 1; min-height: 64px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; resize: vertical; background: var(--field); color: var(--ink); }
@@ -2042,7 +2061,7 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .search-list a { display: flex; flex-direction: column; gap: 2px; padding: 8px 4px; min-height: 44px; justify-content: center; color: var(--ink); text-decoration: none; }
 .search-list a:hover, .search-list a:focus-visible { background: var(--accent-soft); }
 .search-more { margin: 8px 0 0; }
-.chat-msg.found p { outline: 2px solid var(--badge); outline-offset: 2px; }
+.chat-msg.found p, .chat-msg.found .msg-text { outline: 2px solid var(--badge); outline-offset: 2px; }
 /* Find in this conversation (BOS-2411): the box, its count and buttons sit above the log; matches are marked. */
 .chat-find { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 20px; border-bottom: 1px solid var(--border); }
 .chat-find input[type="search"] { flex: 1 1 200px; min-width: 0; }
@@ -2100,3 +2119,21 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .pin-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 14px; max-width: min(520px, calc(100vw - 24px)); padding: 10px 16px; border-radius: 10px; background: var(--raise); color: var(--head); border: 1px solid var(--line-strong); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4); font-size: 14px; }
 .pin-toast-undo { flex: none; min-height: 36px; padding: 4px 12px; border: 0; border-radius: 8px; background: none; color: var(--link); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
 @media (max-width: 640px) { .pin-toast-undo { min-height: 44px; } }
+
+/* ---------- Setup wizard: "How do you want to connect your first agent?" (BOS-2815) ---------- */
+/* Every option is one row of the same size and style; none is marked or picked for the owner (the owner's card).
+   The pick's min-height is that of the tallest meta on a phone (cost plus "One command on a computer" wraps to two
+   lines), so a two-line cost doesn't make its row taller than the rest. */
+.connect-list { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
+.connect-row { border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.connect-pick { all: unset; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 56px; padding: 10px 14px; border-radius: 10px; cursor: pointer; color: var(--ink); }
+.connect-pick:hover { border-color: var(--line-strong); }
+.connect-pick:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+.connect-pick[aria-expanded="true"] { border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0; }
+.connect-name { font-size: 15px; font-weight: 600; }
+.connect-meta { font-size: 13px; color: var(--muted); }
+.connect-detail { padding: 12px 14px 14px; }
+.connect-detail li code { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+/* The line's two parts on a phone are its own tap targets, as every other button is on touch (BOS-2811's bar). */
+.banner .linkish { align-self: center; }
+@media (max-width: 640px) { .connect-pick { min-height: 84px; } .connect-detail { padding: 12px; } .banner { flex-wrap: wrap; } .banner .linkish { min-height: 44px; padding: 4px 6px; } }

@@ -13,6 +13,7 @@ sections:
 reads: 
   - /api/companies/:id/dashboard
   - /api/companies/:id/merge-queue
+  - /api/companies/:id/start-block
   - /api/companies/:id/weekly-summary/view
 
 ## #/agents
@@ -38,7 +39,7 @@ sections:
   - Being checked
   - Costliest tasks
   - Filter tasks
-  - Merged, watching
+  - Merged
   - Month by month
   - On your subscriptions
   - Passed, held
@@ -82,6 +83,7 @@ reads:
   - /api/companies/:id/merge-queue
   - /api/companies/:id/setup-checklist
   - /api/companies/:id/skill-proposals/:id
+  - /api/companies/:id/start-block
   - /api/companies/:id/weekly-summary/view
   - /api/decisions/answered
   - /api/decisions/tally
@@ -422,14 +424,13 @@ sections:
   - Still stops agents starting
   - When an agent needs your OK
 reads: 
-  - /api/companies/:id/deploy-targets
   - /api/companies/:id/grants
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
   - /api/companies/:id/runner
   - /api/companies/:id/setup-checklist
+  - /api/companies/:id/start-block
   - /api/funding-sources
-  - /api/secrets
   - /api/setup-progress
 
 ## #/shortcut-gone
@@ -474,6 +475,7 @@ reads:
   - /api/companies/:id/merge-queue/:id/status
   - /api/companies/:id/objectives
   - /api/companies/:id/open-tickets
+  - /api/companies/:id/start-block
   - /api/companies/:id/watchdog/actions
   - /api/risk-tiers
   - /api/runs/:id/transcript

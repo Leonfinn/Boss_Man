@@ -147,9 +147,12 @@ hasnt "$T/out" "ERROR"
 [[ ! -e $I/deployer/outbox/status.json ]] || fail "--self-check wrote a status"
 [[ $(cat "$I/deployer/outbox/host.json") == "$before2" ]] || fail "--self-check changed the report"
 [[ ! -e $I/deployer/outbox/host.json.tmp ]] || fail "--self-check left a temp report"
+# A bad SOAK_SECONDS is not a self-check failure: the deployer does not guess at it and falls back to its default
+# (main's design, host-deployer.test.sh 857). --self-check still exits 0 so a new copy is usable; the bad value only
+# keeps the trial length out of available.json.
 printf 'SOAK_SECONDS=abc\n' >"$I/deployer/host.conf"; chmod 600 "$I/deployer/host.conf"
-(cd "$I/src" && BOSSMAN_DEPLOYER="$I/deployer" bash scripts/host-deployer.sh --self-check) >"$T/out" 2>&1 && fail "--self-check accepted a bad setting"
-has "$T/out" "SOAK_SECONDS is not a whole number"
+(cd "$I/src" && BOSSMAN_DEPLOYER="$I/deployer" bash scripts/host-deployer.sh --self-check) >"$T/out" 2>&1 || { cat "$T/out"; fail "--self-check failed on a host with a bad SOAK_SECONDS"; }
+has "$T/out" "self-check ok"
 rm -f "$I/deployer/host.conf"
 
 echo "host-report.test.sh: ok"

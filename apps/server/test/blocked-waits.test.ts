@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, runners, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, runners, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { agentWipCount } from "../src/services/agent-wip.js";
 import { wakeWatchers } from "../src/services/watch-triggers.js";
@@ -148,6 +148,53 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     await c.put(t4.id, merged);
     expect(await c.block(agent, t4.id, { watching_for: "a week of real use with no new stuck alerts" })).toContain("is now blocked");
     expect((await c.row(t4.id)).watchUntil).toBeNull();
+  });
+
+  // BOS-2967: a check ticket never merges; it may watch an event once the build it checks is merged and live, ending
+  // 7 days after that build's go-live, it is woken by the trigger, and parking it so never counts as "parked by date".
+  it("a check ticket watches an event for its live build, is woken by it, and is never parked by date", async () => {
+    const c = await setup();
+    const agent = await c.mcp(c.worker.id);
+    const day = 86_400_000;
+    const liveAt = new Date(Date.now() - 2 * day);
+    const build = await c.ticket();
+    await c.put(build.id, { systemState: "done", mergeCommit: "e".repeat(40), mergedAt: liveAt, liveAt, acceptanceCriteria: [{ text: "On the next real server update the card closes", after: "merge" as const }] });
+    const check = await c.ticket();
+    await c.put(check.id, { systemState: "in_progress", noCode: true, checksTicketId: build.id, checksCriterion: 1 });
+    const watch = { watching_for: "the next real server update", watch_trigger: "server_update" };
+
+    // Not a check ticket and not merged: still refused.
+    const plain = await c.ticket();
+    await c.put(plain.id, { systemState: "in_progress" });
+    expect(await c.block(agent, plain.id, watch)).toMatch(/This ticket has not merged/);
+    // The build not merged yet, or merged and waiting for go-live: refused with the reason.
+    await c.put(build.id, { mergeCommit: null });
+    expect(await c.block(agent, check.id, watch)).toMatch(/has not merged yet/);
+    await c.put(build.id, { mergeCommit: "e".repeat(40), liveAt: null, goLiveWait: "server" });
+    expect(await c.block(agent, check.id, watch)).toMatch(/not live yet/);
+    await c.put(build.id, { liveAt, goLiveWait: null });
+
+    const reply = await c.block(agent, check.id, watch);
+    expect(reply).toContain("is now blocked");
+    expect(reply).toContain("ends 7 days after go-live");
+    const r = await c.row(check.id);
+    expect(r.systemState).toBe("blocked");
+    expect(r.watchTrigger).toBe("server_update");
+    expect(r.watchUntil?.getTime()).toBe(liveAt.getTime() + 7 * day);
+
+    const woken: string[] = [];
+    const notify = async (_agentId: string, input: { ticketId: string; reason: string; note: string }) => (woken.push(input.ticketId), { status: "queued" });
+    expect(await wakeWatchers(c.db, notify, "server_update", "update")).toBe(1);
+    expect(woken).toEqual([check.id]);
+
+    // Parked again and again with the watch and a date: the watch is its hold, so no "parked by date" count builds up.
+    for (let i = 0; i < 3; i++) {
+      await c.put(check.id, { systemState: "in_progress" });
+      expect(await c.block(agent, check.id, { blocked_until: tomorrow(), blocked_reason: "re-read tomorrow" })).toContain("is now blocked");
+    }
+    const kinds = (await c.db.select({ kind: activity.kind }).from(activity).where(eq(activity.ticketId, check.id))).map((a) => a.kind);
+    expect(kinds).not.toContain("date_park");
+    expect(kinds).not.toContain("date_park_alert");
   });
 
   // BOS-2288: a watch names the event that wakes it, or gets a daily re-read; the event wakes only the matching watchers.

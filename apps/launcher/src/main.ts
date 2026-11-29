@@ -22,11 +22,13 @@ import path from "node:path";
 import { dropToUnprivileged, hostPathOfMount, noteSocketGroup } from "./startup.js";
 import { allowedThreads, formatCpuList, parseReservedThreads, planReserve, siblingsFromSysfs } from "./cpu-layout.js";
 import { dockerClient } from "./docker.js";
+import { sweepOwnVolumes } from "./volume-sweep.js";
+import { clearLegacyVolumes, renderResult } from "./legacy-volumes.js";
 import { watchGuardEvents } from "./guard-events.js";
 import { CHECKS_FILE, launcher, launcherServer } from "./launcher.js";
 import { releaseReader } from "./release-current.js";
 import { checkSetup, explainError } from "./selfcheck.js";
-import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, type LauncherConfig } from "./spec.js";
+import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parsePackVolume, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, type LauncherConfig } from "./spec.js";
 
 const env = process.env;
 // The image install (BOS-974) starts as root with SETUID/SETGID only; this joins the Docker socket's group and drops to uid 1000 before anything else.
@@ -77,6 +79,7 @@ const cfg: LauncherConfig = {
   ...(cpuPlan.on ? { cpuset: formatCpuList(cpuPlan.runnerThreads) } : {}),
   dataRoot,
   stack: parseStack(env.BOSSMAN_STACK),
+  packVolume: parsePackVolume(env.BOSSMAN_CLAUDE_PACK_VOLUME),
   installLabel: parseInstallLabel(env.BOSSMAN_INSTALL_LABEL),
   network: env.BOSSMAN_RUNNER_NETWORK ?? "boss-man_default",
   serverUrl: env.BOSSMAN_RUNNER_URL ?? "ws://server:3100/api/runner/connect",
@@ -116,6 +119,19 @@ const api = launcher(cfg, docker);
 if (process.argv[2] === "recreate-all") {
   const done = await api.recreateAll();
   console.log(done.length ? `Recreated: ${done.join(", ")}` : "No runners to recreate.");
+  process.exit(0);
+}
+
+// BOS-2936: `node dist/main.js clear-old-volumes` is a dry run that lists the old unlabelled orphan volumes it can prove are Boss Man's;
+// `... clear-old-volumes --approve <plan id>` removes exactly that approved list (legacy-volumes.ts).
+if (process.argv[2] === "clear-old-volumes") {
+  const flag = process.argv[3];
+  const approved = flag === "--approve" ? process.argv[4] : undefined;
+  if (flag && (flag !== "--approve" || !approved || !/^[0-9a-f]{16}$/.test(approved))) {
+    console.error("Usage: clear-old-volumes [--approve <16-character plan id from the dry run>]");
+    process.exit(2);
+  }
+  console.log(renderResult(await clearLegacyVolumes(docker, runnerImageOf(cfg), approved)));
   process.exit(0);
 }
 
@@ -182,6 +198,19 @@ const heal = () =>
     (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "could not make runner again; will retry", error: String((err as Error)?.message ?? err) })),
   );
 setInterval(() => void heal(), 5_000).unref();
+// BOS-2926: once at start, then hourly, remove this stack's own unused anonymous volumes (see volume-sweep.ts for how ownership is proved).
+const sweepVolumes = async () => {
+  try {
+    const self = await docker.inspect(os.hostname());
+    const owner = { composeProject: self?.Config.Labels?.["com.docker.compose.project"] || undefined, stack: cfg.stack };
+    const removed = await sweepOwnVolumes(docker, owner);
+    if (removed.length) console.log(JSON.stringify({ at: new Date().toISOString(), msg: "removed unused anonymous volumes", count: removed.length }));
+  } catch (err) {
+    console.error(JSON.stringify({ at: new Date().toISOString(), msg: "unused volume sweep failed; will retry", error: String((err as Error)?.message ?? err) }));
+  }
+};
+void sweepVolumes();
+setInterval(() => void sweepVolumes(), 3_600_000).unref();
 const stop = () => {
   guardWatch.stop();
   server.close(() => process.exit(0));

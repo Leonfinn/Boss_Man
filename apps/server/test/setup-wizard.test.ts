@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { tickets } from "../src/db/schema.js";
+import { agents, runners as runnersTable, tickets } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -88,6 +88,28 @@ describe("the setup wizard (R56)", () => {
     expect((await checklist()).find((i) => i.id === "merged")!.done).toBe(true);
   });
 
+  it("BOS-2815: counts a key saved for any listed option as the connect step done, and leaves an existing company's setup token and CEO link alone", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const item = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+    expect(await item()).toBe(false);
+
+    // An OpenRouter key, which agents could already run on but the checklist ignored.
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "App Co OpenRouter", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "OPENROUTER_API_KEY" });
+    expect(await item()).toBe(true);
+
+    // An existing company keeps its setup-token source and the CEO on it, whatever else is saved.
+    const { secret: token } = (await c.req("POST", "/api/secrets", { name: "Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${token.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", secretId: token.id })).json() as { id: string };
+    await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    const before = (await c.req("GET", "/api/funding-sources")).json() as Array<{ id: string; secretId: string | null }>;
+    const ceoRow = (await c.req("GET", "/api/companies")).json() as Array<{ agents: Array<{ id: string; fundingSourceId: string | null }> }>;
+    expect(before.find((s) => s.id === source.id)!.secretId).toBe(token.id);
+    expect(ceoRow[0]!.agents.find((a) => a.id === ceo.id)!.fundingSourceId).toBe(source.id);
+  });
+
   it("gives a company with no repo a list that can finish: no git token or checks, first task finished", async () => {
     const c = (ctx = await setup());
     const { company } = (await c.req("POST", "/api/companies", { name: "Docs Co" })).json() as { company: { id: string } };
@@ -106,6 +128,48 @@ describe("the setup wizard (R56)", () => {
     // A repo brings the code items back.
     await c.req("PATCH", `/api/projects/${project.id}`, { repoUrl: `${GITEA}/leon/site.git` });
     expect((await list()).map((i) => i.id)).toContain("git");
+  });
+
+  it("names what keeps agents from starting, and clears it as each must-have is set (BOS-2814)", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const read = async () => (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; reason: string }>; noFunding: string[] };
+    const first = await read();
+    expect(first.items.map((i) => i.id)).toEqual(["claude", "funding", "runner"]);
+    expect(first.items.find((i) => i.id === "funding")!.reason).toBe("the CEO has no Claude account to run on yet");
+    expect(first.items.find((i) => i.id === "runner")!.reason).toBe("the runner isn't connected");
+    expect(first.noFunding).toContain(ceo.id);
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    const after = await read();
+    // Only the runner is left (the account was added first), and the CEO is paid for.
+    expect(after.items.map((i) => i.id)).toEqual(["runner"]);
+    expect(after.noFunding).not.toContain(ceo.id);
+    expect((await c.req("GET", "/api/companies/00000000-0000-4000-8000-000000000000/start-block")).statusCode).toBe(404);
+  });
+
+  it("clears the start block in either order, and says nothing once the runner reports connected (BOS-2814)", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const read = async () => (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string }>; noFunding: string[] };
+    // Runner first: register it and have its socket open, then the account arrives last.
+    const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    const [row] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
+    await c.runners.touch(row!, null);
+    c.runners.connect(reg.runnerId, () => true);
+    expect((await read()).items.map((i) => i.id)).toEqual(["claude", "funding"]);
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    const done = await read();
+    expect(done.items).toEqual([]);
+    // Every agent but the paused Wiki Maintainer (it has no funding until the owner starts it) is paid for.
+    const [unpaid] = await c.db.select({ name: agents.name }).from(agents).where(eq(agents.id, done.noFunding[0]!));
+    expect(done.noFunding).toHaveLength(1);
+    expect(unpaid!.name).toBe("Wiki Maintainer");
   });
 
   it("says when the token can't push", async () => {

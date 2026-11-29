@@ -59,6 +59,8 @@ const WAKE_TABLE = {
   "watch trigger": "waiting",
   // BOS-2863: an event check ends within a day; the assignee may still report a real reading. Never dropped.
   "event check ending": "waiting",
+  // BOS-2934: an open check ticket with no assignee was given its build's assignee, and the build is already live. Never dropped.
+  "check ticket assigned": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",

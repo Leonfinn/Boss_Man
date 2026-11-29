@@ -1,13 +1,17 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+
+// Hoisted so it is set before review.ts reads it: a landing re-reads its queued check job this often (BOS-1503).
+vi.hoisted(() => { process.env.BOSSMAN_CHECK_JOB_POLL_MS = "20"; });
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions, deploys, deployTargets, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -33,15 +37,20 @@ async function setup(opts: { listen?: boolean; answers?: { verify?: (command: st
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
   const [runner] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
+  // BOS-1503: a merge's checks are a queued job, which this fake runner runs with answers.verify.
+  const ok = { ok: true, exitCode: 0, timedOut: false, output: "ok" };
+  const queue = playQueue(built.checks, reg.runnerId, (command) => (opts.answers?.verify?.(command) as CheckAnswer | undefined) ?? ok);
+  ctx = { close: async () => (queue.stop(), await built.app.close(), await close()) };
   built.runners.connect(reg.runnerId, (c) => {
     sent.push(c);
+    if (c.type === "check.run") queue.run(c);
     // Landing first asks what changed; these tickets changed code.
     if (c.type === "workspace.diff") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { baseCommit: "a".repeat(40), head: "b".repeat(40), commits: [{ sha: "b".repeat(40), subject: "Work" }], files: [{ path: "src/a.ts", added: 1, removed: 0 }], diff: "", truncated: false } }));
     if (c.type === "workspace.verify") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: opts.answers?.verify?.(c.command) ?? { ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 } }));
-    if (c.type === "workspace.merge") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "merged", commit: "c".repeat(40) } }));
+    if (c.type === "workspace.merge") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: c.phase === "prepare" ? QUEUE_PREPARED : { status: "merged", commit: "c".repeat(40) } }));
     if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "No other branch uses this ticket's migration numbers." } }));
     return true;
-  });
+  }, [CHECK_JOBS]);
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runner!, { seq: ++seq, at: new Date().toISOString(), event });
   const ticket = async (fields: Record<string, unknown>) => (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, ...fields })).json() as { id: string };
@@ -209,8 +218,9 @@ describe("risk tiers (R48)", () => {
     expect(d!.question).toBe(`Merge "Add rate limiting"? CEO approved it, and it is rated high risk.`);
 
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Approve and merge" });
-    expect(commands).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test", "pnpm test:e2e"]);
-    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]).toMatchObject({ systemState: "done", mergeCommit: "c".repeat(40) });
+    // The merge runs in the background on the owner's answer; its one queued job runs the deeper check after the project's.
+    await vi.waitFor(async () => expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]).toMatchObject({ systemState: "done", mergeCommit: "c".repeat(40) }));
+    expect(commands).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test && pnpm test:e2e"]);
   });
 
   it("medium work skips the deeper check and merges on the CEO's approval", async () => {

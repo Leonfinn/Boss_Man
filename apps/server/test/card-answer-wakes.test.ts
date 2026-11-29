@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { agents, decisions, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 
 // BOS-2291: who is woken when the owner answers a card, by card kind.
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -111,6 +111,30 @@ describe("a card answer after the ticket changed hands (BOS-2655)", () => {
     await ctx.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Yes" });
     expect((await wakesOf(brian.id)).some((w) => w.reason === "decision answered" && w.note?.includes("your question"))).toBe(true);
     expect((await wakesOf(ctx.co.ceo.id)).some((w) => w.note?.includes("no longer owns"))).toBe(false);
+  });
+
+  // BOS-2738, replay of 26 Nov 09:50 (card f4fb82e1): Brian raised it on BOS-2602, the CEO moved the ticket to Brains
+  // and reissued the card (still Brian's as raiser); the owner's answer woke Brian. It must wake Brains.
+  it("replay of f4fb82e1: a CEO-reissued card on a ticket moved to Brains wakes Brains, not Brian", async () => {
+    const brian = await second();
+    const brains = ctx.dev;
+    const t = await ctx.ticket("Why did the release fail", { systemState: "blocked", assigneeAgentId: brian.id });
+    await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: brian.id, ticketId: t.id, startedAt: new Date() });
+    await ctx.db.update(tickets).set({ assigneeAgentId: brains.id }).where(eq(tickets.id, t.id));
+    const d = await card(t, { type: "question", reissuedBy: "ceo" }, brian.id, true);
+    await ctx.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Yes" });
+    expect(await wakesOf(brian.id)).toEqual([]);
+    expect((await wakesOf(brains.id)).some((w) => w.ticketId === t.id)).toBe(true);
+  });
+
+  it("wakes the CEO when the raiser has left the company", async () => {
+    const brian = await second();
+    const t = await ctx.ticket("Look into the failing release", { systemState: "blocked" });
+    const d = await card(t, { type: "question" }, brian.id, true);
+    await ctx.db.update(agents).set({ retiredAt: new Date() }).where(eq(agents.id, brian.id));
+    await ctx.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Yes" });
+    expect(await wakesOf(brian.id)).toEqual([]);
+    expect((await wakesOf(ctx.co.ceo.id)).some((w) => w.note?.includes("has left the company"))).toBe(true);
   });
 
   it("still wakes the raiser while they are the assignee", async () => {

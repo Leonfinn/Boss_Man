@@ -350,7 +350,7 @@ describe("merge queue screen (BOS-587)", () => {
     const c = (ctx = await setup());
     const data = await queue(c);
     expect(data).toMatchObject({ waitingCount: 0, stuckCount: 0, running: [], waiting: [], recent: [] });
-    expect(data.mode).toBe("legacy");
+    expect(data).not.toHaveProperty("mode");
   });
 });
 
@@ -369,7 +369,7 @@ describe("merge queue screen in server mode (BOS-597)", () => {
   const job = async (c: Awaited<ReturnType<typeof setup>>, ticketId: string, state: "queued" | "running", commit: string) =>
     c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId, kind: "merge", scope: "full", commit, tree: commit });
 
-  it("reports server mode with the queue's slots and counts", async () => {
+  it("reports the queue's slots and counts", async () => {
     const c = (ctx = await setup());
     await serverMode(c);
     const other = await spareTicket(c);
@@ -377,7 +377,6 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     await job(c, other.id, "queued", "b".repeat(40));
     await job(c, other.id, "queued", "c".repeat(40));
     const data = await queue(c);
-    expect(data.mode).toBe("server");
     expect(data.slots).toBe(2);
   });
 
@@ -728,7 +727,6 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
     await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", round: 1, status: "approved" });
     const data = await queue(c);
-    expect(data.mode).toBe("server");
     expect(data.waiting.find((r: { ticketId: string }) => r.ticketId === t.id)).toMatchObject({ state: "waiting_for_slot" });
   });
 

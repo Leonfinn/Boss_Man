@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ATTACH_FIRST, figureText, HARNESSES, harnessLabel, modelFitProblem, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, type AlwaysTtl, type StepPiece, type StepSource, type Where } from "@boss-man/shared";
+import { ATTACH_FIRST, figureText, HARNESSES, harnessLabel, modelFitProblem, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, type AlwaysTtl, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 import { art } from "../brand";
-import { copyText, selectText } from "../clipboard";
+import { copyText } from "../clipboard";
+import { CommandBlock } from "../components/CommandBlock";
 import { State } from "../components/State";
 import { hashQuery, useHasCode, usePoll } from "../hooks";
 import { ageLabel, dayLabel, raisedAgo } from "../age";
@@ -21,8 +22,10 @@ import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
+import { StartBlockBar, type StartBlock } from "../components/StartBlock";
 import { LoadError } from "../components/LoadError";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
+import { GuideLink } from "../guide-links";
 
 // A card's note and own-word answer are kept in this browser as they are typed (BOS-637): a
 // freeze or a reload must not cost the owner what they wrote. The cards arrive one at a time, so
@@ -330,47 +333,6 @@ function DeployUpdateView({ u }: { u: DeployUpdate }) {
   );
 }
 
-/** One command to paste, in its own block with a Copy button that copies exactly this text (BOS-269). */
-function CommandBlock({ command, where }: { command: string; where?: Where }) {
-  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
-  const pre = useRef<HTMLPreElement>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const alive = useRef(true);
-  // Clear the reset timer on unmount: a timer that outlives the page fires after the DOM is gone (BOS-1783).
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-      clearTimeout(timer.current);
-    };
-  }, []);
-  const copy = async () => {
-    const ok = await copyText(command);
-    if (!alive.current) return;
-    setState(ok ? "copied" : "failed");
-    if (!ok) selectText(pre.current);
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => setState("idle"), 2000);
-  };
-  const label = state === "copied" ? "Copied" : state === "failed" ? "Couldn't copy, select the text instead" : "Copy";
-  return (
-    <div style={{ margin: "6px 0" }}>
-      {where && (
-        <div style={{ fontSize: 13, color: "var(--muted, #888)", margin: "0 0 2px 2px" }}>
-          On <strong>{where.host}</strong>, as {where.as === "root" ? <strong>root</strong> : "the logged-in account"}.
-        </div>
-      )}
-      <div data-command style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-        {/* Sideways only (BOS-962 sweep, same as BOS-554): the command wraps, so it never needs to scroll vertically, and without overflow-y: hidden a one-pixel overflow would swallow the wheel. */}
-        <pre ref={pre} style={{ flex: 1, minWidth: 0, margin: 0, padding: "8px 10px", overflowX: "auto", overflowY: "hidden", whiteSpace: "pre-wrap", overflowWrap: "anywhere", background: "var(--field)", color: "var(--head)", border: "1px solid var(--line-strong)", fontFamily: "var(--mono)", borderRadius: 6, fontSize: 13 }}>
-          <code>{command}</code>
-        </pre>
-        <button type="button" onClick={copy} aria-label="Copy this command" aria-live="polite" style={{ flex: "none", maxWidth: "42%", whiteSpace: "normal", lineHeight: 1.2, alignSelf: "stretch", padding: "0 10px" }}>{label}</button>
-      </div>
-    </div>
-  );
-}
-
 /**
  * A step's text: sentences as before, and each fenced block as its own command with a Copy button (BOS-269, BOS-427).
  * The fences are read by the same parser as the server's card lint (BOS-550), so a step the lint accepts renders
@@ -627,7 +589,7 @@ function useLinkedCard(): string | null {
   return id;
 }
 
-export function Decisions({ decisions, companies, loaded, loadError = false, agentsWorking, onAnswered, banner, elsewhere = [], onPickCompany, withTeam = [], advised = [], closedNotices = [], tally }: { decisions: Decision[]; companies: Company[]; loaded: boolean; loadError?: boolean; agentsWorking: number; onAnswered: () => void; banner?: ReactNode | ((folded: boolean) => ReactNode); elsewhere?: Array<{ id: string; name: string; count: number }>; onPickCompany?: (id: string) => void; withTeam?: TeamAlert[]; advised?: AdvisedDecision[]; closedNotices?: ClosedNoticeCard[]; tally?: DecisionTally | null }) {
+export function Decisions({ decisions, companies, loaded, loadError = false, agentsWorking, onAnswered, banner, elsewhere = [], onPickCompany, withTeam = [], advised = [], closedNotices = [], tally, startBlock = null }: { /** BOS-2814: what keeps agents from starting; the red bar and the empty state read it. */ startBlock?: StartBlock | null; decisions: Decision[]; companies: Company[]; loaded: boolean; loadError?: boolean; agentsWorking: number; onAnswered: () => void; banner?: ReactNode | ((folded: boolean) => ReactNode); elsewhere?: Array<{ id: string; name: string; count: number }>; onPickCompany?: (id: string) => void; withTeam?: TeamAlert[]; advised?: AdvisedDecision[]; closedNotices?: ClosedNoticeCard[]; tally?: DecisionTally | null }) {
   const hasCode = useHasCode();
   const [filter, setFilter] = useState<string | null>(null);
   const [savedProject, setSavedProject] = useState<string | null>(readProjectFilter);
@@ -957,6 +919,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           </div>
         )}
       </header>
+      <StartBlockBar block={startBlock} />
       {typeof banner === "function" ? (queueCards.length > 0 ? null : banner(false)) : banner}
       {withTeam.length > 0 && (
         // Alerts the Scrum Master or CEO still hold: listed so nothing is hidden, but not the owner's to answer yet.
@@ -982,7 +945,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         ? <p className="banner" role="alert">Couldn't load your decisions. It will try again shortly.</p>
         : <Loader label="Loading decisions" />)}
       {loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 ? (
-        agentsWorking > 0 ? (
+        startBlock && startBlock.items.length > 0 ? (
+          // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
+          <section className="state" data-testid="no-decisions-yet">
+            <p>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</p>
+          </section>
+        ) : agentsWorking > 0 ? (
           <State img={art.busy} alt="Agents at work, nothing needs you" title="Nothing needs you yet">
             <p>{agentsWorking === 1 ? "1 agent is" : `${agentsWorking} agents are`} working. They'll raise a decision here when they need an answer, an approval or more budget.</p>
           </State>
@@ -1115,6 +1083,9 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
                         {d.context.covered && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}>Already covered: {d.context.covered}</p>}
                         {d.context.costLine && <p style={{ margin: 0, fontWeight: 600 }}>{d.context.costLine}</p>}
+                        <p style={{ margin: 0 }}>
+                          <GuideLink slug="hiring-your-first-team">How hiring works</GuideLink>
+                        </p>
                       </>
                     ) : !x && !rule && d.question.split("\n").length > PREVIEW_LINES + 2 ? (
                       <>
@@ -2061,12 +2032,17 @@ function RolledTitle({ text }: { text: string }) {
   );
 }
 
-/** The one line a closed card shows while folded: what closed it, and where to follow it. */
-function closedLineFor(n: ClosedNoticeCard): string {
-  const head = n.question.split("\n")[0] ?? "";
-  if (n.notice.why === "newer" && n.notice.newer) return n.notice.newer.label;
-  if (n.notice.commit) return `Main has moved to ${shortSha(n.notice.commit)}`;
-  return head;
+/**
+ * The one line a closed card shows while folded: the card's own title (its first sentence) and the day it closed.
+ * BOS-2783: it used to show the newer card's label, or "Main has moved to" the live commit, so after a day of update
+ * cards every line read like a new one and the owner couldn't find the card whose steps they had been following.
+ * The tag and "covered by a newer card ›" beside it say why it closed; the notice inside says the rest.
+ */
+export function closedLineFor(n: Pick<ClosedNoticeCard, "question" | "notice">): string {
+  const head = (n.question.split("\n")[0] ?? "").trim();
+  const own = (/^.*?[.?!](?=\s|$)/.exec(head)?.[0] ?? head).replace(/\.$/, "");
+  const day = new Date(n.notice.at).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+  return `${own} (closed ${day})`;
 }
 
 /**

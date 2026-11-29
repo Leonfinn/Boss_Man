@@ -295,6 +295,8 @@ export type Ticket = {
   looksStuck?: { rule: string; idleMs: number; since: string; /** BOS-2737: actionClaim's "who acts on it" line; absent from an older server. */ claim?: string } | null;
   /** BOS-1908: in Ready, the agent's one "Next up": starts by itself when the agent finishes what it is running. */
   nextUp?: boolean;
+  /** BOS-2911: in Ready, the tickets that fill the assignee's in-progress limit ("BOS-4"); null when it is not queued behind any. */
+  queuedBehind?: string[] | null;
   blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; engagementId: string | null; decisionId: string | null }>;
   /** Agents running on the ticket right now, with what they're doing (e.g. "Security Reviewer reviewing"). */
   working?: string[];
@@ -343,7 +345,11 @@ export type Ticket = {
   watchUntil?: string | null;
   watchEndsAt?: string | null;
   checksParentMerged?: boolean;
-  /** The merge commit, set once merged; with systemState "blocked" or "in_progress" it puts the card in the "Merged, watching" lane (BOS-1636, BOS-1907). */
+  /** BOS-2934: merged, and it (or a check ticket's build) still waits for the update: counted as "waiting for go-live", not "watching". */
+  goLiveWaiting?: boolean;
+  /** BOS-2934: a check ticket whose build is itself still in the lane; the build's card counts the watch. */
+  countedWithParent?: boolean;
+  /** The merge commit, set once merged; with systemState "blocked" or "in_progress" it puts the card in the "Merged" lane (BOS-1636, BOS-1907, BOS-2965). */
   mergeCommit?: string | null;
   /** In review and not the owner's to act on: still with its reviewers, or approved by all of them and only merging (BOS-667). */
   reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null;

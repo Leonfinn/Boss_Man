@@ -11,10 +11,11 @@ A term marked **[code only]** comes up only in companies whose agents write code
 
 ## A
 
-- **Add-ons**: Optional extras that Boss Man works without: Tailscale, ntfy, Penpot and runner add-ons. Each one is off until you turn it on. ([Guide 9](/guides/add-ons))
+- **Add-ons**: Optional extras that Boss Man works without: Tailscale, ntfy, Penpot and runner add-ons. Each one is off until you turn it on. Tailscale, ntfy, Penpot's start command and runner add-ons need a build-from-source install for now. ([Guide 9](/guides/add-ons))
 - **Advice on permission cards**: A setting under **Settings > Permissions** that lets Boss Man suggest which button to press on a permission card: **Advise**, **Watch** or **Off**. It never answers a card for you. ([Guide 6](/guides/permissions#advice-on-permission-cards))
 - **After-merge check**: A Done when line ticked **On a real host (checked after merge)**, because it can only be checked on the live system. Reviewers skip it, and the ticket stays open after the merge until it has a pass or fail. ([Guide 7](/guides/reviews-and-merge-queue#after-it-goes-live))
 - **Agent**: An AI worker with a job title (researcher, writer, checker) that works on your tasks. Each agent has instructions and a model, and runs in Claude Code, Codex or OpenCode. ([Guide 1](/guides/how-boss-man-works#companies-and-agents))
+- **Agent fence**: A kernel limit that keeps each agent's commands to its own folders, away from other tasks, other agents and the runner's keys. See its state under **Settings > Permissions > Agent fence**. ([What keeps agents fenced in](/guides/what-keeps-agents-fenced-in#the-agent-fence-each-agent-keeps-to-its-own-folders))
 - **Agent program**: The program an agent runs in: Claude Code, Codex or OpenCode. Each one can use different AI accounts. ([Guide 5](/guides/agents-and-models#agent-programs-and-accounts))
 - **Approved, merging**: The Review lane on the board for tickets that every reviewer approved, while Boss Man checks and merges them. ([Guide 4](/guides/board-and-decisions#the-three-review-lanes))
 - **API key**: A password-like code from Anthropic's website that lets Boss Man use Claude and bills you per use. ([Connect a Claude account](/guides/connect-a-claude-account))
@@ -24,9 +25,10 @@ A term marked **[code only]** comes up only in companies whose agents write code
 ## B
 
 - **Backlog**: The board column for tickets that are written but not started. ([Guide 4](/guides/board-and-decisions#the-board-s-columns))
-- **Backups**: Copies of the database that Boss Man makes before every update, kept in the install folder next to `src`. Test one with `scripts/restore-test.sh` before you rely on it. ([Guide 10](/guides/updates-and-backups#where-backups-are-kept))
+- **Backups**: Copies of the database that Boss Man makes before every update. On an image install they are in the Docker volume `boss-man_backups`, newest 3 kept ([Guide 10](/guides/updates-and-backups#backups-made-before-each-update)). On a build-from-source install they are in the install folder next to `src`: test one with `scripts/restore-test.sh` before you rely on it ([Guide 10](/guides/updates-and-backups#where-backups-are-kept)).
 - **Blocked**: The board column for tickets that are only waiting: on another ticket, an open card (plan cards too), a date, or the change going live. Blocked tickets do not count towards the in-progress limits. ([Guide 4](/guides/board-and-decisions#what-blocked-means))
 - **Board**: The project's columns that show where each task is, from Backlog to Done. Open **Projects** and choose a project to see it. ([Tasks and the board](/guides/tasks-and-the-board#the-board-s-columns), and [Guide 4](/guides/board-and-decisions#the-board-s-columns))
+- **Branch**: A separate copy of the code where one task's work happens. Boss Man gives each task in a code project its own branch. **[code only]** ([Code words for owners](/guides/code-words#branch))
 - **Built-in allows**: What agents may do at once, with no card: use Boss Man's own tools, read, search and edit files, fetch web pages and run other shell commands. Ask rules do not apply to them. ([Guide 6](/guides/permissions#who-is-asked))
 - **Built-in guards**: Boss Man's fixed checks on risky requests: pushing, publishing and destructive commands come to you, and some deletes go to the CEO first. An Allow rule cannot let a guarded request run. ([Guide 6](/guides/permissions#who-is-asked))
 
@@ -69,7 +71,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 ## H
 
 - **Hire**: Adding an agent to a company from **Agents > Hire**, starting from a ready-made role or a blank one. The CEO can also propose hires, which come to Decisions. ([Guide 5](/guides/agents-and-models#hire-an-agent))
-- **Host deployer**: An optional root script on your machine, run every minute by cron, that lets you update Boss Man from the web page. It will not apply changes to Compose files, Dockerfiles or the deploy scripts. ([Guide 10](/guides/updates-and-backups#update-from-the-web-page-optional))
+- **Host deployer**: An optional root script on your machine, run every minute by cron, that lets a build-from-source install update from the web page. It will not apply changes to Compose files, Dockerfiles or the deploy scripts. An image install does not use it: its updater installs releases. ([Guide 10](/guides/updates-and-backups#update-from-the-web-page-optional))
 
 ## I
 
@@ -87,14 +89,14 @@ A term marked **[code only]** comes up only in companies whose agents write code
 
 ## M
 
-- **Master key**: The file `secrets/master.key`, which encrypts every secret Boss Man stores. Keep a copy off the machine, because a backup without it cannot restore your secrets. ([Guide 10](/guides/updates-and-backups#keep-the-master-key-safe))
+- **Master key**: The file `master.key`, which encrypts every secret Boss Man stores. On an image install it is in the Docker volume `boss-man_config` ([Guide 10](/guides/updates-and-backups#copy-the-two-keys)); on a build-from-source install it is `secrets/master.key` ([Guide 10](/guides/updates-and-backups#keep-the-master-key-safe)). Keep a copy off the machine, because a backup without it cannot restore your secrets.
 - **Merge**: Finished, approved code joining the main version of the project. **[code only]** ([Guide 7](/guides/reviews-and-merge-queue#the-merge-queue))
 - **Merge queue**: The line of finished code waiting to join the project, shown under **Merge queue** in the sidebar. Work that waits on you is listed first, under **Needs you**. Agents sometimes call it the merge gate or the merge line. **[code only]** ([Guide 7](/guides/reviews-and-merge-queue#the-merge-queue))
 - **Model**: The AI model an agent uses, chosen from the **Model** list. **Default** uses the agent program's own default. ([Guide 5](/guides/agents-and-models#choose-a-model))
 
 ## N
 
-- **Network guard**: The first check on every request, which refuses addresses agents must not reach, such as your home network or the Boss Man machine. No permission rule can lift it. To let runners reach an extra address, add it to `BOSSMAN_NETGUARD_ALLOW` in `.env`. ([Guide 6](/guides/permissions#who-is-asked))
+- **Network guard**: The first check on every request, which refuses addresses agents must not reach, such as your home network or the Boss Man machine. No permission rule can lift it. To let runners reach an extra address, add it to `BOSSMAN_NETGUARD_ALLOW` in `.env`. ([Guide 6](/guides/what-keeps-agents-fenced-in#the-network-guard-agents-stay-off-your-home-network))
 - **No size**: A ticket nobody has given points yet. It adds nothing to the points left, so a forecast with unsized tickets is only as good as the sized ones. ([Guide 1](/guides/how-boss-man-works#features-tasks-and-sub-tasks))
 - **Note**: The lowest notification level, shown on the Notifications page only. ([Guide 8](/guides/phone-notifications#notification-levels))
 - **ntfy**: A free, open-source notification service that you run yourself. Boss Man uses it to send notifications to your phone. ([Guide 8](/guides/phone-notifications#send-notifications-to-your-phone))
@@ -114,6 +116,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Points**: How big a ticket is: a number it is given when it is planned. A bigger number means more work. The Roadmap adds up the points still to do to forecast when a milestone finishes. ([Guide 1](/guides/how-boss-man-works#features-tasks-and-sub-tasks))
 - **Priority 1**: A tick box on the ticket page, once called **Urgent**. The ticket goes first in the check queue and the merge line, keeps running when a plan is nearly used up, and you get one alert when it is ready to go live. ([Guide 4](/guides/board-and-decisions#the-ticket-page))
 - **Project**: One stream of work with its own task board, such as "Client reports". It can hold documents only, or a code repository that a company's agents work in. ([Guide 1](/guides/how-boss-man-works#projects-and-tasks))
+- **Pull request**: A request, made on GitHub or Gitea, to merge a task's branch into the main version of the code. Choose **Open a pull request** under **When work is approved** if your repo only accepts changes that way. **[code only]** ([Code words for owners](/guides/code-words#merge-or-pull-request-which-to-choose))
 
 ## Q
 
@@ -123,7 +126,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 ## R
 
 - **Ready**: The board column for tickets ready for an agent to pick up. ([Guide 4](/guides/board-and-decisions#the-board-s-columns))
-- **Repo** (repository): The online folder, on GitHub or Gitea, where a software project's code is kept. **[code only]** ([Guide 3](/guides/first-company-and-ticket#what-will-your-team-work-on))
+- **Repo** (repository): The online folder, on GitHub or Gitea, where a software project's code is kept. A project needs one only if your agents work on code. **[code only]** ([Code words for owners](/guides/code-words#repo), and [Guide 3](/guides/first-company-and-ticket#what-will-your-team-work-on))
 - **Review**: Another agent, or you, checks finished work against the task's Done when lines before it counts as done. On the board, the Review column has three lanes. ([Review and risk](/guides/review-and-risk), and [Guide 7](/guides/reviews-and-merge-queue#what-a-review-checks))
 - **Risk level**: How much harm a task could do if it went wrong: trivial, low, medium, high or critical. Higher risk gets more checks and your sign-off. ([Review and risk](/guides/review-and-risk#the-five-risk-levels))
 - **Rules**: Your own permission rules under **Settings > Permissions**, each with the outcome **Allow**, **Ask the CEO**, **Ask me** or **Deny**. Deny rules always win. Then your Allow rules apply. **Ask the CEO** and **Ask me** rules only apply to requests that would otherwise ask. ([Guide 6](/guides/permissions#rules))
@@ -131,7 +134,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Run**: One working session of an agent on a ticket. Runs are listed under **Activity > Runs** in the sidebar. ([Guide 3](/guides/first-company-and-ticket#a-first-task))
 - **Runner**: Your agents' workspace: the separate, locked-down space your agents work in, one for each company. Start it once and it keeps running. It shows **Connected** under **Settings > Server and runner > Runner** when it is working. ([Your agents' workspace](/guides/the-runner))
 - **Runner add-ons**: Extra tools built into the runner image, such as a browser agents can drive. Turn them on with the tick boxes in Settings > Server and runner > Runner. ([Guide 9](/guides/add-ons#runner-add-ons-extra-tools-for-agents))
-- **Runner update**: Rebuilding the runner image with `scripts/update-runner.sh`, after which Boss Man swaps each company's runner when it is idle. Follow it under **Settings > Server and runner > Updates**. ([Guide 10](/guides/updates-and-backups#update-the-runners), and [How updates work](/guides/how-updates-work))
+- **Runner update**: On a build-from-source install, rebuilding the runner image with `scripts/update-runner.sh`, after which Boss Man swaps each company's runner when it is idle. On an image install the runner image comes with each release, and a runner moves to it when it next restarts. Follow it under **Settings > Server and runner > Updates**. ([Guide 10](/guides/updates-and-backups#update-the-runners), and [How updates work](/guides/how-updates-work))
 
 ## S
 
@@ -151,6 +154,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Tailnet**: Your private Tailscale network: the devices that can reach each other through Tailscale. ([Guide 9](/guides/add-ons#tailscale-https-from-anywhere-on-your-tailnet))
 - **Tailscale**: An add-on that gives Boss Man an HTTPS address that only your own devices can reach. You need it for phone notifications. ([Guide 9](/guides/add-ons#tailscale-https-from-anywhere-on-your-tailnet))
 - **Task**: One piece of work, with what it should produce and how you will know it is done (its Done when lines). One or more tasks deliver a feature, and work that is not a feature is a task with no feature. Add one with **Add task**. Also called a ticket. ([Tasks and the board](/guides/tasks-and-the-board#how-to-write-a-good-task), and [Guide 1](/guides/how-boss-man-works#features-tasks-and-sub-tasks))
+- **Team plan**: The CEO's card on Decisions that proposes several hires at once, one row per hire. Untick anyone you don't want, then choose the hire button. ([Hiring your first team](/guides/hiring-your-first-team#the-ceo-s-team-plan-card))
 - **Thinking**: How hard the model thinks before it answers, from **Default** and **Low** up to **Max**. Not every model offers every level. ([Guide 5](/guides/agents-and-models#choose-a-thinking-level))
 - **Ticket**: Another name for a task. See **Task**. ([Guide 1](/guides/how-boss-man-works#projects-and-tasks))
 - **Tool servers**: Servers (MCP) that give agents extra tools, such as reading web pages. Add them under **Settings > Tools and deploys**. ([Guide 9](/guides/add-ons#tool-servers-extra-tools-from-servers-you-run))

@@ -155,6 +155,7 @@ rebuild_and_start() {
   require_readable
   step "Building (${svcs[*]})"
   run docker compose build "${svcs[@]}"
+  if ((DRY)); then say "[dry run] bash scripts/prune-build-cache.sh"; else bash scripts/prune-build-cache.sh || true; fi # BOS-2924
   step "Restarting"
   run docker compose up -d --no-deps "${svcs[@]}"
   # With --force and nothing new the image is unchanged, so `up -d` leaves the running server alone: recreate it, or
@@ -267,6 +268,8 @@ main() {
   run git merge --ff-only --quiet "$new"
   rebuild_and_start || { RESULT=failed; MESSAGE="server not healthy after ${HEALTH_TIMEOUT}s"; write_status; print_rollback_help; exit 1; }
   say "The server is healthy."
+  # BOS-2925: the swap is finished; drop old untagged images (never fails the deploy).
+  if ((DRY)); then say "[dry run] bash scripts/prune-images.sh"; else timeout 300 bash scripts/prune-images.sh || true; fi
   # BOS-1588: keep the host's own copy of the deployer script current; a failure here never fails the deploy.
   if ((! DRY)) && [[ -x scripts/install-deployer.sh ]]; then scripts/install-deployer.sh || say "Warning: the deployer copy was not refreshed (see above); the deploy itself is fine."; fi
 

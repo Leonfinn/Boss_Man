@@ -43,6 +43,7 @@ async function setup(opts: { release?: object | null; verifyFn?: VerifyFn; docke
     opts.docker ??
       ((c) => {
         if (c.method === "POST" && c.path.startsWith("/images/create")) return { body: Buffer.from("{}\n") };
+        if (c.method === "POST" && /^\/images\/[^?]+\/tag\?/.test(c.path)) return { status: 201 };
         if (c.method === "GET" && c.path.startsWith("/images/")) {
           const ref = decodeURIComponent(c.path.slice("/images/".length, -"/json".length));
           return { json: { Id: "sha256:i", Architecture: "arm64", RepoDigests: [ref] } };
