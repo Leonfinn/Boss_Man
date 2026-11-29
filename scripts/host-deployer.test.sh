@@ -24,11 +24,19 @@ jget() { node -e 'const fs=require("fs");const o=JSON.parse(fs.readFileSync(proc
 # --- fixture: origin, a working clone that moves main, and the checkout the host deploys ---
 # The bare origin has no commit when it is first cloned, and a clone of an empty repository prints "warning: You appear
 # to have cloned an empty repository." on stderr. That is expected here, and it is dropped so any other warning stands
-# out instead of being lost among it (BOS-2890).
+# out instead of being lost among it (BOS-2890). The drop is done by capturing git's stderr and filtering the text in
+# this shell: a process substitution here (`2> >(grep ... >&2)`) sends the filtered text to the subshell's own stderr,
+# which the suite's stdout redirect does not carry, so the warning reached GitHub's job log anyway and failed the step.
 empty_repo_noise='warning: You appear to have cloned an empty repository'
+# quiet_clone <origin> <dir>: git clone -q, its stderr shown unless the only line is the empty-repository notice.
+quiet_clone() {
+  local err rc=0; err="$(git clone -q "$1" "$2" 2>&1)" || rc=$?
+  printf '%s\n' "$err" | grep -vF -- "$empty_repo_noise" >&2 || true
+  ((rc == 0)) || fail "git clone $1 $2 failed (exit $rc)"
+}
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 git init -q --bare -b main "$T/origin.git"
-git clone -q "$T/origin.git" "$T/w" 2> >(grep -vF -- "$empty_repo_noise" >&2)
+quiet_clone "$T/origin.git" "$T/w"
 mkdir -p "$T/w/scripts" "$T/w/apps/server"
 cat >"$T/w/scripts/deploy.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -51,7 +59,7 @@ chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main
 base="$(git -C "$T/w" rev-parse HEAD)"
-git clone -q "$T/origin.git" "$T/src"
+quiet_clone "$T/origin.git" "$T/src"
 push() { # file: change a file and push main; prints the new sha
   mkdir -p "$(dirname "$T/w/$1")"; echo "$RANDOM" >"$T/w/$1"
   git -C "$T/w" add -A; git -C "$T/w" commit -qm "change $1"; gpush "$T/w" origin HEAD:main
@@ -2109,10 +2117,10 @@ rm -f "$PD/inbox/phone-login.json"
 # Its own origin and checkout, so the fixture above is untouched: 150 commits, one of them adding 310 files.
 LR="$T/long-range"; mkdir -p "$LR/deployer/inbox" "$LR/deployer/outbox"
 git init -q --bare -b main "$LR/origin.git"
-git clone -q "$LR/origin.git" "$LR/w"
+quiet_clone "$LR/origin.git" "$LR/w"
 mkdir -p "$LR/w/apps/server" "$LR/w/scripts"; echo a >"$LR/w/apps/server/a"
 git -C "$LR/w" add -A; git -C "$LR/w" commit -qm base; gpush "$LR/w" origin HEAD:main
-git clone -q "$LR/origin.git" "$LR/src"
+quiet_clone "$LR/origin.git" "$LR/src"
 for i in $(seq 1 310); do echo "$i" >"$LR/w/apps/server/f$i"; done
 echo x >"$LR/w/scripts/host-deployer.sh"
 git -C "$LR/w" add -A; git -C "$LR/w" commit -qm "add 311 files"
