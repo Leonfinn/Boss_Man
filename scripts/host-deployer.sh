@@ -696,8 +696,8 @@ refresh_available() {
 # server updates by itself, so a change to it must not become code that runs as root unvetted. When this run is root,
 # root reads the only two facts that need it (the repo probe and the docker chain, below), then runs the reporter as
 # the checkout's owner on the facts it hands over. That reporter is a fresh copy root makes each tick in a folder root
-# owns. The reporter writes the report into its own work folder (it has nowhere of root's to write); root then takes
-# one capped copy of that file, checks and publishes that copy, and the report never passes through a file the user can
+# owns. The reporter prints the report to stdout, which root itself opened to a file root names; root then takes one
+# capped copy of that file, checks and publishes that copy, and the report never passes through a file the user can
 # still swap: the reporter holds nothing of root's (plan §1).
 #   - New files matter: outbox is root:root 755 and state is root:root 700 (docs/09), so that user can write neither.
 #     The run gets one folder under the deployer folder (root:root 755), mode 711 so the owner can reach in but not list
@@ -908,7 +908,7 @@ report_make_copy() { # uid base: writes <base>/copy/host-report.sh (root 755), t
   printf '%s' "$stage"
 }
 write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
-  local src s rc=0 uid="" gid="" warn="" stage="" out_file="" pgid="" work="" run="" so_file="" se_file=""
+  local src s rc=0 uid="" gid="" warn="" stage="" out_file="" pgid="" run="" so_file="" se_file=""
   if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $(report_script)"; return 0; fi
   src="$(report_script)" s="$src"
   # The facts root reads for it: the repo probe (the same hour-long cache, in state/) and the docker chain (under the
@@ -945,18 +945,16 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     chmod 711 "$run" 2>/dev/null || true
     stage="$(report_make_copy "$uid" "$run")" || { rm -rf "$run"; report_stale "root could not make its copy of the reporter"; return 1; }
     s="$stage/host-report.sh"
-    work="$run/work"
-    if ! mkdir -p "$work" 2>/dev/null || ! chown "$uid:$gid" "$work" 2>/dev/null || ! chmod 700 "$work" 2>/dev/null; then
-      rm -rf "$run"; printf 'host reporting skipped: could not make %s for the report.\n' "$work" >&2
-      report_stale "root could not make the report's work folder"; return 1
-    fi
     # The docker reads root made live in the root-700 state/report-docker, which the reporter (run as the checkout's
-    # owner) could not open; hand their text over in a folder inside the run's own work folder instead, so the report
-    # still carries the containers. Only root's recorded text goes across: the reporter never reaches state/.
+    # owner) could not open; hand their text over in a folder root owns inside $run (root 711), readable to the owner
+    # but not writable and not replaceable by it, so the report still carries the containers without the reporter
+    # reaching state/. Root makes and fills it whole before the drop, and the owner never gets write on anything root
+    # puts there (Jane's blocking: a planted work/docker link let root's cp -f and chmod -R run on the owner's word).
+    # Only root's recorded text goes across.
     if [[ -d $STATE/report-docker ]] &&
-      mkdir -p "$work/docker" 2>/dev/null && cp -f "$STATE/report-docker"/*.txt "$work/docker/" 2>/dev/null &&
-      chown -R "$uid:$gid" "$work/docker" 2>/dev/null && chmod -R 700 "$work/docker" 2>/dev/null; then
-      BOSSMAN_REPORT_DOCKER_DIR="$work/docker"
+      mkdir "$run/docker" 2>/dev/null && cp -f "$STATE/report-docker"/*.txt "$run/docker/" 2>/dev/null &&
+      chmod 644 "$run/docker"/*.txt 2>/dev/null && chmod 755 "$run/docker" 2>/dev/null; then
+      BOSSMAN_REPORT_DOCKER_DIR="$run/docker"
     fi
     # The reporter prints the report to STDOUT (BOSSMAN_REPORT_OUT=-) and writes no file of its own; root opened that
     # stdout to $so_file, a file root names, and reads one capped copy of it. Its stderr likewise goes to root's own
@@ -984,7 +982,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       BOSSMAN_REPORT_ENV="$(report_env_block)" \
       /usr/bin/setsid /usr/bin/timeout -k 5 300 /usr/bin/prlimit --fsize=2097152 -- \
       /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- /usr/bin/env -u HOME -u GIT_SSH_COMMAND \
-      BOSSMAN_REPORT_WORK="$work" BOSSMAN_REPORT_OUT=- /usr/bin/env bash "$s" \
+      BOSSMAN_REPORT_OUT=- /usr/bin/env bash "$s" \
       1>"$so_file" 2>"$se_file" </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- &
     pgid=$!
     wait "$pgid" || rc=$?

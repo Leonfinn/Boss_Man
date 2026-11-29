@@ -639,6 +639,24 @@ if [[ $(id -u) == 0 ]]; then
     has "$T/out" "docker group"
     gpasswd -d "$TEST_OWNER" docker >/dev/null 2>&1 || true
   fi
+  # Jane's blocking (symlink hole): the reporter runs as the checkout's owner and must not be able to write into, or
+  # replace, the folder root hands the docker facts over in. Root makes and fills $run/docker itself (755, files 644)
+  # before the drop; the owner can read it but not write or swap it. A fake reporter tries both, as the owner, and
+  # reports what happened; root's report must show it could do neither, and the planted link's target must be intact.
+  mkdir -p "$RO/deployer/state/report-docker"
+  printf 'docker.keep\n' >"$RO/deployer/state/report-docker/docker.keep.txt"
+  printf 'root-only\n' >"$RO/docker-target"; chmod 600 "$RO/docker-target"
+  # shellcheck disable=SC2016,SC2183 # the fake reporter's own script body: its "$(...)" runs when it does, as the owner; its printf has the 2 args on its own line
+  printf '#!/usr/bin/env bash\nd="${BOSSMAN_REPORT_DOCKER_DIR:-}"; have=no; w=no; s=no\n[ -n "$d" ] && [ -d "$d" ] && have=yes\n[ -n "$d" ] && [ -w "$d" ] && w=yes\n[ -n "$d" ] && printf x >>"$d/docker.keep.txt" 2>/dev/null && w=wrote\nrm -f "$d" 2>/dev/null && ln -s "$(dirname "$d")/target" "$d" 2>/dev/null && s=swapped\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": [], \\"dockerHanded\\": \\"%s\\", \\"dockerWrite\\": \\"%s\\", \\"dockerSwap\\": \\"%s\\"}\\n" "$have" "$w" "$s"\n' >"$RO/src/scripts/host-report.sh"
+  chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+  rm -f "$RO/deployer/outbox/host.json"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  if [[ -s $RO/deployer/outbox/host.json ]] && grep -q '"dockerWrite"' "$RO/deployer/outbox/host.json"; then
+    node -e 'const h=require(process.argv[1]);if(h.dockerHanded!=="yes"||h.dockerWrite!=="no"||h.dockerSwap!=="no"){console.error("docker handover folder: handed="+h.dockerHanded+" write="+h.dockerWrite+" swap="+h.dockerSwap);process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "the docker handover folder was not handed over read-only (BOS-2890, Jane's symlink hole)"
+  fi
+  [[ $(cat "$RO/docker-target" 2>/dev/null) == root-only ]] || fail "a planted link let the owner's run change a root file (BOS-2890, Jane's symlink hole)"
+  rm -f "$RO/docker-target"
+  cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane's condition 3: only fds 0, 1 and 2 reach the reporter. Root keeps a lock (fd 9) and a test fd (fd 4); the
   # reporter lists its own /proc/self/fd into its report, and root's report must never name 4 or 9.
   # shellcheck disable=SC2016 # this text is the fake reporter's own script body: its "$(...)" expands when it runs
