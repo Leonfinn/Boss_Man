@@ -56,6 +56,14 @@ describe("retiedNote", () => {
     expect(retiedNote([moved])).not.toContain("no longer reports");
   });
 
+  it("gives two rows' sentences in order, separated by one space, with one leading space", () => {
+    const note = retiedNote([row({ to: 3 }), row({ ref: "BOS-43", checkId: "22222222-2222-4222-8222-222222222222", from: 5, kept: true })]);
+    expect(note).toBe(
+      " Check ticket BOS-42 (11111111-1111-4111-8111-111111111111) has the same words at criterion 3, so it now reports there (was 2); no new check was opened for it." +
+        " Criterion 5's check ticket BOS-43 (22222222-2222-4222-8222-222222222222) has no criterion left here, but holds other builds' watches too, so it was left open: ask the CEO whether to cancel it.",
+    );
+  });
+
   it("joins several rows with one space each, after the reply's leading space", () => {
     const note = retiedNote([row({ to: 3 }), row({ ref: "BOS-43", checkId: "22222222-2222-4222-8222-222222222222", from: 5, kept: true }), row({ ref: "BOS-44", checkId: "33333333-3333-4333-8333-333333333333", from: 6, folded: true })]);
     expect(note.startsWith(" Check ticket BOS-42")).toBe(true);
