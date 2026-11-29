@@ -93,7 +93,8 @@ BOSSMAN_DEPLOYER="$R/deployer" "$SCR" >/dev/null
 grep -q fixed "$R/deployer/host-deployer.sh" || fail "a changed script was not installed"
 [[ ! -e $R/deployer/state/self-failed-hash ]] || fail "failed-hash kept after a new swap"
 
-# 9. BOS-2961: a second swap inside the watch window keeps the older .prev; once the window has passed, .prev moves on.
+# 9. BOS-2961/2982: a second swap while the running copy has not handled a request keeps the older .prev (however old the
+# record); once the wrapper has deleted the record (a request went well), .prev moves on.
 R="$T/twice"; mkdir -p "$R/deployer"; chmod 755 "$R/deployer"
 printf '#!/usr/bin/env bash\necho v1\n' >"$R/deployer/host-deployer.sh"; chmod 750 "$R/deployer/host-deployer.sh"
 twice() { printf '#!/usr/bin/env bash\necho %s\n' "$1" >"$T/src/scripts/host-deployer.sh"; BOSSMAN_DEPLOYER="$R/deployer" "$SCR" >/dev/null; }
@@ -101,5 +102,7 @@ twice v2; grep -q v1 "$R/deployer/host-deployer.sh.prev" || fail "first swap did
 twice v3; grep -q v1 "$R/deployer/host-deployer.sh.prev" || fail "a second swap in the window overwrote .prev"
 grep -q v3 "$R/deployer/host-deployer.sh" || fail "second swap not installed"
 printf '%s abc\n' "$(($(date +%s) - 100000))" >"$R/deployer/state/self-swap"
-twice v4; grep -q v3 "$R/deployer/host-deployer.sh.prev" || fail ".prev did not move on after the window"
+twice v4; grep -q v1 "$R/deployer/host-deployer.sh.prev" || fail "an old unproven record let .prev move on"
+rm -f "$R/deployer/state/self-swap"
+twice v5; grep -q v4 "$R/deployer/host-deployer.sh.prev" || fail ".prev did not move on after a proven copy"
 echo "install-deployer.test.sh: ok"

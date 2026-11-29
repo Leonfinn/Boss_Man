@@ -6,8 +6,8 @@
 #   deployer-run.sh [host-deployer.sh arguments]   run the deployer once, as it would be run directly
 #
 # What it adds: while a deployer copy swapped in by scripts/install-deployer.sh is on watch (state/self-swap holds
-# "<epoch> <commit>"; the watch ends at the first request the copy handles successfully, or after 24 hours, whichever
-# comes first; DEPLOYER_SWAP_WINDOW_SECONDS changes the 24 hours), a run of that copy that exits non-zero, or leaves no fresh state/tick heartbeat, counts as a failure
+# "<epoch> <commit>"; the watch ends only when the copy handles a request successfully; idle runs are judged for the first
+# 24 hours only, DEPLOYER_SWAP_WINDOW_SECONDS changes that), a run of that copy that exits non-zero, or leaves no fresh state/tick heartbeat, counts as a failure
 # (state/self-fails). The second failure puts host-deployer.sh.prev back (written beside, then renamed: atomic), removes the
 # swap record and writes outbox/self-update.json {"result":"restored","failedCommit":...,"reason":...,"restoredAt":...}
 # for Boss Man, which turns it into a card. A tick that finds another run holding the deployer lock changes nothing.
@@ -40,7 +40,10 @@ rc=0
 [[ $# -eq 0 && -f $SWAP ]] || exit "$rc"
 read -r swapped commit <"$SWAP" || exit "$rc"
 now="$(date +%s)"
-if [[ ! $swapped =~ ^[0-9]+$ ]] || ((now - swapped > MAX_AGE)); then rm -f "$SWAP" "$FAILS" "$RFAILS"; exit "$rc"; fi
+if [[ ! $swapped =~ ^[0-9]+$ ]]; then rm -f "$SWAP" "$FAILS" "$RFAILS"; exit "$rc"; fi
+# BOS-2982: past the idle window only a request can still prove or condemn the copy; an idle failure then is the host's
+# doing as likely as the copy's, so it is not counted. The record stays until a request is handled well.
+if ((now - swapped > MAX_AGE)) && ((!req)); then exit "$rc"; fi
 
 # A run that found the lock taken did nothing; it says nothing about the new copy.
 exec 8>"$D/lock" 2>/dev/null || exit "$rc"

@@ -54,11 +54,12 @@ good; swap "$(date +%s)"; printf '1\n' >"$D/state/self-fails"
 [[ ! -e $D/state/self-fails && ! -e $D/outbox/self-update.json ]] || fail "a healthy copy was touched"
 grep -q 'echo ok' "$D/host-deployer.sh" || fail "healthy copy replaced"
 
-# 5. A swap older than the 24-hour window is no longer watched; one a few hours old still is (BOS-2982).
+# 5. Past the 24-hour idle window, idle failures are no longer counted (the host may be at fault); the record is kept for requests.
 bad; swap "$(($(date +%s) - 100000))"
 "$D/deployer-run.sh" || true; "$D/deployer-run.sh" || true
-grep -q 'exit 3' "$D/host-deployer.sh" || fail "an old swap was undone"
-[[ ! -e $D/state/self-swap ]] || fail "old swap record kept"
+grep -q 'exit 3' "$D/host-deployer.sh" || fail "an idle failure past the window undid the copy"
+[[ ! -e $D/state/self-fails ]] || fail "idle failure counted past the window"
+[[ -e $D/state/self-swap ]] || fail "unproven record dropped"
 
 # 6. A run that finds the lock taken (exit 0, no host.json) says nothing about the copy.
 silent; swap "$(date +%s)"; rm -f "$D/outbox/host.json"
@@ -96,9 +97,10 @@ rm -f "$D/inbox/request.json"
 # not end the watch.
 # shellcheck disable=SC2016 # the stub copy expands the variables, not this test
 printf '#!/usr/bin/env bash\nshopt -s nullglob\nr=("%s"/inbox/*.json)\n((${#r[@]})) && exit 3\n: >"%s/state/tick"\n' "$D" "$D" >"$D/host-deployer.sh"; chmod 755 "$D/host-deployer.sh"
-prev; swap "$(($(date +%s) - 20000))"; rm -f "$D/state/self-req-fails" "$D/state/self-failed-hash"
+prev; swap "$(($(date +%s) - 200000))"; rm -f "$D/state/self-req-fails" "$D/state/self-failed-hash"
 "$D/deployer-run.sh"; [[ -e $D/state/self-swap ]] || fail "an idle success ended the watch"
 printf '{}\n' >"$D/inbox/request.json"; "$D/deployer-run.sh" || true; "$D/deployer-run.sh" || true
-cmp -s "$D/host-deployer.sh" "$D/host-deployer.sh.prev" || fail "request crash hours after the swap not restored"
+cmp -s "$D/host-deployer.sh" "$D/host-deployer.sh.prev" || fail "request crash days after the swap not restored"
+grep -q "while handling a request" "$D/outbox/self-update.json" || fail "reason does not say request (late)"
 rm -f "$D/inbox/request.json"
 echo "deployer-run.test.sh: ok"
