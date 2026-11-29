@@ -11,11 +11,13 @@ The commands use `$B`, the install folder from step 1 of the install guide (for 
 Check the runner's container and log:
 
 ```sh
-docker ps -a --filter name=boss-man-runner
+docker ps -a --filter label=boss-man.company=<slug>
 ```
 
+Copy the runner's name from that list (an install with its own project name has more in the middle of the name than `boss-man-runner-<slug>`):
+
 ```sh
-docker logs --tail 50 boss-man-runner-<slug>
+docker logs --tail 50 <runner container name>
 ```
 
 `<slug>` is shown in **Settings > Server and runner > Runner**. Fixes:
@@ -34,7 +36,7 @@ The wizard or **Settings** shows the launcher's own error. Check the launcher is
 
 #### The runner's container has stopped
 
-The container exists but isn't running (Docker says `exited`, `dead` or `created`). Read its log with `docker logs --tail 50 boss-man-runner-<slug>`. If the image was never built, run `scripts/update-runner.sh` again; otherwise choose **Start the runner**, or **Reconnect runner** in **Settings** for a fresh token and container.
+The container exists but isn't running (Docker says `exited`, `dead` or `created`). Read its log with `docker logs --tail 50 <runner container name>` (name from `docker ps -a --filter label=boss-man.company=<slug>`). If the image was never built, run `scripts/update-runner.sh` again; otherwise choose **Start the runner**, or **Reconnect runner** in **Settings** for a fresh token and container.
 
 #### The runner's network guard won't start
 
@@ -195,7 +197,7 @@ Turn it on only if you measure this: the page is fine when the host is idle and 
 1. Set `BOSSMAN_RESERVED_THREADS=auto` (or a number) in `.env`.
 2. Run `scripts/update-runner.sh --settings` from the checkout. It restarts the launcher so it reads `.env`, then swaps each runner when its company is idle. Runs in progress finish first.
 
-Check it: ask for server status and read `cpuReserve`, or run `docker inspect --format '{{.HostConfig.CpusetCpus}}' boss-man-runner-<company>`.
+Check it: ask for server status and read `cpuReserve`, or run `docker inspect --format '{{.HostConfig.CpusetCpus}}' <runner container name>` (name from `docker ps -a --filter label=boss-man.company=<company>`).
 
 Undo: set `BOSSMAN_RESERVED_THREADS=off` in `.env`, then run `scripts/update-runner.sh --settings` again.
 
