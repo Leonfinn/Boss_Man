@@ -324,6 +324,16 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     expect(w?.note).not.toContain("start building it now");
   });
 
+  it("the first run on an approved-plan ticket is told to start building; later ones are not", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true, state: "ready" });
+    await c.put(t.id, { systemState: "ready", planApprovedAt: new Date(Date.now() - 60_000) });
+    await c.scheduler.wake({ agentId: c.worker.id, ticketId: t.id, reason: "assigned" });
+    await c.scheduler.tick();
+    const start = c.sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start")!;
+    expect(start.prompt).toContain("The owner approved your plan: start building it now.");
+  });
+
   it("a finished run offers the agent's oldest approved Ready ticket, and skips one whose plan isn't approved", async () => {
     const c = await setup();
     const approved = await c.ticket({ planFirst: true });
