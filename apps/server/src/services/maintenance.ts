@@ -31,11 +31,11 @@ export const SWAP_PUT_BACK_FAILED = "going back to the previous runner image fai
 /** How long a recreated runner has to dial in (the drain's reconnect wait), and how long it still counts as mid-swap. */
 export const SWAP_WINDOW_MS = 5 * 60_000;
 /** Said to every running agent when a runner update starts waiting, and after each ticket move while it waits. */
-export const WRAP_UP = "A runner update is waiting for your run to end. Commit your work, update your ticket, then end your turn now. Don't start anything new: you'll be woken again once the update is done.";
+export const WRAP_UP = "A runner update is waiting for your run to end. Commit your work, update your ticket, then end your turn now. Don't start anything new: you'll be woken again once the update is done, if your run is on a ticket (a run with no ticket is not resumed: say in your last message what is left).";
 /** The same, for a runner restart that applies new runner settings (BOS-594). */
-export const WRAP_UP_SETTINGS = "A runner restart for a setting change is waiting for your run to end. Commit your work, update your ticket, then end your turn now. Don't start anything new: you'll be woken again once the runner is back.";
+export const WRAP_UP_SETTINGS = "A runner restart for a setting change is waiting for your run to end. Commit your work, update your ticket, then end your turn now. Don't start anything new: you'll be woken again once the runner is back, if your run is on a ticket (a run with no ticket is not resumed: say in your last message what is left).";
 /** The owner pressed "Ask agents to wrap up" (BOS-929): the same clean stop, before an update or a runner rebuild. */
-export const WRAP_UP_ASKED = "The owner asked every agent to wrap up before an update. Finish the step you are on, commit your work on the ticket branch, write the ticket's state note with the next step, reply to anything pending, then end your turn now. Don't start anything new: no new checks either. If a command you were running was moved to the background, don't wait for a long check: say in the state note that it needs running again. You'll be woken again once it is done.";
+export const WRAP_UP_ASKED = "The owner asked every agent to wrap up before an update. Finish the step you are on, commit your work on the ticket branch, write the ticket's state note with the next step, reply to anything pending, then end your turn now. Don't start anything new: no new checks either. If a command you were running was moved to the background, don't wait for a long check: say in the state note that it needs running again. You'll be woken again once it is done, if your run is on a ticket (a run with no ticket is not resumed: say in your last message what is left).";
 /**
  * The owner pressed "Ask agents to wrap up" while an update already waits (BOS-988). The update's own message only
  * reaches the runs going when the hold started; this one reaches every run still going now, and keeps the update's
@@ -46,7 +46,7 @@ export const WRAP_UP_DURING_UPDATE = `${WRAP_UP_ASKED} A runner update is alread
  * BOS-2786: Boss Man's own wrap-up for a runner update queued behind a server update's trial, said to each running agent
  * AUTO_WRAPUP_TELL_LEAD_MIN before the trial ends. The same clean stop as the owner's ask, so it reads the same.
  */
-export const WRAP_UP_AUTO = "Boss Man is wrapping up every agent for a runner update that starts when the server update's trial ends. Finish the step you are on, commit your work on the ticket branch, write the ticket's state note with the next step, reply to anything pending, then end your turn now. Don't start anything new: no new checks either. If a command you were running was moved to the background, don't wait for a long check: say in the state note that it needs running again. You'll be woken again once it is done.";
+export const WRAP_UP_AUTO = "Boss Man is wrapping up every agent for a runner update that starts when the server update's trial ends. Finish the step you are on, commit your work on the ticket branch, write the ticket's state note with the next step, reply to anything pending, then end your turn now. Don't start anything new: no new checks either. If a command you were running was moved to the background, don't wait for a long check: say in the state note that it needs running again. You'll be woken again once it is done, if your run is on a ticket (a run with no ticket is not resumed: say in your last message what is left).";
 /** BOS-2786: the press (its queuedAt, "" when it has none) the owner cancelled Boss Man's wrap-up for; it is not started again for it. */
 export const AUTO_WRAP_OFF_KEY = "maintenance:auto_wrap_off";
 /** BOS-2786: how often a drain pass with no hold on reads the update chain for a runner update queued behind a trial. */
@@ -557,7 +557,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       await wakeUpdateWatchers(db, deps.wake, { what: "runner", commit, result: update, started: h ? new Date(h.since) : null, ended: now(), ...(h?.wrapSince ? { wrapUpAt: new Date(h.wrapSince) } : {}) }, deps.log);
     }
     // The agents that wrapped up for the update are woken again, as they were told they would be (BOS-574).
-    if (h && deps.afterHold) await deps.afterHold(new Date(h.since)).catch((err) => deps.log?.(`waking agents after the update failed: ${(err as Error).message}`));
+    if (h && deps.afterHold) await deps.afterHold(new Date(h.wrapSince ?? h.since)).catch((err) => deps.log?.(`waking agents after the update failed: ${(err as Error).message}`));
     // Held wakes were only waiting; one pass starts them.
     await deps.tick();
   }

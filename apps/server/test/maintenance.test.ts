@@ -1595,6 +1595,50 @@ describe("Ask agents to wrap up while an update waits (BOS-988)", () => {
     expect((await c.db.select().from(updateHolds)).filter((r) => r.endTitle?.includes("Ended without a record"))).toHaveLength(0);
   });
 
+  // BOS-3047: the wrap-up told agents "you'll be woken again once the update is done". The update that takes the wrap-up
+  // over resets the hold's `since`, so the resume must look back to the wrap-up's start (`wrapSince`), not the takeover.
+  it("an update that takes over a wrap-up still wakes (resume) the agent who ended its run during the wrap-up", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    const project = (await c.req("POST", `/api/companies/${a.id}/projects`, { name: "Site" })).json() as { id: string };
+    const t = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Add a footer" })).json() as { id: string };
+    await c.db.update(tickets).set({ assigneeAgentId: a.ceo, systemState: "in_progress" }).where(eq(tickets.id, t.id));
+    await c.scheduler.wake({ agentId: a.ceo, reason: "woken by owner", ticketId: t.id });
+    await c.scheduler.tick();
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    await c.finish(a); // ends during the wrap-up, as told
+    await new Promise((r) => setTimeout(r, 5)); // test-lines-ok: the takeover's time must be after the run's end
+    await c.maintenance.start();
+    expect((await getHold(c.db))!.kind).toBe("update");
+    await c.maintenance.step();
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    const resumes = (await c.db.select().from(wakes)).filter((w) => w.reason === "resume" && w.ticketId === t.id);
+    expect(resumes).toHaveLength(1);
+  });
+
+  it("a run that ended before the wrap-up began is not resumed by the update (BOS-3047)", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    const project = (await c.req("POST", `/api/companies/${a.id}/projects`, { name: "Site" })).json() as { id: string };
+    const t = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Add a footer" })).json() as { id: string };
+    await c.db.update(tickets).set({ assigneeAgentId: a.ceo, systemState: "in_progress" }).where(eq(tickets.id, t.id));
+    await c.scheduler.wake({ agentId: a.ceo, reason: "woken by owner", ticketId: t.id });
+    await c.scheduler.tick();
+    await c.finish(a); // ended before any wrap-up
+    await new Promise((r) => setTimeout(r, 5)); // test-lines-ok: the wrap-up's start must be after the run's end
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    await c.maintenance.start();
+    await c.maintenance.step();
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect((await c.db.select().from(wakes)).filter((w) => w.reason === "resume" && w.ticketId === t.id)).toHaveLength(0);
+  });
+
+  it("every wrap-up message says a run with no ticket is not resumed (BOS-3047)", () => {
+    for (const said of [WRAP_UP, WRAP_UP_SETTINGS, WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE]) expect(said).toContain("a run with no ticket is not resumed");
+  });
+
   it("Cancel wrap-up during an update takes back only the ask, never the update", async () => {
     const c = (ctx = await setup());
     const a = await c.company("App Co", "app-co");
