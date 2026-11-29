@@ -310,6 +310,25 @@ describe("after-merge criteria", () => {
     expect(words).toContain(LIVE.text);
   });
 
+  // BOS-3016: a criterion put off at merge (carried over as after merge) that names a watch gets its own check ticket,
+  // as it would at create_ticket. On the old code the merge never called the split, so the build sat Blocked on it.
+  it("a failed criterion carried over at merge that names a watch opens its own check ticket", { timeout: 120_000 }, async () => {
+    const { db, req, co, dev, project } = ctx;
+    await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
+    const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
+    const refused = standInRunner(ctx.runners, reg.runnerId, mergeReplies("d".repeat(40)));
+    const WATCH = "Over 3 days live, no request is dropped";
+    const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Watch carried at merge", assigneeAgentId: dev.id, acceptanceCriteria: [BEFORE, WATCH] })).json() as { id: string };
+    await db.update(tickets).set({ branch: `bossman/${t.id}`, stateNote: "1 pass; 2 fail: needs 3 days live, owner accepted", systemState: "review" }).where(eq(tickets.id, t.id));
+    const r = await ctx.review.landVisible(t.id, "the owner");
+    expect(r.outcome).toBe("merged");
+    expect(refused).toEqual([]);
+    const checks = await db.select().from(tickets).where(eq(tickets.checksTicketId, t.id));
+    expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.assigneeAgentId, x.systemState])).toEqual([[2, [WATCH], dev.id, "blocked"]]);
+    const deps = await db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, checks[0]!.id));
+    expect(deps.map((d) => [d.blockerTicketId, d.until])).toEqual([[t.id, "done"]]);
+  });
+
   it("the owner's answer on the linked card records the after-merge criterion, so the ticket can close", { timeout: 120_000 }, async () => {
     const { db, req, co, dev, project } = ctx;
     await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });

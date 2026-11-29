@@ -9,11 +9,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { checkTicketLine, eventKey, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkTicketLinks, features, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkTicketLinks, decisions, features, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { workflowService } from "../src/services/workflow.js";
 import { issueRunToken } from "../src/mcp.js";
-import { appendLine, CHECK_REPORTED_REASON, checkTicketDoneRefusal, checkTicketVerdict, FOLD_FROM, LONG_WATCH_FROM, openLongWatchChecks } from "../src/services/after-merge-check-tickets.js";
-import { EVENT_CHECK_END_FROM, eventCheckEndSweep } from "../src/services/event-check-end.js";
+import { appendLine, CHECK_REPORTED_REASON, checkTicketDoneRefusal, checkTicketVerdict, FOLD_FROM, LONG_WATCH_FROM, openLongWatchChecks, splitStuckWatches, SPLIT_LATER_FROM } from "../src/services/after-merge-check-tickets.js";
+import { EVENT_CHECK_END_FROM, eventCheckEndSweep, watchEndSweeps } from "../src/services/event-check-end.js";
 import { openBlockers } from "../src/services/ticket-links.js";
 import { wakeClass } from "../src/services/wake-classes.js";
 import { wakeWatchers } from "../src/services/watch-triggers.js";
@@ -448,14 +448,14 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     expect((await c.row(old!.id)).acceptanceCriteria).toEqual([BEFORE, WATCH]);
   });
 
-  it("nothing is opened for a no-code ticket, a merged one, a check ticket, or a watch checked before merge", async () => {
+  it("nothing is opened for a no-code ticket, a done one, a check ticket, or a watch checked before merge", async () => {
     const c = await setup();
     const base = { companyId: c.co.company.id, projectId: c.project.id, systemState: "ready" as const, assigneeAgentId: c.dev.id };
     const [noCode] = await c.db.insert(tickets).values({ ...base, title: "Research", noCode: true, acceptanceCriteria: [WATCH] }).returning();
-    const [merged] = await c.db.insert(tickets).values({ ...base, title: "Merged", mergeCommit: "c".repeat(40), acceptanceCriteria: [WATCH] }).returning();
+    const [closed] = await c.db.insert(tickets).values({ ...base, title: "Merged and closed", systemState: "done", mergeCommit: "c".repeat(40), acceptanceCriteria: [WATCH] }).returning();
     const [aCheck] = await c.db.insert(tickets).values({ ...base, title: "A check", checksTicketId: c.parent.id, checksCriterion: 2, acceptanceCriteria: [WATCH] }).returning();
     const [inReview] = await c.db.insert(tickets).values({ ...base, title: "Review-time", acceptanceCriteria: [WATCH.text] }).returning();
-    for (const t of [noCode!, merged!, aCheck!, inReview!]) expect(await openLongWatchChecks(c.db, c.work, t.id, { byAgentId: null })).toEqual([]);
+    for (const t of [noCode!, closed!, aCheck!, inReview!]) expect(await openLongWatchChecks(c.db, c.work, t.id, { byAgentId: null })).toEqual([]);
     // The same call on a code ticket opens one, and a second call opens nothing more.
     const [feat] = await c.db.insert(features).values({ companyId: c.co.company.id, title: "Banner waits for merges", status: "in_progress" }).returning();
     const [build] = await c.db.insert(tickets).values({ ...base, title: "Build", featureId: feat!.id, acceptanceCriteria: [WATCH] }).returning();
@@ -742,5 +742,85 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
         expect(b.stateNote).toContain("not observed in 7 days; covered by the merged tests");
       }
     });
+  });
+});
+
+// BOS-3016: criteria set after merge were never split (openLongWatchChecks returned nothing for a merged build, and a
+// merged build is marked no-code for its live checks), so BOS-2925 and BOS-2884 sat Blocked holding their features.
+describe("BOS-3016: a watch set after merge gets its own check, and builds left stuck get one once", () => {
+  const WATCH = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
+  const sweepDeps = (c: Awaited<ReturnType<typeof setup>>) => ({ notify: async () => undefined, close: (id: string) => c.work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
+
+  it("update_ticket on a merged build opens the check, which waits for the build's close; the sweep closes the live build and frees it", async () => {
+    const c = await setup();
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, c.parent.id));
+    const set = await c.call(c.co.ceo.id, "update_ticket", { ticketId: c.parent.id, acceptanceCriteria: [BEFORE, WATCH], reason: "the watch was added after merge" });
+    expect(set.isError, set.text).toBe(false);
+    expect(set.text).toContain('Criterion 2 needs a watch ("Over 3 days live")');
+    expect(set.text).toContain("waits on this ticket's close");
+    const [check, ...more] = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, c.parent.id));
+    expect(more).toEqual([]);
+    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([2, c.dev.id, "blocked"]);
+    expect(check!.body).toContain("after its merge (BOS-3016)");
+    const deps = await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, check!.id));
+    expect(deps.map((d) => [d.blockerTicketId, d.until])).toEqual([[c.parent.id, "done"]]);
+    // Held while the build is open: "until merged" would already be over and start the watch before go-live.
+    expect((await openBlockers(c.db, check!.id)).map((b) => b.kind)).toEqual(["ticket"]);
+    await c.db.update(tickets).set({ stateNote: "1 pass", liveAt: new Date(), mergedAt: new Date() }).where(eq(tickets.id, c.parent.id));
+    await watchEndSweeps(c.db, sweepDeps(c));
+    expect((await c.row(c.parent.id)).systemState).toBe("done");
+    expect(await openBlockers(c.db, check!.id)).toEqual([]);
+  });
+
+  it("a merged build's criterion already reported gets no check", async () => {
+    const c = await setup();
+    await c.db.update(tickets).set({ acceptanceCriteria: [BEFORE, WATCH], stateNote: "1 pass; 2 pass: three days, none cancelled" }).where(eq(tickets.id, c.parent.id));
+    expect(await openLongWatchChecks(c.db, c.work, c.parent.id, { byAgentId: null })).toEqual([]);
+  });
+
+  // The four stuck tickets, with their own words. Only BOS-2803's wording is one the split rule reads as a watch; the
+  // other three are left to BOS-2962's 7-day end (changing the wording rule is out of scope on BOS-3016).
+  const SHAPES = {
+    "BOS-2925": { criteria: ["Removes dangling images", "A removal failure is logged", "No hand step for the owner", { text: "On the live host, docker system df shows images and their reclaimable size falling after the first update, and not growing over the following 3 days.", after: "merge" as const }], note: "1 pass; 2 pass; 3 pass. 4 is checked after merge on the live host." },
+    "BOS-2884": { criteria: ["A host-deployer test case", { text: "On the live host, the first deployer change after this one goes in after Approve with no hand step, and Settings shows the deployer script matching the repo", after: "merge" as const }], note: "1 pass. Criterion 2 is checked after go-live on the live host." },
+    "BOS-2803": { criteria: ["The guide removes labelled containers first", { text: "On the next release, the install test's removal check passes on both architectures", after: "merge" as const }], note: "1 pass. Criterion 2 can only be read after the next release; watching for it." },
+    "BOS-2934": { criteria: ["Test: an old event watch gets an end", { text: 'Within 48 h of go-live, the "watching" count on the live board is lower than the 28 Nov 11:00 UTC count and is not rising day on day (read from the board, fact: board counts)', after: "merge" as const }], note: "1 pass. 2 not yet reported: needs 48 h live." },
+  };
+
+  it("the one-time pass splits a merged build Blocked only on a watch, logs it, closes it once live, and never runs twice", async () => {
+    const c = await setup();
+    const at = new Date("2026-11-28T10:00:00Z");
+    const seed = async (title: string, v: Partial<typeof tickets.$inferInsert>) => (await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title, systemState: "blocked", assigneeAgentId: c.dev.id, mergeCommit: "e".repeat(40), noCode: true, createdAt: at, ...v }).returning())[0]!;
+    const made: Record<string, string> = {};
+    for (const [name, s] of Object.entries(SHAPES)) made[name] = (await seed(`${name} shape`, { acceptanceCriteria: s.criteria, stateNote: s.note, ...(name === "BOS-2803" ? { liveAt: at, mergedAt: at } : {}) })).id;
+    const EVENT = { text: "After the next beta release, a real image install shows the note", after: "merge" as const };
+    // Left alone: another after-merge criterion unreported too (not "only" a watch), a failed one, an open card,
+    // a check that was cancelled, and a build created after the change (its paths split it already).
+    const other = await seed("Also a one-time reading", { acceptanceCriteria: [BEFORE, EVENT, { text: "The live page shows the note", after: "merge" }], stateNote: "1 pass" });
+    const failed = await seed("A failed check", { acceptanceCriteria: [BEFORE, EVENT, { text: "The live page shows the note", after: "merge" }], stateNote: "1 pass; 3 fail: no note" });
+    const cancelled = await seed("Check cancelled", { acceptanceCriteria: [BEFORE, EVENT], stateNote: "1 pass" });
+    await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Cancelled check", systemState: "done", outcome: "cancelled", checksTicketId: cancelled.id, checksCriterion: 2, acceptanceCriteria: [EVENT.text], createdAt: at });
+    const later = await seed("Created after the change", { acceptanceCriteria: [BEFORE, EVENT], stateNote: "1 pass", createdAt: new Date(SPLIT_LATER_FROM.getTime() + 3_600_000) });
+    const carded = await seed("Waiting on an owner card", { acceptanceCriteria: [BEFORE, EVENT], stateNote: "1 pass" });
+    await c.db.insert(decisions).values({ companyId: c.co.company.id, kind: "question", question: "Did the install show the note?", options: ["Yes", "No"], recommendedOption: "Yes", context: { type: "question", ticketId: carded.id } });
+    const lines: string[] = [];
+    const touched = await splitStuckWatches(c.db, c.work, { log: (l) => lines.push(l) });
+    expect(touched.map((x) => x.ticketId)).toEqual([made["BOS-2803"]]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(made["BOS-2803"]);
+    expect(lines[0]).toContain(touched[0]!.checks[0]!);
+    const [check] = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made["BOS-2803"]!));
+    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([2, c.dev.id, "blocked"]);
+    for (const id of [made["BOS-2925"], made["BOS-2884"], made["BOS-2934"], other.id, failed.id, later.id, carded.id]) expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, id!))).toEqual([]);
+    expect(await c.db.select().from(tickets).where(and(eq(tickets.checksTicketId, cancelled.id), eq(tickets.systemState, "blocked")))).toEqual([]);
+    // Once: a second pass touches nothing, even after the new check is cancelled.
+    await c.db.update(tickets).set({ systemState: "done", outcome: "cancelled" }).where(eq(tickets.id, check!.id));
+    expect(await splitStuckWatches(c.db, c.work, { log: (l) => lines.push(l) })).toEqual([]);
+    expect(lines).toHaveLength(1);
+    await c.db.update(tickets).set({ systemState: "blocked", outcome: null }).where(eq(tickets.id, check!.id));
+    // The build is live with only its check left, so the sweep closes it and the check is free to start.
+    await watchEndSweeps(c.db, sweepDeps(c));
+    expect((await c.row(made["BOS-2803"]!)).systemState).toBe("done");
+    expect(await openBlockers(c.db, check!.id)).toEqual([]);
   });
 });
