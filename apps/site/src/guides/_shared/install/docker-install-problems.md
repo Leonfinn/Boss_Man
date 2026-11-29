@@ -1,0 +1,1 @@
+- **`sudo: command not found` on Debian.** Your user has no `sudo`. Type `su -` and the root password, then run the "Install Docker" lines without `sudo` in front.

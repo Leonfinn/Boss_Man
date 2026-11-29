@@ -44,11 +44,18 @@ describe("installTestText", () => {
 });
 
 describe("the built install guide", () => {
-  const guide = (file?: string) => {
-    const out = path.join(tmp, `dist-${file ? "with" : "without"}`);
+  // BOS-3067: the measured line shows on the chooser and on the Linux page, the one a person has installed on.
+  const guide = (file?: string, page = "install-boss-man") => {
+    const out = path.join(tmp, `dist-${file ? "with" : "without"}-${page}`);
     build({ outDir: out, siteUrl: "", portalUrl: "", installResultFile: file });
-    return readFileSync(path.join(out, "guides/install-boss-man.html"), "utf8");
+    return readFileSync(path.join(out, `guides/${page}.html`), "utf8");
   };
+
+  it("shows the same measured line on the Linux page", () => {
+    const html = guide(result("l.json", { version: "0.1.0-beta.1", date: "2026-11-23", result: "pass", minutes: 7 }), "install-on-linux");
+    expect(html).toContain("Last tested on 23 November 2026 with 0.1.0-beta.1, took 7 minutes.");
+    expect(html).not.toContain("{{install");
+  });
 
   it("shows the measured time and no guess", () => {
     const html = guide(result("g.json", { version: "0.1.0-beta.1", date: "2026-11-23", result: "pass", minutes: 7 }));

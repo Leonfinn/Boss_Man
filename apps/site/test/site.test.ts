@@ -52,6 +52,23 @@ describe("build", () => {
     expect(html).toContain('<div class="check">');
   });
 
+  it("builds the chooser and one page per host, with their shared steps in, and no page for the shared blocks (BOS-3067)", () => {
+    const files = htmlFiles();
+    for (const p of ["truenas", "proxmox", "linux"]) {
+      expect(files).toContain(`guides/install-on-${p}.html`);
+      const html = read(`guides/install-on-${p}.html`);
+      expect(html).not.toContain("{{>");
+      expect(html).toContain("docker-compose.images.yml"); // the "Get the files" block was put in
+      expect(html).toMatch(/<a class="btn small" href="\/guides\/install-boss-man" aria-current="page">Install<\/a>/);
+    }
+    expect(files.filter((f) => f.includes("_shared"))).toEqual([]);
+    const chooser = read("guides/install-boss-man.html");
+    expect(chooser).toContain("Which machine are you installing on?");
+    expect(chooser).toContain('id="build-from-source"');
+    expect(chooser).not.toContain("run --rm setup"); // the image steps live on the host pages now
+    expect(read("guides/index.html")).toContain('href="/guides/install-on-truenas"');
+  });
+
   it("builds 'How the work goes' as three time cards in order busy, done, setup, then the away strip", () => {
     const html = read("index.html");
     const section = html.slice(html.indexOf("Give it five minutes or an afternoon"), html.indexOf("Reviews, permissions, models"));
