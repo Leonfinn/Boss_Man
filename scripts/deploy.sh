@@ -154,7 +154,8 @@ rebuild_and_start() {
   if ((DRY)) || docker compose config --services | grep -qx launcher; then svcs+=(launcher); fi
   require_readable
   step "Building (${svcs[*]})"
-  run docker compose build "${svcs[@]}"
+  # The image carries the commit it was built from, so Boss Man judges "what runs" from the server and not from this checkout (BOS-3037).
+  BOSSMAN_COMMIT="$(git rev-parse HEAD)" run docker compose build "${svcs[@]}"
   if ((DRY)); then say "[dry run] bash scripts/prune-build-cache.sh"; else bash scripts/prune-build-cache.sh || true; fi # BOS-2924
   step "Restarting"
   run docker compose up -d --no-deps "${svcs[@]}"
@@ -172,7 +173,7 @@ print_rollback_help() {
   say "Last 20 lines of the server log:"; docker compose logs --no-color --tail 20 server 2>&1 | cut -c1-300 || true
   say "Look at the logs first:   docker compose logs --tail 100 server"
   say "To go back to the old code (does not touch the database):   scripts/deploy.sh --rollback"
-  say "  or by hand:   git checkout $FROM && docker compose build server && docker compose up -d --no-deps server"
+  say "  or by hand:   git checkout $FROM && BOSSMAN_COMMIT=\$(git rev-parse HEAD) docker compose build server && docker compose up -d --no-deps server"
   say "Only if the data itself is damaged, restore the backup (this loses everything written since)."
   say "These are Guide 10's safer steps: test the backup, keep a copy of the current data, stop at the first error:"
   say "  1. Test the backup first. The last line must start with OK:; if not, choose another file (see Guide 10)."

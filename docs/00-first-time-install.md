@@ -220,10 +220,10 @@ Go to the repo folder. Every `docker compose` command must run from here.
 cd $B/src
 ```
 
-Build the server (it includes the web page) and the launcher:
+Build the server (it includes the web page) and the launcher. `BOSSMAN_COMMIT` stamps the server image with the commit it is built from, so Boss Man knows what it runs; without it the image says `dev` and later update cards judge from the checkout instead:
 
 ```sh
-docker compose build server launcher
+BOSSMAN_COMMIT=$(git rev-parse HEAD) docker compose build server launcher
 ```
 
 Build the runner image and the network guard that runs beside each runner. The script builds them, runs a safety check (the "canary") with networking off and no credentials, and only then marks the runner image ready. It then starts everything.

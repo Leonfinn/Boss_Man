@@ -191,6 +191,10 @@ services:
     build:
       context: .
       dockerfile: apps/server/Dockerfile
+      args:
+        # The commit this image is built from, so the server knows what it runs (BOS-3037). Build with
+        # BOSSMAN_COMMIT=$(git rev-parse HEAD) docker compose build server; scripts/deploy.sh does it. Unset = "dev".
+        BOSSMAN_COMMIT: ${BOSSMAN_COMMIT:-dev}
     restart: unless-stopped
     # Same reason as deploy/truenas-bluegreen.yml: Docker's default 10 s cuts the shutdown drain short with SIGKILL (BOS-794).
     stop_grace_period: 60s
