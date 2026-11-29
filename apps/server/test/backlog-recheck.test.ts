@@ -3,7 +3,7 @@
 // the idle agents' own parked tickets instead of saying there is nothing to do.
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
@@ -144,6 +144,28 @@ describe("a due date is kept when nobody can be woken (BOS-3041)", () => {
     expect(kept!.blockedUntil?.toISOString()).toBe(until.toISOString());
     expect(kept!.blockedUntilReason).toBe("watch data");
     await c.db.update(agents).set({ paused: false }).where(eq(agents.id, c.ceo.id));
+    await c.sweeps.run();
+    expect(await c.wakesOf("backlog re-check")).toHaveLength(1);
+  });
+});
+
+describe("a failed wake puts the date back (BOS-3041)", () => {
+  it("restores the date and reason when the wake throws, and the next pass wakes the assignee once", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Soak the new build", c.worker.id);
+    const until = new Date(Date.now() - 60_000);
+    await c.db.update(tickets).set({ systemState: "backlog", stateNote: GATE, blockedUntil: until, blockedUntilReason: "watch data" }).where(eq(tickets.id, t.id));
+    // A trigger makes the wake's own insert fail, so the wake call throws after the claim.
+    await c.db.execute(sql`CREATE FUNCTION kit_fail_wake() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'wake store down'; END $$ LANGUAGE plpgsql`);
+    await c.db.execute(sql`CREATE TRIGGER kit_fail_wake_t BEFORE INSERT ON wakes FOR EACH ROW WHEN (NEW.reason = 'backlog re-check') EXECUTE FUNCTION kit_fail_wake()`);
+    await c.sweeps.run();
+    expect(await c.wakesOf("backlog re-check")).toHaveLength(0);
+    const [kept] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
+    expect(kept).toMatchObject({ systemState: "backlog", blockedUntilReason: "watch data" });
+    expect(kept!.blockedUntil?.toISOString()).toBe(until.toISOString());
+    await c.db.execute(sql`DROP TRIGGER kit_fail_wake_t ON wakes`);
+    await c.sweeps.run();
+    expect(await c.wakesOf("backlog re-check")).toHaveLength(1);
     await c.sweeps.run();
     expect(await c.wakesOf("backlog re-check")).toHaveLength(1);
   });
