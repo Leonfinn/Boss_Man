@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company, Decision } from "../src/api";
-import { Decisions } from "../src/pages/Decisions";
+import { Decisions, kindKeyOf } from "../src/pages/Decisions";
 import { when } from "../src/pages/Runs";
 import { clearAllDrafts } from "../src/drafts";
 
@@ -119,6 +119,11 @@ describe("decision queue", () => {
     await waitFor(() => expect(screen.getByText("Answered: Raise to $80.")).toBeTruthy());
     expect(fetch).toHaveBeenCalledWith("/api/decisions/d1/answer", expect.objectContaining({ method: "POST", body: JSON.stringify({ answer: "Raise to $80" }) }));
     expect(onAnswered).toHaveBeenCalled();
+  });
+
+  it("the to-do an approved update leaves is tagged Waiting for you, not Question (BOS-3074)", () => {
+    expect(kindKeyOf({ kind: "question", options: ["Done, it's applied"], context: { type: "owner_todo", target: "server" } })).toBe("owner_todo");
+    expect(kindKeyOf({ kind: "question", options: ["Done, it's applied"], context: { type: "owner_todo" } })).toBe("question");
   });
 
   it("a deploy card says what it touches, the file count and what else is needed (BOS-218)", () => {

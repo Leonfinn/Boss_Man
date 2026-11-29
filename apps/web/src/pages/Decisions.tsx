@@ -411,7 +411,9 @@ function settledWord(answer: string) {
 
 /** The key a card's kind label is found under (BOS-2434: the summary counts and narrows by it). */
 export function kindKeyOf(d: Pick<Decision, "kind" | "options"> & { context?: unknown }): string {
-  const ctx = d.context as { type?: string } | undefined;
+  const ctx = d.context as { type?: string; target?: string } | undefined;
+  // BOS-3074: the to-do an approved by-hand update leaves is "Waiting for you", not a second "Question".
+  if (ctx?.type === "owner_todo" && ctx.target) return "owner_todo";
   return ctx?.type === "deploy" || ctx?.type === "self_deploy" || ctx?.type === "rule_proposal" ? ctx.type : d.options.includes("Approve plan") ? "plan" : ctx?.type === "risk_review" ? "signoff" : ctx?.type === "review_stall" ? "review_stall" : d.kind;
 }
 

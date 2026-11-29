@@ -769,6 +769,19 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       expect(commands([x.rollback!])).toEqual(["(umask 022 && cd /srv/bm/src && scripts/deploy.sh --rollback)"]);
     });
 
+    // BOS-3074: both layouts get the same plain headline and numbered steps that are all things to do.
+    it.each([["single-server", { ...LAYOUT, bluegreen: false }], ["blue/green", LAYOUT]])("a %s install's hand card asks a plain question and numbers only steps (BOS-3074)", async (_name, layout) => {
+      const c = (ctx = await setup());
+      await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml"], ...layout });
+      await c.selfDeploy.sync();
+      const [d] = await c.open();
+      expect(d!.question.split("\n\n")[0]).toBe(`Apply update ${B.slice(0, 8)} on the machine that runs Boss Man?`);
+      expect(d!.question).not.toMatch(/Main has moved|applied by hand/);
+      const steps = (d!.context as { handSteps: string[] }).handSteps;
+      expect(steps.join("\n")).not.toMatch(/This install runs|steps below|no copy needed/);
+      expect(steps.join("\n")).toContain(`stop and answer "A step failed"`);
+    });
+
     it("picks rebuild-live.sh on blue/green and names no colour in a command (BOS-2619)", async () => {
       const c = (ctx = await setup());
       const x = await stepsOf(c, LAYOUT);
