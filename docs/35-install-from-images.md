@@ -336,7 +336,7 @@ Install [Docker Desktop](https://docs.docker.com/desktop/) in place of "Install 
 
 ## Start again from nothing
 
-This deletes everything this install made, including your company data, your keys and the database. Back up first if you want to keep anything. Every step finds this install's own containers and volumes by its install label (`com.bossman.install=<project>`, which they carry since BOS-2803), so another install on the same host is left alone.
+This deletes everything this install made, including your company data, your keys and the database. Back up first if you want to keep anything. Every step finds this install's own containers and volumes by its install label (`com.bossman.install=<project>`, which they carry since BOS-2803), so another install on the same host is left alone. Runner and guard names follow the project too (BOS-2904): the project `boss-man` keeps `boss-man-runner-<company>`, and any other project, for example `acme`, makes `boss-man-acme-runner-<company>` and `boss-man-acme-netguard-<company>`. A launcher lists, stops and replaces only containers carrying its own install label.
 
 The order matters. The updater made the server and the launcher, and the launcher made the runners and guards, so Compose does not know them. They hold your volumes, and Docker will not delete a volume a container still uses. Containers go first, then the volumes. The examples use `boss-man`, the project name unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; use your own name in its place. Run each command from the folder with `images.env`. A command that finds nothing to remove prints nothing, and that is fine.
 

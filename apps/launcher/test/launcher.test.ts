@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
-import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -391,6 +391,32 @@ describe("the runner launcher (R55)", () => {
       for (const bad of [{ agents: 3 }, { slots: 1, agents: "3" }, { slots: 1, agents: -1 }, { slots: 1, agents: 2.5 }, { slots: 1, agents: 1, extra: 1 }]) expect((await s.call("PUT", "/checks", bad)).status, JSON.stringify(bad)).toBe(400);
       expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ requested: 1, agents: 3, why: expect.stringMatching(/^8 GB: 3 agents at once and 1 check/) });
     });
+  });
+
+  it("BOS-2904: two installs on one host with a same-named company get their own names and never list or touch each other's runner", async () => {
+    const fake = fakeDocker();
+    const mk = (project: string) => {
+      const installLabel = `com.bossman.install=${project}`;
+      return { ...config(), installLabel, stack: stackFromInstall(installLabel) };
+    };
+    const a = launcher(mk("boss-man"), fake.docker);
+    const b = launcher(mk("other_two"), fake.docker);
+    await a.put("app-co", TOKEN);
+    await b.put("app-co", TOKEN);
+    expect([...fake.containers.keys()].sort()).toEqual(["boss-man-netguard-app-co", "boss-man-other-two-netguard-app-co", "boss-man-other-two-runner-app-co", "boss-man-runner-app-co"]);
+    expect(fake.containers.get("boss-man-other-two-runner-app-co")?.labels["com.bossman.install"]).toBe("other_two");
+    expect((await a.list()).map((r) => r.slug)).toEqual(["app-co"]);
+    expect((await b.list()).map((r) => r.slug)).toEqual(["app-co"]);
+    await b.remove("app-co");
+    expect([...fake.containers.keys()].sort()).toEqual(["boss-man-netguard-app-co", "boss-man-runner-app-co"]);
+    expect((await a.list()).map((r) => r.slug)).toEqual(["app-co"]);
+    // A same-named container stamped by another install is refused, not stopped or replaced.
+    const c = launcher({ ...mk("boss-man"), installLabel: "com.bossman.install=intruder" }, fake.docker);
+    await expect(c.put("app-co", TOKEN)).rejects.toThrow(/didn't make/);
+    expect(await c.list()).toEqual([]);
+    expect(stackFromInstall(undefined)).toBeUndefined();
+    expect(stackFromInstall("com.bossman.install=boss-man")).toBeUndefined();
+    expect(stackFromInstall("com.bossman.install=Other_Two")).toBe("other-two");
   });
 
   it("BOS-69: a named stack uses its own names, images and labels, and never lists or touches the other stack's runners", async () => {

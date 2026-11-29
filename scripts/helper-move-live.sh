@@ -30,8 +30,10 @@ REG="$(val BOSSMAN_REGISTRY)"
 LAUNCHER="$REG/boss-man-launcher@$(val BOSSMAN_LAUNCHER_DIGEST)"
 NETGUARD="$REG/boss-man-netguard@$(val BOSSMAN_NETGUARD_DIGEST)"
 RUNNER_DIGEST="$(val BOSSMAN_RUNNER_DIGEST)"
-RUNNER=boss-man-runner-smoke
-GUARD=boss-man-netguard-smoke
+# BOS-2904: a runner and its guard carry the project in their names (the project boss-man keeps the plain names).
+SCOPE="boss-man-${P}"; [ "$P" = boss-man ] && SCOPE=boss-man
+RUNNER="${SCOPE}-runner-smoke"
+GUARD="${SCOPE}-netguard-smoke"
 T="$(mktemp -d)"
 TAGS=""
 noticed=0

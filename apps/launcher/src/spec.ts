@@ -179,7 +179,24 @@ export function parseInstallLabel(v: string | undefined): string | undefined {
   if (!/^[a-z0-9][a-z0-9.-]{0,100}=[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(s)) throw new Error(`BOSSMAN_INSTALL_LABEL should be key=value, like com.bossman.install=boss-man, not ${v}`);
   return s;
 }
-export const companyDir = (cfg: LauncherConfig, slug: string) => path.join(cfg.dataRoot, "companies", slug);
+/**
+ * BOS-2904: the name part for an image install. The default project (boss-man) keeps today's names, so its running runners are not
+ * renamed; any other project puts its name in every runner and guard name (boss-man-<project>-runner-<company>), so two installs on one
+ * Docker host never share a name. An explicit BOSSMAN_STACK wins. Letters, digits and hyphens only (a compose project may also hold "_").
+ */
+export function stackFromInstall(installLabel: string | undefined): string | undefined {
+  const project = (installLabel ?? "").split("=").slice(1).join("=").toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+|-+$/g, "");
+  if (!project || project === "boss-man") return undefined;
+  return project.slice(0, 40);
+}
+/** True when a container carries an install label naming a different install than this launcher's. */
+export function otherInstall(labels: Record<string, string> | null | undefined, cfg: { installLabel?: string }): boolean {
+  const [k, ...rest] = (cfg.installLabel ?? "").split("=");
+  if (!k || !rest.length) return false;
+  const v = labels?.[k];
+  return v !== undefined && v !== rest.join("=");
+}
+export const companyDir =(cfg: LauncherConfig, slug: string) => path.join(cfg.dataRoot, "companies", slug);
 /** The same folder as the Docker host sees it: what goes into a runner's Binds (BOS-974). */
 const hostCompanyDir = (cfg: LauncherConfig, slug: string) => path.join(cfg.hostDataRoot ?? cfg.dataRoot, "companies", slug);
 // BOS-1227: the `release-current` file (release-current.ts) wins over the environment image when it holds a safe digest of the same repository.
