@@ -232,9 +232,9 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
   async function retireLegacy(slug: string) {
     if (!legacyActive(cfg)) return;
     const g = await docker.inspect(netguardName(slug));
-    if (g && legacyOwn(g.Config.Labels, "netguard", slug, cfg)) await removeSettled(docker, g.Id);
+    if (g && legacyOwn(g.Config.Labels, "netguard", slug, cfg, g.Mounts)) await removeSettled(docker, g.Id);
     const r = await docker.inspect(containerName(slug));
-    if (r && legacyOwn(r.Config.Labels, "runner", slug, cfg)) await removeSettled(docker, r.Id);
+    if (r && legacyOwn(r.Config.Labels, "runner", slug, cfg, r.Mounts)) await removeSettled(docker, r.Id);
   }
 
   async function create(slug: string, image?: string) {

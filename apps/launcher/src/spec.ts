@@ -201,12 +201,25 @@ export function stackFromInstall(installLabel: string | undefined): string | und
 export const legacyActive = (cfg: { stack?: string; installLabel?: string }): boolean => !!cfg.stack && stackFromInstall(cfg.installLabel) === cfg.stack;
 /**
  * BOS-2904: a container under the old name is ours to replace only if it is a Boss Man runner (or guard) of this company, has no
- * stack label, and carries this very install's label. One without an install label is never touched: it could be another install's.
+ * stack label, and carries this very install's label. One with another install's label is never touched. One with no label (made
+ * before BOS-2803) is ours only when it mounts this install's own company folder (BOS-3015).
  */
-export function legacyOwn(labels: Record<string, string> | null | undefined, kind: "runner" | "netguard", slug: string, cfg: { installLabel?: string }): boolean {
+export function legacyOwn(
+  labels: Record<string, string> | null | undefined,
+  kind: "runner" | "netguard",
+  slug: string,
+  cfg: { installLabel?: string; dataRoot?: string; hostDataRoot?: string },
+  mounts?: { Source?: string }[] | null,
+): boolean {
   const [k, ...rest] = (cfg.installLabel ?? "").split("=");
   if (!k || !rest.length || !labels) return false;
-  return labels[kind === "runner" ? LABEL : NETGUARD_LABEL] === "1" && labels[COMPANY_LABEL] === slug && labels[STACK_LABEL] === undefined && labels[k] === rest.join("=");
+  if (labels[kind === "runner" ? LABEL : NETGUARD_LABEL] !== "1" || labels[COMPANY_LABEL] !== slug || labels[STACK_LABEL] !== undefined) return false;
+  if (labels[k] !== undefined) return labels[k] === rest.join("=");
+  // BOS-3015: made before install labels existed (BOS-2803), so no label either way. It is ours only if it mounts this install's own
+  // company folder on the host: two installs have different data folders, so a runner of another install never mounts this one's.
+  if (!cfg.dataRoot) return false;
+  const dir = hostCompanyDir({ dataRoot: cfg.dataRoot, hostDataRoot: cfg.hostDataRoot } as LauncherConfig, slug);
+  return (mounts ?? []).some((m) => m.Source === dir || m.Source?.startsWith(dir + path.sep));
 }
 /** True when a container carries an install label naming a different install than this launcher's. */
 export function otherInstall(labels: Record<string, string> | null | undefined, cfg: { installLabel?: string }): boolean {
