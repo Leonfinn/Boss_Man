@@ -1383,6 +1383,16 @@ auto "$rbase" "a deploy.sh that was fixed before the card's range ends"
 # the deployer script is not parse-checked here: install-deployer.sh does that and keeps the old copy
 pushc scripts/host-deployer.sh '#!/bin/bash' 'if true; then' >/dev/null
 auto "$rbase" "a deployer script (it has its own way back)"
+# BOS-3022: a single-server deploy that fails after its range changed a root-run script other than the deployer's names
+# that script and the one command that puts the checkout back on the version that was running.
+rm -f "$D/state/last-server"
+before_fail="$(git -C "$T/src" rev-parse HEAD)"
+c9="$(pushc scripts/update-runner.sh '#!/bin/bash' 'echo run-time failure')"
+req server "$c9"; STUB_RC=1 STUB_RESULT=failed host
+[[ $(status result) == failed ]] || fail "BOS-3022: $(cat "$D/outbox/status.json")"
+has "$D/outbox/status.json" "This version changed daily-backup.sh, deploy.sh, update-runner.sh, which run from the checkout"
+hasnt "$D/outbox/status.json" "host-deployer.sh, which"
+has "$D/outbox/status.json" "no automatic way back. If one of them is the cause, go back by hand: cd $T/src && git reset --hard $before_fail"
 unset BOSSMAN_RUN_WRAPPER
 }
 
