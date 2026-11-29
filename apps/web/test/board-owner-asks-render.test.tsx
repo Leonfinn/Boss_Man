@@ -88,10 +88,10 @@ const stripOf = (w: typeof waiting, open: number) =>
   `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
     <OwnerAsksStrip waiting={w} decisionsOpen={open} refOf={fern} />,
   )}</main></body></html>`;
-const one = [{ id: "x", number: 5, title: "Move the site to the new host", ownerQuestionId: null }];
-const several = [
-  { id: "x", number: 5, title: "Move the site to the new host", ownerQuestionId: null },
-  { id: "y", number: 9, title: "Pick a mail provider", ownerQuestionId: null },
+const one: typeof waiting = [{ id: "x", number: 5, title: "Move the site to the new host", ownerQuestionId: null as unknown as string }];
+const several: typeof waiting = [
+  { id: "x", number: 5, title: "Move the site to the new host", ownerQuestionId: null as unknown as string },
+  { id: "y", number: 9, title: "Pick a mail provider", ownerQuestionId: null as unknown as string },
 ];
 const CASES = [
   { name: "one task", w: one, open: 0, text: "1 1 task is waiting on you. Oldest: FERN-5, Move the site to the new host." },
