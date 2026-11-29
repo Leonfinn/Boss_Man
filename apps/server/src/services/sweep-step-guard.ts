@@ -4,6 +4,13 @@
 // the step name and the redacted error, the step's name in the pass result's `failedSteps`, and, after
 // FAIL_PASSES passes in a row, one owner alert per step that closes itself after the step's next success.
 // The count of failing passes lives in one `settings` row, so a restart does not reset it.
+// BOS-3051: a step also gives up after STEP_TIMEOUT_MS. A promise that never settles used to hold the pass at
+// that step forever, so none of the steps after it ran (on 27 Nov that silenced the milestone-risk wake) and,
+// because `finish` was never reached, no failure was counted and no card was raised. A timeout is handled
+// exactly like a throw: logged, counted, answered with the fallback, and the pass carries on. A step's own work
+// is not cancelled (a running promise can't be safely), so a late finish still runs: that is harmless, because
+// `step` has already answered with the fallback and nothing later in the pass waits on the step's promise, and
+// each step is idempotent within a pass (it re-reads and re-settles what it works on).
 import { eq } from "drizzle-orm";
 import { redact } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -11,6 +18,8 @@ import { settings } from "../db/schema.js";
 import type { AlertInput } from "./alert-ladder.js";
 
 export const FAIL_PASSES = 3;
+/** How long one step may run before it is given up on (BOS-3051). Well under the sweep's one-minute interval. */
+export const STEP_TIMEOUT_MS = 20_000;
 const KEY = "sweep-step-failures";
 
 export const sweepStepKey = (step: string) => `sweep-step:${step}`;
@@ -24,8 +33,7 @@ async function readCounts(db: Db): Promise<Record<string, number>> {
 /** For the card's closer: null while the step is still failing, otherwise why the card can close. */
 export async function sweepStepOkReason(db: Db, step: string): Promise<string | null> {
   const counts = await readCounts(db);
-  return (counts[step] ?? 0) === 0 ? `the "${step}" step ran without an error in the last pass` : null;
-}
+  return (counts[step] ?? 0) === 0 ? `the "${step}" step ran without an error in the last pass` : null;}
 
 export type StepGuardOpts = {
   log?: (message: string) => void;
@@ -39,13 +47,31 @@ export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
   const before = await readCounts(db).catch(() => ({}) as Record<string, number>);
   const failed = new Set<string>(); // lost on restart, harmless because it lives for one pass and the counts are in settings
   const seen = new Set<string>(); // lost on restart, harmless because it lives for one pass and the counts are in settings
+  const timedOutSteps = new Set<string>(); // lost on restart, harmless: it only picks the card's wording for this pass
   return {
     failed: () => [...failed],
-    /** Runs the step. A throw is logged, recorded and answered with `fallback`; a step that is skipped is neither a success nor a failure. */
-    async step<T>(name: string, fn: () => Promise<T>, fallback: T): Promise<T> {
+    /**
+     * Runs the step. A throw or a run longer than its time limit is logged, recorded and answered with
+     * `fallback`; a step that is skipped is neither a success nor a failure. `timeoutMs` lets a step that
+     * really needs longer say so; it defaults to STEP_TIMEOUT_MS.
+     */
+    async step<T>(name: string, fn: () => Promise<T>, fallback: T, timeoutMs: number = STEP_TIMEOUT_MS): Promise<T> {
       seen.add(name);
+      const limit = Math.max(1, timeoutMs);
+      const TIMEOUT = Symbol("timeout");
+      let timer: NodeJS.Timeout | undefined;
+      const timeLimit = new Promise<typeof TIMEOUT>((resolve) => {
+        timer = setTimeout(() => resolve(TIMEOUT), limit);
+      });
       try {
-        return await fn();
+        const out = await Promise.race([Promise.resolve().then(fn), timeLimit]);
+        if (out === TIMEOUT) {
+          failed.add(name);
+          timedOutSteps.add(name);
+          opts.log?.(`sweep step "${name}" timed out after ${Math.round(limit / 1000)} s`);
+          return fallback;
+        }
+        return out;
       } catch (err) {
         failed.add(name);
         try {
@@ -54,6 +80,8 @@ export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
           // a broken logger must not take the pass down
         }
         return fallback;
+      } finally {
+        clearTimeout(timer);
       }
     },
     /** Saves the counts, raises the alert for a step at its third failing pass, and lets the closer see the ones that recovered. */
@@ -73,11 +101,13 @@ export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
       const companyId = await opts.homeCompany().catch(() => null);
       if (!companyId) return;
       for (const name of raise) {
+        // BOS-3051: say "timed out" when that was this pass's reason; otherwise "failed".
+        const how = timedOutSteps.has(name) ? "timed out" : "failed";
         await opts
           .alert({
             companyId,
             kind: "sweep_step_failing",
-            question: `A background safety step of Boss Man, "${name}", has failed in ${FAIL_PASSES} sweeps in a row (about ${FAIL_PASSES} minutes). Nothing it guards is being checked while it fails. The server's error log has the reason (search for: sweep step "${name}" failed). This closes by itself after the step's next success.`,
+            question: `A background safety step of Boss Man, "${name}", has ${how} in ${FAIL_PASSES} sweeps in a row (about ${FAIL_PASSES} minutes). Nothing it guards is being checked while it fails. The server's error log has the reason (search for: sweep step "${name}" ${how}). This closes by itself after the step's next success.`,
             from: "owner",
             why: "a broken safety step needs a fix or a server restart, which only the owner can do",
             dedupeKey: sweepStepKey(name),

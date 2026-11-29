@@ -8,6 +8,7 @@ import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, 
 import type { Db } from "./db/client.js";
 import { agents, companies, decisions as decisionsTable, engagements as engagementsTable, features, projects, reviewRequests, runs as runsTable, ticketDependencies, ticketImages, tickets, workflowColumns } from "./db/schema.js";
 import { record } from "./services/activity.js";
+import { DAILY_WATCH_NOTE } from "./services/check-wording.js";
 import { DUPLICATE_HELP, duplicateRefusal, similarTickets } from "./services/duplicate-titles.js";
 import { ticketMeaningSearch } from "./services/ticket-meaning.js";
 import { FIXES_LIVE_MAX, fixesLiveProblem } from "./services/decisions.js";
@@ -1058,7 +1059,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (watching_for?.trim()) {
         if (watch_trigger) watchNote += `\n\nWatch trigger: ${watch_trigger}. Boss Man wakes you on this ticket when it happens.`;
         else {
-          const booked = await work.setMonitor(ticketId, { at: new Date(Date.now() + 24 * 60 * 60 * 1000), note: `Daily re-read of your watch: ${watching_for.trim()}`, maxChecks: WATCH_DAILY_CHECKS, by: { agentId: scope.agentId!, companyId: scope.companyId } }).then(() => true).catch(() => false);
+          const booked = await work.setMonitor(ticketId, { at: new Date(Date.now() + 24 * 60 * 60 * 1000), note: `${DAILY_WATCH_NOTE}${watching_for.trim()}`, maxChecks: WATCH_DAILY_CHECKS, by: { agentId: scope.agentId!, companyId: scope.companyId } }).then(() => true).catch(() => false);
           watchNote += booked
             ? `\n\nYou named no watch_trigger, so Boss Man booked a re-read of this watch once a day (up to ${WATCH_DAILY_CHECKS} times) and will wake you on it. Pass watch_trigger (${WATCH_TRIGGERS.join(" or ")}) to be woken by an event instead.`
             : `\n\nYou named no watch_trigger and Boss Man could not book the daily re-read. Call schedule_check yourself, or pass watch_trigger (${WATCH_TRIGGERS.join(" or ")}).`;

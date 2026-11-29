@@ -2375,6 +2375,13 @@ main() {
   else
     case $result in partial | rolled_back) ;; *) result=failed ;; esac
     msg="${msg:-The $TARGET action stopped with an error (exit $rc).} See $LOG on the host."
+    # BOS-3022: a root-run script other than this one runs from the checkout and has no automatic way back (docs/09). When the
+    # failed range changed one, name it and the one command that puts the checkout back on the version that was running.
+    if [[ $TARGET != runner && $head =~ ^[0-9a-f]{7,64}$ ]]; then
+      local rs
+      rs="$(g diff --name-only "$head" "$COMMIT" 2>/dev/null | grep -E "$ROOT_RE" | grep -vx 'scripts/host-deployer.sh' | sed 's|^scripts/||' | paste -sd, - | sed 's/,/, /g')" || rs=""
+      [[ -z $rs ]] || msg+=" This version changed ${rs}, which run from the checkout and have no automatic way back. If one of them is the cause, go back by hand: cd $REPO && git reset --hard $head"
+    fi
   fi
   finish "$result" "$msg" "$(deploy_status_field backup)"
 }

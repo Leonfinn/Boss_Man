@@ -8,7 +8,24 @@ import { rootRunWords } from "../src/services/self-deploy.js";
 
 const PUT_BACK =
   " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed.";
-const HAND_BACK = "go back by hand on the host with git reset --hard <the first version on this card>, in the install folder.";
+const HAND_BACK = "go back by hand: Boss Man can't tell the install folder or the running version here, so no command is shown. Ask us on this ticket.";
+const FROM = "0123456789abcdef0123456789abcdef01234567";
+
+describe("rootRunWords: the hand-back command (BOS-3022)", () => {
+  it("names the running commit and the install folder, with no placeholder", () => {
+    const words = rootRunWords(["scripts/deploy.sh"], { from: FROM, src: "/srv/bm/src" });
+    expect(words).toContain(`go back by hand on the machine that runs Boss Man, as root: (cd /srv/bm/src && git reset --hard ${FROM}) (01234567 is the version running now, before this update).`);
+    expect(words).not.toMatch(/<|first version on this card/);
+  });
+
+  it("gives no command, and says so, when the folder or version is unknown", () => {
+    expect(rootRunWords(["scripts/deploy.sh"])).toContain(HAND_BACK);
+  });
+
+  it("gives no hand-back for the deployer script alone", () => {
+    expect(rootRunWords(["scripts/host-deployer.sh"], { from: FROM, src: "/srv/bm/src" })).not.toContain("git reset");
+  });
+});
 const ONE_OTHER = ` The other script is checked to parse before it goes in, but has no automatic way back (BOS-2974): if it breaks and later updates stop, ${HAND_BACK}`;
 const MANY_OTHERS = ` The other scripts are checked to parse before they go in, but have no automatic way back (BOS-2974): if one breaks and later updates stop, ${HAND_BACK}`;
 const rest = (list: string) =>

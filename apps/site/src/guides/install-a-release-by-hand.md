@@ -48,7 +48,7 @@ Open the [releases page](@repo/releases), find the new version (for example `v0.
 - `docker-compose.images.yml`
 - `images.env`
 
-Do not edit the digests in the new `images.env`. To check the files' signatures first, follow [Get the files](/guides/install-boss-man#1-get-the-files) in the install guide.
+Do not edit the digests in the new `images.env`. To check the files' signatures first, follow the signature check in section "1. Get the files" of [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), which is the same on every machine.
 
 **Then copy your own settings across.** If you added lines to your old `images.env`, such as `BOSSMAN_BIND` or `BOSSMAN_INSECURE_COOKIES`, add them to the new one. To see the differences:
 

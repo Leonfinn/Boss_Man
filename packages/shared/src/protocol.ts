@@ -120,6 +120,18 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     totalBytes: z.number().nonnegative().optional(),
     /** True when the runner is holding new runs and checks for lack of space. */
     holding: z.boolean().optional(),
+    /**
+     * Old worktree-style copies (BOS-3062): the ones this pass turned into clones, and the ones it could not (with why;
+     * nothing is deleted). Absent from an older runner.
+     */
+    worktreeCopies: z
+      .object({
+        converted: z.array(z.string()),
+        stuck: z.array(z.object({ ticketId: z.string(), kind: z.enum(["ticket", "review"]), reason: z.string() })),
+      })
+      .optional(),
+    /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
+    releaseFailures: z.array(z.object({ ticketId: z.string(), reason: z.string() })).optional(),
     /** Ticket folders git no longer knew about (or scratch folders past their keep), removed in this pass. */
     removed: z.array(z.string()),
   }),

@@ -8,6 +8,9 @@ import { checkQueue, type CheckJob } from "./check-queue.js";
 /** Boss Man's own carry-on wake (scheduler.ts). Kept here so the fallback rule can read it without importing the scheduler. */
 export const CARRY_ON_NOTE = "Carry on where your last run stopped: the ticket is still in progress and you set no check";
 
+/** BOS-3049: the start of the note on a watch's daily re-read; the scheduler re-books the next day when one fires. */
+export const DAILY_WATCH_NOTE = "Daily re-read of your watch: ";
+
 /** HH:MM of a time on this system's clock (UTC), as the rest of Boss Man's notes write it. */
 export const hhmm = (d: Date) => d.toISOString().slice(11, 16);
 
