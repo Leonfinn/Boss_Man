@@ -144,10 +144,14 @@ describe("review refusal for the quick check", () => {
   it("queued, running and failed refuse with the head and state; passed allows", async () => {
     const s = await setup();
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
-    for (const state of ["queued", "running", "failed"]) {
+    // Blocked, so the requester's own move isn't held as "Being checked" and the refusal wording shows.
+    await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
+    for (const state of ["queued", "running"]) {
       await s.db.update(checkJobs).set({ state }).where(eq(checkJobs.ticketId, s.ticket));
-      expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBe(`the quick check on headcomm hasn't passed yet (${state}). It wakes you when it finishes; move to review then.`);
+      expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBe(`the quick check on headcomm hasn't passed yet (${state}). It wakes you when it finishes; move to review then.`);
     }
+    await s.db.update(checkJobs).set({ state: "failed" }).where(eq(checkJobs.ticketId, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBe("the quick check on headcomm hasn't passed yet (failed). Fix what it reports, commit, then move to review again (that queues a new check).");
     await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.ticketId, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeNull();
   });
@@ -190,7 +194,19 @@ describe("hand-in while the agent's own quick check is queued or running", () =>
     const s = await setup();
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     await s.db.update(checkJobs).set({ state: "failed" });
-    expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBe("the quick check on headcomm hasn't passed yet (failed). It wakes you when it finishes; move to review then.");
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBe("the quick check on headcomm hasn't passed yet (failed). Fix what it reports, commit, then move to review again (that queues a new check).");
+  });
+  // BOS-3050 (N4b): the result wakes the job's requester only, so a mover who didn't ask is not promised a wake.
+  it("a mover who didn't ask for the check is told nothing will wake them", async () => {
+    const s = await setup();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    const other = "00000000-0000-4000-8000-000000000000";
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, other)).toBe("the quick check on headcomm hasn't passed yet (queued). Its result wakes the agent that asked for it, not you: nothing will wake you, so call schedule_check to look again later.");
+    expect(await s.svc.reviewRefusal(s.co, s.ticket)).toMatch(/not you: nothing will wake you, so call schedule_check/);
+    // A hold's job has no requester: its result books no wake for anyone.
+    await s.db.update(checkJobs).set({ requestedBy: null }).where(eq(checkJobs.ticketId, s.ticket));
+    await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBe("the quick check on headcomm hasn't passed yet (queued). Its result goes to the ticket's review hold, not you: nothing will wake you, so call schedule_check to look again later.");
   });
   it("still refused when the move can't be held: another mover, or a ticket not In progress", async () => {
     const s = await setup();

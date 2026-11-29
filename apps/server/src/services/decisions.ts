@@ -2416,7 +2416,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-2739: the repeat is found by comparing the ask without the record line, on either side, and the check runs
       // from the lock taken before this card's row is written, so two raises at once can't both find no older card.
       if (!input.plan) {
-        const closeDeps = { markRead: (id: string, when: Date) => markDecisionNotificationRead(db, id, when), release: (id: string) => releaseIfFree(id, false), now, notify: feed };
+        // BOS-3050 (F1): a ticket this frees gets the "unblocked" wake, so its "Starts when X has a free slot" note is booked,
+        // not left to the idle-slot sweep.
+        const closeDeps = { markRead: (id: string, when: Date) => markDecisionNotificationRead(db, id, when), release: (id: string) => releaseIfFree(id), now, notify: feed };
         if (replaced) await closeCardBySystem(db, replaced, `superseded by ${raised.row.id}`, closeDeps).catch((err) => log(`closing the replaced card ${replaced!.id} failed: ${(err as Error).message}`));
         // A racer that lost the advisory lock closes its own card: the winner's card is the one the owner keeps, so two
         // raises at once leave one open card. Any other repeat is a later raise, and the older card closes (BOS-1193).
@@ -3580,7 +3582,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (isCheckableCard(d)) {
         const dead = await cardInvalidReason(db, d);
         if (dead) {
-          await closeCardBySystem(db, d, dead, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid, false), now, notify: feed });
+          // BOS-3050 (F1): released with the "unblocked" wake, which its "Starts when …" note promises.
+          await closeCardBySystem(db, d, dead, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
           throw new AnswerError(`This card is no longer valid (${dead}), so Boss Man closed it instead of taking the answer.`);
         }
       }
