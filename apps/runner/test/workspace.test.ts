@@ -340,6 +340,35 @@ describe("git workspaces (R38)", () => {
     const d = await ws.diff(spec, undefined, "no-such-branch");
     expect(d.baseCommit).toBe(w.baseCommit);
     expect(d.files.map((f) => f.path)).toEqual(["ticket.txt"]);
+    // BOS-2984: and it says so, so the server never takes this list as the branch's own (overlap notes).
+    expect(d.staleBase).toMatch(/^reading origin\/no-such-branch failed/);
+    // A diff measured against the default branch carries no such mark, nor does one that asked for no base branch.
+    expect((await ws.diff(spec, undefined, "main")).staleBase).toBeUndefined();
+    expect((await ws.diff(spec)).staleBase).toBeUndefined();
+  });
+
+  it("lists only the branch's own files when it was moved onto a newer main after it started (BOS-2984)", async () => {
+    // BOS-2956 on 29 Nov: the copy was made on an old main, the agent reset it onto the current main, committed one test
+    // file, and main moved again. Measured from the recorded start, main's files in between counted as the branch's.
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const mainFile = (name: string) => (writeFileSync(path.join(r.dir, name), "x\n"), git(r.dir, "add", name), git(r.dir, "commit", "-qm", name));
+    mainFile("main-before.txt");
+    git(w.path, "fetch", "-q", "origin");
+    git(w.path, "reset", "-q", "--hard", "origin/main");
+    writeFileSync(path.join(w.path, "ticket.test.ts"), "ours\n");
+    git(w.path, "add", "ticket.test.ts");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Ticket work");
+    mainFile("main-after.txt");
+
+    const d = await ws.diff(spec, undefined, "main");
+    expect(d.files.map((f) => f.path)).toEqual(["ticket.test.ts"]);
+    expect(d.commits.map((c) => c.subject)).toEqual(["Ticket work"]);
+    expect(d.staleBase).toBeUndefined();
+    // The recorded start is still the old main, which is what a diff with no base branch measures from.
+    expect((await ws.diff(spec)).files.map((f) => f.path).sort()).toEqual(["main-before.txt", "ticket.test.ts"]);
   });
 
   it("reports the tree of the head it read, even when a commit lands mid-diff", async () => {

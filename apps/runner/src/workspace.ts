@@ -1267,18 +1267,31 @@ export class Workspaces {
    * branch that has merged main since it started shows only its own changes. Without a baseRef, or
    * when origin can't be reached, the recorded base stands: a stale diff's better than none.
    */
-  private async reviewBase(repo: string, dir: string, head: string, recorded: string, baseRef: string | undefined, secrets: Record<string, string | undefined>): Promise<{ base: string; tip?: string }> {
+  private async reviewBase(repo: string, dir: string, head: string, recorded: string, baseRef: string | undefined, secrets: Record<string, string | undefined>): Promise<{ base: string; tip?: string; staleBase?: string }> {
     if (!baseRef) return { base: recorded };
+    // BOS-2984: a fallback is said, not hidden. On 29 Nov one fell back silently and the recorded start (hours behind
+    // the branch's real base) gave a test-only branch 120 of main's files, so 15+ tickets got a false same-files note.
+    let step = "fetching origin";
     try {
       await this.fetchOrigin(repo, gitAuthEnv(secrets), this.fetchTimeoutMs);
+      step = `reading origin/${baseRef}`;
       const tip = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
       // Where the branch split from main's current tip, however far main has moved since. Run in the
       // ticket's folder: a clone's own commits live in the clone, not the shared repo, which has only
       // tip (the clone sees it through its alternates).
-      return { base: (await this.git(["merge-base", head, tip], { cwd: dir, repo })) || recorded, tip };
-    } catch {
-      return { base: recorded };
+      step = `finding the merge-base with origin/${baseRef}`;
+      const base = await this.git(["merge-base", head, tip], { cwd: dir, repo });
+      if (base) return { base, tip };
+      return this.staleBase(recorded, `no merge-base with origin/${baseRef}`);
+    } catch (err) {
+      return this.staleBase(recorded, `${step} failed: ${firstLine(err)}`);
     }
+  }
+
+  private staleBase(recorded: string, why: string): { base: string; staleBase: string } {
+    const staleBase = why.replace(/\s+/g, " ").trim().slice(0, 300);
+    console.warn(`[runner] diff measured from the ticket's recorded start, not the default branch (BOS-2984): ${staleBase}`);
+    return { base: recorded, staleBase };
   }
 
   async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceDiff> {
@@ -1287,7 +1300,7 @@ export class Workspaces {
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
     const head = await this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
     // Fetches under the repo lock, like every other git call that touches the shared refs.
-    const { base: baseCommit, tip, unsynced } = await this.withRepoLock(spec.projectId, async () => {
+    const { base: baseCommit, tip, staleBase, unsynced } = await this.withRepoLock(spec.projectId, async () => {
       // BOS-1544: a clone's commits reach the shared repo only by syncBranch, which otherwise runs at turn checkpoints, and
       // only on the ticket's own branch name. A check job opens its work area from the shared repo, so head must be there
       // now, not after the turn. When it isn't (the sync failed, or the copy's HEAD is on another branch or detached, as an
@@ -1341,7 +1354,7 @@ export class Workspaces {
       const full = await this.git(["diff", "--cached", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
       const truncated = Buffer.byteLength(full) > maxBytes;
       const mergedInto = tip && head !== recorded ? await this.landedOn(repo, dir, head, tip) : null;
-      return { baseCommit, head, tree, commits, files, diff: truncated ? full.slice(0, maxBytes) : full, truncated, ...(unsynced ? { unsynced } : {}), ...(mergedInto ? { mergedInto } : {}) };
+      return { baseCommit, head, tree, commits, files, diff: truncated ? full.slice(0, maxBytes) : full, truncated, ...(unsynced ? { unsynced } : {}), ...(mergedInto ? { mergedInto } : {}), ...(staleBase ? { staleBase } : {}) };
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

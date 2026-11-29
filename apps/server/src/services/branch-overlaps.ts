@@ -8,7 +8,7 @@
 // to (kind "branch_overlap", detail { otherTicketId, files }), and a new note needs a file that row doesn't list. So a
 // restart or update never repeats a note.
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { ticketRef, type WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, companies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -137,8 +137,8 @@ export async function noteBranchOverlaps(db: Db, ticketId: string): Promise<Bran
 }
 
 /**
- * Record the files a ticket's branch changes, then post any overlap notes owed. Called on a move to review, an
- * approval and a merge attempt. Never throws: a failure here must not fail a move, a review or a merge.
+ * Record the files a ticket's branch changes, then post any overlap notes owed. Called (through recordDiffFiles) on a
+ * move to review, an approval and a merge attempt. Never throws: a failure here must not fail a move, a review or a merge.
  */
 export async function recordBranchFiles(db: Db, ticketId: string, paths: string[]): Promise<void> {
   if (!paths.length) return;
@@ -148,4 +148,14 @@ export async function recordBranchFiles(db: Db, ticketId: string, paths: string[
   } catch {
     // Advisory: the next move, approval or merge attempt records again.
   }
+}
+
+/**
+ * BOS-2984: record from a runner diff, unless the runner says its base is stale (it couldn't measure the branch from its
+ * merge-base with the default branch, so the list holds main's changes since the ticket's recorded start). Then the last
+ * good list stands and no note is posted: on 29 Nov one such list gave a test-only branch 15+ false same-files notes.
+ */
+export async function recordDiffFiles(db: Db, ticketId: string, d: Pick<WorkspaceDiff, "files" | "staleBase"> | null | undefined): Promise<void> {
+  if (!d?.files.length || d.staleBase) return;
+  await recordBranchFiles(db, ticketId, d.files.map((f) => f.path));
 }

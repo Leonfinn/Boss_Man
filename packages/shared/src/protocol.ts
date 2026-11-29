@@ -521,6 +521,12 @@ export type WorkspaceDiff = {
    * for a merge commit, the files it changed. A push that landed but was never recorded shows up as exactly this.
    */
   mergedInto?: { commit: string; files?: string[] };
+  /**
+   * BOS-2984: set when the diff was asked for against a base branch (baseRef) but its merge-base with that branch couldn't
+   * be worked out, with why. The diff then runs from the ticket's recorded start, so a branch moved onto a newer main
+   * lists main's changes since that start as its own. Fine for reading; never a file list to decide on (overlap notes).
+   */
+  staleBase?: string;
 };
 
 /** The outcome of a ticket's check (R47). */

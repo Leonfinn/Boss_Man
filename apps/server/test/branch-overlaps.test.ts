@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { activity, companies, projects, ticketDependencies, ticketMessages, tickets } from "../src/db/schema.js";
-import { BRANCH_OVERLAP_KIND, branchOverlapView, countsForOverlap, NOT_COUNTED, noteBranchOverlaps, overlapNoteText, recordBranchFiles } from "../src/services/branch-overlaps.js";
+import { BRANCH_OVERLAP_KIND, branchOverlapView, countsForOverlap, NOT_COUNTED, noteBranchOverlaps, overlapNoteText, recordBranchFiles, recordDiffFiles } from "../src/services/branch-overlaps.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
@@ -31,6 +31,32 @@ describe("files that never count (BOS-2179)", () => {
     for (const p of ["pnpm-lock.yaml", "apps/runner/claude-pack/package-lock.json", "yarn.lock", "npm-shrinkwrap.json", "apps/server/drizzle/meta/_journal.json", "apps/server/drizzle/meta/0182_snapshot.json", "scripts/test-lines-baseline.json", "apps/web/tsconfig.tsbuildinfo"]) expect(countsForOverlap(p), p).toBe(false);
     for (const p of ["apps/server/src/app.ts", "apps/server/drizzle/0182_passed_update_hold.sql", "package.json", "docs/lock.yaml.md"]) expect(countsForOverlap(p), p).toBe(true);
     expect(NOT_COUNTED.every((n) => n.why.length > 0)).toBe(true);
+  });
+});
+
+describe("a stale-base diff is never taken as the branch's files (BOS-2984)", () => {
+  const files = (...paths: string[]) => paths.map((path) => ({ path, added: 1, removed: 0 }));
+  it("keeps the last good list and posts no note; a diff measured from main records as before", async () => {
+    // 29 Nov: BOS-2956 added one test file, but a diff from its copy's old recorded start listed 120 of main's files,
+    // and 15+ open tickets got a "Changes the same files" note for files the branch never touched.
+    const c = await company();
+    const other = await c.ticket("Change the app", "review");
+    await recordBranchFiles(db, other.id, ["apps/server/src/app.ts"]);
+    const mine = await c.ticket("Tests only");
+    await recordDiffFiles(db, mine.id, { files: files("apps/updater/test/x.test.ts") });
+    await recordDiffFiles(db, mine.id, { files: files("apps/updater/test/x.test.ts", "apps/server/src/app.ts"), staleBase: "fetching origin failed: timed out" });
+    const [row] = await db.select({ f: tickets.diffFiles }).from(tickets).where(eq(tickets.id, mine.id));
+    expect(row!.f).toEqual(["apps/updater/test/x.test.ts"]);
+    expect(await notes(mine.id)).toHaveLength(0);
+    expect(await notes(other.id)).toHaveLength(0);
+    // Nothing to record from no diff or an empty one either.
+    await recordDiffFiles(db, mine.id, null);
+    await recordDiffFiles(db, mine.id, { files: [] });
+    expect((await db.select({ f: tickets.diffFiles }).from(tickets).where(eq(tickets.id, mine.id)))[0]!.f).toEqual(["apps/updater/test/x.test.ts"]);
+    // The same list from a fresh base is the branch's own: it records and the note follows.
+    await recordDiffFiles(db, mine.id, { files: files("apps/updater/test/x.test.ts", "apps/server/src/app.ts") });
+    expect(await notes(mine.id)).toHaveLength(1);
+    expect(await notes(other.id)).toHaveLength(1);
   });
 });
 
