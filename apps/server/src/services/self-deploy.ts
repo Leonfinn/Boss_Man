@@ -1928,7 +1928,14 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (open?.key) {
       const close = (why: string) => clearOwnerTodo(db, open.key!, `${why} Marked done.`);
       const was = ((open.context as TodoCtx).commit ?? "").toLowerCase();
-      if (live && was && serverContains(live, was, order)) return void (await close(`The server runs ${short(live)} now, so the rebuild is done.`));
+      if (live && was && serverContains(live, was, order)) {
+        const done = `The server runs ${short(live)} now, so the rebuild is done.`;
+        const r = await close(done);
+        // BOS-739: a notice where the card was, so an owner part-way through its steps knows why it went.
+        const now = new Date();
+        if (r) await leaveClosedNotice(db, r.id, { why: "live", commit: live, text: `${done} Anything you already ran is safe.`, at: now.toISOString(), until: new Date(now.getTime() + NOTICE_MS).toISOString() }, { notify: deps.notify });
+        return;
+      }
       if (!ahead) return void (await close(`The machine's copy of the code is back on the version the server runs${live ? ` (${short(live)})` : ""}, so there is nothing to rebuild.`));
       if (was !== checkout) await close(`The machine's copy of the code moved on to ${short(checkout!)}; a new card holds the steps for it.`);
       else if (await covered(was)) return void (await close("Another update card now holds the rebuild."));

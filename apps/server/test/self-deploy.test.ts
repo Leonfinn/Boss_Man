@@ -2937,6 +2937,7 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       const [closed] = await c.db.select().from(decisions).where(eq(decisions.id, card!.id));
       expect(closed!.status).toBe("answered");
       expect(closed!.answer).toContain("The server runs bbbbbbbb now");
+      expect(notice(closed!)!.text).toContain("The server runs bbbbbbbb now, so the rebuild is done.");
     });
 
     it("is raised at most once per checkout commit: the owner's Done is not undone while the server still lags", async () => {
