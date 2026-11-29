@@ -191,6 +191,14 @@ jobs:
           node scripts/check-in-memory-state.mjs
           node scripts/check-test-lines.mjs
       - run: pnpm -r --no-bail typecheck
+      # BOS-3068: the site's layout test renders every page in Chromium (it fails rather than skips on CI), so this
+      # job needs the playwright module; ubuntu-latest ships Chrome at /usr/bin/google-chrome, which the tests try
+      # first, so no browser download is needed. Same pin as web-browser below.
+      - name: Playwright for the site layout test
+        run: |
+          npm install -g --no-audit --no-fund "playwright@1.64.1"
+          echo "NODE_PATH=$(npm root -g)" >>"$GITHUB_ENV"
+          /usr/bin/google-chrome --version
       # Runs even when typecheck failed, so one run reports every fault (BOS-1661).
       # --reporter-hide-prefix: vitest prints "::error file=…,title=<test>" for each failure, but GitHub only turns a
       # line into an annotation when it starts with "::", and pnpm -r puts "apps/<pkg> test: " in front. Without the
