@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { atTime, checkSentence, drainTiming, deployerLine, historyWhat, inAbout, isReplaced, runsSentence, waitCancelLabel, waitLine, wrapUpFor, type DeployWaitView, type HistoryRow, type RunnerCheckView, type SelfDeployView, type WrapUpRun } from "../src/pages/settings/updates";
+import { atTime, checkSentence, drainTiming, deployerLine, historyTag, historyWhat, inAbout, isReplaced, runsSentence, waitCancelLabel, waitLine, wrapUpFor, type DeployWaitView, type HistoryRow, type RunnerCheckView, type SelfDeployView, type WrapUpRun } from "../src/pages/settings/updates";
 import { when } from "../src/pages/Runs";
 
 // BOS-1846: the sentences the owner reads in Settings → Updates, pinned with a fixed clock. Clock times are built
@@ -146,6 +146,9 @@ describe("historyWhat", () => {
   });
   it("a server row counts its changes, singular and plural", () => {
     expect(historyWhat(row({ changes: 1 }))).toBe("Server, 1 change");
+    expect(historyWhat(row({ result: "by_hand" }))).toBe("Server: approved, waiting for you to apply it by hand");
+    expect(historyTag(row({ result: "by_hand" }))).toEqual({ tag: "Waiting for you", tone: "amber" });
+    expect(historyWhat(row({ result: "unknown" }))).toBe("Server: no record of how this ended");
     expect(historyWhat(row({ changes: 3 }))).toBe("Server, 3 changes");
   });
   it("a server row with no changes is just Server", () => {

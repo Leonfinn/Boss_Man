@@ -28,6 +28,8 @@ type Allowed = { file: string; text: string; why: string };
 export const ALLOWED: Allowed[] = [
   { file: "components/WeeklySummaryForm.tsx", text: "cards still waiting for you", why: "a sentence saying what the weekly email will contain, with no count next to it" },
   { file: "pages/settings/Tools.tsx", text: "waiting for you", why: "a deploy state's one-word label; there is no count" },
+  { file: "pages/settings/updates.tsx", text: "Waiting for you", why: "no count" },
+  { file: "pages/settings/updates.tsx", text: "Server: approved, waiting for you to apply it by hand", why: "no count" },
   { file: "pages/Dashboard.tsx", text: "Nothing is waiting for you.", why: "the empty case of a dashboard sentence, with no count (its counted case is Dashboard's, listed below)" },
   { file: "pages/Decisions.tsx", text: "Waiting for you", why: "a fixed pill label for a card kind; there is no count in it" },
   { file: "pages/Decisions.tsx", text: "It is waiting on you for a permission answer.", why: "one run's state as a sentence; there is no count" },

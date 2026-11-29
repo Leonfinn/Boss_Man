@@ -2661,6 +2661,16 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       }
       const hostNow = await status();
       if (hostNow?.result === "running" && hostNow.id) liveIds.add(hostNow.id);
+      // BOS-3078: an approved by-hand update whose to-do card is still open is waiting for the owner, not lost.
+      const handTodoOf = new Set<string>();
+      const openTodos = await db
+        .select({ context: decisions.context })
+        .from(decisions)
+        .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
+      for (const t of openTodos) {
+        const of = (t.context as TodoCtx).ofDecisionId;
+        if (of) handTodoOf.add(of);
+      }
       const stamp = (w: unknown) => new Date(w as string | Date).getTime();
       return rows.map((r) => {
         const c = r.context as SelfDeployContext;
@@ -2675,6 +2685,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
           const newer = serverCards.filter((o) => o.id !== r.id && stamp(o.when) >= stamp(at) && (stamp(o.when) > stamp(at) || o.id > r.id));
           if (liveCommit && c.commit === liveCommit) result = "deployed";
           else if (liveIds.has(r.id)) result = null;
+          else if (handTodoOf.has(r.id)) result = "by_hand";
           else if (newer.length) {
             result = "replaced";
             const next = (newer.at(-1)!.context as SelfDeployContext).commit;
