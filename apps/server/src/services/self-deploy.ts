@@ -43,8 +43,9 @@ const KEEP_OTHER_COMMITS = 30;
 /** BOS-2884: what the card says about the scripts the server's deployer runs as administrator. */
 export function rootRunWords(files: string[]): string {
   const names = files.map((f) => f.replace(/^scripts\//, ""));
+  const others = files.filter((f) => f !== "scripts/host-deployer.sh").length; // BOS-2974: only the deployer script has a way back
   const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0]!;
-  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}`;
+  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}${others ? ` ${others === 1 ? "The other script is" : "The other scripts are"} checked to parse before ${others === 1 ? "it goes" : "they go"} in, but ${others === 1 ? "has" : "have"} no automatic way back (BOS-2974): if ${others === 1 ? "it" : "one"} breaks and later updates stop, go back by hand on the host with git reset --hard <the first version on this card>, in the install folder.` : ""}`;
 }
 
 const Available = z.object({
@@ -79,6 +80,8 @@ const Available = z.object({
   // needs none (the phone can deploy it), with its changed paths and runner flag. Absent from an older host script.
   phoneTip: z.string().optional(),
   phonePaths: z.array(z.string()).optional(),
+  /** BOS-2975: the root-run scripts changed between what runs and phoneTip. Absent from a host script from before this: the phone card then names none. */
+  phoneRootPaths: z.array(z.string()).optional(),
   phoneRunnerChanged: z.boolean().optional(),
 });
 export type Available = z.infer<typeof Available>;
@@ -2175,7 +2178,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // anything else (an older host script, a stale file) raises the one card as before.
       const at = a.phoneTip ? a.commits.findIndex((c) => c.sha === a.phoneTip) : -1;
       if (a.infraPaths.length > 0 && a.phoneTip && a.phoneTip !== a.tip && a.phoneTip !== a.deployed && at > 0) {
-        const phoneOffer: Available = { ...a, tip: a.phoneTip, commits: a.commits.slice(at), paths: a.phonePaths ?? [], infraPaths: [], runnerChanged: a.phoneRunnerChanged ?? false, changedServices: [] };
+        const phoneOffer: Available = { ...a, tip: a.phoneTip, commits: a.commits.slice(at), paths: a.phonePaths ?? [], rootPaths: a.phoneRootPaths ?? (a.phonePaths ?? []).filter((p) => (a.rootPaths ?? []).includes(p)), infraPaths: [], runnerChanged: a.phoneRunnerChanged ?? false, changedServices: [] };
         const handOffer: Available = { ...a, commits: a.commits.slice(0, at) };
         const phoneHeld = await heldFor(db, "server_deploy", a.phoneTip);
         if (!phoneHeld) await raise("server", a.phoneTip, a.deployed, phoneOffer, false, false, { phone: true });

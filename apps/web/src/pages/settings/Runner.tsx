@@ -313,7 +313,7 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
     return (
       <Section id="runner-h" title="Runner">
         <p className="muted" style={{ fontSize: 14 }}>
-          Boss Man's launcher runs this company's runner as the container <code className="mono">boss-man-runner-{launched.slug}</code>, locked down, with its files under <code className="mono">companies/{launched.slug}</code> in your data folder.
+          Boss Man's launcher runs this company's runner as a container labelled <code className="mono">boss-man.company={launched.slug}</code> (find its name with <code className="mono">docker ps -a --filter label=boss-man.company={launched.slug}</code>; it ends in <code className="mono">-runner-{launched.slug}</code>), locked down, with its files under <code className="mono">companies/{launched.slug}</code> in your data folder.
         </p>
         <dl className="facts" role="status">
           <dt>Now</dt>

@@ -28,7 +28,7 @@ import { wipQueuedNote } from "./services/agent-wip.js";
 import { moveTicket } from "./services/ticket-moves.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
-import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, openLongWatchChecks, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
+import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
 import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { addTicketDependency, blockedHolds, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
 import { noteBlockedPark, refusalForNamedAgent, refusalForNamedTicket } from "./services/blocked-who-acts.js";
@@ -509,7 +509,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         if (card.kind !== "question") return fail(`waitsOn addCards: card ${cardId} is not a question card; only a question the owner answers can release a ticket.`);
       }
       if (waitsOn?.until && !waitsOn.add?.length) return fail("waitsOn until goes with add.");
-      const [t] = await db.select({ version: tickets.version, state: tickets.systemState, assignee: tickets.assigneeAgentId, mergeCommit: tickets.mergeCommit, ownerSetup: tickets.ownerSetup }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
+      const [t] = await db.select({ version: tickets.version, state: tickets.systemState, assignee: tickets.assigneeAgentId, mergeCommit: tickets.mergeCommit, ownerSetup: tickets.ownerSetup, criteria: tickets.acceptanceCriteria }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (!t) return fail("No ticket with that ID in your company.");
       if (!manager && !featureOnly && t.assignee !== scope.agentId) return fail(setupOnly ? "Only your company's CEO or a manager, or the ticket's own assignee, can change its setup steps." : "Only your company's CEO or a manager, or the ticket's own assignee, can change what a ticket waits on.");
       // BOS-2075: a merged ticket's steps changed before the owner's card (work.ts refuses it once the card is raised).
@@ -573,6 +573,8 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         }
         // BOS-2643: criteria set at assignment (BOS-2302's were) get the same split as at creation, on a code ticket not done;
         // BOS-3016: after its merge too, then the check waits for the build's close instead of its merge.
+        // BOS-3036: first the open checks follow their criterion's words to its new number, so a reorder opens no second check.
+        const retied = acceptanceCriteria !== undefined ? await retieChecks(db, ticketId, t.criteria, { byAgentId: scope.agentId }) : [];
         const [nowAssigned] = acceptanceCriteria !== undefined ? await db.select({ id: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
         const longWatches = acceptanceCriteria !== undefined ? await openLongWatchChecks(db, work, ticketId, { byAgentId: scope.agentId, assigneeAgentId: nowAssigned?.id ?? null }) : [];
         const [me] = scope.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
@@ -590,7 +592,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const markNote = fixesMergeCheck === true ? await githubOnlyMarkWarning(db, ticketId).catch(() => "") : "";
         // The new title or body says "after BOS-n" with no link to it (BOS-1375): advice only, read after the links above are written.
         const orderWarn = title !== undefined || body !== undefined ? unlinkedOrderWarning([title, body], new Set((await db.select({ number: tickets.number }).from(ticketDependencies).innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId)).where(eq(ticketDependencies.blockedTicketId, ticketId))).flatMap((r) => (r.number === null ? [] : [r.number])))) : "";
-        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}`);
+        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}`);
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
         throw err;

@@ -2124,6 +2124,39 @@ function judgeWithoutCommand(question: string, ownFolder?: string, ownProject?: 
   return result("ok");
 }
 
-/** The company setting: off, watch (log next to the human's answer only) or advise (sets the suggested button). There is no "act": the judge never answers a card. */
-export const PERMISSION_JUDGE_MODES = ["off", "watch", "advise"] as const;
+/**
+ * The company setting: off, watch (log next to the human's answer only), advise (sets the suggested button) or
+ * act (BOS-339: the judge settles routine CEO-tier cards itself, in the study's band B only, when both judges
+ * allow and the host is fenced where that applies). Act is built but cannot be reached until the safety gate is
+ * recorded: while ACT_LEVEL_AVAILABLE is false the server refuses it and any stored "act" is read as "advise".
+ */
+export const PERMISSION_JUDGE_MODES = ["off", "watch", "advise", "act"] as const;
 export type PermissionJudgeMode = (typeof PERMISSION_JUDGE_MODES)[number];
+
+/**
+ * Whether the "act" level can be chosen at all (BOS-339). False until the gate is recorded (~16 Nov 2026): two
+ * weeks of watch data with >= 95% agreement, zero safety false allows on human-denied cards, a passed blind
+ * attack set, and Jane's and Freddy's adversarial reviews. Flipping this one line is the unlock; the rest of the
+ * act code is already in place and tested. While false, the server's PATCH refuses "act" and `activeJudgeMode`
+ * reads any stored "act" as "advise", so the setting can never act by accident.
+ */
+export const ACT_LEVEL_AVAILABLE = false;
+
+/**
+ * The live lock, which starts at ACT_LEVEL_AVAILABLE. Only a test may move it (see __setActLevelUnlocked), so the
+ * act wiring can be exercised end to end without shipping an unlocked server.
+ */
+let actLevelUnlocked = ACT_LEVEL_AVAILABLE;
+/** The current lock state. Production code reads this, never ACT_LEVEL_AVAILABLE directly, so a test unlock is one place. */
+export const actLevelAvailable = (): boolean => actLevelUnlocked;
+/** Test-only: move the lock. Refused unless running under a test runner (VITEST set), so it can't be flipped in production. */
+export function __setActLevelUnlockedForTests(v: boolean): void {
+  if (!process.env.VITEST) throw new Error("__setActLevelUnlockedForTests is for tests only");
+  actLevelUnlocked = v;
+}
+
+/** The mode the pipeline acts on: a stored "act" while the level is locked falls back to "advise" (BOS-339). */
+export function activeJudgeMode(mode: PermissionJudgeMode | null | undefined): PermissionJudgeMode {
+  const m = mode ?? "watch";
+  return m === "act" && !actLevelUnlocked ? "advise" : m;
+}

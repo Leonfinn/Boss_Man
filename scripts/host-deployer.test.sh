@@ -1632,6 +1632,20 @@ has "$D/outbox/available.json" '"phonePaths": ['
 has "$D/outbox/available.json" 'docs/phone-tip-note.md'
 has "$D/outbox/available.json" '"infraPaths": ["deploy/caddy/Caddyfile"]' # the tip's own hand files still publish
 [[ $(jget "$D/outbox/available.json" phonePaths) != *Caddyfile* ]] || fail "the phone range must hold no hand file"
+# BOS-2975: with approve in effect (the run wrapper started the run), the phone card names only the root-run scripts the
+# phone deploy takes. rootPaths is the whole waiting range up to the tip; phoneRootPaths stops at phoneTip.
+export BOSSMAN_RUN_WRAPPER=1
+pR0="$(pushc .npmrc "x$RANDOM")"
+pR1="$(pushc scripts/daily-backup.sh "x$RANDOM")"
+pR2="$(pushc .npmrc "x$RANDOM")"
+pushc deploy/caddy/Caddyfile "x$RANDOM" >/dev/null
+pushc scripts/deploy.sh "x$RANDOM" >/dev/null
+handed "$pR0" deploy/caddy/Caddyfile ""
+[[ $(jget "$D/outbox/available.json" phoneTip) == "$pR2" ]] || fail "root-run phoneTip should be the newest safe commit: $(cat "$D/outbox/available.json")"
+[[ $(jget "$D/outbox/available.json" rootPaths) == *scripts/deploy.sh* ]] || fail "the tip's own root list should hold deploy.sh: $(cat "$D/outbox/available.json")"
+[[ $(jget "$D/outbox/available.json" phoneRootPaths) == "scripts/daily-backup.sh" ]] || fail "the phone card must name only daily-backup.sh: $(cat "$D/outbox/available.json")"
+unset BOSSMAN_RUN_WRAPPER
+: "$pR1"
 # the first commit after what runs is already a hand change: no phoneTip
 pB="$(pushc .npmrc "x$RANDOM")"; pushc deploy/caddy/Caddyfile "y$RANDOM" >/dev/null; pL2="$(pushc .npmrc "x$RANDOM")"
 handed "$pB" deploy/caddy/Caddyfile ""
@@ -1691,6 +1705,23 @@ git -C "$T/w" commit -qm "synI removed"; gpush "$T/w" origin HEAD:main
 pushc apps/synJ/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' >/dev/null
 live2="$(git -C "$T/w" rev-parse HEAD)"
 pushc apps/synJ/Dockerfile '# syntax=docker/dockerfile:1.7' 'FROM scratch' 'RUN echo d' >/dev/null; auto "$live2" "an ordinary edit after the symlink cases"
+# BOS-2974: with ROOT_SCRIPTS=approve (the run wrapper set) a root-run script that bash cannot parse is not taken in: only the
+# deployer script has a copy to put back, so a broken deploy.sh in the checkout would be the first thing the fixing deploy runs.
+export BOSSMAN_RUN_WRAPPER=1
+rbase="$(pushc docs/root-parse-base.md "x$RANDOM")"
+pushc scripts/update-runner.sh '#!/bin/bash' 'echo fine' >/dev/null; pushc scripts/daily-backup.sh '#!/bin/bash' 'echo fine' >/dev/null
+auto "$rbase" "root-run scripts that parse"; auto "$rbase" "root-run scripts that parse (second run)"
+pushc scripts/deploy.sh '#!/bin/bash' 'if true; then' 'echo broken' >/dev/null
+handed "$rbase" scripts/deploy.sh "scripts/deploy.sh does not parse"
+handed "$rbase" scripts/deploy.sh "scripts/deploy.sh does not parse" # safe to run twice
+[[ $(avail rootPaths) == *scripts/deploy.sh* ]] || fail "the card should still name the root-run file: $(cat "$D/outbox/available.json")"
+# a commit that fixes it: the range from the base is clean again
+pushc scripts/deploy.sh '#!/bin/bash' 'if true; then' 'echo fixed' 'fi' >/dev/null
+auto "$rbase" "a deploy.sh that was fixed before the card's range ends"
+# the deployer script is not parse-checked here: install-deployer.sh does that and keeps the old copy
+pushc scripts/host-deployer.sh '#!/bin/bash' 'if true; then' >/dev/null
+auto "$rbase" "a deployer script (it has its own way back)"
+unset BOSSMAN_RUN_WRAPPER
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)

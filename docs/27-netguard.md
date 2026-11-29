@@ -35,9 +35,10 @@ The guard is not a service of its own: it runs beside each runner, started by th
 
 ## Check it by hand
 ```sh
-docker exec boss-man-runner-<slug> curl -s -m 8 -o /dev/null http://db:5432/; echo $?   # 7 means blocked
+# runner name: docker ps -a --filter label=boss-man.company=<slug>  (copy the runner's name; install projects add a part in the middle)
+docker exec <runner container name> curl -s -m 8 -o /dev/null http://db:5432/; echo $?   # 7 means blocked
 docker logs boss-man-netguard-<slug>
-docker run --rm --cap-add NET_ADMIN --net container:boss-man-runner-<slug> -e NETGUARD_ALLOW=server:3100 boss-man-netguard:current --print   # prints the rules
+docker run --rm --cap-add NET_ADMIN --net container:<runner container name> -e NETGUARD_ALLOW=server:3100 boss-man-netguard:current --print   # prints the rules
 ```
 
 ## Roll back

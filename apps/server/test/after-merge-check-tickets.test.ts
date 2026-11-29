@@ -824,3 +824,85 @@ describe("BOS-3016: a watch set after merge gets its own check, and builds left 
     expect(await openBlockers(c.db, check!.id)).toEqual([]);
   });
 });
+
+// BOS-3036: BOS-3017's 12:11 UTC criteria edit on 29 Nov opened BOS-3020/3021 beside BOS-3018/3019 for the same watches.
+// On the old code the reorder below opens two more checks and leaves the first two on numbers that now mean other words.
+describe("BOS-3036: replacing a build's criteria keeps its checks, matched by their words", () => {
+  const WATCH = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
+  const WEEK = { text: "A week on, every skipped publish is followed by a published one", after: "merge" as const };
+  const NEW_WEEK = { text: "A week on, the nightly run has not failed once", after: "merge" as const };
+  const checksOf = async (c: Awaited<ReturnType<typeof setup>>, id: string) => c.db.select().from(tickets).where(eq(tickets.checksTicketId, id));
+
+  it("a reorder moves each check to its criterion's new number and opens none; a removed one is cancelled with the reason", async () => {
+    const c = await setup();
+    const made = await c.create(c.co.ceo.id, { title: "Publish every skipped release", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, WATCH, WEEK] });
+    expect(made.isError, made.text).toBe(false);
+    const first = await checksOf(c, made.id!);
+    const idOf = (n: number) => first.find((x) => x.checksCriterion === n)!.id;
+    const [watchCheck, weekCheck] = [idOf(2), idOf(3)];
+
+    // Reordered, with the words' case and spacing changed a little: no new check, each follows its words.
+    const re = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [{ ...WEEK, text: `  ${WEEK.text.toUpperCase()} ` }, BEFORE, WATCH], reason: "renumbered" });
+    expect(re.isError, re.text).toBe(false);
+    expect(re.text).not.toContain("needs a watch");
+    expect(re.text).toContain(`(${watchCheck}) has the same words at criterion 3, so it now reports there (was 2)`);
+    const after = await checksOf(c, made.id!);
+    expect(after.map((x) => [x.id, x.checksCriterion, x.systemState]).sort()).toEqual([[watchCheck, 3, "blocked"], [weekCheck, 1, "blocked"]].sort());
+    const w = await c.row(watchCheck);
+    expect(w.title).toMatch(/^Watch for [A-Z]+-\d+ criterion 3: Over 3 days live/);
+    expect(w.body).toMatch(/Boss Man writes it on criterion 3 of [A-Z]+-\d+/);
+    expect(w.body).not.toMatch(/criterion 2 of/);
+
+    // The week watch is removed and a new one added: its check is cancelled with the reason, the 3-day one moves to 2,
+    // and only the new watch gets a new check.
+    const cut = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [BEFORE, WATCH, NEW_WEEK], reason: "week watch dropped" });
+    expect(cut.isError, cut.text).toBe(false);
+    expect(cut.text).toContain(`its check ticket`);
+    expect(cut.text).toContain(`(${weekCheck}) was closed as cancelled`);
+    expect(cut.text).toContain('Criterion 3 needs a watch ("A week on")');
+    const gone = await c.row(weekCheck);
+    expect([gone.systemState, gone.outcome, gone.checksCriterion]).toEqual(["done", "cancelled", null]);
+    expect(gone.stateNote).toContain("was removed or is no longer checked after merge");
+    const open = (await checksOf(c, made.id!)).filter((x) => x.systemState !== "done");
+    expect(open.map((x) => [x.checksCriterion, x.acceptanceCriteria]).sort()).toEqual([[2, [WATCH.text]], [3, [NEW_WEEK.text]]].sort());
+    expect(open.find((x) => x.checksCriterion === 2)!.id).toBe(watchCheck);
+    // The cancel reports nothing back and wakes nobody: its old number now means other words.
+    expect(await c.reportWakes()).toEqual([]);
+    expect((await c.row(made.id!)).stateNote ?? "").not.toMatch(/reported/);
+
+    // A watch turned into a before-merge check counts as removed too.
+    const before = await c.call(c.co.ceo.id, "update_ticket", { ticketId: made.id, acceptanceCriteria: [BEFORE, WATCH.text, NEW_WEEK], reason: "checked in review now" });
+    expect(before.isError, before.text).toBe(false);
+    expect([(await c.row(watchCheck)).systemState, (await c.row(watchCheck)).outcome]).toEqual(["done", "cancelled"]);
+  });
+
+  it("a folded criterion's link follows its words, two links of one check can swap, and a removed one lets go", async () => {
+    const c = await setup();
+    const UPDATE_A = { text: "On the next real server update, the update card closes by itself", after: "merge" as const };
+    const UPDATE_B = { text: "After the next real update, the wrap-up note names the commit", after: "merge" as const };
+    const UPDATE_C = { text: "After the next update, the old banner is gone", after: "merge" as const };
+    const a = await c.create(c.co.ceo.id, { title: "Update card closes", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, UPDATE_A] });
+    const [check] = await checksOf(c, a.id!);
+    const b = await c.create(c.co.ceo.id, { title: "Wrap-up names the commit", noCode: false, assignee: "Other", acceptanceCriteria: [BEFORE, UPDATE_B, UPDATE_C] });
+    expect(b.isError, b.text).toBe(false);
+    const links = async () => (await c.db.select().from(checkTicketLinks).where(eq(checkTicketLinks.ticketId, b.id!))).map((l) => [l.ownCriterion, l.criterion]).sort();
+    expect(await links()).toEqual([[2, 2], [3, 3]]);
+    // Swapped: (check, build, criterion) is unique, so a plain one-by-one update would clash here.
+    const swap = await c.call(c.co.ceo.id, "update_ticket", { ticketId: b.id, acceptanceCriteria: [BEFORE, UPDATE_C, UPDATE_B], reason: "renumbered" });
+    expect(swap.isError, swap.text).toBe(false);
+    expect(await links()).toEqual([[2, 3], [3, 2]]);
+    expect(await checksOf(c, b.id!)).toEqual([]);
+    expect((await c.row(check!.id)).acceptanceCriteria).toHaveLength(3);
+    // B's wrap-up criterion is removed: its link goes, the shared check stays open for A and B's other criterion.
+    const cut = await c.call(c.co.ceo.id, "update_ticket", { ticketId: b.id, acceptanceCriteria: [BEFORE, UPDATE_C], reason: "wrap-up dropped" });
+    expect(cut.isError, cut.text).toBe(false);
+    expect(cut.text).toContain(`no longer reports to this ticket`);
+    expect(await links()).toEqual([[3, 2]]);
+    expect((await c.row(check!.id)).systemState).toBe("blocked");
+    // A's own criterion removed: its check also holds B's, so it stays open on its old number for the CEO to decide.
+    const keep = await c.call(c.co.ceo.id, "update_ticket", { ticketId: a.id, acceptanceCriteria: [BEFORE], reason: "update card dropped" });
+    expect(keep.isError, keep.text).toBe(false);
+    expect(keep.text).toContain("was left open: ask the CEO whether to cancel it");
+    expect([(await c.row(check!.id)).systemState, (await c.row(check!.id)).checksCriterion]).toEqual(["blocked", 2]);
+  });
+});
