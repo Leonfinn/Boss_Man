@@ -157,7 +157,7 @@ const LOOP_EXCHANGES = 4;
 /** How long after a run that made progress Boss Man wakes the agent to carry on, when it set no check itself. */
 export const CARRY_ON_MS = 15 * 60_000;
 export { CARRY_ON_NOTE } from "./check-wording.js";
-import { CARRY_ON_NOTE } from "./check-wording.js";
+import { CARRY_ON_NOTE, DAILY_WATCH_NOTE } from "./check-wording.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
@@ -802,6 +802,11 @@ export function schedulerService(
         continue;
       }
       await log(`Check ${n} of ${x.monitorMax} fired: ${x.monitorNote}`);
+      // BOS-3049: a watch's daily re-read books the next day itself while the watch is open and the count isn't used up.
+      // Only if nothing re-booked meanwhile (monitorAt still null).
+      if (x.monitorNote?.startsWith(DAILY_WATCH_NOTE) && x.watchingFor && n < x.monitorMax) {
+        await db.update(tickets).set({ monitorAt: new Date(now().getTime() + 24 * 60 * 60 * 1000) }).where(and(eq(tickets.id, x.id), isNull(tickets.monitorAt)));
+      }
     }
   }
 
