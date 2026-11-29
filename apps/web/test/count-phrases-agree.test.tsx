@@ -106,7 +106,7 @@ describe("one count phrase, one number (BOS-3043)", () => {
       columns: [
         {
           ...board.columns[0]!,
-          tickets: [...board.columns[0]!.tickets, card({ id: "b1", title: "Busy one", systemState: "in_progress", wipExempt: "busy", busyOnNumber: 3 })],
+          tickets: [...board.columns[0]!.tickets, card({ id: "b1", title: "Busy one", systemState: "in_progress", wipExempt: "busy", busyOnNumber: 3 }), card({ id: "b2", title: "Plan one", systemState: "in_progress", wipExempt: "plan" })],
         },
         board.columns[1]!,
       ],
@@ -121,8 +121,9 @@ describe("one count phrase, one number (BOS-3043)", () => {
     });
     render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
     const note = await screen.findByTestId("lane-busy-left-out");
-    expect(note.textContent).toContain('1 waiting for its agent');
-    expect(note.textContent).toContain('"in progress"');
+    // One busy-agent card and one plan-with-owner card: both are left out, so the hint counts both.
+    expect(note.textContent).toContain('2 left out of "in progress" above');
+    expect(screen.getByText(/Not counted in "in progress": plan with owner/)).toBeTruthy();
     expect(screen.getByText(/right now\. Not counted in "in progress"\./)).toBeTruthy();
     expect(screen.getByTestId("standing-inProgress").textContent).toContain("2 in progress");
   });
