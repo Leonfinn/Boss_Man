@@ -10,11 +10,134 @@ import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTick
 import type { Db } from "../db/client.js";
 import { activity, agents, checkTicketLinks, companies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { openCardIds } from "./ticket-links.js";
+import { openCardIds, WorkError } from "./ticket-links.js";
+import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import type { workService } from "./work.js";
 
 type Work = ReturnType<typeof workService>;
+
+/** BOS-3036: what retieChecks did to one open check tie when a build's criteria were replaced. */
+export type Retied = { checkId: string; ref: string; from: number; to: number | null; folded: boolean; kept?: boolean };
+
+const normText = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+
+/**
+ * BOS-3036: update_ticket replaced a build's criteria. Each open check tie (the check's own checksCriterion, or a
+ * BOS-2855 folded link) is matched to the new list by its old criterion's text, not its number, and moved to the new
+ * number; openLongWatchChecks, which runs next and skips a number that has a tie, then opens a check only for a watch
+ * that has none. Before this a reorder left each check on its old number, so the moved watches got second checks
+ * (BOS-3017's 12:11 UTC edit opened BOS-3020/3021 beside BOS-3018/3019). A tie whose text is gone, or no longer checked
+ * after merge, is ended: the check's own is closed as cancelled with the reason (its checksCriterion cleared first, so
+ * the close reports nothing back on a number that now means another criterion); a folded link is deleted, since its
+ * check still serves other builds. An own check that other builds were folded into is left open on its old number: it
+ * still holds their watches, and the CEO decides. Matching is case- and spacing-blind; an edited wording counts as
+ * removed plus new, so that check is cancelled and a new one opened. The same unchanged list is a no-op.
+ */
+export async function retieChecks(db: Db, buildId: string, oldRaw: unknown, opts: { byAgentId: string | null; now?: Date }): Promise<Retied[]> {
+  const [row] = await db.select({ t: tickets, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, buildId));
+  if (!row) return [];
+  const { t, prefix } = row;
+  const before = readCriteria(oldRaw);
+  const after = readCriteria(t.acceptanceCriteria);
+  const own = await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, body: tickets.body, n: tickets.checksCriterion }).from(tickets).where(and(eq(tickets.checksTicketId, buildId), ne(tickets.systemState, "done"), isNotNull(tickets.checksCriterion)));
+  const links = await db
+    .select({ id: checkTicketLinks.id, checkId: checkTicketLinks.checkTicketId, n: checkTicketLinks.criterion, number: tickets.number, title: tickets.title })
+    .from(checkTicketLinks)
+    .innerJoin(tickets, eq(tickets.id, checkTicketLinks.checkTicketId))
+    .where(and(eq(checkTicketLinks.ticketId, buildId), ne(tickets.systemState, "done")));
+  if (!own.length && !links.length) return [];
+  // Old number -> new number, worked out once per old number: an unmoved criterion keeps its place first, then each
+  // moved one takes the first unclaimed after-merge criterion with the same text (so two equal texts stay two).
+  const olds = [...new Set([...own.map((o) => o.n!), ...links.map((l) => l.n)])].sort((a, b) => a - b);
+  const keyOf = (n: number) => (before[n - 1] ? normText(criterionText(before[n - 1]!)) : null);
+  const fits = (i: number, key: string) => isAfterMerge(after[i]!) && normText(criterionText(after[i]!)) === key;
+  // not state: locals of one retieChecks call.
+  const map = new Map<number, number | null>();
+  const claimed = new Set<number>();
+  for (const n of olds) {
+    const key = keyOf(n);
+    if (key && after[n - 1] && fits(n - 1, key)) {
+      map.set(n, n);
+      claimed.add(n - 1);
+    }
+  }
+  for (const n of olds) {
+    if (map.has(n)) continue;
+    const key = keyOf(n);
+    const i = key ? after.findIndex((_, j) => !claimed.has(j) && fits(j, key)) : -1;
+    if (i >= 0) claimed.add(i);
+    // A tie whose old number was already past the old list can't be matched: leave it as it stands.
+    map.set(n, key === null ? n : i >= 0 ? i + 1 : null);
+  }
+  const buildRef = ticketRef(prefix, t.number) ?? `"${t.title}"`;
+  const refOf = (c: { number: number | null; title: string }) => ticketRef(prefix, c.number) ?? `"${c.title}"`;
+  const now = opts.now ?? new Date();
+  const out: Retied[] = [];
+  for (const o of own) {
+    const from = o.n!;
+    const to = map.get(from)!;
+    if (to === from) continue;
+    const ref = refOf(o);
+    if (to !== null) {
+      // The words Boss Man wrote name the number ("criterion 3 of BOS-1"); they follow it, so the title stays true.
+      const title = o.title.replace(`${buildRef} criterion ${from}:`, `${buildRef} criterion ${to}:`);
+      const body = (o.body ?? "").split(`criterion ${from} of ${buildRef}`).join(`criterion ${to} of ${buildRef}`);
+      await db.update(tickets).set({ checksCriterion: to, title, ...(o.body !== null ? { body } : {}) }).where(eq(tickets.id, o.id));
+      await record(db, { companyId: t.companyId, ticketId: o.id, agentId: opts.byAgentId, kind: "after_merge_check", summary: `${buildRef}'s criteria were reordered: this check now reports on its criterion ${to} (was ${from}), the same words.`, detail: { buildTicketId: buildId, from, to } });
+      out.push({ checkId: o.id, ref, from, to, folded: false });
+      continue;
+    }
+    const [others] = await db.select({ id: checkTicketLinks.id }).from(checkTicketLinks).where(eq(checkTicketLinks.checkTicketId, o.id)).limit(1);
+    const gone = `Criterion ${from} of ${buildRef} ("${before[from - 1] ? criterionText(before[from - 1]!) : "?"}") was removed or is no longer checked after merge`;
+    if (others) {
+      await record(db, { companyId: t.companyId, ticketId: o.id, agentId: opts.byAgentId, kind: "after_merge_check", summary: `${gone}, but this check also holds other builds' watches, so it stays open; its own result still goes to criterion ${from}. Ask the CEO whether to cancel it.`, detail: { buildTicketId: buildId, from } });
+      out.push({ checkId: o.id, ref, from, to: null, folded: false, kept: true });
+      continue;
+    }
+    const why = `Cancelled by Boss Man (BOS-3036). ${gone} when its criteria were replaced, so there is nothing left for this check to report.`;
+    // A check closed between the read above and here (409) is simply not reported as cancelled by this edit.
+    const closed = await moveTicket(db, o.id, "done", { from: ["backlog", "ready", "blocked", "in_progress", "review"], outcome: "cancelled", note: why, overLimit: true, internal: true, now, fields: { checksCriterion: null, stateNote: why, stateNoteAt: now } }).then(
+      () => true,
+      (e) => {
+        if (e instanceof WorkError && (e.status === 409 || e.status === 404)) return false;
+        throw e;
+      },
+    );
+    if (closed) out.push({ checkId: o.id, ref, from, to: null, folded: false });
+  }
+  // Folded links: two of one check can swap numbers, and (check, build, criterion) is unique, so move through negatives.
+  const moving = links.filter((l) => map.get(l.n) !== l.n);
+  for (const l of moving) {
+    const to = map.get(l.n)!;
+    if (to === null) await db.delete(checkTicketLinks).where(eq(checkTicketLinks.id, l.id));
+    else await db.update(checkTicketLinks).set({ criterion: -to }).where(eq(checkTicketLinks.id, l.id));
+  }
+  for (const l of moving) {
+    const to = map.get(l.n)!;
+    if (to !== null) await db.update(checkTicketLinks).set({ criterion: to }).where(eq(checkTicketLinks.id, l.id));
+    const ref = refOf(l);
+    await record(db, { companyId: t.companyId, ticketId: l.checkId, agentId: opts.byAgentId, kind: "after_merge_check", summary: to === null ? `Criterion ${l.n} of ${buildRef} was removed or is no longer checked after merge, so this check no longer reports to it; the criterion added for it here can be read as "not needed".` : `${buildRef}'s criteria were reordered: the result for its criterion ${l.n} now goes to its criterion ${to}, the same words.`, detail: { buildTicketId: buildId, from: l.n, to } });
+    out.push({ checkId: l.checkId, ref, from: l.n, to, folded: true });
+  }
+  return out;
+}
+
+/** BOS-3036: the update_ticket reply's line for retieChecks; empty when nothing moved. */
+export const retiedNote = (r: readonly Retied[]): string =>
+  r.length
+    ? ` ${r
+        .map((x) =>
+          x.to !== null
+            ? `Check ticket ${x.ref} (${x.checkId}) has the same words at criterion ${x.to}, so it now reports there (was ${x.from}); no new check was opened for it.`
+            : x.kept
+              ? `Criterion ${x.from}'s check ticket ${x.ref} (${x.checkId}) has no criterion left here, but holds other builds' watches too, so it was left open: ask the CEO whether to cancel it.`
+              : x.folded
+                ? `Criterion ${x.from} is gone, so check ticket ${x.ref} (${x.checkId}) no longer reports to this ticket.`
+                : `Criterion ${x.from} is gone, so its check ticket ${x.ref} (${x.checkId}) was closed as cancelled.`,
+        )
+        .join(" ")}`
+    : "";
 
 /** BOS-2643: a check ticket Boss Man opened by itself for a build's long after-merge watch. */
 export type LongWatchCheck = { id: string; ref: string; criterion: number; phrase: string; joined?: boolean; afterMerge?: boolean };
