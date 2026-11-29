@@ -72,6 +72,13 @@ describe.skipIf(!browser || !server)("BOS-1744 Decisions project label and filte
         await chip(page, "Company-wide").click();
         await page.waitForFunction(() => document.querySelectorAll("li.decision").length === 1);
         expect(await questions(page)).toEqual(["Hire a new tester"]);
+        // (BOS-3070) The cards the chip hides are counted in plain sight, and Show all brings them back.
+        expect((await page.getByTestId("filter-hidden").textContent())?.replace(/\s+/g, " ")).toContain('3 more cards not shown: the "Company-wide" filter is on.');
+        await page.getByTestId("filter-hidden").getByRole("button", { name: "Show all", exact: true }).click();
+        await page.waitForFunction(() => document.querySelectorAll("li.decision").length === 4);
+        expect(await page.getByTestId("filter-hidden").count()).toBe(0);
+        await chip(page, "Company-wide").click();
+        await page.waitForFunction(() => document.querySelectorAll("li.decision").length === 1);
 
         // (d) the choice is still there after a reload.
         await chip(page, "Boss Man Website").click();
@@ -81,6 +88,8 @@ describe.skipIf(!browser || !server)("BOS-1744 Decisions project label and filte
         await page.waitForFunction(() => document.querySelectorAll("li.decision").length === 2);
         expect(await questions(page)).toEqual(["Pick the launch banner", "Share the release notes"]);
         expect(await chip(page, "Boss Man Website").getAttribute("aria-pressed")).toBe("true");
+        // (BOS-3070) A chip remembered from an earlier visit still says what it hides.
+        expect((await page.getByTestId("filter-hidden").textContent())?.replace(/\s+/g, " ")).toContain('2 more cards not shown: the "Boss Man Website" filter is on.');
 
         // All projects brings every card back.
         await chip(page, "All projects").click();

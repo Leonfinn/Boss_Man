@@ -70,6 +70,10 @@ describe("the CEO sees the whole Decisions queue (BOS-149)", () => {
     expect(list).toContain("What was tried first:");
     expect(list).toContain("Compared both providers");
     expect(list).toContain("Ship the app");
+    // (BOS-3070) Each card names the project chip it sits under on the owner's page; one with no ticket is Company-wide.
+    expect(list).toContain("· Project: Customer app · Raised by: Engineer");
+    expect(list).toContain("· Project: Company-wide ·");
+    expect(list).toContain('"Owner sees it: yes" means the card is in the owner\'s queue');
     // Card text is marked as untrusted data, not orders for the CEO.
     expect(list).toContain('<untrusted source="decision card">');
     // The owner's own queue is unchanged.
