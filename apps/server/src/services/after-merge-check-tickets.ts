@@ -52,6 +52,7 @@ export async function retieChecks(db: Db, buildId: string, oldRaw: unknown, opts
   const olds = [...new Set([...own.map((o) => o.n!), ...links.map((l) => l.n)])].sort((a, b) => a - b);
   const keyOf = (n: number) => (before[n - 1] ? normText(criterionText(before[n - 1]!)) : null);
   const fits = (i: number, key: string) => isAfterMerge(after[i]!) && normText(criterionText(after[i]!)) === key;
+  // not state: locals of one retieChecks call.
   const map = new Map<number, number | null>();
   const claimed = new Set<number>();
   for (const n of olds) {
