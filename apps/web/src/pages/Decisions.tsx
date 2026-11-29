@@ -963,8 +963,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           <summary>Being handled by the team ({withTeam.length})</summary>
           <ul>
             {withTeam.map((a) => (
-              <li key={a.id}>
-                {a.question} <span className="muted">· with {a.holder} since {when(a.since)}</span>
+              <li key={a.id} data-testid="with-team-row">
+                {/* BOS-3075: a card without an owner line is the team's own text, so say who it was written to and who acts. */}
+                {a.forOwner ? a.question : `${a.holder.charAt(0).toUpperCase()}${a.holder.slice(1)} was told: "${a.question}" Nothing for you to do yet.`}{" "}
+                <span className="muted">· with {a.holder} since {when(a.since)}</span>
               </li>
             ))}
           </ul>

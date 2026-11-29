@@ -2737,8 +2737,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'rung' in ('scrum_master', 'ceo')`))
         .orderBy(asc(decisions.createdAt));
       return rows.map((r) => {
-        const l = (r.context as { ladder: { rung: string; since: string } }).ladder;
-        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.slice(0, 300), holder: l.rung === "ceo" ? "the CEO" : (r.holder ?? "the Scrum Master"), since: l.since };
+        const ctx = r.context as { ladder: { rung: string; since: string }; ownerLine?: unknown };
+        const l = ctx.ladder;
+        // BOS-3075: the card's question is written to whoever holds it ("Boss Man has told the owner. The owner's fix: …").
+        // An alert that brings an `ownerLine` is shown by that line; any other is shown whole (no cut mid-sentence) with
+        // `forOwner: false`, so the page says who it was written to.
+        const ownerLine = typeof ctx.ownerLine === "string" && ctx.ownerLine.trim() ? ctx.ownerLine.trim() : null;
+        return { id: r.id, companyId: r.companyId, question: ownerLine ?? r.question.split("\n")[0]!.trim(), forOwner: ownerLine !== null, holder: l.rung === "ceo" ? "the CEO" : (r.holder ?? "the Scrum Master"), since: l.since };
       });
     },
 

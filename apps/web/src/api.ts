@@ -170,7 +170,8 @@ export type AdvisedDecision = {
   settled?: { by: string; answer: string; note: string | null; command: string | null; tempCleanup: boolean; workingCopy?: boolean };
   withdrawn?: { by: string; note: string; /** The closed-card notice a card Boss Man closed by itself left (BOS-740). */ notice?: string; /** A plan card a newer plan replaced (BOS-1219): the newer card, its author (null if unknown) and when. */ newer?: { id: string; author: string | null; at: string } };
 };
-export type TeamAlert = { id: string; companyId: string; question: string; holder: string; since: string };
+/** BOS-3075: `forOwner` is true when `question` is a line written for the owner; false when it is the team's own card text. */
+export type TeamAlert = { id: string; companyId: string; question: string; forOwner?: boolean; holder: string; since: string };
 /** A card Boss Man closed by itself in the last couple of hours (BOS-739): the notice, and the steps it showed. */
 export type ClosedNotice = {
   /** "closed": Boss Man closed it by its own check (its ticket finished, a plan approved elsewhere; BOS-1691). */

@@ -57,11 +57,11 @@ export function runnerWatchService(db: Db, deps: RunnerWatchDeps) {
   let lastHold = false;
   let liftedAt = 0; // when an update hold last lifted: runners it swapped get the usual grace from then
 
-  const steps = (name: string) => `Open Settings > Server and runner, find ${name}'s runner and click "Reconnect runner" (or "Start runner" if it is stopped). Do not use "Update runners" for this. If it goes offline again, tell the CEO what the page says.`;
+  const steps = (name: string) => `Open Settings → Server and runner → Runner, find ${name}'s runner and click "Reconnect runner" (or "Start runner" if it is stopped). Do not use "Update runners" for this. If it goes offline again, tell the CEO what the page says.`;
 
   const guardFaultOf = async (companyId: string) => (await deps.guardFault?.(companyId).catch(() => null)) ?? null;
   /** A runner kept paused because its network guard won't start: pressing Start would not help, so the advice differs (BOS-382). */
-  const frozenAdvice = (name: string, reason: string) => `${name}'s runner is paused on purpose, with its work kept, because its network guard will not start (${reason}). Boss Man keeps trying and the runner carries on by itself once the guard works. Nothing is lost. If this lasts, open Settings > Server and runner and click "Restart" on ${name}'s runner, and tell the CEO what the page says.`;
+  const frozenAdvice = (name: string, reason: string) => `${name}'s runner is paused on purpose, with its work kept, because its network guard will not start (${reason}). Boss Man keeps trying and the runner carries on by itself once the guard works. Nothing is lost. If this lasts, open Settings → Server and runner → Runner and click "Restart" on ${name}'s runner, and tell the CEO what the page says.`;
 
   async function clear(runnerId: string, name: string, back = true) {
     const cleared = await db
@@ -164,6 +164,13 @@ export function runnerWatchService(db: Db, deps: RunnerWatchDeps) {
             from: "ceo",
             kind: "alert",
             dedupeKey: runnerOfflineKey(r.id),
+            // BOS-3075: the question above is written to the CEO. While the CEO holds the card the owner's
+            // "Being handled by the team" fold shows this line instead: written to the owner, saying who acts.
+            context: {
+              ownerLine: fault
+                ? `${r.name}'s runner is paused on purpose because its network guard will not start, so agents cannot start work. Nothing is lost and it carries on by itself once the guard works. The CEO is looking into it; nothing for you to do yet. This clears by itself.`
+                : `${r.name}'s runner is offline (${minutes}+ minutes), so agents cannot start work. The CEO is looking into it, and you were sent a notice. To fix it yourself now: open Settings → Server and runner → Runner and click "Reconnect runner" (or "Start runner" if it is stopped). This clears by itself when the runner reconnects.`,
+            },
           });
           carded.add(r.id);
         } catch (err) {
