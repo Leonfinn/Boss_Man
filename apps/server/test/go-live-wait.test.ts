@@ -161,6 +161,8 @@ describe("after-merge checks wait for go-live", () => {
     const c = await ctx.agent(ctx.dev.id);
     const card = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the panel show the host?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: id, criterion: 1, optionVerdicts: { Yes: "pass", No: "fail" }, triedFirst: "Looked at it myself; only the owner sees their server.", ownerMustDo: false } }));
     expect(card).toContain("isn't live yet");
+    // BOS-3050 (N4a): the goLiveWait column is set, so releaseGoLiveWaiters will wake it: the promise stands.
+    expect(card).toContain("Boss Man wakes you when it is live");
     expect(textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "done", summary: "1 pass" } }))).toContain("isn't live yet");
     // The deploy lands.
     await serverRuns(NEW);
@@ -223,6 +225,9 @@ describe("after-merge checks wait for go-live", () => {
     // A card that names a criterion is still held.
     const held = textOf(await c.callTool({ name: "raise_decision", arguments: { ...ask, question: "Does it show?", criterion: 1, optionVerdicts: { Yes: "pass", No: "fail" } } }));
     expect(held).toContain("isn't live yet");
+    // BOS-3050 (N4a): no goLiveWait column on this row, so no go-live wake is booked and none is promised.
+    expect(held).toContain("Nothing will wake you when it goes live (no go-live wait is booked for it), so call schedule_check");
+    expect(held).not.toContain("Boss Man wakes you when it is live");
     await serverRuns(NEW);
     const live = textOf(await c.callTool({ name: "raise_decision", arguments: { ...ask, question: "Is it live now?" } }));
     const rows = await ctx.db.select({ question: decisions.question }).from(decisions);

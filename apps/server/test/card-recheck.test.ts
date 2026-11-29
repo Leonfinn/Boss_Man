@@ -3,12 +3,12 @@
 // 30 more, then it returns to the owner saying plainly who failed to re-check it.
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, runs, tickets } from "../src/db/schema.js";
+import { decisions, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { closeInvalidCards, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "../src/services/card-validity.js";
 import { ownerActed, recheckDeadlines, STATE_CHANGE_GRACE_MS, ticketStateChanged } from "../src/services/stale-requests.js";
@@ -227,6 +227,38 @@ describe("question cards: replaced only when asked, or repeated (BOS-1193)", () 
     const bad = await mcp.callTool({ name: "raise_decision", arguments: { replaces: ceoOwn.id, question: "Take over that question", options: ["A", "B"], recommended: "A", triedFirst: "Looked" } });
     expect(isError(bad)).toBe(true);
     expect((await cardOf(c, ceoOwn.id)).status).toBe("open");
+  });
+});
+
+// BOS-3050 (F1): a ticket a card Boss Man closed by itself frees gets the "unblocked" wake its "Starts when …" note promises.
+describe("a ticket freed by a card Boss Man closes is woken (BOS-3050)", () => {
+  const unblockedWakes = async (c: S, ticketId: string) => (await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticketId), eq(wakes.reason, "unblocked"))));
+  it("a replaced card that held the ticket: Ready, with one unblocked wake for the assignee", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Waiting on a card");
+    const old = await ask(c, "Shall I wait for the build?", t.id);
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
+    const mcp = await c.mcp(c.worker.id);
+    // The new card holds no ticket, so closing the old one frees it.
+    const r = await mcp.callTool({ name: "raise_decision", arguments: { replaces: old.id, question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", triedFirst: "Checked the live state" } });
+    expect(isError(r)).toBe(false);
+    const [row] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
+    expect(row!.systemState).toBe("ready");
+    expect(row!.stateNote).toMatch(/Starts when Engineer has a free slot/);
+    const woken = await unblockedWakes(c, t.id);
+    expect(woken).toHaveLength(1);
+    expect(woken[0]!.agentId).toBe(c.worker.id);
+  });
+  it("an answer to a card that turned out dead closes it and wakes the ticket it freed", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Merged meanwhile");
+    const card = await ask(c, "Which colour for the footer?", t.id);
+    await c.db.update(tickets).set({ systemState: "blocked", mergeCommit: "a".repeat(40) }).where(eq(tickets.id, t.id));
+    await expect(c.decisions.answer(card.id, "Yes")).rejects.toThrow(/no longer valid/);
+    expect((await cardOf(c, card.id)).status).toBe("withdrawn");
+    const [row] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
+    expect(row!.systemState).toBe("ready");
+    expect(await unblockedWakes(c, t.id)).toHaveLength(1);
   });
 });
 
