@@ -162,6 +162,8 @@ fi
 # Node 22.6+ loads config.ts itself with --experimental-strip-types. A Node older than that says so and the check says it could not run.
 # GitHub CI runs this test's no-daemon half on every branch; that is what the fix asks for, and the full check runs the tip's copy.
 spec_env() { node --experimental-strip-types apps/updater/scripts/spec-env-refused.mjs "$@"; }
+# A code line naming the parser also makes a config.ts change run this test (scripts/shell-tests-for-changes.sh reads code lines only).
+[ -f apps/updater/src/config.ts ] || bad "apps/updater/src/config.ts is missing: the UPDATER_SPEC_ENV check runs the updater's parser from it"
 if [ -x "$(command -v node)" ]; then
   rrc=0; rout="$(spec_env docker-compose.images.yml 2>&1)" || rrc=$?
   if [ "$rrc" -eq 0 ]; then ok "the updater accepts docker-compose.images.yml's UPDATER_SPEC_ENV block"
