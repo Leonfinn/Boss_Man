@@ -97,4 +97,34 @@ describe("one count phrase, one number (BOS-3043)", () => {
     expect(screen.getByTestId("standing-waitingGoLive").textContent).toContain("2 waiting for go-live");
     expect(phrasesWithTwoNumbers(pageText())).toEqual([]);
   });
+
+  // BOS-3081: a busy-agent card sits in the lane (heading 3) but is left out of the strip's "in progress" (2). The
+  // heading and the card must say what is left out, so the two numbers do not read as a fault.
+  it("Board: an In progress card left out of the count says so", async () => {
+    const busyBoard = {
+      ...board,
+      columns: [
+        {
+          ...board.columns[0]!,
+          tickets: [...board.columns[0]!.tickets, card({ id: "b1", title: "Busy one", systemState: "in_progress", wipExempt: "busy", busyOnNumber: 3 }), card({ id: "b2", title: "Plan one", systemState: "in_progress", wipExempt: "plan" })],
+        },
+        board.columns[1]!,
+      ],
+    };
+    stubFetchByUrl({
+      "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "App", repoUrl: null }],
+      "/api/projects/p1/board": busyBoard,
+      "/api/companies/c1/features": { settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 0, features: [] },
+      "/api/companies/c1/objectives": [],
+      "/api/companies/c1/watchdog": { enabled: false },
+      "/api/risk-tiers": [],
+    });
+    render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
+    const note = await screen.findByTestId("lane-busy-left-out");
+    // One busy-agent card and one plan-with-owner card: both are left out, so the hint counts both.
+    expect(note.textContent).toContain('2 left out of "in progress" above');
+    expect(screen.getByText(/Not counted in "in progress": plan with owner/)).toBeTruthy();
+    expect(screen.getByText(/right now\. Not counted in "in progress"\./)).toBeTruthy();
+    expect(screen.getByTestId("standing-inProgress").textContent).toContain("2 in progress");
+  });
 });
