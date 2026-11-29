@@ -41,11 +41,11 @@ const KEEP_TICKETS = 20;
 const KEEP_OTHER_COMMITS = 30;
 
 /** BOS-2884: what the card says about the scripts the server's deployer runs as administrator. */
-export function rootRunWords(files: string[]): string {
+export function rootRunWords(files: string[], back?: { from: string; src: string; cmd?: string }): string {
   const names = files.map((f) => f.replace(/^scripts\//, ""));
   const others = files.filter((f) => f !== "scripts/host-deployer.sh").length; // BOS-2974: only the deployer script has a way back
   const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0]!;
-  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}${others ? ` ${others === 1 ? "The other script is" : "The other scripts are"} checked to parse before ${others === 1 ? "it goes" : "they go"} in, but ${others === 1 ? "has" : "have"} no automatic way back (BOS-2974): if ${others === 1 ? "it" : "one"} breaks and later updates stop, go back by hand on the host with git reset --hard <the first version on this card>, in the install folder.` : ""}`;
+  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}${others ? ` ${others === 1 ? "The other script is" : "The other scripts are"} checked to parse before ${others === 1 ? "it goes" : "they go"} in, but ${others === 1 ? "has" : "have"} no automatic way back (BOS-2974): if ${others === 1 ? "it" : "one"} breaks and later updates stop, ${back ? `go back by hand on the machine that runs Boss Man, as root: (cd ${back.src} && git reset --hard ${back.from}) (${back.from.slice(0, 8)} is the version running now, before this update).` : "go back by hand: Boss Man can't tell the install folder or the running version here, so no command is shown. Ask us on this ticket."}` : ""}`;
 }
 
 const Available = z.object({
@@ -944,7 +944,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     for (const s of ownerChanged) risks.push(`This update changes the ${SERVICE_WORDS[s]}'s settings. Applying the update does not restart it; a separate card follows${s === "db" ? ", with a backup first" : ""}.`);
     // BOS-2884: with the host's ROOT_SCRIPTS=approve these scripts go in with this card; say which, and who runs them.
     const rootRun = target === "server" && !infra && a?.rootScripts === "approve" ? (a?.rootPaths ?? []) : [];
-    if (rootRun.length) risks.push(rootRunWords(rootRun));
+    const handBack = src && shaOk ? { from: fromCommit, src } : undefined; // BOS-3022
+    if (rootRun.length) risks.push(rootRunWords(rootRun, handBack));
     else if (hostDeployerChanged) risks.push("It changes host-deployer.sh, the script that runs deploys on your server. The hand steps include copying it into place.");
     // The host says why approve is not in effect yet (the schedule does not run the run wrapper): the one step that turns it on.
     if (!rootRun.length && target === "server" && a?.rootScripts === "hand" && a.rootReason && (a.rootPaths?.length ?? 0) > 0) {
@@ -1021,7 +1022,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         ? `Update the runners to ${short(commit)}?\n\n${alreadyRun}This rebuilds the runner containers from the version Boss Man runs (${short(commit)}); the server itself doesn't change. The new image is built and checked first. Then nothing new starts in any company; runs in progress finish (you are asked after about 30 minutes if some are still going), and each company's runner is swapped as soon as it is idle. Without the launcher the runners restart at once and cut runs off.${runnerTickets.length ? `\n\nIt also carries ${runnerTickets.map((t) => `"${t.title}"`).join("; ")}. Their only setup step is the runner update above, so they have no card of their own.` : ""}`
         : infra
           ? `Main has moved to ${short(commit)}. This update has to be applied by hand on the machine that runs Boss Man, so the steps stay on your queue until it's applied or you mark it done.${pair.afterPhone ? ` This is for after the phone update (${short(pair.afterPhone)}): deploy that card first, from your phone; the changes it lists are not repeated here.` : ""}${carries}`
-          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun)}` : ""}${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
+          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun, handBack)}` : ""}${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
     // BOS-2887: a hand card that changes the runner offers the same "then the runners" answer as the one-click card.
