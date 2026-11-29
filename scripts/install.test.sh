@@ -9,7 +9,7 @@ fail() { echo "FAIL: $*"; cat "$T/out" 2>/dev/null || true; exit 1; }
 mkdir -p "$T/bin" "$T/inst/src/scripts"
 cat >"$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
-echo "docker $*" >>"$FAKE_LOG"
+echo "docker $* [commit=${BOSSMAN_COMMIT:-unset}]" >>"$FAKE_LOG"
 exit 0
 FAKE
 cat >"$T/bin/curl" <<'FAKE'
@@ -27,6 +27,9 @@ echo "update-runner" >>"$FAKE_LOG"
 FAKE
 chmod +x "$T/inst/src/scripts/update-runner.sh"
 : >"$T/inst/src/docker-compose.yml"
+# install.sh stamps the server image with the checkout's commit (BOS-3037), so the checkout must be a repo.
+git -C "$T/inst/src" init -q && git -C "$T/inst/src" add -A && git -C "$T/inst/src" -c user.email=t@t -c user.name=t commit -qm one
+HEADSHA="$(git -C "$T/inst/src" rev-parse HEAD)"
 : >"$T/sock"
 export PATH="$T/bin:$PATH" FAKE_LOG="$T/log" FAKE_DIR="$T" BOSSMAN_DOCKER_SOCK="$T/sock"
 BOSSMAN_INSTALL_UID="$(id -u)"; BOSSMAN_INSTALL_GID="$(id -g)"
@@ -48,7 +51,7 @@ for l in COMPOSE_PROFILES=launcher BOSSMAN_LAUNCHER=1 BOSSMAN_BIND=192.168.1.50 
 done
 grep -qE '^POSTGRES_PASSWORD=[0-9a-f]{48}$' "$S/.env" || fail "no database password"
 grep -q '^COMPOSE_FILE=' "$S/.env" && fail "TrueNAS overlay written without --truenas"
-logged "docker compose build server launcher" || fail "server and launcher not built"
+logged "docker compose build server launcher [commit=$HEADSHA]" || fail "server and launcher not built with the checkout's commit"
 logged "update-runner" || fail "update-runner.sh not run"
 logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "health not probed on the host and port"
 [ "$(grep -c '^curl' "$FAKE_LOG")" -ge 2 ] || fail "the wait loop did not retry"
