@@ -39,6 +39,12 @@ describe("ticket page wait line (BOS-3077)", () => {
     expect(line.textContent).toMatch(/not blocked/);
   });
 
+  it("a split-out check ticket with no merge of its own, whose parent merged, says Watching for too", async () => {
+    show({ systemState: "blocked", mergeCommit: null, checksParentMerged: true, watchingFor: "No spam message reaches the inbox for three days", watchUntil: "2026-12-01T09:00:00Z" });
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toMatch(/Watching for: No spam message reaches the inbox/);
+  });
+
   it("a ticket blocked until a date says the date and the reason at the top", async () => {
     show({ systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "vendor fix lands" });
     const line = await screen.findByTestId("ticket-wait-line");
