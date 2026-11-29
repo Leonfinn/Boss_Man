@@ -431,6 +431,7 @@ a { color: inherit; text-underline-offset: 3px; }
 .g-steps li { counter-increment: g; position: relative; padding-left: 50px; min-height: 32px; }
 .g-steps li::before { content: counter(g); position: absolute; left: 0; top: -1px; width: 32px; height: 32px; border-radius: 50%; background: var(--night); color: var(--chalk); display: grid; place-items: center; font-family: var(--display); font-weight: 700; font-size: 15px; }
 .check { margin-top: 20px; padding: 14px 18px; border-radius: 10px; background: #e6f4ec; color: #14532d; display: flex; gap: 12px; }
+.check > div, .check .g-code { min-width: 0; } /* a code block inside the green box shrinks to the box's width instead of pushing past it (BOS-3065); its <pre> scrolls any long command */
 .check .tick { font-weight: 700; }
 .check p + p, .note p + p, .note p + .g-code { margin-top: 8px; }
 .g-list { margin-top: 16px; padding-left: 22px; display: grid; gap: 10px; }
