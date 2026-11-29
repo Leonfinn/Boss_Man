@@ -705,7 +705,7 @@ function RecentUpdates({ rows, liveRows, older, progress, wait, maint, queued }:
             return (
               <li key={r.id} className="upd-row" style={{ listStyle: "none" }}>
                 <span>{when(r.at)}</span>
-                <span>{historyWhat(r)}</span>
+                <span>{historyWhat(r)}{r.result === "by_hand" && <> · <a href="#/decisions">Open its card</a></>}</span>
                 <span className={`tag ${t.tone}`}>{t.tag}</span>
                 {waitsOn && <span className="muted" style={{ fontSize: 13, gridColumn: "1 / -1" }} data-testid="waiting-on">{waitsOn}</span>}
               </li>

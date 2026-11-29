@@ -3806,6 +3806,24 @@ describe("a queued runner update, its cancel and the deploys behind it (BOS-1086
     expect(rows.find((r) => r.id === first!.id)!.result).toBe("replaced");
     expect(rows.find((r) => r.id === second!.id)!.result).toBeNull(); // the held id is the live record naming it
   });
+
+  it("BOS-3078: an approved by-hand update whose to-do is open reads by_hand; once the to-do closes it reads unknown", async () => {
+    const c = await queuedInTrial();
+    const D = "d".repeat(40);
+    const [co] = await c.db.select().from(companies);
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: co!.id, kind: "question", tier: "owner", question: "by hand", options: ["Approve"], recommendedOption: "Approve", status: "answered", answeredAt: new Date("2026-11-10T17:03:00Z"), context: { type: "self_deploy", target: "server", commit: D, changes: [], infra: true } as never })
+      .returning();
+    const [todo] = await c.db
+      .insert(decisions)
+      .values({ companyId: co!.id, kind: "question", tier: "owner", question: "apply by hand", options: ["Done"], recommendedOption: "Done", status: "open", context: { type: "owner_todo", ofDecisionId: card!.id, steps: ["x"], target: "server", commit: D } as never })
+      .returning();
+    const read = async () => ((await c.req("GET", "/api/self-deploy/history?limit=10")).json() as { id: string; result: string | null }[]).find((r) => r.id === card!.id)!.result;
+    expect(await read()).toBe("by_hand");
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, todo!.id));
+    expect(await read()).toBe("unknown");
+  });
 });
 
 describe("the combined button: deploy, then update runners after the trial (BOS-1086)", () => {
