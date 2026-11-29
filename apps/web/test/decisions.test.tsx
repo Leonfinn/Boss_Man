@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company, Decision } from "../src/api";
-import { Decisions } from "../src/pages/Decisions";
+import { Decisions, kindKeyOf } from "../src/pages/Decisions";
 import { when } from "../src/pages/Runs";
 import { clearAllDrafts } from "../src/drafts";
 
@@ -121,6 +121,11 @@ describe("decision queue", () => {
     expect(onAnswered).toHaveBeenCalled();
   });
 
+  it("the to-do an approved update leaves is tagged Waiting for you, not Question (BOS-3074)", () => {
+    expect(kindKeyOf({ kind: "question", options: ["Done, it's applied"], context: { type: "owner_todo", target: "server" } })).toBe("owner_todo");
+    expect(kindKeyOf({ kind: "question", options: ["Done, it's applied"], context: { type: "owner_todo" } })).toBe("question");
+  });
+
   it("a deploy card says what it touches, the file count and what else is needed (BOS-218)", () => {
     const d = decision({
       kind: "approval",
@@ -151,6 +156,8 @@ describe("decision queue", () => {
     render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     expect(screen.getByText("This update brings 2 changes across 5 files since the live version (aaaaaaaa → bbbbbbbb).")).toBeTruthy();
     expect(screen.getByText(/This changes both the script that runs deploys/)).toBeTruthy();
+    // BOS-3074: why it is by hand is said once (the card's own line), not again in the update block.
+    expect(screen.queryByText(/Needs applying by hand/)).toBeNull();
     expect(screen.getByText("Deployer copy: needed.")).toBeTruthy();
     expect(screen.getByText("Runner update afterwards: not needed.")).toBeTruthy();
   });

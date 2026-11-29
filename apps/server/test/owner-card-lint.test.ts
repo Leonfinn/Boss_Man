@@ -406,7 +406,7 @@ describe("R15: an agent card can't update the machine itself (DR-036, the 7 Nov 
     ])
       expect(r15(card(c)), c).toHaveLength(1);
     // The refusal points the agent at Boss Man's own card, not just saying no.
-    expect(r15(card("scripts/rebuild-live.sh"))[0]!.problem).toMatch(/open "Main has moved to 6d679f9a" card/);
+    expect(r15(card("scripts/rebuild-live.sh"))[0]!.problem).toMatch(/open "Apply update 6d679f9a on the machine that runs Boss Man" card/);
   });
 
   it("refuses a git write on the install folder, by -C, by cd, or from the host's reported folder", () => {
@@ -440,7 +440,7 @@ describe("R15: an agent card can't update the machine itself (DR-036, the 7 Nov 
 
   it("checkAsk passes the facts through, and the refusal names the open card", () => {
     const r = checkAsk({ triedFirst: TRIED, ...OPEN,steps: [step("Update it:", sh("cd /srv/bm/src && scripts/rebuild-live.sh", H))], selfDeploy: { enabled: true, openCommit: "6d679f9a" } });
-    expect(r.error).toMatch(/Main has moved to 6d679f9a/);
+    expect(r.error).toMatch(/Apply update 6d679f9a/);
     // No self-deploy facts at all: R15 is not checked, so the same card is only refused by the other rules (none here).
     expect(checkAsk({ triedFirst: TRIED, ...OPEN,steps: [step("Pin it:", sh("git -C /srv/bm/src status", H))] }).error).toBeNull();
   });

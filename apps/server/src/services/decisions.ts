@@ -677,7 +677,7 @@ export async function raiseHandApplyTodo(db: Db, d: { id: string; companyId: str
   const steps = ctx.handSteps?.length ? currentHandSteps(ctx.handSteps).filter((s) => !(thenRunners && RUNNER_UPDATE_DOES.test(s))) : [];
   return raiseOwnerTodo(db, {
     companyId: d.companyId,
-    question: `"${d.question.split("\n\n")[0]}" was approved. It's waiting for you to apply it by hand on the machine that runs Boss Man.${thenRunners ? " Once the server runs it, Boss Man updates the runners (and the launcher) by itself after the trial; you don't need to press Build and update runners." : ""}`,
+    question: `Next step: run the update${ctx.commit ? ` (${ctx.commit.slice(0, 8)})` : ""} on the machine that runs Boss Man. You approved it, but nothing has run yet. Do the numbered steps below in order, then answer "${TODO_DONE}". If the machine is busy, answer "${QUIET_FIRST}" first: Boss Man waits until it is quiet enough, and shows you when.${thenRunners ? " Once the server runs it, Boss Man updates the runners (and the launcher) by itself after the trial; you don't need to press Build and update runners." : ""}`,
     key: `${HAND_APPLY_KEY}${ctx.commit}`,
     steps: steps.length ? steps : ["Apply the approved change by hand on the server that runs Boss Man."],
     ...(thenRunners ? { thenRunners: true } : {}),

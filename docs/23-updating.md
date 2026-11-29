@@ -251,4 +251,4 @@ By hand, as in docs/35, still works for every install.
 
 `scripts/deploy.sh` says "Nothing new to deploy". The checkout is already at the newest commit. Add `--force` only if you want to rebuild anyway.
 
-The update card says "Main has moved to …" and does not deploy. The update changes a file the deployer refuses. Once you approve it, it leaves a to-do with the hand-apply steps. Apply it by hand, as in step 2, then answer the to-do **Done, it's applied**.
+The update card asks "Apply update … on the machine that runs Boss Man?" and does not deploy. The update changes a file the deployer refuses. Once you approve it, it leaves a to-do with the hand-apply steps. Apply it by hand, as in step 2, then answer the to-do **Done, it's applied**.

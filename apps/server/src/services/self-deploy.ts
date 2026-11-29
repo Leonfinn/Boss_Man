@@ -13,7 +13,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { priorityGroup } from "./priority-group.js";
-import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
+import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, TODO_FAILED, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { currentHold, endHold, FAILED_UPDATE_REASON, heldFor, holdCardLead, holdMinutes, holdStamp, linkNewDiagnosis, markWoken, openHold, pickupOf, pickupWords, PICKUP_CHASE_MS, timeOutHolds, type HoldSubject, type OwnerHold } from "./owner-holds.js";
 import { leaveClosedNotice, liveNotice, newerNotice, replacedNotice, NOTICE_MS, type ClosedNotice } from "./closed-notice.js";
@@ -860,8 +860,6 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const shaOk = isSha(commit) && isSha(fromCommit);
     const ownerChanged = target === "server" ? OWNER_SERVICES.filter((s) => a?.changedServices.includes(s)) : [];
     const bg = a?.bluegreen ?? (rec["compose.bluegreen"] === "true" ? true : rec["compose.bluegreen"] === "false" ? false : undefined);
-    const liveColour = a?.liveColour ?? rec["compose.liveColour"];
-    const colour = liveColour === "blue" || liveColour === "green" ? liveColour : null;
     // The machine's recorded name (BOS-427): every command's block says "on <host>, as root". Without it the
     // card can't say where a command runs, so no command is shown (never a guessed name).
     const host = (await deps.hosts?.())?.[0]?.name ?? null;
@@ -879,17 +877,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const noHost = NO_HOST;
     const handSteps: string[] = [];
     if (infra) {
-      handSteps.push(
-        bg === true
-          ? `This install runs blue/green${colour ? ` (the live copy is ${colour})` : ""}, so use the blue/green steps below.`
-          : bg === false
-            ? "This install runs a single server, so use the single-server steps below."
-            : "Boss Man can't tell whether this install runs blue/green or a single server, so the apply and rollback commands are not shown. Ask us on this ticket.",
-      );
+      // A line that is not a step (which layout this install runs) is left out: the numbered list holds only things to do (BOS-3074).
+      if (bg === undefined) handSteps.push("Boss Man can't tell whether this install runs blue/green or a single server, so the apply and rollback commands are not shown. Ask us on this ticket.");
       handSteps.push(
         src && shaOk
           ? host
-            ? step(`On the machine that runs Boss Man, pin the approved commit ${commit} with this command. The last line it prints must be exactly that commit; if it prints anything else, stop and tell us.`, cmd(`(umask 022 && cd ${src} && git checkout main && git fetch origin && git merge --ff-only ${commit} && git rev-parse HEAD)`))
+            ? step(`On the machine that runs Boss Man, pin the approved commit ${commit} with this command. The last line it prints must be exactly that commit; if it prints anything else, stop and answer "${TODO_FAILED}" on the next card, with what it printed.`, cmd(`(umask 022 && cd ${src} && git checkout main && git fetch origin && git merge --ff-only ${commit} && git rev-parse HEAD)`))
             : noHost
           : noSrc,
       );
@@ -903,15 +896,15 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
               : noHost
             : noSrc,
         );
-      handSteps.push(
-        hostDeployerChanged
-          ? src && deployer
+      // Nothing is added when host-deployer.sh didn't change: "no copy needed" is not a step (BOS-3074).
+      if (hostDeployerChanged)
+        handSteps.push(
+          src && deployer
             ? host
               ? step("Copy the changed host-deployer script into the deployer folder with this command, on the same machine. It prints the one file it copied:", cmd(`install -v -m 0750 -o root -g root ${src}/scripts/host-deployer.sh ${deployer}/host-deployer.sh`))
               : noHost
-            : "host-deployer.sh changed and has to be copied into the deployer folder, but Boss Man can't tell where the install or deployer folder is, so no command is shown. Ask us on this ticket."
-          : "host-deployer.sh didn't change; no copy needed.",
-      );
+            : "host-deployer.sh changed and has to be copied into the deployer folder, but Boss Man can't tell where the install or deployer folder is, so no command is shown. Ask us on this ticket.",
+        );
       // A server apply never restarts the database or the proxy (BOS-458). The host works out which services this update
       // changes (BOS-487): a changed one gets its own card with a backup, so this card says so plainly or says nothing.
       if (ownerChanged.length) handSteps.push(`The steps above do not apply the ${ownerChanged.map((s) => `${SERVICE_WORDS[s]}'s`).join(" or ")} new settings, and never restart ${ownerChanged.length === 2 ? "them" : "it"}. A separate card follows, with a backup first.`);
@@ -1029,7 +1022,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       (target === "runner"
         ? `Update the runners to ${short(commit)}?\n\n${alreadyRun}This rebuilds the runner containers from the version Boss Man runs (${short(commit)}); the server itself doesn't change. The new image is built and checked first. Then nothing new starts in any company; runs in progress finish (you are asked after about 30 minutes if some are still going), and each company's runner is swapped as soon as it is idle. Without the launcher the runners restart at once and cut runs off.${runnerTickets.length ? `\n\nIt also carries ${runnerTickets.map((t) => `"${t.title}"`).join("; ")}. Their only setup step is the runner update above, so they have no card of their own.` : ""}`
         : infra
-          ? `Main has moved to ${short(commit)}. This update has to be applied by hand on the machine that runs Boss Man, so the steps stay on your queue until it's applied or you mark it done.${pair.afterPhone ? ` This is for after the phone update (${short(pair.afterPhone)}): deploy that card first, from your phone; the changes it lists are not repeated here.` : ""}${carries}`
+          ? `Apply update ${short(commit)} on the machine that runs Boss Man?\n\nPressing Approve doesn't change anything yet: it puts the commands on your queue as the next card, and you run them on that machine yourself.${pair.afterPhone ? ` This is for after the phone update (${short(pair.afterPhone)}): deploy that card first, from your phone; the changes it lists are not repeated here.` : ""}${carries}`
           : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun, handBack)}` : ""}${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
@@ -1062,7 +1055,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // approval of an older card would still deploy the newest checked commit, but two cards for one update only confuse.)
       // Free each one's dedupe key, as every other withdraw does, or a later offer for the same commit is silently dropped (Freddy).
       // BOS-739: each leaves a notice where it was, naming this card to follow instead.
-      const label = infra ? `Main has moved to ${short(commit)}` : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}`;
+      const label = infra ? `Apply update ${short(commit)} on the machine that runs Boss Man` : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}`;
       // BOS-2783: a hand card whose server part is live already isn't covered by the newer card's code alone: its notice
       // says which of its steps outside the server are still to do (they are on their own card), or that none are.
       // BOS-2901: a phone card and the hand card that follows it are two cards for one stretch of main, kept side by side.
@@ -1086,7 +1079,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         .from(decisions)
         .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
       const includes = carried.length ? ` It includes ${carried.join("; ")}.` : "";
-      const newerLabel = `Main has moved to ${short(commit)}`;
+      const newerLabel = `Apply update ${short(commit)} on the machine that runs Boss Man`;
       for (const t of todos) {
         const c = t.context as Extract<DecisionContext, { type: "owner_todo" }>;
         // A phone card is for an earlier commit than the hand to-do it sits beside: it does not cover it (BOS-2901).
