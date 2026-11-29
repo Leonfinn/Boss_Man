@@ -651,7 +651,9 @@ if [[ $(id -u) == 0 ]]; then
   ((took < 120)) || fail "a leftover reporter child stretched the tick past its limit ($took s) (BOS-2890)"
   pkill -f "sleep 600\.$detach_marker" 2>/dev/null || true
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
-  # Jane's blocking 2: a checkout owned by root, and one owned by a docker-group user, publish nothing and say why.
+  # Jane's blocking 2: a checkout owned by root publishes nothing and says why. A docker-group owner DOES publish: the
+  # reporter runs with `--clear-groups`, so it never has the docker group and cannot reach the socket (BOS-2890, Dougal
+  # and Freddy round 5). Refusing the docker group broke the documented install, where the owner is in that group.
   rm -f "$RO/deployer/outbox/host.json"
   chown -R root "$RO/src"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
@@ -663,8 +665,8 @@ if [[ $(id -u) == 0 ]]; then
   rm -f "$RO/deployer/outbox/host.json"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   if id -nG "$TEST_OWNER" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
-    [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a docker-group checkout owner still published a report (BOS-2890)"
-    has "$T/out" "docker group"
+    [[ -e $RO/deployer/outbox/host.json ]] || fail "a docker-group checkout owner published no report (BOS-2890, the run clears groups, so it is safe)"
+    hasnt "$T/out" "docker group"
     gpasswd -d "$TEST_OWNER" docker >/dev/null 2>&1 || true
   fi
   # Jane's blocking (symlink hole): the reporter runs as the checkout's owner and must not be able to write into, or

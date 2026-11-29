@@ -710,8 +710,9 @@ refresh_available() {
 #   - The run is its own session and is killed as a whole at the limit (`setsid` + `kill -- -pgid`), so a child left
 #     behind holds nothing of root's; it may only survive as the checkout's owner. The files are capped at 2 MiB each
 #     while they are written (`prlimit --fsize`) and stderr is read at most 64 KiB.
-#   - If that user OWNS the checkout but is root, or is in the docker group, the reporter is not run at all and root
-#     logs one line: it would be a way to run as root, or to reach the docker socket (Jane's blocking 2).
+#   - If that user OWNS the checkout but is root, the reporter is not run at all and root logs one line: it would be a
+#     way to run as root. A docker-group owner is not refused: the run drops supplementary groups (`--clear-groups`), so
+#     it never has the docker group and cannot reach the docker socket (BOS-2890, Dougal and Freddy round 5).
 # The reporter is given a short environment, not this script's whole one (root's cron may have filled it with secrets):
 # PATH, the settings it reads, and the facts root read for it (BOSSMAN_REPORT_ENV). Its one warning line goes to this
 # script's log. Exit 0 when a report was published; 1 with one line on stderr when there was none (the caller logs it
@@ -976,15 +977,10 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   [[ $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]] || BOSSMAN_REPORT_HOLD_SIZE=""
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then
-    # As root: run it as the checkout's owner, by NUMBER, and refuse the docker-group owners that would be a way back to
-    # root or to the docker socket. Both are a log line and no report, never a run. (uid 0 was refused above, first.)
-    local docker_gid=""
-    docker_gid="$(stat -c %g /var/run/docker.sock 2>/dev/null || true)"
-    if [[ -z $docker_gid || ! $docker_gid =~ ^[0-9]{1,10}$ ]]; then docker_gid="$(getent group docker 2>/dev/null | cut -d: -f3 || true)"; fi
-    if [[ -n $docker_gid && $docker_gid =~ ^[0-9]{1,10}$ ]] && id -G "$uid" 2>/dev/null | tr ' ' '\n' | grep -qx "$docker_gid"; then
-      printf 'host reporting skipped: the checkout %s is owned by uid %s, who is in the docker group, so the report would reach the docker socket.\n' "$REPO" "$uid" >&2
-      report_stale "the checkout's owner is in the docker group; the report is not taken"; return 1
-    fi
+    # As root: run it as the checkout's owner, by NUMBER. A root-owned checkout is refused above (uid 0), because that
+    # would run merged code as root. A docker-group owner is NOT refused: the reporter is started with `--clear-groups`,
+    # so it never carries the owner's supplementary docker group and cannot reach the docker socket (BOS-2890, Dougal
+    # and Freddy round 5). Refusing it broke the documented install, where the checkout's owner is in the docker group.
     # One folder for this run under the deployer folder (root:root 755 on every host), mode 711 so the checkout's owner
     # can reach in but not list it. It cannot sit under state/: that is root:root 700 by docs/09, so a run dropped to the
     # owner could not even open its own copy of the reporter. Removed after the run.
