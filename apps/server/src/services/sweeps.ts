@@ -1006,6 +1006,40 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   }
 
   /**
+   * BOS-2997: a Backlog ticket's re-check date has passed. Its assignee is woken (the CEO when it has none, or its assignee
+   * is paused or gone) with the reason it was parked. Nothing is moved: the ticket stays in Backlog, and the one who wakes
+   * decides. The date is cleared in the same write that claims the ticket, so each date wakes once, even with two passes at once.
+   */
+  async function wakeDueBacklog(t: Date) {
+    const rows = await db
+      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, number: tickets.number, prefix: companies.ticketPrefix, assigneeAgentId: tickets.assigneeAgentId, reason: tickets.blockedUntilReason })
+      .from(tickets)
+      .innerJoin(companies, eq(companies.id, tickets.companyId))
+      .where(and(eq(tickets.systemState, "backlog"), isNotNull(tickets.blockedUntil), lte(tickets.blockedUntil, t), eq(companies.paused, false)));
+    let woken = 0;
+    for (const r of rows) {
+      const [claimed] = await db
+        .update(tickets)
+        .set({ blockedUntil: null, blockedUntilReason: null })
+        .where(and(eq(tickets.id, r.id), eq(tickets.systemState, "backlog"), isNotNull(tickets.blockedUntil), lte(tickets.blockedUntil, t)))
+        .returning({ note: tickets.stateNote });
+      if (!claimed) continue;
+      const [owner] = r.assigneeAgentId ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, r.assigneeAgentId), eq(agents.paused, false), isNull(agents.retiredAt))) : [];
+      const [ceo] = owner ? [] : await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, r.companyId), eq(agents.role, "ceo"), eq(agents.paused, false), isNull(agents.retiredAt)));
+      const who = owner?.id ?? ceo?.id;
+      if (!who) continue;
+      await opts.wake({
+        agentId: who,
+        ticketId: r.id,
+        reason: "backlog re-check",
+        note: `${ticketRef(r.prefix, r.number) ?? r.id} "${r.title}" has sat in Backlog with a re-check date, and the date has passed${r.reason ? ` (it was parked for: ${r.reason})` : ""}. Read its note: ${claimed.note?.trim() || "(none)"}. If what it waited for has happened, assign it and move it to ready (or start it); if not, move it to Backlog again with a new blocked_until, or close it. Boss Man moved nothing.${owner ? "" : " It has no active assignee, so you are asked."}`,
+      });
+      woken++;
+    }
+    return woken;
+  }
+
+  /**
    * BOS-1509: the plan's "deadline passed" card in the states missedWork doesn't look at (Backlog, Blocked, Review).
    * A ticket moved out of Ready or In progress used to lose its plan's deadline card for good. One card per plan.
    */
@@ -1523,8 +1557,27 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         )
         .orderBy(asc(sql`coalesce(${tickets.wipHeldAt}, ${tickets.lastActivityAt})`))
         .limit(IDLE_ASK_TICKETS);
+      // BOS-2997: Backlog tickets assigned to the idle agents themselves, oldest first. They are "gated" work somebody parked and
+      // nobody re-checked, so the CEO sees them next to the idle agent's name instead of being told there is nothing to do.
+      const parkedRows = await db
+        .select({ ticket: tickets, prefix: companies.ticketPrefix, owner: agents.name })
+        .from(tickets)
+        .innerJoin(companies, eq(companies.id, tickets.companyId))
+        .innerJoin(agents, eq(agents.id, tickets.assigneeAgentId))
+        .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "backlog"), inArray(tickets.assigneeAgentId, people.map((p) => p.id))))
+        .orderBy(asc(tickets.stateChangedAt), asc(tickets.createdAt))
+        .limit(IDLE_ASK_TICKETS * 2);
+      const parkedLines: string[] = [];
+      for (const { ticket, prefix, owner } of parkedRows) {
+        if (parkedLines.length >= IDLE_ASK_TICKETS) break;
+        // One waiting on an open link is released by that link; the others have only a note, or a date.
+        if (await isBlocked(ticket.id)) continue;
+        const note = ticket.stateNote?.replace(/\s+/g, " ").trim().slice(0, 200);
+        const recheck = ticket.blockedUntil ? (ticket.blockedUntil.getTime() <= t.getTime() ? `re-check date passed ${ticket.blockedUntil.toISOString().slice(0, 10)}` : `re-check ${ticket.blockedUntil.toISOString().slice(0, 10)}`) : "no re-check date";
+        parkedLines.push(`- ${ticketRef(prefix, ticket.number) ?? ticket.id} "${ticket.title}" (assigned to ${owner}, in Backlog since ${ticket.stateChangedAt.toISOString().slice(0, 10)}, ${recheck}${ticket.urgent ? ", urgent" : ""}${ticket.risk ? `, ${ticket.risk} risk` : ""})${note ? `: ${note}` : ""}`);
+      }
       // Nothing to offer is itself the alarm once it has lasted (BOS-1662): before, the sweep went quiet here.
-      if (!open.length && !heldRows.length) {
+      if (!open.length && !heldRows.length && !parkedLines.length) {
         stuckOrUnjudged.add(companyId);
         if (await tellCeoNothingStarts(t, companyId, ceo.id, people, free)) asked++;
         continue;
@@ -1548,7 +1601,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         const marks = [ticket.systemState, ticket.urgent ? "urgent" : null, ticket.noCode ? "no code, needs no check slot" : null, ticket.planFirst ? "plan first" : null, ticket.risk ? `${ticket.risk} risk` : null].filter(Boolean).join(", ");
         top.push(`- ${ticketRef(prefix, ticket.number) ?? ticket.id} "${ticket.title}" (${marks})`);
       }
-      if (!top.length && !heldRows.length) {
+      if (!top.length && !heldRows.length && !parkedLines.length) {
         stuckOrUnjudged.add(companyId);
         if (await tellCeoNothingStarts(t, companyId, ceo.id, people, free)) asked++;
         continue;
@@ -1567,6 +1620,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ``,
         ...(top.length ? [`Unassigned tickets, most important first${lineLong ? ` (no-code first: ${waiting} tickets wait to merge)` : ""}:`, ...top, ``] : []),
         ...(heldLines.length ? [`Assigned, but held by a WIP limit for over 30 minutes (each line names the limit; Boss Man doesn't move these; move one to an idle agent with assign_ticket if it fits: check its plan, branch and risk first):`, ...heldLines, ``] : []),
+        ...(parkedLines.length ? [`Parked in Backlog and assigned to these idle agents, longest parked first (Boss Man moves nothing: check whether what each waited for has happened; if so, move it to ready for its agent):`, ...parkedLines, ``] : []),
         `Give an idle agent its next ticket with assign_ticket and move it to ready; Boss Man then starts it in a free slot. Match the role, keep plan-first and risky work for agents who can carry it, and leave an agent idle if nothing fits. You are asked again only when this list changes.`,
       ].join("\n");
       if (lastAsks[0]?.note?.endsWith(`\n${body}`)) continue;
@@ -1825,6 +1879,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const urgentIdleResult = held ? { woken: 0 } : await step("urgent idle", () => urgentIdle(t), { woken: 0 });
       const releasedResult = held ? { released: 0, parked: 0 } : await step("release unblocked", () => releaseUnblocked(), { released: 0, parked: 0 });
       if (!held) releasedResult.released += await step("release stranded blocked", () => releaseStrandedBlocked(t), 0);
+      // BOS-2997: a Backlog ticket's re-check date has passed: its assignee (or the CEO) is woken; nothing is moved.
+      if (!held) await step("backlog re-check", () => wakeDueBacklog(t), 0);
       // BOS-2968: a ticket held before review behind approved work that then left the merge line without merging is let go.
       if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });

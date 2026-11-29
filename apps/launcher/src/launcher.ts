@@ -6,7 +6,7 @@ import http from "node:http";
 import path from "node:path";
 import { DockerError, type Docker } from "./docker.js";
 import { ensurePack } from "./claude-pack.js";
-import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, SLUG, tokenFile, type LauncherConfig } from "./spec.js";
+import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, SLUG, tokenFile, type LauncherConfig } from "./spec.js";
 
 const TOKEN = /^bmr_[A-Za-z0-9_-]{20,200}$/;
 const MAX_BODY = 4096;
@@ -62,7 +62,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     const c = await docker.inspect(containerName(slug, cfg.stack));
     if (!c) return null;
     const labels = c.Config.Labels ?? {};
-    if (labels[LABEL] !== "1" || labels[COMPANY_LABEL] !== slug) throw new LauncherError(409, `A container called ${containerName(slug, cfg.stack)} exists that the launcher didn't make; it won't touch it.`);
+    if (labels[LABEL] !== "1" || labels[COMPANY_LABEL] !== slug || otherInstall(labels, cfg)) throw new LauncherError(409, `A container called ${containerName(slug, cfg.stack)} exists that the launcher didn't make; it won't touch it.`);
     return c;
   }
 
@@ -71,7 +71,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     const g = await docker.inspect(netguardName(slug, cfg.stack));
     if (!g) return null;
     const labels = g.Config.Labels ?? {};
-    if (labels[NETGUARD_LABEL] !== "1" || labels[COMPANY_LABEL] !== slug) throw new LauncherError(409, `A container called ${netguardName(slug, cfg.stack)} exists that the launcher didn't make; it won't touch it.`);
+    if (labels[NETGUARD_LABEL] !== "1" || labels[COMPANY_LABEL] !== slug || otherInstall(labels, cfg)) throw new LauncherError(409, `A container called ${netguardName(slug, cfg.stack)} exists that the launcher didn't make; it won't touch it.`);
     return g;
   }
 
@@ -224,6 +224,19 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     }
   }
 
+  /**
+   * BOS-2904: before this change an image install's runners had the plain names (boss-man-runner-<company>) and no stack label, so the
+   * listing above no longer sees them. A container under the old name that is this install's own (see legacyOwn) is removed, guard
+   * first, so each company ends with one runner under the new name. Anything else under that name isn't ours to judge and stays.
+   */
+  async function retireLegacy(slug: string) {
+    if (!legacyActive(cfg)) return;
+    const g = await docker.inspect(netguardName(slug));
+    if (g && legacyOwn(g.Config.Labels, "netguard", slug, cfg, g.Mounts)) await removeSettled(docker, g.Id);
+    const r = await docker.inspect(containerName(slug));
+    if (r && legacyOwn(r.Config.Labels, "runner", slug, cfg, r.Mounts)) await removeSettled(docker, r.Id);
+  }
+
   async function create(slug: string, image?: string) {
     // Every bind source must exist first: Docker would make a missing one owned by root, which the runner can't write.
     for (const [sub] of MOUNTS) mkdirSync(path.join(companyDir(cfg, slug), sub), { recursive: true, mode: 0o700 });
@@ -232,6 +245,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     // blocks the runner: a failure means Claude is absent on this runner, and OpenCode and Codex keep working.
     const packReady = await ensurePack(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
     if (!packReady) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
+    await retireLegacy(slug);
     const old = await ours(slug);
     if (old) await removeSettled(docker, old.Id);
     // A daemon that won't say (or a fake in a test) just means "unknown" in the runner's platform fingerprint.
@@ -347,6 +361,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
 
     /** Stops and removes the runner and its token. Its workspaces, journal and sessions stay. */
     remove: (slug: string) => locked(slug, async () => {
+      await retireLegacy(slug);
       const c = await ours(slug);
       const g = await guardOf(slug);
       if (g) await docker.remove(g.Id);
@@ -361,7 +376,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     async list(): Promise<RunnerStatus[]> {
       const all = await docker.list(listLabel(cfg.stack));
       const current = await docker.imageId(runnerImageOf(cfg));
-      const mine = all.filter((c) => SLUG.test(c.Labels[COMPANY_LABEL] ?? "") && c.Names.includes(`/${containerName(c.Labels[COMPANY_LABEL]!, cfg.stack)}`));
+      // BOS-2904: a runner stamped with another install's label is never ours, whatever its name.
+      const mine = all.filter((c) => !otherInstall(c.Labels, cfg) && SLUG.test(c.Labels[COMPANY_LABEL] ?? "") && c.Names.includes(`/${containerName(c.Labels[COMPANY_LABEL]!, cfg.stack)}`));
       return Promise.all(
         mine.map(async (c) => {
           const slug = c.Labels[COMPANY_LABEL]!;

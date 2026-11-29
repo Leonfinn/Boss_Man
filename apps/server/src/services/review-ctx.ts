@@ -7,6 +7,7 @@ import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, deployTargets, projects, runners, settings, tickets } from "../db/schema.js";
 import { addTicketDependency } from "./ticket-links.js";
+import { openLongWatchChecks } from "./after-merge-check-tickets.js";
 import type { runnersService } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import type { workService } from "./work.js";
@@ -366,6 +367,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: t.id, commit, at: mergedAt, files });
     await announceMerged(t.id);
     if (carry) t = { ...t, acceptanceCriteria: carry.criteria, stateNote: carry.note };
+    // BOS-3016: a criterion carried over as after merge that names a watch gets its own check ticket, as at create_ticket.
+    // The merge has landed, so a failure here must not undo it: the criterion then stays on the ticket as before.
+    if (carry) await openLongWatchChecks(db, deps.work, t.id, { byAgentId: null }).catch(() => undefined);
     await lineEvent(db, t, { event: "merged", commit });
     if (commit) await tellCeoLiveFix(t, commit).catch(() => undefined);
     if (commit) await pagePriorityMerge(t).catch(() => undefined);

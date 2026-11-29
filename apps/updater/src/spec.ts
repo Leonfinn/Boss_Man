@@ -152,8 +152,8 @@ export type HelperRelease = { version: string; launcher: string; runner: string;
 /**
  * BOS-2804: what ties the launcher's work to this install. The pack volume is the one compose declares and the updater fills (so a
  * runner reads the pack the updater installed, not a second `boss-man-claude-pack`); the install label goes on every runner, guard and
- * pack installer the launcher makes, so removing an install by label removes them too. BOSSMAN_STACK is not set here: it would change
- * the names and labels the launcher adopts its running runners by.
+ * pack installer the launcher makes, so removing an install by label removes them too. BOSSMAN_STACK is not set here: the launcher
+ * derives the name part from the install label itself (BOS-2904), and replaces runners from before that change, which have the plain names.
  */
 export const launcherInstallEnv = (cfg: SwapReady): string[] => [`BOSSMAN_CLAUDE_PACK_VOLUME=${cfg.packVolume}`, `BOSSMAN_INSTALL_LABEL=${cfg.installLabel}`];
 

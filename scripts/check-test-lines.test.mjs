@@ -19,6 +19,12 @@ test("flags the four shapes", () => {
   assert.deepEqual(rules('const head = readFileSync(join(dir, "a.log"), "utf8").slice(0, 200);'), ["fixed-length-read@1"]);
 });
 
+test("shell: a glob like /* is not a comment, so a later marker exempts only its own line (BOS-3007)", () => {
+  const src = 'ls "$d"/*.test.ts\nx 2>/dev/null\n# test-lines-ok: fixture\ny 2>/dev/null\nz 2>/dev/null # */\n';
+  assert.deepEqual(rules(src, { shell: true }), ["hidden-stderr@2", "hidden-stderr@5"]);
+  assert.deepEqual(rules("a // b\nc 2>/dev/null\n", { shell: true }), ["hidden-stderr@2"]);
+});
+
 test("allows polling loops, helpers, yields, baselines and the marker", () => {
   assert.deepEqual(rules("while (!ready() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));"), []);
   assert.deepEqual(rules("for (let i = 0; i < 50; i++) {\n  if (ok()) break;\n  await new Promise((r) => setTimeout(r, 100));\n}"), []);
@@ -120,6 +126,48 @@ test("end to end: a new hit in a tracked test file fails with file, line and the
     const shellHit = run();
     assert.equal(shellHit.status, 1);
     assert.match(shellHit.stderr, /scripts\/b\.test\.sh:1: echo hi 2>\/dev\/null/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--tree: a branch that lowered a baseline fails on its merge with main when main added hits to the same file (BOS-3007)", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "test-lines-tree-"));
+  try {
+    const git = (...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir, encoding: "utf8" }).trim();
+    const run = (...a) => spawnSync("node", [script, "--root", dir, ...a], { encoding: "utf8" });
+    const f = path.join(dir, "scripts", "x.test.sh");
+    mkdirSync(path.join(dir, "scripts"));
+    git("init", "-q", "-b", "main");
+    // A baseline above the count passes (only a higher count fails), so main can add hits without touching the baseline,
+    // and then the branch's lowered baseline merges with no conflict.
+    writeFileSync(f, "a 2>/dev/null\nb 2>/dev/null\nc 2>/dev/null\n");
+    writeFileSync(path.join(dir, "scripts", "test-lines-baseline.json"), JSON.stringify({ "hidden-stderr": { "scripts/x.test.sh": 5 } }, null, 2) + "\n");
+    git("add", "."); git("commit", "-q", "-m", "base: 3 hits, baseline 5");
+    git("checkout", "-q", "-b", "feature");
+    writeFileSync(f, "a\nb\nc 2>/dev/null\n");
+    assert.equal(run("--update").status, 0);
+    git("commit", "-q", "-am", "branch: 1 hit, baseline 1");
+    git("checkout", "-q", "main");
+    writeFileSync(f, "a 2>/dev/null\nb 2>/dev/null\nc 2>/dev/null\n\n\nd 2>/dev/null\ne 2>/dev/null\n");
+    git("commit", "-q", "-am", "main: 5 hits, baseline still 5");
+    assert.equal(run().status, 0, "main alone passes");
+    git("checkout", "-q", "feature");
+    assert.equal(run().status, 0, "the branch alone passes");
+    const merged = git("merge-tree", "--write-tree", "main", "feature").split("\n")[0];
+    const r = run("--tree", merged, "--merged-with", "origin/main");
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /scripts\/x\.test\.sh has 3 hidden-stderr line\(s\), the baseline allows 1/);
+    assert.match(r.stderr, /scripts\/x\.test\.sh:6: d 2>\/dev\/null/);
+    assert.match(r.stderr, /on your branch merged with origin\/main, which is what GitHub tests/);
+    // the working tree was not read: the branch's own file has 1 hit and still passes
+    assert.equal(run().status, 0);
+    // the branch's own tree passes in --tree mode too, with no "fewer hits" hint
+    const own = run("--tree", git("rev-parse", "HEAD^{tree}"));
+    assert.equal(own.status, 0, own.stdout + own.stderr);
+    assert.doesNotMatch(own.stdout, /--update/);
+    assert.equal(run("--tree", "no-such-tree").status, 1);
+    assert.equal(run("--tree", merged, "--update").status, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

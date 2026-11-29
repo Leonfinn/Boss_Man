@@ -1,6 +1,7 @@
 // The one container the launcher knows how to make (R55). Nothing here comes from a request:
 // the slug picks the company's folder and the container's name, and everything else is fixed
 // or set by the launcher's own environment when it starts.
+import { createHash } from "node:crypto";
 import path from "node:path";
 
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -178,6 +179,54 @@ export function parseInstallLabel(v: string | undefined): string | undefined {
   if (!s) return undefined;
   if (!/^[a-z0-9][a-z0-9.-]{0,100}=[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(s)) throw new Error(`BOSSMAN_INSTALL_LABEL should be key=value, like com.bossman.install=boss-man, not ${v}`);
   return s;
+}
+/**
+ * BOS-2904: the name part for an image install. The default project (boss-man) keeps today's names, so its running runners are not
+ * renamed; any other project puts its name in every runner and guard name (boss-man-<project>-runner-<company>), so two installs on one
+ * Docker host never share a name. An explicit BOSSMAN_STACK wins. Letters, digits and hyphens only (a compose project may also hold "_").
+ */
+export function stackFromInstall(installLabel: string | undefined): string | undefined {
+  const project = (installLabel ?? "").split("=").slice(1).join("=").toLowerCase();
+  if (!project || project === "boss-man") return undefined;
+  // A project that already fits the stack rules is used as it is. Any other (hyphens, "_", too long, "runner", "netguard") becomes
+  // its letters and digits plus 6 hex of a hash of the whole project, so "a_b" and "a-b" never share a name.
+  const fits = STACK.test(project) && project !== "runner" && project !== "netguard";
+  const stack = fits ? project : `${project.replace(/[^a-z0-9]/g, "").slice(0, 9)}${createHash("sha1").update(project).digest("hex").slice(0, 6)}`;
+  return parseStack(stack);
+}
+/**
+ * BOS-2904: true when this launcher's name part came from the install label (not an explicit BOSSMAN_STACK). Only then can runners
+ * from before this change (named boss-man-runner-<company>, no stack label) belong to this install.
+ */
+export const legacyActive = (cfg: { stack?: string; installLabel?: string }): boolean => !!cfg.stack && stackFromInstall(cfg.installLabel) === cfg.stack;
+/**
+ * BOS-2904: a container under the old name is ours to replace only if it is a Boss Man runner (or guard) of this company, has no
+ * stack label, and carries this very install's label. One with another install's label is never touched. One with no label (made
+ * before BOS-2803) is ours only when it mounts this install's own company folder (BOS-3015).
+ */
+export function legacyOwn(
+  labels: Record<string, string> | null | undefined,
+  kind: "runner" | "netguard",
+  slug: string,
+  cfg: { installLabel?: string; dataRoot?: string; hostDataRoot?: string },
+  mounts?: { Source?: string }[] | null,
+): boolean {
+  const [k, ...rest] = (cfg.installLabel ?? "").split("=");
+  if (!k || !rest.length || !labels) return false;
+  if (labels[kind === "runner" ? LABEL : NETGUARD_LABEL] !== "1" || labels[COMPANY_LABEL] !== slug || labels[STACK_LABEL] !== undefined) return false;
+  if (labels[k] !== undefined) return labels[k] === rest.join("=");
+  // BOS-3015: made before install labels existed (BOS-2803), so no label either way. It is ours only if it mounts this install's own
+  // company folder on the host: two installs have different data folders, so a runner of another install never mounts this one's.
+  if (!cfg.dataRoot) return false;
+  const dir = hostCompanyDir({ dataRoot: cfg.dataRoot, hostDataRoot: cfg.hostDataRoot } as LauncherConfig, slug);
+  return (mounts ?? []).some((m) => m.Source === dir || m.Source?.startsWith(dir + path.sep));
+}
+/** True when a container carries an install label naming a different install than this launcher's. */
+export function otherInstall(labels: Record<string, string> | null | undefined, cfg: { installLabel?: string }): boolean {
+  const [k, ...rest] = (cfg.installLabel ?? "").split("=");
+  if (!k || !rest.length) return false;
+  const v = labels?.[k];
+  return v !== undefined && v !== rest.join("=");
 }
 export const companyDir = (cfg: LauncherConfig, slug: string) => path.join(cfg.dataRoot, "companies", slug);
 /** The same folder as the Docker host sees it: what goes into a runner's Binds (BOS-974). */
