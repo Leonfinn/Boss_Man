@@ -75,6 +75,16 @@ if [[ $(id -u) == 0 && ( $(stat -c %u "$D") != 0 || $(stat -c %u "$DEST") != 0 )
   echo "install-deployer: $D or $DEST is not owned by root; not touching it as root." >&2; exit 1
 fi
 
+# in_watch_window: true when state/self-swap holds an epoch within the last DEPLOYER_SWAP_WINDOW_SECONDS (default 3600),
+# the same window deployer-run.sh watches. Both fall back to 3600 for a value that is not a plain number.
+MAX_AGE="${DEPLOYER_SWAP_WINDOW_SECONDS:-3600}"
+[[ $MAX_AGE =~ ^[0-9]{1,6}$ ]] || MAX_AGE=3600
+in_watch_window() {
+  local swapped=""
+  [[ -f $D/state/self-swap ]] && read -r swapped _ <"$D/state/self-swap"
+  [[ $swapped =~ ^[0-9]+$ ]] && (($(date +%s) - swapped <= MAX_AGE))
+}
+
 # put <repo path> <dest> <label>: write the commit's file beside <dest> with the deployer script's owner and mode, check it, rename it over.
 # keep_prev=1 keeps the old file as <dest>.prev (the deployer script only).
 put() {
@@ -89,9 +99,13 @@ put() {
   fi
   chmod --reference="$DEST" "$tmp"
   if [[ $(id -u) == 0 ]]; then chown --reference="$DEST" "$tmp"; fi
-  if [[ $keep_prev == 1 ]]; then
+  # BOS-2961: while the running copy is itself still in its watch window (state/self-swap is recent) it has not shown it is
+  # good, so it must not replace .prev: the older .prev is the last copy known to work, and that is what a restore needs.
+  if [[ $keep_prev == 1 ]] && ! in_watch_window; then
     cp -p "$dest" "$dest.prev.new"; TMPS+=("$dest.prev.new")
     mv -f "$dest.prev.new" "$dest.prev"
+  elif [[ $keep_prev == 1 ]]; then
+    echo "install-deployer: the running copy was swapped in less than an hour ago; $dest.prev keeps the older copy."
   fi
   mv -f "$tmp" "$dest"
 }
@@ -99,8 +113,15 @@ put() {
 did=0
 fresh="$(mktemp "$D/.host-deployer.sh.XXXXXX")"; TMPS+=("$fresh")
 fetch scripts/host-deployer.sh "$fresh" || exit 1
+failed="" freshhash=""
+# BOS-2961: deployer-run.sh restored the old copy because this one failed. Do not swap the same text back in; a script
+# whose text changed (different hash) is tried again.
+[[ -f $D/state/self-failed-hash ]] && read -r failed <"$D/state/self-failed-hash"
+freshhash="$(sha256sum "$fresh")"; freshhash="${freshhash%% *}"
 if cmp -s "$fresh" "$DEST"; then
   echo "install-deployer: the deployer copy is already current."
+elif [[ -n $failed && $failed == "$freshhash" ]]; then
+  echo "install-deployer: scripts/host-deployer.sh${COMMIT:+ at ${COMMIT:0:8}} is the copy that failed and was put back (hash ${failed:0:12}); skipping it until it changes."
 else
   bash -n "$fresh" || { echo "install-deployer: scripts/host-deployer.sh does not parse; the old copy is kept." >&2; exit 1; }
   if ((DRY)); then echo "[dry-run] would replace $DEST with scripts/host-deployer.sh${COMMIT:+ at ${COMMIT:0:8}} (old copy kept as $DEST.prev)"
@@ -108,7 +129,7 @@ else
     put scripts/host-deployer.sh "$DEST" 1 || exit 1
     mkdir -p "$D/state"
     printf '%s %s\n' "$(date +%s)" "${COMMIT:-unknown}" >"$D/state/self-swap.tmp" && mv -f "$D/state/self-swap.tmp" "$D/state/self-swap"
-    rm -f "$D/state/self-fails" "$D/outbox/self-update.json"
+    rm -f "$D/state/self-fails" "$D/state/self-req-fails" "$D/state/self-failed-hash" "$D/outbox/self-update.json"
     echo "install-deployer: the deployer copy at $DEST is updated${COMMIT:+ to ${COMMIT:0:8}}; it takes effect on the next run. The old copy is $DEST.prev."
     did=1
   fi

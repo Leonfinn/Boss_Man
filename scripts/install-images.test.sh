@@ -410,7 +410,12 @@ p_lost=""
 for id in $p_before; do case " $p_after" in *" $id "*) ;; *) p_lost="$p_lost $id" ;; esac; done
 p_new=""
 for id in $p_after; do case " $p_before" in *" $id "*) ;; *) p_new="$p_new $id" ;; esac; done
-[ -z "$p_new" ] || echo "note: new container(s) of the first install since before the second: $(for id in $p_new; do docker ps -a --filter "id=$id" --format '{{.ID}} {{.Names}} {{.Status}}'; done | tr '\n' ';')"
+if [ -n "$p_new" ]; then
+  p_new_text="new container(s) of the first install since before the second: $(for id in $p_new; do docker ps -a --filter "id=$id" --format '{{.ID}} {{.Names}} {{.Image}} {{.Status}} {{.Labels}}'; done | tr '\n' ';')"
+  echo "note: $p_new_text"
+  # A GitHub annotation, so the name can be read from the run's summary page without logging in to read the raw log (BOS-2980).
+  echo "::notice title=install-images: extra first-install container::$p_new_text"
+fi
 [ -z "$p_lost" ] && ok "none of the first install's containers was removed or recreated when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
 [ "$(docker inspect --format '{{.State.Running}}' boss-man-runner-smoke)" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"

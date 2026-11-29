@@ -79,4 +79,27 @@ sched >"$T/sched3.out"
 grep -q 'mine' "$S/etc/cron.d/boss-man-deployer" || fail "the owner's own schedule was lost"
 if grep -q 'deployer-run.sh' "$S/etc/cron.d/boss-man-deployer"; then fail "a schedule of the owner's own was rewritten"; fi
 grep -q 'no schedule written by setup-host-deployer.sh points at' "$T/sched3.out" || fail "owner not told: $(cat "$T/sched3.out")"
+# 8. BOS-2961: a copy that failed and was restored is not swapped back in; a changed script is tried again.
+R="$T/redo"; mkdir -p "$R/deployer/state"; chmod 755 "$R/deployer"
+printf '#!/usr/bin/env bash\necho good\n' >"$R/deployer/host-deployer.sh"; chmod 750 "$R/deployer/host-deployer.sh"
+printf '#!/usr/bin/env bash\necho broken\n' >"$T/src/scripts/host-deployer.sh"
+bad_hash="$(sha256sum "$T/src/scripts/host-deployer.sh")"; printf '%s\n' "${bad_hash%% *}" >"$R/deployer/state/self-failed-hash"
+out="$(BOSSMAN_DEPLOYER="$R/deployer" "$SCR")"; [[ $out == *"skipping it until it changes"* ]] || fail "failed copy not skipped: $out"
+grep -q good "$R/deployer/host-deployer.sh" || fail "failed copy swapped back in"
+[[ ! -e $R/deployer/state/self-swap ]] || fail "a skipped copy wrote a swap record"
+out="$(BOSSMAN_DEPLOYER="$R/deployer" "$SCR")"; [[ $out == *"skipping"* ]] || fail "second run did not skip: $out"
+printf '#!/usr/bin/env bash\necho fixed\n' >"$T/src/scripts/host-deployer.sh"
+BOSSMAN_DEPLOYER="$R/deployer" "$SCR" >/dev/null
+grep -q fixed "$R/deployer/host-deployer.sh" || fail "a changed script was not installed"
+[[ ! -e $R/deployer/state/self-failed-hash ]] || fail "failed-hash kept after a new swap"
+
+# 9. BOS-2961: a second swap inside the watch window keeps the older .prev; once the window has passed, .prev moves on.
+R="$T/twice"; mkdir -p "$R/deployer"; chmod 755 "$R/deployer"
+printf '#!/usr/bin/env bash\necho v1\n' >"$R/deployer/host-deployer.sh"; chmod 750 "$R/deployer/host-deployer.sh"
+twice() { printf '#!/usr/bin/env bash\necho %s\n' "$1" >"$T/src/scripts/host-deployer.sh"; BOSSMAN_DEPLOYER="$R/deployer" "$SCR" >/dev/null; }
+twice v2; grep -q v1 "$R/deployer/host-deployer.sh.prev" || fail "first swap did not keep v1"
+twice v3; grep -q v1 "$R/deployer/host-deployer.sh.prev" || fail "a second swap in the window overwrote .prev"
+grep -q v3 "$R/deployer/host-deployer.sh" || fail "second swap not installed"
+printf '%s abc\n' "$(($(date +%s) - 4000))" >"$R/deployer/state/self-swap"
+twice v4; grep -q v3 "$R/deployer/host-deployer.sh.prev" || fail ".prev did not move on after the window"
 echo "install-deployer.test.sh: ok"
