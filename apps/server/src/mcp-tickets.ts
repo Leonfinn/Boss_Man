@@ -644,7 +644,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           if (!(await managerIn(db, scope))) return fail("This ticket has no changes of its own, so it can't be merged. If its change shipped on another ticket, ask your CEO or manager to close it (set_ticket_state done, naming that ticket in the summary).");
         }
       }
-      if ((blocked_until || blocked_reason) && state !== "blocked") return fail("blocked_until and blocked_reason only go with state blocked.");
+      if ((blocked_until || blocked_reason) && state !== "blocked" && state !== "backlog") return fail("blocked_until and blocked_reason only go with state blocked or backlog.");
       if ((watching_for || watch_until) && state !== "blocked") return fail("watching_for and watch_until only go with state blocked.");
       if (watch_trigger && !watching_for?.trim()) return fail("watch_trigger goes with watching_for: say in one line what you are watching for.");
       if (watch_until && !watching_for?.trim()) return fail("watch_until goes with watching_for: say in one line what you are watching for.");
@@ -941,7 +941,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           expectedVersion: expected_version,
           outcome,
           note: summary,
-          blockedUntil: state === "blocked" ? until : undefined,
+          blockedUntil: state === "blocked" || state === "backlog" ? until : undefined,
           blockedUntilReason: blocked_reason?.trim() || null,
           fields: { ...(watching_for?.trim() ? { watchingFor: watching_for.trim(), watchUntil, watchTrigger: watch_trigger ?? null } : {}), ...(beingChecked.held ? { checkHoldAt: at } : {}), ...(gateAdded ? { acceptanceCriteria: withCriteria.criteria } : {}), ...(summary?.trim() ? { stateNote: summary.trim(), stateNoteAt: at, stateNoteStaleAt: null, lastPostAt: at } : {}), ...(carried?.length ? { stateNote: reported, stateNoteAt: at, stateNoteStaleAt: null } : {}), ...(ownerSetup !== undefined ? { ownerSetup: ownerSetup.trim() || null, ownerSetupOverride: setup?.error === null && ownerSetup.trim() ? setup.override : null } : {}), ...(ownerSetupWhy !== undefined ? { ownerSetupWhy: ownerSetupWhy.trim() || null } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped: ownerSetupIfSkipped.trim() || null } : {}), ...(fixesLive !== undefined ? { fixesLive: fixesLive.trim() || null } : {}) },
           hooks: {
