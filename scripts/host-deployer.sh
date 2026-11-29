@@ -964,25 +964,23 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       rm -rf "$run"; printf 'host reporting skipped: could not open %s.\n' "$so_file" >&2
       report_stale "root could not open the report's files"; return 1
     fi
-    # A hard 300-second limit, in a process group of its own: `timeout -k 5 300` (without --foreground) makes the run
-    # a process group and signals all of it, so `kill -- -pgid` at the end stops whatever it left behind. The run
-    # drops to the checkout's owner by uid and gid (plain `--clear-groups`, no supplementary group, so no docker group
-    # even if the passwd entry names one), with `--no-new-privs`. fd 9 (the deploy lock) and every other inherited fd
-    # are closed before the drop (Jane's blocking 1), so a leftover child can neither hold the lock nor write into the
-    # next tick's report. HOME and GIT_SSH_COMMAND are not passed (Jane's condition 4): the facts root read instead.
+    # The run is a session and process group of its own (`setsid`), with a hard 300-second limit (`timeout -k 5 300`,
+    # no --foreground: it signals its own group). After it, `kill -- -pgid` stops whatever it left behind; a child that
+    # calls setsid itself leaves the group and survives, but as the checkout's owner with nothing of root's and no
+    # deploy lock (fd 9 was closed before the drop), so it cannot block anything. The run drops to the checkout's
+    # owner by uid and gid (plain `--clear-groups`, no supplementary group, so no docker group even if the passwd
+    # entry names one), with `--no-new-privs`. fd 9 (the deploy lock) and every other inherited fd are closed before
+    # the drop (Jane's blocking 1). HOME and GIT_SSH_COMMAND are not passed (Jane's condition 4): the facts root read.
     rc=0
-    # Run the reporter in a process group of its own with NO `bash -c` wrapper and no shell function passed through
-    # it: the command is built here, and the parent's own redirects (stdout/stderr to the root-opened files, stdin
-    # from /dev/null, and fds 9 and 3-8 closed) apply to the child before it execs (Jane's blocking 1 and Freddy's
-    # blocker). Passing a function name or the file paths as words to `bash -c` puts them in the wrong place, so the
-    # reporter never ran. `timeout -k 5 300` (run by root, outside setpriv) makes its own process group and signals
-    # all of it, so `pgid=$!` is that group and `kill -- -$pgid` below stops whatever the reporter left behind
-    # (Jane's condition 1: no `--foreground`). `env -i` keeps root's own environment (and secrets) out of the run, as
-    # report_env did: only the fixed settings below and the facts' block reach it.
+    # Build the command here with NO `bash -c` wrapper and no shell function passed through it: the parent's own
+    # redirects (stdout/stderr to the root-opened files, stdin from /dev/null, and fds 9 and 3-8 closed) apply to the
+    # child before it execs (Jane's blocking 1 and Freddy's blocker). Passing a function name or the file paths as
+    # words to `bash -c` puts them in the wrong place, so the reporter never ran. `env -i` keeps root's own
+    # environment (and secrets) out of the run, as report_env did: only the fixed settings and the facts' block reach it.
     /usr/bin/env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
       BOSSMAN_REPORT_OUTBOX="$OUTBOX" BOSSMAN_REPORT_DEPLOYER_SHA="$(deployer_sha)" \
       BOSSMAN_REPORT_ENV="$(report_env_block)" \
-      /usr/bin/timeout -k 5 300 /usr/bin/prlimit --fsize=2097152 -- \
+      /usr/bin/setsid /usr/bin/timeout -k 5 300 /usr/bin/prlimit --fsize=2097152 -- \
       /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- /usr/bin/env -u HOME -u GIT_SSH_COMMAND \
       BOSSMAN_REPORT_WORK="$work" BOSSMAN_REPORT_OUT=- /usr/bin/env bash "$s" \
       1>"$so_file" 2>"$se_file" </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- &
