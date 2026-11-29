@@ -43,8 +43,9 @@ const KEEP_OTHER_COMMITS = 30;
 /** BOS-2884: what the card says about the scripts the server's deployer runs as administrator. */
 export function rootRunWords(files: string[]): string {
   const names = files.map((f) => f.replace(/^scripts\//, ""));
+  const others = files.filter((f) => f !== "scripts/host-deployer.sh").length; // BOS-2974: only the deployer script has a way back
   const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0]!;
-  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}`;
+  return `This update changes ${names.length === 1 ? "a script" : "scripts"} that run${names.length === 1 ? "s" : ""} as administrator (root) on your server: ${list}. Deploy puts ${names.length === 1 ? "it" : "them"} in with the rest.${files.includes("scripts/host-deployer.sh") ? " If the new deployer script fails twice after it is swapped in, the old copy is put back and Boss Man tells you which version failed." : ""}${others ? ` ${others === 1 ? "The other script is" : "The other scripts are"} checked to parse before ${others === 1 ? "it goes" : "they go"} in, but ${others === 1 ? "has" : "have"} no automatic way back (BOS-2974): if ${others === 1 ? "it" : "one"} breaks and later updates stop, go back by hand on the host with git reset --hard <the first version on this card>, in the install folder.` : ""}`;
 }
 
 const Available = z.object({
