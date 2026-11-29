@@ -1293,6 +1293,20 @@ has "$D/outbox/available.json" '"phonePaths": ['
 has "$D/outbox/available.json" 'docs/phone-tip-note.md'
 has "$D/outbox/available.json" '"infraPaths": ["deploy/caddy/Caddyfile"]' # the tip's own hand files still publish
 [[ $(jget "$D/outbox/available.json" phonePaths) != *Caddyfile* ]] || fail "the phone range must hold no hand file"
+# BOS-2975: with approve in effect (the run wrapper started the run), the phone card names only the root-run scripts the
+# phone deploy takes. rootPaths is the whole waiting range up to the tip; phoneRootPaths stops at phoneTip.
+export BOSSMAN_RUN_WRAPPER=1
+pR0="$(pushc .npmrc "x$RANDOM")"
+pR1="$(pushc scripts/daily-backup.sh "x$RANDOM")"
+pR2="$(pushc .npmrc "x$RANDOM")"
+pushc deploy/caddy/Caddyfile "x$RANDOM" >/dev/null
+pushc scripts/deploy.sh "x$RANDOM" >/dev/null
+handed "$pR0" deploy/caddy/Caddyfile ""
+[[ $(jget "$D/outbox/available.json" phoneTip) == "$pR2" ]] || fail "root-run phoneTip should be the newest safe commit: $(cat "$D/outbox/available.json")"
+[[ $(jget "$D/outbox/available.json" rootPaths) == *scripts/deploy.sh* ]] || fail "the tip's own root list should hold deploy.sh: $(cat "$D/outbox/available.json")"
+[[ $(jget "$D/outbox/available.json" phoneRootPaths) == "scripts/daily-backup.sh" ]] || fail "the phone card must name only daily-backup.sh: $(cat "$D/outbox/available.json")"
+unset BOSSMAN_RUN_WRAPPER
+: "$pR1"
 # the first commit after what runs is already a hand change: no phoneTip
 pB="$(pushc .npmrc "x$RANDOM")"; pushc deploy/caddy/Caddyfile "y$RANDOM" >/dev/null; pL2="$(pushc .npmrc "x$RANDOM")"
 handed "$pB" deploy/caddy/Caddyfile ""
