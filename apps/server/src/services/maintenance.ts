@@ -390,6 +390,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)));
       // BOS-2933: a wrap-up pressed during a runner update joins that hold with no tie of its own; it is tied to the swap.
       await history.event(h.since, h.kind !== "wrapup" && !h.tie ? "Wrap-up tied to: the runner update (swapping)" : wrapTieWords(h.tie));
+      // BOS-3139: the record keeps the words the owner reads, linked pieces and all.
       await history.event(h.since, `Wrap-up banner said: ${words.banner}`);
     } catch (err) {
       deps.log?.(`wrap-up record failed: ${(err as Error).message}`);
