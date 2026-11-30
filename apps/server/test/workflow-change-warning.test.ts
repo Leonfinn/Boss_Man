@@ -67,7 +67,7 @@ describe("workflow change warning (BOS-3123)", () => {
     const read = await tool("tickets", { action: "read" });
     expect(read).toContain(".github/workflows/ci.yml");
     expect(read).toContain(LINE);
-    expect(read).toContain("merge copy");
+    expect(read).toContain("joined with main to merge");
     const diff = await tool("review", { action: "diff" });
     expect(diff).toContain(`WARNING: This branch changes .github/workflows/ci.yml: ${LINE}`);
     const rec = (await ctx.req("GET", `/api/tickets/${ctx.ticket.id}/record`)).json() as { workflowWarning: string | null; filesChanged: number };

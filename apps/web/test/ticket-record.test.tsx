@@ -23,9 +23,9 @@ describe("What Boss Man recorded (BOS-2175)", () => {
 
   it("shows the workflow warning only when the server sends one (BOS-3123)", async () => {
     const base = { runs: { total: 1, errored: 0 }, spendMicros: 0, capMicros: null, lastCheck: null, filesChanged: 2 };
-    apiMock.mockResolvedValue({ ...base, workflowWarning: "This branch changes .github/workflows/ci.yml: its new or changed CI steps have not run on GitHub yet. Their first run will be the merge copy." });
+    apiMock.mockResolvedValue({ ...base, workflowWarning: "This branch changes .github/workflows/ci.yml: its new or changed CI steps have not run on GitHub yet. Their first run will be after review, when the branch is joined with main to merge." });
     render(<TicketRecord ticketId="t1" />);
-    expect((await screen.findByTestId("record-workflow-warning")).textContent).toContain("merge copy");
+    expect((await screen.findByTestId("record-workflow-warning")).textContent).toContain("joined with main to merge");
     cleanup();
     apiMock.mockResolvedValue({ ...base, workflowWarning: null });
     render(<TicketRecord ticketId="t2" />);

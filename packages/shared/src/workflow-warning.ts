@@ -11,5 +11,5 @@ export function changedWorkflowFiles(paths: readonly string[]): string[] {
 export function workflowWarningLine(files: readonly string[]): string {
   if (!files.length) return "";
   const shown = files.slice(0, 3).join(", ") + (files.length > 3 ? ` and ${files.length - 3} more` : "");
-  return `This branch changes ${shown}: its new or changed CI steps have not run on GitHub yet, because the check before review uses main's workflows. Their first run will be the merge copy.`;
+  return `This branch changes ${shown}: its new or changed CI steps have not run on GitHub yet, because the check before review uses main's workflows. Their first run will be after review, when the branch is joined with main to merge.`;
 }

@@ -14,7 +14,8 @@ describe("workflow warning (BOS-3123)", () => {
     const line = workflowWarningLine([".github/workflows/ci.yml"]);
     expect(line).toContain(".github/workflows/ci.yml");
     expect(line).toContain("have not run on GitHub yet");
-    expect(line).toContain("merge copy");
+    expect(line).toContain("joined with main to merge");
+    expect(line).not.toContain("merge copy");
   });
 
   it("names the first three files and counts the rest", () => {
