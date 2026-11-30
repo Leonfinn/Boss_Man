@@ -1740,9 +1740,9 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
               );
             })}
           </ol>
-          {/* (BOS-1497) With cards to answer, the setup checklist comes after them, folded to one line. */}
+          {/* (BOS-1497) With cards to answer, the setup checklist comes after them, folded to one line. The alarm is
+              asked for only by the top slot (BOS-3136), so this second call never draws it again. */}
           {typeof banner === "function" ? banner(true) : null}
-          {/* (BOS-3136) Only the setup checklist folds below the cards; the merge alarm was already shown at the top. */}
           </>
           )}
           {recheckCards.length > 0 && (

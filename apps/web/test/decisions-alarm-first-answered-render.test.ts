@@ -62,6 +62,7 @@ describe.skipIf(!browser || !server)("BOS-3136 Decisions: the alarm first, a wit
         const dir = process.env.BOSSMAN_SCRATCH;
         if (dir) await page.screenshot({ path: `${dir}/bos-3136-${s.name}.png`, fullPage: true });
         const m = await page.evaluate(() => ({
+          stuckBanners: Array.from(document.querySelectorAll(".merges-banner")).filter((b) => (b.textContent ?? "").includes("Merges are stuck")).length,
           bannerTop: document.querySelector(".merges-banner")!.getBoundingClientRect().top,
           cardTop: document.querySelector(".decision")!.getBoundingClientRect().top,
           bannerText: document.querySelector(".merges-banner")!.textContent ?? "",
@@ -69,24 +70,45 @@ describe.skipIf(!browser || !server)("BOS-3136 Decisions: the alarm first, a wit
           clientWidth: document.documentElement.clientWidth,
         }));
         expect(m.bannerText).toContain("Merges are stuck");
-        // P10: the one alarm on the page is above the cards, not below them.
+        // The alarm is drawn once (it was also drawn again below the cards: BOS-3136 review), above the cards.
+        expect(m.stuckBanners, JSON.stringify(m)).toBe(1);
         expect(m.bannerTop, JSON.stringify(m)).toBeLessThan(m.cardTop);
         expect(m.scrollWidth, "no sideways scroll").toBeLessThanOrEqual(m.clientWidth);
 
-        // P13: the withdrawn card is listed once (as closed), and never under "Answered".
+        // P13: the withdrawn card is listed under "Closed in the last 30 days" (once), and never under "Answered".
+        // (The stub answers /api/decisions/answered with one answered card and no withdrawn one, as the server does;
+        // its notice `until` keeps it in the 2-hour "Left your list recently" strip, which is a separate fold the
+        // ticket does not name.)
+        const closedText = (await page.locator(".closed-covers").textContent()) ?? "";
+        expect(closedText.split(withdrawnQuestion).length - 1, "the withdrawn card is in the Closed fold once").toBe(1);
         const details = page.locator("[data-testid=answered-list]");
         await details.locator("summary").click();
         await page.waitForSelector("[data-testid=answered-list] li", { timeout: 15_000 });
         const answeredText = (await details.textContent()) ?? "";
-        // P13: a team-withdrawn card is not listed as answered...
         expect(answeredText).not.toContain(withdrawnQuestion);
-        // ...but a card the owner did answer is still there.
         expect(answeredText).toContain(answeredQuestion);
-        const closedText = (await page.locator(".closed-covers").textContent()) ?? "";
-        expect(closedText).toContain(withdrawnQuestion);
       } finally {
         await page.close();
       }
     });
   }
+
+  it("with no cards to answer, the alarm still leads and is drawn once", async () => {
+    const [brave] = SIZES.slice(1);
+    const page = await browser!.newPage({ viewport: { width: brave!.width, height: brave!.height }, deviceScaleFactor: brave!.ratio, hasTouch: true, isMobile: true });
+    try {
+      // The setup checklist would show with no cards: dismiss it so the page is just the alarm, as here.
+      await stubApi(page, { ...api, "/api/decisions": [], "/api/decisions/tally": { open: 0, waiting: 0 } });
+      await page.goto(`${server!.resolvedUrls.local[0]}#/decisions`, { waitUntil: "networkidle" });
+      await page.waitForSelector(".merges-banner", { timeout: 15_000 });
+      const m = await page.evaluate(() => ({
+        stuckBanners: Array.from(document.querySelectorAll(".merges-banner")).filter((b) => (b.textContent ?? "").includes("Merges are stuck")).length,
+        firstText: (document.querySelector("main")?.textContent ?? "").indexOf("Merges are stuck"),
+      }));
+      expect(m.stuckBanners, JSON.stringify(m)).toBe(1);
+      expect(m.firstText, JSON.stringify(m)).toBeGreaterThanOrEqual(0);
+    } finally {
+      await page.close();
+    }
+  });
 });

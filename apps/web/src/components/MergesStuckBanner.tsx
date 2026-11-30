@@ -139,15 +139,18 @@ export function brakeOffSummary(view: Pick<MergeHealthView, "startBrakeOff">): B
 }
 export const brakeOffText = (b: BrakeOffSummary) => `Start brake off, ${b.waiting} waiting; suggested limit ${b.suggestedLimit}`;
 
-export function MergesStuckBanner({ stuck, slow, paused, brakeOff, companyId }: { stuck: StuckSummary | null; slow?: SlowSummary | null; paused?: PausedSummary | null; brakeOff?: BrakeOffSummary | null; companyId?: string }) {
+export function MergesStuckBanner({ stuck, slow, paused, brakeOff, companyId, part = "all" }: { stuck: StuckSummary | null; slow?: SlowSummary | null; paused?: PausedSummary | null; brakeOff?: BrakeOffSummary | null; companyId?: string; /** BOS-3136: on Decisions the alarm leads the page and the in-place banner must not draw the stuck line again. */ part?: "all" | "stuck" | "calm" }) {
   const href = companyId ? `#/merge-queue/${companyId}` : "#/merge-queue";
-  if (!stuck && !slow && !paused && brakeOff) {
+  // A part of the banner only draws its own states (BOS-3136): the alarm is "stuck" alone, the in-place banner "calm".
+  const showStuck: StuckSummary | null = part === "calm" ? null : stuck;
+  const calm = part === "stuck" ? { slow: null, paused: null, brakeOff: null } : { slow, paused, brakeOff };
+  if (!showStuck && !calm.slow && !calm.paused && calm.brakeOff) {
     return (
       <div className="merges-banner merges-banner-slow" role="status">
         <a className="merges-banner-link" href="#/settings">
           <span className="merges-banner-sym" aria-hidden="true">…</span>
           <span className="merges-banner-text">
-            <strong>{brakeOffText(brakeOff)}</strong>
+            <strong>{brakeOffText(calm.brakeOff)}</strong>
             <span>The merge line has grown for an hour and new starts are not held. Set "Hold new starts while this many merges are waiting" in Settings.</span>
           </span>
           <span className="merges-banner-go">Open Settings</span>
@@ -155,47 +158,47 @@ export function MergesStuckBanner({ stuck, slow, paused, brakeOff, companyId }: 
       </div>
     );
   }
-  if (paused) {
+  if (calm.paused) {
     return (
       <div className="merges-banner merges-banner-slow" role="status" data-merge-paused="true">
         <a className="merges-banner-link" href={href}>
           <span className="merges-banner-sym" aria-hidden="true">‖</span>
           <span className="merges-banner-text">
-            <strong>{pausedText(paused)}</strong>
-            <span>{sentence(pausedSlotsText(paused))}</span>
+            <strong>{pausedText(calm.paused)}</strong>
+            <span>{sentence(pausedSlotsText(calm.paused))}</span>
           </span>
           <span className="merges-banner-go">Open Merge queue</span>
         </a>
       </div>
     );
   }
-  if (stuck) {
-    const behind = stuck.others > 0 ? ` ${figureText("mergeQueue.behindIt", stuck.others)}.` : "";
+  if (showStuck) {
+    const behind = showStuck.others > 0 ? ` ${figureText("mergeQueue.behindIt", showStuck.others)}.` : "";
     return (
       <div className="merges-banner" role="status">
         <a className="merges-banner-link" href={href}>
           <span className="merges-banner-sym" aria-hidden="true">!</span>
           <span className="merges-banner-text">
-            <strong>Merges are stuck: {stuck.title}</strong>
+            <strong>Merges are stuck: {showStuck.title}</strong>
             <span>
-              {sentence(stuck.reason)}
+              {sentence(showStuck.reason)}
               {behind}
             </span>
-            <span>Fix: {sentence(stuck.fix)}</span>
+            <span>Fix: {sentence(showStuck.fix)}</span>
           </span>
           <span className="merges-banner-go">Open Merge queue</span>
         </a>
       </div>
     );
   }
-  if (slow) {
+  if (calm.slow) {
     return (
       <div className="merges-banner merges-banner-slow" role="status">
         <a className="merges-banner-link" href={href}>
           <span className="merges-banner-sym" aria-hidden="true">…</span>
           <span className="merges-banner-text">
-            <strong>{slowText(slow)}</strong>
-            {slow.advice ? <span>{slow.advice}</span> : null}
+            <strong>{slowText(calm.slow)}</strong>
+            {calm.slow.advice ? <span>{calm.slow.advice}</span> : null}
           </span>
           <span className="merges-banner-go">Open Merge queue</span>
         </a>
@@ -217,7 +220,7 @@ export function MergesStuckAlarmFor({ companyId }: { companyId: string | undefin
     `merge-banner-${companyId}`,
   );
   const stuck = view.data ? stuckSummary(view.data) : null;
-  return stuck ? <MergesStuckBanner stuck={stuck} companyId={companyId} /> : null;
+  return stuck ? <MergesStuckBanner stuck={stuck} companyId={companyId} part="stuck" /> : null;
 }
 
 /** The banner with its own read, for a page that has no Merge queue read of its own (Decisions). A failed read shows nothing. */
@@ -227,5 +230,5 @@ export function MergesStuckBannerFor({ companyId }: { companyId: string | undefi
     20_000,
     `merge-banner-${companyId}`,
   );
-  return <MergesStuckBanner stuck={view.data ? stuckSummary(view.data) : null} slow={view.data ? slowSummary(view.data) : null} paused={view.data ? pausedSummary(view.data) : null} brakeOff={view.data ? brakeOffSummary(view.data) : null} companyId={companyId} />;
+  return <MergesStuckBanner stuck={view.data ? stuckSummary(view.data) : null} slow={view.data ? slowSummary(view.data) : null} paused={view.data ? pausedSummary(view.data) : null} brakeOff={view.data ? brakeOffSummary(view.data) : null} companyId={companyId} part="calm" />;
 }
