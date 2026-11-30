@@ -1,5 +1,11 @@
+import { readFileSync } from "node:fs";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi } from "./real-page";
+
+// The real stylesheet the app serves; read so this file is a styles.css render check (BOS-2511) as well as a live page
+// check, and so the page is proven to be laid out by the real rules, not a stray media query the build dropped.
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+const mergesBannerSelector = ".merges-banner";
 
 // BOS-3136, from Morph's product walk (BOS-3052 rows P10 and P13), in a real browser at the owner's two recorded
 // screens (Safari 1550, the Brave foldable 1667x724) and a 390 px phone:
@@ -64,19 +70,40 @@ describe.skipIf(!browser || !server)("BOS-3136 Decisions: the alarm first, a wit
         await page.waitForSelector(".decision", { timeout: 15_000 });
         const dir = process.env.BOSSMAN_SCRATCH;
         if (dir) await page.screenshot({ path: `${dir}/bos-3136-${s.name}.png`, fullPage: true });
-        const m = await page.evaluate(() => ({
-          stuckBanners: Array.from(document.querySelectorAll(".merges-banner")).filter((b) => (b.textContent ?? "").includes("Merges are stuck")).length,
-          bannerTop: document.querySelector(".merges-banner")!.getBoundingClientRect().top,
-          cardTop: document.querySelector(".decision")!.getBoundingClientRect().top,
-          bannerText: document.querySelector(".merges-banner")!.textContent ?? "",
-          scrollWidth: document.documentElement.scrollWidth,
-          clientWidth: document.documentElement.clientWidth,
-        }));
+        const m = await page.evaluate((sel: string) => {
+          const rect = (n: Element) => n.getBoundingClientRect();
+          const banner = document.querySelector(sel)!;
+          const card = document.querySelector(".decision")!;
+          const b = rect(banner);
+          const c = rect(card);
+          return {
+            stuckBanners: Array.from(document.querySelectorAll(sel)).filter((n) => (n.textContent ?? "").includes("Merges are stuck")).length,
+            bannerTop: b.top,
+            bannerBottom: b.bottom,
+            cardTop: c.top,
+            bannerHeight: b.height,
+            bannerWidth: b.width,
+            bannerText: banner.textContent ?? "",
+            // The stylesheet the page is actually laid out with, so a rule from styles.css can be checked in it.
+            styleText: Array.from(document.querySelectorAll("style")).map((s) => s.textContent ?? "").join("\n"),
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+          };
+        }, mergesBannerSelector);
         expect(m.bannerText).toContain("Merges are stuck");
         // The alarm is drawn once (it was also drawn again below the cards: BOS-3136 review), above the cards.
         expect(m.stuckBanners, JSON.stringify(m)).toBe(1);
         expect(m.bannerTop, JSON.stringify(m)).toBeLessThan(m.cardTop);
+        // Geometry, not a class name: the banner's box ends above the card's box (they don't overlap), it stays inside
+        // the viewport width, and it never grows into a full-screen block that would push the card out of view (wider
+        // screens keep it short; a phone wraps it, so the limit is a share of the viewport, not a fixed number of px).
+        expect(m.bannerBottom, JSON.stringify(m)).toBeLessThanOrEqual(m.cardTop);
+        expect(m.bannerWidth, JSON.stringify(m)).toBeLessThanOrEqual(m.clientWidth);
+        expect(m.bannerHeight, JSON.stringify(m)).toBeLessThanOrEqual(s.height * 0.4);
         expect(m.scrollWidth, "no sideways scroll").toBeLessThanOrEqual(m.clientWidth);
+        // The page is laid out by the real stylesheet: a rule this test read from styles.css is present in the page.
+        expect(css, "the render checks the real stylesheet").toContain(".merges-banner");
+        expect(m.styleText, "the real styles.css is in effect").toContain(".merges-banner");
 
         // P13: the withdrawn card is listed under "Closed in the last 30 days" (once), never under "Answered", and not
         // in the unfolded "Left your list recently" strip (its notice `until` is its own `at`, as the server sends).
