@@ -123,4 +123,18 @@ export function newWordsProblem(text: string | null | undefined): string | null 
   return null;
 }
 
-export const NEW_WORDS_REFUSAL = `This change touches an owner screen, so the approval needs a "${NEW_WORDS_LABEL}" line in your summary: "${NEW_WORDS_LABEL} none" when no screen shows a Boss Man word the owner has not met before, or "${NEW_WORDS_LABEL} word one, word two" naming each new word. Every named word must have its plain meaning in packages/shared/src/owner-terms.ts and be explained on the screen where it first appears. Walk it as a new owner.`;
+/**
+ * BOS-3144: the author's move to review faces the same check as the reviewer's approval (BOS-2709). A change to an owner
+ * screen needs a "New words:" line in the move's summary; a named word that is not in OWNER_TERMS is refused by name.
+ * Null when the change touches no owner screen or the line is fine.
+ */
+export function authorNewWordsRefusal(paths: readonly string[], summary: string | null | undefined): string | null {
+  if (!touchesOwnerScreen(paths)) return null;
+  const l = newWordsLine(summary);
+  if (!l) return `${NEW_WORDS_REFUSAL.replace("the approval needs a", "your move to review needs a").replace("in your summary", "in the summary you give with it")}`;
+  const unknown = l.words.filter((w) => !ownerTerm(w));
+  if (!unknown.length) return null;
+  return `Your "${NEW_WORDS_LABEL}" line names ${unknown.map((w) => `"${w}"`).join(", ")}, which ${unknown.length === 1 ? "is" : "are"} not in the owner terms list (packages/shared/src/owner-terms.ts). Add each word there with its plain meaning, show the meaning on the screen, and move to review again.`;
+}
+
+export const NEW_WORDS_REFUSAL =`This change touches an owner screen, so the approval needs a "${NEW_WORDS_LABEL}" line in your summary: "${NEW_WORDS_LABEL} none" when no screen shows a Boss Man word the owner has not met before, or "${NEW_WORDS_LABEL} word one, word two" naming each new word. Every named word must have its plain meaning in packages/shared/src/owner-terms.ts and be explained on the screen where it first appears. Walk it as a new owner.`;

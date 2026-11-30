@@ -21,7 +21,7 @@ import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_
 import { getHold, WRAP_UP } from "./services/maintenance.js";
 import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
 import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriterion } from "./services/render-check-gate.js";
-import { readVerdicts } from "@boss-man/shared";
+import { readVerdicts, authorNewWordsRefusal } from "@boss-man/shared";
 import { renderCheckForMove } from "./services/render-check-move.js";
 import { ownerFacingFiles, SURFACES_MAX, surfacesProblem, surfacesRefusal } from "./services/surfaces-gate.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
@@ -905,7 +905,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const [withRepo] = surfaces?.trim() ? [] : await db.select({ url: projects.repoUrl }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
         const ownerFacing = withRepo?.url ? ownerFacingFiles(await reads.diff(ticketId, scope.companyId).catch(() => ({ files: [] }))) : [];
         const surfacesRefused = ownerFacing.length ? surfacesRefusal(ownerFacing) : undefined;
-        if (r.refusal || guardRefusal || surfacesRefused) return fail([r.refusal, guardRefusal, surfacesRefused].filter(Boolean).join("\n\n"));
+        // BOS-3144: the "New words:" line the reviewer's approval needs (BOS-2709), asked of the author first. An unreadable diff skips it.
+        const wordsRefused = await reads.diff(ticketId, scope.companyId).then((d) => authorNewWordsRefusal(d.files.map((f) => f.path), summary), () => null);
+        if (r.refusal || guardRefusal || surfacesRefused || wordsRefused) return fail([r.refusal, guardRefusal, surfacesRefused, wordsRefused].filter(Boolean).join("\n\n"));
         if (surfaces?.trim()) summary = `${summary?.trim() ?? ""}\nSurfaces: ${surfaces.trim()}`;
         if (r.skipped) renderUnread = "\n\nThe branch's diff couldn't be read, so the screen-change check (BOS-2511) was skipped: if this changes a screen's layout, add a render test and before/after screenshots anyway; the reviewer will ask for them.";
         if (g.skipped && !r.skipped) renderUnread += "\n\nThe list-guard check (BOS-2522) couldn't run, so the queued quick check is the first to run the owner-controls, wake-classes and update-waits guards.";
