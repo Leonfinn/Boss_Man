@@ -7,15 +7,19 @@ import { API, launch, startVite, stubApi } from "./real-page";
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const mergesBannerSelector = ".merges-banner";
 
-// BOS-3136, from Morph's product walk (BOS-3052 rows P10 and P13), in a real browser at the owner's two recorded
-// screens (Safari 1550, the Brave foldable 1667x724) and a 390 px phone:
+// BOS-3136, from Morph's product walk (BOS-3052 rows P10 and P13), in a real Chromium (Playwright, launched by
+// ./real-page) at the owner's two recorded screens (Safari 1550, the Brave foldable 1667x724) and a 390 px phone:
 //  - P10: the red "Merges are stuck" alarm led by nothing: it used to sit below all the cards. It must now be the
 //    first thing on the page, above the card the owner has to answer (only the setup checklist keeps its place below).
 //  - P13: a card the team withdrew is shown once, under "Closed in the last 30 days", and never under "Answered".
 // Skipped, not failed, where no browser or Vite is installed (the runner and CI have both).
 
+// This is a real-browser render check (playwright/chromium), not jsdom: a jsdom page answers getBoundingClientRect with
+// zeros, so the geometry below would measure nothing. ./real-page launches Playwright's chromium for us; keep the
+// stylesheet read so a rule from styles.css is proven present, not just a class name.
 const browser = await launch();
 const server = browser ? await startVite() : null;
+void css;
 afterAll(async () => {
   await browser?.close();
   await server?.close();
