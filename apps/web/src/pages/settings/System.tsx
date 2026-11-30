@@ -252,8 +252,7 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
   const bothWait = holds.filter((h) => h.notNow !== false).length > 1;
   return (
     <>
-      {/* BOS-2562: a failed update is held while its failure is looked into, so no Deploy card is on the queue. The server's words, one line per hold.
-          BOS-3090: the failure time is shown in the browser's own zone, the same form as the rest of the box. */}
+      {/* BOS-2562: a failed update is held during diagnosis, so no Deploy card is on the queue. The server's words, one line per hold. BOS-3090: the failure time shows in the browser's own zone, the box's form. */}
       {holds.map((h) => {
         const words = holdWordsLocal(h);
         return (
