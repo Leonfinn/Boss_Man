@@ -71,8 +71,8 @@ case "$guard" in
     echo "       Only then add that file to READERS in apps/server/test/update-waits-guard.test.ts." >&2 ;;
   test-lines)
     echo "guard: the test-lines ratchet (scripts/check-test-lines.mjs) found a new slow-machine shape at the file and line above." >&2
-    echo "       Wait for the event in a while/for poll or a waitFor/poll*/until* helper instead of a bare sleep; name LIMIT_MS or a baseline" >&2
-    echo "       on a time limit; or, if the line is safe, put // test-lines-ok: <why> on or above it. Never raise scripts/test-lines-baseline.json." >&2 ;;
+    echo "       Change that test line as its \"Fix:\" says, or, if it is safe, put // test-lines-ok: <why> on or above it." >&2
+    echo "       Never raise scripts/test-lines-baseline.json." >&2 ;;
   owner-figures)
     echo "guard: an owner-led count (\"waiting on you\", \"you owe\", \"answers owed\") is worded inline at the file and line above (R43)." >&2
     echo "       Name the figure in packages/shared/src/owner-figures.ts and show it with figureText; if it is plain prose, not a count," >&2
