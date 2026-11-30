@@ -32,6 +32,14 @@ describe("What Boss Man recorded (BOS-2175)", () => {
 
 describe("the Last check line agrees with the Checks table (BOS-3137)", () => {
   const at = new Date().toISOString();
+  it("on the page: a queued check and no finished one says so, not 'none yet'", async () => {
+    apiMock.mockResolvedValue({ runs: { total: 1, errored: 0 }, spendMicros: 0, capMicros: null, lastCheck: null, currentCheck: { state: "queued", what: "quick" }, filesChanged: 1 });
+    render(<TicketRecord ticketId="t1" />);
+    const line = (await screen.findByTestId("record-check")).textContent;
+    expect(line).toBe("Last check: none finished yet. Quick check queued now");
+    expect(line).not.toContain("none yet.");
+  });
+
   it("names a queued or running check instead of 'none yet'", () => {
     expect(lastCheckText({ lastCheck: null, currentCheck: { state: "queued", what: "quick" } })).toBe("none finished yet. Quick check queued now");
     expect(lastCheckText({ lastCheck: { result: "fail", what: "merge", scope: "full", at }, currentCheck: { state: "running", what: "quick" } })).toMatch(
