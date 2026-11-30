@@ -10,6 +10,8 @@ import { record } from "./activity.js";
 import { agentWipHold, cantMoveSql, countWip } from "./agent-wip.js";
 import { lineEvent } from "./merge-line.js";
 import { WorkError } from "./ticket-links.js";
+// A cycle (watching-state → ticket-transition → here), used only inside functions, so it is safe at load time.
+import { ensureWatchingColumn } from "./watching-state.js";
 
 export type TicketRow = typeof tickets.$inferSelect;
 
@@ -89,7 +91,10 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
 
   // The column: an explicit one, else the first for the state, else (state unchanged) where it is (DR-010).
   const boardId = opts.projectId ?? t.projectId;
-  const cols = opts.columnId || (to && to !== t.systemState) || opts.projectId ? await db.select().from(workflowColumns).where(eq(workflowColumns.projectId, boardId)).orderBy(asc(workflowColumns.position)) : [];
+  const readCols = () => db.select().from(workflowColumns).where(eq(workflowColumns.projectId, boardId)).orderBy(asc(workflowColumns.position));
+  let cols = opts.columnId || (to && to !== t.systemState) || opts.projectId ? await readCols() : [];
+  // DR-080: a board from before the Watching state gets its column on the first move there, not a 422.
+  if (to === "watching" && !opts.columnId && cols.length && !cols.some((c) => c.systemState === "watching") && (await ensureWatchingColumn(db, boardId))) cols = await readCols();
   let target: SystemState = to ?? t.systemState;
   let columnId: string | null = t.columnId;
   if (opts.columnId) {

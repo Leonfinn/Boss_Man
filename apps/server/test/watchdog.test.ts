@@ -781,10 +781,10 @@ describe("back-off for repeat flags and scheduled checks (BOS-121)", () => {
     expect(flagged.has(unmerged.id)).toBe(true);
   });
 
-  // BOS-3104 through the BOS-3016 path itself: a watch criterion set on a merged, live build opens a check ticket in
-  // Blocked with no date of its own (BOS-3027 to 3033). Once the build is closed it is not flagged while the build's
-  // watch runs, and is once it has ended (14 days from go-live, as for any merged ticket).
-  it("a check ticket opened by Boss Man after merge (BOS-3016) is quiet in its build's watch and flagged after it", async () => {
+  // BOS-3104 through the BOS-3016 path itself: a watch criterion set on a merged, live build opens a check ticket with
+  // no date of its own (BOS-3027 to 3033). Since DR-080 (BOS-3108) it opens in Watching, which the watchdog never
+  // flags: the watch end sweep closes it instead (event-check-end), so it stays quiet after the watch has ended too.
+  it("a check ticket opened by Boss Man after merge (BOS-3016) opens in Watching and the watchdog leaves it alone", async () => {
     await ctx.switchOn();
     const days = (n: number) => new Date(ctx.now().getTime() + n * 24 * H);
     const watch = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
@@ -793,14 +793,14 @@ describe("back-off for repeat flags and scheduled checks (BOS-121)", () => {
     expect(made).toBeDefined();
     await ctx.db.update(tickets).set({ systemState: "done", outcome: "completed" }).where(eq(tickets.id, build.id));
     const [check] = await ctx.db.select().from(tickets).where(eq(tickets.id, made!.id));
-    expect([check!.systemState, check!.watchUntil, check!.mergeCommit]).toEqual(["blocked", null, null]);
+    expect([check!.systemState, check!.watchUntil, check!.mergeCommit]).toEqual(["watching", null, null]);
     await ctx.db.update(tickets).set({ stateChangedAt: ctx.ago(60 * 24 * 2), lastActivityAt: ctx.ago(60 * 24 * 2) }).where(eq(tickets.id, check!.id));
     const openOn = async () => (await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.status, "open"), eq(watchdogFlags.ticketId, check!.id)))).map((f) => f.rule);
     await ctx.watchdog.run();
     expect(await openOn()).toEqual([]);
     await ctx.db.update(tickets).set({ mergedAt: days(-15), liveAt: days(-15) }).where(eq(tickets.id, build.id));
     await ctx.watchdog.run();
-    expect(await openOn()).toEqual(["stale_blocked"]);
+    expect(await openOn()).toEqual([]);
   });
 
   // BOS-2141: the agent's own blocked-until date on a merged, watching ticket still trips blocked_until_passed.

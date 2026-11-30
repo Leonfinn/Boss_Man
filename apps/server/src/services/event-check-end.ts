@@ -24,6 +24,10 @@
 // warning (warnOnce).
 import { and, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import {
+  DURATION_WATCH_NOT_OBSERVED,
+  WATCH_DEFAULT_DAYS,
+  durationWatchEndsAt,
+  longWatchDays,
   EVENT_WATCH_DAYS,
   EVENT_WATCH_NOT_OBSERVED,
   EVENT_WATCH_WARN_HOURS,
@@ -46,6 +50,7 @@ import { activity, checkTicketLinks, companies, tickets } from "../db/schema.js"
 import { record } from "./activity.js";
 import { appendLine, moveWatchToChecks, openTies, closableChecks, tiedCriteria, unreportedUntied } from "./after-merge-check-tickets.js";
 import { openCardIds } from "./ticket-links.js";
+import { systemMoveTicket } from "./ticket-transition.js";
 
 /** The wake reason; "waiting" class in wake-classes.ts, so it is never dropped. */
 export const EVENT_CHECK_ENDING_REASON = "event check ending";
@@ -76,6 +81,16 @@ const DAY = 24 * HOUR;
 export function endlessKind(text: string, createdAt: Date): "event" | "blind" | null {
   if (createdAt < new Date(RUNNER_BLIND_FROM) && !isEventCriterion(text) && runnerBlindRefusal([{ text, after: "merge" }])) return "blind";
   return longWatchPhrase(text) ? null : "event";
+}
+
+/**
+ * DR-080 (BOS-3108): every after-merge watch now ends. endlessKind's null (a dated duration watch) becomes "duration",
+ * with its length in days (longWatchDays), and ends at durationWatchEndsAt with DURATION_WATCH_NOT_OBSERVED.
+ */
+export type WatchKind = { kind: "event" | "blind" } | { kind: "duration"; days: number };
+export function watchKind(text: string, createdAt: Date): WatchKind {
+  const k = endlessKind(text, createdAt);
+  return k ? { kind: k } : { kind: "duration", days: longWatchDays(text) ?? WATCH_DEFAULT_DAYS };
 }
 
 /** The criteria BOS-2934's rule ended (its warnings didn't say which they named); BOS-2962 warns about the others too. */
@@ -154,13 +169,15 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     const criterion = readCriteria(parent.acceptanceCriteria)[n - 1];
     if (!criterion || !isAfterMerge(criterion)) continue;
     // BOS-2962: every criterion but a duration watch ends; an old one the runner could never observe has its own line.
-    const kind = endlessKind(criterionText(criterion), check.createdAt);
-    if (!kind) continue;
+    // DR-080: a duration watch ends too, at its own length (durationWatchEndsAt), with its own line.
+    const kind = watchKind(criterionText(criterion), check.createdAt);
     // A real reading the assignee already wrote on the check is kept and the check is left to them to close.
     const own = readCriteria(check.acceptanceCriteria);
     if (readVerdicts(own, check.stateNote).some((r) => r.verdict !== null)) continue;
     const from = parent.liveAt ?? parent.mergedAt;
-    let ends = old ? (from ? await backfillEnd(db, check, from, now) : null) : eventWatchEndsAt({ watchUntil: check.watchUntil, liveAt: parent.liveAt, mergedAt: parent.mergedAt });
+    const endOf = (b: { liveAt: Date | null; mergedAt: Date | null }, watchUntil: Date | null) =>
+      kind.kind === "duration" ? durationWatchEndsAt({ watchUntil, liveAt: b.liveAt, mergedAt: b.mergedAt }, kind.days) : eventWatchEndsAt({ watchUntil, liveAt: b.liveAt, mergedAt: b.mergedAt });
+    let ends = old && kind.kind !== "duration" ? (from ? await backfillEnd(db, check, from, now) : null) : endOf(parent, check.watchUntil);
     // BOS-2855: a check other builds' criteria were folded into ends with the last of them, since each build's watch
     // starts at its own go-live; one not live yet means no end yet.
     const folded = await db
@@ -169,11 +186,11 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
       .innerJoin(tickets, eq(tickets.id, checkTicketLinks.ticketId))
       .where(eq(checkTicketLinks.checkTicketId, check.id));
     for (const { t: b } of folded) {
-      const e = b.mergeCommit && !(b.goLiveWait && !b.liveAt) ? eventWatchEndsAt({ watchUntil: null, liveAt: b.liveAt, mergedAt: b.mergedAt }) : null;
+      const e = b.mergeCommit && !(b.goLiveWait && !b.liveAt) ? endOf(b, null) : null;
       ends = e && ends ? (e > ends ? e : ends) : null;
     }
     if (!ends) continue;
-    const line = !old ? EVENT_WATCH_NOT_OBSERVED : kind === "blind" ? RUNNER_BLIND_CLOSED : OLD_WATCH_NOT_OBSERVED;
+    const line = kind.kind === "duration" ? DURATION_WATCH_NOT_OBSERVED : !old ? EVENT_WATCH_NOT_OBSERVED : kind.kind === "blind" ? RUNNER_BLIND_CLOSED : OLD_WATCH_NOT_OBSERVED;
     const ref = ticketRef(prefix, check.number) ?? check.id.slice(0, 8);
     const w = await warnOnce(db, deps, check, { ref, ends, now, numbers: [n], legacy: [n], line });
     if (w.warned) warned++;
@@ -238,32 +255,42 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
     .select({ t: tickets, prefix: companies.ticketPrefix })
     .from(tickets)
     .innerJoin(companies, eq(companies.id, tickets.companyId))
-    .where(and(isNull(tickets.checksTicketId), isNotNull(tickets.mergeCommit), isNull(tickets.goLiveWait), inArray(tickets.systemState, ["blocked", "in_progress"])));
+    .where(and(isNull(tickets.checksTicketId), isNotNull(tickets.mergeCommit), isNull(tickets.goLiveWait), inArray(tickets.systemState, ["blocked", "in_progress", "watching"])));
   let warned = 0;
   let ended = 0;
   let closed = 0;
   for (const { t, prefix } of rows) {
     const criteria = readCriteria(t.acceptanceCriteria);
     if (!criteria.some(isAfterMerge)) continue;
+    const ref = ticketRef(prefix, t.number) ?? t.id.slice(0, 8);
+    // DR-080: a failed after-merge check is real work again, so a watching ticket goes back to its assignee.
+    if (t.systemState === "watching" && failedAfterMerge(criteria, t.stateNote).length) {
+      await handBackFailed(db, deps, t, ref, now);
+      continue;
+    }
     if ((await openCardIds(db, t.id)).length) continue;
     const tiedNumbers = new Set((await openTies(db, t.id)).map((x) => x.criterion));
     const verdicts = readVerdicts(criteria, t.stateNote);
-    const ref = ticketRef(prefix, t.number) ?? t.id.slice(0, 8);
     let note = t.stateNote;
     const targets = criteria.flatMap((c, i) => {
       if (!isAfterMerge(c) || verdicts[i]!.verdict !== null || tiedNumbers.has(i + 1)) return [];
       const text = criterionText(c);
       // A fact or page clause is read by Boss Man itself, so it has its own way to finish.
       if (factClauses(text).length || pageClauses(text).length) return [];
-      const kind = endlessKind(text, t.createdAt);
-      return kind ? [{ n: i + 1, kind, text }] : [];
+      return [{ n: i + 1, ...watchKind(text, t.createdAt), text }];
     });
     const from = t.liveAt ?? t.mergedAt;
     if (targets.length && from) {
       const old = t.createdAt < EVENT_CHECK_END_FROM;
-      const due = old ? await backfillEnd(db, t, from, now) : eventWatchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt })!;
-      const lineOf = (kind: "event" | "blind") => (kind === "blind" ? RUNNER_BLIND_CLOSED : old ? OLD_WATCH_NOT_OBSERVED : EVENT_WATCH_NOT_OBSERVED.replace(";", " and"));
-      const legacy = targets.filter((x) => endedBefore2962(x.text, x.kind)).map((x) => x.n);
+      const short = targets.filter((x) => x.kind !== "duration");
+      // The watch ends with the last of its criteria: the 7-day (or backfilled) end for an event, the length for a duration.
+      const ends = [
+        ...(short.length ? [old ? await backfillEnd(db, t, from, now) : eventWatchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt })!] : []),
+        ...targets.flatMap((x) => (x.kind === "duration" ? [durationWatchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt }, x.days)!] : [])),
+      ];
+      const due = new Date(Math.max(...ends.map((d) => d.getTime())));
+      const lineOf = (kind: WatchKind["kind"]) => (kind === "duration" ? DURATION_WATCH_NOT_OBSERVED : kind === "blind" ? RUNNER_BLIND_CLOSED : old ? OLD_WATCH_NOT_OBSERVED : EVENT_WATCH_NOT_OBSERVED.replace(";", " and"));
+      const legacy = targets.filter((x) => x.kind !== "duration" && endedBefore2962(x.text, x.kind)).map((x) => x.n);
       const w = await warnOnce(db, deps, t, { ref, ends: due, now, numbers: targets.map((x) => x.n), legacy, line: lineOf(targets[0]!.kind) });
       if (w.warned) warned++;
       if (w.ends.getTime() > now.getTime()) continue;
@@ -272,12 +299,13 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
       await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended with nothing reported on ${targets.map((x) => `criterion ${x.n}`).join(" and ")}: Boss Man wrote ${targets.map((x) => `"${x.n} pass: ${lineOf(x.kind)}"`).join(", ")} (BOS-2934). Not a fail.`, detail: { key: `watch-ended:${t.id}`, criteria: targets.map((x) => x.n) }, at: now });
       ended++;
     }
-    // Close once nothing but open check tickets is left; a ticket with nothing tied is closed by its assignee as before.
+    // Close once nothing but open check tickets is left. Outside Watching a ticket with nothing tied is closed by its
+    // assignee as before; in Watching (DR-080) Boss Man closes it once every after-merge criterion is reported.
     if (failedAfterMerge(criteria, note).length) continue;
     const open = tiedNumbers.size ? await closableChecks(db, t.id) : [];
     const tied = tiedCriteria(criteria, open);
     if (unreportedUntied(criteria, note, tied).length) continue;
-    if (!tied.size && !targets.length) continue;
+    if (!tied.size && !targets.length && t.systemState !== "watching") continue;
     if (open.length) await moveWatchToChecks(db, t.id, open.filter((o) => tied.has(o.criterion - 1)));
     const left = open.filter((o) => tied.has(o.criterion - 1)).map((o) => ticketRef(prefix, o.number) ?? o.id.slice(0, 8));
     await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: left.length ? `Live, and every after-merge check left is on its own check ticket (${[...new Set(left)].join(", ")}), so Boss Man closed this ticket: the watch is counted once, on the check, which still reports here (BOS-2934).` : "Every after-merge check is now reported, so Boss Man closed this ticket (BOS-2934).", detail: { key: `watch-closed:${t.id}` }, at: now });
@@ -285,4 +313,18 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
     closed++;
   }
   return { warned, ended, closed };
+}
+
+/** The wake when a watching ticket's after-merge check failed and it went back to In progress. "waiting" class. */
+export const WATCHED_CHECK_FAILED_REASON = "watched check failed";
+
+/**
+ * DR-080 (BOS-3108): a ticket in Watching with an after-merge criterion reported as a fail goes back to In progress and
+ * its assignee is woken to close it with a follow-up. The move is guarded on Watching, so a second pass does nothing.
+ */
+async function handBackFailed(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, now: Date): Promise<void> {
+  const failed = failedAfterMerge(t.acceptanceCriteria, t.stateNote);
+  const moved = await systemMoveTicket(db, { ticketId: t.id, from: ["watching"], to: "in_progress", reason: `Boss Man: after-merge check failed (${failed.length === 1 ? "1 criterion" : `${failed.length} criteria`}), back to its assignee (DR-080)`, now });
+  if (!moved || !t.assigneeAgentId) return;
+  await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: WATCHED_CHECK_FAILED_REASON, priority: 2, note: `${ref} was in Watching and an after-merge check was reported as a fail, so Boss Man moved it back to In progress. Close it as done with a follow-up that carries the failed criterion (set_ticket_state done with followUps), or fix it here.` }).catch(() => null);
 }
