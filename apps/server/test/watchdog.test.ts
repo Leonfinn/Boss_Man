@@ -147,6 +147,25 @@ describe("the watchdog sweep (BOS-58)", () => {
     expect((await flagged()).sort()).toEqual([control.id, held.id].sort());
   });
 
+  it("a review loop the CEO has taken up is not flagged again until a new send-back (BOS-3154)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Bounced often", systemState: "review", stateChangedAt: ctx.ago(240) });
+    const bounce = (minsAgo: number) => ctx.db.insert(ticketReviews).values({ ticketId: t.id, reviewer: "Jane", verdict: "changes_requested", comments: [], fingerprints: [], createdAt: ctx.ago(minsAgo) });
+    for (const m of [50, 45, 40, 35, 30]) await bounce(m);
+    const loopFlags = async () => (await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop"), eq(watchdogFlags.status, "open")))).length;
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(1);
+    // The CEO took it up: an escalation on that flag.
+    const [flag] = await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop")));
+    await ctx.db.insert(watchdogActions).values({ companyId: ctx.companyId, ticketId: t.id, flagId: flag!.id, kind: "escalate", reason: "loop", createdAt: ctx.ago(10) });
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(0);
+    // A new send-back after the ruling is counted from scratch: one is not a loop.
+    await bounce(5);
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(0);
+  });
+
   it("wakes the Scrum Master once per sweep with every due problem, and not at all when nothing trips", async () => {
     await ctx.switchOn();
     await ctx.watchdog.run();
