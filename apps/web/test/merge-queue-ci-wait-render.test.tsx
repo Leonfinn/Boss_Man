@@ -12,9 +12,9 @@ import { launch, type Browser, type Page } from "./real-page";
 // phone width, and checks the line reads the waits, stays inside its section and stays a single line tall at
 // the wide widths.
 //
-// The browser comes from the shared harness (real-page.ts), so one cold start is paid in browser-setup's
-// beforeAll hook rather than inside a test body. Skipped, not failed, where no browser is installed (CI's
-// web-browser job fails on a skip).
+// The browser comes from the shared harness (real-page.ts), which launches playwright's chromium, so one cold
+// start is paid in browser-setup's beforeAll hook rather than inside a test body. Skipped, not failed, where no
+// browser is installed (CI's web-browser job fails on a skip).
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
