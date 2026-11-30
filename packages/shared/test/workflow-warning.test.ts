@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changedWorkflowFiles, workflowWarningLine } from "../src/workflow-warning";
+import { changedWorkflowFiles, workflowWarningLine } from "../src/workflow-warning.js";
 
 describe("workflow warning (BOS-3123)", () => {
   it("picks only files under .github/workflows, sorted and once", () => {
