@@ -10,6 +10,7 @@ import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { readWatchdogSettings } from "@boss-man/shared";
 import { WATCHDOG_ESCALATE_REASON, WATCHDOG_REASON } from "../src/services/watchdog.js";
+import { openLongWatchChecks } from "../src/services/after-merge-check-tickets.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 const clients: Client[] = [];
@@ -757,6 +758,49 @@ describe("back-off for repeat flags and scheduled checks (BOS-121)", () => {
     expect(flagged.has(lapsed.id)).toBe(true);
     expect(flagged.has(staleOld.id)).toBe(true);
     expect(flags.some((f) => f.rule === "owner_decision_waiting")).toBe(false);
+  });
+
+  // BOS-3104: a check ticket (checksTicketId) has no merge of its own. Boss Man opens them in Blocked with no date
+  // (BOS-3016), and they went "Looks stuck" after the normal Blocked limit while the lane said "Nothing is stuck". Its
+  // watch runs from its build's go-live (the build closed and done, as at go-live), or to its own date when it has one.
+  it("a check ticket whose build is merged stays quiet in its watch, and is flagged once the watch has ended", async () => {
+    await ctx.switchOn();
+    const days = (n: number) => new Date(ctx.now().getTime() + n * 24 * H);
+    const build = (liveDaysAgo: number) => ctx.ticket({ title: `Build live ${liveDaysAgo} days ago`, systemState: "done", mergeCommit: "b".repeat(40), mergedAt: days(-liveDaysAgo), liveAt: days(-liveDaysAgo) });
+    const check = async (b: { id: string }, patch: Partial<typeof tickets.$inferInsert> = {}) => ctx.ticket({ title: "Watch for criterion 4", systemState: "blocked", stateChangedAt: ctx.ago(60 * 24 * 5), checksTicketId: b.id, checksCriterion: 4, ...patch });
+    const fresh = await check(await build(1));
+    // 48 hours quiet, with a watch of its own ending in 5 days (BOS-3026's shape: a runner_update watch).
+    const ownDate = await check(await build(20), { stateChangedAt: ctx.ago(60 * 48), watchingFor: "the next runner update", watchTrigger: "runner_update", watchUntil: days(5) });
+    const ended = await check(await build(20));
+    const unmerged = await check(await ctx.ticket({ title: "Build not merged", systemState: "review" }));
+    await ctx.watchdog.run();
+    const flagged = new Set((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.status, "open"))).map((f) => f.ticketId));
+    expect(flagged.has(fresh.id)).toBe(false);
+    expect(flagged.has(ownDate.id)).toBe(false);
+    expect(flagged.has(ended.id)).toBe(true);
+    expect(flagged.has(unmerged.id)).toBe(true);
+  });
+
+  // BOS-3104 through the BOS-3016 path itself: a watch criterion set on a merged, live build opens a check ticket in
+  // Blocked with no date of its own (BOS-3027 to 3033). Once the build is closed it is not flagged while the build's
+  // watch runs, and is once it has ended (14 days from go-live, as for any merged ticket).
+  it("a check ticket opened by Boss Man after merge (BOS-3016) is quiet in its build's watch and flagged after it", async () => {
+    await ctx.switchOn();
+    const days = (n: number) => new Date(ctx.now().getTime() + n * 24 * H);
+    const watch = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
+    const build = await ctx.ticket({ title: "Build with a watch", systemState: "blocked", mergeCommit: "c".repeat(40), mergedAt: days(-2), liveAt: days(-2), acceptanceCriteria: ["Unit test", watch], stateNote: "1 pass" });
+    const [made] = await openLongWatchChecks(ctx.db, ctx.work, build.id, { byAgentId: null });
+    expect(made).toBeDefined();
+    await ctx.db.update(tickets).set({ systemState: "done", outcome: "completed" }).where(eq(tickets.id, build.id));
+    const [check] = await ctx.db.select().from(tickets).where(eq(tickets.id, made!.id));
+    expect([check!.systemState, check!.watchUntil, check!.mergeCommit]).toEqual(["blocked", null, null]);
+    await ctx.db.update(tickets).set({ stateChangedAt: ctx.ago(60 * 24 * 2), lastActivityAt: ctx.ago(60 * 24 * 2) }).where(eq(tickets.id, check!.id));
+    const openOn = async () => (await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.status, "open"), eq(watchdogFlags.ticketId, check!.id)))).map((f) => f.rule);
+    await ctx.watchdog.run();
+    expect(await openOn()).toEqual([]);
+    await ctx.db.update(tickets).set({ mergedAt: days(-15), liveAt: days(-15) }).where(eq(tickets.id, build.id));
+    await ctx.watchdog.run();
+    expect(await openOn()).toEqual(["stale_blocked"]);
   });
 
   // BOS-2141: the agent's own blocked-until date on a merged, watching ticket still trips blocked_until_passed.
