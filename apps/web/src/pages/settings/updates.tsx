@@ -114,7 +114,7 @@ export type SelfDeployView = {
   /** Why a queued runner update was cancelled (a rolled-back server update), until the next press. */
   queueCancelled?: { at: string; why: string } | null;
   /** BOS-2554 (DR-076 A): a failed update that is held while its failure is looked into, with the words to show. Absent from an older server. */
-  failureHolds?: { subject: "server_deploy" | "runner_update"; commit: string; since: string; releaseBy: string; outcome: string | null; words: string }[];
+  failureHolds?: { subject: "server_deploy" | "runner_update"; commit: string; since: string; releaseBy: string; outcome: string | null; /** BOS-3079: a retry is not recommended yet (wait); absent from an older server, which the page treats as held. */ notNow?: boolean; words: string }[];
 };
 
 /** A server update waiting for a quiet machine (BOS-420). */
@@ -240,7 +240,7 @@ export type UpdateStatus = {
   /** The one main button, or null. */
   primary: StatusButton | null;
   /** Normal (not blue) buttons that belong to this state. */
-  normal: { id: "cancel-wait" | "cancel-queue" | "cancel-update"; label: string }[];
+  normal: { id: "cancel-wait" | "cancel-queue" | "cancel-update" | "review-deploy-normal"; label: string }[];
   /** The trial's progress, for the bar. */
   progress?: { doneMin: number; totalMin: number };
   /** The host's own words for a failure. */
@@ -271,6 +271,11 @@ export function runsSentence(runs: WrapUpRun[]): string {
 
 export type StatusExtras = { runnersAt?: string | null };
 
+/** A failed update's hold, as the page reads it (BOS-3079). An older server sends no `notNow`; treat it as holding, which is the older server's rule. */
+const holdWaits = (h: NonNullable<SelfDeployView["failureHolds"]>[number]) => h.notNow !== false;
+/** The hold that would stop the offer of this target, if any. */
+const holdFor = (view: SelfDeployView, target: "server_deploy" | "runner_update") => (view.failureHolds ?? []).find((h) => h.subject === target) ?? null;
+
 /**
  * Where the update stands, in one word, one sentence and at most one main button (BOS-1238). Pure: the rows are
  * checked in the design table's order and the first match wins. `view` is null while loading.
@@ -293,6 +298,9 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
   // BOS-2556: a newer update already waiting on the server (approved, sent, or in its window) or queued for the host
   // takes the banner; the older failure stays as its row in Recent updates and "Try again" is not offered twice.
   const newerPending = !!w || view.pending;
+  // BOS-3079: while the failure is held and the hold says to wait, the box gives one instruction: wait, with no Try again.
+  const failedHold = holdFor(view, s?.target === "restart" ? "server_deploy" : s?.target === "runner" ? "runner_update" : "server_deploy");
+  const waiting = !!failedHold && holdWaits(failedHold);
   if (s && failed && !ignorable && !view.active && !newerPending) {
     const what = s.target === "runner" ? "runner update" : s.target === "restart" ? "restart" : "update";
     const earlier = s.target === "runner" ? "the earlier runner image" : "the earlier version";
@@ -302,8 +310,9 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
       tag: "Update failed",
       say: `${stamp(s.ended || s.started, now, what)} didn't go in. Boss Man is still on ${earlier}, so nothing is broken.`,
       more,
-      next: offered ? "Try again once. If it fails again, tell the CEO in chat; the reason above is what they need." : "Nothing to retry: the next change will be offered when it merges.",
-      primary: offered ? { id: "try-again", label: "Try again", blue: true, disabled: rateLimited } : null,
+      // A retry is only advised when the update can be offered and no hold says to wait. The hold's own paragraph below says why.
+      next: waiting ? "Wait for now: Boss Man is looking into why it failed and will tell you when a retry is safe." : offered ? "Try again once. If it fails again, tell the CEO in chat; the reason above is what they need." : "Nothing to retry: the next change will be offered when it merges.",
+      primary: !waiting && offered ? { id: "try-again", label: "Try again", blue: true, disabled: rateLimited } : null,
       normal: queueNormal,
       raw: s.message,
       alert: true,
@@ -407,8 +416,10 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
       tone: "blue",
       tag: "In trial",
       say: `The new version is live and on trial until ${atTime(view.trial.endsAt)}, ${inAbout(view.trial.endsAt, now)}.`,
-      more: "Boss Man watches it and switches back by itself if a check fails. You don't need to do anything.",
-      next: w ? waitLine(w) : null,
+      // BOS-3079: the trial's end is said once, in `say`. The wait's line (BOS-420) is the standby window ending at the same
+      // time, so it is not shown again here; only what is held back meanwhile is added, once.
+      more: `Boss Man watches it and switches back by itself if a check fails. You don't need to do anything.${w ? " Meanwhile new merge checks wait and fewer runs start." : ""}`,
+      next: null,
       primary: null,
       normal: queueNormal,
       progress: { doneMin: Math.min(totalMin, Math.max(0, totalMin - left)), totalMin },
@@ -421,14 +432,18 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
   if (offered) {
     const n = changeCount(view.available?.commits);
     const when_ = rateLimited && view.deployWait ? `You can deploy again from ${atTime(view.deployWait.until)}.` : "";
+    // BOS-3079: a held server update that says to wait is not offered as the main button beside the hold's advice; the hold's
+    // paragraph above says why. It stays pressable below, in the hold's own "answer that card first" spirit, never blue.
+    const readyHold = holdFor(view, "server_deploy");
+    const waitOnHold = !!readyHold && holdWaits(readyHold);
     return {
       tone: "blue",
       tag: "Update ready",
       say: n > 0 ? `A server update with ${plural(n, "change", "changes")} is ready.` : "A server update is ready.",
       more: `Pages keep working while it goes in, about 5 minutes. A 15-minute trial follows; if a check fails, Boss Man switches back by itself.${view.available?.runnerChanged ? " This one also needs a runner update: after it goes in, press Build and update runners under Other actions." : ""}`,
       next: when_ || null,
-      primary: { id: "review-deploy", label: "Review and deploy", blue: true, disabled: rateLimited, hint: when_ || undefined },
-      normal: queueNormal,
+      primary: waitOnHold ? null : { id: "review-deploy", label: "Review and deploy", blue: true, disabled: rateLimited, hint: when_ || undefined },
+      normal: waitOnHold ? [{ id: "review-deploy-normal", label: "Review and deploy anyway" }, ...queueNormal] : queueNormal,
     };
   }
 
