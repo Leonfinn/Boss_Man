@@ -22,6 +22,9 @@ const card = {
   parts: { blocking: 0, urgency: 0, age: 0, liveRun: 0 }, reasons: [], ageReason: "", dueDate: null, context: { type: "question" },
 };
 const withdrawnQuestion = "Keep the old sitemap address as well as the new one?";
+// BOS-3136: a withdrawn card's notice has `until` = `at` (both closed a day ago), so the "Left your list recently"
+// strip skips it; the "Closed in the last 30 days" fold still lists it once.
+const withdrawnAt = new Date(now - 86_400_000).toISOString();
 const answeredQuestion = "Use the test Stripe key?";
 const answered = (id: string, question: string, status: "answered" | "withdrawn") => ({
   id, question, status, answer: status === "answered" ? "Yes" : null, by: status === "answered" ? "owner" : "withdrawn", byName: null,
@@ -35,7 +38,7 @@ const api = {
   // A withdrawn card is not an answered one: the server leaves it out of this list, and Decisions shows it as closed below.
   "/api/decisions/answered": { items: [answered("d-answered", answeredQuestion, "answered")], next: null },
   "/api/decisions/closed-notices": [
-    { id: "d-withdrawn", companyId: "c1", question: withdrawnQuestion, context: {}, notice: { why: "withdrawn", text: "Withdrawn by the CEO: the ask changed. You don't need to do anything for this card.", at: new Date(now - 86_400_000).toISOString(), until: new Date(now + 86_400_000).toISOString() } },
+    { id: "d-withdrawn", companyId: "c1", question: withdrawnQuestion, context: {}, notice: { why: "withdrawn", text: "Withdrawn by the CEO: the ask changed. You don't need to do anything for this card.", at: withdrawnAt, until: withdrawnAt } },
   ],
   "/api/companies/c1/merge-queue": {
     waitingCount: 4,
@@ -75,12 +78,15 @@ describe.skipIf(!browser || !server)("BOS-3136 Decisions: the alarm first, a wit
         expect(m.bannerTop, JSON.stringify(m)).toBeLessThan(m.cardTop);
         expect(m.scrollWidth, "no sideways scroll").toBeLessThanOrEqual(m.clientWidth);
 
-        // P13: the withdrawn card is listed under "Closed in the last 30 days" (once), and never under "Answered".
-        // (The stub answers /api/decisions/answered with one answered card and no withdrawn one, as the server does;
-        // its notice `until` keeps it in the 2-hour "Left your list recently" strip, which is a separate fold the
-        // ticket does not name.)
+        // P13: the withdrawn card is listed under "Closed in the last 30 days" (once), never under "Answered", and not
+        // in the unfolded "Left your list recently" strip (its notice `until` is its own `at`, as the server sends).
         const closedText = (await page.locator(".closed-covers").textContent()) ?? "";
         expect(closedText.split(withdrawnQuestion).length - 1, "the withdrawn card is in the Closed fold once").toBe(1);
+        const strip = (await page.locator("[data-testid=left-your-list]").count()) ? (await page.locator("[data-testid=left-your-list]").textContent()) ?? "" : "";
+        expect(strip, "the withdrawn card is not in the unfolded strip").not.toContain(withdrawnQuestion);
+        // The whole page names it once (with "Answered" opened below, it is still not answered).
+        const body = (await page.locator("body").textContent()) ?? "";
+        expect(body.split(withdrawnQuestion).length - 1, "the withdrawn card is shown once on the page").toBe(1);
         const details = page.locator("[data-testid=answered-list]");
         await details.locator("summary").click();
         await page.waitForSelector("[data-testid=answered-list] li", { timeout: 15_000 });
