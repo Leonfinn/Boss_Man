@@ -20,6 +20,8 @@ export const IMAGE_VOLUME_PATHS = ["/home/node/workspaces", "/home/node/runner-d
 /** One installer run makes its four volumes within this window. */
 export const GROUP_WINDOW_MS = 5_000;
 export const GROUP_SIZE = IMAGE_VOLUME_PATHS.length;
+/** The label Docker itself puts on every anonymous volume (Docker 23 and later). */
+export const DOCKER_ANONYMOUS_LABEL = "com.docker.volume.anonymous";
 export const PROBE_MATCH = 0;
 export const PROBE_NO_MATCH = 10;
 
@@ -59,7 +61,8 @@ export async function planLegacyVolumes(docker: Docker, image: string, probeName
   const candidates: { name: string; createdAt: string; ms: number }[] = [];
   for (const v of await docker.unusedVolumes()) {
     if (!ANONYMOUS_VOLUME.test(v.Name)) continue; // named volumes are never listed, not even as kept: they are not in question
-    if (v.Labels && Object.keys(v.Labels).length) {
+    // Docker 23+ stamps every anonymous volume with its own marker label; that one is not an owner's label. Any other label keeps it.
+    if (v.Labels && Object.keys(v.Labels).some((k) => k !== DOCKER_ANONYMOUS_LABEL)) {
       kept.push({ name: v.Name, reason: "has a label (the hourly sweep or another app owns it)" });
       continue;
     }
