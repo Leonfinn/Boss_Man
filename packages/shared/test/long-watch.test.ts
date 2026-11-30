@@ -74,6 +74,36 @@ describe("eventWatchPhrase", () => {
   });
 });
 
+// BOS-3107: the built-in usability-gate criterion says "a week on", so it used to read as a long watch and every
+// feature ticket opened a check ticket in Blocked for a week. The reviewer judges it before merge (DR-062), so the
+// shared match leaves it alone; a hand-written gate criterion aimed at a real host still gets its check.
+describe("the built-in usability gate is never a watch (BOS-3107)", () => {
+  const GATE = "Usability gate: it delivers its value in real use without the owner on hand: day 1, after routine updates and restarts, and a week on. A step the owner must repeat routinely, or a feature that only works while someone watches it, fails.";
+
+  it("matches the built-in text as a duration on its own, which is why it needed excluding", () => {
+    expect(longWatchPhrase(GATE)).toBe("a week on");
+  });
+
+  it.each([
+    GATE,
+    // BOS-2913's own wording, the one BOS-3029 was opened for.
+    "Usability gate: Penpot and the portal deliver their value in real use without the owner on hand: day 1, after routine updates and restarts, and a week on. A step the owner must repeat routinely fails.",
+  ])("does not match %j", (text) => {
+    expect(watchPhrase(text)).toBeNull();
+  });
+
+  it("keeps the criterion checked in review, and never splits it even when marked after merge", () => {
+    const criteria: Criterion[] = ["It builds", { text: GATE, after: "merge" }];
+    expect(longWatchIndexes(criteria)).toEqual([]);
+  });
+
+  it("still splits a hand-written gate criterion that names a watch on the live host", () => {
+    const text = "Usability gate (applies to this ticket too): over 3 days live on the owner's host, nobody edits a file";
+    expect(watchPhrase(text)).toBe("over 3 days live");
+    expect(longWatchIndexes([{ text, after: "merge" }])).toEqual([0]);
+  });
+});
+
 describe("longWatchIndexes", () => {
   it("lists after-merge criteria that wait on an event, and never a criterion checked in review", () => {
     const criteria: Criterion[] = [
