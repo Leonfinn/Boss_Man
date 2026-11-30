@@ -21,6 +21,8 @@ export type StuckContext = {
   watching: boolean;
   /** The Scrum Master's first run that started at or after the flag's hand-off, if any (the run that got this flag). */
   smRun?: { agent: string; startedAt: Date } | null;
+  /** BOS-3104: the ticket's assignee, named after the Scrum Master's line so the card says who has the ticket itself. */
+  assignee?: string | null;
 };
 
 /**
@@ -33,6 +35,6 @@ export function looksStuck(flag: StuckFlag | undefined, ctx: StuckContext, now: 
   const idle = (flag.detail as { idleMs?: unknown } | null)?.idleMs;
   const idleMs = typeof idle === "number" && idle > 0 ? idle : now.getTime() - flag.openedAt.getTime();
   const run = ctx.smRun && ctx.smRun.startedAt.getTime() >= flag.lastFlaggedAt.getTime() ? ctx.smRun : null;
-  const claim = actionClaim({ who: "The Scrum Master", raisedAt: flag.lastFlaggedAt, run }).text;
+  const claim = `${actionClaim({ who: "The Scrum Master", raisedAt: flag.lastFlaggedAt, run }).text}${ctx.assignee ? ` The ticket is assigned to ${ctx.assignee}.` : ""}`;
   return { rule: flag.rule, idleMs: Math.max(0, idleMs), since: new Date(now.getTime() - Math.max(0, idleMs)).toISOString(), claim };
 }

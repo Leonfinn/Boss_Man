@@ -759,6 +759,26 @@ describe("back-off for repeat flags and scheduled checks (BOS-121)", () => {
     expect(flags.some((f) => f.rule === "owner_decision_waiting")).toBe(false);
   });
 
+  // BOS-3104: a check ticket (checksTicketId) has no merge of its own. Boss Man opens them in Blocked with no date
+  // (BOS-3016), and they went "Looks stuck" after the normal Blocked limit while the lane said "Nothing is stuck". Its
+  // watch runs from its build's go-live (the build closed and done, as at go-live), or to its own date when it has one.
+  it("a check ticket whose build is merged stays quiet in its watch, and is flagged once the watch has ended", async () => {
+    await ctx.switchOn();
+    const days = (n: number) => new Date(ctx.now().getTime() + n * 24 * H);
+    const build = (liveDaysAgo: number) => ctx.ticket({ title: `Build live ${liveDaysAgo} days ago`, systemState: "done", mergeCommit: "b".repeat(40), mergedAt: days(-liveDaysAgo), liveAt: days(-liveDaysAgo) });
+    const check = async (b: { id: string }, patch: Partial<typeof tickets.$inferInsert> = {}) => ctx.ticket({ title: "Watch for criterion 4", systemState: "blocked", stateChangedAt: ctx.ago(60 * 24 * 5), checksTicketId: b.id, checksCriterion: 4, ...patch });
+    const fresh = await check(await build(1));
+    const ownDate = await check(await build(20), { watchingFor: "the next runner update", watchTrigger: "runner_update", watchUntil: days(4) });
+    const ended = await check(await build(20));
+    const unmerged = await check(await ctx.ticket({ title: "Build not merged", systemState: "review" }));
+    await ctx.watchdog.run();
+    const flagged = new Set((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.status, "open"))).map((f) => f.ticketId));
+    expect(flagged.has(fresh.id)).toBe(false);
+    expect(flagged.has(ownDate.id)).toBe(false);
+    expect(flagged.has(ended.id)).toBe(true);
+    expect(flagged.has(unmerged.id)).toBe(true);
+  });
+
   // BOS-2141: the agent's own blocked-until date on a merged, watching ticket still trips blocked_until_passed.
   it("a watching ticket with its own blocked-until date is flagged once that date has passed, and stays quiet before it", async () => {
     await ctx.switchOn();

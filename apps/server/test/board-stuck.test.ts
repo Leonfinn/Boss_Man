@@ -19,6 +19,11 @@ describe("looksStuck", () => {
     expect(looksStuck(flag({ lastFlaggedAt: null }), plain, now)).toBeNull();
     expect(looksStuck(flag({ rule: "owner_decision_waiting" }), plain, now)).toBeNull();
   });
+  // BOS-3104: the Scrum Master is woken with the whole list, so its line alone read as if it had the ticket.
+  it("names the ticket's assignee after the Scrum Master's line, and nothing extra with no assignee", () => {
+    expect(looksStuck(flag(), { ...plain, assignee: "Brains" }, now)?.claim).toBe("The Scrum Master was alerted: raised at 11:00 UTC, nobody has picked it up yet. The ticket is assigned to Brains.");
+    expect(looksStuck(flag(), { ...plain, assignee: null }, now)?.claim).toBe("The Scrum Master was alerted: raised at 11:00 UTC, nobody has picked it up yet.");
+  });
   it("never flags Being checked, Merged watching (before its date) or Next up", () => {
     expect(looksStuck(flag(), { ...plain, beingChecked: true }, now)).toBeNull();
     expect(looksStuck(flag(), { ...plain, watching: true }, now)).toBeNull();
