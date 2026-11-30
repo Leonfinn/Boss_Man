@@ -85,6 +85,7 @@ export async function watchingPlan(db: Db): Promise<WatchingPlan> {
     // not closed) goes back to its assignee in In progress, so the agreement rule holds for old rows too.
     ...merged.filter((t) => t.state === "blocked" && !watches(t)).map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "handback" as const })),
   ];
+  // not state: a local of this call, built and returned once.
   const counts = new Map<string, { before: StateCounts; after: StateCounts }>();
   const companies = [...new Set(moves.map((m) => m.companyId))];
   if (companies.length) {
@@ -116,6 +117,7 @@ export async function moveToWatching(db: Db, plan: WatchingPlan, opts: { now?: (
   if (!plan.moves.length) return 0;
   const now = opts.now ?? (() => new Date());
   await ensureWatchingColumns(db);
+  // not state: a local count for this call's activity rows.
   const moved = new Map<string, number>();
   for (let i = 0; i < plan.moves.length; i += BATCH) {
     for (const m of plan.moves.slice(i, i + BATCH)) {
