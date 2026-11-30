@@ -446,8 +446,17 @@ export function runnerBlindRefusal(criteria: ReadonlyArray<Criterion>): string |
 /** BOS-2864: the line the reviewer's context carries. */
 export const RUNNER_BLIND_REVIEW_LINE = "Refuse a criterion the agent has no way to observe from the runner (docker ps, container or host logs, an owner-only panel) unless it has a fact clause, a page clause or an owner card standing in (BOS-2864).";
 
+/**
+ * BOS-3107: a usability criterion is judged before merge, by the reviewer's "Real use:" walk-through (DR-062). Its
+ * built-in text says "a week on", so longWatchPhrase matched it as a watch of a day or more and every gated ticket
+ * opened a check ticket that sat Blocked for 7 to 14 days (BOS-3028, BOS-3029, BOS-3031). Narrower than
+ * isUsabilityCriterion on purpose: a hand-written criterion that opens with "Usability gate (applies to this ticket
+ * too):" against a real host still gets its own check.
+ */
+const BUILT_IN_USABILITY_RE = /^\s*usability gate:(?=[^.]{0,40}\bdeliver(s)?\b|\s*it delivers its value in real use\b)[^.]*\bin real use\b[^.]*\bday 1\b[^.]*\ba week on\b/i;
+
 /** BOS-2643 + BOS-2797: the phrase that opens an after-merge criterion as its own check ticket (a long watch or a future event), or null. */
-export const watchPhrase = (text: string): string | null => longWatchPhrase(text) ?? eventWatchPhrase(text);
+export const watchPhrase = (text: string): string | null => (BUILT_IN_USABILITY_RE.test(text) ? null : (longWatchPhrase(text) ?? eventWatchPhrase(text)));
 
 /** BOS-2643: 0-based indexes of the after-merge criteria that name a watch of a day or more, or (BOS-2797) a future event. */
 export const longWatchIndexes = (criteria: readonly Criterion[]): number[] => criteria.flatMap((c, i) => (isAfterMerge(c) && watchPhrase(criterionText(c)) ? [i] : []));
