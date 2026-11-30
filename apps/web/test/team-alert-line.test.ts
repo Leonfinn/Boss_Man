@@ -1,7 +1,19 @@
 // BOS-3097 (Background lane): teamAlertLine, the one line a "Being handled by the team" row shows
 // (BOS-3075), had no direct test of its own. It is pure: it only formats the values it is given.
 import { describe, expect, it } from "vitest";
-import { teamAlertLine } from "../src/pages/Decisions";
+import { teamAlertLine, teamAlertNeedsOwner } from "../src/pages/Decisions";
+
+// BOS-3167: an alert whose line tells the owner to act is not folded under "Being handled by the team".
+describe("teamAlertNeedsOwner", () => {
+  it("is true for the runner-offline line that tells the owner to click Reconnect", () => {
+    expect(teamAlertNeedsOwner({ ownerLine: `Fernleaf's runner is offline (3+ minutes), so agents cannot start work until you open Settings → Server and runner → Runner and click "Reconnect runner". The CEO has this card too.` })).toBe(true);
+  });
+  it("is false for the paused-guard line that says nothing is needed, and for no line", () => {
+    expect(teamAlertNeedsOwner({ ownerLine: "The runner is paused on purpose. The CEO has this card too; nothing for you to do yet." })).toBe(false);
+    expect(teamAlertNeedsOwner({ ownerLine: null })).toBe(false);
+    expect(teamAlertNeedsOwner({})).toBe(false);
+  });
+});
 
 describe("teamAlertLine", () => {
   it("shows the alert's own owner line, trimmed, when it has one", () => {

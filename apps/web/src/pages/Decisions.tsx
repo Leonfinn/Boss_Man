@@ -956,12 +956,26 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       {/* (BOS-3136) An alarm that needs the owner ("Merges are stuck") leads the page, above the cards and the setup
           checklist; only the plain setup banner waits below when a card needs an answer. */}
       {typeof banner === "function" ? banner(queueCards.length > 0 ? "alarm" : false) : banner}
-      {withTeam.length > 0 && (
+      {withTeam.some(teamAlertNeedsOwner) && (
+        // (BOS-3167) A team alert whose line tells the owner to act is not folded away under "Being handled by the team".
+        <section data-testid="team-alerts-for-owner">
+          <h3>Needs you, and the team has it too</h3>
+          <ul>
+            {withTeam.filter(teamAlertNeedsOwner).map((a) => (
+              <li key={a.id} data-testid="with-team-row-owner">
+                {teamAlertLine(a)}{" "}
+                <span className="muted">· with {a.holder} since {when(a.since)}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {withTeam.some((a) => !teamAlertNeedsOwner(a)) && (
         // Alerts the Scrum Master or CEO still hold: listed so nothing is hidden, but not the owner's to answer yet.
         <details className="sub">
-          <summary>Being handled by the team ({withTeam.length})</summary>
+          <summary>Being handled by the team ({withTeam.filter((a) => !teamAlertNeedsOwner(a)).length})</summary>
           <ul>
-            {withTeam.map((a) => (
+            {withTeam.filter((a) => !teamAlertNeedsOwner(a)).map((a) => (
               <li key={a.id} data-testid="with-team-row">
                 {teamAlertLine(a)}{" "}
                 <span className="muted">· with {a.holder} since {when(a.since)}</span>
@@ -2078,6 +2092,13 @@ function RolledTitle({ text }: { text: string }) {
  * sentence end) and that the owner need not act. A first sentence that itself speaks of the owner is not shown.
  * Who holds it and since when is the muted text after it.
  */
+export function teamAlertNeedsOwner(a: Pick<TeamAlert, "ownerLine">): boolean {
+  const line = a.ownerLine?.replace(/\s+/g, " ").trim();
+  if (!line) return false;
+  if (/nothing (for|to do for) you|you (need|have) (not|nothing)|no action/i.test(line)) return false;
+  return /\buntil you\b|\byou (should|must|need to|can|open|click|press)\b|\bplease\b/i.test(line);
+}
+
 export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): string {
   if (a.ownerLine?.trim()) return a.ownerLine.trim();
   const first = a.question.replace(/\s+/g, " ").trim();
