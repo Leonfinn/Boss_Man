@@ -11,6 +11,8 @@ export type BlockWaitInput = {
   recurring?: boolean | null;
   /** When it may start again (ISO). Sent by the board only when set. */
   blockedUntil?: string | null;
+  /** The event (WATCH_TRIGGERS) the ticket waits for, when it names one. Sent by the board only when set. */
+  watchTrigger?: string | null;
   blockedBy?: Array<{ ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; engagementId: string | null; decisionId: string | null }>;
 };
 
@@ -25,7 +27,15 @@ export const isParkedByDate = (t: { recurring?: boolean | null; blockedUntil?: s
 export const blockBucket = (t: BlockWaitInput, now: number): BlockBucket =>
   isLiveCheckWait(t) ? "merged" : isParkedByDate(t, now) ? "parked" : "waiting";
 
-export type BlockGroupKind = "nothing" | "ticket" | "decision" | "engagement" | "date";
+export type BlockGroupKind = "nothing" | "ticket" | "decision" | "engagement" | "event" | "date";
+
+const EVENT_WORDS: Record<string, string> = {
+  gate_ci_failed: "the next merge check failure",
+  github_main_failed: "the next GitHub failure on main",
+  host_script_live: "the next host script going live",
+  server_update: "the next server update",
+  runner_update: "the next runner update",
+};
 export type BlockGroupKey = { kind: BlockGroupKind; key: string; /** What the group's tickets wait on: "BOS-2890 (in review)", "1 Dec", "nothing named". */ what: string };
 
 const STATE_WORDS: Record<string, string> = { backlog: "not started", ready: "ready", in_progress: "in progress", review: "in review", blocked: "blocked", done: "done" };
@@ -48,6 +58,7 @@ export function blockGroupKey(t: BlockWaitInput, now: number, ref: (n: number | 
   }
   if (by.some((b) => b.decisionId)) return { kind: "decision", key: "decision", what: "an answer on a card" };
   if (by.some((b) => b.engagementId)) return { kind: "engagement", key: "engagement", what: "another company's engagement" };
+  if (t.watchTrigger) return { kind: "event", key: `event:${t.watchTrigger}`, what: EVENT_WORDS[t.watchTrigger] ?? "an event" };
   if (t.blockedUntil && new Date(t.blockedUntil).getTime() > now) {
     const day = dayWords(t.blockedUntil);
     return { kind: "date", key: `date:${day}`, what: day };
@@ -68,7 +79,7 @@ export function groupBlocked<T extends BlockWaitInput>(tickets: T[], now: number
   }
   const rank = (g: BlockGroup<T>) => (g.kind === "nothing" ? 0 : 1);
   return [...by.values()]
-    .map((g) => ({ ...g, line: g.kind === "date" ? `${g.tickets.length} until ${g.what}` : `${g.tickets.length} wait${g.tickets.length === 1 ? "s" : ""} on ${g.what}` }))
+    .map((g) => ({ ...g, line: g.kind === "date" ? `${g.tickets.length} until ${g.what}` : `${g.tickets.length} wait${g.tickets.length === 1 ? "s" : ""} ${g.kind === "event" ? "for" : "on"} ${g.what}` }))
     .sort((a, b) => rank(a) - rank(b) || b.tickets.length - a.tickets.length || a.what.localeCompare(b.what));
 }
 

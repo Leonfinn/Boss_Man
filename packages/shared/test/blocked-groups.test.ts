@@ -29,6 +29,12 @@ describe("groupBlocked", () => {
     blocked(),
   ];
   const groups = groupBlocked(tickets, NOW, ref);
+  it("groups tickets that wait for an event ('6 wait for the next runner update'), and a named ticket still wins", () => {
+    const ev = [1, 2, 3].map(() => blocked({ watchTrigger: "runner_update" }));
+    const g = groupBlocked([...ev, blocked({ watchTrigger: "runner_update", blockedBy: [on(7)] })], NOW, ref);
+    expect(g.map((x) => x.line)).toEqual(["3 wait for the next runner update", "1 waits on BOS-7 (in review)"]);
+    expect(blockedHeading(4, g)).toBe("Blocked: 4, waiting on 2 things");
+  });
   it("shows 'waits on nothing named' first, then the biggest group", () => {
     expect(groups.map((g: { line: string }) => g.line)).toEqual(["1 waits on nothing named", "2 wait on BOS-2890 (in review)", "1 until 1 Dec", "1 waits on an answer on a card", "1 waits on BOS-2000 (in progress)"]);
   });
