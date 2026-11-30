@@ -648,7 +648,7 @@ export async function buildApp(opts: AppOptions) {
       if (ceo) await scheduler.notify(ceo.id, { reason: UPDATE_ALERT_REASON, ticketId: null, priority: 4, note });
     },
     // `sweeps` is built further down; this only runs when a hold lifts.
-    afterHold: (since) => sweeps.resumeAfterUpdate(since),
+    afterHold: (since, toldRunIds) => sweeps.resumeAfterUpdate(since, toldRunIds),
     dir: opts.deployerDir,
     drainMinutes: opts.drainMinutes,
     reconnectMs: opts.drainReconnectMs,

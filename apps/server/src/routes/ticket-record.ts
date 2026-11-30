@@ -11,6 +11,9 @@ import { MERGE_HISTORY_PERIODS, mergeHistory } from "../services/merge-history.j
 
 const IdParam = z.object({ id: z.string().uuid() });
 
+/** The check's kind as the ticket page names it: the Checks table and the "Last check" line use the same word. */
+const checkWhat = (j: { kind: string; scope: string }) => (j.kind === "merge" ? "merge" : j.scope === "full" ? "full" : "quick");
+
 export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { filesChanged: (ticketId: string) => Promise<number | null> }) {
   // BOS-2379: the Merge history page's read: the last 14 days of merges, read-only.
   // BOS-2473: optional ?days=7|14|30 (default 14); anything else is a 422.
@@ -40,18 +43,29 @@ export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { files
       .from(costEvents)
       .innerJoin(runs, eq(runs.id, costEvents.runId))
       .where(eq(runs.ticketId, id));
+    // BOS-3137: a stuck check is a finished one too (the Checks table shows it), and a queued or running one is
+    // reported beside it, so this line never says "none yet" above a Checks table that lists a check.
     const [last] = await db
-      .select({ state: checkJobs.state, scope: checkJobs.scope, at: checkJobs.endedAt })
+      .select({ state: checkJobs.state, kind: checkJobs.kind, scope: checkJobs.scope, at: checkJobs.endedAt })
       .from(checkJobs)
-      .where(and(eq(checkJobs.ticketId, id), inArray(checkJobs.state, ["passed", "failed"])))
-      .orderBy(desc(checkJobs.endedAt))
+      .where(and(eq(checkJobs.ticketId, id), inArray(checkJobs.state, ["passed", "failed", "stuck"])))
+      .orderBy(sql`${checkJobs.endedAt} desc nulls last`, desc(checkJobs.queuedAt))
+      .limit(1);
+    const [now] = await db
+      .select({ state: checkJobs.state, kind: checkJobs.kind, scope: checkJobs.scope })
+      .from(checkJobs)
+      .where(and(eq(checkJobs.ticketId, id), inArray(checkJobs.state, ["queued", "running"])))
+      .orderBy(desc(checkJobs.queuedAt))
       .limit(1);
 
     return {
       runs: { total: r?.total ?? 0, errored: r?.errored ?? 0 },
       spendMicros: Number(spend?.micros ?? 0),
       capMicros: t.cap ?? t.projectCap ?? null,
-      lastCheck: last ? { result: last.state === "passed" ? "pass" : "fail", scope: last.scope, at: last.at?.toISOString() ?? null } : null,
+      lastCheck: last
+        ? { result: last.state === "passed" ? "pass" : last.state === "stuck" ? "stuck" : "fail", what: checkWhat(last), scope: last.scope, at: last.at?.toISOString() ?? null }
+        : null,
+      currentCheck: now ? { state: now.state, what: checkWhat(now) } : null,
       filesChanged: await deps.filesChanged(id).catch(() => null),
     };
   });
@@ -86,7 +100,7 @@ export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { files
     return {
       checks: rows.map((r) => ({
         id: r.id,
-        what: r.kind === "merge" ? "merge" : r.scope === "full" ? "full" : "quick",
+        what: checkWhat(r),
         state: r.state,
         queuedAt: r.queuedAt.toISOString(),
         startedAt: r.startedAt?.toISOString() ?? null,

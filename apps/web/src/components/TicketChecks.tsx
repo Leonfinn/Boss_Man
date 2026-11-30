@@ -24,25 +24,30 @@ export function checkLength(c: Pick<TicketCheck, "startedAt" | "endedAt">, now =
   return m < 60 ? `${m} min ${secs % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
 }
 
-const WHAT = { quick: "Quick check", full: "Full check", merge: "Merge check" } as const;
+export const CHECK_WHAT = { quick: "Quick check", full: "Full check", merge: "Merge check" } as const;
 const SHOWN = 10;
 
+// data-label: on a phone each row stacks as label/value lines (.stack-table in styles.css, BOS-3137).
 function Row({ c }: { c: TicketCheck }) {
+  const length = checkLength(c);
   return (
     <tr data-testid="ticket-check-row">
-      <td>{when(c.endedAt ?? c.startedAt ?? c.queuedAt)}</td>
-      <td>{WHAT[c.what] ?? c.what}</td>
-      <td>{c.state}</td>
-      <td>{checkLength(c)}</td>
-      <td>{c.machine ?? ""}</td>
-      <td style={{ overflowWrap: "anywhere" }}>{c.firstLine ? <code>{c.firstLine}</code> : ""}</td>
+      <td data-label="When">{when(c.endedAt ?? c.startedAt ?? c.queuedAt)}</td>
+      <td data-label="What">{CHECK_WHAT[c.what] ?? c.what}</td>
+      <td data-label="Result">{c.state}</td>
+      <td data-label="How long" className={length ? undefined : "stack-empty"}>{length}</td>
+      <td data-label="Where it ran" className={c.machine ? undefined : "stack-empty"}>{c.machine ?? ""}</td>
+      <td data-label="First failing line" className={c.firstLine ? undefined : "stack-empty"} style={{ overflowWrap: "anywhere" }}>
+        {c.firstLine ? <code>{c.firstLine}</code> : ""}
+      </td>
     </tr>
   );
 }
 
-function Table({ rows }: { rows: TicketCheck[] }) {
+/** Exported for the phone-width render test (ticket-tables-render.test.tsx). */
+export function ChecksTable({ rows }: { rows: TicketCheck[] }) {
   return (
-    <table className="table" style={{ width: "100%" }}>
+    <table className="table stack-table" style={{ width: "100%" }}>
       <thead>
         <tr>
           <th>When</th>
@@ -79,7 +84,7 @@ export function TicketChecks({ ticketId }: { ticketId: string }) {
     <section className="card" aria-label="Checks" data-testid="ticket-checks">
       <h2 style={{ fontSize: 17, fontWeight: 600, marginBottom: 6 }}>Checks</h2>
       <div style={{ overflowX: "auto" }}>
-        <Table rows={checks.slice(0, SHOWN)} />
+        <ChecksTable rows={checks.slice(0, SHOWN)} />
       </div>
       {older.length > 0 && (
         <details data-testid="ticket-checks-older">
@@ -87,7 +92,7 @@ export function TicketChecks({ ticketId }: { ticketId: string }) {
             {older.length} older check{older.length === 1 ? "" : "s"}
           </summary>
           <div style={{ overflowX: "auto" }}>
-            <Table rows={older} />
+            <ChecksTable rows={older} />
           </div>
         </details>
       )}

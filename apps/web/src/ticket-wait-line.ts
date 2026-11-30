@@ -1,4 +1,5 @@
 import { isLiveCheckWait, watchEndsAt } from "@boss-man/shared";
+import { dayAndTimeWords, dayWords } from "./dates";
 
 /** The facts of a ticket the wait line reads (all already in the ticket page's data). */
 export type WaitLineTicket = {
@@ -20,7 +21,7 @@ export type WaitLine = { kind: "watching" | "go-live" | "blocked-until" | "check
 
 /** The Board card's "Watching for: … · until …" words, shared so the card and the ticket page can't drift apart (BOS-3077). Ends without a full stop. */
 export function watchingWords(t: { watchingFor?: string | null; watchUntil?: string | null; watchEndsAt?: string | null }): string {
-  return `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${t.watchEndsAt ? ` · until ${new Date(t.watchEndsAt).toLocaleDateString()}${t.watchUntil ? "" : " (14-day default)"}` : ""}`;
+  return `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${t.watchEndsAt ? ` · until ${dayWords(t.watchEndsAt)}${t.watchUntil ? "" : " (14-day default)"}` : ""}`;
 }
 
 /**
@@ -37,7 +38,7 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean): WaitLine | nu
     return { kind: "watching", text: `Merged and live. ${watchingWords({ watchingFor: t.watchingFor, watchUntil: t.watchUntil, watchEndsAt: end?.toISOString() ?? null })}.`, ownerAction: "Nothing is stuck. This is not blocked and needs nothing from you." };
   }
   if (t.systemState === "blocked" && t.blockedUntil) {
-    return { kind: "blocked-until", text: `Blocked until ${new Date(t.blockedUntil).toLocaleString()}${t.blockedUntilReason ? `: ${t.blockedUntilReason}` : ""}.`, ownerAction: "Nothing for you to do. It carries on by itself after that time." };
+    return { kind: "blocked-until", text: `Blocked until ${dayAndTimeWords(t.blockedUntil)}${t.blockedUntilReason ? `: ${t.blockedUntilReason}` : ""}.`, ownerAction: "Nothing for you to do. It carries on by itself after that time." };
   }
   if (t.systemState === "review" && t.checkHoldAt && !reviewsOpen) {
     return { kind: "checking", text: "Being checked: its quick check is queued or running. Reviewers are woken when it passes.", ownerAction: "Nothing for you to do yet." };
