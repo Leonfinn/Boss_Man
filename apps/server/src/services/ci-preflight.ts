@@ -7,7 +7,7 @@ import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { checkJobs, checkResults, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiTarget, type CiTiming } from "./ci-publish.js";
+import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, timedOutJobs, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiTarget, type CiTiming } from "./ci-publish.js";
 import { SAFE_TEST_PATH, repoRelative } from "./ci-flake.js";
 import type { CiRun, gitHostService } from "./git-hosts.js";
 
@@ -97,6 +97,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         return { passed: false, text: `GitHub replaced this CI run with a newer one on the same branch (${short(o.newerSha)}), so no test failed. Ask again with request_check.` };
       case "cancelled":
         return { passed: false, text: `GitHub cancelled the CI run${o.runs.length ? ` (${o.runs.join(", ")})` : ""}${o.rerunTried ? " again after one re-run" : ""}, so no test failed. Ask again with request_check; if it keeps happening, tell the CEO.` };
+      case "timed_out":
+        return { passed: false, text: `GitHub CI ran out of time: ${timedOutJobs(o.jobs)} was reached on GitHub's machine${o.rerunTried ? ", on the first run and again on its one re-run" : ", and Boss Man's token couldn't re-run it"}. No test failed. Ask again with request_check; if it keeps happening, tell the CEO (the job's timeout-minutes in the GitHub workflow file may be too short).` };
       case "failed": {
         const found = await deps.hosts.failures(ctx.target.cfg, ctx.target.token, o.status.failed).catch(() => []);
         const listed = found.length ? found : o.status.failed.map((run) => ({ run, lines: [] as string[] }));
