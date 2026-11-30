@@ -67,6 +67,12 @@ describe("runner watch (BOS-467)", () => {
     expect(pages[0]!.body).toContain("Reconnect runner");
     expect(s.alertsRaised.map((a) => a.companyId).sort()).toEqual([s.rows[1]!.companyId, s.rows[2]!.companyId].sort());
     expect(s.alertsRaised.every((a) => a.from === "ceo")).toBe(true);
+    // BOS-3075: the card text is written to the CEO; the owner's "being handled" fold reads ownerLine, which is for the owner.
+    const ownerLine = String(s.alertsRaised[0]!.context?.ownerLine);
+    // The owner has to act, so the first sentence says what to do.
+    expect(ownerLine.split(". ")[0]).toContain('open Settings → Server and runner → Runner and click "Reconnect runner"');
+    expect(ownerLine).not.toMatch(/the owner/i);
+    expect(s.alertsRaised[0]!.question).not.toContain("Settings > Server and runner");
     s.up.add(s.rows[1]!.id);
     await s.watch.step();
     const [card] = await s.db.select().from(decisions).where(eq(decisions.companyId, s.rows[1]!.companyId));
@@ -99,6 +105,7 @@ describe("runner watch (BOS-467)", () => {
     expect(pages[0]!.body).not.toContain("Reconnect runner");
     expect(s.alertsRaised).toHaveLength(1);
     expect(s.alertsRaised[0]!.question).toContain("network guard will not start");
+    expect(String(s.alertsRaised[0]!.context?.ownerLine)).toContain("nothing for you to do yet");
   });
 
   it("keeps the usual advice when the runner is not held for its guard, or the launcher cannot say", async () => {
