@@ -192,13 +192,19 @@ export async function imagesJobLines(this: ReviewSelf, ctx: ReviewCtx, ticketId:
  * beside that figure, so a line waiting on GitHub does not look idle.
  *
  * Counting every entry would overstate: a merge can wait on GitHub while its own check still holds a slot (mergeState's
- * rule, BOS-2605), and a finished or stuck landing's wait is history. So the wait is read from where the Merges tab reads
- * it, `mergeState`, and only "merge waiting for GitHub CI" counts. One ticket's read failing is not a reason to hide the
- * others: the whole count falls back to the raw entries only if every read fails.
+ * rule, BOS-2605), and a finished or stuck landing's wait is history, so on its own the raw entry is only the count for a
+ * read that can't do better. With `refined` set, the wait is read from where the Merges tab reads it, `mergeState`, and
+ * only "merge waiting for GitHub CI" counts; one ticket's read failing is not a reason to hide the others, so the whole
+ * count falls back to the raw entries only if every read fails.
+ *
+ * The owner's line and server_status use the plain read on purpose (BOS-3116): `mergeState` builds the whole merge status of
+ * each ticket (ticket, project, check rows), which is far too heavy to run whenever a status or update card is read, and it
+ * took a pre-review check past its time limit. The "Running now" figure on the Changes tab reads the server status, so a
+ * plain read keeps that page as fast as before.
  */
-export async function ciWaitCount(this: ReviewSelf, ctx: ReviewCtx): Promise<number> {
+export async function ciWaitCount(this: ReviewSelf, ctx: ReviewCtx, refined = false): Promise<number> {
   const ticketIds = [...ctx.ciWaits.keys()];
-  if (!ticketIds.length) return 0;
+  if (!ticketIds.length || !refined) return ticketIds.length;
   const states = await Promise.all(ticketIds.map((id) => mergeState.call(this, ctx, id).catch(() => null)));
   const waiting = states.filter((s) => s !== null && /^merge waiting for GitHub CI/.test(s)).length;
   return states.every((s) => s === null) ? ticketIds.length : waiting;

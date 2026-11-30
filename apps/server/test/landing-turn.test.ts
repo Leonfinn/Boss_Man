@@ -200,20 +200,30 @@ describe("mergeState waiting on GitHub CI (BOS-2605)", () => {
   it("without a CI wait it still says merging", async () => {
     expect(await mergeState.call({ landing: l } as never, ctx({}), "a")).toBe("merge merging (since 15:25 UTC)");
   });
-  // BOS-3116: the count beside "merge checks running" is the same wait the Merges tab shows, not every ciWaits entry.
-  it("counts only merges really waiting on GitHub CI, not one whose check still holds a slot or a finished landing", async () => {
-    const self = { landing: l } as never;
+  // BOS-3116: the count beside "merge checks running" is read on every status and update card, so it is the plain number of
+  // merges waiting on GitHub CI, with nothing built per ticket.
+  it("counts the merges waiting on GitHub CI, reading nothing per ticket", async () => {
+    const self = { landing: async () => { throw new Error("should not read"); } } as never;
     const since = Date.parse("2026-11-25T15:25:39Z");
     expect(await ciWaitCount.call(self, ctx({ ci: since }))).toBe(1);
+    // No GitHub waits at all: 0.
+    expect(await ciWaitCount.call(self, ctx({}))).toBe(0);
+  });
+  // BOS-3116: asked to refine (the Merges tab's rule), only merges really waiting on GitHub CI count, not one whose check
+  // still holds a slot or a finished landing.
+  it("refined, counts only merges really waiting on GitHub CI, not one whose check still holds a slot or a finished landing", async () => {
+    const self = { landing: l } as never;
+    const since = Date.parse("2026-11-25T15:25:39Z");
+    expect(await ciWaitCount.call(self, ctx({ ci: since }), true)).toBe(1);
     // The same ticket's landing finished, or another ticket waiting on its turn: neither is a GitHub CI wait.
     const done = { db: {}, ciWaits: new Map([["a", { since, waiting: [] }]]), turnWaits: new Map() } as never;
-    expect(await ciWaitCount.call({ landing: async () => ({ state: "finished", text: "merged", startedAt: "2026-11-25T15:00:00.000Z" }) } as never, done)).toBe(0);
-    expect(await ciWaitCount.call(self, ctx({ turn: true }))).toBe(0);
+    expect(await ciWaitCount.call({ landing: async () => ({ state: "finished", text: "merged", startedAt: "2026-11-25T15:00:00.000Z" }) } as never, done, true)).toBe(0);
+    expect(await ciWaitCount.call(self, ctx({ turn: true }), true)).toBe(0);
     // No GitHub waits at all: 0, with nothing read.
-    expect(await ciWaitCount.call({ landing: async () => { throw new Error("should not read"); } } as never, ctx({}))).toBe(0);
+    expect(await ciWaitCount.call({ landing: async () => { throw new Error("should not read"); } } as never, ctx({}), true)).toBe(0);
     // Every read failing: never more than the raw entries, so a broken read can't hide a busy line.
     const broken = { landing: async () => { throw new Error("db is down"); } } as never;
-    expect(await ciWaitCount.call(broken, ctx({ ci: since }))).toBe(1);
+    expect(await ciWaitCount.call(broken, ctx({ ci: since }), true)).toBe(1);
   });
 });
 

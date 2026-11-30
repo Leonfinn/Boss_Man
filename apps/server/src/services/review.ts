@@ -81,7 +81,10 @@ export function reviewService(
 
     /** The in-memory merge gate's checks: running and waiting (BOS-420 counts them before a server update). */
     gateState: () => gate.state(),
-    /** BOS-3116: merges waiting on the git host's CI now (no slot, no machine): the figure beside "merge checks running". */
+    /**
+     * BOS-3116: merges waiting on the git host's CI now (no slot, no machine): the figure beside "merge checks running".
+     * A plain count: the Merges tab's rule (through mergeState) is only for a read that can afford it.
+     */
     ciWaitCount() { return ciWaitCount.call(this, ctx); },
     /** Looks at the gate's queue again now: a server update's soft hold lifted (BOS-420). */
     gatePump: () => gate.pump(),
