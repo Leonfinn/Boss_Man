@@ -159,6 +159,26 @@ export function eventWatchEndsAt(t: { watchUntil?: Date | string | null; liveAt?
 /** BOS-2288: events Boss Man knows that can wake a ticket in "Merged, watching" (set_ticket_state watch_trigger). */
 export const WATCH_TRIGGERS = ["gate_ci_failed", "github_main_failed", "host_script_live", "server_update", "runner_update"] as const;
 export type WatchTrigger = (typeof WATCH_TRIGGERS)[number];
+
+/**
+ * BOS-3111 (DR-080 C): which event key (`eventKey` of a watch's words) is fired by which existing trigger. An update here
+ * is a server update unless the words say runner. Keys with no entry ("release", "install", "beta release", "stuck
+ * alert") have no firing point yet: they are listed as unmapped, never guessed.
+ */
+const EVENT_KEY_TRIGGER: Record<string, WatchTrigger> = {
+  update: "server_update",
+  "next update": "server_update",
+  "runner update": "runner_update",
+  "next runner update": "runner_update",
+  "runner rebuild": "runner_update",
+  "next runner rebuild": "runner_update",
+};
+
+/** The trigger that fires `key`: a trigger's own name, a known event key, or null (no source). */
+export function triggerForEventKey(key: string): WatchTrigger | null {
+  if ((WATCH_TRIGGERS as readonly string[]).includes(key)) return key as WatchTrigger;
+  return EVENT_KEY_TRIGGER[key] ?? null;
+}
 /** BOS-2288: a watch that names no trigger is re-read once a day (schedule_check, this many times at most). */
 export const WATCH_DAILY_CHECKS = 14;
 /** BOS-1907: the furthest ahead an agent may set a watch's end date. */

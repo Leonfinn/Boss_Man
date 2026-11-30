@@ -2494,6 +2494,25 @@ export const updateHolds = pgTable(
 );
 
 /**
+ * BOS-3111 (DR-080 C): one row per ticket waiting on one event. `eventKey` is the shared eventKey() of the watch's words,
+ * or a WATCH_TRIGGERS name. When the event fires, every row's ticket is woken once with the event's detail.
+ */
+export const eventSubscriptions = pgTable(
+  "event_subscriptions",
+  {
+    id: id(),
+    eventKey: text("event_key").notNull(),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    /** The watch's words when it subscribed. */
+    watchingFor: text("watching_for"),
+    createdAt: createdAt(),
+    lastFiredAt: timestamp("last_fired_at", { withTimezone: true }),
+    lastDetail: text("last_detail"),
+  },
+  (t) => [uniqueIndex("event_subscriptions_key_ticket").on(t.eventKey, t.ticketId), index("event_subscriptions_ticket").on(t.ticketId)],
+);
+
+/**
  * DR-076 A (BOS-2554): a system offer held while an owner ask about the same action is open. Boss Man opens one when a
  * server or runner update ends failed, half-done or switched back; while it holds, no card for that update is put on
  * the owner's queue. Released by an agent (`retry_safe` or `do_not_retry`, with text for the owner) or, past

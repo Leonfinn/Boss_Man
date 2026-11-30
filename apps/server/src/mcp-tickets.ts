@@ -30,6 +30,7 @@ import { wipQueuedNote } from "./services/agent-wip.js";
 import { moveTicket } from "./services/ticket-moves.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
+import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
 import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
 import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { addTicketDependency, blockedHolds, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
@@ -965,6 +966,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       } catch (e) {
         if (e instanceof WorkError) return fail(e.message);
         throw e;
+      }
+      // BOS-3111: a watch that names an event subscribes to it (one row per ticket and event); a changed watch replaces the old rows.
+      if (watching_for?.trim()) {
+        await unsubscribeTicket(db, ticketId).catch(() => undefined);
+        await subscribeTicket(db, ticketId, watching_for.trim(), watch_trigger ?? null).catch(() => undefined);
       }
       // BOS-2179: record the branch's files and post any overlap notes owed. Advisory, not awaited: the move never waits on the runner for it.
       if (state === "review" && moved.changed) void review.recordFiles(ticketId).catch(() => undefined);
