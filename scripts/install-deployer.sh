@@ -145,34 +145,74 @@ if [[ ! -f $WDEST || $WRAPPER == 1 ]]; then
   fi
 fi
 
-# BOS-2884: switch the schedule that setup-host-deployer.sh wrote (the systemd service, or the /etc/cron.d file) to the wrapper.
-# Only a file that is still exactly what setup wrote (it runs this host's host-deployer.sh) is rewritten, beside it and renamed
-# (atomic); a schedule the owner changed, or TrueNAS (cron lives in its own database), is left alone and the owner is told.
+# BOS-2884, BOS-3101: switch the schedule that runs this host's host-deployer.sh to the wrapper, wherever a root schedule can be
+# found on a Linux host: any systemd service in /etc/systemd/system whose ExecStart IS the deployer script, any file in
+# /etc/cron.d, and root's own crontab. A line is rewritten only when the deployer script is the COMMAND itself (for cron: the
+# first word after the schedule, and the user in /etc/cron.d), never when it is an argument of another command. Files are
+# written beside and renamed (atomic); root's crontab is replaced with `crontab -` (atomic). TrueNAS keeps cron jobs in its own
+# database, and a schedule somewhere else (another user's crontab, a container) cannot be found: the owner is told the step.
 # Nothing is touched while the wrapper is missing. Safe to run twice: the second run finds nothing to change.
-ETC="${BOSSMAN_ETC:-/etc}" SYSTEMCTL="${BOSSMAN_SYSTEMCTL:-systemctl}"
-switch_schedule() { # file prefix-that-must-match-the-line
-  local f=$1 line=$2 tmp
-  [[ -f $f && ! -L $f ]] || return 1
-  grep -qF -- "$line$DEST" "$f" || return 1
-  if ((DRY)); then echo "[dry-run] would point $f at $WDEST"; return 0; fi
-  tmp="$(mktemp "$f.XXXXXX")"; TMPS+=("$tmp")
+ETC="${BOSSMAN_ETC:-/etc}" SYSTEMCTL="${BOSSMAN_SYSTEMCTL:-systemctl}" CRONTAB="${BOSSMAN_CRONTAB:-crontab}"
+SCHED_CHANGED=0 UNIT_CHANGED=0 SCHED_FOUND=0
+
+# systemd_text: stdin to stdout, ExecStart lines whose command is the deployer script point at the wrapper.
+systemd_text() {
+  local l pre
   while IFS= read -r l || [[ -n $l ]]; do
-    if [[ $l == "$line$DEST"* ]]; then printf '%s\n' "${l/"$line$DEST"/"$line$WDEST"}"; else printf '%s\n' "$l"; fi
-  done <"$f" >"$tmp"
+    pre="ExecStart="
+    if [[ $l == "$pre$DEST" || $l == "$pre$DEST"[[:space:]]* ]]; then printf '%s\n' "$pre$WDEST${l#"$pre$DEST"}"; else printf '%s\n' "$l"; fi
+  done
+}
+# cron_text <1 when lines carry a user field (cron.d)>: stdin to stdout, the command word of a plain five-field line is switched.
+cron_text() {
+  local withuser=$1 l a b c d e u cmd rest
+  while IFS= read -r l || [[ -n $l ]]; do
+    if [[ $l =~ ^[[:space:]]*# || -z ${l//[[:space:]]/} ]]; then printf '%s\n' "$l"; continue; fi
+    if ((withuser)); then read -r a b c d e u cmd rest <<<"$l"; else read -r a b c d e cmd rest <<<"$l"; u=""; fi
+    if [[ -n ${cmd:-} && $cmd == "$DEST" && $a != *=* ]]; then
+      printf '%s %s %s %s %s%s %s%s\n' "$a" "$b" "$c" "$d" "$e" "${u:+ $u}" "$WDEST" "${rest:+ $rest}"
+    else printf '%s\n' "$l"; fi
+  done
+}
+# switch_file <file> <systemd | cron | crontab>
+switch_file() {
+  local f=$1 kind=$2 tmp
+  [[ -f $f && ! -L $f ]] || return 0
+  grep -qF -- "$WDEST" "$f" && SCHED_FOUND=1
+  grep -qF -- "$DEST" "$f" || return 0
+  tmp="$(mktemp "$f.XXXXXX")"; TMPS+=("$tmp")
+  case $kind in systemd) systemd_text <"$f" >"$tmp" ;; cron) cron_text 1 <"$f" >"$tmp" ;; esac
+  if cmp -s "$f" "$tmp"; then return 0; fi
+  if ((DRY)); then echo "[dry-run] would point $f at $WDEST"; return 0; fi
   chmod --reference="$f" "$tmp"; if [[ $(id -u) == 0 ]]; then chown --reference="$f" "$tmp"; fi
   mv -f "$tmp" "$f"
   echo "install-deployer: $f now runs the run wrapper ($WDEST)."
-  SCHED_CHANGED=1
+  SCHED_CHANGED=1 SCHED_FOUND=1
+  [[ $kind == systemd ]] && UNIT_CHANGED=1
+  return 0
 }
-SCHED_CHANGED=0
+# switch_crontab: root's own crontab (only as root, or when BOSSMAN_CRONTAB names a stand-in for a test).
+switch_crontab() {
+  local cur new
+  [[ $(id -u) == 0 || -n ${BOSSMAN_CRONTAB:-} ]] || return 0
+  command -v "$CRONTAB" >/dev/null 2>&1 || return 0
+  cur="$(mktemp "$D/.crontab.XXXXXX")"; TMPS+=("$cur"); new="$(mktemp "$D/.crontab.XXXXXX")"; TMPS+=("$new")
+  "$CRONTAB" -l >"$cur" 2>/dev/null || return 0  # no crontab for root: nothing to switch
+  grep -qF -- "$WDEST" "$cur" && SCHED_FOUND=1
+  cron_text 0 <"$cur" >"$new"
+  if cmp -s "$cur" "$new"; then return 0; fi
+  if ((DRY)); then echo "[dry-run] would point root's crontab at $WDEST"; return 0; fi
+  if "$CRONTAB" - <"$new"; then echo "install-deployer: root's crontab now runs the run wrapper ($WDEST)."; SCHED_CHANGED=1 SCHED_FOUND=1
+  else echo "install-deployer: could not write root's crontab; change its deployer line to $WDEST by hand." >&2; fi
+}
 if [[ -x $WDEST ]]; then
-  unit_changed=0
-  if switch_schedule "$ETC/systemd/system/boss-man-deployer.service" "ExecStart="; then unit_changed=1; fi
-  switch_schedule "$ETC/cron.d/boss-man-deployer" "* * * * * root " || true
-  if ((unit_changed)) && ! ((DRY)); then "$SYSTEMCTL" daemon-reload || echo "install-deployer: systemctl daemon-reload failed; run it by hand." >&2; fi
+  for f in "$ETC"/systemd/system/*.service; do switch_file "$f" systemd; done
+  for f in "$ETC"/cron.d/*; do switch_file "$f" cron; done
+  switch_crontab
+  if ((UNIT_CHANGED)) && ! ((DRY)); then "$SYSTEMCTL" daemon-reload || echo "install-deployer: systemctl daemon-reload failed; run it by hand." >&2; fi
   if ((SCHED_CHANGED)); then did=1; fi
-  if ! grep -qsF -- "$WDEST" "$ETC/systemd/system/boss-man-deployer.service" "$ETC/cron.d/boss-man-deployer"; then
-    echo "install-deployer: no schedule written by setup-host-deployer.sh points at $WDEST. If the schedule is a TrueNAS cron job or your own, change its command to $WDEST (on TrueNAS: System > Advanced > Cron Jobs, edit the deployer job, Command; not yet confirmed on TrueNAS). Until then deployer script changes still go by hand."
+  if ! ((SCHED_FOUND)); then
+    echo "install-deployer: no systemd service, /etc/cron.d file or root crontab line runs $DEST, so nothing was switched to $WDEST. To find what starts the deployer, run as root: grep -rlF $DEST /etc/systemd/system /etc/cron.d /var/spool/cron 2>/dev/null; crontab -l | grep -F $DEST. Change that command to $WDEST (a TrueNAS cron job: System > Advanced > Cron Jobs, edit the deployer job, Command; not yet confirmed on TrueNAS). Until then deployer script changes still go by hand."
   fi
 fi
 ((did)) || true
