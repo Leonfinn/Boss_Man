@@ -36,6 +36,7 @@ async function setup() {
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (url: string, payload: unknown) => built.app.inject({ method: "POST", url, headers: { cookie }, payload: payload as object });
+  const patch = (url: string, payload: unknown) => built.app.inject({ method: "PATCH", url, headers: { cookie }, payload: payload as object });
   const { company } = (await req("/api/companies", { name: "Watch Co" })).json() as { company: { id: string } };
   const dev = (await req(`/api/companies/${company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const project = (await req(`/api/companies/${company.id}/projects`, { name: "App" })).json() as { id: string };
@@ -56,7 +57,7 @@ async function setup() {
   const boardCount = async (state: string) => (await built.work.board(project.id)).columns.filter((col) => col.systemState === state).reduce((n, col) => n + col.tickets.length, 0);
   const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
   const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id) => built.work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
-  return { db, work: built.work, company, dev, project, row, ticket, merged, mcp, call, toolCount, boardCount, woken, endSweep };
+  return { db, work: built.work, company, dev, project, row, ticket, merged, mcp, call, toolCount, boardCount, woken, endSweep, req, patch };
 }
 
 describe("DR-080: the Watching column", () => {
@@ -124,6 +125,26 @@ describe("DR-080: the sweep moves today's rows, and the agreement rule holds", (
     const reply = await c.call(agent, "set_ticket_state", { ticketId: made!.id, state: "blocked", summary: "Waiting.", blocked_until: new Date(Date.now() + DAY).toISOString(), blocked_reason: "the watch" });
     expect(reply).toMatch(/has merged \(or the build it checks has\)/);
     expect((await c.row(made!.id)).systemState).toBe("watching");
+  });
+});
+
+describe("DR-080: the owner's moves follow the same rule", () => {
+  it("the owner can't move merged work into Blocked or other work into Watching, by the state route, the bulk move or a Board drag", async () => {
+    const c = await setup();
+    const watching = await c.merged({ systemState: "watching" });
+    const plain = await c.ticket({ systemState: "in_progress" });
+    const toState = await c.req(`/api/tickets/${watching.id}/state`, { state: "blocked" });
+    expect(toState.statusCode).toBe(422);
+    expect(toState.body).toMatch(/goes in Watching, not Blocked/);
+    expect((await c.req(`/api/tickets/${plain.id}/state`, { state: "watching" })).body).toMatch(/Watching is only for merged work/);
+    const bulk = (await c.req("/api/tickets/bulk", { ids: [watching.id], action: { type: "move", state: "blocked" } })).json() as { refused: Array<{ reason: string }> };
+    expect(bulk.refused.map((r) => r.reason)).toEqual([expect.stringMatching(/not Blocked/)]);
+    const blockedCol = (await c.db.select().from(workflowColumns).where(and(eq(workflowColumns.projectId, c.project.id), eq(workflowColumns.systemState, "blocked"))))[0]!;
+    const drag = await c.patch(`/api/tickets/${watching.id}`, { columnId: blockedCol.id });
+    expect(drag.statusCode).toBe(422);
+    expect([(await c.row(watching.id)).systemState, (await c.row(plain.id)).systemState]).toEqual(["watching", "in_progress"]);
+    // A real wait is still the owner's call.
+    expect((await c.req(`/api/tickets/${plain.id}/state`, { state: "blocked" })).statusCode).toBe(200);
   });
 });
 

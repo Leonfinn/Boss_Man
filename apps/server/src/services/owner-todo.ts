@@ -78,6 +78,7 @@ export async function unlinkedWaiters(db: Db, input: { companyId: string; questi
   const rows = await db
     .select({ id: tickets.id, number: tickets.number, title: tickets.title, note: tickets.stateNote })
     .from(tickets)
+    // watching: no (DR-080): a watch waits on the live server, never on the owner; Boss Man ends it by itself.
     .where(and(eq(tickets.companyId, input.companyId), inArray(tickets.systemState, ["backlog", "ready", "blocked"]), isNotNull(tickets.stateNote)));
   const out: Array<{ id: string; number: number | null; title: string }> = [];
   for (const t of rows) {

@@ -167,6 +167,25 @@ export async function watchingRule(db: Db, ticketId: string): Promise<"merged" |
 }
 
 /**
+ * The same two rules for the owner's own moves (state route, bulk move, Board drag by column), so the agreement holds
+ * whoever moves the ticket: Blocked is refused for merged work, Watching for anything the rule doesn't cover. Null = allowed.
+ */
+export async function ownerMoveRefusal(db: Db, ticketId: string, to: { state?: SystemState; columnId?: string }): Promise<string | null> {
+  let state = to.state;
+  if (to.columnId) {
+    const [col] = await db.select({ s: workflowColumns.systemState }).from(workflowColumns).where(eq(workflowColumns.id, to.columnId));
+    state = col?.s ?? state;
+  }
+  const [t] = await db.select({ s: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t || !state || state === t.s) return null;
+  if (state === "blocked" && (await mergedOrChecksMerged(db, ticketId))) return MERGED_BLOCKED_OWNER;
+  if (state === "watching" && !(await watchingRule(db, ticketId))) return WATCHING_OWNER;
+  return null;
+}
+export const MERGED_BLOCKED_OWNER = "This ticket has merged (or the build it checks has), so it goes in Watching, not Blocked: Boss Man closes it when its after-merge checks are reported, or at the watch end (DR-080).";
+export const WATCHING_OWNER = "Watching is only for merged work with after-merge checks still to report, or a check of a merged build; this ticket is neither (DR-080).";
+
+/**
  * The DR-080 agreement rule: ids of Blocked tickets that are merged, or are check tickets whose build merged and was not
  * cancelled. It should always be empty; the agreement test asserts it after every path that reaches a merge.
  */

@@ -110,6 +110,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .where(
         and(
           eq(tickets.companyId, companyId),
+          // watching: no (DR-080): the CEO's "needs" list; Boss Man starts and ends a watch by itself.
           or(inArray(tickets.systemState, ["review", "blocked"]), and(inArray(tickets.systemState, ["ready", "in_progress"]), lt(tickets.lastActivityAt, new Date(now.getTime() - 24 * 3_600_000)))),
         ),
       )

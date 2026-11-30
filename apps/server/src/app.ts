@@ -110,7 +110,7 @@ import { PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
-import { watchingSweep } from "./services/watching-state.js";
+import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
 import { splitStuckWatches } from "./services/after-merge-check-tickets.js";
 import { landingTurnAlertSweep, usualCiWait, usualMergeCheck } from "./services/landing-turn-eta.js";
 import { softHold } from "./services/deploy-wait-hold.js";
@@ -2643,6 +2643,11 @@ export async function buildApp(opts: AppOptions) {
     owner.patch("/api/tickets/:id", async (req) => {
       const { id } = IdParam.parse(req.params);
       const { costCapUsd, ...fields } = TicketFields.extend({ costCapUsd: z.number().positive().nullable() }).partial().parse(req.body);
+      // DR-080: a Board drag into Blocked or Watching follows the same rule as set_ticket_state.
+      if (fields.state || fields.columnId) {
+        const refused = await ownerMoveRefusal(db, id, { state: fields.state, columnId: fields.columnId });
+        if (refused) throw new WorkError(422, refused);
+      }
       // A per-ticket spend ceiling across all its runs (R53); null falls back to the project's default.
       if (costCapUsd !== undefined) await db.update(tickets).set({ costCapMicros: costCapUsd === null ? null : usdToMicros(costCapUsd) }).where(eq(tickets.id, id));
       // BOS-1516: the owner's urgent switch is "Priority 1": it records that the owner set it, and a ticket already waiting for a
@@ -2691,7 +2696,9 @@ export async function buildApp(opts: AppOptions) {
       if (blockedUntilReason && !blockedUntil) throw new WorkError(422, "Give the date and time you are waiting for along with the reason.");
       if (blockedUntil && new Date(blockedUntil).getTime() <= Date.now()) throw new WorkError(422, "The blocked-until time must be in the future.");
       if (blockedUntil && new Date(blockedUntil).getTime() > Date.now() + BLOCKED_UNTIL_MAX_MS) throw new WorkError(422, `The blocked-until time can be at most ${BLOCKED_UNTIL_MAX_DAYS} days ahead.`);
-      const label = ({ backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", review: "In review", done: "Done" } as Record<string, string>)[state] ?? state;
+      const refused = await ownerMoveRefusal(db, id, { state });
+      if (refused) throw new WorkError(422, refused);
+      const label = ({ backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" } as Record<string, string>)[state] ?? state;
       // One move, one history line, and a review round only on a real move into review (DR-010, DR-047): moveTicket does all three.
       const moved = await work.updateTicket(id, { state, moveReason: `Owner moved it to ${label}`, reviewRound: "new", ...(state === "blocked" ? { blockedUntil: blockedUntil ? new Date(blockedUntil) : null, blockedUntilReason: blockedUntil ? blockedUntilReason || null : null } : {}) });
       await afterOwnerMove(id, state, label, moved);
@@ -2719,6 +2726,8 @@ export async function buildApp(opts: AppOptions) {
           if (!row) throw new WorkError(404, "No such ticket.");
           const a = body.action;
           if (a.type === "move") {
+            const refused = await ownerMoveRefusal(db, id, { state: a.state });
+            if (refused) throw new WorkError(422, refused);
             const label = ({ backlog: "Backlog", ready: "Ready", blocked: "Blocked" } as Record<string, string>)[a.state]!;
             const moved = await work.updateTicket(id, { state: a.state, moveReason: `Owner moved it to ${label}`, reviewRound: "new", ...(a.state === "blocked" ? { blockedUntil: null, blockedUntilReason: null } : {}) });
             await afterOwnerMove(id, a.state, label, moved);
