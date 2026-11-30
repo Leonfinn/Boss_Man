@@ -271,7 +271,7 @@ describe("CEO brief (R84)", () => {
     await liveRun(ctx.dev.id, null, { origin: "deployment waiting" });
     await record(ctx.db, { companyId: cid(), agentId: ctx.ops.id, kind: "message", summary: "Replied: all quiet" });
     const b = await brief(ctx.co.ceo.id, "ceo");
-    expect(b).toContain("Tickets: backlog 0, ready 2, in_progress 2, blocked 1, review 1, done 1.");
+    expect(b).toContain("Tickets: backlog 0, ready 2, in_progress 2, blocked 1, watching 0, review 1, done 1.");
     expect(b).toContain('Decision: "Hire a designer?" (recommended: No)');
     expect(b).not.toContain("Owner-tier thing?");
     expect(b).toContain('In review: "Waiting for review" (Dev). Note (30m ago): Limiter added.');

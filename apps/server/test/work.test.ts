@@ -33,7 +33,12 @@ describe("boards with custom columns (R17)", () => {
     const { company: c } = await company("App Co");
     const p = (await req("POST", `/api/companies/${c.id}/projects`, { name: "Customer app" })).json();
     const board = (await req("GET", `/api/projects/${p.id}/board`)).json();
-    expect(board.columns.map((x: { systemState: string }) => x.systemState)).toEqual(["backlog", "ready", "in_progress", "blocked", "review", "done"]);
+    expect(board.columns.map((x: { systemState: string }) => x.systemState)).toEqual(["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"]);
+
+    // DR-080: a list from before the Watching state (CUSTOM has none) is saved with Watching added after Blocked.
+    expect((await req("PUT", `/api/projects/${p.id}/columns`, CUSTOM)).statusCode).toBeLessThan(300);
+    const custom = (await req("GET", `/api/projects/${p.id}/board`)).json();
+    expect(custom.columns.map((x: { name: string }) => x.name)).toEqual(["Ideas", "Ready to build", "Building", "Waiting", "Watching", "Needs review", "Shipped"]);
 
     const bad = await req("PUT", `/api/projects/${p.id}/columns`, CUSTOM.filter((x) => x.systemState !== "review"));
     expect(bad.statusCode).toBe(422);
@@ -199,7 +204,7 @@ describe("dependencies (R25)", () => {
 
     const board = (await req("GET", `/api/projects/${p.id}/board`)).json();
     const ship = board.columns.flatMap((x: { tickets: Array<{ title: string }> }) => x.tickets).find((x: { title: string }) => x.title === "Ship");
-    expect(ship.blockedBy).toEqual([{ ticketId: t2.id, until: "done", ticketTitle: "Domain", ticketNumber: t2.number ?? null, engagementId: null, decisionId: null }]);
+    expect(ship.blockedBy).toEqual([{ ticketId: t2.id, until: "done", ticketTitle: "Domain", ticketNumber: t2.number ?? null, ticketState: "backlog", engagementId: null, decisionId: null }]);
     expect(ship.working).toEqual([]);
 
     // A blocker that's done no longer shows; an agent running on the ticket does, but not a chat run.

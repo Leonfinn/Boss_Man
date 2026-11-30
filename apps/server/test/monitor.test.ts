@@ -83,7 +83,7 @@ describe("schedule_check", () => {
     const past = await me.callTool({ name: "schedule_check", arguments: { ticketId: t.id, note: "x", at: new Date(Date.now() - 60_000).toISOString() } });
     expect(textOf(past)).toMatch(/in the future/);
     await ctx.work.updateTicket(t.id, { state: "backlog" });
-    expect(textOf(await schedule(me, t.id))).toMatch(/in progress, in review or blocked/);
+    expect(textOf(await schedule(me, t.id))).toMatch(/in progress, in review, blocked or watching; this one is backlog/);
     expect((await row(t.id)).monitorAt).toBeNull();
   });
 

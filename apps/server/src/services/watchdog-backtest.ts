@@ -15,7 +15,8 @@ import { activity, agents, companies, decisions, reviewHolds, reviewRequests, ru
 import { backoffGapMs, evaluate, type SnapHold, type SnapTicket } from "./watchdog-rules.js";
 
 type State = SnapTicket["state"];
-const STATES = new Set<State>(["backlog", "ready", "in_progress", "blocked", "review", "done"]);
+// watching: yes (DR-080): a history line can name it, and the rules then skip the ticket as they do live.
+const STATES = new Set<State>(["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"]);
 const STEP_MS = 5 * 60_000;
 /** A flag whose ticket moved this soon after it was raised was probably not needed. */
 const SELF_RESOLVED_MS = 30 * 60_000;

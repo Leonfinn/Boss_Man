@@ -64,7 +64,8 @@ export function chaptersService(db: Db, deps: { now?: () => Date } = {}) {
     const open = await db
       .select({ title: tickets.title, state: tickets.systemState })
       .from(tickets)
-      .where(and(eq(tickets.companyId, companyId), inArray(tickets.systemState, ["in_progress", "review", "blocked", "ready"])))
+      // watching: yes (DR-080): open work the next chapter inherits, as merged watches were when they sat in Blocked.
+      .where(and(eq(tickets.companyId, companyId), inArray(tickets.systemState, ["in_progress", "review", "blocked", "watching", "ready"])))
       .orderBy(desc(tickets.lastActivityAt))
       .limit(30);
     const waiting = await db

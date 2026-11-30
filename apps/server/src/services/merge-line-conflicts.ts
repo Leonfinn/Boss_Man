@@ -135,6 +135,7 @@ export async function mergeLineApproved(db: Db, projectId: string, excludeId: st
   const rows = await db
     .select({ id: tickets.id, branch: tickets.branch, number: tickets.number, state: tickets.systemState })
     .from(tickets)
+    // watching: no (DR-080): a watching ticket's branch has merged, so it can't conflict in the merge line.
     .where(and(eq(tickets.projectId, projectId), ne(tickets.id, excludeId), inArray(tickets.systemState, ["review", "blocked"]), isNotNull(tickets.branch)));
   const out: Array<{ id: string; branch: string; number: number | null; at: Date }> = [];
   for (const r of rows) {

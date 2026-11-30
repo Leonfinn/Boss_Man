@@ -46,6 +46,9 @@ describe("wake classes: the table", () => {
   // Strings that follow `reason:` in the source but are never a wake's reason.
   const NOT_WAKE_REASONS = new Set([
     "runner offline",
+    // DR-080 (BOS-3108, watching-state.ts): history lines of Boss Man's own state moves, not a wake's reason.
+    "Boss Man: merged and watching (DR-080)",
+    "Boss Man: merged work never waits in Blocked, and nothing is left to watch: back to its assignee to close (DR-080)",
     // Meaning search's "no result" reasons (ticket-meaning.ts), not a wake's reason.
     "off",
     "the provider sent no vector",
