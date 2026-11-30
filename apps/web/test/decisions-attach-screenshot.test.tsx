@@ -113,4 +113,18 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
     expect(s.answers[0]).toMatchObject({ answer: "A step failed" });
     expect(String(s.answers[0]!.note)).toContain(MARKDOWN);
   });
+
+  it("a plan card's note takes a pasted picture, sent with 'Keep planning' (BOS-3140)", async () => {
+    const s = stub();
+    const plan = card({ options: ["Approve", "Keep planning"], recommendedOption: "Approve", context: { type: "question" } });
+    render(<Decisions decisions={[plan]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    const box = screen.getByLabelText(/^Note for Engineer, sent with "Keep planning"\. Paste a screenshot here or use Attach file\./);
+    expect(screen.getByRole("button", { name: "Attach file" })).toBeTruthy();
+    paste(box);
+    await waitFor(() => expect(screen.getByRole("img", { name: "live-test.png" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Keep planning" }));
+    await waitFor(() => expect(s.answers).toHaveLength(1));
+    expect(s.answers[0]).toMatchObject({ answer: "Keep planning" });
+    expect(String(s.answers[0]!.note)).toContain(MARKDOWN);
+  });
 });

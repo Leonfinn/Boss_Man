@@ -820,6 +820,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .select({ id: tickets.id })
       .from(tickets)
       .innerJoin(companies, eq(companies.id, tickets.companyId))
+      // watching: no (DR-080): unmerged branches only, and a watching ticket has merged (or is a no-code check).
       .where(and(inArray(tickets.systemState, ["review", "in_progress", "blocked", "ready"]), isNull(tickets.mergeCommit), isNotNull(tickets.branch), eq(tickets.noCode, false), eq(companies.paused, false)));
     let recorded = 0;
     let looked = 0;
@@ -935,6 +936,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, stateNote: tickets.stateNote, blockedUntil: tickets.blockedUntil })
       .from(tickets)
       .innerJoin(companies, eq(companies.id, tickets.companyId))
+      // watching: no (DR-080): a watch leaves by its own end sweep, never by a waits-on release.
       .where(and(inArray(tickets.systemState, ["backlog", "blocked"]), eq(companies.paused, false), sql`exists (select 1 from ticket_dependencies td where td.blocked_ticket_id = ${tickets.id})`, sql`not exists (select 1 from ticket_dependencies td join tickets b on b.id = td.blocker_ticket_id where td.blocked_ticket_id = ${tickets.id} and ${ticketBlockerOpenSql("td", "b")})`,
         // Only if the last blocker finished after the ticket last changed state: a ticket put back in backlog on purpose stays there.
         // A blocker waited on "until merged" finishes at its merge, which stamps its last activity (BOS-989).
@@ -1064,6 +1066,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .from(tickets)
       .innerJoin(companies, eq(companies.id, tickets.companyId))
       .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
+      // watching: no (DR-080): a CEO plan deadline is for work not yet merged.
       .where(and(inArray(tickets.systemState, ["backlog", "blocked", "review"]), isNotNull(tickets.ceoPlanDeadline), isNull(tickets.ceoPlanAlertedAt), isNotNull(tickets.ceoPlan), eq(companies.paused, false), lte(tickets.ceoPlanDeadline, new Date(t.getTime() - limits.planGraceMs))));
     let raised = 0;
     for (const { ticket, agent } of rows) {

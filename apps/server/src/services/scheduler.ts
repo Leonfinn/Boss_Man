@@ -21,6 +21,7 @@ export { TREE_REASON };
 import { record } from "./activity.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
+import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
@@ -778,7 +779,8 @@ export function schedulerService(
       const claimed = await db.update(tickets).set({ monitorAt: null, monitorRestartAt: null }).where(and(eq(tickets.id, x.id), eq(tickets.monitorAt, x.monitorAt!))).returning({ id: tickets.id });
       if (!claimed.length) continue;
       const log = (summary: string) => record(db, { companyId: x.companyId, agentId: x.assigneeAgentId, ticketId: x.id, kind: "monitor", summary, at: now() });
-      if (!x.assigneeAgentId || (x.systemState !== "in_progress" && x.systemState !== "review" && x.systemState !== "blocked")) {
+      // DR-080: a watch's daily re-read fires in Watching too.
+      if (!x.assigneeAgentId || (x.systemState !== "in_progress" && x.systemState !== "review" && x.systemState !== "blocked" && x.systemState !== "watching")) {
         await log("Cleared the scheduled check: the ticket is no longer being worked");
         continue;
       }
@@ -2440,7 +2442,16 @@ export function schedulerService(
       const [cur] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!cur || (cur.systemState !== "backlog" && cur.systemState !== "blocked")) return false;
       // A Blocked ticket uses the one "held in Blocked" rule (DR-061 Q2a, BOS-1532); a date still ahead is left to the parked branch below, which tells the assignee.
-      if (cur.systemState === "blocked" ? (await blockedHolds(db, ticketId, { now: now() })).some((h) => h.kind !== "date") : (await openBlockers(db, ticketId)).length) return false;
+      // DR-080 (BOS-3108): the watch holds (merged_watch, check_watch) are not waits here: the ticket goes to Watching below.
+      if (cur.systemState === "blocked" ? (await blockedHolds(db, ticketId, { now: now() })).some((h) => h.kind !== "date" && h.kind !== "check_watch" && h.kind !== "merged_watch") : (await openBlockers(db, ticketId)).length) return false;
+      // DR-080: a check ticket whose build merged (or merged work with checks left) is watching, not Ready: its work is the watch.
+      const watchAs = await watchingRule(db, ticketId);
+      if (watchAs) {
+        const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "watching", reason: WATCHING_MOVE_REASON, now: now() });
+        if (!t?.assigneeAgentId || watchAs !== "check") return !!t;
+        await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: `The build this check is for has merged, so Boss Man moved this ticket to Watching (DR-080). Its watch starts when the build is live. Report a numbered result when you have a reading ("1 pass: <what you saw>" or "1 fail: <why>") and close it; with nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.` });
+        return true;
+      }
       // Parked on purpose (BOS-742): hold it back, but tell the assignee, once per freeing event. The activity
       // row is keyed on the newest blocker's finish, so the next sweep doesn't tell them again for the same
       // blocker; a later blocker that frees has a newer time and is news.

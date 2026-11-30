@@ -152,8 +152,8 @@ describe("after-merge checks wait for go-live", () => {
     const waiting = await ctx.row(id);
     expect(waiting.goLiveWait).toBe("server");
     expect(waiting.touchesRunner).toBe(false);
-    // BOS-1171: it only waits for go-live, so it sits in Blocked and holds no in-progress slot.
-    expect(waiting.systemState).toBe("blocked");
+    // DR-080 (BOS-3108): it only waits for go-live, so it sits in Watching (Blocked before) and holds no in-progress slot.
+    expect(waiting.systemState).toBe("watching");
     expect(await afterMergeWakes(id)).toEqual([]);
     // Nothing happens while the old commit runs.
     expect(await ctx.review.releaseGoLiveWaiters(ctx.co.company.id)).toBe(0);
@@ -168,8 +168,8 @@ describe("after-merge checks wait for go-live", () => {
     await serverRuns(NEW);
     expect(await ctx.review.releaseGoLiveWaiters(ctx.co.company.id)).toBe(1);
     expect((await ctx.row(id)).goLiveWait).toBeNull();
-    // BOS-1907 (criterion 1): live, the agent is woken but the ticket stays in Blocked ("Merged, watching").
-    expect((await ctx.row(id)).systemState).toBe("blocked");
+    // BOS-1907 (criterion 1): live, the agent is woken but the ticket stays in Watching (DR-080).
+    expect((await ctx.row(id)).systemState).toBe("watching");
     const wakeNotes = await afterMergeWakes(id);
     expect(wakeNotes).toHaveLength(1);
     expect(wakeNotes[0]!.note).toContain(LIVE.text);
@@ -186,7 +186,8 @@ describe("after-merge checks wait for go-live", () => {
     const row = await ctx.row(id);
     expect(row.goLiveWait).toBeNull();
     expect(row.deploysNothing).toBe(true);
-    expect(row.systemState).toBe("in_progress");
+    // DR-080: live at once, still Watching (In progress before), so it holds no slot.
+    expect(row.systemState).toBe("watching");
     expect(await afterMergeWakes(id)).toHaveLength(1);
   });
 
@@ -327,7 +328,7 @@ describe("go-live for a company that puts its own work live", () => {
     expect(r.outcome).toBe("merged");
     const t = await ctx.row(id);
     expect(t.goLiveWait).toBe("own");
-    expect(t.systemState).toBe("blocked");
+    expect(t.systemState).toBe("watching");
     expect(await afterMergeWakes(id)).toEqual([]);
     // Our server and runners moving on (even onto a commit of the same name) changes nothing for it.
     await serverRuns(NEW);
@@ -360,7 +361,7 @@ describe("go-live for a company that puts its own work live", () => {
     expect(t.goLiveWait).toBeNull();
     expect(t.liveMarkedAt).not.toBeNull();
     expect(t.liveEvidence).toBe(sha);
-    expect(t.systemState).toBe("blocked");
+    expect(t.systemState).toBe("watching");
     const wakeNotes = await afterMergeWakes(id);
     expect(wakeNotes).toHaveLength(1);
     expect(wakeNotes[0]!.note).toContain(LIVE.text);

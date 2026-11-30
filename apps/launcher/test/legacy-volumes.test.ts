@@ -69,6 +69,14 @@ describe("legacy volume clear-up", () => {
     expect(why["bossman_db"]).toBeUndefined(); // named volumes are not in question at all
   });
 
+  it("Docker's own anonymous-volume label does not count as an owner's label, any other label still does", async () => {
+    const marked = run("abcd", 0).map((v) => ({ ...v, Labels: { "com.docker.volume.anonymous": "" } }));
+    const other = { Name: hex("e"), Labels: { "com.docker.volume.anonymous": "", "app": "x" }, CreatedAt: at(1) };
+    const r = await clearLegacyVolumes(fakeDocker([...marked, other]), "img");
+    expect(r.plan.proven.map((p) => p.name)).toEqual([hex("a"), hex("b"), hex("c"), hex("d")]);
+    expect(r.plan.kept.find((k) => k.name === hex("e"))?.reason).toMatch(/label/);
+  });
+
   it("a failing probe keeps the volume", async () => {
     const d = fakeDocker(run("abcd", 0));
     d.wait = async () => ({ stopped: false, exitCode: null });

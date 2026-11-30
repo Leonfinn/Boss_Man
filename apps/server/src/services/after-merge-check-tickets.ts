@@ -211,13 +211,14 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
       ...(opts.suggested ? [`**Suggested assignee:** ${opts.suggested} (named by the closing agent; the CEO decides).`, ""] : []),
       `**Done when:** ${text}`,
       "",
-      `${merged ? `This ticket waits until ${ref} is live and closed (Boss Man closes it once only its check tickets are left)` : `This ticket waits on ${ref}'s merge`} and starts by itself then. Once ${ref} is live, move this ticket to Blocked with blocked_until the end of the watch (for an event, when you expect it). When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})).`,
+      `${merged ? `${ref} has merged, so Boss Man keeps this ticket in Watching` : `This ticket waits on ${ref}'s merge; Boss Man then moves it to Watching by itself`} (DR-080). The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
     ].join("\n");
     const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text] });
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     // BOS-3016: on a merged build "until merged" is already over, so the check would start before go-live; wait for its close.
     await work.addDependency(c.id, { ticketId: t.id, until: merged ? "done" : "merged" }, opts.byAgentId);
-    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: "blocked", reason: merged ? `Boss Man: waits until ${ref} is live and closed (BOS-3016)` : `Boss Man: waits on ${ref}'s merge (BOS-2643)`, now: new Date() });
+    // DR-080: a build not merged yet is a real blocker (Blocked, with the waits-on link); a merged one makes this a watch.
+    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: merged ? "watching" : "blocked", reason: merged ? `Boss Man: ${ref} has merged, so this check is watching (BOS-3016, DR-080)` : `Boss Man: waits on ${ref}'s merge (BOS-2643)`, now: new Date() });
     // BOS-2934: never opened with no assignee: the one named, else the build's own (BOS-2886 and BOS-2888 had nobody).
     const assignee = opts.assigneeAgentId ?? t.assigneeAgentId;
     if (assignee) await db.update(tickets).set({ assigneeAgentId: assignee }).where(eq(tickets.id, c.id));

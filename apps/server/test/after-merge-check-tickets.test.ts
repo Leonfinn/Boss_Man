@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { checkTicketLine, eventKey, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
+import { checkTicketLine, DURATION_WATCH_NOT_OBSERVED, eventKey, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, checkTicketLinks, decisions, features, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
@@ -670,18 +670,27 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
       expect(await sweep(c, new Date(liveAt.getTime() + 9 * DAY), woken)).toEqual({ warned: 0, closed: 0 });
     });
 
-    it("keeps a real reading the assignee already wrote, and leaves a duration watch alone", async () => {
+    // DR-080 (BOS-3108): a duration watch ends too, at the latest of its length + a day and 14 days after go-live.
+    it("keeps a real reading the assignee already wrote, and ends a duration watch at its own end with a day's notice", async () => {
       const c = await setup();
       const { made, liveAt } = await mergedBuild(c, [EVENT, DURATION]);
       const checks = await checksOf(c, made.id!);
       expect(checks.map((x) => x.checksCriterion).sort()).toEqual([2, 3]);
       const event = checks.find((x) => x.checksCriterion === 2)!;
-      await c.db.update(tickets).set({ systemState: "blocked", stateNote: "1 pass: saw it on the 3 Dec update" }).where(eq(tickets.id, event.id));
-      await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, checks.find((x) => x.checksCriterion === 3)!.id));
-      expect(await sweep(c, new Date(liveAt.getTime() + 20 * DAY), [])).toEqual({ warned: 0, closed: 0 });
-      expect((await c.row(event.id)).systemState).toBe("blocked");
+      const duration = checks.find((x) => x.checksCriterion === 3)!;
+      await c.db.update(tickets).set({ systemState: "watching", stateNote: "1 pass: saw it on the 3 Dec update" }).where(eq(tickets.id, event.id));
+      await c.db.update(tickets).set({ systemState: "watching" }).where(eq(tickets.id, duration.id));
+      // "Over 3 days live": its own end is 4 days after go-live, but the 14-day floor holds it, so nothing at 12 days.
+      expect(await sweep(c, new Date(liveAt.getTime() + 12 * DAY), [])).toEqual({ warned: 0, closed: 0 });
+      // A day before the 14-day end: warned once; past it: closed with the duration line, which is not a fail.
+      expect(await sweep(c, new Date(liveAt.getTime() + 13 * DAY + 60_000), [])).toEqual({ warned: 1, closed: 0 });
+      expect(await sweep(c, new Date(liveAt.getTime() + 15 * DAY), [])).toEqual({ warned: 0, closed: 1 });
+      expect((await c.row(duration.id)).systemState).toBe("done");
+      expect((await c.row(duration.id)).stateNote).toBe(`1 pass: ${DURATION_WATCH_NOT_OBSERVED}`);
+      expect((await c.row(made.id!)).stateNote).toMatch(/reported: 3 pass/);
+      // The event check with a reading is left to its assignee.
+      expect((await c.row(event.id)).systemState).toBe("watching");
       expect((await c.row(event.id)).stateNote).toBe("1 pass: saw it on the 3 Dec update");
-      expect((await c.row(checks.find((x) => x.checksCriterion === 3)!.id)).systemState).toBe("blocked");
     });
 
     // BOS-2934 changed this: a check from before BOS-2863 now gets an end too (it was never closed or warned before).
@@ -760,7 +769,8 @@ describe("BOS-3016: a watch set after merge gets its own check, and builds left 
     expect(set.text).toContain("waits on this ticket's close");
     const [check, ...more] = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, c.parent.id));
     expect(more).toEqual([]);
-    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([2, c.dev.id, "blocked"]);
+    // DR-080: the build has merged, so its new check is watching (still linked to the build's close).
+    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([2, c.dev.id, "watching"]);
     expect(check!.body).toContain("after its merge (BOS-3016)");
     const deps = await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, check!.id));
     expect(deps.map((d) => [d.blockerTicketId, d.until])).toEqual([[c.parent.id, "done"]]);
@@ -810,14 +820,14 @@ describe("BOS-3016: a watch set after merge gets its own check, and builds left 
     expect(lines[0]).toContain(made["BOS-2803"]);
     expect(lines[0]).toContain(touched[0]!.checks[0]!);
     const [check] = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, made["BOS-2803"]!));
-    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([2, c.dev.id, "blocked"]);
+    expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([2, c.dev.id, "watching"]);
     for (const id of [made["BOS-2925"], made["BOS-2884"], made["BOS-2934"], other.id, failed.id, later.id, carded.id]) expect(await c.db.select().from(tickets).where(eq(tickets.checksTicketId, id!))).toEqual([]);
     expect(await c.db.select().from(tickets).where(and(eq(tickets.checksTicketId, cancelled.id), eq(tickets.systemState, "blocked")))).toEqual([]);
     // Once: a second pass touches nothing, even after the new check is cancelled.
     await c.db.update(tickets).set({ systemState: "done", outcome: "cancelled" }).where(eq(tickets.id, check!.id));
     expect(await splitStuckWatches(c.db, c.work, { log: (l) => lines.push(l) })).toEqual([]);
     expect(lines).toHaveLength(1);
-    await c.db.update(tickets).set({ systemState: "blocked", outcome: null }).where(eq(tickets.id, check!.id));
+    await c.db.update(tickets).set({ systemState: "watching", outcome: null }).where(eq(tickets.id, check!.id));
     // The build is live with only its check left, so the sweep closes it and the check is free to start.
     await watchEndSweeps(c.db, sweepDeps(c));
     expect((await c.row(made["BOS-2803"]!)).systemState).toBe("done");
