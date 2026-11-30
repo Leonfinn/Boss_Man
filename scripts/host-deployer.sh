@@ -926,17 +926,80 @@ report_stale() { # reason
   fi
   return 0
 }
+# A JSON syntax check in plain awk (any host has awk; jq, python and node are not promised), so root publishes only
+# what the server's JSON.parse will read (Freddy, round 8: a braced but malformed report used to replace the good one,
+# and the panel then lost its facts and its "Not updating" tag). It accepts one JSON object, per RFC 8259's grammar,
+# whose top-level "version" is exactly the number 1, and exits 1 on anything else. One pass, one character at a time
+# (no per-token copies), so a 2 MB report is a linear scan; the caller still bounds it with `timeout`. JSON keeps raw
+# newlines out of strings and numbers, so a token never spans two lines and each line is scanned on its own.
+# shellcheck disable=SC2016 # awk code: its $0 is awk's, not the shell's
+REPORT_JSON_AWK='
+function fail() { bad = 1; exit 1 }
+function done_value() { s = (d == 0) ? "E" : "C" }
+function open_c(t) { if (d == 0 && t != "o") fail(); if (++d > 512) fail(); st[d] = t; s = (t == "o") ? "K" : "A" }
+function close_c() { d--; done_value() }
+function str(i,    j, c, e) {
+  for (j = i + 1; j <= n; ) {
+    c = substr($0, j, 1)
+    if (c == "\"") { tok = substr($0, i + 1, j - i - 1); return j + 1 }
+    if (c == "\\") {
+      e = substr($0, j + 1, 1)
+      if (e == "u") { if (substr($0, j + 2, 4) !~ /^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) fail(); j += 6; continue }
+      if (e == "" || index("\"\\/bfnrt", e) == 0) fail()
+      j += 2; continue
+    }
+    if (index(ctl, c)) fail()
+    j++
+  }
+  fail()
+}
+BEGIN { for (k = 1; k < 32; k++) ctl = ctl sprintf("%c", k); s = "V"; d = 0; ver = 0; bad = 0; key = "" }
+{
+  n = length($0)
+  for (i = 1; i <= n; ) {
+    c = substr($0, i, 1)
+    if (c == " " || c == "\t" || c == "\r") { i++; continue }
+    if (s == "E") fail()
+    if (s == "K" || s == "k") {
+      if (c == "}" && s == "K") { close_c(); i++; continue }
+      if (c != "\"") fail()
+      i = str(i); key = tok; s = ":"
+      if (d == 1 && index(key, "\\")) fail()
+      continue
+    }
+    if (s == ":") { if (c != ":") fail(); s = "V"; i++; continue }
+    if (s == "C") {
+      if (c == ",") { s = (st[d] == "o") ? "k" : "V"; i++; continue }
+      if ((c == "}" && st[d] == "o") || (c == "]" && st[d] == "a")) { close_c(); i++; continue }
+      fail()
+    }
+    if (c == "]" && s == "A") { close_c(); i++; continue }
+    isver = (d == 1 && key == "version")
+    if (c == "{" || c == "[") { if (isver) fail(); open_c(c == "{" ? "o" : "a"); i++; continue }
+    if (d == 0) fail()
+    if (c == "\"") { if (isver) fail(); i = str(i); done_value(); continue }
+    if (substr($0, i, 4) == "true" || substr($0, i, 4) == "null") { if (isver) fail(); i += 4; done_value(); continue }
+    if (substr($0, i, 5) == "false") { if (isver) fail(); i += 5; done_value(); continue }
+    for (j = i; j <= n && index("+-.0123456789eE", substr($0, j, 1)); ) j++
+    if (j == i) fail()
+    t = substr($0, i, j - i)
+    if (t !~ /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) fail()
+    if (isver) { if (t != "1") fail(); ver = 1 }
+    i = j; done_value()
+  }
+}
+END { if (bad || s != "E" || !ver) exit 1 }
+'
 # A whole report, checked once on a copy root capped and owns (the size the reporter's prlimit allowed; the server's
-# own reader also caps it). Empty, not JSON, or cut off means "not a report": the caller keeps the last one and says why.
+# own reader also caps it). Empty, too big, holding a NUL byte, not valid JSON, not one object, or a "version" other
+# than 1 means "not a report": the caller keeps the last one and says why.
 report_check() { # file
-  local f=$1 last=""
-  [[ -s $f && $(stat -c %s "$f" 2>/dev/null || echo 0) -le 2097152 ]] || return 1
-  LC_ALL=C head -c 1 "$f" | grep -q '^{' || return 1
-  # The reporter ends its report with a newline, so the closing brace is the last NON-whitespace byte, not the last byte
-  # (Jane's blocking 1). Read the tail and drop trailing whitespace before the brace check.
-  last="$(LC_ALL=C tail -c 64 "$f" 2>/dev/null | tr -d '\n\r\t ' )"
-  [[ ${last: -1} == '}' ]] || return 1
-  grep -q '"version": 1' "$f"
+  local f=$1 size
+  size="$(stat -c %s "$f" 2>/dev/null)" || return 1
+  [[ $size =~ ^[0-9]{1,8}$ ]] && ((size > 0 && size <= 2097152)) || return 1
+  # awk cannot be trusted with a NUL byte (each awk treats it differently) and JSON never carries one raw.
+  [[ $(LC_ALL=C tr -d '\000' <"$f" | wc -c) -eq $size ]] || return 1
+  LC_ALL=C timeout 30 awk "$REPORT_JSON_AWK" "$f" </dev/null >/dev/null 2>&1
 }
 # The report is either published (and the stale line is gone) or is not; this publishes it and only then clears the
 # stale line, so the panel never says "not updating" while a fresh report is on disk.

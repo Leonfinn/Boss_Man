@@ -771,6 +771,19 @@ if [[ $(id -u) == 0 ]]; then
   # The good report of the case above is still there (kept), and the stale line now exists.
   [[ -s $RO/deployer/outbox/host.json ]] || fail "a cut-off report wiped the last good one (BOS-2890)"
   [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a cut-off report left no stale line (BOS-2890)"
+  # Freddy (round 8): a report that is braced but not JSON, or whose version is not 1, is refused the same way. Before,
+  # root checked only the first and last byte and a "version": 1 substring, so both of these replaced the good report
+  # and the server, failing to parse it, lost the facts and the "Not updating" tag with them.
+  cp "$RO/deployer/outbox/host.json" "$T/good-host.json"
+  # Each is the text of a double-quoted bash string in the fake reporter (%s passes it through unchanged).
+  for bad in '{\"version\": 1, \"mode\": ,}]}' '{\"version\": 12, \"name\": \"x\", \"ownership\": []}'; do
+    printf '#!/usr/bin/env bash\nprintf "%s\\n"\n' "$bad" >"$RO/src/scripts/host-report.sh"
+    chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+    rm -f "$RO/deployer/outbox/host.json.stale"
+    env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+    cmp -s "$T/good-host.json" "$RO/deployer/outbox/host.json" || fail "a report that is not JSON the server reads replaced the good one (BOS-2890, Freddy round 8): $(cat "$RO/deployer/outbox/host.json")"
+    has "$RO/deployer/outbox/host.json.stale" "no usable report"
+  done
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
 fi
 

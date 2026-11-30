@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Checks scripts/host-report.sh (BOS-2890): the "This host" report that runs without root, its one copy-kept facts
-# block, and the deployer's --self-check and --report modes. The facts themselves are checked in
-# scripts/host-deployer.test.sh, which runs the same text. Nothing here touches docker, the network or a real host.
+# Checks scripts/host-report.sh (BOS-2890): the "This host" report that runs without root, the two places it meets
+# the root deployer (root's docker reads, and root's check of the report before publishing), and the deployer's
+# --self-check and --report modes. Nothing here touches docker, the network or a real host.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
@@ -102,6 +102,83 @@ for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy":
 done
 grep -qF '"unhealthy": 1' "$K/handed.json" || fail "the fake docker's unhealthy database was not counted"
 rm -f "$I/src/scripts/host-report-keys.sh"
+
+# 2b. Root publishes a report only if it is JSON the server can read (Freddy, round 8): report_check, taken from the
+# deployer as it is, must agree with the server's own reader (JSON.parse, one object, "version" === 1) on every case
+# below, under each awk this machine has (Debian and Ubuntu ship mawk, others gawk or busybox). Before this, root
+# checked only the first and last byte and a "version": 1 substring, so the two reports Freddy ran were published.
+J="$T/json"; mkdir -p "$J/cases"
+(
+  eval "$(sed -n "/^REPORT_JSON_AWK='/,/^'\$/p;/^report_check() {/,/^}/p" "$here/host-deployer.sh")"
+  declare -F report_check >/dev/null || fail "report_check is not in host-deployer.sh"
+  [[ -n ${REPORT_JSON_AWK:-} ]] || fail "REPORT_JSON_AWK is not in host-deployer.sh"
+  n=0
+  jc() { n=$((n + 1)); printf '%s' "$1" >"$J/cases/$n.json"; }
+  # Reports root must publish.
+  cp "$K/by-hand.json" "$J/cases/real-by-hand.json"; cp "$K/handed.json" "$J/cases/real-handed.json"
+  jc '{"version": 1}'
+  jc $'\n  {"version":1}\n\n'
+  jc $'{"version": 1,\r\n\t"a": [1, -2.5e3, 0, 0.5E+2, true, false, null, "x\\u00e9\\n\\"\\\\\\/", {"b": []}, {}, []]}\n'
+  jc '{"a": {"version": 2}, "version": 1, "c": [{"version": 3}]}'
+  jc '{"version": 1, "s": "{\"version\": 9}"}'
+  # Reports root must refuse (the server's JSON.parse would fail, or would not read version 1).
+  jc '{"version": 1, "mode": ,}]}'
+  jc '{"version": 12}'
+  jc '{"version": "1"}'
+  jc '{"version": 1,}'
+  jc '{"version": 1}}'
+  jc '{"version": 1} x'
+  jc '{"version": 1}{"version": 1}'
+  jc '[{"version": 1}]'
+  jc '"version": 1'
+  jc '{"name": "no version"}'
+  jc '{"version": 1, "a": 01}'
+  jc '{"version": 1, "a": -}'
+  jc '{"version": 1, "a": 1.}'
+  jc '{"version": 1, "a": .5}'
+  jc '{"version": 1, "a": 1e}'
+  jc '{"version": 1, "a": tru}'
+  jc '{"version": 1, "a": nul}'
+  jc '{"version": 1, "a": [1,]}'
+  jc '{"version": 1, "a": [}'
+  jc '{"version": 1, "a": {"b" 1}}'
+  jc '{"version": 1 "a": 2}'
+  jc '{"version": 1, "a": "unterminated}'
+  jc '{"version": 1, "a": "bad \x escape"}'
+  jc '{"version": 1, "a": "short \u12 escape"}'
+  jc $'{"version": 1, "a": "raw\ttab"}'
+  jc $'{"version": 1, "a": "raw\nnewline"}'
+  jc $'{"version": 1, "a": 1\f}'
+  jc 'x{"version": 1}'
+  jc '{"version": 1, "ownership": ['
+  printf '{"version": 1, "a": "nul\000byte"}' >"$J/cases/nul.json"
+  : >"$J/cases/empty.json"
+  # A big report (about 400 KB on one line) is still read whole, inside root's time limit.
+  { printf '{"version": 1, "rows": ['; for ((r = 0; r < 4000; r++)); do printf '{"path": "/srv/example/%s", "mode": "0755", "owner": 1000, "ok": true},' "$r"; done; printf '{}]}\n'; } >"$J/cases/big.json"
+  # The oracle: the server's reader.
+  # shellcheck disable=SC2016 # node code, not shell
+  node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){let ok=false;try{const t=fs.readFileSync(f,"utf8");const h=JSON.parse(t);ok=h!==null&&typeof h==="object"&&!Array.isArray(h)&&h.version===1&&!t.includes("\u0000")}catch{}console.log((ok?"ok ":"bad ")+f)}' "$J/cases"/*.json >"$J/oracle"
+  grep -qx "ok $J/cases/real-by-hand.json" "$J/oracle" || fail "the reporter's own report is not JSON the server reads: $(cat "$K/by-hand.json")"
+  [[ $(grep -c '^ok ' "$J/oracle") -eq 8 ]] || fail "the oracle should accept exactly the 8 good reports: $(grep '^ok ' "$J/oracle")"
+  # Each awk this machine has, as `awk` on the PATH report_check sees.
+  awks=0
+  for a in mawk gawk original-awk busybox awk; do
+    p="$(command -v "$a" || true)"; [[ -n $p ]] || continue
+    mkdir -p "$J/awk-$a"
+    if [[ $a == busybox ]]; then
+      busybox awk 'BEGIN { exit 0 }' </dev/null || continue
+      printf '#!/bin/sh\nexec %q awk "$@"\n' "$p" >"$J/awk-$a/awk"; chmod +x "$J/awk-$a/awk"
+    else
+      ln -s "$p" "$J/awk-$a/awk"
+    fi
+    while read -r want f; do
+      got=bad; PATH="$J/awk-$a:$PATH" report_check "$f" && got=ok
+      [[ $got == "$want" ]] || fail "with $a, report_check says $got where the server's reader says $want for $(basename "$f"): $(head -c 300 "$f")"
+    done <"$J/oracle"
+    awks=$((awks + 1))
+  done
+  ((awks > 0)) || fail "no awk found to test report_check with"
+)
 
 # 3. Run by hand, with nothing set: it writes the report, says nothing, and leaves a file Boss Man can read.
 out="$(cd "$I/src" && bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail "host-report failed when run by hand"; }
