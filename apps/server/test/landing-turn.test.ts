@@ -2,6 +2,7 @@
 // other tickets' pushes wait for it, but never longer than the cap. The clock is injected: no test waits on the wall clock.
 import { describe, expect, it } from "vitest";
 import { LandingTurns, REBUILDS_FOR_TURN } from "../src/services/landing-turn.js";
+import { waitOutFailedSeat } from "../src/services/merge-rounds.js";
 import { ciPhaseWords, holderPhase, mergeState } from "../src/services/merge-status.js";
 
 const P = "project-1";
@@ -216,5 +217,48 @@ describe("holderPhase (BOS-2361)", () => {
     expect(holderPhase(ctx({ ci: Date.parse("2026-11-23T14:05:30Z") }), "a")).toBe("waiting for GitHub CI since 14:05 UTC");
     expect(holderPhase(ctx({ turn: true }), "a")).toBe("waiting for another ticket's landing turn");
     expect(holderPhase(ctx({ running: false }), "a")).toBe("no merge running");
+  });
+
+  // BOS-3115: two stacked seats whose own check passed and that wait on GitHub CI (their landing phase is still "merging").
+  it("two stacked seats whose own GitHub run failed and that wait on the seats ahead say 'waiting for GitHub CI' while they wait, and not after", async () => {
+    const ciWaits = new Map<string, { since: number; waiting: string[] }>();
+    const c = {
+      landings: new Map([["b", { state: "running" }], ["c", { state: "running" }], ["d", { state: "running" }]]),
+      phases: new Map([["b", "merging"], ["c", "merging"], ["d", "merging"]]),
+      ciWaits,
+      turnWaits: new Map(),
+    } as never;
+    let ahead = true; // the seat ahead is still in GitHub CI
+    const train = { ciFailure: () => (ahead ? ("wait" as const) : ("stands" as const)) };
+    const seen: Record<string, string[]> = { b: [], c: [] };
+    const pause = async () => {
+      await Promise.resolve(); // let the second seat register its wait too
+      seen.b!.push(holderPhase(c, "b"));
+      seen.c!.push(holderPhase(c, "c"));
+      ahead = false; // the seat ahead is through after one poll
+    };
+    const stop = { stopped: false };
+    const [vb, vc] = await Promise.all([
+      waitOutFailedSeat(ciWaits, train, "b", stop, pause),
+      waitOutFailedSeat(ciWaits, train, "c", stop, async () => {}),
+    ]);
+    expect([vb, vc]).toEqual(["stands", "stands"]);
+    // Both stacked seats said it while the wait lasted (the same time of day, HH:MM UTC).
+    expect(seen.b![0]).toMatch(/^waiting for GitHub CI since \d\d:\d\d UTC$/);
+    expect(seen.c![0]).toMatch(/^waiting for GitHub CI since \d\d:\d\d UTC$/);
+    // The wait is gone on every exit, so the seat reads as building or pushing again; a seat that never waited always did.
+    expect(ciWaits.size).toBe(0);
+    expect(holderPhase(c, "b")).toBe("building the merge copy or pushing");
+    expect(holderPhase(c, "d")).toBe("building the merge copy or pushing");
+  });
+
+  it("the wait is cleared when the seat is stopped, covered or restacked", async () => {
+    const ciWaits = new Map<string, { since: number; waiting: string[] }>();
+    for (const v of ["covered", "restack"] as const) {
+      expect(await waitOutFailedSeat(ciWaits, { ciFailure: () => v }, "a", { stopped: false }, async () => {})).toBe(v);
+      expect(ciWaits.size).toBe(0);
+    }
+    expect(await waitOutFailedSeat(ciWaits, { ciFailure: () => "wait" }, "a", { stopped: true }, async () => {})).toBe("stopped");
+    expect(ciWaits.size).toBe(0);
   });
 });

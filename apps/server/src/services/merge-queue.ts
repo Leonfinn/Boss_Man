@@ -10,7 +10,7 @@ import { stageLine } from "./check-stage-line.js";
 import { agents, checkJobs, checkResults, checkWorkers, companies, decisions, reviewRequests, runs, ticketDependencies, tickets } from "../db/schema.js";
 import { evaluate } from "./review-kinds.js";
 import { softHold, softHoldReason } from "./deploy-wait-hold.js";
-import { holdView, mergeHolds } from "./review-holds.js";
+import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
 import { holdsMergeSql } from "./ticket-links.js";
 import { clashWords } from "./merge-line.js";
 import { mergeLineHealth, startBrakeOff, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
@@ -875,10 +875,12 @@ export function mergeQueueService(
         // R28: what holds this row is only waits on other tickets (Boss Man's own hold, or none yet): note them for the line's one verdict.
         const waitIds = holds.find((h): h is Extract<typeof h, { kind: "waits" }> => h.kind === "waits")?.ids ?? [];
         if (waitIds.length && holds.every((h) => h.kind === "waits" || (h.kind === "hold" && hold?.system))) heldWaits.set(r.id, { ids: waitIds, since: hold?.createdAt ?? r.lastActivityAt.toISOString() });
-        const checking = holds.some((h) => h.kind === "check");
+        const checking = holds.find((h): h is Extract<typeof h, { kind: "check" }> => h.kind === "check");
         // BOS-2303: approved while its own quick check runs; with or without Boss Man's hold yet, it is not next in line.
+        // BOS-3118: or while its GitHub CI before review runs (the merge's own run would cancel it).
         if (checking && (!hold || hold.system)) {
-          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${hold?.label ?? "waits for its quick check"}`, stuck: false, next: "It merges by itself once its quick check passes; a failure sends it back to its agent.", actor: "system", decisionId: null });
+          const next = checking.github ? "It merges by itself once its GitHub CI before review ends." : "It merges by itself once its quick check passes; a failure sends it back to its agent.";
+          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${hold?.label ?? (checking.github ? GITHUB_WAIT_LABEL : "waits for its quick check")}`, stuck: false, next, actor: "system", decisionId: null });
           continue;
         }
         if (hold) {

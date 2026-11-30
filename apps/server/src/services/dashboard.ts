@@ -241,6 +241,8 @@ export function dashboardService(
           // BOS-1636: only real blocks; merged work waiting for its live check is counted apart.
           blocked: blockedCounts.blocked,
           waitingLiveCheck: blockedCounts.liveCheck,
+          // BOS-3106: recurring jobs parked until a date; not counted in blocked.
+          ...(blockedCounts.parked ? { parkedUntil: blockedCounts.parked } : {}),
           // BOS-2467: how long the longest real block has lasted, and which ticket it is.
           oldestBlocked: blockedCounts.oldest ? { at: blockedCounts.oldest.at.toISOString(), ticketId: blockedCounts.oldest.ticketId, ref: blockedCounts.oldest.ref } : null,
           decisionsWaiting,

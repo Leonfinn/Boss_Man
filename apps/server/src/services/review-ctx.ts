@@ -25,7 +25,7 @@ import { record } from "./activity.js";
 import { wakeWatchers, type WatchNotify } from "./watch-triggers.js";
 import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
-import { CHECK_WAIT_LABEL, createHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
+import { CHECK_WAIT_LABEL, GITHUB_WAIT_LABEL, createHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
 import { CARRIED_NOTE_PREFIX, type TurnWait } from "./merge-queue.js";
 import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
@@ -667,14 +667,25 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * Boss Man's own hold, with no waits, puts it in "Passed, held" with the approvals kept; the check's end starts the
    * merge again (checkHold.onEnded, or the release sweep after a restart), and a failure there sends it back.
    */
-  async function holdForCheck(ticketId: string, commit: string): Promise<ReviewHeldError> {
+  async function holdForCheck(ticketId: string, commit: string, github = false): Promise<ReviewHeldError> {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
-    const text = `Its quick check of ${commit.slice(0, 8)} hasn't finished, so nothing was merged and no merge copy went to GitHub. It stays approved in "Passed, held": a pass starts the merge by itself, and a failure sends it back to its agent. Leave it in review.`;
+    // BOS-3118: GitHub's CI before review uses the same bossman-ci branch as the merge's CI, so a merge now would cancel it.
+    const what = github ? `GitHub's CI before review (on ${commit.slice(0, 8)})` : `Its quick check of ${commit.slice(0, 8)}`;
+    const text = github
+      ? `${what} is still running, so nothing was merged and no merge copy went to GitHub (it would cancel that run). It stays approved in "Passed, held": the merge starts by itself when the run ends. Leave it in review.`
+      : `${what} hasn't finished, so nothing was merged and no merge copy went to GitHub. It stays approved in "Passed, held": a pass starts the merge by itself, and a failure sends it back to its agent. Leave it in review.`;
     if (!t) return new ReviewHeldError(text);
-    const { added } = await ensureSystemHold(db, t.id, [], `Approved while its quick check of ${commit.slice(0, 8)} was running: it merges by itself once that check passes.`);
+    const { added } = await ensureSystemHold(db, t.id, [], github ? `Approved while its GitHub CI before review was running: it merges by itself once that run ends.` : `Approved while its quick check of ${commit.slice(0, 8)} was running: it merges by itself once that check passes.`);
     if (added) {
-      await lineEvent(db, t, { event: "hold_started", hold: "quick_check", note: `${CHECK_WAIT_LABEL} (${commit.slice(0, 8)})` });
-      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: its quick check of ${commit.slice(0, 8)} is still running, so nothing was merged yet. A pass starts the merge by itself; a failure sends it back to its agent. The reviews and any sign-off stand.` });
+      await lineEvent(db, t, { event: "hold_started", hold: "quick_check", note: `${github ? GITHUB_WAIT_LABEL : CHECK_WAIT_LABEL} (${commit.slice(0, 8)})` });
+      await record(db, {
+        companyId: t.companyId,
+        ticketId: t.id,
+        kind: "review_hold_started",
+        summary: github
+          ? `Approved and held: GitHub's CI before review is still running on ${commit.slice(0, 8)}, and the merge's own GitHub run would cancel it, so nothing was merged yet. The merge starts by itself when that run ends. The reviews and any sign-off stand.`
+          : `Approved and held: its quick check of ${commit.slice(0, 8)} is still running, so nothing was merged yet. A pass starts the merge by itself; a failure sends it back to its agent. The reviews and any sign-off stand.`,
+      });
     }
     return new ReviewHeldError(text);
   }
@@ -697,11 +708,11 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     const check = holds.find((h): h is Extract<typeof h, { kind: "check" }> => h.kind === "check");
     if (first.kind === "hold" && check) {
       const h = await openHold(db, ticketId);
-      if (h && !h.reviewerAgentId && !h.reviewRequestId) throw await holdForCheck(ticketId, check.commit);
+      if (h && !h.reviewerAgentId && !h.reviewRequestId) throw await holdForCheck(ticketId, check.commit, !!check.github);
     }
     if (first.kind === "hold") throw new ReviewHeldError();
     if (first.kind === "card") throw cardHeld(first.id);
-    if (first.kind === "check") throw await holdForCheck(ticketId, first.commit);
+    if (first.kind === "check") throw await holdForCheck(ticketId, first.commit, !!first.github);
     const waiting = await holdForWaits(ticketId);
     if (waiting) throw waiting;
   }

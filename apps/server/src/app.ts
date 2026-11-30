@@ -1557,6 +1557,8 @@ export async function buildApp(opts: AppOptions) {
     wake: (agentId, w) => scheduler.notify(agentId, w),
     // BOS-2880: a finished run settles the ticket held as "Being checked" (opens the reviews or sends it back) instead of waking its agent.
     settleHold: async (ticketId) => (await checkHold?.settle(ticketId)) ?? "none",
+    // BOS-3118: an approval that came while the run went was held; the run's end starts that merge.
+    releaseHolds: (ticketId) => review.releaseHolds(ticketId),
     context: async (t) => {
       const [p] = await db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase, defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId));
       const repo = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;

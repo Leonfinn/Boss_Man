@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { BULK_TICKET_MAX, GO_LIVE_EXPLAINED, isLiveCheckWait, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, groupBlocked, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, isLiveCheckWait, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -30,6 +30,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { BlockGroups } from "../components/BlockGroups";
 import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
 import { RecurringTag } from "../components/RecurringTag";
@@ -1021,7 +1022,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   // to sit with the work awaiting review, so a long merge line read as a reviewer shortage.
   const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "Awaiting review" : c.name);
   const waiting = (board.data?.columns ?? []).flatMap((c) => c.tickets.filter((t) => t.waitingOnOwner));
-  const laneList = (board.data?.columns ?? []).flatMap((col): Array<{ col: typeof col; tickets: typeof col.tickets; mine: boolean; merging?: boolean; held?: boolean; liveCheck?: boolean; checking?: boolean }> => {
+  // BOS-3106: one clock read per render, so every lane and the strip agree on what is parked.
+  const nowMs = Date.now();
+  const laneList = (board.data?.columns ?? []).flatMap((col): Array<{ col: typeof col; tickets: typeof col.tickets; mine: boolean; merging?: boolean; held?: boolean; liveCheck?: boolean; checking?: boolean; parkedUntil?: boolean }> => {
     const open = col.tickets.filter((t) => !t.waitingOnOwner);
     // BOS-1636: merged work in Blocked that only waits for its after-merge check is not stuck: its own lane, shown only when there is some.
     // BOS-1907: the lane is "Merged" (BOS-2965). A merged ticket still in In progress (merged before the change) shows here too.
@@ -1029,7 +1032,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     // so each card shows once; the column itself adds no lane.
     if (col.systemState === "blocked") {
       const live = [...open.filter(isLiveCheckWait), ...(board.data?.columns ?? []).filter((c) => c.systemState === "in_progress" || c.systemState === "watching").flatMap((c) => c.tickets.filter((t) => !t.waitingOnOwner && isLiveCheckWait(t)))];
-      return [{ col, tickets: open.filter((t) => !isLiveCheckWait(t)), mine: false }, ...(live.length ? [{ col, tickets: live, mine: false, liveCheck: true }] : [])];
+      // BOS-3106: a recurring job parked until its date is not stuck: its own lane, apart from the real blocks and from the Blocked count.
+      const parkedUntil = open.filter((t) => blockBucket(t, nowMs) === "parked");
+      return [{ col, tickets: open.filter((t) => blockBucket(t, nowMs) === "waiting"), mine: false }, ...(live.length ? [{ col, tickets: live, mine: false, liveCheck: true }] : []), ...(parkedUntil.length ? [{ col, tickets: parkedUntil, mine: false, parkedUntil: true }] : [])];
     }
     if (col.systemState === "watching") return [];
     if (col.systemState === "in_progress") return [{ col, tickets: open.filter((t) => !isLiveCheckWait(t)), mine: false }];
@@ -1069,6 +1074,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const cols = board.data?.columns ?? [];
   const progressCol = cols.find((c) => c.systemState === "in_progress");
   const readyCol = cols.find((c) => c.systemState === "ready");
+  const blockedCol = cols.find((c) => c.systemState === "blocked");
   const standing = {
     inProgress: (progressCol?.tickets ?? []).filter((t) => !t.waitingOnOwner && !t.wipExempt && !t.recurring && !t.ownCheck && passes(t)).length,
     nextUp: (readyCol?.tickets ?? []).filter((t) => t.nextUp && passes(t)).length,
@@ -1076,10 +1082,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     // BOS-2934: the lane in two counts, each watch once (a check ticket counts with its build while that is in the lane too).
     waitingGoLive: lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "go-live").length ?? 0,
     watching: lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "watching").length ?? 0,
+    // BOS-3106: really blocked (the heading's number) and recurring jobs parked until a date, each ticket once; merged work is neither.
+    blocked: lanes.filter((l) => l.col.systemState === "blocked" && !l.liveCheck && !l.parkedUntil).reduce((n, l) => n + l.tickets.filter(passes).length, 0),
+    parkedUntil: lanes.find((l) => l.parkedUntil)?.tickets.filter(passes).length ?? 0,
   };
   // BOS-1910: every shown card the watchdog has handed on, in lane order; the strip links to the first.
   const stuckCards = lanes.flatMap((l) => l.tickets.filter((t) => t.looksStuck && passes(t)));
-  const standingTargets = { inProgress: progressCol ? `lane-${progressCol.id}` : undefined, nextUp: readyCol ? `lane-${readyCol.id}` : undefined, beingChecked: "lane-being-checked", waitingGoLive: "lane-live-check", watching: "lane-live-check" };
+  const standingTargets = { inProgress: progressCol ? `lane-${progressCol.id}` : undefined, nextUp: readyCol ? `lane-${readyCol.id}` : undefined, beingChecked: "lane-being-checked", waitingGoLive: "lane-live-check", watching: "lane-live-check", blocked: blockedCol ? `lane-${blockedCol.id}` : undefined, parkedUntil: "lane-parked-until" };
   const rename = async (columnId: string, name: string) => {
     // The columns endpoint takes the whole list, so send every column with only this one renamed.
     await api(`/api/projects/${current!.id}/columns`, { method: "PUT", body: board.data!.columns.map((c) => ({ name: c.id === columnId ? name : c.name, systemState: c.systemState, wipLimit: c.wipLimit })) });
@@ -1426,7 +1435,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
           {!board.data && current && !board.error && (
             <section className="lane" aria-label="Loading tasks"><Loader label="Loading tasks" /></section>
           )}
-          {lanes.map(({ col, tickets, mine, merging, held, liveCheck, checking }) => {
+          {lanes.map(({ col, tickets, mine, merging, held, liveCheck, checking, parkedUntil }) => {
             // Tickets that can't move (waits-on, plan with owner, merged and waiting to go live) don't count towards the limit (BOS-1172).
             const counted = col.tickets.filter((t) => !t.wipExempt).length;
             const full = col.wipLimit != null && counted >= col.wipLimit;
@@ -1439,12 +1448,34 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             const rows = done ? [...shown].sort((x, y) => (y.lastActivityAt ?? "").localeCompare(x.lastActivityAt ?? "")) : shown;
             const visible = done && !allDone && !words.length ? rows.slice(0, DONE_SHOWN) : rows;
             // BOS-1909: parked lanes show 4 cards then "Show N more"; in the Merged lane a watch past its end sorts first.
-            const parked = !!liveCheck || !!checking;
-            const parkedKey = liveCheck ? "live-check" : "being-checked";
+            const parked = !!liveCheck || !!checking || !!parkedUntil;
+            const parkedKey = liveCheck ? "live-check" : parkedUntil ? "parked-until" : "being-checked";
             const parkedRows = liveCheck ? [...shown].sort((x, y) => Number(watchPastEnd(y)) - Number(watchPastEnd(x))) : shown;
             const parkedShown = parked && !moreOpen[parkedKey] ? parkedRows.slice(0, PARKED_SHOWN) : parkedRows;
+            // BOS-3106: the really-blocked lane groups its cards under what they wait on.
+            const blockGroups = col.systemState === "blocked" && !parked && shown.length ? groupBlocked(shown, nowMs, (n) => (n ? ticketRef(company?.ticketPrefix, n) ?? null : null)) : null;
+            const renderCard = (t: (typeof shown)[number]) => (
+              <TicketCard
+                key={t.id}
+                quiet={parked}
+                sameAs={mine ? sameQuestionAs(t, waiting) : undefined}
+                waiters={waitersOf.get(t.id)}
+                select={selecting ? { checked: selected.has(t.id), onClick: pick } : undefined}
+                t={t}
+                mine={!!mine}
+                merging={!!merging}
+                who={t.assigneeAgentId ? agents.get(t.assigneeAgentId) : undefined}
+                name={named(t)}
+                prefix={company?.ticketPrefix}
+                tiers={tiers}
+                numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
+                onRunNow={(id) => void runNow(id)}
+                runState={runState[t.id]}
+                mergeLine={t.reviewStage === "merging" || t.reviewStage === "held" ? mergeLineOf(t.id) : undefined}
+              />
+            );
             return (
-              <section className={`lane${mine ? " mine" : ""}${parked ? " parked" : ""}`} key={mine ? "your-review" : merging ? "merging" : held ? "held" : liveCheck ? "live-check" : checking ? "being-checked" : col.id} id={mine ? "your-review" : undefined} aria-labelledby={mine ? "lane-your-review" : merging ? "lane-merging" : held ? "lane-held" : liveCheck ? "lane-live-check" : checking ? "lane-being-checked" : `lane-${col.id}`}>
+              <section className={`lane${mine ? " mine" : ""}${parked ? " parked" : ""}`} key={mine ? "your-review" : merging ? "merging" : held ? "held" : liveCheck ? "live-check" : parkedUntil ? "parked-until" : checking ? "being-checked" : col.id} id={mine ? "your-review" : undefined} aria-labelledby={mine ? "lane-your-review" : merging ? "lane-merging" : held ? "lane-held" : liveCheck ? "lane-live-check" : parkedUntil ? "lane-parked-until" : checking ? "lane-being-checked" : `lane-${col.id}`}>
                 {mine ? (
                   <OwnerAsksLaneHead waiting={shown} decisionsOpen={decisionsOpen} />
                 ) : merging ? (
@@ -1480,6 +1511,14 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                   </header>
                 ) : liveCheck ? (
                   <WatchLaneHead tickets={shown} />
+                ) : parkedUntil ? (
+                  <header className="lane-head">
+                    <div className="lane-title">
+                      <h2 id="lane-parked-until" tabIndex={-1}>Parked until</h2>
+                      <span className="mono" data-testid="lane-parked-total">{shown.length}</span>
+                    </div>
+                    <span className="lane-hint">Repeating jobs waiting for their date. Nothing is stuck, and they are not counted as Blocked.</span>
+                  </header>
                 ) : renaming === col.id ? (
                   <RenameColumn col={col} onCancel={() => setRenaming(null)} onSave={async (name) => { await rename(col.id, name); setRenaming(null); }} />
                 ) : (
@@ -1499,6 +1538,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                         {shown.filter((t) => t.wipExempt).length} left out of "in progress" above
                       </span>
                     )}
+                    {blockGroups && <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(shown.length, blockGroups)}</span>}
                     {oldestAge(shown) && <span className="lane-hint mono lane-oldest" title="The longest any card here has sat in its state">{oldestAge(shown)}</span>}
                     {col.name !== DEFAULT_LABEL[col.systemState] && (
                       <span className="lane-hint">
@@ -1545,26 +1585,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                   </>
                 ) : (
                   <>
-                  {(parked ? parkedShown : shown).map((t) => (
-                    <TicketCard
-                      key={t.id}
-                      quiet={parked}
-                      sameAs={mine ? sameQuestionAs(t, waiting) : undefined}
-                      waiters={waitersOf.get(t.id)}
-                      select={selecting ? { checked: selected.has(t.id), onClick: pick } : undefined}
-                      t={t}
-                      mine={!!mine}
-                      merging={!!merging}
-                      who={t.assigneeAgentId ? agents.get(t.assigneeAgentId) : undefined}
-                      name={named(t)}
-                      prefix={company?.ticketPrefix}
-                      tiers={tiers}
-                      numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
-                      onRunNow={(id) => void runNow(id)}
-                      runState={runState[t.id]}
-                      mergeLine={t.reviewStage === "merging" || t.reviewStage === "held" ? mergeLineOf(t.id) : undefined}
-                    />
-                  ))}
+                  {blockGroups ? <BlockGroups groups={blockGroups} card={renderCard} /> : (parked ? parkedShown : shown).map(renderCard)}
                   {parked && parkedRows.length > PARKED_SHOWN && (
                     <button type="button" className="btn show-more" aria-expanded={!!moreOpen[parkedKey]} onClick={() => setMoreOpen({ ...moreOpen, [parkedKey]: !moreOpen[parkedKey] })}>
                       {moreOpen[parkedKey] ? "Show fewer" : `Show ${parkedRows.length - PARKED_SHOWN} more`}
