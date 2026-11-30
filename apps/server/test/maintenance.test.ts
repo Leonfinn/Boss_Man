@@ -1619,7 +1619,7 @@ describe("Ask agents to wrap up while an update waits (BOS-988)", () => {
 
   // BOS-3133: the same timeline, but the run was stopped at the wrap-up's deadline, so it ends "cancelled", not by itself.
   // Old code skipped cancelled runs, so this agent got no resume wake. It was told to wrap up (it is in wrapTold).
-  it("an update that takes over a wrap-up resumes (once) a run the wrap-up told and then stopped, not one the owner stopped (BOS-3133)", async () => {
+  it("an update that takes over a wrap-up resumes (once) a run the wrap-up told and then stopped (BOS-3133)", async () => {
     const c = (ctx = await setup());
     const a = await c.company("App Co", "app-co");
     const project = (await c.req("POST", `/api/companies/${a.id}/projects`, { name: "Site" })).json() as { id: string };
