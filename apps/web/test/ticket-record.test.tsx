@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
-import { TicketRecord } from "../src/components/TicketRecord";
+import { lastCheckText, TicketRecord } from "../src/components/TicketRecord";
 
 const apiMock = vi.hoisted(() => vi.fn());
 vi.mock("../src/api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../src/api")>()), api: apiMock }));
@@ -39,5 +39,29 @@ describe("What Boss Man recorded (BOS-2175)", () => {
     expect((await screen.findByTestId("record-runs")).textContent).toContain("No runs yet");
     expect(screen.getByTestId("record-spend").textContent).toContain("no cap set");
     expect(screen.getByTestId("record-check").textContent).toContain("none yet");
+  });
+});
+
+describe("the Last check line agrees with the Checks table (BOS-3137)", () => {
+  const at = new Date().toISOString();
+  it("on the page: a queued check and no finished one says so, not 'none yet'", async () => {
+    apiMock.mockResolvedValue({ runs: { total: 1, errored: 0 }, spendMicros: 0, capMicros: null, lastCheck: null, currentCheck: { state: "queued", what: "quick" }, filesChanged: 1 });
+    render(<TicketRecord ticketId="t1" />);
+    const line = (await screen.findByTestId("record-check")).textContent;
+    expect(line).toBe("Last check: none finished yet. Quick check queued now");
+    expect(line).not.toContain("none yet.");
+  });
+
+  it("names a queued or running check instead of 'none yet'", () => {
+    expect(lastCheckText({ lastCheck: null, currentCheck: { state: "queued", what: "quick" } })).toBe("none finished yet. Quick check queued now");
+    expect(lastCheckText({ lastCheck: { result: "fail", what: "merge", scope: "full", at }, currentCheck: { state: "running", what: "quick" } })).toMatch(
+      /^failed \(merge check\), .+\. Quick check running now$/,
+    );
+  });
+
+  it("uses the table's names for the kind of check, says stuck, and still reads a server without the new fields", () => {
+    expect(lastCheckText({ lastCheck: { result: "stuck", what: "full", scope: "full", at: null }, currentCheck: null })).toBe("stuck (full check)");
+    expect(lastCheckText({ lastCheck: { result: "pass", scope: "quick", at: null } })).toBe("passed (quick)");
+    expect(lastCheckText({ lastCheck: null })).toBe("none yet");
   });
 });

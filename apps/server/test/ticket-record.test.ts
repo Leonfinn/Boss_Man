@@ -52,7 +52,25 @@ describe("ticket record (BOS-2175)", () => {
     await ctx.db.insert(checkJobs).values({ ...base, state: "running" });
 
     const body = (await ctx.req("GET", `/api/tickets/${ctx.ticketId}/record`)).json();
-    expect(body).toMatchObject({ runs: { total: 2, errored: 1 }, spendMicros: 2_000_000, capMicros: 5_000_000, lastCheck: { result: "pass", scope: "quick" } });
+    expect(body).toMatchObject({
+      runs: { total: 2, errored: 1 },
+      spendMicros: 2_000_000,
+      capMicros: 5_000_000,
+      lastCheck: { result: "pass", what: "merge", scope: "quick" },
+      currentCheck: { state: "running", what: "merge" },
+    });
+  });
+
+  it("BOS-3137: reports a queued check when none has finished, and counts a stuck check as the last one", async () => {
+    const base = { companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: ctx.ticketId, kind: "pre_review", scope: "quick", commit: "c", tree: "t" };
+    await ctx.db.insert(checkJobs).values({ ...base, state: "queued" });
+    await ctx.db.insert(checkJobs).values({ ...base, state: "cancelled", endedAt: new Date() });
+    let body = (await ctx.req("GET", `/api/tickets/${ctx.ticketId}/record`)).json();
+    expect(body).toMatchObject({ lastCheck: null, currentCheck: { state: "queued", what: "quick" } });
+
+    await ctx.db.insert(checkJobs).values({ ...base, scope: "full", state: "stuck", endedAt: new Date() });
+    body = (await ctx.req("GET", `/api/tickets/${ctx.ticketId}/record`)).json();
+    expect(body).toMatchObject({ lastCheck: { result: "stuck", what: "full" }, currentCheck: { state: "queued", what: "quick" } });
   });
 
   it("falls back to the project's cap and answers 404 for an unknown ticket", async () => {
