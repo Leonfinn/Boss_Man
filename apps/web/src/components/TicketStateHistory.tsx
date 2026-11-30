@@ -7,7 +7,7 @@ import { LoadError } from "./LoadError";
 export type StateChange = { from: string | null; to: string; at: string };
 export type StateHistory = { state: string; complete: boolean; transitions: StateChange[] };
 
-const LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", review: "Review", done: "Done" };
+const LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "Review", done: "Done" };
 export const stateLabel = (s: string | null) => (s === null ? "New" : (LABEL[s] ?? s));
 
 /** "3 d 4 h", "2 h 5 min", "7 min", "40 s": two units at most. */

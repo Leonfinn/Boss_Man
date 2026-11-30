@@ -61,6 +61,8 @@ const WAKE_TABLE = {
   "event check ending": "waiting",
   // BOS-2934: an open check ticket with no assignee was given its build's assignee, and the build is already live. Never dropped.
   "check ticket assigned": "waiting",
+  // DR-080 (BOS-3108): a ticket in Watching had an after-merge check reported as a fail; Boss Man moved it back to In progress. Never dropped.
+  "watched check failed": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",

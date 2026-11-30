@@ -298,8 +298,8 @@ describe("after-merge criteria", () => {
     expect(refused).toEqual([]);
     expect((r.detail as { afterMerge?: string[] }).afterMerge).toEqual([LIVE.text]);
     const after = await ctx.row(t.id);
-    // Back with its assignee, with its working copy kept so the live check can be shown where it was.
-    expect(after.systemState).toBe("in_progress");
+    // Back with its assignee, with its working copy kept so the live check can be shown where it was. DR-080: in Watching.
+    expect(after.systemState).toBe("watching");
     expect(after.mergeCommit).toBe("c".repeat(40));
     expect(after.noCode).toBe(true);
     const note = (await db.select().from(wakes)).filter((w) => w.agentId === dev.id && w.reason === "after merge").at(-1)?.note ?? "";
@@ -324,7 +324,7 @@ describe("after-merge criteria", () => {
     expect(r.outcome).toBe("merged");
     expect(refused).toEqual([]);
     const checks = await db.select().from(tickets).where(eq(tickets.checksTicketId, t.id));
-    expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.assigneeAgentId, x.systemState])).toEqual([[2, [WATCH], dev.id, "blocked"]]);
+    expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.assigneeAgentId, x.systemState])).toEqual([[2, [WATCH], dev.id, "watching"]]);
     const deps = await db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, checks[0]!.id));
     expect(deps.map((d) => [d.blockerTicketId, d.until])).toEqual([[t.id, "done"]]);
   });
@@ -339,7 +339,7 @@ describe("after-merge criteria", () => {
     await db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
     expect((await ctx.review.landVisible(t.id, "the owner")).outcome).toBe("merged");
     expect(refused).toEqual([]);
-    expect((await ctx.row(t.id)).systemState).toBe("in_progress");
+    expect((await ctx.row(t.id)).systemState).toBe("watching");
 
     // The assignee puts the live check in front of the owner; the owner answers the card.
     const c = await ctx.agent(dev.id);
@@ -665,7 +665,7 @@ describe("after-merge criteria", () => {
     expect(refused).toEqual([]);
     expect((r.detail as { afterMerge?: string[] }).afterMerge).toEqual([SLOTS[2]]);
     const after = await ctx.row(t.id);
-    expect(after.systemState).toBe("in_progress");
+    expect(after.systemState).toBe("watching");
     expect(after.assigneeAgentId).toBe(dev.id);
     expect(readCriteria(after.acceptanceCriteria)[2]).toEqual({ text: SLOTS[2], after: "merge" });
     const all = await db.select().from(wakes);

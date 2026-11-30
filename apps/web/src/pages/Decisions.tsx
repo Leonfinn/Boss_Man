@@ -1562,7 +1562,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                             // disabled until the note has text, so the card can't close with its answer missing.
                             const noted = d.options.some((o) => o === "Keep planning" || o === "Send it back" || o === "A step failed" || (o === "Edit" && d.options.includes("Add")));
                             const shotFor = d.options.filter((o) => optionNeeds(o, d.context) === "attachment");
-                            const attachable = shotFor.length > 0 || d.context?.type === "owner_todo";
+                            // BOS-3140: a plan card's note ("Keep planning") takes a picture or file too, like a to-do's.
+                            const attachable = shotFor.length > 0 || d.context?.type === "owner_todo" || d.options.includes("Keep planning");
                             const noteFor = d.options.filter((o) => optionNeeds(o, d.context) === "note");
                             const noteEmpty = !notes[d.id]?.trim() && !attachedTo(d.id).length;
                             const hasBase = noted || d.context?.type === "owner_todo";
