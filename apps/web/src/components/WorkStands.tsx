@@ -6,10 +6,10 @@ import type { MouseEvent } from "react";
 import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
 
 /** BOS-2934: waitingGoLive (merged, waiting for the update) is counted apart from watching (live, check running); missing from an older server. */
-export type WorkStandsCounts = { inProgress: number; nextUp: number; beingChecked: number; waitingGoLive?: number; watching: number };
+export type WorkStandsCounts = { inProgress: number; nextUp: number; beingChecked: number; waitingGoLive?: number; watching: number; /** BOS-3106: really blocked (not merged work, not a recurring job parked until its date); hidden at 0 and missing from older callers. */ blocked?: number; /** BOS-3106: recurring jobs parked until a date. */ parkedUntil?: number };
 
 /** The id of each lane's heading on the Board (`lane-<column id>`, or its own name for the review and blocked sub-lanes). */
-export type WorkStandsTargets = { inProgress?: string; nextUp?: string; beingChecked?: string; waitingGoLive?: string; watching?: string };
+export type WorkStandsTargets = { inProgress?: string; nextUp?: string; beingChecked?: string; waitingGoLive?: string; watching?: string; blocked?: string; parkedUntil?: string };
 
 /** Moves the view to a lane and puts keyboard focus on its heading. Plain `#lane-x` links would collide with the hash router. */
 export function goToLane(id: string) {
@@ -26,6 +26,7 @@ const QUIET: Item[] = [
   { key: "waitingGoLive", icon: "⏸", words: WATCH_WORDS.goLive, title: GO_LIVE_EXPLAINED },
   // BOS-2965: "watching" alone, the same words and number as the lane's "N watching" (the lane heading "Merged" is the total).
   { key: "watching", icon: "👁", words: WATCH_WORDS.watching, title: WATCHING_EXPLAINED },
+  { key: "parkedUntil", icon: "🗓", words: "parked until a date", title: "Repeating jobs waiting for their date. Nothing is stuck." },
 ];
 
 /** Moves the view to a card (BOS-1910) and puts keyboard focus on its title link. */
@@ -62,6 +63,12 @@ export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId,
         <a className="standing-item stuck" href={hrefFor ?? "#"} onClick={hrefFor ? undefined : onShowStuck ? (e) => { e.preventDefault(); onShowStuck(); } : stuckTicketId ? (e) => { e.preventDefault(); goToCard(stuckTicketId); } : undefined} data-testid="standing-stuck">
           <span aria-hidden="true" className="standing-icon">⚠</span>
           <b>{stuck}</b> looks stuck
+        </a>
+      )}
+      {(counts.blocked ?? 0) > 0 && (
+        <a className="standing-item blocked" href={hrefFor ?? `#lane-${targets?.blocked ?? "blocked"}`} onClick={targets?.blocked ? (e) => { e.preventDefault(); goToLane(targets.blocked!); } : undefined} data-testid="standing-blocked">
+          <span aria-hidden="true" className="standing-icon">⛔</span>
+          <b>{counts.blocked}</b> blocked
         </a>
       )}
       {quiet.length > 0 && (
