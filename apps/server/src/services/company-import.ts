@@ -5,7 +5,7 @@
 import { eq } from "drizzle-orm";
 import { strFromU8, unzipSync } from "fflate";
 import { z } from "zod";
-import { ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
+import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
 import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns } from "../db/schema.js";
@@ -48,7 +48,7 @@ const Agent = z.object({
   instructions: opt(100_000),
 });
 const SkillMeta = z.object({ name: z.string().max(64), source: z.enum(["written", "link", "upload", "retro"]).catch("upload").optional(), sourceUrl: opt(2000), sourceRef: opt(200), pack: opt(200), packUrl: opt(2000), requiresAddons: z.array(str(64)).max(20).nullable().optional(), agents: z.array(str(120)).max(500).default([]) });
-const Column = z.object({ name: z.string().trim().min(1).max(60), systemState: z.enum(["backlog", "ready", "in_progress", "blocked", "review", "done"]), wipLimit: z.number().int().positive().nullable().optional() });
+const Column = z.object({ name: z.string().trim().min(1).max(60), systemState: z.enum(SYSTEM_STATES), wipLimit: z.number().int().positive().nullable().optional() });
 const Project = z.object({
   name: z.string().trim().min(1).max(80),
   repoUrl: str(500).refine(repoUrlAllowed, "a repo address Boss Man doesn't accept").refine((u) => !findCredential(u), "a repo address with a credential in it").nullable().optional(),
@@ -61,7 +61,13 @@ const Project = z.object({
   ticketCostCapMicros: z.number().int().nonnegative().nullable().optional(),
   monthlyCapMicros: z.number().int().nonnegative().nullable().optional(),
   reviewPolicy: z.unknown().optional(),
-  columns: z.array(Column).min(1).max(30).superRefine((cols, ctx) => columnProblems(cols).forEach((message) => ctx.addIssue({ code: "custom", message }))),
+  // DR-080 (BOS-3108): a package saved before the Watching state has no Watching column; it gets one, so it still loads.
+  columns: z
+    .array(Column)
+    .min(1)
+    .max(30)
+    .transform((cols) => withWatchingColumn(cols))
+    .superRefine((cols, ctx) => columnProblems(cols).forEach((message) => ctx.addIssue({ code: "custom", message }))),
 });
 const Plan = z.object({
   objectives: z

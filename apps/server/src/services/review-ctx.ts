@@ -414,9 +414,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     // BOS-2686: a ticket going live is one of the events the feature's release rule answers to.
     await deps.onLive?.(t.id).catch(() => undefined);
     const text = `${t.mergeCommit ? `Merged as ${t.mergeCommit.slice(0, 12)}, and it is live now` : "It is live now"}${marked ? ` (the CEO marked it live: ${marked})` : runners ? ", with the runners rebuilt" : ""}. These checks can only be made now: ${quoted}. Report pass or fail for each and move the ticket to done. If only the owner can check one, put a card in front of them (raise_decision with blocksTicketId): answering it records their answer as that check's pass or fail, so you can close the ticket once they have. If a check fails on the live work, report it as fail and move the ticket to done: Boss Man opens the follow-up ticket for it, assigned to you, so don't make one by hand.`;
-    // BOS-1907: the ticket stays in Blocked, in the "Merged, watching" lane, where it counts toward no limit: the agent is
-    // woken to report what it can now see, and records a watch for a check that needs a later event (BOS-1171 used to move it to In progress).
-    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state blocked, watching_for (one line: what you wait to see) and watch_until (an end date; 14 days from now if you give none): the ticket stays in the Merged, watching lane and nothing alerts before that date.";
+    // DR-080: the ticket stays in Watching, where it counts toward no limit: the agent is woken to report what it can now
+    // see, and records a watch for a check that needs a later event (BOS-1171 used to move it to In progress).
+    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state watching, watching_for (one line: what you wait to see) and watch_until (an end date; 14 days from now if you give none): the ticket stays in Watching and nothing alerts before that date. If you report nothing, Boss Man closes the check at the watch end as not observed, which is not a fail.";
     return !!(await tellAgent({ ...t, systemState: "in_progress" }, text + watch, "after merge").catch(() => null));
   }
 
@@ -435,9 +435,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     // BOS-1021: the merge is not running yet (server not updated, or runner code the runners lack): the checks
     // can't pass, so nobody is woken and no owner card is asked for. Boss Man wakes the assignee at go-live.
     const waitsFor = commit ? await goLiveWaitOf(db, { companyId: t.companyId, mergeCommit: commit, touchesRunner: files ? touchesRunnerCode(files) : true, liveMarkedAt: null, deploysNothing: files ? deploysNothing(files) : null }) : null;
-    // BOS-1171: while the checks only wait for go-live the ticket sits in Blocked, so it holds no in-progress slot;
-    // at go-live (releaseGoLive) it stays there and the assignee is woken (BOS-1907).
-    if (repoUrl?.repoUrl) await deps.work.updateTicket(t.id, { state: waitsFor ? "blocked" : "in_progress", overLimit: true, internal: true, noCode: true });
+    // DR-080 (BOS-3108): merged with after-merge checks unreported is Watching, live or not (was Blocked while waiting for
+    // go-live, In progress once live). It holds no slot; the end sweep closes it or hands a failed check back.
+    if (repoUrl?.repoUrl) await deps.work.updateTicket(t.id, { state: "watching", overLimit: true, internal: true, noCode: true });
     const carried = r.detail.carried ?? [];
     const quoted = (list: string[]) => list.map((c) => `"${c}"`).join(", ");
     if (waitsFor) {

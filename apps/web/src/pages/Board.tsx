@@ -56,7 +56,7 @@ const PROJECT_TABS = [
 const projectTab = (s: string | undefined) => PROJECT_TABS.find((t) => t.id === s)?.id ?? "kanban";
 
 /** What a column is called until the owner renames it (the server's DEFAULT_COLUMNS). */
-const DEFAULT_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", review: "Review", done: "Done" };
+const DEFAULT_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "Review", done: "Done" };
 /** One line shown in a column with no tasks. */
 const EMPTY_HINT: Record<string, string> = {
   backlog: "Nothing waiting. Add a task to start, or ask the CEO in Chat to plan the work.",
@@ -1025,10 +1025,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     const open = col.tickets.filter((t) => !t.waitingOnOwner);
     // BOS-1636: merged work in Blocked that only waits for its after-merge check is not stuck: its own lane, shown only when there is some.
     // BOS-1907: the lane is "Merged" (BOS-2965). A merged ticket still in In progress (merged before the change) shows here too.
+    // DR-080 (BOS-3108): the Watching column's tickets show in that same lane until step B gives the column its own view,
+    // so each card shows once; the column itself adds no lane.
     if (col.systemState === "blocked") {
-      const live = [...open.filter(isLiveCheckWait), ...(board.data?.columns ?? []).filter((c) => c.systemState === "in_progress").flatMap((c) => c.tickets.filter((t) => !t.waitingOnOwner && isLiveCheckWait(t)))];
+      const live = [...open.filter(isLiveCheckWait), ...(board.data?.columns ?? []).filter((c) => c.systemState === "in_progress" || c.systemState === "watching").flatMap((c) => c.tickets.filter((t) => !t.waitingOnOwner && isLiveCheckWait(t)))];
       return [{ col, tickets: open.filter((t) => !isLiveCheckWait(t)), mine: false }, ...(live.length ? [{ col, tickets: live, mine: false, liveCheck: true }] : [])];
     }
+    if (col.systemState === "watching") return [];
     if (col.systemState === "in_progress") return [{ col, tickets: open.filter((t) => !isLiveCheckWait(t)), mine: false }];
     // BOS-1909: in Ready the "Next up" tickets (an agent's one waiting start) sit on top.
     if (col.systemState === "ready") return [{ col, tickets: [...open].sort((a, b) => Number(!!b.nextUp) - Number(!!a.nextUp)), mine: false }];

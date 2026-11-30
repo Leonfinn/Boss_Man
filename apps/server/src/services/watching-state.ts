@@ -10,7 +10,7 @@
 // - merged (merge_commit set), not done, in Blocked or In progress, with an after-merge criterion not yet reported;
 // - a check ticket (checks_ticket_id) whose build is merged and not cancelled, in Ready, In progress or Blocked.
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { unreportedAfterMerge, type SystemState } from "@boss-man/shared";
+import { failedAfterMerge, unreportedAfterMerge, type SystemState } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -76,7 +76,8 @@ export async function watchingPlan(db: Db): Promise<WatchingPlan> {
     .from(tickets)
     .where(and(isNotNull(tickets.checksTicketId), isNull(tickets.mergeCommit), inArray(tickets.systemState, CHECK_FROM), isNull(tickets.outcome), sql`${build} is true`));
   const moves: WatchingPlan["moves"] = [
-    ...merged.filter((t) => unreportedAfterMerge(t.criteria, t.note).length > 0).map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "merged" as const })),
+    // A failed after-merge check is real work for its assignee (the end sweep hands it back), so it never moves here.
+    ...merged.filter((t) => unreportedAfterMerge(t.criteria, t.note).length > 0 && !failedAfterMerge(t.criteria, t.note).length).map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "merged" as const })),
     ...checks.map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "check" as const })),
   ];
   const counts = new Map<string, { before: StateCounts; after: StateCounts }>();
@@ -135,6 +136,30 @@ export async function watchingSweep(db: Db, opts: { now?: () => Date; log?: (lin
   return n;
 }
 
+/** set_ticket_state's refusal of Blocked for merged work, or a check whose build merged (DR-080). */
+export const MERGED_BLOCKED_REFUSAL =
+  "This ticket has merged (or the build it checks has), so it never waits in Blocked: Boss Man keeps it in Watching until its after-merge checks are reported, and closes it at the watch end as not observed (not a fail) if nothing is. Report a check as \"N pass: <what you saw>\" or \"N fail: <why>\" and move it to done; for a check that needs a later event, use state watching with watching_for (one line), watch_until and watch_trigger (DR-080).";
+
+/** set_ticket_state's refusal of Watching for anything else (DR-080). */
+export const WATCHING_REFUSAL =
+  "Only Boss Man puts a ticket in Watching: it is for merged work with after-merge checks still to report, or a check ticket whose build has merged. This ticket is neither. If it waits on something, use Blocked with a waits-on link, an open card or a date at most 3 days ahead; for a longer wait, Backlog with a re-check date.";
+
+const buildMerged = (checksTicketId: unknown) => sql`exists (select 1 from ${tickets} b where b.id = ${checksTicketId} and b.merge_commit is not null and b.outcome is distinct from 'cancelled')`;
+
+/** True for a merged ticket, or a check ticket whose build merged and was not cancelled: never Blocked (DR-080). */
+export async function mergedOrChecksMerged(db: Db, ticketId: string): Promise<boolean> {
+  const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, ticketId), sql`(${tickets.mergeCommit} is not null or ${buildMerged(tickets.checksTicketId)})`));
+  return !!t;
+}
+
+/** The DR-080 rule for Watching: merged with an after-merge criterion unreported, or a check whose build merged. */
+export async function watchingRule(db: Db, ticketId: string): Promise<"merged" | "check" | null> {
+  const [t] = await db.select({ mergeCommit: tickets.mergeCommit, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, checksTicketId: tickets.checksTicketId, built: sql<boolean>`${buildMerged(tickets.checksTicketId)}` }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t) return null;
+  if (t.mergeCommit) return unreportedAfterMerge(t.criteria, t.note).length ? "merged" : null;
+  return t.checksTicketId && t.built ? "check" : null;
+}
+
 /**
  * The DR-080 agreement rule: ids of Blocked tickets that are merged, or are check tickets whose build merged and was not
  * cancelled. It should always be empty; the agreement test asserts it after every path that reaches a merge.
@@ -147,7 +172,7 @@ export async function watchingViolations(db: Db, companyId?: string): Promise<st
       and(
         eq(tickets.systemState, "blocked"),
         companyId ? eq(tickets.companyId, companyId) : undefined,
-        sql`(${tickets.mergeCommit} is not null or exists (select 1 from ${tickets} b where b.id = ${tickets.checksTicketId} and b.merge_commit is not null and b.outcome is distinct from 'cancelled'))`,
+        sql`(${tickets.mergeCommit} is not null or ${buildMerged(tickets.checksTicketId)})`,
       ),
     );
   return rows.map((r) => r.id);

@@ -82,7 +82,7 @@ export function clearRecent(): void {
 const hitsOf = (r: SearchResults, key: (typeof GROUPS)[number]["key"]) => r[key] ?? [];
 
 // (BOS-2477) A ticket hit's state, in the ticket page's words and colours (Ticket.tsx STATE_LABEL / STATE_TONE).
-const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", review: "In review", done: "Done" };
+const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" };
 const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
 /** The tag's word: a done ticket that was cancelled reads "Cancelled". */
 export const ticketStateWord = (state: string, outcome?: string | null) => (state === "done" && outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[state] ?? state));

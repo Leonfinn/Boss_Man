@@ -110,6 +110,7 @@ import { PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
+import { watchingSweep } from "./services/watching-state.js";
 import { splitStuckWatches } from "./services/after-merge-check-tickets.js";
 import { landingTurnAlertSweep, usualCiWait, usualMergeCheck } from "./services/landing-turn-eta.js";
 import { softHold } from "./services/deploy-wait-hold.js";
@@ -973,8 +974,10 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2863: an event check ends 7 days after go-live; it closes as "not observed" and its assignee is warned a day before.
     // BOS-2934: also the old watches, builds watching their own event, and builds left with only their check tickets.
     // BOS-3016: first, the one-time split of builds left Blocked on a watch with no check ticket, so this pass can close them.
+    // DR-080 (BOS-3108): then merged watches still in Blocked or In progress move to Watching (columns added first).
     eventChecks: async () => {
       await splitStuckWatches(db, work, { log: (line) => app.log.info(line) });
+      await watchingSweep(db, { now: opts.now, log: (line) => app.log.info(line) });
       return watchEndSweeps(db, { now: opts.now, notify: (agentId, input) => scheduler.notify(agentId, input), close: (ticketId) => work.updateTicket(ticketId, { state: "done", outcome: "completed", overLimit: true }) });
     },
     mergeStall: async () => {

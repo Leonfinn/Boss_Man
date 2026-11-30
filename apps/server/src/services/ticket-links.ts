@@ -2,7 +2,7 @@
 // and every move it makes. Rounds 8-12 closed one route at a time; this is the data layer, so a new
 // tool or service can't reopen the hole by forgetting its own check.
 import { and, eq, sql } from "drizzle-orm";
-import { unreportedAfterMerge } from "@boss-man/shared";
+import { SYSTEM_STATES, unreportedAfterMerge } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, engagements, tickets, ticketDependencies } from "../db/schema.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
@@ -93,12 +93,12 @@ export async function blockedHolds(db: Db, ticketId: string, opts: { now?: Date;
   if (t?.goLiveWait) holds.push({ kind: "go_live" });
   // BOS-1907: BOS-1905 group 2. A merged ticket with after-merge criteria still unreported is held ("Merged, watching"):
   // it waits for its live check or watch, so Blocked needs no made-up date, link or card for it (R36 no longer refuses it).
+  // DR-080 (BOS-3108): set_ticket_state no longer accepts Blocked for these two (mergedOrChecksMerged refuses first);
+  // they stay here only so a Blocked row from before is never released to Ready: the watching sweep moves it to Watching.
   if (t?.mergeCommit && unreportedAfterMerge(t.criteria, t.note).length > 0) holds.push({ kind: "merged_watch" });
-  // BOS-2967: a check ticket never merges, so its watch (set_ticket_state watching_for, allowed once the build it checks
-  // has merged) is its hold: the trigger, the daily re-read or the end sweep (event-check-end.ts) moves it on. So a
-  // watching check is not "parked by date" either.
-  const watching = opts.watching ?? !!t?.watchingFor;
-  if (t && !t.mergeCommit && t.checksTicketId && watching) {
+  // BOS-2967: a check ticket never merges, so once the build it checks has merged its watch is its hold (DR-080: with or
+  // without watching_for, since Boss Man moves it to Watching).
+  if (t && !t.mergeCommit && t.checksTicketId) {
     const [p] = await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, t.checksTicketId));
     if (p?.mergeCommit) holds.push({ kind: "check_watch" });
   }
@@ -182,7 +182,8 @@ export async function addTicketDependency(db: Db, input: DependencyWrite) {
     // The system's own hold (the stuck-review guard, R49) is left as it was: it stops a review on purpose.
     await systemMoveTicket(db, {
       ticketId: input.blockedTicketId,
-      from: input.actor.type === "agent" ? ["backlog", "ready", "in_progress", "blocked"] : undefined,
+      // DR-080: a Watching ticket keeps its state (the link is kept, and the card still shows in Your review).
+      from: input.actor.type === "agent" ? ["backlog", "ready", "in_progress", "blocked"] : SYSTEM_STATES.filter((s) => s !== "watching"),
       to: "blocked",
       reason: input.blockerTicketId ? "Boss Man: held by a ticket it depends on" : input.blockerDecisionId ? `Waiting on the owner's card ${input.blockerDecisionId}` : "Boss Man: held by an engagement",
       now: (input.now ?? (() => new Date()))(),

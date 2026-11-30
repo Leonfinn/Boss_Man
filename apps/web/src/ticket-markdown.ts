@@ -19,7 +19,7 @@ export type ExportTicket = {
   stateNote: string | null;
 };
 
-const STATE: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", review: "In review", done: "Done" };
+const STATE: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" };
 const VERDICT: Record<string, string> = { pass: "pass", fail: "fail", none: "not reported" };
 
 /** "BOS-12-fix-the-login-page.md": the ref, then the title cut to a few words, safe on every file system. */

@@ -599,7 +599,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),
-          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: inWatch(t, t.checksTicketId ? byId.get(t.checksTicketId) : null, now()), smRun: smRunAfter(stuckFlags.get(t.id)), assignee: t.assigneeAgentId ? (stuckAssignees.get(t.assigneeAgentId) ?? null) : null },
+          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: t.systemState === "watching" || inWatch(t, t.checksTicketId ? byId.get(t.checksTicketId) : null, now()), smRun: smRunAfter(stuckFlags.get(t.id)), assignee: t.assigneeAgentId ? (stuckAssignees.get(t.assigneeAgentId) ?? null) : null },
           now(),
         ),
         };
@@ -692,7 +692,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         blockerTicketId: childId,
         actor: { type: "agent", agentId: byAgentId },
       });
-      if (parent.systemState === "ready" || parent.systemState === "in_progress") await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
+      // DR-080: merged work never waits in Blocked; the link is still recorded above.
+      if ((parent.systemState === "ready" || parent.systemState === "in_progress") && !parent.mergeCommit) await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
     },
 
     /** Checks a parent for a new sub-task before it is created. */
@@ -731,7 +732,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (Number.isNaN(input.at.getTime())) throw new WorkError(422, "That isn't a valid time.");
       if (input.maxChecks !== undefined && (!Number.isInteger(input.maxChecks) || input.maxChecks < 1 || input.maxChecks > 20)) throw new WorkError(422, "maxChecks is 1 to 20.");
       // Blocked too (BOS-1171): a ticket that only waits should sit in Blocked and still be re-checked later.
-      if (t.systemState !== "in_progress" && t.systemState !== "review" && t.systemState !== "blocked") throw new WorkError(422, `A check can only be scheduled on a ticket that is in progress, in review or blocked; this one is ${t.systemState}.`);
+      // DR-080: Watching too (a watch's daily re-read).
+      if (t.systemState !== "in_progress" && t.systemState !== "review" && t.systemState !== "blocked" && t.systemState !== "watching") throw new WorkError(422, `A check can only be scheduled on a ticket that is in progress, in review, blocked or watching; this one is ${t.systemState}.`);
       if (!t.assigneeAgentId) throw new WorkError(422, "The ticket has no agent to wake.");
       if (input.by) {
         if (t.assigneeAgentId !== input.by.agentId) throw new WorkError(403, "Only the agent the ticket is assigned to can schedule a check.");
