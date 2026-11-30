@@ -1,0 +1,15 @@
+{
+  "/api/companies/c1/merge-queue": {
+    "waitingCount": 4,
+    "stuckCount": 1,
+    "line": { "state": "stuck", "cause": "no_runner", "title": "BOS-10 has waited 16 h 25 min to merge", "reason": "No runner is picking up its merge check", "fix": "Start the runner", "others": 3 }
+  },
+  "/api/decisions": [
+    { "id": "d-card", "companyId": "c1", "kind": "question", "question": "Name the new holiday app?", "options": ["Yes", "No"], "recommendedOption": "Yes", "tier": "owner", "createdAt": "2026-11-30T17:35:00.000Z", "companyName": "Boss Man Co", "agentName": "Kit", "blocks": [], "about": [], "projects": [], "score": 10, "parts": { "blocking": 0, "urgency": 0, "age": 0, "liveRun": 0 }, "reasons": [], "ageReason": "", "dueDate": null, "context": { "type": "question" } }
+  ],
+  "/api/decisions/tally": { "open": 1, "waiting": 0 },
+  "/api/decisions/answered": { "items": [{ "id": "d-answered", "question": "Use the test Stripe key?", "status": "answered", "answer": "Yes", "by": "owner", "byName": null, "companyName": "Boss Man Co", "note": null, "at": "2026-11-28T17:35:00.000Z", "askedAt": "2026-11-27T17:35:00.000Z", "ticket": null, "kind": "question", "outcome": null, "state": null }], "next": null },
+  "/api/decisions/closed-notices": [
+    { "id": "d-withdrawn", "companyId": "c1", "question": "Keep the old sitemap address as well as the new one?", "context": {}, "notice": { "why": "withdrawn", "text": "Withdrawn by the CEO: the ask changed. You don't need to do anything for this card.", "at": "2026-11-29T17:35:00.000Z", "until": "2026-11-29T17:35:00.000Z" } }
+  ]
+}

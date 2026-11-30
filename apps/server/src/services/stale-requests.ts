@@ -19,14 +19,19 @@ export const STALE_REASON = "checking an old card";
 /** Wakes an agent; the scheduler's notify matches this shape. */
 export type WakeFn = (input: { agentId: string; reason: string; note: string; ticketId?: string | null; priority?: number }) => Promise<unknown>;
 
-/** What an author does when woken about a card that is being re-checked (BOS-1193): each way takes one tool call. */
-const RECHECK_STEPS = [
-  "The card is hidden from the owner's main list while you re-check it. You have 30 minutes, then it goes to the CEO.",
-  "Check the live state first: their latest answers, what's deployed, and whether the tickets involved are done. Then do exactly one:",
-  "- It still holds: withdraw_decision with action confirm and checked (one line on what you checked). Nothing is written on the card.",
-  "- It needs changing: raise one corrected card with raise_decision replaces <this card's id>; the old one closes as superseded.",
-  "- It is no longer needed: withdraw_decision (action withdraw, with a reason and replacedBy: card:<id>, ticket:<ref> with when, or none).",
+/**
+ * What an author does when woken about a card that is being re-checked (BOS-1193): each way takes one tool call.
+ * The wake names the cards' ids (BOS-3149): the author's list doesn't show a plan card, so without the id there was
+ * nothing to confirm or withdraw.
+ */
+const recheckSteps = (ids: string[]) => [
+  `A card being re-checked is hidden from the owner's main list while you re-check it. You have 30 minutes, then it goes to the CEO.${ids.length === 1 ? ` Its full id is ${ids[0]}.` : ids.length > 1 ? " Their full ids are listed above." : ""}`,
+  "Check the live state first: their latest answers, what's deployed, and whether the tickets involved are done. Then do exactly one, passing that card's id as decisionId:",
+  "- It still holds: withdraw_decision with decisionId and action confirm plus checked (one line on what you checked). Nothing is written on the card. This works for a plan card as well as a question card.",
+  "- It needs changing: raise one corrected card with raise_decision replaces <that card's id>; the old one closes as superseded.",
+  "- It is no longer needed: withdraw_decision with decisionId and action withdraw (with a reason and replacedBy: card:<id>, ticket:<ref> with when, or none).",
 ];
+const cardLine = (id: string, question: string) => `- ${id}: "${question.split("\n")[0]!.slice(0, 160)}"`;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -146,12 +151,14 @@ export async function wakeCeoForRecheck(db: Db, input: { companyId: string; wake
   if (!ceo) return false;
   const cards = await db.select({ id: decisions.id, question: decisions.question, reason: decisions.staleReason, by: agents.name }).from(decisions).leftJoin(agents, eq(agents.id, decisions.raisedByAgentId)).where(and(inArray(decisions.id, input.ids), eq(decisions.status, "open"), eq(decisions.recheckStage, "ceo")));
   if (!cards.length) return false;
+  // BOS-3149: opens "Card <id> is being re-checked", so the CEO has the card the wake is about without hunting.
+  const about = cards.length === 1 ? `Card ${cards[0]!.id} "${cards[0]!.question.split("\n")[0]!.slice(0, 120)}" is` : `${cards.length} cards (ids below) are`;
   const w = await input.wake({
     agentId: ceo.id,
     ticketId: null,
     reason: STALE_REASON,
     note: [
-      `${cards.length === 1 ? "A card is" : `${cards.length} cards are`} being re-checked and its author did not settle ${cards.length === 1 ? "it" : "them"} in time. You have 30 minutes; after that ${cards.length === 1 ? "it goes" : "they go"} back to the owner marked as not re-checked by you.`,
+      `${about} being re-checked and its author did not settle ${cards.length === 1 ? "it" : "them"} in time. You have 30 minutes; after that ${cards.length === 1 ? "it goes" : "they go"} back to the owner marked as not re-checked by you.`,
       ...cards.map((c) => `- ${c.id}: "${c.question.slice(0, 160)}" (raised by ${c.by ?? "Boss Man"}; flagged because ${c.reason ?? "something it depends on changed"})`),
       "Check each against the live state. Use the decisions tool: action recheck with the card's id and note (one line on what you checked) to confirm it still holds, or action withdraw with a reason, or raise one corrected card with raise_decision replaces <id>.",
     ].join("\n"),
@@ -232,22 +239,27 @@ export async function ownerActed(db: Db, input: { companyId: string; ticketIds: 
   for (const n of noted) if (n.assigneeAgentId && mayWake(n.id) && !skip.has(n.assigneeAgentId) && !targets.has(n.assigneeAgentId)) targets.set(n.assigneeAgentId, { ticketId: n.id });
   const woken: string[] = [];
   if (input.wake) {
+    // BOS-3149: the first line of each flagged card, so its author's wake can name it beside its id.
+    const questions = flagged.length ? new Map((await db.select({ id: decisions.id, question: decisions.question }).from(decisions).where(inArray(decisions.id, flagged.map((d) => d.id)))).map((d) => [d.id, d.question])) : new Map<string, string>();
     for (const [agentId, target] of targets) {
+      // BOS-3149: the ids of this agent's own cards being re-checked, so it can confirm or withdraw each one even
+      // when its list doesn't show it (a plan card never appears there).
+      const theirs = flagged.filter((d) => d.raisedByAgentId === agentId && !atCeo.has(d.id));
       const w = await input.wake({
         agentId,
         ticketId: target.ticketId,
         reason: STALE_REASON,
         note: [
           `The owner acted (${input.reason}), so a decision card or the state note you left may now be out of date.`,
-          ...RECHECK_STEPS,
+          ...(theirs.length ? ["Your cards being re-checked now:", ...theirs.map((d) => cardLine(d.id, questions.get(d.id) ?? ""))] : []),
+          ...(theirs.length ? recheckSteps(theirs.map((d) => d.id)) : []),
           "Also update the ticket's state note in this run if it is affected. If nothing of yours is affected, end the run.",
         ].join("\n"),
       });
       if (!w || (typeof w === "object" && "status" in w && (w as { status?: string }).status === "dropped")) {
         // Nobody to ask: the CEO has it now, not in 30 minutes.
-        const theirs = flagged.filter((d) => d.raisedByAgentId === agentId && !atCeo.has(d.id)).map((d) => d.id);
-        await moveToCeo(db, theirs, now);
-        for (const id of theirs) atCeo.add(id);
+        await moveToCeo(db, theirs.map((d) => d.id), now);
+        for (const d of theirs) atCeo.add(d.id);
         continue;
       }
       woken.push(agentId);
@@ -265,17 +277,20 @@ async function flagCards(db: Db, input: { cards: FlaggedCard[]; reason: string; 
   const { rechecking, atCeo } = await enterRecheck(db, { cards: input.cards, reason: input.reason, now: input.now });
   const woken: string[] = [];
   if (input.wake) {
+    // BOS-3149: the first line of each card, so an author's wake names it beside its id (their list may not show it).
+    const questions = rechecking.length ? new Map((await db.select({ id: decisions.id, question: decisions.question }).from(decisions).where(inArray(decisions.id, rechecking.map((c) => c.id)))).map((d) => [d.id, d.question])) : new Map<string, string>();
     for (const agentId of new Set(rechecking.filter((c) => !atCeo.has(c.id)).map((c) => c.raisedByAgentId).filter((a): a is string => !!a))) {
+      // BOS-3149: name this agent's own cards (their ids too), so it can settle each by id.
+      const theirs = rechecking.filter((c) => c.raisedByAgentId === agentId && !atCeo.has(c.id));
       const w = await input.wake({
         agentId,
         ticketId: null,
         reason: STALE_REASON,
-        note: [`${input.reason}, so a decision card you raised may now be out of date.`, ...RECHECK_STEPS, "Also update the ticket's state note in this run if it is affected."].join("\n"),
+        note: [`${input.reason}, so a decision card you raised may now be out of date.`, ...(theirs.length ? ["Your cards being re-checked now:", ...theirs.map((c) => cardLine(c.id, questions.get(c.id) ?? "")), ...recheckSteps(theirs.map((c) => c.id))] : []), "Also update the ticket's state note in this run if it is affected."].join("\n"),
       });
       if (!w || (typeof w === "object" && "status" in w && (w as { status?: string }).status === "dropped")) {
-        const theirs = rechecking.filter((c) => c.raisedByAgentId === agentId).map((c) => c.id);
-        await moveToCeo(db, theirs, input.now);
-        for (const id of theirs) atCeo.add(id);
+        await moveToCeo(db, theirs.map((c) => c.id), input.now);
+        for (const c of theirs) atCeo.add(c.id);
         continue;
       }
       woken.push(agentId);

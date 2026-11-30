@@ -22,6 +22,7 @@ import type { Embedder } from "./wiki-semantic.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
 import { busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
 import { heldTicketIds } from "./review-holds.js";
+import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
@@ -459,6 +460,18 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     // BOS-2875: a ready ticket whose assignee is at their in-progress limit is queued behind the tickets that fill it (the WIP
     // counting rule: in progress and able to move). Computed only for the ready tickets the "unstarted" rule can look at.
     const queuedBehind = await queuedBehindByTicket(db, rows.filter((r) => r.systemState === "ready" && r.assigneeAgentId && releasedAt(r)), c?.prefix, (await readWipLimits(db)).agent);
+    // BOS-3143: a ticket held before review by the same-file hold is held for the tickets whose merge it waits on, not stalled.
+    const heldBehind = new Map<string, string[]>();
+    for (const r of rows) {
+      if (r.systemState !== "ready" && r.systemState !== "blocked") continue;
+      const mine = depRows.filter((d) => d.dep.blockedTicketId === r.id && d.dep.blockerTicketId && !ticketBlockerFinished({ ticketState: d.holderState, mergeCommit: d.holderMergeCommit, until: d.dep.until }));
+      if (!mine.length) continue;
+      const overlap = await overlapHoldBlockers(db, r.id);
+      const ids = mine.map((d) => d.dep.blockerTicketId!).filter((id) => overlap.has(id));
+      if (!ids.length) continue;
+      const nums = await db.select({ number: tickets.number }).from(tickets).where(inArray(tickets.id, ids));
+      heldBehind.set(r.id, nums.map((n) => ticketRef(c?.prefix, n.number) ?? `#${n.number}`));
+    }
     // BOS-3104: a check ticket's watch runs from its build's go-live; the build is often done already, so not in `rows`.
     const buildIds = [...new Set(rows.flatMap((r) => (r.checksTicketId ? [r.checksTicketId] : [])))];
     const builds = new Map(
@@ -466,6 +479,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     );
     const snapTickets: SnapTicket[] = rows.map((r) => ({
       queuedBehind: queuedBehind.get(r.id),
+      heldBehind: heldBehind.get(r.id),
       id: r.id,
       state: r.systemState,
       assigneeAgentId: r.assigneeAgentId,

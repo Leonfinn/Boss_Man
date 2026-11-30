@@ -287,6 +287,27 @@ describe("being re-checked (BOS-1193)", () => {
     expect(after.question).toBe(flagged.question); // no note on the card itself
   });
 
+  it("the author's re-check wake names each card's full id, and a plan card can be settled by it (BOS-3149)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Pick a colour");
+    const question = await ask(c, "Which colour for the footer?", t.id);
+    // A plan card the author's list doesn't show, so the wake is its only route to the id.
+    const planCard = await plan(c, t.id, "the footer plan");
+    const log = wakeLog();
+    await ownerActed(c.db, { companyId: c.company.id, ticketIds: [t.id], reason: "the owner wrote on this ticket", wake: log.wake, now: new Date() });
+    const author = log.wakes.find((w) => w.agentId === c.worker.id)!;
+    expect(author.note).toContain(question.id);
+    expect(author.note).toContain(planCard.id);
+
+    const mcp = await c.mcp(c.worker.id);
+    // Confirming by the id from the wake settles the plan card, whose run has ended.
+    expect(isError(await mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: planCard.id, action: "confirm", checked: "Read the ticket; the plan still matches what is asked." } }))).toBe(false);
+    expect((await cardOf(c, planCard.id)).recheckStage).toBeNull();
+    // And a withdraw by id works for the question card.
+    expect(isError(await mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: question.id, reason: "The owner picked the colour on the ticket, so this is no longer needed.", replacedBy: "none" } }))).toBe(false);
+    expect((await cardOf(c, question.id)).status).toBe("withdrawn");
+  });
+
   it("refuses a confirm for a card Boss Man can see is dead, and from someone else", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Pick a colour");

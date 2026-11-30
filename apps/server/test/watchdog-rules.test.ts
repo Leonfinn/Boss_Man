@@ -126,6 +126,15 @@ describe("watchdog rules (BOS-58)", () => {
     expect(rules([ticket({ state: "ready", stateChangedAt: ago(30), unblockedAt: ago(20) })], [], [done])).toEqual(["t1:unstarted"]);
   });
 
+  it("BOS-3143: a ready ticket held before review behind another ticket's merge is not flagged, however long it sits", () => {
+    const done: SnapHold = { blockedTicketId: "t1", kind: "ticket", holderTicketId: "x", resolved: true };
+    const held = (min: number) => ticket({ state: "ready", stateChangedAt: ago(min + 10), unblockedAt: ago(min), heldBehind: ["BOS-3108"] });
+    expect(rules([held(20)], [], [done])).toEqual([]);
+    expect(rules([held(3 * 24 * 60)], [], [done])).toEqual([]);
+    // Once the hold is gone (no heldBehind) the same ticket is flagged as before.
+    expect(rules([ticket({ state: "ready", stateChangedAt: ago(30), unblockedAt: ago(20) })], [], [done])).toEqual(["t1:unstarted"]);
+  });
+
   it("flags a crashed run, and a run that ended without moving the ticket, after the grace and only if nothing is scheduled", () => {
     const crashed = run({ startedAt: ago(5 + RUN_ENDED_GRACE_MS / 60_000), endedAt: ago(RUN_ENDED_GRACE_MS / 60_000), outcome: "error: Out of memory" });
     expect(rules([ticket({ stateChangedAt: ago(200) })], [crashed])).toEqual(["t1:run_crashed"]);
