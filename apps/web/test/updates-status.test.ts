@@ -417,6 +417,8 @@ describe("BOS-3079: one advice at a time while a hold is on", () => {
     expect(s.tag).toBe("Update failed");
     expect(s.next).toMatch(/^Wait for now/);
     expect(s.next).not.toContain("Try again once");
+    // The advice claims nobody is acting (R60, BOS-2737): the hold's own paragraph says who is, from live state.
+    expect(s.next).not.toMatch(/looking into|being looked into|looked into|is handling|is on it|has been told/i);
     expect(s.primary).toBeNull();
   });
 

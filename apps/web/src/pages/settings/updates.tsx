@@ -311,7 +311,8 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
       say: `${stamp(s.ended || s.started, now, what)} didn't go in. Boss Man is still on ${earlier}, so nothing is broken.`,
       more,
       // A retry is only advised when the update can be offered and no hold says to wait. The hold's own paragraph below says why.
-      next: waiting ? "Wait for now: Boss Man is looking into why it failed and will tell you when a retry is safe." : offered ? "Try again once. If it fails again, tell the CEO in chat; the reason above is what they need." : "Nothing to retry: the next change will be offered when it merges.",
+      // While a hold says to wait, the hold's own paragraph carries the advice and the reason: the next line only says to wait, and claims nobody is acting.
+      next: waiting ? "Wait for now. You don't need to do anything: a retry is offered again only once it's safe." : offered ? "Try again once. If it fails again, tell the CEO in chat; the reason above is what they need." : "Nothing to retry: the next change will be offered when it merges.",
       primary: !waiting && offered ? { id: "try-again", label: "Try again", blue: true, disabled: rateLimited } : null,
       normal: queueNormal,
       raw: s.message,
