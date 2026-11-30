@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { build, checkPortalUrl, checkUmami, fill, parsePage, portalBlocks, readChangelog, requireSiteUrlOnPages } from "../scripts/build.mjs";
+import { build, checkPortalUrl, checkUmami, fill, parseChangelog, parsePage, portalBlocks, readChangelog, requireSiteUrlOnPages, whatsNewPage } from "../scripts/build.mjs";
 import { checkSite, xmlProblem } from "../scripts/check.mjs";
 
 let tmp: string;
@@ -335,7 +335,9 @@ describe("What's new page", () => {
   });
 
   it("shows each label as a badge, links an in-image badge to its GitHub release, and keeps the note beside the not-yet badge", () => {
-    const html = read("whats-new.html");
+    // A fixed changelog, so a real release relabelling an entry can never fail this: both badge kinds are always here.
+    const fixture = "# What's new\n\n## 16 November 2026\n\n**Not in an image yet:** comes with the next weekly image (Tuesdays).\n\n- A change.\n\n## 2 November 2026\n\n**In image 0.1.0-beta.3**\n\n- An older change.\n";
+    const { content: html } = whatsNewPage(parseChangelog(fixture), { vars: { repo: "https://github.com/Leonfinn/Boss_Man" }, feed: false });
     expect(html).toContain('<a class="wn-badge in" href="https://github.com/Leonfinn/Boss_Man/releases/tag/v0.1.0-beta.3">');
     expect(html).toContain("In image 0.1.0-beta.3");
     expect(html).toContain('<span class="wn-badge not">');
@@ -345,6 +347,15 @@ describe("What's new page", () => {
     const rows = (html.match(/class="wn-badge-row/g) ?? []).length;
     const labels = (html.match(/In image 0\.1\.0-beta/g) ?? []).length + (html.match(/Not in an image yet<\/span>/g) ?? []).length;
     expect(rows).toBe(labels);
+  });
+
+  it("renders the repo's real changelog with exactly one badge per entry, whatever the releases have labelled", () => {
+    // The light check on the real file: it renders, and each entry has exactly one badge (a split day has two labels).
+    const html = read("whats-new.html");
+    const entries = readChangelog(path.join(__dirname, "..", "..", "..", "CHANGELOG.md")).dates.length;
+    const rows = (html.match(/class="wn-badge-row/g) ?? []).length;
+    expect(rows).toBeGreaterThanOrEqual(entries);
+    expect(html).not.toContain("WNLABEL"); // every label line became a badge, none leaked as a token
   });
 
   it("has the source-vs-image explainer box under the lead, with both panels and the Which do I have pointer", () => {

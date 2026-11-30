@@ -348,7 +348,12 @@ const LABEL_NOT = /^\*\*Not in an image yet:\*\* (\S.*)$/;
  */
 export function readChangelog(file) {
   const name = path.basename(file);
-  const text = readFileSync(file, "utf8").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+  return parseChangelog(readFileSync(file, "utf8"), name);
+}
+
+/** The checks readChangelog makes, on text already in hand, so tests can render a fixed changelog without touching the repo's. */
+export function parseChangelog(raw, name = "CHANGELOG.md") {
+  const text = raw.replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
   const start = text.search(/^## /m);
   if (start < 0) throw new Error(`${name}: no entries (each entry starts with "## <day> <Month> <year>")`);
   const source = text.slice(start);
@@ -461,7 +466,7 @@ function labeledSource(changelog, repo) {
   return { source, badges };
 }
 
-function whatsNewPage(changelog, ctx) {
+export function whatsNewPage(changelog, ctx) {
   const labeled = labeledSource(changelog, ctx.vars.repo);
   let { html, headings } = renderMarkdown(labeled.source, { name: "CHANGELOG.md", repo: ctx.vars.repo });
   for (const badge of labeled.badges) html = html.replace(`<p>${badge.token}</p>`, badge.html);
