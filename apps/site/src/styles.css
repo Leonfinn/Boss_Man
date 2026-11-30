@@ -461,6 +461,9 @@ a { color: inherit; text-underline-offset: 3px; }
 
 /* What the guides' Markdown produces beyond the mock-up's sample */
 .guide { width: 100%; }
+/* A long token the author could not split (a variable name such as BOSSMAN_RUNNER_TOKEN_FILE in a heading) must wrap
+   rather than run off a phone's edge: break-word only breaks a word that would not fit, so plain prose is unchanged. */
+.g-main { overflow-wrap: break-word; }
 .g-main h3 { margin-top: 36px; font-size: 22px; scroll-margin-top: 24px; }
 .g-main > h3 + p, .g-main > h2 + p { margin-top: 12px; }
 .g-main > ul, .g-main > ol, .g-main > blockquote { margin-top: 16px; }
