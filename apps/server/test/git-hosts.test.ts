@@ -1,6 +1,6 @@
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { allTimeouts, GitHostError, gitHostService, logExcerpt, MAX_LINE, MAX_LOG_CHARS, MAX_LINES, rerunRefusal, summaryCovered } from "../src/services/git-hosts.js";
+import { allTimeouts, GitHostError, gitHostService, jobTimeLimit, logExcerpt, MAX_LINE, MAX_LOG_CHARS, MAX_LINES, rerunRefusal, summaryCovered } from "../src/services/git-hosts.js";
 import { namedTestFiles } from "../src/services/ci-flake.js";
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
@@ -187,6 +187,67 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
     expect(real.state).toBe("failed");
     // Another workflow still running: wait for it before saying anything about the cancelled one.
     expect((await github([run(9, "completed", "cancelled"), run(8, "in_progress", null, { workflow_id: 2 })], { 9: [cancelledJob] }).host.ciStatus(cfg("github"), "t", SHA)).state).toBe("pending");
+  });
+
+  describe("BOS-3114: a job cut off at its timeout-minutes is a time-out, not a cancel", () => {
+    // Shaped as GitHub's API answers them (jobs list and check-run annotations), trimmed to the fields read. GitHub gives a
+    // job cut off at its timeout-minutes the conclusion "cancelled", like a run a newer push replaced; only its annotation differs.
+    const cutJob = {
+      id: 58_123_456_789,
+      run_id: 9,
+      name: "check",
+      status: "completed",
+      conclusion: "cancelled",
+      started_at: "2026-11-30T08:01:12Z",
+      completed_at: "2026-11-30T08:51:14Z",
+      runner_name: "GitHub Actions 12",
+      html_url: "https://github.com/leon/site/actions/runs/9/job/58123456789",
+      steps: [
+        { number: 1, name: "Set up job", status: "completed", conclusion: "success", started_at: "2026-11-30T08:01:12Z", completed_at: "2026-11-30T08:01:15Z" },
+        { number: 6, name: "Tests", status: "completed", conclusion: "cancelled", started_at: "2026-11-30T08:04:02Z", completed_at: "2026-11-30T08:51:13Z" },
+      ],
+    };
+    const cutNotes = [
+      { path: ".github", start_line: 1, end_line: 1, annotation_level: "failure", title: "", message: "The job running on runner GitHub Actions 12 has exceeded the maximum execution time of 50 minutes." },
+      { path: ".github", start_line: 1, end_line: 1, annotation_level: "failure", title: "", message: "The operation was canceled." },
+    ];
+    // A job stopped because a newer push took its concurrency group: same conclusion, no time-limit line.
+    const replacedJob = { ...cutJob, id: 58_123_456_790, html_url: "https://github.com/leon/site/actions/runs/9/job/58123456790" };
+    const replacedNotes = [
+      { path: ".github", start_line: 1, end_line: 1, annotation_level: "failure", title: "", message: "Canceling since a higher priority waiting request for 'CI-refs/heads/bossman-ci/x' exists" },
+      { path: ".github", start_line: 1, end_line: 1, annotation_level: "failure", title: "", message: "The operation was canceled." },
+    ];
+    // A job cancelled while queued: no runner took it, so no annotation is read for it.
+    const queuedJob = { id: 58_123_456_791, name: "images (arm64)", status: "completed", conclusion: "cancelled", runner_name: null, html_url: "", steps: [] };
+
+    it("reads the time limit from GitHub's own annotation, naming the job, its page and its limit", async () => {
+      const { host, urls } = github([run(9, "completed", "cancelled")], { 9: [cutJob, queuedJob] }, { [cutJob.id]: cutNotes });
+      expect(await host.ciStatus(cfg("github"), "t", SHA)).toEqual({
+        state: "timed_out",
+        failed: [],
+        waiting: [],
+        billing: false,
+        timedOut: [{ id: cutJob.id, name: "check", url: cutJob.html_url, runId: 9, limitMinutes: 50 }],
+      });
+      expect(urls.filter((u) => u.includes("/annotations"))).toEqual([`https://host/api/repos/leon/site/check-runs/${cutJob.id}/annotations?per_page=50`]);
+    });
+
+    it("a run a newer push replaced is still read as cancelled", async () => {
+      const s = await github([run(9, "completed", "cancelled")], { 9: [replacedJob, queuedJob] }, { [replacedJob.id]: replacedNotes }).host.ciStatus(cfg("github"), "t", SHA);
+      expect(s).toEqual({ state: "cancelled", failed: [], waiting: [], billing: false, cancelled: [{ id: 9, name: "CI", url: "https://github.com/leon/site/actions/runs/9" }] });
+    });
+
+    it("annotations that can't be read leave it a cancel, as before", async () => {
+      // No annotations map: the token's Checks read is refused (403), and so is the read without a token.
+      const s = await github([run(9, "completed", "cancelled")], { 9: [cutJob] }).host.ciStatus(cfg("github"), "t", SHA);
+      expect(s.state).toBe("cancelled");
+    });
+
+    it("jobTimeLimit finds only GitHub's time-limit line", () => {
+      expect(jobTimeLimit(cutNotes)).toBe(50);
+      expect(jobTimeLimit(replacedNotes)).toBeNull();
+      expect(jobTimeLimit([{ message: "Error: Test timed out in 15000ms." }, null, "x"])).toBeNull();
+    });
   });
 
   it("a run that failed before any job is named by the run", async () => {
