@@ -57,16 +57,16 @@ describe("board Looks stuck line names who acts, from facts (BOS-2737)", () => {
     expect((await c.stuckLine())?.claim).toBe(`Sam started work on it at ${started.toISOString().slice(11, 16)} UTC.`);
   });
 
-  // BOS-3104: a check ticket (no merge of its own) whose build is merged and done reads as "Merged, watching" on the
-  // board, so an open flag on it shows no Looks stuck until its watch ends (14 days from the build's go-live here).
-  it("a check ticket in its build's watch shows no Looks stuck; once the watch has ended it does", async () => {
+  // DR-080 step B: a check ticket in the stored Watching state shows no Looks stuck (the state decides, no derived date
+  // rule); the same ticket in Blocked, with its flag open, does.
+  it("a check ticket in the Watching state shows no Looks stuck; in Blocked it does", async () => {
     ctx = await setup();
     const c = ctx;
     const [build] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: (await c.db.select({ p: tickets.projectId }).from(tickets).where(eq(tickets.id, c.t.id)))[0]!.p, title: "Build", systemState: "done", mergeCommit: "b".repeat(40), mergedAt: new Date(Date.now() - 86_400_000), liveAt: new Date(Date.now() - 86_400_000) }).returning();
-    await c.db.update(tickets).set({ systemState: "blocked", checksTicketId: build!.id, checksCriterion: 1 }).where(eq(tickets.id, c.t.id));
+    await c.db.update(tickets).set({ systemState: "watching", checksTicketId: build!.id, checksCriterion: 1 }).where(eq(tickets.id, c.t.id));
     await c.db.insert(watchdogFlags).values({ companyId: c.company.id, ticketId: c.t.id, rule: "stale_blocked", openedAt: new Date(Date.now() - 3_600_000), lastFlaggedAt: new Date(Date.now() - 60_000), flagCount: 1, detail: { idleMs: 19 * 3_600_000 } });
     expect(await c.stuckLine()).toBeNull();
-    await c.db.update(tickets).set({ liveAt: new Date(Date.now() - 15 * 86_400_000), mergedAt: new Date(Date.now() - 15 * 86_400_000) }).where(eq(tickets.id, build!.id));
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, c.t.id));
     expect((await c.stuckLine())?.rule).toBe("stale_blocked");
   });
 });

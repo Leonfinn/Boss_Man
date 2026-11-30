@@ -1,10 +1,8 @@
-import { isLiveCheckWait, watchEndsAt } from "@boss-man/shared";
+import { watchEndsAt } from "@boss-man/shared";
 
 /** The facts of a ticket the wait line reads (all already in the ticket page's data). */
 export type WaitLineTicket = {
   systemState: string;
-  mergeCommit?: string | null;
-  checksParentMerged?: boolean | null;
   goLiveWait?: string | null;
   goLiveNote?: { text: string } | null;
   watchingFor?: string | null;
@@ -29,7 +27,7 @@ export function watchingWords(t: { watchingFor?: string | null; watchUntil?: str
  * Null when the ticket waits for nothing a card would name (the page already says the rest).
  */
 export function waitLine(t: WaitLineTicket, reviewsOpen: boolean): WaitLine | null {
-  if (isLiveCheckWait({ systemState: t.systemState, mergeCommit: t.mergeCommit, checksParentMerged: t.checksParentMerged })) {
+  if (t.systemState === "watching") {
     // The go-live card note (BOS-1546) already says this in its own box.
     if (t.goLiveNote) return null;
     if (t.goLiveWait) return { kind: "go-live", text: "Merged. Waiting for go-live: the work is not running on your server yet.", ownerAction: "Nothing is stuck. The update card, if one is open, is the only step." };

@@ -7,53 +7,46 @@ import { ticketRef, type GoLiveWait } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, tickets } from "../db/schema.js";
 
-/**
- * BOS-1636: SQL twin of isLiveCheckWait (shared) for the Blocked half: in Blocked with a merge, or (BOS-1907) a split-out
- * check ticket whose parent is merged and not done. Counts of "blocked" tickets leave these out.
- */
-export const liveCheckWaitSql = sql`(${tickets.systemState} = 'blocked' and (${tickets.mergeCommit} is not null
-  or exists (select 1 from tickets p where p.id = ${tickets.checksTicketId} and p.merge_commit is not null and (p.system_state <> 'done' or p.outcome is distinct from 'cancelled'))))`;
-
-/** BOS-3106: SQL twin of isParkedByDate (shared): a recurring job in Blocked until its date. Not merged work, not counted as blocked. */
-export const parkedByDateSql = sql`(${tickets.systemState} = 'blocked' and not ${liveCheckWaitSql} and ${tickets.recurring} and ${tickets.blockedUntil} > now())`;
+/** BOS-3106: SQL twin of isParkedByDate (shared): a recurring job in Blocked until its date. Not counted as blocked. */
+export const parkedByDateSql = sql`(${tickets.systemState} = 'blocked' and ${tickets.recurring} and ${tickets.blockedUntil} > now())`;
 
 /** Blocked tickets of a company that really are blocked, those that are only merged work waiting for a live check, and recurring jobs parked until a date. */
 export async function blockedSplit(
   db: Db,
   companyId: string,
 ): Promise<{ blocked: number; liveCheck: number; /** BOS-3106: recurring jobs parked until a date. */ parked: number; /** BOS-2467: the longest-blocked real block (not a live-check wait); null when none. */ oldest: { at: Date; ticketId: string; ref: string | null } | null }> {
+  // DR-080 step B: merged work waiting on its live check is in the stored Watching state, so Blocked holds only real blocks.
   const [r] = await db
-    .select({ live: sql<number>`count(*) filter (where ${liveCheckWaitSql})::int`, parked: sql<number>`count(*) filter (where ${parkedByDateSql})::int`, all: sql<number>`count(*)::int` })
+    .select({ live: sql<number>`count(*) filter (where ${tickets.systemState} = 'watching')::int`, parked: sql<number>`count(*) filter (where ${parkedByDateSql})::int`, all: sql<number>`count(*) filter (where ${tickets.systemState} = 'blocked')::int` })
     .from(tickets)
-    .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "blocked")));
+    .where(and(eq(tickets.companyId, companyId), inArray(tickets.systemState, ["blocked", "watching"])));
   const live = r?.live ?? 0;
   const parked = r?.parked ?? 0;
   const [o] = await db
     .select({ id: tickets.id, at: tickets.stateChangedAt, number: tickets.number, prefix: companies.ticketPrefix })
     .from(tickets)
     .innerJoin(companies, eq(companies.id, tickets.companyId))
-    .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "blocked"), sql`not ${liveCheckWaitSql}`, sql`not ${parkedByDateSql}`))
+    .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "blocked"), sql`not ${parkedByDateSql}`))
     .orderBy(asc(tickets.stateChangedAt), asc(tickets.id))
     .limit(1);
-  return { blocked: (r?.all ?? 0) - live - parked, liveCheck: live, parked, oldest: o ? { at: o.at, ticketId: o.id, ref: ticketRef(o.prefix, o.number) ?? null } : null };
+  return { blocked: (r?.all ?? 0) - parked, liveCheck: live, parked, oldest: o ? { at: o.at, ticketId: o.id, ref: ticketRef(o.prefix, o.number) ?? null } : null };
 }
 
 /**
  * BOS-2934: the "Merged, watching" lane of a company as two counts, the SQL twin of watchGroup (shared): goLive (merged,
  * and it or, for a check ticket, its build still waits for the update) and watching (live, after-merge check running).
- * A check ticket whose build is itself still in the lane counts once, as the build. Blocked and In progress, as the lane.
+ * A check ticket whose build is itself still in the lane counts once, as the build. DR-080 step B: the lane is the stored
+ * Watching state, nothing derived.
  */
 export async function watchCounts(db: Db, companyId: string): Promise<{ goLive: number; watching: number }> {
   const p = alias(tickets, "p");
-  // DR-080: the stored "watching" state is in the lane by itself; Blocked/In progress with a merge during the rollout.
-  const inLane = sql`(${tickets.systemState} = 'watching' or ${tickets.mergeCommit} is not null or (${p.mergeCommit} is not null and not (${p.systemState} = 'done' and ${p.outcome} is not distinct from 'cancelled')))`;
-  const parentInLane = sql`(${p.id} is not null and (${p.systemState} = 'watching' or (${p.systemState} in ('blocked', 'in_progress') and ${p.mergeCommit} is not null)))`;
+  const parentInLane = sql`(${p.id} is not null and ${p.systemState} = 'watching')`;
   const waiting = sql`(case when ${tickets.mergeCommit} is not null then ${tickets.goLiveWait} is not null else ${p.goLiveWait} is not null end)`;
   const [r] = await db
     .select({ goLive: sql<number>`count(*) filter (where ${waiting})::int`, watching: sql<number>`count(*) filter (where not ${waiting})::int` })
     .from(tickets)
     .leftJoin(p, eq(p.id, tickets.checksTicketId))
-    .where(and(eq(tickets.companyId, companyId), inArray(tickets.systemState, ["blocked", "in_progress", "watching"]), inLane, sql`not ${parentInLane}`));
+    .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "watching"), sql`not ${parentInLane}`));
   return { goLive: r?.goLive ?? 0, watching: r?.watching ?? 0 };
 }
 

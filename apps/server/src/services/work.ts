@@ -15,7 +15,7 @@ export function boardCardFields(t: typeof tickets.$inferSelect) {
   // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
   return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}) };
 }
-import { addsUsabilityCriterion, inWatch, isLiveCheckWait, watchEndsAt, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, watchEndsAt, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -586,25 +586,19 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         workingHoursNote: t.systemState === "backlog" || t.systemState === "ready" || t.systemState === "in_progress" ? (hoursNotes.get(t.id) ?? null) : null,
         // BOS-1546: a merged ticket that only waits to go live says so, so it doesn't look stuck in Blocked.
         goLiveNote: t.systemState !== "done" ? goLiveNote(t.goLiveWait as GoLiveWait | null, updateCards) : null,
-        // BOS-1907: a split-out check ticket joins the "Merged, watching" lane through its parent's merge; the card shows the watch.
-        checksParentMerged: (() => {
-          const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
-          // BOS-2417: a parent closed at go-live leaves its check here; a cancelled parent takes it out.
-          return !!parent?.mergeCommit && !(parent.systemState === "done" && parent.outcome === "cancelled");
-        })(),
         // BOS-2934: the lane's two counts. Waiting for go-live: merged, and it or (for a check ticket) its build still
         // waits for the update. A check whose build is itself still in the lane counts with the build, not again.
         // Sent only when true: false on every card would push the 10 s refresh past its size budget (board-card-fields test).
         ...(t.mergeCommit ? t.goLiveWait : t.checksTicketId && byId.get(t.checksTicketId)?.mergeCommit && byId.get(t.checksTicketId)?.goLiveWait) ? { goLiveWaiting: true as const } : {},
         ...(() => {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
-          return parent && isLiveCheckWait(parent) ? { countedWithParent: true as const } : {};
+          return parent?.systemState === "watching" ? { countedWithParent: true as const } : {};
         })(),
         watchEndsAt: t.mergeCommit ? (watchEndsAt(t)?.toISOString() ?? null) : null,
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),
-          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: t.systemState === "watching" || inWatch(t, t.checksTicketId ? byId.get(t.checksTicketId) : null, now()), smRun: smRunAfter(stuckFlags.get(t.id)), assignee: t.assigneeAgentId ? (stuckAssignees.get(t.assigneeAgentId) ?? null) : null },
+          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: t.systemState === "watching", smRun: smRunAfter(stuckFlags.get(t.id)), assignee: t.assigneeAgentId ? (stuckAssignees.get(t.assigneeAgentId) ?? null) : null },
           now(),
         ),
         };
