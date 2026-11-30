@@ -85,27 +85,35 @@ export function TicketStateHistory({ ticketId }: { ticketId: string }) {
         </p>
       )}
       <div style={{ overflowX: "auto" }}>
-        <table className="table" style={{ width: "100%" }}>
-          <thead>
-            <tr>
-              <th>When</th>
-              <th>Change</th>
-              <th>Stayed</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r, i) => (
-              <tr key={i} data-testid="state-history-row">
-                <td>{when(r.at)}</td>
-                <td>
-                  {stateLabel(r.from)} → {stateLabel(r.to)}
-                </td>
-                <td>{r.last ? `${spanText(r.ms)} so far` : spanText(r.ms)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <StateHistoryTable rows={rows} />
       </div>
     </details>
+  );
+}
+
+/** The fold's table; exported for the phone-width render test (ticket-tables-render.test.tsx). */
+export function StateHistoryTable({ rows }: { rows: ReturnType<typeof stays> }) {
+  // stack-table: on a phone each row stacks as label/value lines (BOS-3137).
+  return (
+    <table className="table stack-table" style={{ width: "100%" }}>
+      <thead>
+        <tr>
+          <th>When</th>
+          <th>Change</th>
+          <th>Stayed</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r, i) => (
+          <tr key={i} data-testid="state-history-row">
+            <td data-label="When">{when(r.at)}</td>
+            <td data-label="Change">
+              {stateLabel(r.from)} → {stateLabel(r.to)}
+            </td>
+            <td data-label="Stayed">{r.last ? `${spanText(r.ms)} so far` : spanText(r.ms)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
