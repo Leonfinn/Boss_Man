@@ -332,6 +332,26 @@ describe("GitHub CI before review (BOS-1664)", () => {
     await vi.waitFor(() => expect(s.unpublish).toHaveBeenCalled(), { timeout: 5000 });
   });
 
+  it("BOS-3118: the run's end starts a merge held for it, only after its result is kept and its branch removed", async () => {
+    const s = await setup({ files: [wf], ci: "passed" });
+    const seen: Array<{ result: boolean; unpublished: boolean }> = [];
+    const svc2 = ciPreflightService(s.db, {
+      hosts: { ciStatus: async () => ({ state: "passed", waiting: [], failed: [] }), failures: async () => [] } as never,
+      timing: FAST,
+      wake: (_a, w) => void s.wakes.push(w),
+      context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }),
+      releaseHolds: async (id) => {
+        expect(id).toBe(s.ticket);
+        const rows = await s.db.select().from(checkResults).where(eq(checkResults.ticketId, s.ticket));
+        seen.push({ result: rows.some((r) => r.kind === "ci_preflight"), unpublished: s.unpublish.mock.calls.length > 0 });
+      },
+    });
+    const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
+    await svc2.start(t!, s.agent, s.d);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 5000 });
+    expect(seen[0]).toEqual({ result: true, unpublished: true });
+  });
+
   it("a branch that changes neither workflows nor image files is never held or run", async () => {
     const s = await setup({ files: [{ path: "apps/server/src/x.ts", added: 1, removed: 0 }] });
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });

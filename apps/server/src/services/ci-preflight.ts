@@ -7,7 +7,7 @@ import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { checkJobs, checkResults, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiTarget, type CiTiming } from "./ci-publish.js";
+import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, timedOutJobs, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiTarget, type CiTiming } from "./ci-publish.js";
 import { SAFE_TEST_PATH, repoRelative } from "./ci-flake.js";
 import type { CiRun, gitHostService } from "./git-hosts.js";
 
@@ -45,6 +45,11 @@ export type PreflightDeps = {
   log?: (line: string) => void;
   /** BOS-2880: settles a ticket held as "Being checked" once a run has ended (check-hold's settle); without it the agent is woken as before. */
   settleHold?: (ticketId: string) => PromiseLike<"released" | "bounced" | "waiting" | "none"> | "released" | "bounced" | "waiting" | "none";
+  /**
+   * BOS-3118: starts the merge of a ticket approved while this run went (review-holds pendingPreflight held it, since the
+   * merge's own push to the same bossman-ci branch would cancel this run). Without it the release sweep does it a little later.
+   */
+  releaseHolds?: (ticketId: string) => PromiseLike<unknown> | unknown;
 };
 
 /** BOS-2880: where GitHub's CI before review stands for a commit, as the "Being checked" hold reads it. */
@@ -97,6 +102,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         return { passed: false, text: `GitHub replaced this CI run with a newer one on the same branch (${short(o.newerSha)}), so no test failed. Ask again with request_check.` };
       case "cancelled":
         return { passed: false, text: `GitHub cancelled the CI run${o.runs.length ? ` (${o.runs.join(", ")})` : ""}${o.rerunTried ? " again after one re-run" : ""}, so no test failed. Ask again with request_check; if it keeps happening, tell the CEO.` };
+      case "timed_out":
+        return { passed: false, text: `GitHub CI ran out of time: ${timedOutJobs(o.jobs)} was reached on GitHub's machine${o.rerunTried ? ", on the first run and again on its one re-run" : ", and Boss Man's token couldn't re-run it"}. No test failed. Ask again with request_check; if it keeps happening, tell the CEO (the job's timeout-minutes in the GitHub workflow file may be too short).` };
       case "failed": {
         const found = await deps.hosts.failures(ctx.target.cfg, ctx.target.token, o.status.failed).catch(() => []);
         const listed = found.length ? found : o.status.failed.map((run) => ({ run, lines: [] as string[] }));
@@ -193,6 +200,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       .finally(async () => {
         await ctx.unpublish().catch(() => undefined);
         if (running.get(t.id)?.done === done) running.delete(t.id);
+        // BOS-3118: only now, with the result recorded and the branch removed, may a merge held for this run push its own.
+        await Promise.resolve(deps.releaseHolds?.(t.id)).catch(() => undefined);
       });
     running.set(t.id, { head, done });
     return true;
