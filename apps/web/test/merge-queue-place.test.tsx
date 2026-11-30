@@ -70,7 +70,7 @@ describe("Merges tab says where each running merge check runs (BOS-1942)", () =>
     // A merge with no check job on record names no place rather than guessing one.
     expect(container.querySelectorAll("[data-check-ran-on]").length).toBe(3);
     // The slot figures say what they count.
-    expect(container.textContent).toContain("3 merge checks running · 5 check slots in all, shared with quick checks");
+    expect(container.textContent).toContain("3 merge checks running · 1 waiting for GitHub CI · 5 check slots in all, shared with quick checks");
   });
 
   it("says what the slot total is made of when a worker holds slots", async () => {
