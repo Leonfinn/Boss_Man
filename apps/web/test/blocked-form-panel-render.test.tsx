@@ -131,7 +131,10 @@ const profiles = (() => {
 // reported: the panel is a fixed 290px column at any desktop width, so the field's own width ran past it.
 const safari1550 = { name: "safari-1550", width: 1550, height: 1611, deviceScaleFactor: 2, hasTouch: false };
 
-const devices = [safari1550, ...profiles, { name: "phone-390", width: 390, height: 844, deviceScaleFactor: 2, hasTouch: true }];
+// The reported screens, for the "before" shots the ticket asks for: the owner's 1550px Safari window and a 390px phone.
+const phone390 = { name: "phone-390", width: 390, height: 844, deviceScaleFactor: 2, hasTouch: true };
+
+const devices = [safari1550, ...profiles, phone390];
 
 // The old rule, exactly as it shipped: nothing made the date field or its box fit the column, so the field
 // kept its own 229px and ran past the panel. Applied over the real page, it must bring the fault back.
@@ -140,15 +143,30 @@ const OLD_RULE = `/* BOS-3165's fix, undone: the box may grow and the field keep
 .ticket-props dd > div > input { box-sizing: content-box; width: auto; max-width: none; }`;
 
 describe.skipIf(!browser)("the Blocked form stays inside the Work panel (BOS-3165)", () => {
-  it("reproduces the reported sideways overflow with the old rule (so the test would have caught it)", async () => {
-    const page = await browser!.newPage({ viewport: { width: safari1550.width, height: safari1550.height }, deviceScaleFactor: safari1550.deviceScaleFactor });
+  // The fault was on a desktop: the panel is a fixed 290px column and the field's own width ran past it. At
+  // 1550px the old rule must bring that overflow back, or the test would not catch the bug it fixes.
+  it(`${safari1550.name}: reproduces the sideways overflow with the old rule (so the test would have caught it)`, async () => {
+    const page = await browser!.newPage({ viewport: { width: safari1550.width, height: safari1550.height }, deviceScaleFactor: safari1550.deviceScaleFactor, hasTouch: safari1550.hasTouch });
     try {
       await page.setContent(HTML, { waitUntil: "load" });
       await page.addStyleTag({ content: OLD_RULE });
       const m = await page.evaluate(read, undefined);
       expect(m.pageOverflow, "the date field runs past the panel at 1550px").toBeGreaterThan(0);
-      expect(m.dateRight).toBeGreaterThan(m.innerRight);
+      expect(m.dateRight, "the date field's right edge").toBeGreaterThan(m.innerRight);
       if (scratch) await page.screenshot({ path: `${scratch}/blocked-form-before-${safari1550.name}.png`, fullPage: true });
+    } finally {
+      await page.close();
+    }
+  });
+
+  // The ticket wants a "before" picture at phone width too. On a phone the page does not scroll sideways (the
+  // layout stacks into one column), so this only records the old rule for comparison; the check is that it fits.
+  it(`${phone390.name}: records the old rule at phone width (shown next to the after shot)`, async () => {
+    const page = await browser!.newPage({ viewport: { width: phone390.width, height: phone390.height }, deviceScaleFactor: phone390.deviceScaleFactor, hasTouch: phone390.hasTouch });
+    try {
+      await page.setContent(HTML, { waitUntil: "load" });
+      await page.addStyleTag({ content: OLD_RULE });
+      if (scratch) await page.screenshot({ path: `${scratch}/blocked-form-before-${phone390.name}.png`, fullPage: true });
     } finally {
       await page.close();
     }
