@@ -195,6 +195,12 @@ describe("updateStatus: one row per state, first match wins", () => {
     // A wrap-up tied to the update it was asked for keeps its words and gets no second button.
     const tiedToServer = { on: true, kind: "wrapup", deadline: iso(5), runs: 0, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [], wrapSince: iso(-5), wrapForUpdate: "server", wrapTie: { since: iso(-5), server: { approvedAt: iso(-6), stage: "approved" } } } as unknown as MaintenanceView;
     expect(updateStatus(offered(), tiedToServer, null, NOW).primary).toBeNull();
+    // BOS-2786: Boss Man's own wrap-up says there is nothing to press, even when a newer server update is ready.
+    const auto = { on: true, kind: "wrapup", deadline: iso(5), runs: 1, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [run()], wrapSince: iso(-5), wrapForUpdate: "runner", wrapTie: { since: iso(-5), by: "boss-man", tellAt: iso(-1), server: { approvedAt: iso(-6), stage: "live-trial" }, runner: { queuedAt: iso(-5), stage: "queued" } } } as unknown as MaintenanceView;
+    const a = updateStatus(offered({ runnerQueue: { pressedAt: iso(-5), startsAt: iso(5), why: "the server update's 15-minute trial" } } as never), auto, null, NOW);
+    expect(a.primary).toBeNull();
+    expect(a.normal).toEqual([]);
+    expect(a.more).not.toContain("still lifts by itself");
     // BOS-3079: a hold that says to wait keeps Review and deploy off the main spot, as on the ready box.
     const held = offered({ failureHolds: [{ subject: "server_deploy", words: "Wait for now.", notNow: true }] } as never);
     const h = updateStatus(held, plain, null, NOW);

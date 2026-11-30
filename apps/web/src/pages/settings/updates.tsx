@@ -384,18 +384,23 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
   if (wrap && maint && maint.on && maint.kind === "wrapup") {
     const n = wrap.runsList.length;
     // BOS-3135: an owner who wrapped up in order to update keeps the way to update. A server update already ready is
-    // offered here; a wrap-up tied to one (or to a runner update) keeps the box as it was.
+    // offered here; a wrap-up tied to one (or to a runner update) keeps the box as it was. Boss Man's own wrap-up
+    // (BOS-2786) says there is nothing to press, so it keeps its box too.
     const tied = !!wrap.wrapTie?.server || !!wrap.wrapTie?.runner || (wrap.wrapForUpdate ?? "none") !== "none";
+    // BOS-2786 (BOS-3135 check): Boss Man's own wrap-up says there is nothing to press, even with a newer server
+    // update ready, so it keeps its box and gets no deploy button.
+    const auto = wrap.wrapTie?.by === "boss-man";
     const readyHold = holdFor(view, "server_deploy");
     const waitOnHold = !!readyHold && holdWaits(readyHold);
     const offerHint = rateLimited && view.deployWait ? `You can deploy again from ${atTime(view.deployWait.until)}.` : undefined;
-    const offer = offered && !tied ? { primary: waitOnHold ? null : { id: "review-deploy" as const, label: "Review and deploy", blue: true, disabled: rateLimited, hint: offerHint }, normal: waitOnHold ? [{ id: "review-deploy-normal" as const, label: "Review and deploy anyway" }, ...queueNormal] : queueNormal } : { primary: null, normal: queueNormal };
+    const offer = offered && !tied && !auto ? { primary: waitOnHold ? null : { id: "review-deploy" as const, label: "Review and deploy", blue: true, disabled: rateLimited, hint: offerHint }, normal: waitOnHold ? [{ id: "review-deploy-normal" as const, label: "Review and deploy anyway" }, ...queueNormal] : queueNormal } : { primary: null, normal: queueNormal };
     // Says the wrap-up's own lift still stands, so it never reads as holding the ready update back.
-    const offerLine = offered && !tied ? " The update is ready: it can go in whenever you like, and this wrap-up still lifts by itself if you don't." : "";
+    const offerLine = offered && !tied && !auto ? " The update is ready: it can go in whenever you like, and this wrap-up still lifts by itself if you don't." : "";
     // BOS-2672: the box's words are the banner's, from the one tie record.
     if (wrap.wrapTie) {
       const words = wrapUpWords(wrap.wrapTie, n, atTime, maint.checks ?? 0, now);
-      return { tone: "amber", tag: "Wrapping up", say: words.say, more: words.more + offerLine, next: null, ...offer };
+      const normal = offered && !tied && !auto ? offer.normal : [];
+      return { tone: "amber", tag: "Wrapping up", say: words.say, more: words.more + offerLine, next: null, ...offer, normal };
     }
     const { forUpdate, at } = wrapUpFor(wrap);
     const forServer = forUpdate !== "none";
