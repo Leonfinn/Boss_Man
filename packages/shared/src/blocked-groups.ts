@@ -38,7 +38,7 @@ const EVENT_WORDS: Record<string, string> = {
 };
 export type BlockGroupKey = { kind: BlockGroupKind; key: string; /** What the group's tickets wait on: "BOS-2890 (in review)", "1 Dec", "nothing named". */ what: string };
 
-const STATE_WORDS: Record<string, string> = { backlog: "not started", ready: "ready", in_progress: "in progress", review: "in review", blocked: "blocked", done: "done" };
+const STATE_WORDS: Record<string, string> = { backlog: "not started", ready: "ready", in_progress: "in progress", review: "in review", blocked: "blocked", watching: "merged, watching", done: "done" };
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /** "1 Dec" in UTC, so every viewer reads the same day. */

@@ -207,7 +207,8 @@ describe("plan", () => {
     expect(node(d!.id)).toMatchObject({ kind: "decision", ref: null, open: true, title: "Which payment provider?" });
 
     const links = (await c.req("GET", `/api/tickets/${api.id}/links`)).json();
-    expect(links.waitsOn).toEqual([expect.objectContaining({ kind: "ticket", id: design.id, open: true, dependencyId: dep1.id })]);
+    // number: the ticket page's top line names the blocker by reference (BOS-3163).
+    expect(links.waitsOn).toEqual([expect.objectContaining({ kind: "ticket", id: design.id, number: Number(node(design.id).ref.split("-")[1]), open: true, dependencyId: dep1.id })]);
     expect(links.blocks).toEqual([expect.objectContaining({ id: ui.id, title: "Build the UI" })]);
 
     // A decision blocker goes by answering the decision.
