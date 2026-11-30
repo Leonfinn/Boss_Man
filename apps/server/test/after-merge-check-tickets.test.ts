@@ -110,7 +110,7 @@ async function setup() {
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   const [parent] = await db
     .insert(tickets)
-    .values({ companyId: co.company.id, projectId: project.id, title: "Runner update banner", systemState: "blocked", assigneeAgentId: dev.id, mergeCommit: "a".repeat(40), acceptanceCriteria: [BEFORE, LIVE], stateNote: "1 pass. Waiting for a merge check to run on the live server" })
+    .values({ companyId: co.company.id, projectId: project.id, title: "Runner update banner", systemState: "watching", assigneeAgentId: dev.id, mergeCommit: "a".repeat(40), acceptanceCriteria: [BEFORE, LIVE], stateNote: "1 pass. Waiting for a merge check to run on the live server" })
     .returning();
   const agent = async (agentId: string) => {
     const token = await issueRunToken(db, { companyId: co.company.id, agentId, runId: randomUUID() });
@@ -246,7 +246,7 @@ describe("check tickets: split out, then report back", () => {
     expect((await c.row(made.id!)).systemState).toBe("done");
     const parent = await c.row(c.parent.id);
     expect(parent.stateNote).toBe(c.parent.stateNote);
-    expect(parent.systemState).toBe("blocked");
+    expect(parent.systemState).toBe("watching");
     expect(await c.reportWakes()).toEqual([]);
     const acts = await c.db.select().from(activity).where(and(eq(activity.ticketId, c.parent.id), eq(activity.kind, "after_merge_check")));
     expect(acts).toEqual([]);
@@ -280,7 +280,7 @@ describe("check tickets: split out, then report back", () => {
     expect(early.text).toContain(`Not reported: "${LIVE.text}"`);
     expect(early.text).toContain("checksCriterion");
     const made = await c.create(c.dev.id, { checksCriterion: { ticket: c.parent.id, criterion: 2 } });
-    await c.db.update(tickets).set({ assigneeAgentId: c.other.id, systemState: "blocked" }).where(eq(tickets.id, made.id!));
+    await c.db.update(tickets).set({ assigneeAgentId: c.other.id, systemState: "watching" }).where(eq(tickets.id, made.id!));
     const closed = await c.setState(c.dev.id, { ticketId: c.parent.id, state: "done", summary: "1 pass; live since this morning" });
     expect(closed.isError, closed.text).toBe(false);
     const check = await c.row(made.id!);
@@ -294,7 +294,7 @@ describe("check tickets: split out, then report back", () => {
     expect(await featureRow()).toMatchObject({ tasksDone: 1, tasksTotal: 1, tail: [] });
     expect([check.watchTrigger, check.watchingFor]).toEqual(["gate_ci_failed", "a week of merge checks with no banner shown early"]);
     // No follow-up for an unreported (not failed) criterion, and the check stays open with its tie.
-    expect(check.systemState).toBe("blocked");
+    expect(check.systemState).toBe("watching");
     expect(check.checksTicketId).toBe(c.parent.id);
     // The trigger now wakes the check's assignee on the check, and not the finished parent's.
     const woken: Array<{ agentId: string; ticketId: string }> = [];
@@ -335,14 +335,14 @@ describe("check tickets: split out, then report back", () => {
   it("BOS-2417: an existing parent waiting on its check, with a watch, is left as it is until its assignee closes it", async () => {
     const c = await setup();
     const made = await c.create(c.dev.id, { checksCriterion: { ticket: c.parent.id, criterion: 2 } });
-    await c.db.update(tickets).set({ assigneeAgentId: c.other.id, systemState: "blocked" }).where(eq(tickets.id, made.id!));
+    await c.db.update(tickets).set({ assigneeAgentId: c.other.id, systemState: "watching" }).where(eq(tickets.id, made.id!));
     await c.db.update(tickets).set({ watchingFor: "a week of merge checks", watchTrigger: "gate_ci_failed" }).where(eq(tickets.id, c.parent.id));
     // Nothing closes it or moves its watch by itself: the trigger still wakes the parent's assignee on the parent.
     const woken: Array<{ agentId: string; ticketId: string }> = [];
     await wakeWatchers(c.db, async (agentId, input) => (woken.push({ agentId, ticketId: input.ticketId }), { status: "queued" }), "gate_ci_failed", "test run");
     expect(woken.filter((w) => w.ticketId === made.id || w.ticketId === c.parent.id)).toEqual([{ agentId: c.dev.id, ticketId: c.parent.id }]);
     const parent = await c.row(c.parent.id);
-    expect([parent.systemState, parent.watchTrigger]).toEqual(["blocked", "gate_ci_failed"]);
+    expect([parent.systemState, parent.watchTrigger]).toEqual(["watching", "gate_ci_failed"]);
     expect((await c.row(made.id!)).watchTrigger).toBeNull();
     // Both are in "Merged, watching", as before.
     expect((await blockedSplit(c.db, c.co.company.id)).liveCheck).toBe(2);
@@ -362,7 +362,7 @@ describe("check tickets: split out, then report back", () => {
     const unmerged = await c.setState(c.dev.id, { ticketId: c.parent.id, state: "done", summary: "1 pass" });
     expect(unmerged.isError).toBe(true);
     expect(unmerged.text).toContain(`Not reported: "${LIVE.text}"`);
-    expect((await c.row(c.parent.id)).systemState).toBe("blocked");
+    expect((await c.row(c.parent.id)).systemState).toBe("watching");
   });
 
   it("BOS-1867: a linked check can still be cancelled with no verdict, and an unlinked ticket isn't held to the numbered form", async () => {
