@@ -247,6 +247,9 @@ export const PREFLIGHT_HOLD_MAX_MS = CI_TIMING.ceilingMs + 30 * 60_000;
  * push to the one bossman-ci/<ticket> branch, and ci.yml cancels the older run on a branch when a newer one starts: a merge
  * started now would cancel this run (read as a failure, which sent the ticket back and dropped its approval on BOS-3113),
  * and this run's clean-up would then delete the merge's branch. An approval that comes now waits for the run to end.
+ * BOS-3118 option (c), DR-081: holding the merge (as for the quick check, BOS-2303) keeps one writer on the branch with
+ * server code only. Not (a) "superseded by our own push isn't a failure": the clean-up would still delete the merge's
+ * branch. Not (b) separate branch names: that is the runner's ciBranchFor, so an un-rebuilt runner keeps the clash.
  */
 export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string } | null> {
   const [started] = await db.select({ id: checkResults.id, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_STARTED_KIND))).orderBy(desc(checkResults.at)).limit(1);

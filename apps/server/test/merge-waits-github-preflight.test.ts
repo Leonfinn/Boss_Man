@@ -15,7 +15,8 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { checkJobs, checkResults, reviewHolds, reviewRequests, settings, tickets } from "../src/db/schema.js";
-import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "../src/services/ci-preflight.js";
+import { checkHoldService } from "../src/services/check-hold.js";
+import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND, ciPreflightService } from "../src/services/ci-preflight.js";
 import { GITHUB_WAIT_LABEL, PREFLIGHT_HOLD_MAX_MS, mergeHolds, pendingPreflight } from "../src/services/review-holds.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
@@ -116,6 +117,27 @@ describe("an approval that arrives while the ticket's GitHub CI before review ru
     await c.db.update(checkJobs).set({ state: "passed", startedAt: new Date(), endedAt: new Date(), exitCode: 0 }).where(eq(checkJobs.id, gate!.id));
     expect(await c.waitFor(async () => (await c.landing())?.state === "finished")).toBe(true);
     expect(c.state.finishes).toBe(1);
+  });
+
+  it("a pre-review run that fails on its own still sends a Being-checked ticket back, and no merge copy is built", async () => {
+    const c = await setup();
+    // Handed in: "Being checked" (BOS-1906) with GitHub's run before review going on the head.
+    await c.db.update(tickets).set({ checkHoldAt: new Date() }).where(eq(tickets.id, c.ticket.id));
+    await c.preflightRow(PREFLIGHT_STARTED_KIND, new Date());
+    expect((await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved" })).json()).toMatchObject({ outcome: "held" });
+    expect(c.state.prepares).toBe(0);
+    // The run ends red in a real test (not replaced by a merge push, since none was made). The hold settles as the app wires it.
+    await c.db.insert(checkResults).values({ companyId: c.company.id, ticketId: c.ticket.id, sha: HEAD, kind: PREFLIGHT_KIND, passed: false, detail: "GitHub's CI jobs failed on your branch merged with main: check-worker-image", at: new Date() });
+    const wakes: string[] = [];
+    const pf = ciPreflightService(c.db, { hosts: {} as never, context: async () => null });
+    const hold = checkHoldService(c.db, { openReviews: async () => undefined, wake: async (_a, w) => void wakes.push(w.note), ci: (id, head) => pf.holdState(id, head) });
+    expect(await hold.settle(c.ticket.id)).toBe("bounced");
+    expect((await c.ticketRow()).systemState).toBe("in_progress");
+    expect(wakes.join("\n")).toMatch(/check-worker-image/);
+    // The run's end asks for the held merge; the ticket left review, so nothing starts.
+    expect(await c.built.review.releaseHolds(c.ticket.id)).toEqual([]);
+    expect(c.state.prepares).toBe(0);
+    expect(await c.jobs("merge")).toEqual([]);
   });
 
   it("a result older than the newest start belongs to an earlier run: the new run still holds", async () => {
