@@ -148,6 +148,12 @@ function webSources(dir: string = WEB, base: string = WEB): Array<{ file: string
 
 const describeHit = (h: Hit) => `${h.file}:${h.line}: "${h.text}"`;
 
+// BOS-3122: the two whole-repo scans read every file under apps/web/src, apps/server/src and packages/shared/src (about
+// 1.5 s on our machine). GitHub's runners are 2.5 to 5 times slower and share a CPU, so they outran vitest's 5 s default
+// and failed there alone. The deadline below is GitHub's own: it still catches a scan that has become pathologically
+// slow (say a file read per line, or a directory walked twice), while a normal scan takes a fifth of it.
+const SCAN_TEST_MS = 60_000;
+
 describe("no owner-led 'waiting on you' figure is built inline in apps/web/src (R43, BOS-2583)", () => {
   it("fails on an inline '3 tasks are waiting on you' template and names its file and line", () => {
     const fixture = "apps/web/src/components/Board.tsx";
@@ -177,13 +183,13 @@ describe("no owner-led 'waiting on you' figure is built inline in apps/web/src (
       bad.map(describeHit),
       "add the figure to packages/shared/src/owner-figures.ts (a label's `word`/`label`) and show it with figureText; or, if it is plain prose and not a count, add it to ALLOWED in this test with why",
     ).toEqual([]);
-  });
+  }, SCAN_TEST_MS);
 
   it("every ALLOWED entry still matches a real run, so the list can't rot", () => {
     const hits = webSources().flatMap((f) => scanSource(f.file, f.source));
     const stale = ALLOWED.filter((a) => !hits.some((h) => h.file === a.file && h.region.includes(a.text))).map((a) => a.file);
     expect(stale, "remove the ALLOWED entry, or fix its file/text: it no longer matches any line").toEqual([]);
-  });
+  }, SCAN_TEST_MS);
 });
 
 // BOS-2737 (R60): the same lint for "someone is on it" claims. Cock-ups round 7 (BOS-2736, L1) found five screens
@@ -234,11 +240,11 @@ describe("no fixed 'someone is on it' claim outside actionClaim (R60, BOS-2737)"
   it("every current use in the app's source is actionClaim's or listed above with a reason", () => {
     const bad = unaccountedHits(claimSources(), CLAIM_PHRASES, CLAIM_ALLOWED);
     expect(bad.map(describeHit), "word the line with actionClaim (packages/shared/src/action-claim.ts) from the run, ticket or alert it is about; or, if it claims nobody is acting, add it to CLAIM_ALLOWED with why").toEqual([]);
-  });
+  }, SCAN_TEST_MS);
 
   it("every CLAIM_ALLOWED entry still matches a real line, so the list can't rot", () => {
     const hits = claimSources().flatMap((f) => scanSource(f.file, f.source, CLAIM_PHRASES));
     const stale = CLAIM_ALLOWED.filter((a) => !hits.some((h) => h.file === a.file && h.region.includes(a.text))).map((a) => a.file);
     expect(stale, "remove the CLAIM_ALLOWED entry, or fix its file/text: it no longer matches any line").toEqual([]);
-  });
+  }, SCAN_TEST_MS);
 });
