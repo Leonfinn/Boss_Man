@@ -1,19 +1,40 @@
 // Custom board columns over fixed system states (R17). Owners rename and split columns
-// freely; agents only ever see the six states, so renaming a column never confuses them.
+// freely; agents only ever see the fixed states, so renaming a column never confuses them.
 
-export const SYSTEM_STATES = ["backlog", "ready", "in_progress", "blocked", "review", "done"] as const;
+// DR-080 (BOS-3108): "watching" is merged work (or a check ticket whose build merged) waiting on its after-merge
+// checks. Only Boss Man puts a ticket there; it leaves by itself when the checks are reported or the watch ends.
+export const SYSTEM_STATES = ["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"] as const;
 export type SystemState = (typeof SYSTEM_STATES)[number];
 
 export type ColumnSpec = { name: string; systemState: SystemState; wipLimit?: number | null };
+
+export const WATCHING_COLUMN: ColumnSpec = { name: "Watching", systemState: "watching" };
 
 export const DEFAULT_COLUMNS: ColumnSpec[] = [
   { name: "Backlog", systemState: "backlog" },
   { name: "Ready", systemState: "ready" },
   { name: "In progress", systemState: "in_progress" },
   { name: "Blocked", systemState: "blocked" },
+  WATCHING_COLUMN,
   { name: "Review", systemState: "review" },
   { name: "Done", systemState: "done" },
 ];
+
+/**
+ * A board saved before DR-080 has no Watching column: add one right after its (last) Blocked column, under a name no
+ * other column uses. Unchanged when it already has one. Used by company import, so an old export still loads.
+ */
+export function withWatchingColumn<C extends ColumnSpec>(columns: C[]): (C | ColumnSpec)[] {
+  if (columns.some((c) => c.systemState === "watching")) return columns;
+  const names = new Set(columns.map((c) => c.name.trim().toLowerCase()));
+  let name = WATCHING_COLUMN.name;
+  for (let i = 2; names.has(name.toLowerCase()); i++) name = `${WATCHING_COLUMN.name} ${i}`;
+  let at = -1;
+  columns.forEach((c, i) => (c.systemState === "blocked" ? (at = i) : null));
+  const out: (C | ColumnSpec)[] = [...columns];
+  out.splice(at + 1, 0, { name, systemState: "watching" });
+  return out;
+}
 
 /** Every state needs at least one column, or tickets in it would vanish from the board. */
 export function columnProblems(columns: ColumnSpec[]): string[] {
@@ -26,6 +47,8 @@ export function columnProblems(columns: ColumnSpec[]): string[] {
     if (names.has(key)) problems.push(`Two columns are called "${c.name}".`);
     names.add(key);
     if (c.wipLimit != null && (!Number.isInteger(c.wipLimit) || c.wipLimit < 1)) problems.push(`"${c.name}" needs a card limit of 1 or more, or none.`);
+    // DR-080: Boss Man moves tickets into Watching by itself, so a card limit there could only be broken, never kept.
+    else if (c.wipLimit != null && c.systemState === "watching") problems.push(`"${c.name}" shows Watching, which Boss Man fills by itself, so it can't have a card limit.`);
   }
   for (const s of SYSTEM_STATES) {
     if (!columns.some((c) => c.systemState === s)) problems.push(`No column shows the "${s}" state.`);

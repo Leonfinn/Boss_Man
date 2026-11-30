@@ -283,7 +283,9 @@ export const runnerEventAttempts = pgTable(
 
 // ---------- Work structure ----------
 
-export const systemState = pgEnum("system_state", ["backlog", "ready", "in_progress", "blocked", "review", "done"]);
+// DR-080 (BOS-3108): "watching" is added by migration 0217 alone; no migration may use it (docs/10-migrations.md rule 5),
+// so the Watching columns and the move of today's merged watches run as a boot/sweep job (services/watching-state.ts).
+export const systemState = pgEnum("system_state", ["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"]);
 
 export const projects = pgTable("projects", {
   id: id(),
