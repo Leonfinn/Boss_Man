@@ -137,6 +137,17 @@ describe("BOS-2511: a screen change at the move to review", () => {
     expect(out).toContain("noVisualChange goes with state review");
   });
 
+  it("BOS-3094: refuses noVisualChange while a criterion asking for before and after screenshots isn't marked pass", async () => {
+    const t = await ctx.ticket();
+    await ctx.db.update(tickets).set({ acceptanceCriteria: ["Before and after screenshots of the board are attached"] }).where(eq(tickets.id, t.id));
+    const out = await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 fail: no shots yet." });
+    expect(out).toContain("acceptance criteria ask for before and after screenshots");
+    expect(out).toContain("screenshot.mjs --api (and --before");
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+    await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 pass: shots attached." });
+    expect((await stateOf(t.id)).systemState).toBe("review");
+  });
+
   it("leaves a handler-only page edit, a project without a repo and an unreadable diff alone", async () => {
     ctx.runner.diff = HANDLER;
     const a = await ctx.ticket();

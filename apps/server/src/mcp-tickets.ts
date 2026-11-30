@@ -20,7 +20,8 @@ import { EngagementError } from "./services/engagements.js";
 import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_UP_HELP, followUpCriteria, followUpNotReadyRefusal, followUpsSchema, handOffRefusal, openFollowUps, resolveFollowUpAssignees } from "./services/hand-offs.js";
 import { getHold, WRAP_UP } from "./services/maintenance.js";
 import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
-import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem } from "./services/render-check-gate.js";
+import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriterion } from "./services/render-check-gate.js";
+import { readVerdicts } from "@boss-man/shared";
 import { renderCheckForMove } from "./services/render-check-move.js";
 import { ownerFacingFiles, SURFACES_MAX, surfacesProblem, surfacesRefusal } from "./services/surfaces-gate.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
@@ -866,6 +867,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (noVisualChange !== undefined) {
         const bad = noVisualChangeProblem(noVisualChange);
         if (bad) return fail(bad);
+        // BOS-3094: a criterion that asks for before/after shots, not yet marked pass in this move's summary or the note.
+        const [own] = await db.select({ criteria: tickets.acceptanceCriteria, note: tickets.stateNote }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
+        if (own && noVisualChange.trim()) {
+          const shotBad = noVisualChangeVsShotCriterion(readVerdicts(own.criteria, summary?.trim() ? summary : own.note));
+          if (shotBad) return fail(shotBad);
+        }
       }
       // BOS-2522: the list guards (owner-controls, wake-classes, update-waits) on the changed files, refused with the exact
       // edits. listGuardWrong lets a wrong refusal through; the quick check still runs the real guards, so that costs no more
