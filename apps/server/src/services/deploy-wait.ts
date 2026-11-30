@@ -40,10 +40,11 @@ export type Quiet = {
   runs: number;
   checks: number;
   /**
-   * BOS-3116: merges waiting on the git host's CI right now. They use no check slot and no machine, so they never hold an
-   * update; the owner's line shows them beside the running checks so a line waiting on GitHub does not look idle.
+   * BOS-3116: merges waiting on the git host's CI right now, when there are any. They use no check slot and no machine, so
+   * they are never a reason in `why`, never hold the update, and are left out of the reading when there are none; the
+   * owner's line shows them beside the running checks so a line waiting on GitHub does not look idle.
    */
-  ciWaiting: number;
+  ciWaiting?: number;
   freeMb: number | null;
   needMb: number | null;
   /** Why it is not quiet yet, in plain words; empty when ready. */
@@ -91,7 +92,11 @@ export type DeployWaitDeps = {
   headroom: () => Promise<Headroom | null>;
   /** Merge checks running now, on both paths: the in-memory merge gate and the server-owned check queue. */
   checksRunning: () => Promise<number>;
-  /** BOS-3116: merges waiting on the git host's CI now. Shown beside the running checks; never holds the update. Absent: 0. */
+  /**
+   * BOS-3116: merges waiting on the git host's CI now. They use no check slot and no machine, so they are never added to
+   * `why` and never hold the update; the owner's line reads this to show them beside the running checks, so a line
+   * waiting on GitHub does not look idle. Absent: 0.
+   */
   ciWaiting?: () => Promise<number>;
   /** Runs going now, across every company. */
   openRuns: () => Promise<number>;
@@ -153,6 +158,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
 
   /** Is the machine quiet enough for an update? Stale or missing reports are handled as the plan says. */
   async function measure(): Promise<Quiet> {
+    // BOS-3116: read beside the others for the owner's line only; it is never pushed into `why`, because GitHub waits use no machine.
     const [h, checks, runs, ciWaiting] = await Promise.all([deps.headroom(), deps.checksRunning(), deps.openRuns(), (deps.ciWaiting ?? (async () => 0))().catch(() => 0)]);
     const t = now();
     const why: string[] = [];
@@ -181,7 +187,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     }
     if (checks > 0) why.push(`${checks} merge check${checks === 1 ? " is" : "s are"} running`);
     if (runs > quietRuns) why.push(`${runs} runs are going (the update waits for ${quietRuns} or fewer)`);
-    return { ready: why.length === 0, runs, checks, ciWaiting, freeMb, needMb, why, ...(memoryUnknown ? { memoryUnknown } : {}), ...(serverIsShortage ? { serverIsShortage } : {}), at: t.toISOString() };
+    return { ready: why.length === 0, runs, checks, ...(ciWaiting > 0 ? { ciWaiting } : {}), freeMb, needMb, why, ...(memoryUnknown ? { memoryUnknown } : {}), ...(serverIsShortage ? { serverIsShortage } : {}), at: t.toISOString() };
   }
 
   /** A hand-applied update: the owner's to-do shows how quiet the machine is, so they know when to apply it. */

@@ -70,7 +70,7 @@ describe("server_status stack fields", () => {
   let close: (() => Promise<void>) | undefined;
   afterEach(async () => { await close?.(); close = undefined; });
 
-  async function status(deps: { colours?: () => Promise<BlueGreen>; status?: unknown; runnerUpdate?: unknown; cpuReserve?: () => Promise<unknown>; mergeChecks?: () => { running: number; waitingForGithub: number } }) {
+  async function status(deps: { colours?: () => Promise<BlueGreen>; status?: unknown; runnerUpdate?: unknown; cpuReserve?: () => Promise<unknown>; mergeChecks?: () => { running: number; waitingForGithub: number } | Promise<{ running: number; waitingForGithub: number }> }) {
     const opened = await openPglite();
     close = opened.close;
     const svc = serverStatusService(opened.db, {
@@ -131,5 +131,12 @@ describe("server_status stack fields", () => {
     await close?.();
     // No reader wired (older callers): null, never a guess.
     expect((await status({})).mergeChecks).toBeNull();
+  });
+
+  // BOS-3116 fix: the count is read on every status call, so a GitHub read that fails must not fail the whole status
+  // (the app.ts wiring awaits it): it reads as unknown (null), and the running figure on its own is still no idle line.
+  it("a GitHub wait count that fails reads as unknown, and never fails server_status (BOS-3116)", async () => {
+    const s = await status({ mergeChecks: () => Promise.reject(new Error("GitHub unreachable")) });
+    expect(s.mergeChecks).toBeNull();
   });
 });

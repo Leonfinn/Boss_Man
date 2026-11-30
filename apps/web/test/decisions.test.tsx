@@ -170,7 +170,7 @@ describe("decision queue", () => {
       options: ["Done, it's applied", "Not yet"],
       recommendedOption: "Done, it's applied",
       blocks: [],
-      context: { type: "owner_todo", target: "server", quiet: { ready: true, runs: 1, checks: 0, ciWaiting: 5, freeMb: 6144, needMb: 4096, why: [], at: new Date().toISOString() } },
+      context: { type: "owner_todo", target: "server", quiet: { ready: true, runs: 1, checks: 0, ciWaiting: 5, freeMb: 6144, needMb: 4096, why: [], at: new Date().toISOString() } as never },
     });
     render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     expect(screen.getByText(/1 runs going, 0 merge checks running, 5 waiting for GitHub CI/)).toBeTruthy();

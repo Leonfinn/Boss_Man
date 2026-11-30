@@ -119,7 +119,7 @@ describe("deploy wait (BOS-420)", () => {
     expect(w.sent).toEqual([{ id: ID, override: false }]);
   });
 
-  // BOS-3116: merges waiting on GitHub CI use no machine, so they are counted on the line but never hold the update.
+  // BOS-3116: merges waiting on GitHub CI use no machine, so they are read for the owner's line but never hold the update.
   it("counts merges waiting on GitHub CI beside the running checks, without holding the update", async () => {
     const { w, deps } = world();
     w.ciWaiting = 5;
@@ -129,6 +129,8 @@ describe("deploy wait (BOS-420)", () => {
     expect(r.phase).toBe("sent");
     expect(w.sent).toEqual([{ id: ID, override: false }]);
     expect(r.quiet?.ciWaiting).toBe(5);
+    // Never a reason to wait: the quiet line's why names no GitHub wait.
+    expect(r.quiet?.why).toEqual([]);
   });
 
   it("too many runs is not quiet; the cap is the same number", async () => {

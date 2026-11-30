@@ -717,7 +717,7 @@ export async function buildApp(opts: AppOptions) {
     runLimits: (id) => scheduler.runLimits(id),
     mergeFailures: (id) => failuresForStatus(db, id),
     // BOS-3116: the same two figures the owner's update line shows, so "0 merge checks running" reads with its GitHub waits beside it.
-    mergeChecks: async () => ({ running: review.gateState().running + (await serverWaitChecks(db)), waitingForGithub: review.ciWaitCount() }),
+    mergeChecks: async () => ({ running: review.gateState().running + (await serverWaitChecks(db)), waitingForGithub: await review.ciWaitCount() }),
     holdRecords: async () => (await maintenance.history(5)).map((r) => ({ startedAt: r.startedAt.toISOString(), kind: r.kind, endedAt: r.endedAt?.toISOString() ?? null, endTitle: r.endTitle, wrapUpLines: r.events.filter((e) => e.text === "Wrap-up asked" || WRAP_LINE.test(e.text)).map((e) => `${e.at}: ${e.text}`) })),
     mergeTrain: (id) => mergeTrainStatus(db, id, undefined, (ticketId) => review.seatPhase(ticketId)),
     // BOS-2119: read when server_status is asked, after `review` below is built.
@@ -1412,7 +1412,7 @@ export async function buildApp(opts: AppOptions) {
       return review.gateState().running + (await serverWaitChecks(db));
     },
     // BOS-3116: merges waiting on GitHub CI, shown beside the running checks; they use no machine, so they never hold the update.
-    ciWaiting: async () => review.ciWaitCount(),
+    ciWaiting: async () => await review.ciWaitCount(),
     openRuns: async () => {
       // BOS-2088: the one "an update waits for it" rule (runner-busy.ts updateWaitCountsRun). It also leaves out the CEO's
       // reply lane, which this count alone used to include, so an "update alert" run no longer held the wait it reports on.
