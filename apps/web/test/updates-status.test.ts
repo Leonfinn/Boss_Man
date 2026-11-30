@@ -178,6 +178,30 @@ describe("updateStatus: one row per state, first match wins", () => {
     expect(wrapUpBannerText(a as unknown as Parameters<typeof wrapUpBannerText>[0])).toMatch(/^You asked agents to wrap up at .+\. No update was approved, going in or queued, so this lifts by itself at /);
   });
 
+  // BOS-3135 (Morph's walk row P24): an owner pressed "Ask agents to wrap up" so the update could go in, and the button to
+  // update with vanished from the box (it lifted by itself an hour later, as a wrap-up with no update behind it).
+  it("2c3. BOS-3135: an owner wrap-up with a server update ready keeps Review and deploy", () => {
+    const plain = { on: true, kind: "wrapup", deadline: iso(5), runs: 1, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [run()], wrapSince: iso(-5), wrapForUpdate: "none" } as unknown as MaintenanceView;
+    const s = updateStatus(offered(), plain, null, NOW);
+    expect(s.tag).toBe("Wrapping up");
+    expect(s.primary).toMatchObject({ id: "review-deploy", label: "Review and deploy", blue: true });
+    expect(s.more).toContain("still there");
+    expect(s.normal.map((b) => b.id)).toEqual([]);
+    // The tied one too: a wrap-up the box places beside a ready update (its own tie is only the lifts-at time).
+    const standaloneTie = { on: true, kind: "wrapup", deadline: iso(5), runs: 0, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [], wrapSince: iso(-5), wrapForUpdate: "none", wrapTie: { since: iso(-5), liftsAt: iso(55) } } as unknown as MaintenanceView;
+    expect(updateStatus(offered(), standaloneTie, null, NOW).primary).toMatchObject({ id: "review-deploy" });
+    // Nothing ready: no button, as before.
+    expect(updateStatus(base(), plain, null, NOW).primary).toBeNull();
+    // A wrap-up tied to the update it was asked for keeps its words and gets no second button.
+    const tiedToServer = { on: true, kind: "wrapup", deadline: iso(5), runs: 0, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [], wrapSince: iso(-5), wrapForUpdate: "server", wrapTie: { since: iso(-5), server: { approvedAt: iso(-6), stage: "approved" } } } as unknown as MaintenanceView;
+    expect(updateStatus(offered(), tiedToServer, null, NOW).primary).toBeNull();
+    // BOS-3079: a hold that says to wait keeps Review and deploy off the main spot, as on the ready box.
+    const held = offered({ failureHolds: [{ subject: "server_deploy", words: "Wait for now.", notNow: true }] } as never);
+    const h = updateStatus(held, plain, null, NOW);
+    expect(h.primary).toBeNull();
+    expect(h.normal.map((b) => b.id)).toContain("review-deploy-normal");
+  });
+
   it("2d. BOS-2056: every Waiting row in Recent updates says what it waits on", () => {
     const row = (over: Partial<HistoryRow>) => ({ id: "h1", at: iso(-5), target: "server", result: "queued", changes: 2, message: "", ...over }) as unknown as HistoryRow;
     expect(historyTag(row({})).tag).toBe("Waiting");

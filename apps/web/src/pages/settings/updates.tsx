@@ -383,10 +383,18 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
   }
   if (wrap && maint && maint.on && maint.kind === "wrapup") {
     const n = wrap.runsList.length;
+    // BOS-3135: an owner who wrapped up in order to update keeps the way to update. A server update already ready is
+    // offered here; a wrap-up tied to one (or to a runner update) keeps the box as it was.
+    const tied = !!wrap.wrapTie?.server || !!wrap.wrapTie?.runner || (wrap.wrapForUpdate ?? "none") !== "none";
+    const readyHold = holdFor(view, "server_deploy");
+    const waitOnHold = !!readyHold && holdWaits(readyHold);
+    const offerHint = rateLimited && view.deployWait ? `You can deploy again from ${atTime(view.deployWait.until)}.` : undefined;
+    const offer = offered && !tied ? { primary: waitOnHold ? null : { id: "review-deploy" as const, label: "Review and deploy", blue: true, disabled: rateLimited, hint: offerHint }, normal: waitOnHold ? [{ id: "review-deploy-normal" as const, label: "Review and deploy anyway" }, ...queueNormal] : queueNormal } : { primary: null, normal: queueNormal };
+    const offerLine = offered && !tied ? " It can go in whenever you like; the button below is still there." : "";
     // BOS-2672: the box's words are the banner's, from the one tie record.
     if (wrap.wrapTie) {
       const words = wrapUpWords(wrap.wrapTie, n, atTime, maint.checks ?? 0, now);
-      return { tone: "amber", tag: "Wrapping up", say: words.say, more: words.more, next: null, primary: null, normal: [] };
+      return { tone: "amber", tag: "Wrapping up", say: words.say, more: words.more + offerLine, next: null, ...offer };
     }
     const { forUpdate, at } = wrapUpFor(wrap);
     const forServer = forUpdate !== "none";
@@ -395,12 +403,12 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
       tone: "amber",
       tag: "Wrapping up",
       say: `${who}${n === 0 ? "Every agent has finished." : `${plural(n, "agent is", "agents are")} still finishing the step ${n === 1 ? "it is" : "they are"} on.`}`,
-      more: forServer
-        ? "Nothing new starts until that update goes in or is cancelled. The wrap-up then lifts by itself and work restarts; you do not need to press anything."
-        : `You asked agents to wrap up${at ? ` at ${atTime(at)}` : ""} and no update was waiting. It lifts by itself after an hour, or press Cancel wrap-up to restart work now.`,
+      more:
+        (forServer
+          ? "Nothing new starts until that update goes in or is cancelled. The wrap-up then lifts by itself and work restarts; you do not need to press anything."
+          : `You asked agents to wrap up${at ? ` at ${atTime(at)}` : ""} and no update was waiting. It lifts by itself after an hour, or press Cancel wrap-up to restart work now.`) + offerLine,
       next: null,
-      primary: null,
-      normal: [],
+      ...offer,
     };
   }
 
