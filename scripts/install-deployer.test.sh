@@ -78,7 +78,31 @@ printf '* * * * * root /usr/local/bin/mine %s/host-deployer.sh\n' "$S/deployer" 
 sched >"$T/sched3.out"
 grep -q 'mine' "$S/etc/cron.d/boss-man-deployer" || fail "the owner's own schedule was lost"
 if grep -q 'deployer-run.sh' "$S/etc/cron.d/boss-man-deployer"; then fail "a schedule of the owner's own was rewritten"; fi
-grep -q 'no schedule written by setup-host-deployer.sh points at' "$T/sched3.out" || fail "owner not told: $(cat "$T/sched3.out")"
+grep -q 'nothing was switched to' "$T/sched3.out" || fail "owner not told: $(cat "$T/sched3.out")"
+grep -qF 'grep -rlF' "$T/sched3.out" || fail "owner not told how to find the schedule"
+# BOS-3101: a schedule the owner made themselves is switched too when the deployer script is the command: a service with
+# another name, another file in cron.d, and root's own crontab (a stand-in program holds it in a file).
+rm -f "$S/etc/cron.d/boss-man-deployer"
+printf '[Service]\nExecStart=%s/host-deployer.sh --verbose\n' "$S/deployer" >"$S/etc/systemd/system/my-deployer.service"
+printf 'SHELL=/bin/sh\n# mine\n*/2 * * * * root %s/host-deployer.sh >> /var/log/mine.log\n' "$S/deployer" >"$S/etc/cron.d/mine"
+printf '* * * * * %s/host-deployer.sh\n30 3 * * * /usr/local/bin/other %s/host-deployer.sh\n' "$S/deployer" "$S/deployer" >"$S/crontab.txt"
+# shellcheck disable=SC2016 # the stand-in script must see its own $1
+printf '#!/bin/sh\nif [ "$1" = "-l" ]; then cat "%s/crontab.txt"; else cat >"%s/crontab.txt"; fi\n' "$S" "$S" >"$S/crontab"; chmod 755 "$S/crontab"
+: >"$S/systemctl.log"
+BOSSMAN_CRONTAB="$S/crontab" sched --dry-run >"$T/sched4.out"
+grep -q 'host-deployer.sh' "$S/etc/cron.d/mine" || fail "dry run changed another cron.d file"
+grep -q 'dry-run' "$T/sched4.out" || fail "dry run said nothing"
+BOSSMAN_CRONTAB="$S/crontab" sched >"$T/sched4.out"
+grep -qF "ExecStart=$S/deployer/deployer-run.sh --verbose" "$S/etc/systemd/system/my-deployer.service" || fail "own service not switched"
+grep -qF "*/2 * * * * root $S/deployer/deployer-run.sh >> /var/log/mine.log" "$S/etc/cron.d/mine" || fail "own cron.d file not switched"
+grep -qF 'SHELL=/bin/sh' "$S/etc/cron.d/mine" || fail "cron.d environment line lost"
+grep -qF "* * * * * $S/deployer/deployer-run.sh" "$S/crontab.txt" || fail "root crontab not switched"
+grep -qF "other $S/deployer/host-deployer.sh" "$S/crontab.txt" || fail "an argument of another command was rewritten"
+grep -q 'daemon-reload' "$S/systemctl.log" || fail "no daemon-reload for own service"
+if grep -q 'nothing was switched' "$T/sched4.out"; then fail "said nothing was switched"; fi
+cp "$S/crontab.txt" "$T/crontab.once"
+BOSSMAN_CRONTAB="$S/crontab" sched >"$T/sched5.out"; cmp -s "$T/crontab.once" "$S/crontab.txt" || fail "second run changed the crontab"
+[[ $(wc -l <"$S/systemctl.log") == 1 ]] || fail "second run reloaded again"
 # 8. BOS-2961: a copy that failed and was restored is not swapped back in; a changed script is tried again.
 R="$T/redo"; mkdir -p "$R/deployer/state"; chmod 755 "$R/deployer"
 printf '#!/usr/bin/env bash\necho good\n' >"$R/deployer/host-deployer.sh"; chmod 750 "$R/deployer/host-deployer.sh"

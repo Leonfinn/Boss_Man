@@ -173,3 +173,17 @@ export function watchEndsAt(t: { watchUntil?: Date | string | null; liveAt?: Dat
   const from = t.liveAt ?? t.mergedAt;
   return from ? new Date(new Date(from).getTime() + WATCH_DEFAULT_DAYS * 24 * 60 * 60 * 1000) : null;
 }
+
+type WatchFacts = { mergeCommit?: string | null; watchUntil?: Date | string | null; liveAt?: Date | string | null; mergedAt?: Date | string | null };
+
+/**
+ * BOS-3104: whether a ticket is in its watch ("Merged, watching"), so the watchdog stays quiet and the board shows no
+ * "Looks stuck": merged, or a split-out check ticket whose build (`build`, the checksTicketId ticket) is merged, and the
+ * watch has not ended. A check ticket has no merge of its own: its watch ends on its own date, else WATCH_DEFAULT_DAYS
+ * after its build's go-live (or merge). Check tickets Boss Man opens (BOS-3016) carry no date, so reading only the
+ * ticket's own merge let them go "stuck" after the normal Blocked limit while the lane said "Nothing is stuck".
+ */
+export function inWatch(t: WatchFacts, build: WatchFacts | null | undefined, now: Date): boolean {
+  const end = t.mergeCommit ? watchEndsAt(t) : build?.mergeCommit ? watchEndsAt({ watchUntil: t.watchUntil, liveAt: build.liveAt, mergedAt: build.mergedAt }) : null;
+  return !!end && end.getTime() > now.getTime();
+}

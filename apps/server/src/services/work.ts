@@ -15,7 +15,7 @@ export function boardCardFields(t: typeof tickets.$inferSelect) {
   // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
   return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}) };
 }
-import { addsUsabilityCriterion, isLiveCheckWait, watchEndsAt, withUsabilityCriterion,columnProblems, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, inWatch, isLiveCheckWait, watchEndsAt, withUsabilityCriterion,columnProblems, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -412,6 +412,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
             .where(and(eq(agents.companyId, p.companyId), eq(agents.duty, SCRUM_MASTER_DUTY), sql`${runs.startedAt} >= ${new Date(Math.min(...handedAt)).toISOString()}`, sql`${runs.purpose} is distinct from 'chat'`))
             .orderBy(asc(runs.startedAt))
         : [];
+      // BOS-3104: the Scrum Master is woken with the whole list, not per ticket, so its line alone read as if it owned the
+      // ticket; an assigned ticket's line names its assignee instead.
+      const stuckAssigneeIds = [...new Set(rows.flatMap((r) => (stuckFlags.has(r.t.id) && r.t.assigneeAgentId ? [r.t.assigneeAgentId] : [])))];
+      const stuckAssignees = new Map((stuckAssigneeIds.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, stuckAssigneeIds)) : []).map((a) => [a.id, a.name]));
       const smRunAfter = (f: StuckFlag | undefined) => (f?.lastFlaggedAt ? (smRuns.find((r) => r.startedAt.getTime() >= f.lastFlaggedAt!.getTime()) ?? null) : null);
       // Where each one stands in the check line, in the words a check's owner hears ("queued at no. 3", "running now").
       const checkLines = new Map<string, string>();
@@ -596,7 +600,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),
-          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: !!t.mergeCommit && (watchEndsAt(t)?.getTime() ?? 0) > now().getTime(), smRun: smRunAfter(stuckFlags.get(t.id)) },
+          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: inWatch(t, t.checksTicketId ? byId.get(t.checksTicketId) : null, now()), smRun: smRunAfter(stuckFlags.get(t.id)), assignee: t.assigneeAgentId ? (stuckAssignees.get(t.assigneeAgentId) ?? null) : null },
           now(),
         ),
         };

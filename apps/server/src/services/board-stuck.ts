@@ -21,6 +21,8 @@ export type StuckContext = {
   watching: boolean;
   /** The Scrum Master's first run that started at or after the flag's hand-off, if any (the run that got this flag). */
   smRun?: { agent: string; startedAt: Date } | null;
+  /** BOS-3104: the ticket's assignee; when set the line names them, not the Scrum Master's run. */
+  assignee?: string | null;
 };
 
 /**
@@ -33,6 +35,10 @@ export function looksStuck(flag: StuckFlag | undefined, ctx: StuckContext, now: 
   const idle = (flag.detail as { idleMs?: unknown } | null)?.idleMs;
   const idleMs = typeof idle === "number" && idle > 0 ? idle : now.getTime() - flag.openedAt.getTime();
   const run = ctx.smRun && ctx.smRun.startedAt.getTime() >= flag.lastFlaggedAt.getTime() ? ctx.smRun : null;
-  const claim = actionClaim({ who: "The Scrum Master", raisedAt: flag.lastFlaggedAt, run }).text;
+  // BOS-3104: the Scrum Master is woken with the whole list, not per ticket, so its run is not a run on this ticket
+  // ("Mr Rusty started work on it" showed on tickets assigned to others). With an assignee the line names them instead.
+  const claim = ctx.assignee
+    ? actionClaim({ who: "The Scrum Master", raisedAt: flag.lastFlaggedAt, ticket: { ref: "This ticket", agent: ctx.assignee }, live: false }).text
+    : actionClaim({ who: "The Scrum Master", raisedAt: flag.lastFlaggedAt, run }).text;
   return { rule: flag.rule, idleMs: Math.max(0, idleMs), since: new Date(now.getTime() - Math.max(0, idleMs)).toISOString(), claim };
 }

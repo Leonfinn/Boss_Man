@@ -562,6 +562,31 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"))).toEqual([{ dedupeKey: `merge-stuck:${c.ticket.id}` }]);
   });
 
+  it("BOS-3114: a job cut off at its time limit twice: a card saying it ran out of time on GitHub, naming the limit, with no 'cancelled' wording", async () => {
+    const c = (ctx = await setup());
+    c.gh.state.checks = true;
+    // GitHub reports a job cut off at its timeout-minutes as "cancelled"; its annotation says what happened.
+    c.gh.state.ci = (sha) => (sha === MERGE ? { runs: [run("completed", "cancelled", [{ ...job("check", "cancelled", 7), html_url: "https://github.com/leon/site/actions/runs/9/job/7" }])] } : green());
+    c.gh.state.annotations.set(7, [
+      { annotation_level: "failure", path: ".github", message: "The job running on runner GitHub Actions 1 has exceeded the maximum execution time of 50 minutes." },
+      { annotation_level: "failure", path: ".github", message: "The operation was canceled." },
+    ]);
+    expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "check_stuck" });
+    // One re-run of the cut-off jobs, none of the whole run, and no send-back: no test failed.
+    expect(c.gh.state.failedReruns).toEqual([`${API}/actions/runs/9/rerun-failed-jobs`]);
+    expect(c.gh.state.reruns).toEqual([]);
+    expect(await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id))).toEqual([]);
+    const cards = await c.db.select({ dedupeKey: decisions.dedupeKey, question: decisions.question }).from(decisions).where(eq(decisions.status, "open"));
+    expect(cards.map((d) => d.dedupeKey)).toEqual([`merge-stuck:${c.ticket.id}`]);
+    expect(cards[0]!.question).toContain("ran out of time on GitHub twice: check (its 50-minute limit)");
+    expect(cards[0]!.question).toContain("https://github.com/leon/site/actions/runs/9/job/7");
+    expect(cards[0]!.question).not.toMatch(/cancel/i);
+    const said = (await c.events()).join("\n");
+    expect(said).toMatch(/ran out of time .*check \(its 50-minute limit\).*run it once more/);
+    expect(said).toMatch(/Not merged: GitHub CI ran out of time \(check \(its 50-minute limit\)\)/);
+    expect(said).not.toMatch(/cancel/i);
+  });
+
   it("a failing test whose name or message mentions billing still goes back to the assignee, with no owner card", async () => {
     const c = (ctx = await setup({ queue: true }));
     c.gh.state.checks = true;

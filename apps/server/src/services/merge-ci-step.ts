@@ -7,7 +7,7 @@ import { ticketRef, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS }
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { CiPublishError, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { CiPublishError, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { CHECK_AGAIN } from "./decisions.js";
@@ -75,8 +75,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         announce: async (branch) => {
           await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Pushed the merge commit ${prep.commit.slice(0, 12)} to ${branch} for GitHub CI; Boss Man's own check runs at the same time. Nothing to do.` });
         },
-        announceRerun: async (commit) => {
-          await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub cancelled the CI run for ${commit.slice(0, 12)} and no newer run replaced it, so Boss Man asked GitHub to run it once more. Nothing to do.` });
+        announceRerun: async (commit, timedOut) => {
+          const summary = timedOut?.length
+            ? `GitHub CI ran out of time for ${commit.slice(0, 12)}: ${timedOutJobs(timedOut)} on GitHub's machine, so Boss Man asked GitHub to run it once more, with a full wait of its own. Nothing to do.`
+            : `GitHub cancelled the CI run for ${commit.slice(0, 12)} and no newer run replaced it, so Boss Man asked GitHub to run it once more. Nothing to do.`;
+          await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary });
         },
         onWait: (s) => {
           if (s && ciWaitFrom === null) {
@@ -396,6 +399,21 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         await checkStuck(t, "GitHub CI", `was cancelled on GitHub (${what})${o.rerunTried ? ", and cancelled again after one re-run" : "; Boss Man's token couldn't re-run it (it needs Actions: Read and write)"}. No test failed. Open the run on GitHub and re-run it, then choose "${CHECK_AGAIN}"`, "", { tier: "owner" });
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub cancelled the run (${what}); no test failed. It's in your Decisions.` });
         return { outcome: "check_stuck", delivered: null, detail: { ci: "cancelled", runs: o.runs } };
+      }
+      case "timed_out": {
+        // BOS-3114: a job cut off at its timeout-minutes. GitHub calls it "cancelled"; the card says what really happened.
+        const what = timedOutJobs(o.jobs);
+        const links = o.jobs.map((j) => j.url).filter(Boolean);
+        const where = links.length ? ` (${links.join(", ")})` : "";
+        if (o.rerunTried) {
+          // Twice over the limit: the job is slower than its limit allows, which a third re-run won't change. CEO first.
+          await checkStuck(t, "GitHub CI", `ran out of time on GitHub twice: ${what} was reached on the first run and again on its one re-run${where}. No test failed; the job took longer than its limit allows. Raise the job's timeout-minutes in the repo's GitHub workflow file or find what made it slow, then choose "${CHECK_AGAIN}"`, "");
+        } else {
+          // BOS-1873: owner-first: the token's permission is the owner's to change on GitHub.
+          await checkStuck(t, "GitHub CI", `ran out of time on GitHub: ${what} was reached${where}, and Boss Man's token couldn't re-run it (it needs Actions: Read and write). No test failed. Open the run on GitHub and re-run it, then choose "${CHECK_AGAIN}"`, "", { tier: "owner" });
+        }
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI ran out of time (${what})${o.rerunTried ? " on its first run and on its one re-run" : ""}; no test failed. ${o.rerunTried ? "The merge card is with the CEO first." : "It's in your Decisions."}` });
+        return { outcome: "check_stuck", delivered: null, detail: { ci: "timed_out", jobs: o.jobs.map((j) => ({ name: j.name, limitMinutes: j.limitMinutes ?? null })) } };
       }
       case "refused":
         return ciCard("access", o.message);

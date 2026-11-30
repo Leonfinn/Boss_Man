@@ -184,10 +184,10 @@ Three edges (BOS-2961). (1) A run that found a request waiting in `inbox/` is co
 
 | Host | Switch to `deployer-run.sh` |
 | --- | --- |
-| systemd (Debian, Ubuntu, others with `/run/systemd/system`) | Automatic: `ExecStart` of `boss-man-deployer.service` is rewritten, then `systemctl daemon-reload`. Nothing to do. |
-| cron.d (hosts with `/etc/cron.d` and no systemd) | Automatic: the line in `/etc/cron.d/boss-man-deployer` is rewritten. Nothing to do. |
+| systemd (Debian, Ubuntu, a Proxmox VM or container, others with `/run/systemd/system`) | Automatic (BOS-3101): `ExecStart` of any service in `/etc/systemd/system` whose command is the deployer script is rewritten (setup's `boss-man-deployer.service` or one you named yourself), then `systemctl daemon-reload`. Nothing to do. |
+| cron (any Linux host) | Automatic (BOS-3101): a line in any `/etc/cron.d` file, or in root's own crontab, whose command is the deployer script is rewritten (root's crontab with `crontab -`). A line where the script is only an argument of another command is left alone. Nothing to do. |
 | TrueNAS (cron jobs live in its own database) | By hand, once. Not yet confirmed on TrueNAS. In the TrueNAS web page: System > Advanced > Cron Jobs, open the Boss Man deployer job, change Command to `{{host.paths.deployer}}/deployer-run.sh`, Save. Until then the update card says approve is not in effect. |
-| Any other schedule (your own cron job, a timer you wrote) | By hand, once: change its command to `{{host.paths.deployer}}/deployer-run.sh`. install-deployer does not rewrite a schedule it did not write, and says so in its output. |
+| Any other schedule (another user's crontab, a wrapper script of your own, a container) | By hand, once: change its command to `{{host.paths.deployer}}/deployer-run.sh`. install-deployer cannot find it and says so in its output, with the `grep` that lists where the deployer script is named. |
 
 `scripts/install-deployer.sh` adds the wrapper when missing; `--wrapper` replaces it. The wrapper is the only deployer file the deployer never replaces by itself. If you go back to `hand`, point the schedule at `host-deployer.sh` again if you want the wrapper gone.
 
