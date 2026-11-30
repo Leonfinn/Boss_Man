@@ -85,7 +85,7 @@ const pageHtml = (m: MaintenanceView, now: number) => {
   const st = updateStatus(view, m, null, now);
   const lines = renderToStaticMarkup(<TrialLines trial={view.trial ?? null} wait={null} now={now} queue={view.runnerQueue ?? null} wrapNamesRunner={true} />);
   const buttons = [...(st.primary ? [st.primary] : []), ...st.normal].map((b) => `<button>${b.label}</button>`).join("");
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><p class="banner" role="status" data-testid="banner" style="margin:0 0 16px">${wrapUpBannerText(m as never, now)}</p><section class="panel"><h3>Updates</h3><div class="upd-status ${st.tone}" data-testid="update-status"><span class="tag ${st.tone}">${st.tag}</span><div class="upd-status-body"><p class="upd-say">${st.say}</p><p class="muted" style="font-size:14px">${st.more}</p>${lines}${buttons}</div></div></section></main></body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><p class="banner" role="status" data-testid="banner" style="margin:0 0 16px">${renderToStaticMarkup(wrapUpBannerText(m as never, now))}</p><section class="panel"><h3>Updates</h3><div class="upd-status ${st.tone}" data-testid="update-status"><span class="tag ${st.tone}">${st.tag}</span><div class="upd-status-body"><p class="upd-say">${st.say}</p><p class="muted" style="font-size:14px">${st.more}</p>${lines}${buttons}</div></div></section></main></body></html>`;
 };
 
 const read = () => {
