@@ -1,0 +1,154 @@
+// DR-080 (BOS-3108): merged work waiting on its after-merge checks is in its own state, "watching", not in Blocked.
+// Migration 0217 only adds the enum value (docs/10-migrations.md rule 5); this file does the rest after boot (rule 6):
+// - ensureWatchingColumns: every board without a Watching column gets one, right after its Blocked column.
+// - watchingPlan / moveToWatching: the tickets that should be watching and the move itself. Run on every eventChecks
+//   sweep, so today's rows move once after the update and any path that still leaves a merged watch in Blocked or In
+//   progress is corrected within a pass. Idempotent: a second pass finds nothing.
+// - watchingViolations: the agreement rule as one query (no Blocked ticket is merged, or checks a merged build).
+//
+// Which tickets should be watching (the DR-080 table):
+// - merged (merge_commit set), not done, in Blocked or In progress, with an after-merge criterion not yet reported;
+// - a check ticket (checks_ticket_id) whose build is merged and not cancelled, in Ready, In progress or Blocked.
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { unreportedAfterMerge, type SystemState } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { projects, tickets, workflowColumns } from "../db/schema.js";
+import { record } from "./activity.js";
+import { systemMoveTicket } from "./ticket-transition.js";
+
+export const WATCHING_MOVE_REASON = "Boss Man: merged and watching (DR-080)";
+// watching: no (these are the states a ticket leaves for watching).
+const MERGED_FROM: SystemState[] = ["blocked", "in_progress"];
+const CHECK_FROM: SystemState[] = ["ready", "in_progress", "blocked"];
+const BATCH = 50;
+
+/** Adds a Watching column to one board that has none, right after its last Blocked column. Returns true when it added one. */
+export async function ensureWatchingColumn(db: Db, projectId: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    // One writer per board: the row lock keeps two passes from both adding a column.
+    await tx.execute(sql`select id from ${projects} where id = ${projectId} for update`);
+    const cols = await tx.select().from(workflowColumns).where(eq(workflowColumns.projectId, projectId)).orderBy(asc(workflowColumns.position));
+    if (!cols.length || cols.some((c) => c.systemState === "watching")) return false;
+    const blocked = cols.filter((c) => c.systemState === "blocked").at(-1);
+    const position = blocked ? blocked.position + 1 : (cols.at(-1)!.position + 1);
+    const names = new Set(cols.map((c) => c.name.trim().toLowerCase()));
+    let name = "Watching";
+    for (let i = 2; names.has(name.toLowerCase()); i++) name = `Watching ${i}`;
+    await tx.update(workflowColumns).set({ position: sql`${workflowColumns.position} + 1` }).where(and(eq(workflowColumns.projectId, projectId), sql`${workflowColumns.position} >= ${position}`));
+    await tx.insert(workflowColumns).values({ projectId, name, systemState: "watching", position, wipLimit: null });
+    return true;
+  });
+}
+
+/** Every board that has columns but no Watching column gets one. Returns how many were added. */
+export async function ensureWatchingColumns(db: Db): Promise<number> {
+  const missing = await db
+    .select({ id: projects.id })
+    .from(projects)
+    .where(
+      and(
+        sql`exists (select 1 from ${workflowColumns} c where c.project_id = ${projects.id})`,
+        sql`not exists (select 1 from ${workflowColumns} c where c.project_id = ${projects.id} and c.system_state = 'watching')`,
+      ),
+    );
+  let added = 0;
+  for (const p of missing) if (await ensureWatchingColumn(db, p.id)) added++;
+  return added;
+}
+
+export type WatchingPlan = {
+  /** The tickets to move, with the state each is in now. */
+  moves: { id: string; companyId: string; from: SystemState; why: "merged" | "check" }[];
+  /** Per company: Blocked, In progress and Watching now, and after the moves. */
+  counts: Map<string, { before: StateCounts; after: StateCounts }>;
+};
+type StateCounts = { blocked: number; in_progress: number; watching: number };
+
+/** Read-only: the tickets that should be watching and are not, and what the counts would be after the move. */
+export async function watchingPlan(db: Db): Promise<WatchingPlan> {
+  const merged = await db
+    .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, criteria: tickets.acceptanceCriteria, note: tickets.stateNote })
+    .from(tickets)
+    .where(and(isNotNull(tickets.mergeCommit), inArray(tickets.systemState, MERGED_FROM), isNull(tickets.outcome)));
+  const build = sql`(select b.merge_commit is not null and b.outcome is distinct from 'cancelled' from ${tickets} b where b.id = ${tickets.checksTicketId})`;
+  const checks = await db
+    .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState })
+    .from(tickets)
+    .where(and(isNotNull(tickets.checksTicketId), isNull(tickets.mergeCommit), inArray(tickets.systemState, CHECK_FROM), isNull(tickets.outcome), sql`${build} is true`));
+  const moves: WatchingPlan["moves"] = [
+    ...merged.filter((t) => unreportedAfterMerge(t.criteria, t.note).length > 0).map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "merged" as const })),
+    ...checks.map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "check" as const })),
+  ];
+  const counts = new Map<string, { before: StateCounts; after: StateCounts }>();
+  const companies = [...new Set(moves.map((m) => m.companyId))];
+  if (companies.length) {
+    const rows = await db
+      .select({ companyId: tickets.companyId, state: tickets.systemState, n: sql<number>`count(*)::int` })
+      .from(tickets)
+      .where(and(inArray(tickets.companyId, companies), inArray(tickets.systemState, ["blocked", "in_progress", "watching"])))
+      .groupBy(tickets.companyId, tickets.systemState);
+    for (const c of companies) {
+      const before: StateCounts = { blocked: 0, in_progress: 0, watching: 0 };
+      for (const r of rows) if (r.companyId === c) before[r.state as keyof StateCounts] = Number(r.n);
+      const after = { ...before };
+      for (const m of moves) {
+        if (m.companyId !== c) continue;
+        if (m.from === "blocked" || m.from === "in_progress") after[m.from]--;
+        after.watching++;
+      }
+      counts.set(c, { before, after });
+    }
+  }
+  return { moves, counts };
+}
+
+/**
+ * Moves the planned tickets to watching, in batches, each through Boss Man's own move (guarded on its state, so a
+ * ticket that moved meanwhile is left alone). Writes one activity row per company with the counts. Returns how many moved.
+ */
+export async function moveToWatching(db: Db, plan: WatchingPlan, opts: { now?: () => Date; log?: (line: string) => void } = {}): Promise<number> {
+  if (!plan.moves.length) return 0;
+  const now = opts.now ?? (() => new Date());
+  await ensureWatchingColumns(db);
+  const moved = new Map<string, number>();
+  for (let i = 0; i < plan.moves.length; i += BATCH) {
+    for (const m of plan.moves.slice(i, i + BATCH)) {
+      const r = await systemMoveTicket(db, { ticketId: m.id, from: [m.from], to: "watching", reason: WATCHING_MOVE_REASON, now: now() });
+      if (r) moved.set(m.companyId, (moved.get(m.companyId) ?? 0) + 1);
+    }
+  }
+  for (const [companyId, n] of moved) {
+    const c = plan.counts.get(companyId);
+    const words = c ? ` Blocked ${c.before.blocked} → ${c.after.blocked}, In progress ${c.before.in_progress} → ${c.after.in_progress}, Watching ${c.before.watching} → ${c.after.watching}.` : "";
+    await record(db, { companyId, kind: "watching_moved", summary: `Moved ${n} merged ${n === 1 ? "ticket" : "tickets"} waiting on after-merge checks to Watching (DR-080).${words}`, detail: { moved: n, ...(c ? { before: c.before, after: c.after } : {}) } });
+    opts.log?.(`watching-state: moved ${n} ticket(s) of company ${companyId} to watching`);
+  }
+  return [...moved.values()].reduce((a, b) => a + b, 0);
+}
+
+/** One sweep pass: columns first, then the moves. Then the agreement rule, logged if anything still breaks it. */
+export async function watchingSweep(db: Db, opts: { now?: () => Date; log?: (line: string) => void } = {}): Promise<number> {
+  await ensureWatchingColumns(db);
+  const n = await moveToWatching(db, await watchingPlan(db), opts);
+  const left = await watchingViolations(db);
+  if (left.length) opts.log?.(`watching-state: ${left.length} Blocked ticket(s) are merged or check a merged build: ${left.slice(0, 10).join(", ")}`);
+  return n;
+}
+
+/**
+ * The DR-080 agreement rule: ids of Blocked tickets that are merged, or are check tickets whose build merged and was not
+ * cancelled. It should always be empty; the agreement test asserts it after every path that reaches a merge.
+ */
+export async function watchingViolations(db: Db, companyId?: string): Promise<string[]> {
+  const rows = await db
+    .select({ id: tickets.id })
+    .from(tickets)
+    .where(
+      and(
+        eq(tickets.systemState, "blocked"),
+        companyId ? eq(tickets.companyId, companyId) : undefined,
+        sql`(${tickets.mergeCommit} is not null or exists (select 1 from ${tickets} b where b.id = ${tickets.checksTicketId} and b.merge_commit is not null and b.outcome is distinct from 'cancelled'))`,
+      ),
+    );
+  return rows.map((r) => r.id);
+}
