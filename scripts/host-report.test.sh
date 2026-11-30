@@ -76,6 +76,14 @@ case "$*" in
 esac
 FAKE
 chmod +x "$K/bin/docker"
+# Both sides wrap each docker read in `timeout 10`, and root records nothing for a read that ran out of time, while the
+# fake has already logged the reporter's ask. On a busy machine (a full check once took 9 minutes for the shell tests)
+# two of root's reads overran and this comparison failed with no read missing from the code. So in this comparison the
+# fake docker has no time limit; any other command keeps the real `timeout`. What it still catches: a read the
+# reporter makes that root's code never makes.
+# shellcheck disable=SC2016 # the fake's own script text, expanded when the fake runs
+printf '#!/usr/bin/env bash\n[[ ${1:-} =~ ^[0-9]+$ && ${2:-} == docker ]] && { shift; exec "$@"; }\nexec %q "$@"\n' "$(command -v timeout)" >"$K/bin/timeout"
+chmod +x "$K/bin/timeout"
 sed "s#^export PATH=.*#export PATH=$K/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-keys.sh"
 : >"$K/reporter.log"
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/reporter.log" BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/by-hand.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed against the fake docker"; }
