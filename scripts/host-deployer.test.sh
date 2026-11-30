@@ -712,8 +712,11 @@ if [[ $(id -u) == 0 ]]; then
   # shellcheck disable=SC2016 # the fake reporter's own script body: its "$(...)" runs when it does, as the owner
   # Its own printf's slots are written %%s here: a bare %s would be filled (with nothing) by THIS printf, which has no
   # arguments, and the report would always say handed= write= swap= (the first root run on GitHub, BOS-2890).
+  # Root passes the folder inside the base64 BOSSMAN_REPORT_ENV block (NUL-separated KEY=value), never as a plain
+  # variable, so the fake decodes it as host-report.sh does; reading the plain variable saw nothing and always said
+  # handed=no (the second root run on GitHub, BOS-2890).
   # test-lines-ok: this fake reporter is SUPPOSED to fail to write and to swap the folder, and records that it did not
-  printf '#!/usr/bin/env bash\nd="${BOSSMAN_REPORT_DOCKER_DIR:-}"; have=no; w=no; s=no\n[ -n "$d" ] && [ -d "$d" ] && have=yes\n[ -n "$d" ] && [ -w "$d" ] && w=yes\n[ -n "$d" ] && printf x >>"$d/docker.keep.txt" 2>/dev/null && w=wrote\nrm -f "$d" 2>/dev/null && ln -s "$(dirname "$d")/target" "$d" 2>/dev/null && s=swapped\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": [], \\"dockerHanded\\": \\"%%s\\", \\"dockerWrite\\": \\"%%s\\", \\"dockerSwap\\": \\"%%s\\"}\\n" "$have" "$w" "$s"\n' >"$RO/src/scripts/host-report.sh"
+  printf '#!/usr/bin/env bash\nd="$(printf %%s "${BOSSMAN_REPORT_ENV:-}" | base64 -d | tr "\\000" "\\n" | sed -n "s/^BOSSMAN_REPORT_DOCKER_DIR=//p")"; have=no; w=no; s=no\n[ -n "$d" ] && [ -d "$d" ] && have=yes\n[ -n "$d" ] && [ -w "$d" ] && w=yes\n[ -n "$d" ] && printf x >>"$d/docker.keep.txt" 2>/dev/null && w=wrote\nrm -f "$d" 2>/dev/null && ln -s "$(dirname "$d")/target" "$d" 2>/dev/null && s=swapped\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": [], \\"dockerHanded\\": \\"%%s\\", \\"dockerWrite\\": \\"%%s\\", \\"dockerSwap\\": \\"%%s\\"}\\n" "$have" "$w" "$s"\n' >"$RO/src/scripts/host-report.sh"
   chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Root hands the folder over only when it recorded at least one docker read, so a machine whose docker does not
   # answer (no CLI, or no daemon) hands nothing: the reporter then cannot see the folder at all, which is also safe.
