@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, agents, companies, decisions, notifications, quotaSamples, reviewHolds, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, decisions, notifications, quotaSamples, reviewHolds, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { readWatchdogSettings } from "@boss-man/shared";
@@ -168,6 +168,22 @@ describe("the watchdog sweep (BOS-58)", () => {
     for (const m of [4, 3, 2]) await bounce(m);
     await ctx.watchdog.run();
     expect(await loopFlags()).toBe(1);
+  });
+
+  it("check time-outs and cancelled superseded runs are not send-backs (BOS-3154)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Slow check", systemState: "review", stateChangedAt: ctx.ago(240) });
+    // Two real send-backs: below the threshold on their own.
+    for (const m of [60, 55]) await ctx.db.insert(ticketReviews).values({ ticketId: t.id, reviewer: "Jane", verdict: "changes_requested", comments: [], fingerprints: [], createdAt: ctx.ago(m) });
+    // Many check returns with no failing test: a time-out and a run GitHub cancelled as superseded.
+    const rows = [50, 45, 40, 35, 30, 25].map((m, i) => ({
+      companyId: ctx.companyId, projectId: t.projectId, ticketId: t.id, kind: "pre_review", scope: "quick", commit: `c${i}`, tree: `t${i}`,
+      state: i % 2 ? "cancelled" : "timed_out", reason: i % 2 ? "superseded by a newer run" : "check timed out, no failing test", queuedAt: ctx.ago(m), endedAt: ctx.ago(m - 1),
+    }));
+    await ctx.db.insert(checkJobs).values(rows);
+    await ctx.watchdog.run();
+    const open = await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop"), eq(watchdogFlags.status, "open")));
+    expect(open).toHaveLength(0);
   });
 
   it("wakes the Scrum Master once per sweep with every due problem, and not at all when nothing trips", async () => {
