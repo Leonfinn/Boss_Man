@@ -34,14 +34,6 @@ case "$guard" in
   claim-wording) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R60, BOS-2737)" ;;
   *) echo "usage: scripts/check-guards.sh all|${guards// /|}" >&2; exit 2 ;;
 esac
-# Without installed packages pnpm prints only 'Command "vitest" not found', and the hint below would send the author to edit a
-# list that is fine: say what is wrong instead, with exit 2 (not run), as for a bad name.
-dir="${pkg#@boss-man/}"
-case "$dir" in shared) dir=packages/shared ;; ?*) dir="apps/$dir" ;; esac
-if [ -n "$pkg" ] && [ ! -e "$dir/node_modules/.bin/vitest" ] && [ ! -e node_modules/.bin/vitest ]; then
-  echo "check-guards: $guard not run: packages are not installed (no vitest in node_modules/.bin or $dir/node_modules/.bin). Run pnpm install --frozen-lockfile --prefer-offline from the repo root first." >&2
-  exit 2
-fi
 rc=0
 if [ "$guard" = test-lines ]; then
   node scripts/check-test-lines.mjs || rc=$?
@@ -51,6 +43,16 @@ else
   pnpm --filter "$pkg" exec vitest run "$file" || rc=$?
 fi
 [ "$rc" -eq 0 ] && exit 0
+# Without installed packages pnpm prints only 'Command "vitest" not found', and the hint below would send the author to edit a
+# list that is fine: say what is wrong instead, with exit 2 (not run), as for a bad name. Keyed on pnpm's own exit code for
+# "command not found" (254; a failing vitest exits 1) and a missing vitest file, so check-quick.test.sh's stub pnpm, which has
+# no node_modules, still runs the guard and gets its hint.
+dir="${pkg#@boss-man/}"
+case "$dir" in shared) dir=packages/shared ;; ?*) dir="apps/$dir" ;; esac
+if [ "$rc" -eq 254 ] && [ -n "$pkg" ] && [ ! -e "$dir/node_modules/.bin/vitest" ] && [ ! -e node_modules/.bin/vitest ]; then
+  echo "check-guards: $guard not run: packages are not installed (no vitest in node_modules/.bin or $dir/node_modules/.bin). Run pnpm install --frozen-lockfile --prefer-offline from the repo root first." >&2
+  exit 2
+fi
 case "$guard" in
   wake-classes)
     echo "guard: a wake reason in apps/server/src has no class. Add one line per reason to WAKE_CLASS in apps/server/src/services/wake-classes.ts" >&2
