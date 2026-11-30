@@ -4,7 +4,7 @@ import type { WatchdogRule, WatchdogSettings } from "@boss-man/shared";
 
 export type SnapTicket = {
   id: string;
-  state: "backlog" | "ready" | "in_progress" | "blocked" | "review" | "done";
+  state: "backlog" | "ready" | "in_progress" | "blocked" | "watching" | "review" | "done";
   assigneeAgentId: string | null;
   assignedToOwner: boolean;
   stateChangedAt: Date;
@@ -103,7 +103,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
 
   const trips: Trip[] = [];
   for (const x of snap.tickets) {
-    if (x.state === "done" || x.state === "backlog") continue;
+    // DR-080: Watching is Boss Man's own state for merged work; its end sweep closes or hands it back, so no rule applies.
+    if (x.state === "done" || x.state === "backlog" || x.state === "watching") continue;
     const add = (rule: WatchdogRule, detail: Trip["detail"] = {}) => trips.push({ ticketId: x.id, rule, detail: { ...detail, ...(holding.get(x.id) ? { holds: holding.get(x.id) } : {}) } });
     const since = x.stateChangedAt.getTime();
     const runs = (runsBy.get(x.id) ?? []).filter((r) => r.startedAt.getTime() <= t);

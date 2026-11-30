@@ -15,7 +15,7 @@ export function boardCardFields(t: typeof tickets.$inferSelect) {
   // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
   return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}) };
 }
-import { addsUsabilityCriterion, inWatch, isLiveCheckWait, watchEndsAt, withUsabilityCriterion,columnProblems, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, inWatch, isLiveCheckWait, watchEndsAt, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -293,7 +293,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
   }
 
   return {
-    async createProject(companyId: string, name: string, columns: ColumnSpec[] = DEFAULT_COLUMNS) {
+    async createProject(companyId: string, name: string, given: ColumnSpec[] = DEFAULT_COLUMNS) {
+      // DR-080: a column list from before the Watching state (an old client, the API) gets one, as import does.
+      const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
       return db.transaction(async (tx) => {
@@ -304,8 +306,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
     },
 
     /** Replaces the board's columns. Tickets keep their state and move to the first column showing it. */
-    async setColumns(projectId: string, columns: ColumnSpec[]) {
+    async setColumns(projectId: string, given: ColumnSpec[]) {
       await project(projectId);
+      // DR-080: the board editor may send a list without Watching; Boss Man fills that state, so add its column.
+      const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
       await db.transaction(async (tx) => {
@@ -600,7 +604,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),
-          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: inWatch(t, t.checksTicketId ? byId.get(t.checksTicketId) : null, now()), smRun: smRunAfter(stuckFlags.get(t.id)), assignee: t.assigneeAgentId ? (stuckAssignees.get(t.assigneeAgentId) ?? null) : null },
+          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: t.systemState === "watching" || inWatch(t, t.checksTicketId ? byId.get(t.checksTicketId) : null, now()), smRun: smRunAfter(stuckFlags.get(t.id)), assignee: t.assigneeAgentId ? (stuckAssignees.get(t.assigneeAgentId) ?? null) : null },
           now(),
         ),
         };
@@ -693,7 +697,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         blockerTicketId: childId,
         actor: { type: "agent", agentId: byAgentId },
       });
-      if (parent.systemState === "ready" || parent.systemState === "in_progress") await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
+      // DR-080: merged work never waits in Blocked; the link is still recorded above.
+      if ((parent.systemState === "ready" || parent.systemState === "in_progress") && !parent.mergeCommit) await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
     },
 
     /** Checks a parent for a new sub-task before it is created. */
@@ -732,7 +737,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (Number.isNaN(input.at.getTime())) throw new WorkError(422, "That isn't a valid time.");
       if (input.maxChecks !== undefined && (!Number.isInteger(input.maxChecks) || input.maxChecks < 1 || input.maxChecks > 20)) throw new WorkError(422, "maxChecks is 1 to 20.");
       // Blocked too (BOS-1171): a ticket that only waits should sit in Blocked and still be re-checked later.
-      if (t.systemState !== "in_progress" && t.systemState !== "review" && t.systemState !== "blocked") throw new WorkError(422, `A check can only be scheduled on a ticket that is in progress, in review or blocked; this one is ${t.systemState}.`);
+      // DR-080: Watching too (a watch's daily re-read).
+      if (t.systemState !== "in_progress" && t.systemState !== "review" && t.systemState !== "blocked" && t.systemState !== "watching") throw new WorkError(422, `A check can only be scheduled on a ticket that is in progress, in review, blocked or watching; this one is ${t.systemState}.`);
       if (!t.assigneeAgentId) throw new WorkError(422, "The ticket has no agent to wake.");
       if (input.by) {
         if (t.assigneeAgentId !== input.by.agentId) throw new WorkError(403, "Only the agent the ticket is assigned to can schedule a check.");

@@ -44,7 +44,8 @@ export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trig
         words ? or(eq(tickets.watchTrigger, trigger), and(isNull(tickets.watchTrigger), isNotNull(tickets.watchingFor))) : eq(tickets.watchTrigger, trigger),
         isNotNull(tickets.assigneeAgentId),
         // BOS-2417: a check ticket that took the watch of its parent (closed at go-live) has no merge of its own.
-        or(and(eq(tickets.systemState, "blocked"), isNotNull(tickets.mergeCommit)), and(ne(tickets.systemState, "done"), isNotNull(tickets.checksTicketId))),
+        // DR-080: Watching is where these wait now; Blocked with a merge until the watching sweep has moved the old rows.
+        or(eq(tickets.systemState, "watching"), and(eq(tickets.systemState, "blocked"), isNotNull(tickets.mergeCommit)), and(ne(tickets.systemState, "done"), isNotNull(tickets.checksTicketId))),
       ),
     );
   let woken = 0;

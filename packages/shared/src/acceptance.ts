@@ -340,6 +340,24 @@ export function longWatchPhrase(text: string): string | null {
 }
 
 /**
+ * DR-080 (BOS-3108): the length in days of the longest watch phrase in a criterion's text (as longWatchPhrase reads them;
+ * hours rounded up to whole days), or null when it names none. A duration watch ends this many days after go-live,
+ * plus a day, so its assignee always has the whole length to report.
+ */
+export function longWatchDays(text: string): number | null {
+  let most: number | null = null;
+  for (const m of text.matchAll(LONG_WATCH)) {
+    if (!m[1] && !m[4]) continue;
+    const n = WORD_NUMBERS[m[2]!.toLowerCase()] ?? Number(m[2]);
+    const unit = m[3]!.toLowerCase();
+    if ((unit === "hour" && n < 24) || n < 1) continue;
+    const days = unit === "week" ? n * 7 : unit === "hour" ? Math.ceil(n / 24) : n;
+    most = most === null ? days : Math.max(most, days);
+  }
+  return most;
+}
+
+/**
  * BOS-2797: the one list of future events an after-merge criterion can wait on, which open it as its own check ticket
  * exactly like a duration (BOS-2663 "after the next beta release", BOS-974 "one real install", BOS-2778/2779 "on the
  * next real update" each sat open or bounced until split by hand). A single go-live reading ("the live page shows X",

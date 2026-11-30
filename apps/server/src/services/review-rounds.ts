@@ -78,6 +78,7 @@ export async function migrations(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
         await db
           .select({ branch: tickets.branch })
           .from(tickets)
+          // watching: no (DR-080): a watching ticket's branch has merged, so it overlaps no open branch.
           .where(and(eq(tickets.companyId, t.companyId), eq(tickets.projectId, t.projectId), inArray(tickets.systemState, ["in_progress", "review", "blocked"]), isNotNull(tickets.branch)))
       )
         .map((o) => o.branch!)

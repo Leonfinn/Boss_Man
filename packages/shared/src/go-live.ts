@@ -129,8 +129,10 @@ export const GO_LIVE_WAIT_MAX_MS = 3 * 24 * 60 * 60 * 1000;
  * parent is merged and not cancelled (`checksParentMerged`, set by the server from the parent link; BOS-2417: a parent
  * closed at go-live leaves its check in the lane).
  */
+// DR-080 (BOS-3108): a ticket in the stored "watching" state is in the lane whatever else is true; Blocked/In progress
+// with a merge stay in it during the rollout (the sweep moves them), until step B reads the state alone.
 export const isLiveCheckWait = (t: { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null }): boolean =>
-  (t.systemState === "blocked" || t.systemState === "in_progress") && (!!t.mergeCommit || !!t.checksParentMerged);
+  t.systemState === "watching" || ((t.systemState === "blocked" || t.systemState === "in_progress") && (!!t.mergeCommit || !!t.checksParentMerged));
 
 /**
  * BOS-2934: which count of the "Merged, watching" lane a card is in. "go-live": merged, and it (or, for a check ticket,
@@ -156,6 +158,20 @@ export function eventWatchEndsAt(t: { watchUntil?: Date | string | null; liveAt?
   const from = t.liveAt ?? t.mergedAt;
   return from ? new Date(new Date(from).getTime() + EVENT_WATCH_DAYS * 24 * 60 * 60 * 1000) : null;
 }
+/**
+ * DR-080 (BOS-3108): when a duration watch ("over 3 days live", "a week on") ends, so it no longer watches for ever: the
+ * latest of the date the agent set, go-live + its length + a day, and go-live + WATCH_DEFAULT_DAYS. Null before go-live
+ * (or the merge, when no go-live was recorded).
+ */
+export function durationWatchEndsAt(t: { watchUntil?: Date | string | null; liveAt?: Date | string | null; mergedAt?: Date | string | null }, days: number): Date | null {
+  const from = t.liveAt ?? t.mergedAt;
+  if (!from) return null;
+  const at = new Date(from).getTime();
+  const ends = Math.max(at + (days + 1) * 24 * 60 * 60 * 1000, at + WATCH_DEFAULT_DAYS * 24 * 60 * 60 * 1000, t.watchUntil ? new Date(t.watchUntil).getTime() : 0);
+  return new Date(ends);
+}
+/** DR-080: the result Boss Man writes on a duration watch that ended with nothing reported. Not a fail. No . ; or , (one verdict). */
+export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the watch and covered by the merged tests (DR-080)";
 /** BOS-2288: events Boss Man knows that can wake a ticket in "Merged, watching" (set_ticket_state watch_trigger). */
 export const WATCH_TRIGGERS = ["gate_ci_failed", "github_main_failed", "host_script_live", "server_update", "runner_update"] as const;
 export type WatchTrigger = (typeof WATCH_TRIGGERS)[number];

@@ -132,6 +132,12 @@ export const BLOCKED_UNTIL_REASON_MAX = 240;
 /** "Blocked until" may be at most this many days ahead, so a ticket can't hide from the watchdog (BOS-77). */
 export const BLOCKED_UNTIL_MAX_DAYS = 30;
 export const BLOCKED_UNTIL_MAX_MS = BLOCKED_UNTIL_MAX_DAYS * 24 * 3_600_000;
+/**
+ * DR-080 (BOS-3108): an agent's date that holds a ticket in Blocked is at most this many days ahead, so Blocked holds only
+ * near, named waits; a longer wait goes to Backlog with a re-check date (BOS-2997), which keeps BLOCKED_UNTIL_MAX_DAYS.
+ */
+export const BLOCKED_DATE_MAX_DAYS = 3;
+export const BLOCKED_DATE_MAX_MS = BLOCKED_DATE_MAX_DAYS * 24 * 3_600_000;
 
 /**
  * Whether a ticket was parked on purpose, so a finished blocker must not start it (BOS-742): a

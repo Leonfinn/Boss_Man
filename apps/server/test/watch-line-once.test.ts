@@ -6,7 +6,7 @@
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { readVerdicts, watchGroup } from "@boss-man/shared";
+import { DURATION_WATCH_NOT_OBSERVED, readVerdicts, watchGroup } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, tickets, wakes } from "../src/db/schema.js";
@@ -125,7 +125,7 @@ describe("BOS-2934: old watches get an end date and close by themselves", () => 
     expect(readVerdicts(done.acceptanceCriteria as never, done.stateNote).map((r) => r.verdict)).toEqual(["pass", "pass"]);
   });
 
-  it("a real reading, another open criterion, an open owner card or a build not yet live are left to the assignee", async () => {
+  it("a real reading outside Watching or a build not yet live are left to the assignee; a duration watch past its end closes with the event one", async () => {
     const c = await setup();
     const at = new Date("2026-12-01T12:00:00Z");
     const read = await c.build({ criteria: [BEFORE, EVENT], at, liveDaysAgo: 20, note: "1 pass. 2 pass: saw the card on the 25 Nov failure" });
@@ -133,13 +133,14 @@ describe("BOS-2934: old watches get an end date and close by themselves", () => 
     const waiting = await c.build({ criteria: [BEFORE, EVENT], at, liveDaysAgo: null });
     await c.sweep(at);
     const r = await c.sweep(new Date(at.getTime() + 2 * DAY));
-    expect(r.builds.closed).toBe(0);
+    // DR-080 (BOS-3108): the duration watch ends too (go-live + 14 days has passed), so "other" closes after its notice.
+    expect(r.builds.closed).toBe(1);
     expect((await c.row(read.id)).systemState).toBe("blocked");
     expect((await c.row(waiting.id)).watchUntil).toBeNull();
-    // The event criterion gets its line, the duration watch still holds the ticket open for its assignee.
     const o = await c.row(other.id);
-    expect(o.systemState).toBe("blocked");
-    expect(readVerdicts(o.acceptanceCriteria as never, o.stateNote).map((x) => x.verdict)).toEqual(["pass", "pass", null]);
+    expect(o.systemState).toBe("done");
+    expect(readVerdicts(o.acceptanceCriteria as never, o.stateNote).map((x) => x.verdict)).toEqual(["pass", "pass", "pass"]);
+    expect(o.stateNote).toContain(`3 pass: ${DURATION_WATCH_NOT_OBSERVED}`);
   });
 });
 
@@ -178,7 +179,7 @@ describe("BOS-2962: every after-merge watch but a duration ends 7 days after go-
   ];
   const crit = (text: string) => ({ text, after: "merge" as const });
 
-  it("a build or check of any wording is warned, then closed as not observed; a duration watch is left alone; a re-run does nothing", async () => {
+  it("a build or check of any wording is warned, then closed as not observed; a duration watch runs to its longer end; a re-run does nothing", async () => {
     const c = await setup();
     const at = new Date("2026-12-01T12:00:00Z");
     const fresh = new Date(EVENT_CHECK_END_FROM.getTime() + HOUR);
@@ -189,9 +190,10 @@ describe("BOS-2962: every after-merge watch but a duration ends 7 days after go-
     const newBuild = await c.build({ criteria: [BEFORE, crit(UNMATCHED[1]!)], at, liveDaysAgo: 3, createdAt: fresh });
     const checked = await c.build({ criteria: [BEFORE, crit(UNMATCHED[3]!)], at, liveDaysAgo: 3, createdAt: fresh, note: "1 pass" });
     const k = await c.check(checked.id, 2, UNMATCHED[3]!, { createdAt: fresh });
-    // A duration watch, old and new, on a build and on a check: never ended by Boss Man.
-    const dur = await c.build({ criteria: [BEFORE, DURATION], at, liveDaysAgo: 30 });
-    const durBuild = await c.build({ criteria: [BEFORE, DURATION], at, liveDaysAgo: 30, createdAt: fresh });
+    // A duration watch, old and new, on a build and on a check, live 3 days: since DR-080 it ends too, but at its own
+    // longer end (go-live + 14 days, durationWatchEndsAt), so none of these passes touches it.
+    const dur = await c.build({ criteria: [BEFORE, DURATION], at, liveDaysAgo: 3 });
+    const durBuild = await c.build({ criteria: [BEFORE, DURATION], at, liveDaysAgo: 3, createdAt: fresh });
     const durCheck = await c.check(durBuild.id, 2, DURATION.text, { createdAt: fresh });
 
     expect(await c.sweep(at)).toMatchObject({ checks: { warned: 0, closed: 0 }, builds: { warned: 0, ended: 0 } });
