@@ -968,9 +968,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         throw e;
       }
       // BOS-3111: a watch that names an event subscribes to it (one row per ticket and event); a changed watch replaces the old rows.
+      // A move out of Blocked (the watch is over, or the ticket is back at work) drops its rows. watch_trigger always comes with watching_for here.
       if (watching_for?.trim()) {
         await unsubscribeTicket(db, ticketId).catch(() => undefined);
         await subscribeTicket(db, ticketId, watching_for.trim(), watch_trigger ?? null).catch(() => undefined);
+      } else if (state !== "blocked") {
+        await unsubscribeTicket(db, ticketId).catch(() => undefined);
       }
       // BOS-2179: record the branch's files and post any overlap notes owed. Advisory, not awaited: the move never waits on the runner for it.
       if (state === "review" && moved.changed) void review.recordFiles(ticketId).catch(() => undefined);

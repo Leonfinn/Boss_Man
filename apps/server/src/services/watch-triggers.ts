@@ -5,7 +5,7 @@ import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, or } from "drizzle-o
 import { WATCH_TRIGGERS, type WatchTrigger } from "@boss-man/shared";
 import { tickets, updateHolds } from "../db/schema.js";
 import type { Db } from "../db/client.js";
-import { markFired, subscribersOf } from "./event-subscriptions.js";
+import { markFired, pruneEndedSubscriptions, subscribersOf } from "./event-subscriptions.js";
 
 export type WatchNotify = (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
 
@@ -39,6 +39,7 @@ export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trig
   const words = UPDATE_WORDS[trigger];
   // BOS-3111: the subscription table is the record of who waits on which event; the trigger column and the words stay
   // as a second way in during the move (one wake per ticket either way).
+  await pruneEndedSubscriptions(db).catch(() => undefined);
   const subs = await subscribersOf(db, trigger);
   const rows = await db
     .select({ id: tickets.id, agentId: tickets.assigneeAgentId, title: tickets.title, watchingFor: tickets.watchingFor, watchTrigger: tickets.watchTrigger })

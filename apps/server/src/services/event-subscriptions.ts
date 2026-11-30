@@ -23,6 +23,12 @@ export async function unsubscribeTicket(db: Db, ticketId: string): Promise<void>
   await db.delete(eventSubscriptions).where(eq(eventSubscriptions.ticketId, ticketId));
 }
 
+/** Drops the rows of tickets that are done: a watch that ended by any route (end-sweep, close, merge) leaves no subscription. */
+export async function pruneEndedSubscriptions(db: Db): Promise<void> {
+  const ended = db.select({ id: tickets.id }).from(tickets).where(eq(tickets.systemState, "done"));
+  await db.delete(eventSubscriptions).where(inArray(eventSubscriptions.ticketId, ended));
+}
+
 /** Ticket ids subscribed to any event key that `trigger` fires. */
 export async function subscribersOf(db: Db, trigger: WatchTrigger): Promise<string[]> {
   const rows = await db.select({ key: eventSubscriptions.eventKey, ticketId: eventSubscriptions.ticketId }).from(eventSubscriptions);
@@ -43,11 +49,11 @@ export type DryRunUnmapped = { ticketId: string; title: string; watchingFor: str
  * Read-only: for every open watching ticket, the event it would subscribe to, and which watches match no event Boss
  * Man fires (listed, never guessed). Nothing is written.
  */
-export async function dryRunEventWatches(db: Db): Promise<{ mapped: DryRunRow[]; unmapped: DryRunUnmapped[] }> {
+export async function dryRunEventWatches(db: Db, companyId?: string): Promise<{ mapped: DryRunRow[]; unmapped: DryRunUnmapped[] }> {
   const rows = await db
     .select({ id: tickets.id, title: tickets.title, watchingFor: tickets.watchingFor, watchTrigger: tickets.watchTrigger })
     .from(tickets)
-    .where(and(ne(tickets.systemState, "done"), or(isNotNull(tickets.watchingFor), isNotNull(tickets.watchTrigger))));
+    .where(and(ne(tickets.systemState, "done"), or(isNotNull(tickets.watchingFor), isNotNull(tickets.watchTrigger)), companyId ? eq(tickets.companyId, companyId) : undefined));
   const have = new Set((await db.select({ k: eventSubscriptions.eventKey, t: eventSubscriptions.ticketId }).from(eventSubscriptions)).map((s) => `${s.k}|${s.t}`));
   const mapped: DryRunRow[] = [];
   const unmapped: DryRunUnmapped[] = [];

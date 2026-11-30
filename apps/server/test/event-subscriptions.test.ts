@@ -53,6 +53,22 @@ describe("one event wakes every subscribed ticket (BOS-3111)", () => {
     expect(await wakeWatchers(c.db, notify, "runner_update", "runner update")).toBe(0);
   });
 
+  it("a watch that ended (ticket done) leaves no subscription, and the status view carries the dry run", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const ended = await c.watcher("E", "the next real update");
+    const live = await c.watcher("F", "the next real update");
+    await subscribeTicket(c.db, ended, "the next real update", null);
+    await subscribeTicket(c.db, live, "the next real update", null);
+    const [co] = await c.db.select({ id: tickets.companyId }).from(tickets).where(eq(tickets.id, live));
+    const view = await c.serverStatus.status(co!.id);
+    expect(view.eventWatches?.mapped.map((m) => m.ticketId).sort()).toEqual([ended, live].sort());
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, ended));
+    const notify = async () => ({ status: "queued" });
+    expect(await wakeWatchers(c.db, notify, "server_update", "update ended")).toBe(1);
+    expect((await c.db.select().from(eventSubscriptions)).map((r) => r.ticketId)).toEqual([live]);
+  });
+
   it("a ticket with both the trigger column and a subscription is woken once", async () => {
     ctx = await setup();
     const id = await ctx.watcher("D", "an apply of the build");
