@@ -409,7 +409,7 @@ describe("runner swap in progress: every part of the page agrees (BOS-1558)", ()
 // wait, it never says "Try again once" or shows a blue Try again beside that advice; on an Update ready box it does
 // not make "Review and deploy" the main (blue) button, but keeps it pressable below the hold's words.
 describe("BOS-3079: one advice at a time while a hold is on", () => {
-  const held = (over: Partial<NonNullable<SelfDeployView["failureHolds"]>[number]> = {}) => ({ subject: "server_deploy" as const, commit: "aaaaaaa1", since: iso(-30), releaseBy: iso(90), outcome: null, notNow: true, words: "Held: the last server update failed at 15:30. Basil is looking into it. Trying again now may fail the same way, so wait until we tell you a retry is safe.", ...over });
+  const held = (over: Partial<NonNullable<SelfDeployView["failureHolds"]>[number]> = {}) => ({ subject: "server_deploy" as const, commit: "aaaaaaa1", since: iso(-30), failedAt: iso(-30), releaseBy: iso(90), outcome: null, notNow: true, words: "Held: the last server update (to aaaaaaaa) failed at {{at}}. Basil is looking into it. Trying again now may fail the same way, so wait until we tell you a retry is safe.", ...over });
   const failed = st({ result: "rolled_back", message: "Rolled back to abc12345: the smoke test failed" });
 
   it("failed with a hold that says to wait: one instruction (wait), no Try again, no 'Try again once'", () => {

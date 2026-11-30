@@ -216,34 +216,42 @@ export async function releaseHold(
   return { ok: true, hold: row, text };
 }
 
-/** "29 Nov, 17:57" in the reader's own clock: the atWords date and time, without the UTC restatement (BOS-3079). */
-function atLocalWords(at: Date) {
-  return at.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-}
+/**
+ * Where the failure time goes in a panel's words (BOS-3090). This text is built on the server, whose zone is not the
+ * owner's, so a live-read panel gets this token in place of the clock and the page swaps in the browser's own time.
+ */
+export const HOLD_TIME_TOKEN = "{{at}}";
 
-function failedWords(h: OwnerHold, localTime: boolean) {
+/**
+ * The failure named in one sentence, and the instant it happened so a screen can show it in the reader's own clock
+ * (BOS-3090). This runs on the server, so its own `toLocaleString` uses the server's zone, not the owner's; the panels
+ * get `failedAt` (an ISO string) and a `HOLD_TIME_TOKEN` where the time belongs, and format it in the browser.
+ */
+function failedWords(h: OwnerHold, localTime: boolean): { failed: string; failedAt: string | null } {
   const what = h.subject === "server_deploy" ? `The last server update (to ${short(h.commit)})` : `The last runner update (built from ${short(h.commit)})`;
   const how = h.result === "rolled_back" ? "was switched back" : h.result === "partial" ? "only half finished" : "failed";
-  return `${what} ${how} at ${localTime ? atLocalWords(h.createdAt) : atWords(h.createdAt)}`;
+  // A live-read panel gets the token, filled in by the page from `failedAt`; a card keeps the server's fixed
+  // "29 Nov, 17:57 UTC" so its words stay true wherever it is read.
+  return { failed: localTime ? `${what} ${how} at ${HOLD_TIME_TOKEN}` : `${what} ${how} at ${atWords(h.createdAt)}`, failedAt: localTime ? h.createdAt.toISOString() : null };
 }
 
 /**
  * The paragraph an update card raised under a hold opens with, and whether a retry is not recommended. Held (only the
  * owner's own button press raises a card then) and timed out both say a retry is not recommended yet: no card claims a
  * retry is safe unless an agent said so. BOS-3079: the advice is said once and names no button the owner can't see.
- * `localTime` is for screens read now (the Updates panel): the failure time in the reader's own clock, with no UTC
- * restated; a card keeps the server's fixed "29 Nov, 17:57 UTC" so its words stay true wherever it is read.
+ * `localTime` is for screens read now (the Updates panel): the words leave the failure time to `failedAt`, so the page
+ * renders it in the browser's zone (BOS-3090); a card keeps the server's fixed "29 Nov, 17:57 UTC".
  */
-export function holdCardLead(h: OwnerHold, commit: string, who: string, localTime = false): { lead: string; notNow: boolean } {
-  const failed = failedWords(h, localTime);
+export function holdCardLead(h: OwnerHold, commit: string, who: string, localTime = false): { lead: string; notNow: boolean; failedAt: string | null } {
+  const { failed, failedAt } = failedWords(h, localTime);
   // Only the owner's own button press raises a card for the very version an agent said not to retry.
   if (h.outcome === "do_not_retry" && commit.toLowerCase() === h.commit.toLowerCase())
-    return { lead: `${failed}, and it should not be tried again. ${h.releasedBy}: ${h.ownerText} A newer version is offered once there is one.`, notNow: true };
+    return { lead: `${failed}, and it should not be tried again. ${h.releasedBy}: ${h.ownerText} A newer version is offered once there is one.`, notNow: true, failedAt };
   // BOS-2609: `who` (pickupWords) says who is diagnosing it; nothing here claims someone is unless they are.
-  if (!h.releasedAt) return { lead: `Held: ${failed[0]!.toLowerCase()}${failed.slice(1)}. ${who} Trying again now may fail the same way, so wait until we tell you a retry is safe. If a card asks you for the update's log, answer that one first.`, notNow: true };
-  if (h.outcome === "unknown") return { lead: `${failed}. Nobody has confirmed the cause yet, so trying again may fail the same way: wait until we tell you a retry is safe. ${who}`, notNow: true };
-  if (h.outcome === "do_not_retry") return { lead: `${failed}, and that version won't be offered again. ${h.releasedBy}: ${h.ownerText}`, notNow: false };
-  return { lead: `${failed}. ${h.releasedBy} looked into it: ${h.ownerText}`, notNow: false };
+  if (!h.releasedAt) return { lead: `Held: ${failed[0]!.toLowerCase()}${failed.slice(1)}. ${who} Trying again now may fail the same way, so wait until we tell you a retry is safe. If a card asks you for the update's log, answer that one first.`, notNow: true, failedAt };
+  if (h.outcome === "unknown") return { lead: `${failed}. Nobody has confirmed the cause yet, so trying again may fail the same way: wait until we tell you a retry is safe. ${who}`, notNow: true, failedAt };
+  if (h.outcome === "do_not_retry") return { lead: `${failed}, and that version won't be offered again. ${h.releasedBy}: ${h.ownerText}`, notNow: false, failedAt };
+  return { lead: `${failed}. ${h.releasedBy} looked into it: ${h.ownerText}`, notNow: false, failedAt };
 }
 
 /** A card's record of the hold it was raised under, so a card whose wording is out of date can be replaced. */
