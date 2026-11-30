@@ -50,6 +50,7 @@ for t in "${tests[@]}"; do
   if [ "$rc" -eq 0 ] && [ "$as_root" = 1 ]; then
     for r in "${root_tests[@]}"; do
       [ "$t" = "$r" ] || continue
+      # Same scrubbed environment as the ordinary run (env -i), so root sees no GITHUB_* or token either.
       echo "test-shell: $t again as root (SHELL_TEST_AS_ROOT=1)" >>"$out"
       # shellcheck disable=SC2024  # the log is this user's file on purpose: only the test runs as root
       sudo -n env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 "${extra[@]}" SHELL_TEST_AS_ROOT=1 "$t" >>"$out" 2>&1 || rc=$?
