@@ -352,10 +352,19 @@ describe("What's new page", () => {
   it("renders the repo's real changelog with exactly one badge per entry, whatever the releases have labelled", () => {
     // The light check on the real file: it renders, and each entry has exactly one badge (a split day has two labels).
     const html = read("whats-new.html");
-    const entries = readChangelog(path.join(__dirname, "..", "..", "..", "CHANGELOG.md")).dates.length;
+    const changelog = readChangelog(path.join(__dirname, "..", "..", "..", "CHANGELOG.md"));
+    const expected = changelog.sections.reduce((n, s) => n + s.labels.length, 0);
     const rows = (html.match(/class="wn-badge-row/g) ?? []).length;
-    expect(rows).toBeGreaterThanOrEqual(entries);
+    expect(rows).toBe(expected);
     expect(html).not.toContain("WNLABEL"); // every label line became a badge, none leaked as a token
+    // The check bites: the same assertion fails when one entry renders with no badge, or with two.
+    const section = (h: string, from: number, to: number) => h.slice(from, to);
+    const firstRow = html.indexOf('class="wn-badge-row');
+    const noBadge = html.replace(/<p class="wn-badge-row[^>]*">[\s\S]*?<\/p>/, "");
+    expect((noBadge.match(/class="wn-badge-row/g) ?? []).length).toBe(expected - 1);
+    const tag = section(html, firstRow, html.indexOf("</p>", firstRow));
+    const twoBadges = html.replace(tag, tag + tag);
+    expect((twoBadges.match(/class="wn-badge-row/g) ?? []).length).toBe(expected + 1);
   });
 
   it("has the source-vs-image explainer box under the lead, with both panels and the Which do I have pointer", () => {
