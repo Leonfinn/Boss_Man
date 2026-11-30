@@ -45,7 +45,7 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { agedRank, duringUpdate, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
+import { AGE_RANK_CAP, agedRank, duringUpdate, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 
@@ -300,6 +300,8 @@ export function schedulerService(
     cancelRun?: (runId: string, reason?: string) => Promise<unknown>;
     /** BOS-2968: records the files a ticket's branch changes (the runner diff), read by the overlap hold before reviews open. */
     recordFiles?: (ticketId: string) => Promise<unknown>;
+    /** BOS-3143: a ticket whose same-file hold lifted goes back to review by itself when its branch is unchanged and merges cleanly (true: done, no wake). */
+    returnHeldToReview?: (ticketId: string) => Promise<boolean>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;
@@ -1969,7 +1971,10 @@ export function schedulerService(
           : [],
       );
       const urgentIds = new Set([...ticketFacts].filter(([, f]) => f.urgent).map(([id]) => id));
-      const rank = (w: (typeof queue)[number]) => agedRank(w.priority, wakeClassOf(w), t.getTime() - w.createdAt.getTime()) + (w.ticketId && urgentIds.has(w.ticketId) ? 1 : 0);
+      // BOS-3133: a resume of a cut-off run on a ticket goes ahead of fresh work, however long that has aged: the agent was
+      // told it would be woken, and a newly assigned ticket must not take its slot. Still behind the someone-is-waiting class.
+      const rank = (w: (typeof queue)[number]) =>
+        Math.max(agedRank(w.priority, wakeClassOf(w), t.getTime() - w.createdAt.getTime()) + (w.ticketId && urgentIds.has(w.ticketId) ? 1 : 0), w.reason === "resume" && w.ticketId ? AGE_RANK_CAP + 2 : 0);
       const first = (w: (typeof queue)[number]) => (wakeClassOf(w) === "waiting" ? 1 : 0);
       queue.sort((a, b) => first(b) - first(a) || rank(b) - rank(a) || a.createdAt.getTime() - b.createdAt.getTime());
 
@@ -2472,6 +2477,8 @@ export function schedulerService(
         await db.insert(activity).values({ companyId: cur.companyId, ticketId: cur.id, kind: "watchdog", summary: `Told ${cur.assigneeAgentId === null ? "nobody" : "the assignee"} that this ticket is free: it is parked on purpose, so it stays put.`, detail: { key } });
         return true;
       }
+      // BOS-3143: the same-file hold lifted: an unchanged, cleanly merging branch goes back to review with no author run.
+      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(ticketId).catch(() => false))) return true;
       if (!cur.assigneeAgentId) {
         const [anyLink] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, ticketId)).limit(1);
         if (!anyLink) return false;

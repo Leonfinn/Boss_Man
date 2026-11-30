@@ -25,6 +25,8 @@ export type SnapTicket = {
   unblockedAt?: Date | null;
   /** BOS-2875: refs of the in-progress tickets that fill the assignee's in-progress limit (set only while they are at it): this ready ticket is queued behind them. */
   queuedBehind?: string[];
+  /** BOS-3143: refs of the tickets whose merge holds this one before review (the same-file overlap hold, BOS-2968) while that merge is still ahead: it is held, not stalled. */
+  heldBehind?: string[];
   /** Send-backs so far. */
   bounces: number;
   /**
@@ -190,6 +192,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
       // the short limit. Handed straight to the Scrum Master: the slots are free and this work could have
       // started. The short grace lets the scheduler start it first; a ticket made ready with no blocker was
       // never waiting to be started, so it is left to the missed-work sweep.
+      // BOS-3143: held before review behind another ticket's merge (same files): it waits for that merge, so "no run started" is false news.
+      if (x.heldBehind?.length) continue;
       if (!runs.length && x.unblockedAt) {
         const idle = t - Math.max(since, x.unblockedAt.getTime());
         // BOS-2875: an assignee at their in-progress limit cannot start it: it is queued behind the tickets that fill their limit,

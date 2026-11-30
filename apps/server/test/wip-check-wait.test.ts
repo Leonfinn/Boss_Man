@@ -122,4 +122,34 @@ describe("tickets waiting on a queued check and the company limit (BOS-1479)", (
     await sweeps.resumeAfterUpdate(since);
     expect(woken).toEqual([plain.id]);
   });
+
+  // BOS-3133: a run the wrap-up told to end and then stopped ("cancelled") is resumed; a cancelled run nobody told is not.
+  it("an update's resume wake covers a cancelled run the wrap-up told, not one the owner stopped", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const woken: string[] = [];
+    const sweeps = sweepService(c.db, { wake: async (w) => void woken.push(w.ticketId!), isConnected: () => true, endRun: async () => ({}), endUnconfirmedCancels: async () => ({}), alert: async () => null });
+    const stopped = await c.ticket("in_progress");
+    const ownerStopped = await c.ticket("in_progress");
+    const since = new Date(Date.now() - 60_000);
+    const [told] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: stopped.id, startedAt: since, endedAt: new Date(), outcome: "cancelled" }).returning();
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: ownerStopped.id, startedAt: since, endedAt: new Date(), outcome: "cancelled" });
+    await sweeps.resumeAfterUpdate(since, [told!.id]);
+    expect(woken).toEqual([stopped.id]);
+  });
+
+  // BOS-3133: told is not enough: a cancelled run that ended before the wrap-up began is still not resumed, and a run with
+  // no ticket is never resumed (the wrap-up messages say so).
+  it("a told cancelled run that ended before the wrap-up began, or has no ticket, is not resumed", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const woken: string[] = [];
+    const sweeps = sweepService(c.db, { wake: async (w) => void woken.push(w.ticketId ?? "none"), isConnected: () => true, endRun: async () => ({}), endUnconfirmedCancels: async () => ({}), alert: async () => null });
+    const early = await c.ticket("in_progress");
+    const since = new Date(Date.now() - 60_000);
+    const [before] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: early.id, startedAt: new Date(since.getTime() - 120_000), endedAt: new Date(since.getTime() - 30_000), outcome: "cancelled" }).returning();
+    const [ticketless] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: null, startedAt: since, endedAt: new Date(), outcome: "cancelled" }).returning();
+    await sweeps.resumeAfterUpdate(since, [before!.id, ticketless!.id]);
+    expect(woken).toEqual([]);
+  });
 });

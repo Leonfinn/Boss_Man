@@ -27,6 +27,7 @@ import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
 import { waitLine } from "../ticket-wait-line";
+import { dayAndTimeWords } from "../dates";
 import { TicketWaitLine } from "../components/TicketWaitLine";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
@@ -1224,7 +1225,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 </div>
               )}
               {t.systemState === "blocked" && t.blockedUntil && (
-                <small className="muted" style={{ display: "block" }}>Blocked until {new Date(t.blockedUntil).toLocaleString()}{t.blockedUntilReason ? `: ${t.blockedUntilReason}` : ""}.</small>
+                <small className="muted" style={{ display: "block" }}>Blocked until {dayAndTimeWords(t.blockedUntil)}{t.blockedUntilReason ? `: ${t.blockedUntilReason}` : ""}.</small>
               )}
             </dd>
             <dt>
