@@ -672,6 +672,20 @@ export class SessionManager {
         );
         return;
       }
+      case "workspace.head": {
+        // BOS-3150: one rev-parse, no fetch or diff, for sweeps that only need the branch head.
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        ws.head({ projectId: command.projectId, ticketId: command.ticketId }).then(
+          (head) => reply(command.requestId, { ok: true, data: { head } }),
+          (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+        );
+        return;
+      }
       case "workspace.carried": {
         const reply = this.opts.reply ?? (() => {});
         const ws = this.opts.workspaces;

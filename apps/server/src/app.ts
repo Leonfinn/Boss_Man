@@ -1062,7 +1062,8 @@ export async function buildApp(opts: AppOptions) {
     // The owner's messages on tickets that nobody has answered (BOS-425).
     ownerReplies: (t) => ownerReplies.sweep(t),
     // Whether a run committed (BOS-612): the branch head from the runner that holds the worktree. Read only when a "looks stuck" card is being written.
-    branchHead: opts.branchHead ?? ((ticketId) => review.diff(ticketId).then((d) => d.head)),
+    // BOS-3150: the head alone (one rev-parse on a runner with "branch-head"), not a fetch and a full diff per ticket.
+    branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),
   });
   const work = workService(db, {
     // A blocked ticket wakes its assignee when it is freed, not when it is assigned.
@@ -1296,7 +1297,7 @@ export async function buildApp(opts: AppOptions) {
     wake: (agentId, w) => scheduler.notify(agentId, w),
     now: opts.now,
     log: (m) => app.log.warn(m),
-    branchHead: opts.branchHead ??((ticketId) => review.diff(ticketId).then((d) => d.head)),
+    branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)), // BOS-3150: cheap head read
     // BOS-2303: a ticket approved while this check ran merges (or goes back) as soon as the check ends.
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
     // BOS-2880: the hold also waits for GitHub's CI before review (built below), so a ticket is not opened for review ahead of it.
