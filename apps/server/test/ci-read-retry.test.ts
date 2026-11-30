@@ -35,6 +35,22 @@ describe("readCi (BOS-3132)", () => {
     expect(f.ciStatus).toHaveBeenCalledTimes(3);
   });
 
+  it("doubles the pause after each failure (no real waiting: the timer is stubbed)", async () => {
+    const delays: number[] = [];
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      delays.push(Number(ms));
+      fn(...args);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout);
+    try {
+      const f = fakeHosts([new GitHostError(500, "a"), new GitHostError(500, "b"), new GitHostError(500, "c"), passed]);
+      expect(await readCi(f.hosts, target, sha, { stopped: false }, timing)).toBe(passed);
+      expect(delays).toEqual([timing.retryMs, timing.retryMs * 2, timing.retryMs * 4]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("gives up after three retries (four reads) with an error carrying the last message", async () => {
     const f = fakeHosts([new GitHostError(502, "bad gateway"), new GitHostError(502, "bad gateway"), new GitHostError(502, "bad gateway"), new GitHostError(502, "the host is still down")]);
     expect(await readCi(f.hosts, target, sha, { stopped: false }, timing)).toEqual({ kind: "error", message: "the host is still down" });
