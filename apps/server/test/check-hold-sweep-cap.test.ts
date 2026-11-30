@@ -88,6 +88,7 @@ describe("check hold step with 30 tickets in the line and a 1 s head read (BOS-3
     }
     await hold.sweepProgress();
     await hold.sweep();
+    // test-lines-ok: spentMs is a counted clock (1000 per head read), not wall time, so machine speed can't change it
     expect(spentMs).toBeLessThan(STEP_TIMEOUT_MS);
     expect(spentMs).toBe(SWEEP_HEADS_MAX * 1000);
   });
