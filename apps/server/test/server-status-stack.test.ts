@@ -70,7 +70,7 @@ describe("server_status stack fields", () => {
   let close: (() => Promise<void>) | undefined;
   afterEach(async () => { await close?.(); close = undefined; });
 
-  async function status(deps: { colours?: () => Promise<BlueGreen>; status?: unknown; runnerUpdate?: unknown; cpuReserve?: () => Promise<unknown> }) {
+  async function status(deps: { colours?: () => Promise<BlueGreen>; status?: unknown; runnerUpdate?: unknown; cpuReserve?: () => Promise<unknown>; mergeChecks?: () => { running: number; waitingForGithub: number } }) {
     const opened = await openPglite();
     close = opened.close;
     const svc = serverStatusService(opened.db, {
@@ -79,6 +79,7 @@ describe("server_status stack fields", () => {
       deploy: async () => ({ enabled: true, pending: false, status: deps.status ?? null, available: null, runnerUpdate: deps.runnerUpdate ?? null }),
       colours: deps.colours,
       cpuReserve: deps.cpuReserve,
+      mergeChecks: deps.mergeChecks,
       commit: "dev", startedAt: new Date(0), now: () => NOW,
     });
     return svc.status(randomUUID());
@@ -121,5 +122,14 @@ describe("server_status stack fields", () => {
     expect((await status({ cpuReserve: async () => null })).cpuReserve).toBeNull();
     await close?.();
     expect((await status({})).cpuReserve).toBeNull();
+  });
+
+  // BOS-3116: with every seat waiting on GitHub CI the running figure is 0, so the GitHub waits are shown beside it.
+  it("shows merge checks running beside the merges waiting on GitHub CI (BOS-3116)", async () => {
+    const s = await status({ mergeChecks: () => ({ running: 0, waitingForGithub: 5 }) });
+    expect(s.mergeChecks).toEqual({ running: 0, waitingForGithub: 5 });
+    await close?.();
+    // No reader wired (older callers): null, never a guess.
+    expect((await status({})).mergeChecks).toBeNull();
   });
 });

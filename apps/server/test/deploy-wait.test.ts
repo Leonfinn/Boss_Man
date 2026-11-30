@@ -30,6 +30,7 @@ function world() {
     headroom: { version: 1, writtenAt: "", availableMb: 8000, needMb: 4096 } as Headroom | null,
     headroomAgeMs: 10_000,
     checks: 0,
+    ciWaiting: 0,
     runs: 0,
     status: null as DeployStatus | null,
     tip: B,
@@ -46,6 +47,7 @@ function world() {
   const deps: DeployWaitDeps = {
     headroom: async () => (w.headroom ? { ...w.headroom, writtenAt: new Date(clock().getTime() - w.headroomAgeMs).toISOString() } : null),
     checksRunning: async () => w.checks,
+    ciWaiting: async () => w.ciWaiting,
     openRuns: async () => w.runs,
     send: async (_ctx, id, opts) => {
       if (w.sendFails) throw new Error("disk full");
@@ -115,6 +117,18 @@ describe("deploy wait (BOS-420)", () => {
     offset += 15_000;
     expect((await svc.step())?.phase).toBe("sent");
     expect(w.sent).toEqual([{ id: ID, override: false }]);
+  });
+
+  // BOS-3116: merges waiting on GitHub CI use no machine, so they are counted on the line but never hold the update.
+  it("counts merges waiting on GitHub CI beside the running checks, without holding the update", async () => {
+    const { w, deps } = world();
+    w.ciWaiting = 5;
+    const svc = deployWaitService(db, deps);
+    const r = await svc.begin({ decisionId: ID, commit: B, fromCommit: A });
+    // The machine is still quiet: the update goes at once, even with five merges waiting on GitHub.
+    expect(r.phase).toBe("sent");
+    expect(w.sent).toEqual([{ id: ID, override: false }]);
+    expect(r.quiet?.ciWaiting).toBe(5);
   });
 
   it("too many runs is not quiet; the cap is the same number", async () => {

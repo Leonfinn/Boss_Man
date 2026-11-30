@@ -186,6 +186,15 @@ export async function imagesJobLines(this: ReviewSelf, ctx: ReviewCtx, ticketId:
   }
 }
 
+/**
+ * BOS-3116: how many of this server's merges are waiting on the git host's CI right now (BOS-1070). They use no check
+ * slot and no machine, so they are not "merge checks running": the owner's update line and server_status count them here,
+ * beside that figure, so a line waiting on GitHub does not look idle.
+ */
+export function ciWaitCount(ctx: Pick<ReviewCtx, "ciWaits">): number {
+  return [...ctx.ciWaits.values()].length;
+}
+
 /** Every merge this process has running, with its phase, for the merge queue screen (BOS-587). */
 export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[] }; turn?: TurnWait; pushingSince?: string }> {
   const { landings, phases, ciWaits, turnWaits } = ctx;
