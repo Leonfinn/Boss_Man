@@ -154,14 +154,13 @@ live_colour() {
 }
 
 # ---------------------------------------------------------------------------------------------------
-# The facts (BOS-427, BOS-541, BOS-419). The block from the BOS-419 note to its DEPLOYER_FACTS_END line is copied
-# word for word from scripts/host-deployer.sh by scripts/sync-host-report-facts.mjs; a test fails when the two copies
-# differ (BOS-2890). Everything after it, down to the "ownership" section, is this file's own.
-# POS_LINE (a line the sync replaces with the deployer's block).
+# The facts (BOS-427, BOS-541, BOS-419). This file is the ONLY place they are built (BOS-2890): the deployer keeps
+# none of this code, so a fix to what the report says changes an app file and never a script that runs as root. The
+# one thing shared with the deployer is the docker reads: root makes them (report_docker_facts) and records each under
+# dk_key of its arguments, and docker_read below looks them up by the same key. scripts/host-report.test.sh checks
+# that every read this file asks for is one root records, so a new read added here and not there fails the test.
 # BOS-419 (DR-008, DR-023, DR-024): more allowlisted host facts, as a JSON fragment that starts with ", " so it can be
-# appended to host.json. host_extra_facts (and the DEPLOYER_FACTS_END line after it) is kept in ONE piece by
-# scripts/host-report.sh, which is this text from here to there (a test keeps the two files equal): the report reads
-# the same facts whether it runs for a tick or by hand. Every section is optional and a section that fails is left
+# appended to host.json. The report reads the same facts whether it runs for a tick or by hand. Every section is optional and a section that fails is left
 # out, so an older server (which ignores unknown fields) and a host with no docker both still get a record. Nothing
 # here reads a key, token, auth file or the contents of .env: only the keys on the PORT_KEYS list below, and only
 # values that look like an address or a port. Everything it runs is fixed in this file; nothing comes from a
@@ -577,7 +576,6 @@ host_extra_facts() {
   out+="$sep\"checks\": {$checks}"
   printf '%s' "$out"
 }
-# DEPLOYER_FACTS_END (BOS-2890): everything from the BOS-419 note to here is copied into scripts/host-report.sh word
 # The machine's own name and, for the folders it knows, their owner, group, mode and role, read with `stat` only
 # (never their contents). The role is what the folder IS on this host, not what its name looks like: the install
 # folder holds the database backups by default, so it carries the "backups" role too. Every folder is optional: one

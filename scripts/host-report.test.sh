@@ -10,14 +10,13 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 has() { grep -qF -- "$2" "$1" || fail "$1 lacks: $2 (has: $(cat "$1" 2>/dev/null))"; }
 hasnt() { grep -qF -- "$2" "$1" >"$T/got" || true; [[ ! -s $T/got ]] || fail "$1 should not have: $2 (has: $(cat "$T/got"))"; }
 
-# 1. The facts block is ONE piece: the reporter's copy is the deployer's, word for word, and the tool that keeps it
-# so does what it says. Run it twice: a sync that nests a copy inside itself shows up here.
-node "$here/sync-host-report-facts.mjs" --check >"$T/check" 2>&1 || { cat "$T/check"; fail "host-report.sh and host-deployer.sh hold different facts blocks"; }
-# A sync that nests a copy inside itself is what once went wrong: two runs must give the same text. Checked on a copy,
-# so this test never writes to the file it is checking.
-cp "$here/host-report.sh" "$T/report.same"
-node -e 'import(process.argv[1]).then(m=>{const fs=require("fs");const f=process.argv[2];const s=fs.readFileSync(f,"utf8");const b=m.factsBlock(fs.readFileSync(process.argv[3],"utf8"),"d");fs.writeFileSync(f,m.withBlock(s,b));if(fs.readFileSync(f,"utf8")!==s)process.exit(1)})' "$here/sync-host-report-facts.mjs" "$T/report.same" "$here/host-deployer.sh" || fail "a second sync changed host-report.sh (it keeps its place line and writes nothing on a second run)"
-(cd "$here/.." && node --test scripts/sync-host-report-facts.test.mjs) >"$T/check" 2>&1 || { cat "$T/check"; fail "the facts-block tool failed its own tests"; }
+# 1. The facts are built in ONE place, this reporter (Rod, round 7): the deployer, which runs as root, holds none of
+# that code, so a fix to what the report says never changes a script that runs as administrator.
+for fn in host_extra_facts docker_read env_value file_sha256 PORT_KEYS; do
+  if grep -nE "^[[:space:]]*($fn\(\)|$fn=)" "$here/host-deployer.sh"; then fail "host-deployer.sh still defines $fn: the report's facts belong to host-report.sh only"; fi
+done
+grep -q 'DEPLOYER_FACTS_END' "$here/host-deployer.sh" && fail "host-deployer.sh still marks a copied facts block"
+grep -q '^host_extra_facts() {' "$here/host-report.sh" || fail "host-report.sh does not build the facts"
 
 # 2. Both files parse, and the reporter needs no root and no docker to be written at all.
 bash -n "$here/host-report.sh" || fail "host-report.sh does not parse"
@@ -45,6 +44,64 @@ printf 'mine\n' >"$I/secret.key"
 git -C "$I/src" remote add origin "ssh://git@git.example.test/repo.git"
 git -C "$I/src" config core.sshCommand "ssh -i $I/secret.key -o BatchMode=yes -o ConnectTimeout=2"
 unset BOSSMAN_DEPLOYER BOSSMAN_BACKUP_DIR BOSSMAN_DATA
+
+# 2a. The one coupling left between the two scripts (Rod, round 7): root makes the docker reads (report_docker_facts in
+# the deployer) and records each under dk_key of its arguments, and the reporter's docker_read looks each up by the
+# same key. A read the reporter asks for that root does not record is a fact that silently goes missing on every real
+# host, so: run the reporter by hand against a fake docker that logs the key of every call, run root's real
+# report_docker_facts against the same fake, and require every key the reporter asked for to be one root recorded.
+# The fake answers with a stopped server, an unhealthy database, an ntfy container and a running tailscale, so every
+# branch of the reads (exit codes, restart policy, health, networks, metrics, add-ons) is taken.
+K="$T/keys"; mkdir -p "$K/bin" "$K/root"
+cat >"$K/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+printf 'docker.%s\n' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)" >>"$FAKE_DOCKER_LOG"
+case "$*" in
+  "ps -a --filter label=com.docker.compose.project --format "*)
+    printf 'abc123def456\tbm-server-1\texited\tExited (1) 2 hours ago\t2 hours ago\tboss-man\tserver\t-\t-\n'
+    printf 'abc123def457\tbm-db-1\trunning\tUp 2 hours (unhealthy)\t2 hours ago\tboss-man\tdb\t-\t-\n' ;;
+  "ps -a --filter label=boss-man.launcher=1 --format "*) ;;
+  "ps -aq --filter label=com.docker.compose.project") printf 'abc123def456\nabc123def457\n' ;;
+  "ps --filter label=com.docker.compose.service=ntfy --format {{.Names}}") echo bm-ntfy-1 ;;
+  "ps --filter label=com.docker.compose.service=server --format {{.ID}}") echo abc123def456 ;;
+  "ps --filter label=com.docker.compose.service=server-"*) ;;
+  "ps -a --filter label=com.docker.compose.service=tailscale --format {{.ID}} {{.State}}") echo 'fedcba987654 running' ;;
+  "ps -a --filter label=com.docker.compose.service="*) ;;
+  "inspect -f {{range "*) echo bm_default ;;
+  "inspect -f {{.State.Health.FailingStreak}}"*) printf '3\n1 "probe failed"\n' ;;
+  "inspect -f {{.HostConfig.RestartPolicy.Name}}"*) echo unless-stopped ;;
+  "inspect -f {{.State.StartedAt}}"*) echo 2026-01-01T00:00:00Z ;;
+  "exec bm-ntfy-1 "*) echo 'ntfy_subscribers_total 2' ;;
+  *) echo 0 ;;
+esac
+FAKE
+chmod +x "$K/bin/docker"
+sed "s#^export PATH=.*#export PATH=$K/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-keys.sh"
+: >"$K/reporter.log"
+(cd "$I/src" && FAKE_DOCKER_LOG="$K/reporter.log" BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/by-hand.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed against the fake docker"; }
+: >"$K/root.log"
+# Root's own function, taken from the deployer as it is (with the add-on list and the two helpers it uses).
+(
+  eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
+  declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
+  PATH="$K/bin:$PATH" FAKE_DOCKER_LOG="$K/root.log" report_docker_facts "$K/root"
+)
+asked="$(sort -u "$K/reporter.log")"
+recorded="$(cd "$K/root" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
+[[ $(wc -l <<<"$asked") -ge 12 ]] || fail "the reporter made too few docker reads to compare ($(wc -l <<<"$asked")); the fake docker no longer takes every branch"
+missing="$(comm -23 <(printf '%s\n' "$asked") <(printf '%s\n' "$recorded"))"
+[[ -z $missing ]] || fail "the reporter asks for docker reads root never records (add them to report_docker_facts in host-deployer.sh): $missing"
+# And handed root's reads, the reporter says the same about the containers as when it read docker itself.
+(cd "$I/src" && FAKE_DOCKER_LOG="$K/handed.log" BOSSMAN_REPORT_DOCKER_DIR="$K/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/handed.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed on root's recorded reads"; }
+[[ ! -s $K/handed.log ]] || fail "handed root's reads, the reporter still ran docker itself"
+for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy": {'; do
+  a="$(grep -oF -- "$part" "$K/by-hand.json" >/dev/null && grep -o -- "${part}[^}]*" "$K/by-hand.json" | head -n 1)"
+  b="$(grep -o -- "${part}[^}]*" "$K/handed.json" | head -n 1 || true)"
+  [[ -n $a ]] || fail "the by-hand report has no $part section"
+  [[ $a == "$b" ]] || fail "handed root's reads, the $part section differs: by hand '$a', handed '$b'"
+done
+grep -qF '"unhealthy": 1' "$K/handed.json" || fail "the fake docker's unhealthy database was not counted"
+rm -f "$I/src/scripts/host-report-keys.sh"
 
 # 3. Run by hand, with nothing set: it writes the report, says nothing, and leaves a file Boss Man can read.
 out="$(cd "$I/src" && bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail "host-report failed when run by hand"; }
