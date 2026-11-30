@@ -164,6 +164,10 @@ describe("the watchdog sweep (BOS-58)", () => {
     await bounce(5);
     await ctx.watchdog.run();
     expect(await loopFlags()).toBe(0);
+    // Enough new real send-backs after the ruling make it a loop again.
+    for (const m of [4, 3, 2]) await bounce(m);
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(1);
   });
 
   it("wakes the Scrum Master once per sweep with every due problem, and not at all when nothing trips", async () => {
