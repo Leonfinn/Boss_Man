@@ -21,7 +21,7 @@ import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_
 import { getHold, WRAP_UP } from "./services/maintenance.js";
 import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
 import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriterion } from "./services/render-check-gate.js";
-import { readVerdicts } from "@boss-man/shared";
+import { readVerdicts, authorNewWordsRefusal } from "@boss-man/shared";
 import { renderCheckForMove } from "./services/render-check-move.js";
 import { ownerFacingFiles, SURFACES_MAX, surfacesProblem, surfacesRefusal } from "./services/surfaces-gate.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
@@ -30,6 +30,7 @@ import { wipQueuedNote } from "./services/agent-wip.js";
 import { moveTicket } from "./services/ticket-moves.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
+import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
 import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
 import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { addTicketDependency, blockedHolds, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
@@ -905,7 +906,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const [withRepo] = surfaces?.trim() ? [] : await db.select({ url: projects.repoUrl }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
         const ownerFacing = withRepo?.url ? ownerFacingFiles(await reads.diff(ticketId, scope.companyId).catch(() => ({ files: [] }))) : [];
         const surfacesRefused = ownerFacing.length ? surfacesRefusal(ownerFacing) : undefined;
-        if (r.refusal || guardRefusal || surfacesRefused) return fail([r.refusal, guardRefusal, surfacesRefused].filter(Boolean).join("\n\n"));
+        // BOS-3144: the "New words:" line the reviewer's approval needs (BOS-2709), asked of the author first. An unreadable diff skips it.
+        const wordsRefused = await reads.diff(ticketId, scope.companyId).then((d) => authorNewWordsRefusal(d.files.map((f) => f.path), summary), () => null);
+        if (r.refusal || guardRefusal || surfacesRefused || wordsRefused) return fail([r.refusal, guardRefusal, surfacesRefused, wordsRefused].filter(Boolean).join("\n\n"));
         if (surfaces?.trim()) summary = `${summary?.trim() ?? ""}\nSurfaces: ${surfaces.trim()}`;
         if (r.skipped) renderUnread = "\n\nThe branch's diff couldn't be read, so the screen-change check (BOS-2511) was skipped: if this changes a screen's layout, add a render test and before/after screenshots anyway; the reviewer will ask for them.";
         if (g.skipped && !r.skipped) renderUnread += "\n\nThe list-guard check (BOS-2522) couldn't run, so the queued quick check is the first to run the owner-controls, wake-classes and update-waits guards.";
@@ -973,6 +976,14 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       } catch (e) {
         if (e instanceof WorkError) return fail(e.message);
         throw e;
+      }
+      // BOS-3111: a watch that names an event subscribes to it (one row per ticket and event); a changed watch replaces the old rows.
+      // A move out of Blocked (the watch is over, or the ticket is back at work) drops its rows. watch_trigger always comes with watching_for here.
+      if (watching_for?.trim()) {
+        await unsubscribeTicket(db, ticketId).catch(() => undefined);
+        await subscribeTicket(db, ticketId, watching_for.trim(), watch_trigger ?? null).catch(() => undefined);
+      } else if (state !== "blocked") {
+        await unsubscribeTicket(db, ticketId).catch(() => undefined);
       }
       // BOS-2179: record the branch's files and post any overlap notes owed. Advisory, not awaited: the move never waits on the runner for it.
       if (state === "review" && moved.changed) void review.recordFiles(ticketId).catch(() => undefined);

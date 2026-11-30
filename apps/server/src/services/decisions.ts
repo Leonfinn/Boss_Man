@@ -2654,7 +2654,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     async answeredList(opts: { limit?: number; cursor?: string; q?: string; companyId?: string; id?: string; by?: "owner" | "ceo" | "auto" | "withdrawn"; kind?: string; weeks?: number } = {}) {
       const limit = Math.min(Math.max(opts.limit ?? 50, 1), 100);
       const when = sql<Date>`coalesce(${decisions.answeredAt}, ${decisions.createdAt})`;
-      const conds = [ne(decisions.status, "open")];
+      // (BOS-3136) A card the team withdrew was never answered, so it is not listed here: Decisions shows it under
+      // "Closed in the last 30 days" instead, and the owner should not read it twice. The "Withdrawn" filter and a
+      // #/decisions/<id> link still reach one.
+      const conds = [opts.by === "withdrawn" || opts.id ? sql`${decisions.status}::text <> 'open'` : sql`${decisions.status}::text = 'answered'`];
       if (opts.companyId) conds.push(eq(decisions.companyId, opts.companyId));
       // (BOS-2382) Who answered, what kind of card, and how far back (at most 8 weeks when asked).
       if (opts.by === "withdrawn") conds.push(eq(decisions.status, "withdrawn"));

@@ -191,7 +191,15 @@ describe("withdrawn owner cards tell the owner (DR-058)", () => {
   it("adds the undo wording when the card had steps", () => {
     const n = withdrawnNotice({ agent: "Brian", ticket: "BOS-83", reason: "Not needed.", replacedBy: { kind: "none" }, steps: ["Run it"], now: new Date("2026-11-12T20:30:00Z") });
     expect(n.text).toContain("Nothing you ran needs undoing.");
-    expect(n.until).toBe("2026-11-12T22:30:00.000Z");
+  });
+
+  // BOS-3136: a withdrawn card was never the owner's to act on, so it is not in the unfolded "Left your list recently"
+  // strip (which it would be while `until` is in the future); the "Closed in the last 30 days" fold lists it once.
+  it("is left out of the unfolded strip: its until is its own at, so the strip skips it", () => {
+    const now = new Date("2026-11-12T20:30:00Z");
+    const n = withdrawnNotice({ agent: "Brian", ticket: "BOS-83", reason: "Not needed.", replacedBy: { kind: "none" }, now });
+    expect(n.until).toBe(now.toISOString());
+    expect(Date.parse(n.until) > now.getTime(), "the strip only shows notices whose until is in the future").toBe(false);
   });
 
   it("parseReplacedBy accepts exactly one form", () => {

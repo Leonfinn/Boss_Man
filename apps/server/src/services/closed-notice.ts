@@ -186,12 +186,15 @@ export function withdrawnNotice(a: { agent: string; ticket?: string | null; reas
         ? `What happens instead: ${a.replacedBy.ref}: ${a.replacedBy.when.replace(/[.\s]+$/, "")}`
         : "What happens instead: nothing, it is no longer needed";
   const undo = a.steps?.length ? ` ${leftBehind(a.steps)}` : "";
+  // (BOS-3136) A withdrawn card was never the owner's to act on, so it does not belong in the unfolded "Left your
+  // list recently" strip (which is for a card the owner may have been mid-way through). Its `until` is its own `at`,
+  // so the strip skips it while the "Closed in the last 30 days" fold still lists it once, by CLOSED_KEEP_MS.
   return {
     why: "withdrawn",
     ...(a.replacedBy.kind === "card" ? { newer: { decisionId: a.replacedBy.id, label: a.newerLabel ?? "the newer card" } } : {}),
     text: `Withdrawn by ${a.agent}${a.ticket ? ` on ${a.ticket}` : ""}: ${reason}. ${instead}. You don't need to do anything for this card.${undo}`,
     at: a.now.toISOString(),
-    until: new Date(a.now.getTime() + NOTICE_MS).toISOString(),
+    until: a.now.toISOString(),
   };
 }
 
