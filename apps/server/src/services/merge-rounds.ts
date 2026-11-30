@@ -544,13 +544,20 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         if (o.kind === "stopped" || ciStop.stopped) return { kind: "stopped" };
         if (o.kind === "failed") {
           train.ciState(ticketId, prep.commit, "failed");
-          for (;;) {
-            if (ciStop.stopped) return { kind: "stopped" };
-            const v = train.ciFailure(ticketId);
-            if (v === "covered") return covered(train.ciCoveredBy(ticketId)!, o);
-            if (v === "restack") return { kind: "restack" };
-            if (v === "stands") break;
-            await pause();
+          // BOS-3115: publishAndWait cleared this seat's GitHub wait when its own run ended, but it is still waiting on GitHub
+          // CI: the runs of the members ahead decide its fate. Say so, not "building the merge copy or pushing".
+          ctx.ciWaits.set(ticketId, { since: Date.now(), waiting: [] });
+          try {
+            for (;;) {
+              if (ciStop.stopped) return { kind: "stopped" };
+              const v = train.ciFailure(ticketId);
+              if (v === "covered") return covered(train.ciCoveredBy(ticketId)!, o);
+              if (v === "restack") return { kind: "restack" };
+              if (v === "stands") break;
+              await pause();
+            }
+          } finally {
+            ctx.ciWaits.delete(ticketId);
           }
           if (ciStop.stopped) return { kind: "stopped" };
         }

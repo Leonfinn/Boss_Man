@@ -217,4 +217,17 @@ describe("holderPhase (BOS-2361)", () => {
     expect(holderPhase(ctx({ turn: true }), "a")).toBe("waiting for another ticket's landing turn");
     expect(holderPhase(ctx({ running: false }), "a")).toBe("no merge running");
   });
+
+  // BOS-3115: two stacked seats whose own check passed and that wait on GitHub CI (their landing phase is still "merging").
+  it("two stacked seats in the GitHub wait say so; a seat with no wait still says it is building or pushing", () => {
+    const c = {
+      landings: new Map([["a", { state: "running" }], ["b", { state: "running" }], ["c", { state: "running" }]]),
+      phases: new Map([["a", "merging"], ["b", "merging"], ["c", "merging"]]),
+      ciWaits: new Map([["a", { since: Date.parse("2026-11-30T11:06:10Z"), waiting: [] }], ["b", { since: Date.parse("2026-11-30T11:20:00Z"), waiting: [] }]]),
+      turnWaits: new Map(),
+    } as never;
+    expect(holderPhase(c, "a")).toBe("waiting for GitHub CI since 11:06 UTC");
+    expect(holderPhase(c, "b")).toBe("waiting for GitHub CI since 11:20 UTC");
+    expect(holderPhase(c, "c")).toBe("building the merge copy or pushing");
+  });
 });
