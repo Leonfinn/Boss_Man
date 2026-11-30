@@ -916,12 +916,13 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // A ticket waiting on the owner has to show in their Your review lane, which it only does through an open decision.
       // BOS-2967: the watch given with this move is stored by it, so a check ticket's watch counts as its hold already.
       const watchingNow = watching_for?.trim() ? true : undefined;
-      const blockedNow = state === "blocked" ? await blockedHolds(db, ticketId, { blockedUntil: until ?? null, watching: watchingNow }) : [];
+      const blockedNow = state === "blocked" || state === "watching" ? await blockedHolds(db, ticketId, { blockedUntil: until ?? null, watching: watchingNow }) : [];
       if (state === "blocked" && !blockedNow.length) {
         return fail(BLOCKED_REFUSAL);
       }
       // R36 (BOS-1679): a note that names a colleague needs a link to their ticket; a date only wakes this ticket's own agent.
-      if (state === "blocked") {
+      // DR-080: a Watching note too (BOS-2141 held it for the merged watch when that lived in Blocked).
+      if (state === "blocked" || state === "watching") {
         const named = await refusalForNamedAgent(db, { companyId: scope.companyId, agentId: scope.agentId, text: `${summary ?? ""}\n${blocked_reason ?? ""}`, holds: blockedNow });
         if (named) return fail(named);
         // BOS-2142: the same for a note that names only another ticket, on unmerged and merged-watch work alike.
