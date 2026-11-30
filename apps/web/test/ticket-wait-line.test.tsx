@@ -37,6 +37,9 @@ describe("ticket page wait line (BOS-3077)", () => {
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toMatch(/Merged and live\. Watching for: No spam message reaches the inbox for three days · until /);
     expect(line.textContent).toMatch(/not blocked/);
+    // BOS-3138: the day is in words, so "1 Dec" can't be read as 12 January.
+    expect(line.textContent).toMatch(/· until 1 Dec\b/);
+    expect(line.textContent).not.toMatch(/\d{1,2}[./]\d{1,2}[./]\d{2,4}/);
   });
 
   it("a split-out check ticket with no merge of its own, whose parent merged, says Watching for too", async () => {
@@ -50,6 +53,9 @@ describe("ticket page wait line (BOS-3077)", () => {
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toMatch(/^Blocked until .*: vendor fix lands\./);
     expect(line.textContent).toMatch(/carries on by itself/);
+    // BOS-3138: a day in words, a time to the minute, no seconds.
+    expect(line.textContent).toMatch(/^Blocked until 2 Dec, \d{2}:\d{2} (AM|PM): vendor fix lands\./);
+    expect(line.textContent).not.toMatch(/\d{1,2}[./]\d{1,2}[./]\d{2,4}|\d{2}:\d{2}:\d{2}/);
   });
 
   it("a ticket being checked says so and that reviewers are woken when it passes", async () => {
