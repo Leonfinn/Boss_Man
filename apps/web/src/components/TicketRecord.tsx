@@ -8,6 +8,8 @@ type Record_ = {
   capMicros: number | null;
   lastCheck: { result: "pass" | "fail"; scope: string; at: string | null } | null;
   filesChanged: number | null;
+  /** BOS-3123: set when the branch changes GitHub workflows: their new CI steps have not run yet. */
+  workflowWarning?: string | null;
 };
 
 /** Opens the page's "Changes" row, which holds the file list, and scrolls to it. */
@@ -53,6 +55,11 @@ export function TicketRecord({ ticketId }: { ticketId: string }) {
           ) : null}
         </li>
         )}
+        {hasCode && r.workflowWarning ? (
+          <li data-testid="record-workflow-warning" style={{ color: "var(--amber-ink, var(--red-ink))" }}>
+            {r.workflowWarning}
+          </li>
+        ) : null}
       </ul>
     </section>
   );

@@ -5,13 +5,13 @@ import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "../db/client.js";
-import { firstFailingLine } from "@boss-man/shared";
+import { changedWorkflowFiles, firstFailingLine, workflowWarningLine } from "@boss-man/shared";
 import { checkJobs, checkWorkers, costEvents, projects, runs, ticketTransitions, tickets } from "../db/schema.js";
 import { MERGE_HISTORY_PERIODS, mergeHistory } from "../services/merge-history.js";
 
 const IdParam = z.object({ id: z.string().uuid() });
 
-export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { filesChanged: (ticketId: string) => Promise<number | null> }) {
+export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { changedPaths: (ticketId: string) => Promise<string[] | null> }) {
   // BOS-2379: the Merge history page's read: the last 14 days of merges, read-only.
   // BOS-2473: optional ?days=7|14|30 (default 14); anything else is a 422.
   owner.get("/api/companies/:id/merge-history", async (req, reply) => {
@@ -47,12 +47,15 @@ export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { files
       .orderBy(desc(checkJobs.endedAt))
       .limit(1);
 
+    const paths = await deps.changedPaths(id).catch(() => null);
     return {
       runs: { total: r?.total ?? 0, errored: r?.errored ?? 0 },
       spendMicros: Number(spend?.micros ?? 0),
       capMicros: t.cap ?? t.projectCap ?? null,
       lastCheck: last ? { result: last.state === "passed" ? "pass" : "fail", scope: last.scope, at: last.at?.toISOString() ?? null } : null,
-      filesChanged: await deps.filesChanged(id).catch(() => null),
+      filesChanged: paths ? paths.length : null,
+      // BOS-3123: the line for a branch that changes GitHub workflows (its new CI steps first run on the merge copy).
+      workflowWarning: paths ? workflowWarningLine(changedWorkflowFiles(paths)) || null : null,
     };
   });
 
