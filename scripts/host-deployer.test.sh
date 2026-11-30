@@ -5,11 +5,11 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'kill "${hook_pid:-0}" 2>/dev/null || true; rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*"; [[ -z ${DEBUG:-} ]] || { cat "${DL:-/dev/null}" "$D/deployer.log"; }; exit 1; }
-# BOS-2890: CI runs this suite as root too (SHELL_TEST_AS_ROOT=1, .github/workflows/ci.yml). A real host finds the
+# BOS-2890: on GitHub, scripts/test-shell.sh runs this suite as root too (SHELL_TEST_AS_ROOT=1). A real host finds the
 # deployer folder at its default beside the checkout, both root-owned and at mode 755, and root runs the deployer there:
 # the deployer file, its config and folders are its neighbours. The temp root jumps around, so here the deployer has
 # to be told where it is. The only way this suite sets it for every run is that variable, and it has to be in this
-# file: test-shell.sh runs with `env -i`, and CI's `sudo -E` drops a variable set on the command line. BOSSMAN_TEST_OWNER
+# file: test-shell.sh runs it with `env -i`, as root too, so a variable set on the command line never arrives. BOSSMAN_TEST_OWNER
 # names the unprivileged account the root-only cases run the report as (default nobody).
 TEST_OWNER="${BOSSMAN_TEST_OWNER:-nobody}" BOSSMAN_DEPLOYER="$T/deployer"
 # gpush <repo> <push args...>: git push with git's stderr kept; a failed push ends the whole test, naming the helper
@@ -202,7 +202,7 @@ req() { # target commit [id]: write a request the way the server does
 status() { jget "$D/outbox/status.json" "$1"; }
 calls() { wc -l <"$STUB_LOG" | tr -d ' '; }
 
-# BOS-2890: as root (CI's SHELL_TEST_AS_ROOT step) only the fixture above and the root-only cases (1d) run. Every
+# BOS-2890: as root (test-shell.sh's root run on GitHub) only the fixture above and the root-only cases (1d) run. Every
 # other case is written for an unprivileged deployer and runs in the ordinary, unprivileged test-shell step: as root,
 # this fixture's checkout is root's, so root rightly refuses to run the report for it and the cases that read the
 # report a tick wrote (the hour-long repo-probe cache first) fail for that reason alone.
