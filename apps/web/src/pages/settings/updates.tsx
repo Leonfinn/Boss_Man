@@ -390,7 +390,8 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     const waitOnHold = !!readyHold && holdWaits(readyHold);
     const offerHint = rateLimited && view.deployWait ? `You can deploy again from ${atTime(view.deployWait.until)}.` : undefined;
     const offer = offered && !tied ? { primary: waitOnHold ? null : { id: "review-deploy" as const, label: "Review and deploy", blue: true, disabled: rateLimited, hint: offerHint }, normal: waitOnHold ? [{ id: "review-deploy-normal" as const, label: "Review and deploy anyway" }, ...queueNormal] : queueNormal } : { primary: null, normal: queueNormal };
-    const offerLine = offered && !tied ? " It can go in whenever you like; the button below is still there." : "";
+    // Says the wrap-up's own lift still stands, so it never reads as holding the ready update back.
+    const offerLine = offered && !tied ? " The update is ready: it can go in whenever you like, and this wrap-up still lifts by itself if you don't." : "";
     // BOS-2672: the box's words are the banner's, from the one tie record.
     if (wrap.wrapTie) {
       const words = wrapUpWords(wrap.wrapTie, n, atTime, maint.checks ?? 0, now);

@@ -185,7 +185,7 @@ describe("updateStatus: one row per state, first match wins", () => {
     const s = updateStatus(offered(), plain, null, NOW);
     expect(s.tag).toBe("Wrapping up");
     expect(s.primary).toMatchObject({ id: "review-deploy", label: "Review and deploy", blue: true });
-    expect(s.more).toContain("still there");
+    expect(s.more).toContain("still lifts by itself");
     expect(s.normal.map((b) => b.id)).toEqual([]);
     // The tied one too: a wrap-up the box places beside a ready update (its own tie is only the lifts-at time).
     const standaloneTie = { on: true, kind: "wrapup", deadline: iso(5), runs: 0, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [], wrapSince: iso(-5), wrapForUpdate: "none", wrapTie: { since: iso(-5), liftsAt: iso(55) } } as unknown as MaintenanceView;
