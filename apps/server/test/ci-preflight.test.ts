@@ -131,6 +131,62 @@ describe("GitHub CI before review (BOS-1664)", () => {
     expect(await s.svc.reviewRefusal(s.co, s.ticket)).toBeTruthy();
   });
 
+  describe("BOS-3141: a skip after a quick check that ran out of time is lifted by a later pass on the same commit", () => {
+    const fresh = (s: Awaited<ReturnType<typeof setup>>) =>
+      ciPreflightService(s.db, { hosts: { ciStatus: async () => ({ state: "passed", waiting: [], failed: [] }), failures: async () => [] } as never, timing: FAST, wake: (_a, w) => void s.wakes.push(w), context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }) });
+    const skipOnTimeout = async (s: Awaited<ReturnType<typeof setup>>) => {
+      await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+      const [job] = await s.db.update(checkJobs).set({ state: "stuck", reason: "ran past its time limit" }).where(eq(checkJobs.ticketId, s.ticket)).returning();
+      expect(await fresh(s).onQuickEnded(job!)).toBeUndefined();
+      const rows = await s.db.select().from(checkResults).where(eq(checkResults.ticketId, s.ticket));
+      expect(rows.filter((r) => r.kind === "ci_preflight_skipped")).toHaveLength(1);
+      return job!;
+    };
+
+    it("a later full check passing on that commit starts GitHub's run (no new commit needed)", async () => {
+      const s = await setup({ files: [wf], ci: "passed", quick: "none" });
+      const timedOut = await skipOnTimeout(s);
+      const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
+      const [full] = await s.db.insert(checkJobs).values({ companyId: s.co, projectId: t!.projectId, ticketId: s.ticket, kind: "pre_review", scope: "full", commit: timedOut.commit, tree: timedOut.tree, state: "passed" }).returning();
+      await fresh(s).onQuickEnded(full!);
+      await settled(s);
+      expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+      expect(s.wakes[0]!.note).toMatch(/passed/);
+    });
+
+    it("the recovery sweep also lifts it, so a ticket stuck before this fix clears without a new commit", async () => {
+      const s = await setup({ files: [wf], ci: "passed", quick: "none" });
+      const timedOut = await skipOnTimeout(s);
+      await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.id, timedOut.id));
+      await fresh(s).recover();
+      await settled(s);
+      expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+    });
+
+    it("asking again on the skipped commit waits afresh (hold and move to review read waiting), then a quick pass starts the run", async () => {
+      const s = await setup({ files: [wf], ci: "passed", quick: "none" });
+      const timedOut = await skipOnTimeout(s);
+      const svc = fresh(s);
+      expect(await svc.holdState(s.ticket, timedOut.commit)).toMatchObject({ state: "failed" });
+      await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+      expect(await svc.holdState(s.ticket, timedOut.commit)).toEqual({ state: "waiting" });
+      const [again] = await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.state, "queued")).returning();
+      expect(again).toBeDefined();
+      await svc.onQuickEnded(again!);
+      await settled(s);
+      expect(s.publish).toHaveBeenCalledWith("mergecommit1");
+    });
+
+    it("with no pass yet, a second check ending badly records no second skip", async () => {
+      const s = await setup({ files: [wf], ci: "passed", quick: "none" });
+      const timedOut = await skipOnTimeout(s);
+      await fresh(s).onQuickEnded(timedOut);
+      const rows = await s.db.select().from(checkResults).where(eq(checkResults.ticketId, s.ticket));
+      expect(rows.filter((r) => r.kind === "ci_preflight_skipped")).toHaveLength(1);
+      expect(s.publish).not.toHaveBeenCalled();
+    });
+  });
+
   it("a failing run names the failed jobs in the wake and keeps the move to review refused", async () => {
     const s = await setup({ files: [{ path: "apps/runner/Dockerfile", added: 1, removed: 0 }], ci: "failed" });
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
