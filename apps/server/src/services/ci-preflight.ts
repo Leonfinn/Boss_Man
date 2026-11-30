@@ -45,6 +45,11 @@ export type PreflightDeps = {
   log?: (line: string) => void;
   /** BOS-2880: settles a ticket held as "Being checked" once a run has ended (check-hold's settle); without it the agent is woken as before. */
   settleHold?: (ticketId: string) => PromiseLike<"released" | "bounced" | "waiting" | "none"> | "released" | "bounced" | "waiting" | "none";
+  /**
+   * BOS-3118: starts the merge of a ticket approved while this run went (review-holds pendingPreflight held it, since the
+   * merge's own push to the same bossman-ci branch would cancel this run). Without it the release sweep does it a little later.
+   */
+  releaseHolds?: (ticketId: string) => PromiseLike<unknown> | unknown;
 };
 
 /** BOS-2880: where GitHub's CI before review stands for a commit, as the "Being checked" hold reads it. */
@@ -193,6 +198,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       .finally(async () => {
         await ctx.unpublish().catch(() => undefined);
         if (running.get(t.id)?.done === done) running.delete(t.id);
+        // BOS-3118: only now, with the result recorded and the branch removed, may a merge held for this run push its own.
+        await Promise.resolve(deps.releaseHolds?.(t.id)).catch(() => undefined);
       });
     running.set(t.id, { head, done });
     return true;
