@@ -202,6 +202,11 @@ req() { # target commit [id]: write a request the way the server does
 status() { jget "$D/outbox/status.json" "$1"; }
 calls() { wc -l <"$STUB_LOG" | tr -d ' '; }
 
+# BOS-2890: as root (CI's SHELL_TEST_AS_ROOT step) only the fixture above and the root-only cases (1d) run. Every
+# other case is written for an unprivileged deployer and runs in the ordinary, unprivileged test-shell step: as root,
+# this fixture's checkout is root's, so root rightly refuses to run the report for it and the cases that read the
+# report a tick wrote (the hour-long repo-probe cache first) fail for that reason alone.
+if ((EUID != 0)); then
 # 1. No request: publishes what is waiting on main, and nothing else.
 host
 [[ $(jget "$D/outbox/available.json" tip) == "$c1" && $(jget "$D/outbox/available.json" deployed) == "$base" ]] || fail "available.json tip/deployed"
@@ -597,6 +602,7 @@ cp "$here/host-report.sh" "$T/default-install/src/scripts/"
 mv "$D_default" "$T/default-install/deployer"
 env -u BOSSMAN_DEPLOYER BOSSMAN_BACKUP_DIR="" bash "$T/default-install/src/scripts/host-report.sh" >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report exited non-zero (default layout)"; }
 node -e 'const h=require(process.argv[1]);const p=process.argv[2];const r=h.ownership.find(o=>o.path===p);if(!r)process.exit(1);const want=["backups","install"];const got=r.roles||[];if(got.join(",")!==want.join(",")){console.error("roles: "+got.join(","));process.exit(2)}' "$T/default-install/deployer/outbox/host.json" "$(cd "$T/default-install" && pwd)" || fail "default install folder roles: $(cat "$T/default-install/deployer/outbox/host.json")"
+fi # the unprivileged cases 1 to 1c
 
 # 1d. BOS-2890 review (Jane's blocking 1 and 2): run as root, with a checkout owned by another user and a deployer
 # that is root's. The reporter runs as that user; a leftover child it leaves holds no lock and stretches no tick; a
@@ -606,6 +612,9 @@ if [[ $(id -u) == 0 ]]; then
   # BOS-2890: the root cases read the deployer folder from the variable the suite starts every run with (the file's
   # top), unlike the cases above it, which name it each time.
   export BOSSMAN_DEPLOYER="$T/deployer"
+  # mktemp -d makes $T root 700, so the checkout's owner could not even reach its own checkout below it. A real
+  # install folder is 755 (docs/09); $T stands in for the folder above it.
+  chmod 755 "$T"
   RO="$T/root-install"; mkdir -p "$RO/src/scripts" "$RO/deployer/inbox" "$RO/deployer/outbox" "$RO/deployer/state"
   cp "$here/host-report.sh" "$here/host-deployer.sh" "$RO/src/scripts/"
   printf '#!/usr/bin/env bash\n' >"$RO/src/scripts/deploy.sh"
@@ -643,10 +652,11 @@ if [[ $(id -u) == 0 ]]; then
   printf '#!/usr/bin/env bash\nid -u >"%s/probe-as-uid"\nexit 255\n' "$T" >"$T/probe-ssh"; chmod +x "$T/probe-ssh"
   chown "$TEST_OWNER" "$T/probe-ssh"
   chmod 777 "$T"
-  env HOME="$T" git -C "$RO/src" init -q
-  env HOME="$T" git -C "$RO/src" config core.sshCommand "$T/probe-ssh"
+  # The checkout is the owner's, so root's git needs safe.directory to set it up (git refuses another user's repo).
+  env HOME="$T" git -c safe.directory='*' -C "$RO/src" init -q
+  env HOME="$T" git -c safe.directory='*' -C "$RO/src" config core.sshCommand "$T/probe-ssh"
   # test-lines-ok: a second `remote add` for an origin that already exists should fail, and its message is not the subject
-  env HOME="$T" git -C "$RO/src" remote add origin "ssh://someone@git.example.test/repo.git" 2>/dev/null
+  env HOME="$T" git -c safe.directory='*' -C "$RO/src" remote add origin "ssh://someone@git.example.test/repo.git" 2>/dev/null
   chown -R "$TEST_OWNER" "$RO/src"
   rm -f "$T/probe-as-uid" "$RO/deployer/state/repo-probe"
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
@@ -666,7 +676,9 @@ if [[ $(id -u) == 0 ]]; then
   printf '#!/usr/bin/env bash\nsetsid sleep 600.%s &\nprintf "{\\"version\\": 1, \\"name\\": \\"x\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": []}\\n"\n' "$detach_marker" >"$RO/src/scripts/host-report.sh"
   chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   t0="$(date +%s)"
-  "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true # a tick takes the lock first
+  # The tick runs in the root install, whose lock is checked below (it reported first thing, so the detaching reporter
+  # does run); a tick in $T/deployer would have checked a lock it never took.
+  env BOSSMAN_DEPLOYER="$RO/deployer" "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true # a tick takes the lock first
   took=$(($(date +%s) - t0))
   flock -n "$RO/deployer/lock" true || fail "a leftover reporter child kept the deploy lock (BOS-2890, Jane's blocking 1)"
   ((took < 120)) || fail "a leftover reporter child stretched the tick past its limit ($took s) (BOS-2890)"
@@ -785,6 +797,9 @@ if [[ $(id -u) == 0 ]]; then
     has "$RO/deployer/outbox/host.json.stale" "no usable report"
   done
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
+  # The rest of the suite is the unprivileged deployer's (see above case 1): it ran in the ordinary step.
+  echo "host-deployer.test.sh: ok (root-only cases)"
+  exit 0
 fi
 
 # 2. A good server request runs the fixed action, writes status and history, and stays quiet on success.
