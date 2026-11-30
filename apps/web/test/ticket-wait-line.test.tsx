@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Company } from "../src/api";
 import { Ticket } from "../src/pages/Ticket";
@@ -18,13 +18,13 @@ const company: Company = { id: "c1", name: "App Co", mission: null, paused: fals
 // Built from local parts so "1 Dec" holds in any zone (a fixed Z instant is a different day east of UTC).
 const dec1 = new Date(2026, 11, 1, 9, 0).toISOString();
 
-function show(over: Record<string, unknown>) {
+function show(over: Record<string, unknown>, waitsOn: unknown[] = []) {
   const at = new Date().toISOString();
   const ticket = { id: "t1", title: "Fix typo", systemState: "in_progress", risk: "low", repoUrl: null, defaultBranch: "main", branch: null, landing: "merge", ownerSignoff: false, projectId: "p1", project: "App", companyId: "c1", assignee: "Ada", assigneeAgentId: "a1", createdAt: at, lastActivityAt: at, monitorAttempts: 0, monitorMax: 5, ...over };
   stubFetchByUrl({
     "/api/tickets/t1": ticket,
     "/api/tickets/t1/reviews": [],
-    "/api/tickets/t1/links": { waitsOn: [], blocks: [], blockedBy: [] },
+    "/api/tickets/t1/links": { waitsOn, blocks: [], blockedBy: [] },
     "/api/tickets/t1/messages": { live: null, items: [] },
     "/api/tickets/t1/*": [],
     "/api/companies/c1/merge-queue/t1/status": { statusLine: null },
@@ -74,6 +74,25 @@ describe("ticket page wait line (BOS-3077)", () => {
     await screen.findByText("Fix typo");
     expect(screen.queryByTestId("ticket-wait-line")).toBeNull();
   });
+
+  it("a Watching task with an open card names the question and links to the card (BOS-3157)", async () => {
+    show(
+      { systemState: "blocked", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 },
+      [{ dependencyId: "d1", kind: "decision", id: "card-1", title: "Shall I keep watching another week?\nSecond line", state: "open", open: true, link: "#/decisions/card-1" }],
+    );
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain("One question is waiting for you: Shall I keep watching another week?.");
+    expect(line.textContent).not.toContain("needs nothing from you");
+    const link = within(line).getByTestId("ticket-wait-line-card-link");
+    expect(link.getAttribute("href")).toBe("#/decisions/card-1");
+  });
+
+  it("a Watching task with no open card still says it needs nothing from the owner (BOS-3157)", async () => {
+    show({ systemState: "blocked", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 });
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toContain("needs nothing from you");
+    expect(within(line).queryByTestId("ticket-wait-line-card-link")).toBeNull();
+  });
 });
 
 describe("page and Board card use the same words (BOS-3077)", () => {
@@ -101,5 +120,26 @@ describe("waitLine", () => {
   });
   it("a blocked ticket with no date has no line (its blockers are shown elsewhere)", () => {
     expect(waitLine({ systemState: "blocked" }, false)).toBeNull();
+  });
+});
+
+describe("watching line and an open owner card (BOS-3157)", () => {
+  const watching = { systemState: "blocked", mergeCommit: "a", watchingFor: "No spam reaches the inbox", watchUntil: dec1 };
+  const card = { id: "card-1", question: "Shall I keep watching another week?" };
+
+  it("still says it needs nothing from the owner when no card is open", () => {
+    const line = waitLine(watching, false)!;
+    expect(line.ownerAction).toContain("needs nothing from you");
+    expect(line.text).not.toMatch(/question is waiting/);
+    expect(line.cardLink).toBeUndefined();
+  });
+
+  it("names the open question and links to its card, instead of saying nothing is needed", () => {
+    const line = waitLine(watching, false, card)!;
+    expect(line.kind).toBe("watching");
+    expect(line.text).toContain("Watching for: No spam reaches the inbox");
+    expect(line.text).toContain(`One question is waiting for you: ${card.question}.`);
+    expect(line.ownerAction).not.toContain("needs nothing from you");
+    expect(line.cardLink).toBe("#/decisions/card-1");
   });
 });

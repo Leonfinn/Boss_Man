@@ -746,7 +746,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const beingChecked = !!t.checkHoldAt && !open.length;
   const approvedMerging = !beingChecked && !open.length && !heldNotOwner && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing" && !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
   const earlyDecide = beingChecked || approvedMerging;
-  const wait = waitLine(t, open.length > 0);
+  // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.
+  const openCard = (links.data?.waitsOn ?? []).find((w) => w.kind === "decision" && w.open);
+  const wait = waitLine(t, open.length > 0, openCard ? { id: openCard.id, question: openCard.title.split("\n")[0]!.trim() } : null);
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
     setBusy(true);

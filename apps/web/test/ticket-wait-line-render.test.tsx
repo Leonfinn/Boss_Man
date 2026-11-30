@@ -49,10 +49,13 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const merged: WaitLineTicket = { systemState: "blocked", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: "2026-12-01T09:00:00Z" };
 const blockedUntil: WaitLineTicket = { systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "the vendor ships the fix on 12/2, then the agent retries the import" };
 const checking: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" };
-const states = { watching: merged, "blocked-until": blockedUntil, checking };
+const watchingWithCard: WaitLineTicket = { ...merged };
+const states = { watching: merged, "watching-card": watchingWithCard, "blocked-until": blockedUntil, checking };
+// BOS-3157: the same watching facts, with an open owner card, in a block of its own.
+const card = { id: "card-1", question: "Shall I keep watching another week?" };
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${Object.entries(states)
-  .map(([k, t]) => `<section data-state="${k}"><header class="page-head"><div><p class="label">Fernleaf · task · FERN-18</p><h1>A ticket title</h1></div></header>${renderToStaticMarkup(<TicketWaitLine wait={waitLine(t, false)!} />)}</section>`)
+  .map(([k, t]) => `<section data-state="${k}"><header class="page-head"><div><p class="label">Fernleaf · task · FERN-18</p><h1>A ticket title</h1></div></header>${renderToStaticMarkup(<TicketWaitLine wait={waitLine(t, false, k === "watching-card" ? card : null)!} />)}</section>`)
   .join("")}</main></body></html>`;
 
 const read = () =>
@@ -87,11 +90,16 @@ describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-30
         expect(first.state).toBe("watching");
         expect(first.bottom).toBeLessThanOrEqual(d.viewport.height);
         for (const g of got) {
-          expect(g.text).toMatch(/Nothing|Reviewers are woken/);
+          expect(g.text).toMatch(/Nothing|needs nothing|Reviewers are woken/);
           expect(g.overflow).toBeLessThanOrEqual(1);
           expect(g.pageOverflow).toBeLessThanOrEqual(1);
           expect(g.inside).toBe(true);
         }
+        // BOS-3157: with a card open on the ticket, the line names the question and links to it, and never says nothing is needed.
+        const withCard = got.find((g) => g.state === "watching-card")!;
+        expect(withCard.text).toContain("One question is waiting for you: Shall I keep watching another week?.");
+        expect(withCard.text).not.toContain("needs nothing from you");
+        expect(got.find((g) => g.state === "watching")!.text).toContain("needs nothing from you");
         if (scratch) await page.screenshot({ path: `${scratch}/ticket-wait-line-${d.name}.png` });
       } finally {
         await page.close();
