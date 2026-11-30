@@ -1399,6 +1399,11 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .ticket-props dd { margin: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; padding-top: 4px; }
 .ticket-props dd select { align-self: stretch; }
 .ticket-props select { width: 100%; min-height: 40px; }
+/* The Blocked form (BOS-3165): its box, date field and hint take the column's width instead of their own
+   229px, which ran past the panel's edge on a desktop and scrolled the page sideways. A text or date field
+   keeps its intrinsic width by default; `box-sizing` keeps the padding inside the width. */
+.ticket-props dd > div { min-width: 0; max-width: 100%; }
+.ticket-props dd > div > input { box-sizing: border-box; width: 100%; max-width: 100%; }
 .props-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .props-head .section-label { margin: 0; }
 #ticket-props-body { display: flex; flex-direction: column; gap: 8px; }
