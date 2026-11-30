@@ -13,7 +13,7 @@ import { clearMergeCards } from "./decisions.js";
 import { MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
-import { mainGen, trainFor, type RestackWhy, type TrainClash } from "./merge-train.js";
+import { mainGen, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
@@ -22,6 +22,30 @@ import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { COVERED_WHY, type CiStepParts, type Early } from "./merge-ci-step.js";
 import type { CiOutcome, CiStop } from "./ci-publish.js";
+
+/**
+ * BOS-3115: a train seat whose own GitHub run failed still waits on GitHub CI: the runs of the members ahead decide its fate.
+ * Records that wait (landing status and server_status read ciWaits) while it loops on the train's verdict, and clears it on every exit.
+ */
+export async function waitOutFailedSeat(
+  ciWaits: Map<string, { since: number; waiting: string[] }>,
+  train: Pick<MergeTrain, "ciFailure">,
+  ticketId: string,
+  ciStop: { stopped: boolean },
+  pause: () => Promise<unknown>,
+): Promise<"stopped" | "covered" | "restack" | "stands"> {
+  ciWaits.set(ticketId, { since: Date.now(), waiting: [] });
+  try {
+    for (;;) {
+      if (ciStop.stopped) return "stopped";
+      const v = train.ciFailure(ticketId);
+      if (v !== "wait") return v;
+      await pause();
+    }
+  } finally {
+    ciWaits.delete(ticketId);
+  }
+}
 
 /**
  * BOS-2479: marks the merge as pushing for the length of a runner call that can push to main, the only time a runner swap
@@ -546,19 +570,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           train.ciState(ticketId, prep.commit, "failed");
           // BOS-3115: publishAndWait cleared this seat's GitHub wait when its own run ended, but it is still waiting on GitHub
           // CI: the runs of the members ahead decide its fate. Say so, not "building the merge copy or pushing".
-          ctx.ciWaits.set(ticketId, { since: Date.now(), waiting: [] });
-          try {
-            for (;;) {
-              if (ciStop.stopped) return { kind: "stopped" };
-              const v = train.ciFailure(ticketId);
-              if (v === "covered") return covered(train.ciCoveredBy(ticketId)!, o);
-              if (v === "restack") return { kind: "restack" };
-              if (v === "stands") break;
-              await pause();
-            }
-          } finally {
-            ctx.ciWaits.delete(ticketId);
-          }
+          const v = await waitOutFailedSeat(ctx.ciWaits, train, ticketId, ciStop, pause);
+          if (v === "stopped") return { kind: "stopped" };
+          if (v === "covered") return covered(train.ciCoveredBy(ticketId)!, o);
+          if (v === "restack") return { kind: "restack" };
           if (ciStop.stopped) return { kind: "stopped" };
         }
         // Before ciVerdict, so the members ahead see the pass (or a no-pass landing) at once.
