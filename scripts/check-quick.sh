@@ -119,6 +119,8 @@ env_fault=0
 # inventory) failed 25 quick checks in 3 days, each only after 9 to 13 minutes. They run in the first minute, each only when a
 # file it reads changed, and a failure names the file to edit and the line to add (scripts/check-guards.sh). Each still fails
 # for a screen, control or wake reason changed without its record: only the order changed, nothing was loosened.
+# Before review an author runs every guard at once with scripts/check-guards.sh all (BOS-3095): these list guards plus the
+# test-lines ratchet and the R43/R60 wording lints, which this script runs later (the ratchet, and the wording test among the tests).
 if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   if has '^apps/server/src/|^scripts/check-in-memory-state'; then step "in-memory-state lint" node scripts/check-in-memory-state.mjs apps/server/src; fi
   g_wake=0 g_owner=0 g_screen=0

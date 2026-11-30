@@ -1,21 +1,58 @@
 #!/usr/bin/env bash
 # The "list guards" (BOS-1727): tests that fail when a screen, control, wake reason or in-memory state was added or changed
 # without its record. They caused 25 failed quick checks in 3 days (BOS-1720), each found 9 to 13 minutes in, so check-quick.sh
-# and check-all.sh run them first. Usage: scripts/check-guards.sh <wake-classes|owner-controls|screen-inventory>
+# and check-all.sh run them first.
+# BOS-3095 adds the three cheap repo-wide guards that bounced five tickets in one week at the quick check or the merge, after
+# their authors had run the typecheck and their own test files: the test-lines ratchet, the owner-figures wording list (R43)
+# and the "someone is on it" wording lint (R60). `all` runs every guard (under a minute), so an author runs it before review.
+# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|test-lines|owner-figures|claim-wording>
 # On failure it prints the file to edit and what to add, after the test's own output (whose "add to ..." lines are the exact edits).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+guards="wake-classes owner-controls screen-inventory update-waits test-lines owner-figures claim-wording"
 guard="${1:-}"
+if [ "$guard" = all ]; then
+  # Every guard runs even after one fails, so one pass shows every list to fix; the exit is 1 if any failed.
+  failed=""
+  for g in $guards; do
+    echo "== check-guards: $g"
+    "${BASH_SOURCE[0]}" "$g" || failed="$failed $g"
+  done
+  if [ -n "$failed" ]; then echo "check-guards all: FAILED:$failed (each one's fix is printed under its == line above)" >&2; exit 1; fi
+  echo "check-guards all: every guard passed"
+  exit 0
+fi
+# The two wording guards share one test file; -t picks the guard's own describe block, so each fails with its own hint.
+filter=""
 case "$guard" in
   wake-classes) pkg=@boss-man/server file=test/wake-classes.test.ts ;;
   owner-controls) pkg=@boss-man/server file=test/owner-control-list.test.ts ;;
   screen-inventory) pkg=@boss-man/web file=test/screen-inventory.test.ts ;;
   update-waits) pkg=@boss-man/server file=test/update-waits-guard.test.ts ;;
-  *) echo "usage: scripts/check-guards.sh wake-classes|owner-controls|screen-inventory|update-waits" >&2; exit 2 ;;
+  test-lines) pkg="" file="" ;;
+  owner-figures) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R43, BOS-2583)" ;;
+  claim-wording) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R60, BOS-2737)" ;;
+  *) echo "usage: scripts/check-guards.sh all|${guards// /|}" >&2; exit 2 ;;
 esac
 rc=0
-pnpm --filter "$pkg" exec vitest run "$file" || rc=$?
+if [ "$guard" = test-lines ]; then
+  node scripts/check-test-lines.mjs || rc=$?
+elif [ -n "$filter" ]; then
+  pnpm --filter "$pkg" exec vitest run "$file" -t "$filter" || rc=$?
+else
+  pnpm --filter "$pkg" exec vitest run "$file" || rc=$?
+fi
 [ "$rc" -eq 0 ] && exit 0
+# Without installed packages pnpm prints only 'Command "vitest" not found', and the hint below would send the author to edit a
+# list that is fine: say what is wrong instead, with exit 2 (not run), as for a bad name. Keyed on pnpm's own exit code for
+# "command not found" (254; a failing vitest exits 1) and a missing vitest file, so check-quick.test.sh's stub pnpm, which has
+# no node_modules, still runs the guard and gets its hint.
+dir="${pkg#@boss-man/}"
+case "$dir" in shared) dir=packages/shared ;; ?*) dir="apps/$dir" ;; esac
+if [ "$rc" -eq 254 ] && [ -n "$pkg" ] && [ ! -e "$dir/node_modules/.bin/vitest" ] && [ ! -e node_modules/.bin/vitest ]; then
+  echo "check-guards: $guard not run: packages are not installed (no vitest in node_modules/.bin or $dir/node_modules/.bin). Run pnpm install --frozen-lockfile --prefer-offline from the repo root first." >&2
+  exit 2
+fi
 case "$guard" in
   wake-classes)
     echo "guard: a wake reason in apps/server/src has no class. Add one line per reason to WAKE_CLASS in apps/server/src/services/wake-classes.ts" >&2
@@ -34,5 +71,17 @@ case "$guard" in
     echo "guard: an update wait has no rule, or a new file reads an update hold (BOS-2058). Every wait needs a kind in WAIT_RULES" >&2
     echo "       (apps/server/src/services/update-waits.ts) with its own end, CEO wake and screen words; the failure above names the file." >&2
     echo "       Only then add that file to READERS in apps/server/test/update-waits-guard.test.ts." >&2 ;;
+  test-lines)
+    echo "guard: the test-lines ratchet (scripts/check-test-lines.mjs) found a new slow-machine shape at the file and line above." >&2
+    echo "       Change that test line as its \"Fix:\" says, or, if it is safe, put // test-lines-ok: <why> on or above it." >&2
+    echo "       Never raise scripts/test-lines-baseline.json." >&2 ;;
+  owner-figures)
+    echo "guard: an owner-led count (\"waiting on you\", \"you owe\", \"answers owed\") is worded inline at the file and line above (R43)." >&2
+    echo "       Name the figure in packages/shared/src/owner-figures.ts and show it with figureText; if it is plain prose, not a count," >&2
+    echo "       add it to ALLOWED in packages/shared/test/owner-figures-wording.test.ts with why. A stale ALLOWED entry above: remove it." >&2 ;;
+  claim-wording)
+    echo "guard: a fixed \"someone is on it\" claim (\"looked into\", \"has been told\", \"is handling\", \"on it\") is at the file and line above (R60)." >&2
+    echo "       Word it with actionClaim (packages/shared/src/action-claim.ts), or add it to CLAIM_ALLOWED in" >&2
+    echo "       packages/shared/test/owner-figures-wording.test.ts with why. The lint reads line by line: the second line of a /* */ comment is read as code." >&2 ;;
 esac
 exit "$rc"
