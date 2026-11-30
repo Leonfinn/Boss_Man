@@ -607,7 +607,7 @@ function useLinkedCard(): string | null {
   return id;
 }
 
-export function Decisions({ decisions, companies, loaded, loadError = false, agentsWorking, onAnswered, banner, elsewhere = [], onPickCompany, withTeam = [], advised = [], closedNotices = [], tally, startBlock = null }: { /** BOS-2814: what keeps agents from starting; the red bar and the empty state read it. */ startBlock?: StartBlock | null; decisions: Decision[]; companies: Company[]; loaded: boolean; loadError?: boolean; agentsWorking: number; onAnswered: () => void; banner?: ReactNode | ((folded: boolean) => ReactNode); elsewhere?: Array<{ id: string; name: string; count: number }>; onPickCompany?: (id: string) => void; withTeam?: TeamAlert[]; advised?: AdvisedDecision[]; closedNotices?: ClosedNoticeCard[]; tally?: DecisionTally | null }) {
+export function Decisions({ decisions, companies, loaded, loadError = false, agentsWorking, onAnswered, banner, elsewhere = [], onPickCompany, withTeam = [], advised = [], closedNotices = [], tally, startBlock = null }: { /** BOS-2814: what keeps agents from starting; the red bar and the empty state read it. */ startBlock?: StartBlock | null; decisions: Decision[]; companies: Company[]; loaded: boolean; loadError?: boolean; agentsWorking: number; onAnswered: () => void; banner?: ReactNode | ((place: boolean | "alarm") => ReactNode); elsewhere?: Array<{ id: string; name: string; count: number }>; onPickCompany?: (id: string) => void; withTeam?: TeamAlert[]; advised?: AdvisedDecision[]; closedNotices?: ClosedNoticeCard[]; tally?: DecisionTally | null }) {
   const hasCode = useHasCode();
   const [filter, setFilter] = useState<string | null>(null);
   const [savedProject, setSavedProject] = useState<string | null>(readProjectFilter);
@@ -953,7 +953,9 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       </header>
       <StartBlockBar block={startBlock} />
       {loaded && <FilterHiddenLine count={hiddenByFilter} filterName={filterName} onShowAll={showAllCards} />}
-      {typeof banner === "function" ? (queueCards.length > 0 ? null : banner(false)) : banner}
+      {/* (BOS-3136) An alarm that needs the owner ("Merges are stuck") leads the page, above the cards and the setup
+          checklist; only the plain setup banner waits below when a card needs an answer. */}
+      {typeof banner === "function" ? banner(queueCards.length > 0 ? "alarm" : false) : banner}
       {withTeam.length > 0 && (
         // Alerts the Scrum Master or CEO still hold: listed so nothing is hidden, but not the owner's to answer yet.
         <details className="sub">
@@ -1740,6 +1742,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           </ol>
           {/* (BOS-1497) With cards to answer, the setup checklist comes after them, folded to one line. */}
           {typeof banner === "function" ? banner(true) : null}
+          {/* (BOS-3136) Only the setup checklist folds below the cards; the merge alarm was already shown at the top. */}
           </>
           )}
           {recheckCards.length > 0 && (

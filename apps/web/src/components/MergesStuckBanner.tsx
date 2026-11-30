@@ -205,6 +205,21 @@ export function MergesStuckBanner({ stuck, slow, paused, brakeOff, companyId }: 
   return null;
 }
 
+/**
+ * BOS-3136: the "Merges are stuck" alarm on its own, for the top of Decisions, where the owner sees it before the
+ * cards. Null when nothing is stuck: the calm states (slow, paused, brake off) are not an alarm worth the top of
+ * the page, and Decisions shows them in its usual place when it asks for the whole banner.
+ */
+export function MergesStuckAlarmFor({ companyId }: { companyId: string | undefined }) {
+  const view = usePoll(
+    (signal) => (companyId ? api<MergeHealthView>(`/api/companies/${companyId}/merge-queue`, { signal }).catch(() => null) : Promise.resolve(null)),
+    20_000,
+    `merge-banner-${companyId}`,
+  );
+  const stuck = view.data ? stuckSummary(view.data) : null;
+  return stuck ? <MergesStuckBanner stuck={stuck} companyId={companyId} /> : null;
+}
+
 /** The banner with its own read, for a page that has no Merge queue read of its own (Decisions). A failed read shows nothing. */
 export function MergesStuckBannerFor({ companyId }: { companyId: string | undefined }) {
   const view = usePoll(

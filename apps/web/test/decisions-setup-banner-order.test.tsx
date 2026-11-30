@@ -36,7 +36,12 @@ const render = (decisions: Decision[]) =>
       loaded
       agentsWorking={0}
       onAnswered={() => {}}
-      banner={(folded: boolean) => <div data-banner={folded ? "folded" : "open"}>BANNER</div>}
+      banner={(place: boolean | "alarm") => (
+        <>
+          <div data-banner="alarm">Merges are stuck: A has waited 16 h 25 min to merge</div>
+          {place === "alarm" ? null : <div data-banner={place ? "folded" : "open"}>BANNER</div>}
+        </>
+      )}
     />,
   );
 
@@ -52,5 +57,24 @@ describe("Decisions: setup banner position (BOS-1497)", () => {
     const html = render([]);
     expect(html).toContain('data-banner="open"');
     expect(html).not.toContain('data-banner="folded"');
+  });
+});
+
+// (BOS-3136) The "Merges are stuck" alarm leads the page: it sits above the cards the owner has to answer, and
+// the setup checklist keeps its place below them (folded), so the one alarm is the first thing they read.
+describe("Decisions: the merges-stuck alarm leads the page (BOS-3136)", () => {
+  it("with cards to answer, the alarm is at the top, above the cards, and the checklist still folds below", () => {
+    const html = render([card]);
+    expect(html).toContain('data-banner="alarm"');
+    expect(html).toContain('data-banner="folded"');
+    expect(html.indexOf('data-banner="alarm"')).toBeLessThan(html.indexOf("Which colour should the button be?"));
+    expect(html.indexOf("Which colour should the button be?")).toBeLessThan(html.indexOf('data-banner="folded"'));
+  });
+
+  it("with no cards, the alarm is shown, then the setup checklist unfolded below it", () => {
+    const html = render([]);
+    expect(html).toContain('data-banner="alarm"');
+    expect(html).toContain('data-banner="open"');
+    expect(html.indexOf('data-banner="alarm"')).toBeLessThan(html.indexOf('data-banner="open"'));
   });
 });
