@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { blockBucket, blockedHeading, groupBlocked, type BlockWaitInput } from "../src/blocked-groups";
+import { blockBucket, blockedHeading, groupBlocked, type BlockWaitInput } from "../src/blocked-groups.js";
 
 // BOS-3106: what counts as Blocked, and how the Blocked lane groups its tickets.
 const NOW = Date.parse("2026-11-30T10:00:00Z");
@@ -30,10 +30,10 @@ describe("groupBlocked", () => {
   ];
   const groups = groupBlocked(tickets, NOW, ref);
   it("shows 'waits on nothing named' first, then the biggest group", () => {
-    expect(groups.map((g) => g.line)).toEqual(["1 waits on nothing named", "2 wait on BOS-2890 (in review)", "1 until 1 Dec", "1 waits on an answer on a card", "1 waits on BOS-2000 (in progress)"]);
+    expect(groups.map((g: { line: string }) => g.line)).toEqual(["1 waits on nothing named", "2 wait on BOS-2890 (in review)", "1 until 1 Dec", "1 waits on an answer on a card", "1 waits on BOS-2000 (in progress)"]);
   });
   it("puts every ticket in exactly one group", () => {
-    expect(groups.reduce((n, g) => n + g.tickets.length, 0)).toBe(tickets.length);
+    expect(groups.reduce((n: number, g: { tickets: unknown[] }) => n + g.tickets.length, 0)).toBe(tickets.length);
   });
   it("the heading counts things waited on, not the fault group", () => {
     expect(blockedHeading(6, groups)).toBe("Blocked: 6, waiting on 4 things");
