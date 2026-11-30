@@ -76,6 +76,8 @@ const base: Decision = {
 const cards: Record<string, Decision> = {
   agent: base,
   todo: { ...base, question: "Add a collaborator on GitHub.", options: ["Done", "My screen looks different (I'll attach a screenshot)", "A step failed"], recommendedOption: "Done", context: { type: "owner_todo", steps: ["On GitHub, open the repo's page and click Settings."], attachOptions: ["My screen looks different (I'll attach a screenshot)"] } },
+  // BOS-3140: a plan card's "Keep planning" note takes a picture too.
+  plan: { ...base, question: "Here is the plan.", options: ["Approve", "Keep planning"], recommendedOption: "Approve" },
 };
 
 const html = (d: Decision) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => undefined} />)}</main></body></html>`;
@@ -122,7 +124,8 @@ describe.skipIf(!browser)("the screenshot box on a card in a real browser (BOS-2
           const got = await page.evaluate(read);
           expect(got).not.toBeNull();
           const g = got!;
-          expect(g.label).toMatch(/Screenshot for ".+": paste it here or use Attach file\./);
+          expect(g.label).toMatch(/(paste it|screenshot) here or use Attach file\./);
+          if (kind === "plan") expect(g.label).toMatch(/^Note for .+, sent with "Keep planning"/);
           if (kind === "todo") expect(g.label).toMatch(/^What went wrong \(if a step failed\)/);
           const [textarea, attach, labelBox] = [g.textarea!, g.attach!, g.labelBox!];
           expect(textarea.width).toBeGreaterThan(200);
