@@ -2485,13 +2485,14 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         queueCancelled: await currentQueueCancel(s),
         // BOS-2554 (DR-076 A): a failed update's hold, with the words its card would open with (null when none).
         // BOS-2609 (R59): who is diagnosing it is read from live state on every read: "being looked into" only once a run started.
-        // BOS-3079: the panel reads the failure time in the owner's own clock (no second UTC restatement) and says whether a
-        // retry is not recommended yet, so the page can withhold its main button while the hold says to wait.
+        // BOS-3079: the panel says whether a retry is not recommended yet, so the page can withhold its main button
+        // while the hold says to wait. BOS-3090: the words carry no clock (this runs on the server); `failedAt` is the
+        // instant, and the page shows it in the reader's browser zone beside the box's other times.
         failureHolds: await Promise.all((["server_deploy", "runner_update"] as const).map(async (subject) => {
           const h = await currentHold(db, subject);
           if (!h) return null;
           const held = holdCardLead(h, subject === "server_deploy" ? (a?.tip ?? h.commit) : (a?.deployed ?? h.commit), pickupWords(await pickupOf(db, h)), true);
-          return { subject, commit: h.commit, since: h.createdAt.toISOString(), releaseBy: h.releaseBy.toISOString(), outcome: h.outcome, notNow: held.notNow, words: subject === "runner_update" && h.releasedAt ? `${held.lead}${noRetry}` : held.lead };
+          return { subject, commit: h.commit, since: h.createdAt.toISOString(), failedAt: held.failedAt, releaseBy: h.releaseBy.toISOString(), outcome: h.outcome, notNow: held.notNow, words: subject === "runner_update" && h.releasedAt ? `${held.lead}${noRetry}` : held.lead };
         })).then((l) => l.filter((x) => !!x)),
       };
     },

@@ -2,7 +2,7 @@
 // stamp that says which hold a card was raised under (holdStamp). Pure calls only: OwnerHold objects are built by
 // hand, with fixed dates and made-up shas, no database.
 import { describe, expect, it } from "vitest";
-import { holdCardLead, holdStamp, type OwnerHold } from "../src/services/owner-holds.js";
+import { HOLD_TIME_TOKEN, holdCardLead, holdStamp, type OwnerHold } from "../src/services/owner-holds.js";
 
 const COMMIT = "1234567890abcdef1234567890abcdef12345678";
 
@@ -52,14 +52,18 @@ describe("holdCardLead: a hold still running", () => {
     expect(lead).not.toContain("Trying again now may fail the same way, so wait until we tell you a retry is safe. Wait");
   });
 
-  // BOS-3079: the panel reads the failure time in the reader's own clock, with no UTC restated; a card keeps the fixed form.
-  it("gives the failure time in the reader's clock, without UTC, when read live", () => {
-    const local = holdCardLead(hold(), COMMIT, "who", true).lead;
-    // The page's own local format (Nov 27, 06:00 AM in en-US): the date, the short month and a clock time, no UTC.
-    expect(local).toContain("failed at ");
-    expect(local).toMatch(/failed at .*\bNov\b.*\d{1,2}[:.]\d{2}/);
-    expect(local).not.toContain("UTC");
-    expect(holdCardLead(hold(), COMMIT, "who").lead).toContain("failed at 27 Nov, 06:00 UTC");
+  // BOS-3090: the panel gets the instant and formats it in the browser (the server's zone is not the owner's), so
+  // a live-read lead names no clock time at all; a card keeps the fixed "27 Nov, 06:00 UTC" it was worded with.
+  it("leaves the failure time to the page when read live, and hands over the instant", () => {
+    const live = holdCardLead(hold(), COMMIT, "who", true);
+    // The page swaps HOLD_TIME_TOKEN for the browser's time, so the server's words carry no clock at all.
+    expect(live.lead).toContain(`failed at ${HOLD_TIME_TOKEN}`);
+    expect(live.lead).not.toContain("UTC");
+    expect(live.lead).not.toMatch(/\d{1,2}[:.]\d{2}/);
+    expect(live.failedAt).toBe("2026-11-27T06:00:00.000Z");
+    const card = holdCardLead(hold(), COMMIT, "who");
+    expect(card.lead).toContain("failed at 27 Nov, 06:00 UTC");
+    expect(card.failedAt).toBeNull();
   });
 });
 

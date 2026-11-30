@@ -16,7 +16,7 @@ import { GuideLink } from "../../guide-links";
 import { CheckWorkers, type CheckWorkerView } from "./CheckWorkers";
 import { ReleaseNotice, type ReleaseWatchView } from "./ReleaseNotice";
 import { DEFAULT_POLICY, policyLine, policyValid, SlotSplitFields, type SlotPolicy } from "./SlotSplit";
-import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyTag, historyWaitingOn, historyWhat, inAbout, runnerProgress, updateStatus, type RunnerProgress, type DeployWaitView, type HistoryRow, type MaintenanceView, type Report, type SelfDeployView, type UpdateStatus, type WrapUpRun, type WrapUpStatus } from "./updates";
+import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyTag, historyWaitingOn, historyWhat, holdWordsLocal, inAbout, runnerProgress, updateStatus, type RunnerProgress, type DeployWaitView, type HistoryRow, type MaintenanceView, type Report, type SelfDeployView, type UpdateStatus, type WrapUpRun, type WrapUpStatus } from "./updates";
 
 /**
  * BOS-2701: why "Build and update runners" can't take a press now, or null when it can. The server queues a press at
@@ -252,12 +252,16 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
   const bothWait = holds.filter((h) => h.notNow !== false).length > 1;
   return (
     <>
-      {/* BOS-2562: a failed update is held while its failure is looked into, so no Deploy card is on the queue. The server's words, one line per hold. */}
-      {holds.map((h) => (
-        <p className="muted" role="status" key={h.subject} data-testid="failure-hold" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
-          {bothWait ? h.words.replace(/ Trying again now may fail the same way, so wait until we tell you a retry is safe\./, "").replace(/: wait until we tell you a retry is safe\./, ".") : h.words}
-        </p>
-      ))}
+      {/* BOS-2562: a failed update is held while its failure is looked into, so no Deploy card is on the queue. The server's words, one line per hold.
+          BOS-3090: the failure time is shown in the browser's own zone, the same form as the rest of the box. */}
+      {holds.map((h) => {
+        const words = holdWordsLocal(h);
+        return (
+          <p className="muted" role="status" key={h.subject} data-testid="failure-hold" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
+            {bothWait ? words.replace(/ Trying again now may fail the same way, so wait until we tell you a retry is safe\./, "").replace(/: wait until we tell you a retry is safe\./, ".") : words}
+          </p>
+        );
+      })}
       {bothWait && (
         <p className="muted" role="status" data-testid="failure-hold-advice" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
           Wait until we tell you a retry is safe.
@@ -266,12 +270,13 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
       {trial && !trialOver && (
         <p className="muted" role="status" data-testid="runner-trial" style={{ fontSize: 14 }}>
           {/* BOS-3079: the trial's end is named once (the status box's sentence says it); this line never tells the owner to
-              press anything, so it can't sit beside "you don't need to do anything". The runner step is offered as optional. */}
+              press anything, so it can't sit beside "you don't need to do anything". The runner step is offered as optional.
+              BOS-3090: "Boss Man watches…" is in the box's own sentence, so this line never repeats it. */}
           {queue
             ? "The runner update is queued; it starts by itself when the trial ends."
             : pressBlocked
-              ? "Boss Man watches the new version until the trial ends."
-              : "Boss Man watches the new version until the trial ends. If its build changed how the runners work, you can also press Build and update runners now; it is optional and queues the runner update to start when the trial ends."}
+              ? "Nothing new starts meanwhile; fewer merge checks run and fewer runs start."
+              : "If its build changed how the runners work, you can also press Build and update runners now; it is optional and queues the runner update to start when the trial ends."}
         </p>
       )}
       {queue && !(trial && !trialOver) && (

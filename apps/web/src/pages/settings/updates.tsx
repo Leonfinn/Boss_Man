@@ -114,7 +114,7 @@ export type SelfDeployView = {
   /** Why a queued runner update was cancelled (a rolled-back server update), until the next press. */
   queueCancelled?: { at: string; why: string } | null;
   /** BOS-2554 (DR-076 A): a failed update that is held while its failure is looked into, with the words to show. Absent from an older server. */
-  failureHolds?: { subject: "server_deploy" | "runner_update"; commit: string; since: string; releaseBy: string; outcome: string | null; /** BOS-3079: a retry is not recommended yet (wait); absent from an older server, which the page treats as held. */ notNow?: boolean; words: string }[];
+  failureHolds?: { subject: "server_deploy" | "runner_update"; commit: string; since: string; /** BOS-3090: when the failure happened, shown in the browser's zone; absent from an older server. */ failedAt?: string | null; releaseBy: string; outcome: string | null; /** BOS-3079: a retry is not recommended yet (wait); absent from an older server, which the page treats as held. */ notNow?: boolean; words: string }[];
 };
 
 /** A server update waiting for a quiet machine (BOS-420). */
@@ -272,7 +272,19 @@ export function runsSentence(runs: WrapUpRun[]): string {
 export type StatusExtras = { runnersAt?: string | null };
 
 /** A failed update's hold, as the page reads it (BOS-3079). An older server sends no `notNow`; treat it as holding, which is the older server's rule. */
-const holdWaits = (h: NonNullable<SelfDeployView["failureHolds"]>[number]) => h.notNow !== false;
+export const holdWaits = (h: NonNullable<SelfDeployView["failureHolds"]>[number]) => h.notNow !== false;
+/** The server puts this where the failure time belongs in a panel's words; the page swaps in the browser's time (BOS-3090). */
+const HOLD_TIME_TOKEN = "{{at}}";
+
+/**
+ * A hold's words with the failure time in the browser's own clock (BOS-3090). The server formats nothing here (its zone
+ * is not the owner's), so it hands the instant (`failedAt`) and a token where the time goes, and this page shows it with
+ * `when`, the same local formatter the rest of the box uses. An older server has no `failedAt` (and no token) and a time
+ * already in its words, which is left as it is.
+ */
+export function holdWordsLocal(h: { words: string; failedAt?: string | null }): string {
+  return h.failedAt && h.words.includes(HOLD_TIME_TOKEN) ? h.words.replace(HOLD_TIME_TOKEN, when(h.failedAt)) : h.words;
+}
 /** The hold that would stop the offer of this target, if any. */
 const holdFor = (view: SelfDeployView, target: "server_deploy" | "runner_update") => (view.failureHolds ?? []).find((h) => h.subject === target) ?? null;
 

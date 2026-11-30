@@ -56,7 +56,7 @@ const iso = (min: number) => new Date(NOW + min * 60_000).toISOString();
 const base = (over: Partial<SelfDeployView> = {}): SelfDeployView => ({ enabled: true, pending: false, status: null, available: { tip: "aaaaaaa1", deployed: "aaaaaaa1", checkedAt: iso(-3) }, deployer: { reportedAt: iso(-1), late: false }, ...over });
 const offered = (over: Partial<SelfDeployView> = {}) => base({ available: { tip: "bbbbbbb2", deployed: "aaaaaaa1", checkedAt: iso(-3), commits: [{ sha: "x", subject: 'Merge "A change" (00000000-0000-4000-8000-000000000001)' }] }, ...over });
 const st = (over: Partial<NonNullable<SelfDeployView["status"]>>) => ({ result: "deployed", message: "", target: "server", to_commit: "aaaaaaa1", ended: iso(-60), started: iso(-65), ...over });
-const held = (over: Partial<NonNullable<SelfDeployView["failureHolds"]>[number]> = {}) => ({ subject: "server_deploy" as const, commit: "aaaaaaa1", since: iso(-30), releaseBy: iso(90), outcome: null, notNow: true, words: "Held: the last server update failed at 11:30. Basil is looking into it. Trying again now may fail the same way, so wait until we tell you a retry is safe.", ...over });
+const held = (over: Partial<NonNullable<SelfDeployView["failureHolds"]>[number]> = {}) => ({ subject: "server_deploy" as const, commit: "aaaaaaa1", since: iso(-30), failedAt: iso(-30), releaseBy: iso(90), outcome: null, notNow: true, words: "Held: the last server update (to aaaaaaaa) failed at {{at}}. Basil is looking into it. Trying again now may fail the same way, so wait until we tell you a retry is safe.", ...over });
 
 function Box({ view }: { view: SelfDeployView }) {
   const s = updateStatus(view, null, null, NOW);
@@ -86,7 +86,7 @@ const states: { name: string; view: SelfDeployView; adviceOnce?: boolean; trial?
     name: "runner-two-holds",
     view: offered({
       status: st({ result: "failed", target: "runner", message: "The runner image build failed: no space left on device." }),
-      failureHolds: [held(), held({ subject: "runner_update", words: "Held: the last runner update (built from bbbbbbbb) failed at 11:30. Dougal is looking into it. Trying again now may fail the same way, so wait until we tell you a retry is safe." })],
+      failureHolds: [held(), held({ subject: "runner_update", words: "Held: the last runner update (built from bbbbbbbb) failed at {{at}}. Dougal is looking into it. Trying again now may fail the same way, so wait until we tell you a retry is safe." })],
     }),
     adviceOnce: true,
     noBlue: true,
@@ -145,7 +145,11 @@ describe.skipIf(!browser)("Updates status box gives one advice at a time, in a r
           if (s.trial) {
             expect(got.text).toContain("You don't need to do anything.");
             expect(got.text).not.toContain("Press Build and update runners");
+            // BOS-3090: "Boss Man watches…" appears once in the box at every width, including 390.
+            expect((got.text.match(/Boss Man watches/g) ?? []).length).toBe(1);
           }
+          // BOS-3090: no server-zone stamp (UTC) anywhere in the box's hold or trial lines.
+          expect(got.text).not.toContain("UTC");
         } finally {
           await page.close();
         }
