@@ -412,7 +412,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
             .orderBy(asc(runs.startedAt))
         : [];
       // BOS-3104: the Scrum Master is woken with the whole list, not per ticket, so its line alone read as if it owned the
-      // ticket; the card's line also names whoever the ticket is assigned to.
+      // ticket; an assigned ticket's line names its assignee instead.
       const stuckAssigneeIds = [...new Set(rows.flatMap((r) => (stuckFlags.has(r.t.id) && r.t.assigneeAgentId ? [r.t.assigneeAgentId] : [])))];
       const stuckAssignees = new Map((stuckAssigneeIds.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, stuckAssigneeIds)) : []).map((a) => [a.id, a.name]));
       const smRunAfter = (f: StuckFlag | undefined) => (f?.lastFlaggedAt ? (smRuns.find((r) => r.startedAt.getTime() >= f.lastFlaggedAt!.getTime()) ?? null) : null);

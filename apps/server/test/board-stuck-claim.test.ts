@@ -47,11 +47,14 @@ describe("board Looks stuck line names who acts, from facts (BOS-2737)", () => {
     // A Scrum Master run from before the hand-off, and a chat after it, are not a pick-up.
     await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.sm.id, startedAt: new Date(handed.getTime() - 60_000), endedAt: handed });
     await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.sm.id, purpose: "chat", startedAt: new Date(handed.getTime() + 60_000) });
-    // BOS-3104: then the ticket's own assignee, since the Scrum Master is woken with the whole list.
-    expect((await c.stuckLine())?.claim).toBe(`The Scrum Master was alerted: raised at ${hhmm} UTC, nobody has picked it up yet. The ticket is assigned to Engineer.`);
+    // BOS-3104: an assigned ticket names its assignee, and never the Scrum Master's run (woken with the whole list).
+    expect((await c.stuckLine())?.claim).toBe("This ticket is assigned to Engineer.");
     const started = new Date(handed.getTime() + 2 * 60_000);
     await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.sm.id, startedAt: started });
-    expect((await c.stuckLine())?.claim).toBe(`Sam started work on it at ${started.toISOString().slice(11, 16)} UTC. The ticket is assigned to Engineer.`);
+    expect((await c.stuckLine())?.claim).toBe("This ticket is assigned to Engineer.");
+    // Unassigned: the Scrum Master's line, with its run once one started after the hand-off.
+    await c.db.update(tickets).set({ assigneeAgentId: null }).where(eq(tickets.id, c.t.id));
+    expect((await c.stuckLine())?.claim).toBe(`Sam started work on it at ${started.toISOString().slice(11, 16)} UTC.`);
   });
 
   // BOS-3104: a check ticket (no merge of its own) whose build is merged and done reads as "Merged, watching" on the

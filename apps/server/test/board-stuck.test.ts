@@ -20,8 +20,13 @@ describe("looksStuck", () => {
     expect(looksStuck(flag({ rule: "owner_decision_waiting" }), plain, now)).toBeNull();
   });
   // BOS-3104: the Scrum Master is woken with the whole list, so its line alone read as if it had the ticket.
-  it("names the ticket's assignee after the Scrum Master's line, and nothing extra with no assignee", () => {
-    expect(looksStuck(flag(), { ...plain, assignee: "Brains" }, now)?.claim).toBe("The Scrum Master was alerted: raised at 11:00 UTC, nobody has picked it up yet. The ticket is assigned to Brains.");
+  // BOS-3026's shape: assigned to Brains, a Scrum Master run started after the hand-off; the card said "Mr Rusty ...
+  // started work on it at 22:14 UTC". The run was the Scrum Master's list, not this ticket.
+  it("names the ticket's assignee, never the Scrum Master's run; with no assignee the Scrum Master's line as before", () => {
+    const smRun = { agent: "Mr Rusty - Scrum Master", startedAt: new Date(now.getTime() - 1_800_000) };
+    const v = looksStuck(flag(), { ...plain, smRun, assignee: "Brains - Senior Architect" }, now)!;
+    expect(v.claim).toBe("This ticket is assigned to Brains - Senior Architect.");
+    expect(v.claim).not.toContain("Mr Rusty");
     expect(looksStuck(flag(), { ...plain, assignee: null }, now)?.claim).toBe("The Scrum Master was alerted: raised at 11:00 UTC, nobody has picked it up yet.");
   });
   it("never flags Being checked, Merged watching (before its date) or Next up", () => {
