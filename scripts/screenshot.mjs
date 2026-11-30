@@ -32,6 +32,8 @@
 //          --wait-after SELECTOR (waited for after the clicks, before the shot)
 //          --key NAME (repeatable: a Playwright key, e.g. Tab or Control+k, pressed after the clicks and before
 //          --wait-after; for a state a keyboard brings up, BOS-2690)
+//          --before (BOS-3094: the same shot on origin/main: a shared clone under $BOSSMAN_SCRATCH, built there, shot with
+//          the same options and --api fixture, saved beside --out as before-<name>, clone deleted; your checkout is not touched)
 // Exit 0 with the output path on the last line; non-zero with one error line otherwise.
 // Playwright is a global tool on the runner, not a project dependency; BOSSMAN_CHROMIUM overrides the browser.
 import { execFileSync } from "node:child_process";
@@ -40,7 +42,7 @@ import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, extname, join, normalize, resolve } from "node:path";
+import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { addPngText, SCREENSHOT_MARKER_KEY, SCREENSHOT_MARKER_SEEDED } from "./png-marker.mjs";
 
@@ -72,13 +74,55 @@ export function parseArgs(argv) {
     else if (a === "--out") o.out = val();
     else if (a === "--dist") o.dist = resolve(val());
     else if (a === "--api") o.api = val();
+    else if (a === "--before") o.before = true;
     else if (a === "--touch") o.touch = true;
     else if (a === "--full-page") o.fullPage = true;
     else fail(`unknown option ${a}`);
   }
   if (!o.wait) fail("--wait SELECTOR is required (the element that shows the page has loaded)");
   if (!o.out) fail("--out FILE is required");
+  if (o.before && o.url) fail("--before shoots origin/main's own build, so it can't be used with --url");
   return o;
+}
+
+// BOS-3094: --before. The "before" shot is the same shot taken on origin/main: the file sits beside --out with a
+// `before-` prefix ("shots/board.png" -> "shots/before-board.png").
+export function beforePath(out) {
+  return join(dirname(out), `before-${basename(out)}`);
+}
+
+// The options for the child run: this script again, same page/width/--api/--click options, on main's build.
+export function beforeArgs(argv, dist, out) {
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--before") continue;
+    if (argv[i] === "--out" || argv[i] === "--dist") {
+      i++; // replaced below
+      continue;
+    }
+    rest.push(argv[i]);
+  }
+  return [...rest, "--dist", dist, "--out", out];
+}
+
+// Clone the checkout (shared objects, nothing copied), put the clone on origin/main, build the web app there, shoot,
+// delete the clone. Never touches the ticket's own checkout: no stash, reset or checkout there. `run(cmd, args, opts)`
+// is injectable so the test can drive it without a build or a browser.
+export function runBefore(o, argv, { run = (cmd, args, opts) => execFileSync(cmd, args, { stdio: ["ignore", "inherit", "inherit"], ...opts }), read = (cmd, args) => String(execFileSync(cmd, args, { encoding: "utf8" })).trim(), root = repoRoot, scratch = process.env.BOSSMAN_SCRATCH || tmpdir() } = {}) {
+  const clone = join(scratch, `shot-before-${process.pid}`);
+  const out = beforePath(resolve(o.out));
+  try {
+    const sha = read("git", ["-C", root, "rev-parse", "--verify", "origin/main^{commit}"]);
+    run("git", ["clone", "--shared", "--no-checkout", "--quiet", root, clone]);
+    run("git", ["-C", clone, "checkout", "--quiet", "--detach", sha]);
+    const store = read("pnpm", ["store", "path"]);
+    run("pnpm", ["install", "--frozen-lockfile", "--offline", "--store-dir", store], { cwd: clone });
+    run("pnpm", ["--filter", "@boss-man/web", "build"], { cwd: clone });
+    run(process.execPath, [join(root, "scripts/screenshot.mjs"), ...beforeArgs(argv, join(clone, "apps/web/dist"), out)]);
+    return out;
+  } finally {
+    rmSync(clone, { recursive: true, force: true });
+  }
 }
 
 function fail(msg) {
@@ -225,6 +269,10 @@ export async function afterLoad(page, o, target) {
 
 async function main() {
   const o = parseArgs(process.argv.slice(2));
+  if (o.before) {
+    console.log(runBefore(o, process.argv.slice(2)));
+    return;
+  }
   if (!o.url && !existsSync(join(o.dist, "index.html"))) fail(`no web build at ${o.dist}; run: pnpm --filter @boss-man/web build`);
   let api = { ...DEFAULT_API };
   if (o.api) {

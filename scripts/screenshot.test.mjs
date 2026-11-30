@@ -2,12 +2,12 @@
 // GitHub's script-test job (node --test scripts/*.test.mjs in ci.yml's check job) installs no Playwright.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { afterLoad, parseArgs } from "./screenshot.mjs";
+import { afterLoad, beforeArgs, beforePath, parseArgs, runBefore } from "./screenshot.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -116,6 +116,61 @@ test("a click that throws becomes one line naming the selector", async () => {
     assert.equal(e.message, '--click "#off" could not be clicked at U: element is not enabled');
     return true;
   });
+});
+
+test("--before: before-<name> beside --out, same options forwarded, --dist/--out replaced, --url refused (BOS-3094)", () => {
+  assert.equal(parseArgs([...base, "--before"]).before, true);
+  assert.throws(() => parseArgs([...base, "--before", "--url", "http://x/"]), /can't be used with --url/);
+  assert.equal(beforePath("/a/b/board.png"), "/a/b/before-board.png");
+  assert.deepEqual(beforeArgs(["--before", "--route", "#b", "--api", "f.json", "--out", "/a/s.png", "--click", "#t", "--width", "380"], "/c/dist", "/a/before-s.png"), ["--route", "#b", "--api", "f.json", "--click", "#t", "--width", "380", "--dist", "/c/dist", "--out", "/a/before-s.png"]);
+});
+
+function fakeRun(scratch, { failAt } = {}) {
+  const calls = [];
+  return {
+    calls,
+    deps: {
+      scratch,
+      root: "/checkout",
+      read: (cmd, args) => (cmd === "git" ? "abc123" : "/store"),
+      run: (cmd, args, opts) => {
+        calls.push([cmd, ...args]);
+        if (cmd === "git" && args[0] === "clone") mkdirSync(args.at(-1), { recursive: true });
+        if (failAt && args.includes(failAt)) throw new Error("boom");
+      },
+    },
+  };
+}
+
+test("--before clones the checkout shared at origin/main's commit, builds there, shoots and deletes the clone; the checkout gets no git write", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "bm-before-test-"));
+  try {
+    const f = fakeRun(scratch);
+    const out = runBefore(parseArgs([...base, "--before", "--api", "f.json"]), [...base, "--before", "--api", "f.json"], f.deps);
+    assert.match(out, /before-shot\.png$/);
+    const clone = f.calls[0].at(-1);
+    assert.deepEqual(f.calls[0].slice(0, 4), ["git", "clone", "--shared", "--no-checkout"]);
+    assert.deepEqual(f.calls[1], ["git", "-C", clone, "checkout", "--quiet", "--detach", "abc123"]);
+    assert.deepEqual(f.calls[2].slice(0, 5), ["pnpm", "install", "--frozen-lockfile", "--offline", "--store-dir"]);
+    assert.equal(f.calls[2][5], "/store");
+    assert.deepEqual(f.calls[3], ["pnpm", "--filter", "@boss-man/web", "build"]);
+    assert.ok(f.calls[4].includes(join(clone, "apps/web/dist")));
+    assert.ok(f.calls.every((c) => !c.includes("/checkout") || (c[0] === "git" && c[1] === "clone")), "only the clone command names the checkout");
+    assert.ok(!existsSync(clone), "the clone is deleted after the shot");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("--before deletes the clone when the build fails", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "bm-before-test-"));
+  try {
+    const f = fakeRun(scratch, { failAt: "build" });
+    assert.throws(() => runBefore(parseArgs([...base, "--before"]), [...base, "--before"], f.deps), /boom/);
+    assert.ok(!existsSync(f.calls[0].at(-1)), "the clone is deleted after a failure");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test("run as a script it still parses options (importing it above did not start a capture)", () => {

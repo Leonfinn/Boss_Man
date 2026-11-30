@@ -111,6 +111,21 @@ export function noVisualChangeProblem(why: string): string | null {
   return null;
 }
 
+/** A criterion that asks for before and after screenshots: names a screenshot, "before" and "after". */
+export function asksForShots(text: string): boolean {
+  return /screen\s?shots?/i.test(text) && /\bbefore\b/i.test(text) && /\bafter\b/i.test(text);
+}
+
+/**
+ * BOS-3094: noVisualChange can't stand in for shots a criterion asks for. `verdicts` pairs each criterion's text with
+ * its pass/fail/none read from the state note; an open one (not "pass") that asks for before/after shots refuses it.
+ */
+export function noVisualChangeVsShotCriterion(verdicts: Array<{ criterion: string; verdict: "pass" | "fail" | null }>): string | null {
+  const open = verdicts.filter((v) => v.verdict !== "pass" && asksForShots(v.criterion));
+  if (!open.length) return null;
+  return `noVisualChange can't be used here: this ticket's acceptance criteria ask for before and after screenshots and ${open.length === 1 ? "this one isn't" : "these aren't"} marked pass: "${open[0]!.criterion.slice(0, 120)}". Attach the shots made with scripts/screenshot.mjs --api (and --before for the origin/main shot) with attach_image, and mark it pass in the summary; or ask the CEO to change the criterion.`;
+}
+
 /**
  * The refusal for a move to review, or null when the rule is met. `layout` is layoutFiles(diff) (non-empty, or the
  * caller wouldn't ask); `tests` holds each renderTestCandidates path with its text at the head, or null if unreadable.
