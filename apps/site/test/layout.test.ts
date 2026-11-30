@@ -23,10 +23,13 @@ declare global {
 //
 // The pages link their stylesheet and images from the site root ("/styles.css"), so the build is served over a
 // local HTTP server, exactly as a browser would see it; opening the files directly would load no stylesheet at all.
-// Needs Chromium and the playwright module. The check runner image has /usr/bin/chromium and playwright already
-// (the same a web browser test uses), and GitHub CI's check job installs playwright and uses its own Chrome. Where
-// they are missing it fails rather than skipping at the merge gate or on GitHub CI, so a green run there always
-// means the pages were really measured.
+// Needs Chromium and the playwright module, and this package declares playwright itself (apps/site/package.json), so
+// the test resolves it from the package on every machine: the check runner, GitHub's runner for a site change, and a
+// developer's laptop. Before review the CI run uses main's workflow files, so nothing may depend on a change to
+// ci.yml here (that was the BOS-3068 failure: "the playwright module is not installed" before Chromium was tried).
+// The runner image has /usr/bin/chromium, and GitHub's ubuntu runner ships Chrome, so no browser download is needed.
+// Where they are missing the test fails rather than skipping at the merge gate or on GitHub CI, so a green run there
+// always means the pages were really measured.
 
 // Where there is no browser: skip on a developer's machine, but never at the merge gate, on GitHub CI, or when
 // BOSSMAN_REQUIRE_BROWSER is set — there a missing browser fails the check, so a green run always measured the pages.
@@ -48,20 +51,31 @@ type Browser = {
   close: () => Promise<void>;
 };
 
+// The same launch flags as apps/web's harness (apps/web/test/real-page.ts): /dev/shm on the runner is small so keep
+// Chromium off it, and in the fenced check job its crashpad handler dies without a crash folder it can use, taking the
+// browser with it, so say so (that is what turned the launch into a null browser and "newPage" on null, BOS-3068).
+const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
+
 let reason = "";
 async function launch(): Promise<Browser | null> {
   let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
   try {
+    // The package's own playwright first: the browser CI installs is the one this copy finds. The runner's global
+    // install (reachable through NODE_PATH) is the fallback where the package has none, as on a pre-BOS-3068 runner.
     chromium = createRequire(import.meta.url)("playwright").chromium;
   } catch {
-    reason = "the playwright module is not installed (the check runner image has it; the GitHub check job installs it)";
-    return null;
+    try {
+      chromium = createRequire(path.join(process.cwd(), "package.json"))("playwright").chromium;
+    } catch {
+      reason = "the playwright module is not installed (the site package has it; a check runner image may need it from the global install)";
+      return null;
+    }
   }
-  // The same launch flags as apps/web's browser tests: /dev/shm on the runner is small, so use the temp folder.
-  const args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"];
+  // This machine's own Chromium first (an explicit path skips Playwright's version check), then Playwright's own,
+  // which only its registry knows where to find.
   for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
     try {
-      return await chromium.launch(executablePath ? { executablePath, args } : { args });
+      return await chromium.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
     } catch (error) {
       reason = `no Chromium could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
     }
@@ -75,6 +89,8 @@ afterAll(async () => {
 });
 
 // Where there is no browser: skip on a developer's machine, fail at the merge gate and on GitHub (BOSSMAN_REQUIRE_BROWSER).
+// The "has a browser" test comes first, so a missing browser there is one clear failure naming why; the width tests then
+// skip only on a developer's machine and fail everywhere else.
 const needsBrowser = strict ? it : it.skipIf(!browser);
 
 let tmp = "";
