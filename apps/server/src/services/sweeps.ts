@@ -1778,7 +1778,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * own 15-minute carry-on is replaced by this wake. Blocked tickets, and tickets with a run or a wake
    * already, are left alone. Runs cut off by the update already have their resume wake.
    */
-  async function resumeAfterUpdate(since: Date) {
+  async function resumeAfterUpdate(since: Date, toldRunIds: string[] = []) {
+    // BOS-3133: a run the wrap-up told to end and that was then stopped at the deadline ends "cancelled": it was cut off
+    // for the update, so it is resumed. A cancelled run nobody told (the owner's own Stop) still is not.
+    const told = new Set(toldRunIds);
     const ended = await db
       .select({ run: runs, ticket: tickets })
       .from(runs)
@@ -1803,7 +1806,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // The newest run on each ticket decides.
       if (seen.has(ticket.id)) continue;
       seen.add(ticket.id);
-      if (!endedByItself(run.outcome)) continue;
+      if (!endedByItself(run.outcome) && !(run.outcome === "cancelled" && told.has(run.id))) continue;
       if (await isBlocked(ticket.id)) continue;
       const [live] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, ticket.id), isNull(runs.endedAt))).limit(1);
       if (live) continue;
@@ -1821,7 +1824,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         agentId: run.agentId!,
         ticketId: ticket.id,
         reason: "resume",
-        priority: 2,
+        priority: 3,
         note: `Your last run on this ticket ended at ${hhmm(run.endedAt!)} UTC because a runner update asked every agent to stop. The update is done, so carry on where you stopped: check the ticket and your branch first, and rerun any background check you had going (a runner restart ends it). If you are waiting on something, call schedule_check for when to look again.`,
       });
       woken++;
