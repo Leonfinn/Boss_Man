@@ -17,6 +17,7 @@ import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
 export const WATCHING_MOVE_REASON = "Boss Man: merged and watching (DR-080)";
+export const HANDBACK_REASON = "Boss Man: merged work never waits in Blocked, and nothing is left to watch: back to its assignee to close (DR-080)";
 // watching: no (these are the states a ticket leaves for watching).
 const MERGED_FROM: SystemState[] = ["blocked", "in_progress"];
 const CHECK_FROM: SystemState[] = ["ready", "in_progress", "blocked"];
@@ -58,7 +59,7 @@ export async function ensureWatchingColumns(db: Db): Promise<number> {
 
 export type WatchingPlan = {
   /** The tickets to move, with the state each is in now. */
-  moves: { id: string; companyId: string; from: SystemState; why: "merged" | "check" }[];
+  moves: { id: string; companyId: string; from: SystemState; why: "merged" | "check" | "handback" }[];
   /** Per company: Blocked, In progress and Watching now, and after the moves. */
   counts: Map<string, { before: StateCounts; after: StateCounts }>;
 };
@@ -75,10 +76,14 @@ export async function watchingPlan(db: Db): Promise<WatchingPlan> {
     .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState })
     .from(tickets)
     .where(and(isNotNull(tickets.checksTicketId), isNull(tickets.mergeCommit), inArray(tickets.systemState, CHECK_FROM), isNull(tickets.outcome), sql`${build} is true`));
+  const watches = (t: (typeof merged)[number]) => unreportedAfterMerge(t.criteria, t.note).length > 0 && !failedAfterMerge(t.criteria, t.note).length;
   const moves: WatchingPlan["moves"] = [
     // A failed after-merge check is real work for its assignee (the end sweep hands it back), so it never moves here.
-    ...merged.filter((t) => unreportedAfterMerge(t.criteria, t.note).length > 0 && !failedAfterMerge(t.criteria, t.note).length).map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "merged" as const })),
+    ...merged.filter(watches).map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "merged" as const })),
     ...checks.map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "check" as const })),
+    // Merged work never waits in Blocked: one with nothing left to watch (a failed check, or every check reported but
+    // not closed) goes back to its assignee in In progress, so the agreement rule holds for old rows too.
+    ...merged.filter((t) => t.state === "blocked" && !watches(t)).map((t) => ({ id: t.id, companyId: t.companyId, from: t.state, why: "handback" as const })),
   ];
   const counts = new Map<string, { before: StateCounts; after: StateCounts }>();
   const companies = [...new Set(moves.map((m) => m.companyId))];
@@ -95,7 +100,7 @@ export async function watchingPlan(db: Db): Promise<WatchingPlan> {
       for (const m of moves) {
         if (m.companyId !== c) continue;
         if (m.from === "blocked" || m.from === "in_progress") after[m.from]--;
-        after.watching++;
+        after[m.why === "handback" ? "in_progress" : "watching"]++;
       }
       counts.set(c, { before, after });
     }
@@ -114,14 +119,15 @@ export async function moveToWatching(db: Db, plan: WatchingPlan, opts: { now?: (
   const moved = new Map<string, number>();
   for (let i = 0; i < plan.moves.length; i += BATCH) {
     for (const m of plan.moves.slice(i, i + BATCH)) {
-      const r = await systemMoveTicket(db, { ticketId: m.id, from: [m.from], to: "watching", reason: WATCHING_MOVE_REASON, now: now() });
+      const back = m.why === "handback";
+      const r = await systemMoveTicket(db, { ticketId: m.id, from: [m.from], to: back ? "in_progress" : "watching", reason: back ? HANDBACK_REASON : WATCHING_MOVE_REASON, now: now() });
       if (r) moved.set(m.companyId, (moved.get(m.companyId) ?? 0) + 1);
     }
   }
   for (const [companyId, n] of moved) {
     const c = plan.counts.get(companyId);
     const words = c ? ` Blocked ${c.before.blocked} → ${c.after.blocked}, In progress ${c.before.in_progress} → ${c.after.in_progress}, Watching ${c.before.watching} → ${c.after.watching}.` : "";
-    await record(db, { companyId, kind: "watching_moved", summary: `Moved ${n} merged ${n === 1 ? "ticket" : "tickets"} waiting on after-merge checks to Watching (DR-080).${words}`, detail: { moved: n, ...(c ? { before: c.before, after: c.after } : {}) } });
+    await record(db, { companyId, kind: "watching_moved", summary: `Moved ${n} merged ${n === 1 ? "ticket" : "tickets"} out of Blocked or In progress: to Watching while after-merge checks are unreported, else back to its assignee (DR-080).${words}`, detail: { moved: n, ...(c ? { before: c.before, after: c.after } : {}) } });
     opts.log?.(`watching-state: moved ${n} ticket(s) of company ${companyId} to watching`);
   }
   return [...moved.values()].reduce((a, b) => a + b, 0);

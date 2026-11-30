@@ -10,6 +10,7 @@ import {
   TICKET_PREFIX,
   ticketRef,
   type ColumnSpec,
+  withWatchingColumn,
 } from "../src/board.js";
 
 const MIN = 60_000;
@@ -165,5 +166,29 @@ describe("TICKET_PREFIX: 1 to 10 capital letters or digits (BOS-1129)", () => {
     expect(TICKET_PREFIX.test("bos")).toBe(false);
     expect(TICKET_PREFIX.test("")).toBe(false);
     expect(TICKET_PREFIX.test("ABCDEFGHIJK")).toBe(false);
+  });
+});
+
+// DR-080 (BOS-3108): a board saved before the Watching state still loads (company import).
+describe("withWatchingColumn", () => {
+  const old: ColumnSpec[] = [
+    { name: "Backlog", systemState: "backlog" },
+    { name: "Ready", systemState: "ready" },
+    { name: "Doing", systemState: "in_progress" },
+    { name: "Stuck", systemState: "blocked" },
+    { name: "Watching", systemState: "review" },
+    { name: "Done", systemState: "done" },
+  ];
+  it("adds a Watching column right after Blocked, under a name not taken, and then passes columnProblems", () => {
+    expect(columnProblems(old).length).toBeGreaterThan(0);
+    const out = withWatchingColumn(old);
+    expect(out.map((c) => c.systemState)).toEqual(["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"]);
+    expect(out[4]!.name).toBe("Watching 2");
+    expect(columnProblems(out)).toEqual([]);
+  });
+  it("leaves a board that has one unchanged, and the default board has one after Blocked", () => {
+    expect(withWatchingColumn(DEFAULT_COLUMNS)).toBe(DEFAULT_COLUMNS);
+    const states = DEFAULT_COLUMNS.map((c) => c.systemState);
+    expect(states[states.indexOf("blocked") + 1]).toBe("watching");
   });
 });
