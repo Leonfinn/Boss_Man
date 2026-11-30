@@ -41,10 +41,14 @@ describe("Build and update runners is never invited and then refused (BOS-2701)"
     expect(runnerPressBlocked(view({ available: { tip: "b".repeat(40), deployed: "b".repeat(40), checkedAt: NOW, commits: [] }, deployer: { reportedAt: null, late: true } }))).toBeNull();
   });
 
-  it("the trial line drops its \"Press\" when the button can't take one", () => {
+  it("the trial line offers the press as optional, and doesn't offer it when the button can't take one (BOS-3079)", () => {
     const now = Date.parse(NOW);
     const { rerender } = render(<TrialLines trial={{ endsAt: "2026-11-26T13:33:00.000Z" }} now={now} />);
-    expect(screen.getByTestId("runner-trial").textContent).toContain("Press Build and update runners");
+    const line = screen.getByTestId("runner-trial").textContent ?? "";
+    expect(line).toContain("you can also press Build and update runners");
+    expect(line).toContain("optional");
+    // Never beside "you don't need to do anything": the press is offered, not instructed.
+    expect(line).not.toMatch(/^\s*You must press|need to press/);
     rerender(<TrialLines trial={{ endsAt: "2026-11-26T13:33:00.000Z" }} now={now} pressBlocked />);
     expect(screen.getByTestId("runner-trial").textContent).not.toContain("Press");
   });
@@ -71,7 +75,7 @@ describe("Build and update runners is never invited and then refused (BOS-2701)"
 
     stubFetchByUrl(routes(view()));
     render(<SelfDeploy go={() => {}} />);
-    expect((await screen.findByTestId("runner-trial")).textContent).toContain("Press Build and update runners");
+    expect((await screen.findByTestId("runner-trial")).textContent).toContain("you can also press Build and update runners");
     expect((screen.getByRole("button", { name: "Build and update runners" }) as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByTestId("runners-not-ready")).toBeNull();
   });

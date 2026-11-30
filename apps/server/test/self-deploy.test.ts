@@ -2172,7 +2172,9 @@ describe("after a failed update the next card is held while it is diagnosed (BOS
     const cards = await serverCards(c);
     expect(cards).toHaveLength(1);
     expect(cards[0]!.recommendedOption).toBe("Not now");
-    expect(cards[0]!.question).toMatch(/^The last server update \(to bbbbbbbb\) failed at .*\. Nobody has confirmed the cause yet, so trying again may fail the same way\. Not now is recommended/);
+    expect(cards[0]!.question).toMatch(/^The last server update \(to bbbbbbbb\) failed at .*\. Nobody has confirmed the cause yet, so trying again may fail the same way: wait until we tell you a retry is safe\./);
+    // BOS-3079: the card's own option stays "Not now" (a button on that card); its words never point the owner at one on Settings.
+    expect(cards[0]!.question).not.toContain("Not now is recommended");
     expect(await currentHold(c.db, "server_deploy")).toMatchObject({ releasedBy: "timeout", outcome: "unknown" });
     // A note joins a wake still waiting (the failure's own wake here), so count the notes, not the rows.
     const timeoutNotes = async () => (await ceoWakes(c)).map((w) => w.note ?? "").join("\n").split("Nobody released the hold on the server update").length - 1;

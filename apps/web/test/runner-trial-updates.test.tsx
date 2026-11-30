@@ -26,15 +26,20 @@ const view = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("Settings → Updates shows the runner trial and rate-limit wait from the real time (BOS-953)", () => {
-  it("says when runners can be updated while the trial is really running", async () => {
+  it("offers the runner press as optional during the trial, without naming the trial's end again (BOS-3079)", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-09T15:27:00Z"));
     vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.endsWith("/api/self-deploy") ? json(view({ trial: { endsAt: "2026-11-09T15:33:00Z", seconds: 900 } })) : json([]))));
     render(<SelfDeploy go={() => {}} />);
     const line = await screen.findByTestId("runner-trial");
-    expect(line.textContent).toContain("Press Build and update runners to queue the runner update");
-    expect(line.textContent).toContain("in about 6 minutes");
+    expect(line.textContent).toContain("you can also press Build and update runners");
+    expect(line.textContent).toContain("optional");
+    // The trial's end is named once, by the status box's own sentence; this line doesn't repeat the clock time.
+    expect(line.textContent).not.toContain("in about 6 minutes");
+    expect(line.textContent).not.toMatch(/\d{1,2}[:.]\d{2}/);
     expect(line.className).toContain("muted");
+    // And the box itself says "you don't need to do anything" once.
+    expect(screen.getByTestId("update-status").textContent).toContain("You don't need to do anything.");
   });
 
   it("drops the trial line once the end time has passed, by itself, without a new poll", async () => {
@@ -84,8 +89,9 @@ describe("Settings → Updates shows the runner trial and rate-limit wait from t
     render(<SelfDeploy go={go} />);
     (await screen.findByRole("button", { name: "Build and update runners" })).click();
     expect(await screen.findByText("Runner update queued; the status above says when it starts.")).toBeTruthy();
-    await screen.findByText(/Runners will update at/);
-    expect(screen.getAllByText(/Runners will update at/)).toHaveLength(1);
+    // BOS-3079: the queued line says it starts by itself when the trial ends; the trial's end is named once, in the box.
+    await screen.findByText(/starts by itself when the trial ends/);
+    expect(screen.getAllByText(/starts by itself when the trial ends/)).toHaveLength(1);
     // A queued press stays on the Settings page: there is no card to go to.
     expect(go).not.toHaveBeenCalled();
   });
@@ -141,14 +147,14 @@ describe("Settings → Updates says what holds the runner update (BOS-1086)", ()
   // BOS-2672: a wrap-up tied to the runner update already names it and its time in the box, so the box's own line is left out.
   it("leaves the runner line out when the wrap-up line already names the runner update", () => {
     const { container } = render(<TrialLines trial={{ endsAt: "2026-11-10T17:04:00Z" }} wait={null} now={now} queue={{ startsAt: "2026-11-10T17:04:00Z", why: "the trial" }} cancelled={{ why: "An older queued update was cancelled." }} wrapNamesRunner />);
-    expect(container.textContent).not.toMatch(/Runners will update at|runner update is queued/);
+    expect(container.textContent).not.toMatch(/Runners will update at|runner update is queued|starts by itself when the trial ends/);
     expect(container.textContent).toContain("An older queued update was cancelled.");
   });
-  it("says when a queued runner update starts, in plain words", () => {
+  it("says a queued runner update starts by itself when the trial ends, without repeating its time", () => {
     render(<TrialLines trial={{ endsAt: "2026-11-10T17:04:00Z" }} wait={null} now={now} queue={{ startsAt: "2026-11-10T17:04:00Z", why: "the trial" }} />);
     const line = screen.getByTestId("runner-trial");
-    expect(line.textContent).toContain("Runners will update at");
-    expect(line.textContent).toContain("when this server update's trial ends");
+    expect(line.textContent).toContain("starts by itself when the trial ends");
+    expect(line.textContent).not.toContain("Runners will update at");
     expect(line.className).toContain("muted");
   });
 

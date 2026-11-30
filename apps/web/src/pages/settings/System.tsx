@@ -243,25 +243,35 @@ function WaitingChanges({ commits }: { commits: { subject?: string }[] | undefin
  * host's frozen text and never disagree with the BLUE/GREEN rows (the trial comes from the same colour probe).
  * Pure, so a layout test can render it on its own.
  */
-export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHolds, wrapNamesRunner, pressBlocked }: { trial?: { endsAt: string } | null; wait?: { until: string; target?: string } | null; now: number; queue?: { startsAt: string | null; why: string } | null; cancelled?: { why: string } | null; held?: { commit: string } | null; failureHolds?: { subject: string; words: string }[]; /** BOS-2672: the wrap-up line above already names the runner update and its time, so it isn't said twice. */ wrapNamesRunner?: boolean; /** BOS-2701: the button can't take a press now, so the trial line doesn't invite one. */ pressBlocked?: boolean }) {
+export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHolds, wrapNamesRunner, pressBlocked }: { trial?: { endsAt: string } | null; wait?: { until: string; target?: string } | null; now: number; queue?: { startsAt: string | null; why: string } | null; cancelled?: { why: string } | null; held?: { commit: string } | null; failureHolds?: { subject: string; words: string; notNow?: boolean }[]; /** BOS-2672: the wrap-up line above already names the runner update and its time, so it isn't said twice. */ wrapNamesRunner?: boolean; /** BOS-2701: the button can't take a press now, so the trial line doesn't invite one. */ pressBlocked?: boolean }) {
   const trialOver = wrapNamesRunner || (trial ? Date.parse(trial.endsAt) <= now : false);
   if (wrapNamesRunner) queue = null;
   const waitOver = wait ? Date.parse(wait.until) <= now : false;
+  // BOS-3079: with a server hold and a runner hold both saying to wait, the advice is said once, not twice.
+  const holds = failureHolds ?? [];
+  const bothWait = holds.filter((h) => h.notNow !== false).length > 1;
   return (
     <>
       {/* BOS-2562: a failed update is held while its failure is looked into, so no Deploy card is on the queue. The server's words, one line per hold. */}
-      {(failureHolds ?? []).map((h) => (
+      {holds.map((h) => (
         <p className="muted" role="status" key={h.subject} data-testid="failure-hold" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
-          {h.words}
+          {bothWait ? h.words.replace(/ Trying again now may fail the same way, so wait until we tell you a retry is safe\./, "").replace(/: wait until we tell you a retry is safe\./, ".") : h.words}
         </p>
       ))}
+      {bothWait && (
+        <p className="muted" role="status" data-testid="failure-hold-advice" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
+          Wait until we tell you a retry is safe.
+        </p>
+      )}
       {trial && !trialOver && (
         <p className="muted" role="status" data-testid="runner-trial" style={{ fontSize: 14 }}>
+          {/* BOS-3079: the trial's end is named once (the status box's sentence says it); this line never tells the owner to
+              press anything, so it can't sit beside "you don't need to do anything". The runner step is offered as optional. */}
           {queue
-            ? `Runners will update at ${atTime(trial.endsAt)} (${inAbout(trial.endsAt, now)}), when this server update's trial ends. You don't need to press again.`
+            ? "The runner update is queued; it starts by itself when the trial ends."
             : pressBlocked
-              ? `The server update is in its trial until ${atTime(trial.endsAt)} (${inAbout(trial.endsAt, now)}).`
-              : `The server update is in its trial until ${atTime(trial.endsAt)} (${inAbout(trial.endsAt, now)}). Press Build and update runners to queue the runner update; it then starts by itself when the trial ends.`}
+              ? "Boss Man watches the new version until the trial ends."
+              : "Boss Man watches the new version until the trial ends. If its build changed how the runners work, you can also press Build and update runners now; it is optional and queues the runner update to start when the trial ends."}
         </p>
       )}
       {queue && !(trial && !trialOver) && (
@@ -408,6 +418,8 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
   };
   const normal = (id: UpdateStatus["normal"][number]["id"]) =>
     act.run(async () => {
+      // BOS-3079: the held update's plain button: same as the main one, but never the advised one while a hold says to wait.
+      if (id === "review-deploy-normal") return deployLatest();
       if (id === "cancel-queue") {
         await api("/api/self-deploy/cancel-runner-queue", { method: "POST", body: {} });
         view.reload();

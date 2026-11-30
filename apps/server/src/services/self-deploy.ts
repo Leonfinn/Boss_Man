@@ -1000,7 +1000,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
           .map((r) => ({ decisionId: r.id, label: r.question.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 80) }))
       : [];
     // BOS-2554 (DR-076 A): a card raised after a failed update says so first. Still held (only the owner's own button
-    // press gets here) or timed out: Not now is recommended. Released by an agent: their words, and going ahead is.
+    // press gets here) or timed out: a retry is not recommended yet. Released by an agent: their words, and going ahead is.
     const hold = await currentHold(db, holdSubject(target));
     // BOS-2609: a card keeps its words, so it names the diagnosis ticket and assignee, never "being looked into".
     const held = hold ? holdCardLead(hold, commit, pickupWords(await pickupOf(db, hold), false)) : null;
@@ -2485,11 +2485,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         queueCancelled: await currentQueueCancel(s),
         // BOS-2554 (DR-076 A): a failed update's hold, with the words its card would open with (null when none).
         // BOS-2609 (R59): who is diagnosing it is read from live state on every read: "being looked into" only once a run started.
+        // BOS-3079: the panel reads the failure time in the owner's own clock (no second UTC restatement) and says whether a
+        // retry is not recommended yet, so the page can withhold its main button while the hold says to wait.
         failureHolds: await Promise.all((["server_deploy", "runner_update"] as const).map(async (subject) => {
           const h = await currentHold(db, subject);
           if (!h) return null;
-          const lead = holdCardLead(h, subject === "server_deploy" ? (a?.tip ?? h.commit) : (a?.deployed ?? h.commit), pickupWords(await pickupOf(db, h))).lead;
-          return { subject, commit: h.commit, since: h.createdAt.toISOString(), releaseBy: h.releaseBy.toISOString(), outcome: h.outcome, words: subject === "runner_update" && h.releasedAt ? `${lead}${noRetry}` : lead };
+          const held = holdCardLead(h, subject === "server_deploy" ? (a?.tip ?? h.commit) : (a?.deployed ?? h.commit), pickupWords(await pickupOf(db, h)), true);
+          return { subject, commit: h.commit, since: h.createdAt.toISOString(), releaseBy: h.releaseBy.toISOString(), outcome: h.outcome, notNow: held.notNow, words: subject === "runner_update" && h.releasedAt ? `${held.lead}${noRetry}` : held.lead };
         })).then((l) => l.filter((x) => !!x)),
       };
     },

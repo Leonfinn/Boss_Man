@@ -216,25 +216,32 @@ export async function releaseHold(
   return { ok: true, hold: row, text };
 }
 
-function failedWords(h: OwnerHold) {
+/** "29 Nov, 17:57" in the reader's own clock: the atWords date and time, without the UTC restatement (BOS-3079). */
+function atLocalWords(at: Date) {
+  return at.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+function failedWords(h: OwnerHold, localTime: boolean) {
   const what = h.subject === "server_deploy" ? `The last server update (to ${short(h.commit)})` : `The last runner update (built from ${short(h.commit)})`;
   const how = h.result === "rolled_back" ? "was switched back" : h.result === "partial" ? "only half finished" : "failed";
-  return `${what} ${how} at ${atWords(h.createdAt)}`;
+  return `${what} ${how} at ${localTime ? atLocalWords(h.createdAt) : atWords(h.createdAt)}`;
 }
 
 /**
- * The paragraph an update card raised under a hold opens with, and whether Not now is recommended. Held (only the
- * owner's own button press raises a card then) and timed out both recommend Not now: no card claims a retry is safe
- * unless an agent said so.
+ * The paragraph an update card raised under a hold opens with, and whether a retry is not recommended. Held (only the
+ * owner's own button press raises a card then) and timed out both say a retry is not recommended yet: no card claims a
+ * retry is safe unless an agent said so. BOS-3079: the advice is said once and names no button the owner can't see.
+ * `localTime` is for screens read now (the Updates panel): the failure time in the reader's own clock, with no UTC
+ * restated; a card keeps the server's fixed "29 Nov, 17:57 UTC" so its words stay true wherever it is read.
  */
-export function holdCardLead(h: OwnerHold, commit: string, who: string): { lead: string; notNow: boolean } {
-  const failed = failedWords(h);
+export function holdCardLead(h: OwnerHold, commit: string, who: string, localTime = false): { lead: string; notNow: boolean } {
+  const failed = failedWords(h, localTime);
   // Only the owner's own button press raises a card for the very version an agent said not to retry.
   if (h.outcome === "do_not_retry" && commit.toLowerCase() === h.commit.toLowerCase())
-    return { lead: `${failed}, and it should not be tried again. ${h.releasedBy}: ${h.ownerText} Not now is recommended; a newer version is offered once there is one.`, notNow: true };
+    return { lead: `${failed}, and it should not be tried again. ${h.releasedBy}: ${h.ownerText} A newer version is offered once there is one.`, notNow: true };
   // BOS-2609: `who` (pickupWords) says who is diagnosing it; nothing here claims someone is unless they are.
-  if (!h.releasedAt) return { lead: `Held: ${failed[0]!.toLowerCase()}${failed.slice(1)}. ${who} Trying again now may fail the same way, so Not now is recommended until we tell you a retry is safe. If a card asks you for the update's log, answer that one first.`, notNow: true };
-  if (h.outcome === "unknown") return { lead: `${failed}. Nobody has confirmed the cause yet, so trying again may fail the same way. Not now is recommended. ${who}`, notNow: true };
+  if (!h.releasedAt) return { lead: `Held: ${failed[0]!.toLowerCase()}${failed.slice(1)}. ${who} Trying again now may fail the same way, so wait until we tell you a retry is safe. If a card asks you for the update's log, answer that one first.`, notNow: true };
+  if (h.outcome === "unknown") return { lead: `${failed}. Nobody has confirmed the cause yet, so trying again may fail the same way: wait until we tell you a retry is safe. ${who}`, notNow: true };
   if (h.outcome === "do_not_retry") return { lead: `${failed}, and that version won't be offered again. ${h.releasedBy}: ${h.ownerText}`, notNow: false };
   return { lead: `${failed}. ${h.releasedBy} looked into it: ${h.ownerText}`, notNow: false };
 }

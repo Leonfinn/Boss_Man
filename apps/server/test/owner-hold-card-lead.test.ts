@@ -32,32 +32,54 @@ const released = (outcome: OwnerHold["outcome"], over: Partial<OwnerHold> = {}) 
   hold({ releasedAt: new Date("2026-11-27T07:00:00.000Z"), releasedBy: "Basil", outcome, ownerText: "the schema migration broke", ...over });
 
 describe("holdCardLead: a hold still running", () => {
-  it("opens with Held:, names who is diagnosing it, and recommends Not now", () => {
+  it("opens with Held:, names who is diagnosing it, and says a retry is not recommended yet", () => {
     const { lead, notNow } = holdCardLead(hold(), COMMIT, "Basil is looking into it.");
     expect(lead.startsWith("Held:")).toBe(true);
     expect(lead).toContain("Basil is looking into it.");
+    expect(lead).toContain("wait until we tell you a retry is safe");
     expect(notNow).toBe(true);
   });
 
   it("starts with the failure, in lower case after Held:", () => {
     expect(holdCardLead(hold(), COMMIT, "who").lead).toContain("Held: the last server update");
   });
+
+  // BOS-3079: the advice is said once and names no button the owner can't see on the panel.
+  it("names no Not now button and says the advice once", () => {
+    const lead = holdCardLead(hold(), COMMIT, "Basil is looking into it.").lead;
+    expect(lead).not.toContain("Not now");
+    expect(lead.match(/wait until we tell you a retry is safe/g)).toHaveLength(1);
+    expect(lead).not.toContain("Trying again now may fail the same way, so wait until we tell you a retry is safe. Wait");
+  });
+
+  // BOS-3079: the panel reads the failure time in the reader's own clock, with no UTC restated; a card keeps the fixed form.
+  it("gives the failure time in the reader's clock, without UTC, when read live", () => {
+    const local = holdCardLead(hold(), COMMIT, "who", true).lead;
+    // The page's own local format (Nov 27, 06:00 AM in en-US): the date, the short month and a clock time, no UTC.
+    expect(local).toContain("failed at ");
+    expect(local).toMatch(/failed at .*\bNov\b.*\d{1,2}[:.]\d{2}/);
+    expect(local).not.toContain("UTC");
+    expect(holdCardLead(hold(), COMMIT, "who").lead).toContain("failed at 27 Nov, 06:00 UTC");
+  });
 });
 
 describe("holdCardLead: released as unknown (the hold timed out)", () => {
-  it("says nobody has confirmed the cause, names who is on it, and recommends Not now", () => {
+  it("says nobody has confirmed the cause, names who is on it, and says a retry is not recommended yet", () => {
     const { lead, notNow } = holdCardLead(released("unknown", { releasedBy: "timeout" }), COMMIT, "Basil is looking into it.");
     expect(lead).toContain("Nobody has confirmed the cause");
     expect(lead).toContain("Basil is looking into it.");
+    expect(lead).toContain("wait until we tell you a retry is safe");
+    expect(lead).not.toContain("Not now");
     expect(notNow).toBe(true);
   });
 });
 
 describe("holdCardLead: released as do_not_retry", () => {
-  it("says the failed commit should not be tried again, quotes the release, and recommends Not now", () => {
+  it("says the failed commit should not be tried again, quotes the release, and holds the offer", () => {
     const { lead, notNow } = holdCardLead(released("do_not_retry"), COMMIT, "who");
     expect(lead).toContain("should not be tried again");
     expect(lead).toContain("Basil: the schema migration broke");
+    expect(lead).not.toContain("Not now");
     expect(notNow).toBe(true);
   });
 

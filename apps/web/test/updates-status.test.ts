@@ -3,7 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DEFAULT_REASON, PLAIN_REASONS, LiveState, historyTag, historyWhat, historyWaitingOn, wrapUpBannerText, plainReason, runnerProgress, updateStatus, updateWaitExtras, waitingFor, type HistoryRow, type LiveRow, type DeployWaitView, type MaintenanceView, type SelfDeployView } from "../src/pages/settings/updates";
+import { DEFAULT_REASON, PLAIN_REASONS, LiveState, atTime, historyTag, historyWhat, historyWaitingOn, wrapUpBannerText, plainReason, runnerProgress, updateStatus, updateWaitExtras, waitingFor, type HistoryRow, type LiveRow, type DeployWaitView, type MaintenanceView, type SelfDeployView } from "../src/pages/settings/updates";
 import { when } from "../src/pages/Runs";
 
 // The Updates panel's status box (BOS-1238, design BOS-1214): rows checked in the page's table order, first match wins.
@@ -402,5 +402,73 @@ describe("runner swap in progress: every part of the page agrees (BOS-1558)", ()
     expect(historyTag(hist, runnerProgress(live, m, null)).tag).toBe("Swapping (3 of 3 companies done)");
     const p = runnerProgress(live, m, "202611241722");
     expect(renderToStaticMarkup(createElement(LiveState, { r: live[0]!, progress: p }))).toContain("Waiting for runs to finish");
+  });
+});
+
+// BOS-3079: the status box gives one piece of advice at a time. While a failed update is held and the hold says to
+// wait, it never says "Try again once" or shows a blue Try again beside that advice; on an Update ready box it does
+// not make "Review and deploy" the main (blue) button, but keeps it pressable below the hold's words.
+describe("BOS-3079: one advice at a time while a hold is on", () => {
+  const held = (over: Partial<NonNullable<SelfDeployView["failureHolds"]>[number]> = {}) => ({ subject: "server_deploy" as const, commit: "aaaaaaa1", since: iso(-30), releaseBy: iso(90), outcome: null, notNow: true, words: "Held: the last server update failed at 15:30. Basil is looking into it. Trying again now may fail the same way, so wait until we tell you a retry is safe.", ...over });
+  const failed = st({ result: "rolled_back", message: "Rolled back to abc12345: the smoke test failed" });
+
+  it("failed with a hold that says to wait: one instruction (wait), no Try again, no 'Try again once'", () => {
+    const s = updateStatus(offered({ status: failed, failureHolds: [held()] }), null, null, NOW);
+    expect(s.tag).toBe("Update failed");
+    expect(s.next).toMatch(/^Wait for now/);
+    expect(s.next).not.toContain("Try again once");
+    // The advice claims nobody is acting (R60, BOS-2737): the hold's own paragraph says who is, from live state.
+    expect(s.next).not.toMatch(/looking into|being looked into|looked into|is handling|is on it|has been told/i);
+    expect(s.primary).toBeNull();
+  });
+
+  it("failed with an old server's hold (no notNow): treated as held, still no Try again", () => {
+    const s = updateStatus(offered({ status: failed, failureHolds: [{ ...held(), notNow: undefined }] }), null, null, NOW);
+    expect(s.primary).toBeNull();
+    expect(s.next).toMatch(/^Wait for now/);
+  });
+
+  it("failed with a hold released as retry_safe (notNow false): Try again is offered and blue", () => {
+    const s = updateStatus(offered({ status: failed, failureHolds: [held({ notNow: false, outcome: "retry_safe" })] }), null, null, NOW);
+    expect(s.primary).toMatchObject({ id: "try-again", label: "Try again", blue: true });
+    expect(s.next).toContain("Try again once");
+  });
+
+  it("no hold: unchanged (Try again once and a blue Try again)", () => {
+    const s = updateStatus(offered({ status: failed }), null, null, NOW);
+    expect(s.primary).toMatchObject({ id: "try-again", blue: true });
+    expect(s.next).toContain("Try again once");
+  });
+
+  it("update ready with a server hold that waits: no blue Review and deploy, a plain one below", () => {
+    const s = updateStatus(offered({ failureHolds: [held()] }), null, null, NOW);
+    expect(s.tag).toBe("Update ready");
+    expect(s.primary).toBeNull();
+    expect(s.normal.map((b) => b.id)).toContain("review-deploy-normal");
+  });
+
+  it("update ready with no hold: Review and deploy stays the blue main button", () => {
+    const s = updateStatus(offered(), null, null, NOW);
+    expect(s.primary).toMatchObject({ id: "review-deploy", blue: true });
+    expect(s.normal.map((b) => b.id)).not.toContain("review-deploy-normal");
+  });
+
+  it("a runner hold does not demote the server's Review and deploy", () => {
+    const s = updateStatus(offered({ failureHolds: [held({ subject: "runner_update" })] }), null, null, NOW);
+    expect(s.primary).toMatchObject({ id: "review-deploy", blue: true });
+  });
+
+  it("in trial: the trial's end is named once, and 'you don't need to do anything' is not beside an instruction to press", () => {
+    const w: DeployWaitView = { on: true, phase: "window", origin: "approve", commit: "bbbbbbbb22", deadline: iso(14), windowUntil: iso(14) };
+    const s = updateStatus(offered({ trial: { endsAt: iso(14), seconds: 900 } }), null, w, NOW);
+    expect(s.tag).toBe("In trial");
+    const box = `${s.say} ${s.more} ${s.next ?? ""}`;
+    expect(box).toContain("You don't need to do anything.");
+    // Never "press Build and update runners" in the box; the optional step lives in the trial line below (System.tsx).
+    expect(box).not.toContain("Press Build and update runners");
+    // The trial's end clock time appears once: in the box's sentence, not restated by the wait line (next is null).
+    expect(s.next).toBeNull();
+    const endTime = atTime(iso(14));
+    expect(box.split(endTime).length - 1).toBeLessThanOrEqual(1);
   });
 });
