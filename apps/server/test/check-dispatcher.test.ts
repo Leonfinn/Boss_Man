@@ -131,6 +131,12 @@ describe("check dispatcher", () => {
     expect(kindOf("kd2")).toBe("merge");
     expect(merge.kind).toBe("merge");
     expect(kindOf("kd3")).toBe("merge");
+    // BOS-3145: a pre-review job also carries the mark in its command, for a worker too old to set it from kind; a merge job
+    // (and the lifted one) never does, so the gate's run stays strict.
+    const commandOf = (tree: string) => s.sent.find((x) => x.command.commit === `c-${tree}`)?.command.command;
+    expect(commandOf("kd1")).toMatch(/^export BOSSMAN_PRE_REVIEW_CHECK=1; \S/);
+    expect(commandOf("kd2")).not.toContain("BOSSMAN_PRE_REVIEW_CHECK");
+    expect(commandOf("kd3")).not.toContain("BOSSMAN_PRE_REVIEW_CHECK");
   });
 
   it("says so once when a set private-details list can't be read (BOS-1093)", async () => {
