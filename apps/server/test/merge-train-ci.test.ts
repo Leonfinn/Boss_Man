@@ -333,10 +333,11 @@ describe("merge train with GitHub CI gating (BOS-2360)", () => {
   it("a GitHub flake on a stacked run is retried (BOS-2345), not blamed on any ticket, and reported to the CEO", async () => {
     const c = await setup();
     c.gh.state.named = true;
-    // A's first run fails in a test file the branch doesn't change; the retry passes. B's run stays running until A's retry
-    // was seen passing, so A lands on its own retry, not on a cover.
-    const aRetryPassed = () => c.gh.state.seen.some((s) => s.who === "A" && s.state === "passed");
-    c.gh.state.ci = (_has, who) => (who === "A" ? "failed" : aRetryPassed() ? "passed" : "running");
+    // A's first run fails in a test file the branch doesn't change; the retry passes. B's run stays running until A has
+    // landed, so A lands on its own retry, not on a cover. (Gating on A's pass being seen raced on a slow machine: B's pass
+    // could be read before A's wait ended and cover it; BOS-3192 squeeze run.)
+    const aLanded = () => c.git.pushes.some((p) => p.ticket === "A");
+    c.gh.state.ci = (_has, who) => (who === "A" ? "failed" : aLanded() ? "passed" : "running");
     const [a, b] = [await c.ticket("A"), await c.ticket("B")];
     await approveInOrder(c, [a, b]);
     expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
@@ -395,13 +396,20 @@ describe("merge train: a push or fetch blip keeps the seats (BOS-3192)", () => {
 
   /**
    * A, B and C seated; every GitHub run stays running until C has published (all three are in the train together). A's run
-   * then passes; B's and C's stay pending until A's fault was answered, so their runs are in flight when A's call fails.
+   * then passes; B's and C's stay pending while A's call fails, so their runs are in flight then. Each run behind passes only
+   * once the one ahead has landed: a pass behind can never cover a seat ahead (COVERED_WHY also stops a wait, "stopped"), so
+   * a stopped wait in these tests can only come from a restack, however slow the machine (Freddy's and Dougal's review). A
+   * commit restacked without the one ahead (it left) passes at once.
    */
   const threeSeated = async (fault: { phase: string; error: string; times?: number }) => {
     const c = await setup();
     const cIn = () => [...c.gh.pushed.values()].some((p) => p.who === "C");
-    const faultSent = () => !c.faults.length;
-    c.gh.state.ci = (_has, who) => (!cIn() ? "running" : who === "A" ? "passed" : faultSent() ? "passed" : "running");
+    const landed = (who: string) => c.git.pushes.some((p) => p.ticket === who);
+    const ahead: Record<string, string> = { B: "A", C: "B" };
+    c.gh.state.ci = (has, who) => {
+      const before = ahead[who];
+      return !cIn() ? "running" : !before || !has.includes(before) || landed(before) ? "passed" : "running";
+    };
     for (let i = 0; i < (fault.times ?? 1); i++) c.faults.push({ who: "A", phase: fault.phase, error: fault.error });
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
     await approveInOrder(c, [a, b, d]);
