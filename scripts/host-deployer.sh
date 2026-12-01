@@ -766,10 +766,19 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
   git_owner() { # timeout_secs git-args: run git as the owner when uid is set (root), else as the current user; $REPO is the checkout
     local tmo=$1
     shift
+    # BOS-3084: git starts the ssh the checkout names (core.sshCommand, or the owner's ProxyCommand), and that ssh and
+    # anything it starts in the background would inherit the deploy lock (fd 9) and keep it after `timeout` kills git:
+    # every later tick then stops at `flock -n 9`. So fd 9 and the spare fds 3-8 are closed on the git command, as the
+    # reporter run closes them. As root the owner's git also gets a short environment (root's cron environment may hold
+    # secrets): HOME, a fixed PATH, and the ssh command the caller set for this one call.
     if [[ -n $uid && $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]]; then
-      (umask 022; env HOME="$home_dir" timeout "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@")
+      local -a genv=()
+      [[ -z ${GIT_SSH_COMMAND:-} ]] || genv=(GIT_SSH_COMMAND="$GIT_SSH_COMMAND")
+      (umask 022; env -i HOME="$home_dir" PATH=/usr/local/bin:/usr/bin:/bin ${genv[@]+"${genv[@]}"} \
+        timeout "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@" \
+        9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-)
     else
-      (umask 022; timeout "$tmo" git -C "$REPO" "$@")
+      (umask 022; timeout "$tmo" git -C "$REPO" "$@" 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-)
     fi
   }
   url="$(git_owner 20 remote get-url origin 2>/dev/null)" || url=""

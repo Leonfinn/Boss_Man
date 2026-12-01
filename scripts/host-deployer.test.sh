@@ -509,6 +509,20 @@ git -C "$T/src" remote set-url origin "ssh://someone@git.example.test/repo.git"
 rm -f "$D/state/repo-probe" "$T/ssh.args"; host_report
 has "$T/ssh.args" "-i /keys/deploy_key -o IdentitiesOnly=yes"
 has "$T/ssh.args" "BatchMode=yes"
+# BOS-3084: the ssh a probe's git starts must not inherit the deploy lock (fd 9). A fake core.sshCommand leaves a
+# detached child running (as a wrapper that starts a background process would) and refuses; a tick runs the probe, and
+# then the lock must be free for the next tick, because the child must not hold it. The child is started before ssh
+# exits, so it is already running when git gives up; no wait is needed. The fake writes the child's PID, and the
+# cleanup stops that PID only.
+printf '#!/usr/bin/env bash\nsetsid sleep 600 >"%s/lock-child.out" 2>&1 &\nprintf "%%s\\n" "$!" >"%s/lock-child.pid"\nexit 255\n' "$T" "$T" >"$T/fd/lockssh"; chmod +x "$T/fd/lockssh"
+git -C "$T/src" config core.sshCommand "$T/fd/lockssh"
+cp "$here/host-report.sh" "$T/src/scripts/host-report.sh"
+rm -f "$D/state/repo-probe" "$T/lock-child.pid"; host --report # --report takes the lock and runs only the reporting, so only the probe's git can leak it
+lock_free=1; flock -n "$D/lock" true || lock_free=0
+rm -f "$T/src/scripts/host-report.sh" "$D/outbox/host.json"
+[[ -s $T/lock-child.pid ]] || fail "the repo probe's fake ssh never ran (BOS-3084)"
+kill "$(cat "$T/lock-child.pid")" || true
+((lock_free)) || fail "a background child of the repo probe's ssh kept the deploy lock (BOS-3084)"
 git -C "$T/src" config --unset core.sshCommand
 git -C "$T/src" remote set-url origin "$T/origin.git"
 rm -f "$D/state/repo-probe"; host_report
