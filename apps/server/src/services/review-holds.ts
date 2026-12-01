@@ -11,6 +11,7 @@ import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { CI_TIMING } from "./ci-publish.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mainCiFailures } from "./main-ci.js";
+import { releaseWindowHold } from "./release-window.js";
 import { openSignoffCard } from "./signoff.js";
 import { openHoldingCard, ticketBlockerFinished } from "./ticket-links.js";
 
@@ -119,7 +120,8 @@ export async function holdView(db: Db, ticketId: string, now: Date = new Date())
   const open = waits.filter((w) => !w.closed).map((w) => w.label);
   const system = !h.reviewerAgentId && !h.reviewRequestId;
   const checking = system ? await pendingOwnCheck(db, ticketId) : null;
-  const parts = [checking ? (checking.github ? GITHUB_WAIT_LABEL : CHECK_WAIT_LABEL) : "", open.length ? `waits on ${open.join(", ")}` : "", h.releaseAt ? `until ${shortDate(h.releaseAt)}` : ""].filter(Boolean);
+  const window = system ? await releaseWindowHold(db, ticketId, now) : null;
+  const parts = [checking ? (checking.github ? GITHUB_WAIT_LABEL : CHECK_WAIT_LABEL) : "", window?.label ?? "", open.length ? `waits on ${open.join(", ")}` : "", h.releaseAt ? `until ${shortDate(h.releaseAt)}` : ""].filter(Boolean);
   return {
     id: h.id,
     ticketId,
@@ -285,7 +287,9 @@ export type MergeHold =
   | { kind: "card"; id: string }
   /** `github` (BOS-3118): the check still going is the GitHub CI before review, not the quick check. */
   | { kind: "check"; id: string; commit: string; github?: boolean }
-  | { kind: "waits"; ids: string[] };
+  | { kind: "waits"; ids: string[] }
+  /** BOS-3211: the project's release window is open and the ticket changes workflow files. */
+  | { kind: "release_window"; label: string; closesBy: string };
 
 /**
  * Everything that holds this ticket's merge, in the order the merge paths refuse it (DR-061 Q2b): the owner's open
@@ -308,6 +312,8 @@ export async function mergeHolds(db: Db, ticketId: string): Promise<MergeHold[]>
     const ids = await mergeWaits(db, t);
     if (ids.length) out.push({ kind: "waits", ids });
   }
+  const window = await releaseWindowHold(db, ticketId);
+  if (window) out.push({ kind: "release_window", label: window.label, closesBy: window.closesBy });
   return out;
 }
 
@@ -390,6 +396,8 @@ export async function releaseReadyHolds(db: Db, start: (ticketId: string) => Pro
     // BOS-2303: Boss Man's hold for the ticket's own quick check stays until that check has ended; its end starts this again.
     // BOS-3118: the same for its GitHub CI before review (ci-preflight starts this again when the run ends).
     if (system && (await pendingOwnCheck(db, h.ticketId))) continue;
+    // BOS-3211: Boss Man's hold for the release window stays while the window is open; the window's close runs this again.
+    if (system && (await releaseWindowHold(db, h.ticketId))) continue;
     let ready = true;
     if (!system) for (const id of a.ticketWaits) if (!(await ticketInForce(db, id))) ready = false;
     if (!ready) continue;

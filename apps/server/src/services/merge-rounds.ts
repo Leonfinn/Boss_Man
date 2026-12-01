@@ -70,7 +70,7 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 }
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
-  const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
+  const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks, ci } = a;
   const { publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
@@ -195,6 +195,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       const files = early.notCarried?.files;
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Main changed ${files?.length ? files.slice(0, 3).join(", ") + (files.length > 3 ? ", …" : "") : "shared files"} while this merge waited for another ticket's landing turn, so it is rebuilt and checked again now rather than when that turn ends. Nothing to do.` });
     }
+    if (!early) await heldBeforePush();
     let fin = early ?? (fin0 ? await fin0() : await finish(prep, undefined, carryOn));
     for (let race = 0; fin?.status === "main_moved" && fin.carryEligible && race < 3; race++) fin = await finish(prep, undefined, carryOn);
     if (fin?.status === "merged" && fin.carried) await lineEvent(db, t, { event: "carried_across", ...fin.carried });
@@ -394,6 +395,17 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     if (round === 0) return;
     const waiting = await holdForWaits(ticketId);
     if (waiting) throw waiting;
+    const window = await holdForWindow(ticketId);
+    if (window) throw window;
+  };
+  /**
+   * BOS-3211: a release window that opened while this merge's check ran still stops a workflow-file change before it
+   * reaches main: the push is the moment a Release's docs-check record would be spoiled. Held, the attempt ends as
+   * "Passed, held" and the window's close starts it again.
+   */
+  const heldBeforePush = async () => {
+    const window = await holdForWindow(ticketId);
+    if (window) throw window;
   };
   type ServerMergeEnd = MergeResult | Stuck | { status: "job_superseded" } | { status: "left_review" } | { status: "handed_over" };
   // Server mode: build the merge commit, queue a merge job for its tree, wait on the job's row (and GitHub CI beside it when
@@ -871,8 +883,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             if (!(await restack(why))) return { status: "main_moved" };
             continue;
           }
-          await touch();
           haltWhy = "the merge attempt ended";
+          await heldBeforePush();
+          await touch();
           // BOS-3192: a network fault on the push is retried in place: same commit, same expectBase. A push that reached main
           // while its answer was lost then reads main_moved below (BOS-1604's path, as land()'s retry did).
           const fin0 = await gitOnce(() => finish(ref.prep, ref.prep.targetSha));

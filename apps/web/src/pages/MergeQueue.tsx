@@ -23,7 +23,22 @@ type CarriedHold = { ticketId: string | null; ref: string | null; title: string 
 type HoldingCard = { id: string; kind: "sign_off" | "hold" | "merge"; question: string; raisedBy: string | null; raisedAt: string; staleHint: string | null };
 type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; statusLine?: StatusLine };
 type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string; stageLine?: string };
-type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait };
+type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[] };
+/** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). */
+export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
+
+/** BOS-3211: one line per open release window: what waits, why, and when it closes. Nothing when none is open. */
+export function ReleaseWindowLines({ windows }: { windows: ReleaseWindow[] }) {
+  return (
+    <>
+      {windows.map((w) => (
+        <p key={w.projectId} className="mq-held-fix" role="status" data-release-window="true">
+          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files wait.</strong> {w.why} It {w.closes}.
+        </p>
+      ))}
+    </>
+  );
+}
 
 /**
  * BOS-2861: while an update drains, the server's own list of which running checks that update waits for (the drain's
@@ -646,6 +661,7 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
               {pausedLine && (
                 <p className="mq-held-fix" role="status" data-merge-paused="true"><strong>{pausedText(pausedLine)}</strong> {pausedWaitText(pausedLine)}</p>
               )}
+              <ReleaseWindowLines windows={data.releaseWindows ?? []} />
               {(data.landingTurns ?? []).map((t) => (
                 <p key={t.projectId} className="mq-held-fix" role="status" data-landing-turn="true">{landingTurnText(t)}</p>
               ))}
