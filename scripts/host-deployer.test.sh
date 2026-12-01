@@ -1800,13 +1800,17 @@ fell_back() { # the card counts from the checkout: nothing in the range needs ha
   hasnt "$D/outbox/available.json" "$rnH"; has "$D/outbox/available.json" "$rnT"
   has "$D/outbox/available.json" '"changedServices": []'
 }
-rm -f "$W/env.cid"; at "$rn1"; svc_check # the container's environment cannot be read: today's behaviour, and the file is still valid
+rm -f "$D/state/avail.running.note" "$W/env.cid"; at "$rn1"; svc_check # the container's environment cannot be read: today's behaviour, and the file is still valid
 has "$D/outbox/available.json" '"running": ""'; fell_back "unreadable"
+has "$D/deployer.log" "Counting the next update from the checkout: the running server's commit could not be read."
 runs dev; at "$rn1"; svc_check; has "$D/outbox/available.json" '"running": ""'; fell_back "a dev build"
 runs "${rn0:0:12}"; at "$rn1"; svc_check; has "$D/outbox/available.json" '"running": ""'; fell_back "a short commit"
 runs "$(printf '%040d' 0)"; at "$rn1"; svc_check; has "$D/outbox/available.json" "\"running\": \"$(printf '%040d' 0)\""; fell_back "a commit the checkout does not have"
 side="$(git -C "$T/src" commit-tree -p "$rn0" -m side "$rn0^{tree}")" # a commit the checkout has that main does not
 runs "$side"; at "$rn1"; svc_check; has "$D/outbox/available.json" "\"running\": \"$side\""; fell_back "a commit that is not on main"
+has "$D/deployer.log" "Counting the next update from the checkout: the running server's commit ${side:0:12} is not an ancestor of main in this checkout."
+at "$rn1"; svc_check # a second refresh with the same reason adds no line
+[[ $(grep -c "commit ${side:0:12} is not an ancestor" "$D/deployer.log") == 1 ]] || fail "BOS-3038: the fallback line must be logged once per reason"
 runs "$rnT"; at "$rn1"; svc_check; fell_back "the tip itself (nothing left to count from)"
 # the real case: the checkout is ahead of what runs
 runs "$rn0"; at "$rn1"; svc_check; no_changes_made

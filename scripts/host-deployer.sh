@@ -657,7 +657,7 @@ refresh_available() {
   if [[ -e $INBOX/check || -L $INBOX/check ]]; then asked=1; ((DRY)) || rm -f "$INBOX/check"; fi
   if ((!asked)) && [[ -e $f && -z $(find "$f" -mmin +$((AVAILABLE_REFRESH_SECONDS / 60)) 2>/dev/null) ]]; then return 0; fi
   ((DRY)) && { log "[dry-run] would refresh $f"; return 0; }
-  local head tip running base commits="$STATE/avail.commits" paths="$STATE/avail.paths"
+  local head tip running base note commits="$STATE/avail.commits" paths="$STATE/avail.paths"
   head="$(g rev-parse HEAD)"; tip="$(remote_tip)"
   [[ -n $tip ]] || { log "Could not read main from origin; will try again."; return 0; }
   [[ $tip != "$(cat "$STATE/hold" 2>/dev/null)" ]] || tip="$head" # held after a manual rollback until main moves on
@@ -674,6 +674,15 @@ refresh_available() {
     if [[ -n $running && $running != "$head" && $running != "$tip" ]] \
       && g cat-file -e "$running^{commit}" 2>/dev/null && g merge-base --is-ancestor "$running" "$tip" 2>/dev/null; then
       base="$running"
+      rm -f "$STATE/avail.running.note"
+    elif [[ $running != "$head" && $running != "$tip" ]]; then
+      # One line, once per reason (this refresh runs often): why the card counts from the checkout.
+      note="the running server's commit could not be read"
+      [[ -z $running ]] || note="the running server's commit ${running:0:12} is not an ancestor of main in this checkout"
+      if [[ $(cat "$STATE/avail.running.note" 2>/dev/null) != "$note" ]]; then
+        printf '%s\n' "$note" >"$STATE/avail.running.note"
+        log "Counting the next update from the checkout: $note."
+      fi
     fi
     if g merge-base --is-ancestor "$head" "$tip"; then
       # The whole range, never a page of it: the card's change count, its ticket list and the "urgent fix" heading are all
