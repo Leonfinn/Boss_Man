@@ -87,6 +87,32 @@ describe("merge train: held-alone and stall facts (BOS-1515)", () => {
     expect(tr.facts().noLandingSince).toBe(5000);
   });
 
+  it("BOS-3192 seedClocks: a rebuilt train's clocks come from the seed; a landing moves them on; a later busy spell starts fresh", () => {
+    const clock = { t: 10_000 };
+    const tr = new MergeTrain({ seats: () => 1, now: () => clock.t });
+    tr.seedClocks({ busySince: 2_000, lastLandingAt: 1_000 });
+    // Empty: no stall clock, and the seed waits for the join.
+    expect(tr.facts()).toMatchObject({ noLandingSince: null, lastLandingAt: 1_000 });
+    tr.join("a", { priority: 1, place: 1 });
+    tr.seated("a");
+    expect(tr.facts()).toMatchObject({ noLandingSince: 2_000, lastLandingAt: 1_000 });
+    clock.t = 20_000;
+    tr.landed("a");
+    expect(tr.facts()).toMatchObject({ noLandingSince: null, lastLandingAt: 20_000 });
+    clock.t = 30_000;
+    tr.join("b", { priority: 1, place: 2 });
+    tr.seated("b");
+    expect(tr.facts().noLandingSince).toBe(30_000);
+    // An older landing never moves the clock back; a seed on a busy train only moves busy earlier.
+    tr.seedClocks({ busySince: 25_000, lastLandingAt: 5_000 });
+    expect(tr.facts()).toMatchObject({ noLandingSince: 25_000, lastLandingAt: 20_000 });
+    // Nothing to seed: as before.
+    const plain = new MergeTrain({ seats: () => 1, now: () => clock.t });
+    plain.seedClocks({ busySince: null, lastLandingAt: null });
+    plain.join("c", { priority: 1, place: 1 });
+    expect(plain.facts()).toMatchObject({ noLandingSince: 30_000, lastLandingAt: null });
+  });
+
   it("the thresholds: no alarm at 2:59 or 44:59, one at 3:00 and 45:00", () => {
     const base = { seats: 2, seated: ["a"], waiting: ["b"], heldAlone: [], lastLandingAt: null, seeding: false, thrashSince: null };
     expect(stalls({ ...base, emptySeatSince: 0, noLandingSince: null }, EMPTY_SEAT_MS - SEC)).toEqual([]);
@@ -147,7 +173,7 @@ async function setup() {
   // BOS-2632: how many of the next CEO wakes / owner notifications fail (a throw, then a null), and what was logged.
   const fail = { ceo: 0, owner: 0 };
   const logs: string[] = [];
-  const service = (clock: { t: number }, trains: () => Array<{ projectId: string; facts: ReturnType<MergeTrain["facts"]> }>, paused?: () => boolean) =>
+  const service = (clock: { t: number }, trains: () => Array<{ projectId: string; facts: ReturnType<MergeTrain["facts"]> }>, paused?: () => boolean, mainRed?: (projectId: string) => boolean) =>
     mergeStallService(db, {
       tellCeo: async ({ ticketId, note }) => {
         if (fail.ceo > 0 && fail.ceo--) throw new Error("wake insert failed");
@@ -163,6 +189,7 @@ async function setup() {
       now: () => new Date(clock.t),
       trains,
       ...(paused ? { paused: async () => paused() } : {}),
+      ...(mainRed ? { mainRed: async (projectId: string) => mainRed(projectId) } : {}),
     });
   return { ...built, db, close, company, project, ids, refs, told, sent, service, fail, logs };
 }
@@ -447,6 +474,88 @@ describe("merge stall alarm during a deliberate pause (BOS-1841)", () => {
     paused = false;
     clock.t += MIN;
     expect(await svc.run()).toMatchObject({ told: 0, cleared: 0 });
+  });
+});
+
+// BOS-3192 criterion 3: with seats taken and no landing for 60 minutes (not main-red, paused or update-held), the CEO is
+// alerted once. The alarm fires at 45 minutes (NO_LANDING_MS), inside the hour; these pass the sweep every minute.
+describe("no landing for an hour: the CEO is told once (BOS-3192)", () => {
+  const busyTrain = (clock: { t: number }) => {
+    const tr = new MergeTrain({ seats: () => 2, now: () => clock.t });
+    for (const [w, place] of [["S", 1], ["B", 2]] as const) {
+      tr.join(ctx.ids.get(w)!, { priority: 1, place });
+      tr.seated(ctx.ids.get(w)!);
+    }
+    return tr;
+  };
+  /** One sweep pass a minute for `minutes`; returns how many CEO tells there were. */
+  const sweep = async (clock: { t: number }, svc: ReturnType<typeof ctx.service>, minutes: number) => {
+    let told = 0;
+    for (let i = 0; i < minutes; i++) {
+      clock.t += MIN;
+      told += (await svc.run()).told;
+    }
+    return told;
+  };
+
+  it("criterion 3: two seats taken and nothing landed for 60 minutes: the CEO is told exactly once, by minute 45", async () => {
+    const clock = { t: at("09:00:00") };
+    const tr = busyTrain(clock);
+    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }], () => false, () => false);
+    expect(await sweep(clock, svc, 44)).toBe(0);
+    expect(await sweep(clock, svc, 1)).toBe(1);
+    expect(await sweep(clock, svc, 15)).toBe(0);
+    expect(ctx.told).toHaveLength(1);
+    expect(ctx.told[0]!.note).toContain("nothing has landed for 45 minutes");
+  });
+
+  it("no alarm while main is red, and the red spell is not counted: told 45 minutes after main went green", async () => {
+    const clock = { t: at("10:00:00") };
+    const tr = busyTrain(clock);
+    let red = true;
+    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }], () => false, (p) => red && p === ctx.project.id);
+    expect(await sweep(clock, svc, 90)).toBe(0);
+    red = false;
+    expect(await sweep(clock, svc, 44)).toBe(0);
+    expect(await sweep(clock, svc, 16)).toBe(1);
+    expect(ctx.told).toHaveLength(1);
+  });
+
+  it("a red main on another project doesn't quiet this one", async () => {
+    const clock = { t: at("11:00:00") };
+    const tr = busyTrain(clock);
+    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }], () => false, (p) => p !== ctx.project.id);
+    expect(await sweep(clock, svc, 60)).toBe(1);
+  });
+
+  it("a stall that spans a server restart is still told: the rebuilt train is seeded from the database (busy since, last landing)", async () => {
+    const clock = { t: at("12:00:00") };
+    const first = busyTrain(clock);
+    let live = first;
+    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: live.facts() }], () => false, () => false);
+    expect(await sweep(clock, svc, 30)).toBe(0);
+    // 12:30, an update: the train is rebuilt empty. The merge jobs still live were queued at 12:00; the last landing was at 11:20.
+    const rebuilt = new MergeTrain({ seats: () => 2, now: () => clock.t });
+    rebuilt.seedClocks({ busySince: at("12:00:00"), lastLandingAt: at("11:20:00") });
+    // The sweep may read the new train before anyone re-joins: an empty line, no stall, and the seed is kept for the join.
+    live = rebuilt;
+    expect(await sweep(clock, svc, 1)).toBe(0);
+    for (const [w, place] of [["S", 1], ["B", 2]] as const) {
+      rebuilt.join(ctx.ids.get(w)!, { priority: 1, place });
+      rebuilt.seated(ctx.ids.get(w)!);
+    }
+    expect(rebuilt.facts().noLandingSince).toBe(at("12:00:00"));
+    // 12:31 → 12:44: still under 45 minutes; 12:45: told, once.
+    expect(await sweep(clock, svc, 13)).toBe(0);
+    expect(await sweep(clock, svc, 1)).toBe(1);
+    expect(await sweep(clock, svc, 15)).toBe(0);
+    // Unseeded (before this ticket), the same rebuild would have counted from 12:31 and said nothing until 13:16.
+    const unseeded = new MergeTrain({ seats: () => 2, now: () => clock.t });
+    clock.t = at("12:31:00");
+    unseeded.join(ctx.ids.get("S")!, { priority: 1, place: 1 });
+    unseeded.seated(ctx.ids.get("S")!);
+    clock.t = at("13:00:00");
+    expect(stalls(unseeded.facts(), clock.t)).toEqual([]);
   });
 });
 

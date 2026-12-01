@@ -4,7 +4,7 @@
 // does (a commit holds a set of tickets; finish pushes only on the expected base) and a fake GitHub whose runs pass or fail
 // by the tickets in the pushed commit.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, asc, eq, inArray } from "drizzle-orm";
 
 vi.hoisted(() => {
@@ -15,8 +15,9 @@ vi.hoisted(() => {
 import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, checkResults, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, checkResults, decisions, settings, tickets } from "../src/db/schema.js";
 import { resetTrains } from "../src/services/merge-train.js";
+import { setInfraRetryBase } from "../src/services/review.js";
 
 type Ctx = Awaited<ReturnType<typeof setup>>;
 let ctx: Ctx | undefined;
@@ -162,10 +163,13 @@ async function setup(opts: { slots?: number } = {}) {
   expect((await req("PUT", "/api/settings/wait-for-ci", { on: true })).json()).toEqual({ on: true });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const names = new Map<string, string>(); // ticket id -> A, B, C
+  /** BOS-3192: the runner's next answer to this ticket's merge call of this phase is this error (a git host blip), once each. */
+  const faults: Array<{ who: string; phase: string; error: string }> = [];
   built.runners.connect(
     reg.runnerId,
     (c: RunnerCommand) => {
-      const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
+      const requestId = (c as { requestId: string }).requestId;
+      const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
       if (c.type === "workspace.diff") reply(DIFF);
       if (c.type === "workspace.carried") reply({ carried: [] });
       if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
@@ -173,7 +177,11 @@ async function setup(opts: { slots?: number } = {}) {
         const x = c as unknown as { ticketId: string; phase?: string; tree?: string; commit?: string; base?: string; expectBase?: string };
         const who = names.get(x.ticketId)!;
         git.seen.push({ phase: x.phase ?? "", ticket: who, ...(x.base ? { base: x.base } : {}), ...(x.expectBase ? { expectBase: x.expectBase } : {}) });
-        if (x.phase === "publish") {
+        const f = faults.findIndex((y) => y.who === who && y.phase === (x.phase ?? ""));
+        if (f >= 0) {
+          const { error } = faults.splice(f, 1)[0]!;
+          queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error }));
+        } else if (x.phase === "publish") {
           gh.publish(x.commit!, who);
           reply({ status: "published", branch: `bossman-ci/${x.ticketId}`, commit: x.commit, hasWorkflows: true });
         } else if (x.phase === "unpublish") reply({ status: "unpublished", branch: `bossman-ci/${x.ticketId}` });
@@ -228,7 +236,7 @@ async function setup(opts: { slots?: number } = {}) {
   const out = { app: built.app, close, stopJobs: async () => {
     stopped = true;
     await jobLoop;
-  }, db, git, gh, ticket, approve, outcome, waitFor, names, events, allEvents, summaries, stateOf, companyId: company.id, serverStatus: built.serverStatus };
+  }, db, git, gh, ticket, approve, outcome, waitFor, names, events, allEvents, summaries, stateOf, companyId: company.id, serverStatus: built.serverStatus, faults };
   ctx = out;
   return out;
 }
@@ -372,6 +380,81 @@ describe("merge train with GitHub CI gating (BOS-2360)", () => {
     expect(await c.outcome(b)).toBe("merged");
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);
     expect(await c.stateOf(b)).toBe("done");
+    expect((await c.events(b, "restacked")).length).toBeGreaterThan(0);
+  }, 60_000);
+});
+
+// BOS-3192: a git host blip on a seated member used to leave the train (its throw reached trainMerge's `finally`): its
+// prepared commit went to `lost`, every seat behind restacked and lost its GitHub run, and land()'s retry seated it again at
+// the back. Now the call is retried in place, so the seats behind keep their commits and their runs.
+describe("merge train: a push or fetch blip keeps the seats (BOS-3192)", () => {
+  const GH500 = "Couldn't push the merge to main: remote: Internal Server Error\nTo https://github.com/example/customer-app.git\n ! [remote rejected] main -> main (Internal Server Error)\nerror: failed to push some refs to 'https://github.com/example/customer-app.git'";
+  const BLIP = "Couldn't push the merge commit to bossman-ci/fc5ce221 for the git host's CI: fatal: unable to access 'https://github.com/example/customer-app.git/': Could not resolve host: github.com";
+  beforeEach(() => setInfraRetryBase(1));
+  afterEach(() => setInfraRetryBase(30_000));
+
+  /**
+   * A, B and C seated; every GitHub run stays running until C has published (all three are in the train together). A's run
+   * then passes; B's and C's stay pending until A's fault was answered, so their runs are in flight when A's call fails.
+   */
+  const threeSeated = async (fault: { phase: string; error: string; times?: number }) => {
+    const c = await setup();
+    const cIn = () => [...c.gh.pushed.values()].some((p) => p.who === "C");
+    const faultSent = () => !c.faults.length;
+    c.gh.state.ci = (_has, who) => (!cIn() ? "running" : who === "A" ? "passed" : faultSent() ? "passed" : "running");
+    for (let i = 0; i < (fault.times ?? 1); i++) c.faults.push({ who: "A", phase: fault.phase, error: fault.error });
+    const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
+    await approveInOrder(c, [a, b, d]);
+    return { c, a, b, d };
+  };
+  const stoppedWaits = async (c: Ctx, id: string) => (await c.events(id, "ci_wait_ended")).filter((e) => e.outcome === "stopped");
+  const cardsFor = async (c: Ctx, id: string) => (await c.db.select().from(decisions)).filter((x) => (x.context as { ticketId?: string } | null)?.ticketId === id);
+
+  it("criterion 2: the head's push to main fails once (GitHub 500): it lands on the retry, B and C keep their commits and GitHub runs, no restack, no card", async () => {
+    const { c, a, b, d } = await threeSeated({ phase: "finish", error: GH500 });
+    expect([await c.outcome(a), await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged", "merged"]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B", "C"]);
+    // The same three stacked commits GitHub ran on landed: nobody was prepared again, nothing re-published.
+    expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["A", "B", "C"]);
+    expect(c.git.pushes.map((p) => p.commit)).toEqual([...c.gh.pushed.keys()]);
+    expect(c.git.seen.filter((s) => s.phase === "prepare").map((s) => s.ticket)).toEqual(["A", "B", "C"]);
+    // A's push was asked twice, on the same base.
+    const aFinish = c.git.seen.filter((s) => s.phase === "finish" && s.ticket === "A");
+    expect(aFinish).toHaveLength(2);
+    expect(aFinish[1]!.expectBase).toBe(aFinish[0]!.expectBase);
+    expect(await c.allEvents("restacked")).toEqual([]);
+    for (const id of [b, d]) expect(await stoppedWaits(c, id)).toEqual([]);
+    expect((await c.events(a, "attempt_failed")).map((e) => e.reason)).toEqual(["git_transport_retried"]);
+    expect(await cardsFor(c, a)).toEqual([]);
+  }, 60_000);
+
+  it("the head's GitHub CI publish push fails once: retried on the same commit, B and C keep their seats and runs", async () => {
+    const { c, a, b, d } = await threeSeated({ phase: "publish", error: BLIP });
+    expect([await c.outcome(a), await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged", "merged"]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B", "C"]);
+    expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "A")).toHaveLength(2);
+    // One run per ticket (A's retry pushed the same commit, after B's first push), and those commits landed.
+    expect([...c.gh.pushed.values()].map((p) => p.who).sort()).toEqual(["A", "B", "C"]);
+    expect([...c.git.pushes.map((p) => p.commit)].sort()).toEqual([...c.gh.pushed.keys()].sort());
+    expect(c.git.seen.filter((s) => s.phase === "prepare").map((s) => s.ticket)).toEqual(["A", "B", "C"]);
+    expect(await c.allEvents("restacked")).toEqual([]);
+    for (const id of [b, d]) expect(await stoppedWaits(c, id)).toEqual([]);
+    expect((await c.events(a, "attempt_failed")).map((e) => e.reason)).toEqual(["git_transport_retried"]);
+    expect(await cardsFor(c, a)).toEqual([]);
+  }, 60_000);
+
+  it("a second blip on the same landing is BOS-1860's one card for the CEO, not a second retry; B and C restack without A and land", async () => {
+    const { c, a, b, d } = await threeSeated({ phase: "finish", error: GH500, times: 2 });
+    expect(await c.outcome(a)).toBe("failed");
+    expect([await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged"]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B", "C"]);
+    // Two pushes asked, not three: the train's retry was the landing's one.
+    expect(c.git.seen.filter((s) => s.phase === "finish" && s.ticket === "A")).toHaveLength(2);
+    expect((await c.events(a, "attempt_failed")).map((e) => e.reason)).toEqual(["git_transport_retried", "git_transport"]);
+    const cards = await cardsFor(c, a);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.tier).toBe("ceo");
+    // As before this ticket: the members behind restack without the one that left.
     expect((await c.events(b, "restacked")).length).toBeGreaterThan(0);
   }, 60_000);
 });
