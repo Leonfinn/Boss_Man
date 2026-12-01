@@ -26,6 +26,7 @@ import { wakeWatchers, type WatchNotify } from "./watch-triggers.js";
 import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
 import { CHECK_WAIT_LABEL, GITHUB_WAIT_LABEL, createHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
+import { releaseWindowHold } from "./release-window.js";
 import { CARRIED_NOTE_PREFIX, type TurnWait } from "./merge-queue.js";
 import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
@@ -695,6 +696,25 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     return new ReviewHeldError(text);
   }
 
+  /**
+   * BOS-3211: the project's release window is open and this ticket changes workflow files. Boss Man's own hold, with no
+   * waits, puts it in "Passed, held: release window (…)" with the approvals kept; releaseReadyHolds leaves it while the
+   * window is open, and the window's close starts the merge again. Null when the window doesn't hold it.
+   */
+  async function holdForWindow(ticketId: string): Promise<ReviewHeldError | null> {
+    const w = await releaseWindowHold(db, ticketId);
+    if (!w) return null;
+    const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+    const text = `Passed, held: ${w.label}. The Release Manager's docs check is on main, and a Release can't use it if main's workflow files change before the Release runs, so this change to the workflow files waits. It stays approved and merges by itself when the window closes; leave it in review.`;
+    if (!t) return new ReviewHeldError(text);
+    const { added } = await ensureSystemHold(db, t.id, [], `Release window: it changes workflow files, so it merges by itself once the next Release run ends.`);
+    if (added) {
+      await lineEvent(db, t, { event: "hold_started", hold: "release_window", note: w.label.slice(0, 200) });
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: ${w.label}. It changes workflow files, which would stop the next Release from using the docs check now on main. It merges by itself when the window closes; the reviews and any sign-off stand. Nothing to do.` });
+    }
+    return new ReviewHeldError(text);
+  }
+
   /** True while the owner's "Merge it, or send it back?" sign-off card for this ticket is open (BOS-471). */
   async function ownerSignoffOpen(ticketId: string): Promise<boolean> {
     return !!(await openSignoffCard(db, ticketId));
@@ -715,11 +735,21 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       const h = await openHold(db, ticketId);
       if (h && !h.reviewerAgentId && !h.reviewRequestId) throw await holdForCheck(ticketId, check.commit, !!check.github);
     }
+    // BOS-3211: Boss Man's own hold placed for the release window says so too.
+    if (first.kind === "hold" && holds.some((h) => h.kind === "release_window")) {
+      const h = await openHold(db, ticketId);
+      if (h && !h.reviewerAgentId && !h.reviewRequestId && !holds.some((x) => x.kind === "waits")) {
+        const w = await holdForWindow(ticketId);
+        if (w) throw w;
+      }
+    }
     if (first.kind === "hold") throw new ReviewHeldError();
     if (first.kind === "card") throw cardHeld(first.id);
     if (first.kind === "check") throw await holdForCheck(ticketId, first.commit, !!first.github);
     const waiting = await holdForWaits(ticketId);
     if (waiting) throw waiting;
+    const window = await holdForWindow(ticketId);
+    if (window) throw window;
   }
 
   return {
@@ -774,6 +804,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     startHold,
     refsOf,
     holdForWaits,
+    holdForWindow,
     ownerSignoffOpen,
     refuseIfHeld,
   };

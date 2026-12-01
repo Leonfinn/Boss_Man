@@ -610,6 +610,18 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       return out;
     },
 
+    /**
+     * BOS-3211: the newest runs of one workflow, named by its file (e.g. release.yml, which GitHub accepts in place of the
+     * workflow's id), on a branch, newest first. GitHub only: [] elsewhere.
+     */
+    async runsOfWorkflow(cfg: GitHostConfig, token: string, file: string, branch: string, limit = 10): Promise<WorkflowRun[]> {
+      if (cfg.kind !== "github") return [];
+      const res = await call(cfg, token, "GET", `/actions/workflows/${encodeURIComponent(file)}/runs?branch=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(100, limit))}`);
+      const rows = (res.json && !Array.isArray(res.json) ? res.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
+      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the runs of ${file}: ${messageOf(res.json, res.status)}`);
+      return rows.map(toWorkflowRun);
+    },
+
     /** The jobs and their steps in one Actions run, so a failure can name the job and step. */
     async runJobs(cfg: GitHostConfig, token: string, runId: number): Promise<WorkflowJob[]> {
       if (cfg.kind !== "github") return [];
