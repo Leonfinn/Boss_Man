@@ -23,11 +23,19 @@ function ChangeList({ changes }: { changes: ReturnType<typeof toggleChanges> }) 
   );
 }
 
+/** The roles as one comma-separated line; an empty, blank or trailing comma is dropped when the field is saved. */
+const rolesLine = (v: string[]) => v.join(", ");
+const rolesFromLine = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
+
 export function PurposeSetting({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const act = useAction();
   const [pending, setPending] = useState<Purpose | null>(null);
   const current = company.purpose ?? null;
   const toggles = readToggles(company);
+  // The roles field is kept as typed and saved when it loses focus, so a comma typed mid-word isn't eaten.
+  const [roles, setRoles] = useState<string | null>(null);
+  const rolesText = roles ?? rolesLine(toggles.hireRolesFirst);
+  const saveRoles = () => setToggle("hireRolesFirst", rolesFromLine(rolesText));
   const apply = (p: Purpose) =>
     void act.run(async () => {
       await api(`/api/companies/${company.id}`, { method: "PATCH", body: { purpose: p } });
@@ -104,10 +112,14 @@ export function PurposeSetting({ company, onChanged }: { company: Company; onCha
             <label htmlFor="purpose-hire-roles">{TOGGLE_INFO.hireRolesFirst.label}</label>
             <input
               id="purpose-hire-roles"
-              value={(toggles.hireRolesFirst as string[]).join(", ")}
+              value={rolesText}
               disabled={!current || act.busy}
-              placeholder="e.g. Developer, QA"
-              onChange={(e) => setToggle("hireRolesFirst", e.target.value.split(",").map((s) => s.trim()).filter(Boolean))}
+              placeholder="e.g. Senior Developer, QA"
+              onChange={(e) => setRoles(e.target.value)}
+              onBlur={() => {
+                setRoles(null);
+                if (rolesText !== rolesLine(toggles.hireRolesFirst)) saveRoles();
+              }}
             />
             <small className="muted">{TOGGLE_INFO.hireRolesFirst.help} Separate the titles with commas.</small>
           </div>

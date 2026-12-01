@@ -54,7 +54,7 @@ describe("Settings → Company → Purpose and toggles", () => {
 
   it("sends only the one toggle that was changed, so the rest stay as they are", async () => {
     const bodies = stub();
-    const code: Company = { ...base, purpose: "code", purposeToggles: { setupCodeSteps: true, hireRolesFirst: ["Developer"] } };
+    const code: Company = { ...base, purpose: "code", purposeToggles: { setupCodeSteps: true, hireRolesFirst: ["Senior Developer"] } };
     render(<PurposeSetting company={code} onChanged={() => {}} />);
     fireEvent.click(screen.getByRole("checkbox", { name: /Setup guide: the git, repo and checks steps/ }));
     expect(patchBodies(bodies)).toEqual([{ purposeToggles: { setupCodeSteps: false } }]);
@@ -64,6 +64,19 @@ describe("Settings → Company → Purpose and toggles", () => {
     // BOS-2709: each new owner word has its meaning from the shared list on screen.
     const plain = renderToStaticMarkup(<PurposeSetting company={base} onChanged={() => {}} />).replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
     for (const id of ["purpose", "toggle", "preset"]) expect(plain).toContain(OWNER_TERMS.find((t) => t.id === id)!.meaning);
+  });
+
+  it("saves the hire roles on blur, so a comma typed mid-word isn't eaten", async () => {
+    const bodies = stub();
+    const code: Company = { ...base, purpose: "code", purposeToggles: { hireRolesFirst: ["Senior Developer", "QA"] } };
+    render(<PurposeSetting company={code} onChanged={() => {}} />);
+    const field = screen.getByLabelText(/Hire form: the roles it leads with/) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "Senior Developer, QA, " } });
+    // Typing sends nothing yet, and the trailing comma stays in the box.
+    expect(patchBodies(bodies)).toHaveLength(0);
+    expect(field.value).toBe("Senior Developer, QA, ");
+    fireEvent.blur(field);
+    expect(patchBodies(bodies)).toEqual([{ purposeToggles: { hireRolesFirst: ["Senior Developer", "QA"] } }]);
   });
 
   it("returns the purpose's hire roles only for a company that has one", () => {

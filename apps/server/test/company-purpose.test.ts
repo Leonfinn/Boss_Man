@@ -48,7 +48,7 @@ describe("company purpose (BOS-3256)", () => {
     expect((await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" })).statusCode).toBe(200);
     const row = await c.read(co.id);
     expect(row.purpose).toBe("code");
-    expect(row.toggles).toMatchObject({ setupCodeSteps: true, codeRules: true, codeLessonSkills: true, decisionRecords: true, hireRolesFirst: ["Developer", "QA", "Security Reviewer", "Release Manager"] });
+    expect(row.toggles).toMatchObject({ setupCodeSteps: true, codeRules: true, codeLessonSkills: true, decisionRecords: true, hireRolesFirst: ["Senior Developer", "QA", "Security Reviewer", "Release Manager"] });
     // Code turns on the setup guide's git and checks steps even with no repo yet.
     const ids = (await c.checklist(co.id)).map((i) => i.id);
     expect(ids).toContain("git");

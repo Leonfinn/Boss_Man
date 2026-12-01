@@ -89,7 +89,7 @@ const onlyToggles = (t: Partial<PurposeToggles>): PurposeToggles => ({ ...DEFAUL
 export const PURPOSE_PRESETS: Record<Purpose, PurposeToggles> = {
   code: onlyToggles({
     setupCodeSteps: true,
-    hireRolesFirst: ["Developer", "QA", "Security Reviewer", "Release Manager"],
+    hireRolesFirst: ["Senior Developer", "QA", "Security Reviewer", "Release Manager"],
     documentsCloseWithoutRepo: false,
     usabilityGateNoCode: true,
     codeRules: true,
@@ -113,7 +113,7 @@ export const PURPOSE_PRESETS: Record<Purpose, PurposeToggles> = {
   }),
   homelab: onlyToggles({
     setupCodeSteps: false,
-    hireRolesFirst: ["Infrastructure engineer"],
+    hireRolesFirst: ["Senior Infrastructure Engineer"],
     documentsCloseWithoutRepo: true,
     usabilityGateNoCode: true,
     codeRules: false,

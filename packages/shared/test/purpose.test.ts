@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { AGENT_TEMPLATES } from "../src/agent-templates.js";
 import { DEFAULT_TOGGLES, PURPOSES, PURPOSE_IDS, PURPOSE_PRESETS, presetToggles, purposeLabel, toggleChanges } from "../src/purpose.js";
 
 // BOS-3256: the purpose preset table and the "what will change" diff. The table is the BOS-3229 spec's B items,
@@ -17,10 +18,17 @@ describe("company purpose presets (BOS-3256)", () => {
   it("fills the setup-code-steps toggle on for Code only, and the hire roles from the spec", () => {
     expect(PURPOSE_PRESETS.code.setupCodeSteps).toBe(true);
     for (const id of ["documents", "homelab", "media"] as const) expect(PURPOSE_PRESETS[id].setupCodeSteps).toBe(false);
-    expect(PURPOSE_PRESETS.code.hireRolesFirst).toEqual(["Developer", "QA", "Security Reviewer", "Release Manager"]);
+    expect(PURPOSE_PRESETS.code.hireRolesFirst).toEqual(["Senior Developer", "QA", "Security Reviewer", "Release Manager"]);
     expect(PURPOSE_PRESETS.documents.hireRolesFirst).toEqual(["Writer", "Researcher"]);
-    expect(PURPOSE_PRESETS.homelab.hireRolesFirst).toEqual(["Infrastructure engineer"]);
+    expect(PURPOSE_PRESETS.homelab.hireRolesFirst).toEqual(["Senior Infrastructure Engineer"]);
     expect(PURPOSE_PRESETS.media.hireRolesFirst).toEqual(["Designer", "Writer"]);
+  });
+
+  it("names real Hire form templates in every preset, so no role it leads with is dropped", () => {
+    // The Hire form matches a role by its exact template title (Agents.tsx); a title that isn't there vanishes
+    // from the "For this company's purpose" list, leaving Homelab with nothing.
+    const titles = new Set(AGENT_TEMPLATES.map((t) => t.title));
+    for (const id of PURPOSE_IDS) for (const title of PURPOSE_PRESETS[id].hireRolesFirst) expect(titles, `${id} leads with ${title}`).toContain(title);
   });
 
   it("keeps today's behaviour in the defaults, so an unset purpose changes nothing", () => {

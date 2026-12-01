@@ -2,6 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { PURPOSES, type Purpose } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -142,23 +143,25 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
 
 export type Work = "docs" | "code";
 
-/** The two cards on step 2. Side by side when there is room, stacked on a phone. */
-export function WorkChoice({ work, onWork }: { work: Work; onWork: (w: Work) => void }) {
+/** The work a purpose implies for the setup guide's git, repo and checks steps: only code turns them on. */
+export const workOf = (p: Purpose): Work => (p === "code" ? "code" : "docs");
+
+/**
+ * The purpose picker on step 2 (BOS-3256, extending BOS-2813's "What will your team work on?"). It is the one place a
+ * new company sets its purpose: picking one fills the toggle list from the preset and stores it at once, since a new
+ * company has nothing to confirm. Side by side when there is room, stacked on a phone.
+ */
+export function PurposeChoice({ purpose, onPick, busy }: { purpose: Purpose | null; onPick: (p: Purpose) => void; busy?: boolean }) {
   return (
     <fieldset className="work-choice" style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 8, gridTemplateColumns: "repeat(auto-fit, minmax(min(240px, 100%), 1fr))" }}>
       <legend className="sr-only">What will your team work on?</legend>
-      {(
-        [
-          { id: "docs", title: "Documents, research and writing", note: "Most teams" },
-          { id: "code", title: "Code in a git repository", note: "Agents clone, push and open pull requests" },
-        ] as const
-      ).map((c) => (
-        <label key={c.id} className="card" style={{ display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer", borderColor: work === c.id ? "var(--link)" : undefined }}>
-          <input type="radio" name="setup-work" checked={work === c.id} onChange={() => onWork(c.id)} />
+      {PURPOSES.map((c) => (
+        <label key={c.id} className="card" style={{ display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer", borderColor: purpose === c.id ? "var(--link)" : undefined }}>
+          <input type="radio" name="setup-purpose" checked={purpose === c.id} disabled={busy} onChange={() => onPick(c.id)} />
           <span>
-            {c.title}
+            {c.label}
             <br />
-            <small className="muted">{c.note}</small>
+            <small className="muted">{c.summary}</small>
           </span>
         </label>
       ))}
@@ -170,6 +173,24 @@ function ProjectStep({ company, work, onWork, onChanged }: { company: Company; w
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 30_000, `setup-projects-${company.id}`);
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // BOS-3256: picking a purpose stores it at once (a new company has nothing to confirm) and drives the guide's git,
+  // repo and checks steps. The step keeps it in local state, so the new purpose shows here without waiting for the
+  // parent's next poll; the parent shows the code steps from the same stored toggle.
+  const [purpose, setPurpose] = useState<Purpose | null>(company.purpose ?? null);
+  const [picking, setPicking] = useState(false);
+  const pickPurpose = async (p: Purpose) => {
+    setPicking(true);
+    try {
+      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { purpose: p } });
+      setPurpose(p);
+      onWork(workOf(p));
+      onChanged();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPicking(false);
+    }
+  };
   const add = async (e: FormEvent) => {
     e.preventDefault();
     try {
@@ -184,8 +205,11 @@ function ProjectStep({ company, work, onWork, onChanged }: { company: Company; w
   const list = projects.data ?? [];
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <WorkChoice work={work} onWork={onWork} />
-      {company.purpose === "media" && (
+      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+        Pick the kind of work your team does. You can change it later in Settings.
+      </p>
+      <PurposeChoice purpose={purpose} onPick={pickPurpose} busy={picking} />
+      {purpose === "media" && (
         <p className="muted" style={{ fontSize: 14, margin: 0 }}>
           Large files such as video: Boss Man hands them over as links for now.
         </p>
@@ -549,17 +573,18 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
   const list = usePoll((signal) => (company ? api<ChecklistItem[]>(`/api/companies/${company.id}/setup-checklist`, { signal }) : Promise.resolve([])), 3_000, `setup-steps-${company?.id ?? "none"}`);
   const projs = usePoll((signal) => (company ? api<Project[]>(`/api/companies/${company.id}/projects`, { signal }) : Promise.resolve([] as Project[])), 15_000, `setup-work-${company?.id ?? "none"}`);
   if (step === null) return null;
-  // Documents is the default; a project with a repo means Code whatever was clicked.
-  const work: Work = (Array.isArray(projs.data) ? projs.data : []).some((p) => p.repoUrl) ? "code" : chosen ?? progress.data?.work ?? "docs";
+  // Documents is the default. A picked purpose (with its stored "setup guide shows the git, repo and checks steps"
+  // toggle) decides first, so the purpose the owner picks is what shows. A company with no purpose keeps BOS-2813's
+  // answer (a project with a repo means Code, whatever was clicked), and the pick made before BOS-3256 is remembered.
+  const purposeCodeSteps = company?.purpose ? (company.purposeToggles?.setupCodeSteps ?? true) : null;
+  const work: Work = purposeCodeSteps !== null ? (purposeCodeSteps ? "code" : "docs") : (Array.isArray(projs.data) ? projs.data : []).some((p) => p.repoUrl) ? "code" : chosen ?? progress.data?.work ?? "docs";
+  const showCodeSteps = work === "code";
+  // A company with no purpose remembers the work choice in this browser (BOS-2813); the purpose is stored instead.
   const setWork = (w: Work) => {
     setChosen(w);
-    save({ work: w });
+    if (!company?.purpose) save({ work: w });
     list.reload();
   };
-  // BOS-3256: a company with a purpose takes its "setup guide shows the git, repo and checks steps" toggle; one with no
-  // purpose keeps BOS-2813's answer, so nothing changes for an existing company.
-  const purposeCodeSteps = company?.purpose ? (company.purposeToggles?.setupCodeSteps ?? true) : null;
-  const showCodeSteps = purposeCodeSteps ?? work === "code";
   const CODE_ONLY = ["git", "checks"];
   const visible = STEPS.map((x, i) => ({ x, i })).filter(({ x }) => showCodeSteps || !CODE_ONLY.includes(x.id));
   // After any save in a step: re-read the checklist (so "Next" appears now) and the companies (the CEO's funding).
