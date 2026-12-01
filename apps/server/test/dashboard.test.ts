@@ -62,6 +62,27 @@ describe("dashboard (R74)", () => {
     expect(data.ticketsByDay.at(-1)).toMatchObject({ in_progress: 1, blocked: 1, backlog: 1 });
     expect(data.recentTickets.map((t: { id: string }) => t.id)).toContain(a.id);
   });
+  // BOS-3162: Recent tasks tags a repeating job parked to a date with that date, not "Blocked"; a real block or a past date stays plain.
+  it("recent tasks carry the parked-until date only for a repeating job parked to a date still ahead", async () => {
+    const c = (ctx = await setup());
+    const make = async (title: string) => ((await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title })).json() as { id: string }).id;
+    const ahead = new Date(Date.now() + 5 * 86_400_000);
+    const past = new Date(Date.now() - 86_400_000);
+    const parked = await make("Weekly sweep");
+    const notRecurring = await make("One-off with a date");
+    const pastDate = await make("Weekly sweep, date passed");
+    const plain = await make("Really blocked");
+    await c.db.update(tickets).set({ systemState: "blocked", recurring: true, blockedUntil: ahead }).where(eq(tickets.id, parked));
+    await c.db.update(tickets).set({ systemState: "blocked", recurring: false, blockedUntil: ahead }).where(eq(tickets.id, notRecurring));
+    await c.db.update(tickets).set({ systemState: "blocked", recurring: true, blockedUntil: past }).where(eq(tickets.id, pastDate));
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, plain));
+    const data = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json() as { recentTickets: Array<{ id: string; state: string; parkedUntil?: string }> };
+    const row = (id: string) => data.recentTickets.find((t) => t.id === id)!;
+    expect(row(parked)).toMatchObject({ state: "blocked", parkedUntil: ahead.toISOString() });
+    expect(row(notRecurring).parkedUntil).toBeUndefined();
+    expect(row(pastDate).parkedUntil).toBeUndefined();
+    expect(row(plain).parkedUntil).toBeUndefined();
+  });
   it("counts subscription use in tokens, and only API use as money spent", async () => {
     const c = (ctx = await setup());
     const sub = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };

@@ -2,12 +2,13 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
 import { art } from "../brand";
 import { watchingWords } from "../ticket-wait-line";
+import { dayWords } from "../dates";
 import { RiskHelp, useRiskTiers, type RiskTiers } from "../components/RiskHelp";
 import { State } from "../components/State";
 import { Loader } from "../components/Loader";
@@ -870,6 +871,10 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
         </span>
         <span className="end">
           {(() => {
+            // BOS-3162: a repeating job parked to a date shows that date, not an age: it is waiting on purpose, so no amber "blocked 10 d".
+            if (t.systemState === "blocked" && t.blockedUntil && isParkedByDate(t, Date.now())) {
+              return <span className="mono parked-until" data-testid="board-parked-until" title={`Parked until ${dayWords(t.blockedUntil)}`}>until {dayWords(t.blockedUntil)}</span>;
+            }
             const sa = stateAge(t);
             // The time in state already says how long; the last-activity age beside it would show the age twice.
             return <>{(!sa || t.dueDate || (t.working?.length ?? 0) > 0) && <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>}{sa ? <span className={`mono state-age${sa.old ? " old" : ""}`} title={sa.old ? `${sa.label}: more than 3 days in this state` : `Time in this state: ${sa.label}`} style={sa.old ? { color: "var(--amber-ink)" } : undefined}>{sa.text}</span> : null}</>;
