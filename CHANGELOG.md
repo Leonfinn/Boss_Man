@@ -91,13 +91,13 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 **In image 0.1.0-beta.4**
 
-- On the Board, the Blocked lane now groups tickets by what they wait on (for example "7 wait on BOS-2890", "11 wait on the 1 Dec release"). A ticket waiting only to see a live result sits in a new "Watching" lane instead of Blocked, and leaves by itself when the result is read. (BOS-3161, BOS-3110, BOS-3156, BOS-3160)
-- On a ticket's Status menu, only moves the server will accept are listed, and a refusal says why in plain words. A blocked task says at the top what it waits on (a task or an event), and a task parked until a date says "Parked until <date>". (BOS-3158, BOS-3163, BOS-3162)
-- On a phone, choosing a lane from the Board's strip brings that lane's heading to the top of the screen. (BOS-3164)
-- On Decisions, the "Merges are stuck" alarm sits above the cards, a withdrawn card is not listed under Answered, and a team alert that needs you is no longer folded under "Being handled by the team". (BOS-3136, BOS-3167)
-- On Settings → Server and runner → Updates, the wrap-up banner names the Updates page and links to it. (BOS-3139)
-- On the Merge queue, a change waiting on GitHub's own checks says so beside "merge checks running", so it no longer looks idle. (BOS-3123)
-- A plan card's note now takes a pasted picture or an attached file, like a to-do card's. (BOS-3140)
+- On the Board, the Blocked lane now groups tickets by what they wait on (for example "7 wait on the database change", "11 wait on the next release"). A ticket waiting only to see a live result sits in a new "Watching" lane instead of Blocked, and leaves by itself when the result is read.
+- On a ticket's Status menu, only moves the server will accept are listed, and a refusal says why in plain words. A blocked task says at the top what it waits on (a task or an event), and a task parked until a date says "Parked until <date>".
+- On a phone, choosing a lane from the Board's strip brings that lane's heading to the top of the screen.
+- On Decisions, the "Merges are stuck" alarm sits above the cards, a withdrawn card is not listed under Answered, and a team alert that needs you is no longer folded under "Being handled by the team".
+- On Settings → Server and runner → Updates, the wrap-up banner names the Updates page and links to it.
+- On the Merge queue, a change waiting on GitHub's own checks says so beside "merge checks running", so it no longer looks idle.
+- A plan card's note now takes a pasted picture or an attached file, like a to-do card's.
 
 ## 28 November 2026
 
