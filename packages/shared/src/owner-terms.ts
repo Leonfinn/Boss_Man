@@ -70,6 +70,25 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "The time from the docs check reaching main until the next Release run ends (36 hours at most). Changes to the workflow files wait in it, so the Release can use that docs check. They merge by themselves when it closes.",
     pattern: /\brelease window\b/i,
   },
+  {
+    // BOS-3256: the Company settings page. A purpose is only a starting point the owner can change.
+    id: "purpose",
+    term: "Purpose",
+    meaning: "What a company mostly works on: code in a git repository, documents and the wiki, the machines and services you run, or media. It is only a starting point: picking one fills in the toggles below it, and you can change any of them.",
+    pattern: /\bpurpose\b/i,
+  },
+  {
+    id: "toggle",
+    term: "Toggle",
+    meaning: "One setting on a screen that turns a feature of the company on or off. A purpose sets some toggles for you, and each one can then be changed on its own and stays as you left it.",
+    pattern: /\btoggles?\b/i,
+  },
+  {
+    id: "preset",
+    term: "Preset",
+    meaning: "A set of starting values a choice fills in for you, such as the toggles a purpose sets. A preset is never final: you can change any value it set, and your change stays.",
+    pattern: /\bpresets?\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */

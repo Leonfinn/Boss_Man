@@ -2,7 +2,7 @@
 // list from the spec's B table, and every toggle can then be changed on its own and is kept as the owner left it.
 // Changing the purpose shows which toggles will change and changes nothing until it is confirmed.
 import { useState } from "react";
-import { PURPOSES, PURPOSE_TOGGLES, TOGGLE_INFO, DEFAULT_TOGGLES, presetToggles, purposeLabel, toggleChanges, toggleWords, type Purpose, type PurposeToggle, type PurposeToggles } from "@boss-man/shared";
+import { PURPOSES, PURPOSE_TOGGLES, TOGGLE_INFO, DEFAULT_TOGGLES, presetToggles, purposeLabel, toggleChanges, toggleWords, ownerTerm, type Purpose, type PurposeToggle, type PurposeToggles } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { Section, useAction } from "./shared";
 
@@ -44,7 +44,11 @@ export function PurposeSetting({ company, onChanged }: { company: Company; onCha
     <>
       <Section id="purpose-h" title="Purpose">
         <p className="muted" style={{ fontSize: 14 }}>
-          {current ? `Purpose: ${purposeLabel(current)}.` : "Purpose: not set. Every toggle keeps the behaviour this company had before purposes existed."} The purpose is only a preset: it fills the toggles below once, and you can change any of them afterwards.
+          {current ? `Purpose: ${purposeLabel(current)}.` : "Purpose: not set. Every toggle keeps the behaviour this company had before purposes existed."}{" "}
+          {ownerTerm("purpose")?.meaning}
+        </p>
+        <p className="muted" style={{ fontSize: 14 }}>
+          {ownerTerm("preset")?.meaning}
         </p>
         <fieldset style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 8, gridTemplateColumns: "repeat(auto-fit, minmax(min(240px, 100%), 1fr))" }}>
           <legend className="sr-only">Company purpose</legend>
@@ -79,7 +83,7 @@ export function PurposeSetting({ company, onChanged }: { company: Company; onCha
       </Section>
       <Section id="purpose-toggles-h" title="Toggles">
         <p className="muted" style={{ fontSize: 14 }}>
-          Each toggle can be changed on its own and is kept as you leave it. One set by a purpose can be changed back.
+          {ownerTerm("toggle")?.meaning}
         </p>
         {!current && <p className="muted" style={{ margin: 0 }}>Pick a purpose above to fill these in. Until then every toggle keeps this company's behaviour today.</p>}
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>

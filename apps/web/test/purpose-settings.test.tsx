@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { OWNER_TERMS } from "@boss-man/shared";
 import { PurposeSetting } from "../src/pages/settings/Purpose";
 import { rolesFirstOf } from "../src/pages/Agents";
 import type { Company } from "../src/api";
@@ -56,6 +58,12 @@ describe("Settings → Company → Purpose and toggles", () => {
     render(<PurposeSetting company={code} onChanged={() => {}} />);
     fireEvent.click(screen.getByRole("checkbox", { name: /Setup guide: the git, repo and checks steps/ }));
     expect(patchBodies(bodies)).toEqual([{ purposeToggles: { setupCodeSteps: false } }]);
+  });
+
+  it("explains purpose, toggle and preset on the screen", () => {
+    // BOS-2709: each new owner word has its meaning from the shared list on screen.
+    const plain = renderToStaticMarkup(<PurposeSetting company={base} onChanged={() => {}} />).replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
+    for (const id of ["purpose", "toggle", "preset"]) expect(plain).toContain(OWNER_TERMS.find((t) => t.id === id)!.meaning);
   });
 
   it("returns the purpose's hire roles only for a company that has one", () => {
