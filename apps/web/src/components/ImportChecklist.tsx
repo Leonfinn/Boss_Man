@@ -19,6 +19,11 @@ export function ImportChecklist({ companyId }: { companyId: string | undefined }
   const c = list.data;
   // A response from an older server, or a stub that answers something else, has no steps; leave the dashboard as it was.
   if (!c || !Array.isArray(c.steps) || c.done >= c.total) return null;
+  return <ImportChecklistBody list={c} />;
+}
+
+/** The rendered list on its own, so a real-browser render test can measure it without a live read. */
+export function ImportChecklistBody({ list: c }: { list: ImportChecklistView }) {
   return (
     <section aria-labelledby="import-checklist-h" data-testid="import-checklist" className="card" style={{ marginBlock: 16 }}>
       <h2 id="import-checklist-h" className="section-label">
