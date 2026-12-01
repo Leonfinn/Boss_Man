@@ -116,6 +116,7 @@ export function fromAgentCompanies(files: Files): { files: Files; notes: string[
       role: role === "ceo" ? "ceo" : "worker",
       title: cut(str(md.meta.title), 120),
       template: TEMPLATE[role] ?? null,
+      imported: "paperclip",
       duty: role === "knowledge-maintainer" ? "wiki" : null,
       agentKind: kind ?? "claude",
       model: str(obj(adapter.config).model),
@@ -160,7 +161,7 @@ export function fromAgentCompanies(files: Files): { files: Files; notes: string[
     );
   if (paperclipy.length)
     notes.push(
-      `${paperclipy.length === 1 ? "1 agent's instructions describe" : `${paperclipy.length} agents' instructions describe`} working in Paperclip (the paperclip skill, heartbeats, its API or /paperclip paths), which Boss Man doesn't have: ${paperclipy.join(", ")}. After importing, ask your CEO to revise them (it can read and update every agent's instructions), or edit them under Agents.`,
+      `${paperclipy.length === 1 ? "1 agent's instructions describe" : `${paperclipy.length} agents' instructions describe`} working in Paperclip (the paperclip skill, heartbeats, its API or /paperclip paths), which Boss Man doesn't have: ${paperclipy.join(", ")}. Pick a Boss Man role for each one below; one you keep as is gets a ticket for your CEO to rewrite it.`,
     );
   json(
     "skills.json",

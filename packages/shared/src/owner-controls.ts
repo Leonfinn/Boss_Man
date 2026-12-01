@@ -446,6 +446,8 @@ export const OWNER_FIELDS = {
   Account: ["Current password", "New password", "New password again", "Use single-letter keys"],
   "Import and export": [
     "Include the wiki", "Tickets", "Package", "Company name", "Funding for every agent",
+    // BOS-3268: the role picker beside each agent that came from another tool.
+    "Boss Man role",
     // The import preview's opt-in for a tool server that reaches the stack or the private network (BOS-335 follow-up).
     "I understand this gives the runner a direct path to Boss Man's own services or your private network, and I want it anyway",
   ],
