@@ -1,4 +1,5 @@
-import { wrapUpWords, type WrapTieView } from "@boss-man/shared";
+import type { ReactNode } from "react";
+import { WRAP_CANCEL_LINK, WRAP_CANCEL_WORDS, wrapUpWords, type WrapTieView, type WrapWordsView } from "@boss-man/shared";
 import { when } from "../Runs";
 
 export type UpdateRow = { at: string; title: string; body: string; state: "ok" | "resolved" | "problem"; todo: string | null };
@@ -157,17 +158,45 @@ export function wrapUpFor(m: { kind?: string; wrapSince?: string; since?: string
 }
 
 /**
- * The top banner for a standalone wrap-up hold: names the update it is for, or says none was waiting (BOS-2056). BOS-2672:
- * worded from the chain it is tied to by the same function as the status box, so the two can't disagree.
+ * BOS-3139: a wrap-up's banner as the page shows it. A plain banner is its words; a banner with a linked word (the Updates
+ * page, where Cancel wrap-up is) renders that word as a link and the rest as text. The status box's say/more stay plain.
  */
-export function wrapUpBannerText(m: { runs: number; checks?: number; wrapSince?: string; since?: string; wrapForUpdate?: "server" | "runner" | "none"; wrapTie?: WrapTieView }, now: number = Date.now()): string {
+export function WrapBanner({ words }: { words: WrapWordsView }) {
+  if (!words.bannerParts) return <>{words.banner}</>;
+  return (
+    <>
+      {words.bannerParts.map((part, i) =>
+        typeof part === "string" ? (
+          <span key={i}>{part}</span>
+        ) : (
+          <a key={i} href={part.link}>
+            {part.text}
+          </a>
+        ),
+      )}
+    </>
+  );
+}
+
+/**
+ * The top banner for a standalone wrap-up hold: names the update it is for, or says none was waiting (BOS-2056). BOS-2672:
+ * worded from the chain it is tied to by the same function as the status box, so the two can't disagree. BOS-3139: the
+ * standalone wrap-up names the Updates page and links to it, where the Cancel wrap-up button is.
+ */
+export function wrapUpBannerText(m: { runs: number; checks?: number; wrapSince?: string; since?: string; wrapForUpdate?: "server" | "runner" | "none"; wrapTie?: WrapTieView }, now: number = Date.now()): ReactNode {
   // BOS-2786: `checks` are the runner's checks the runner update waits for (sent only for a wrap-up tied to one).
-  if (m.wrapTie) return wrapUpWords(m.wrapTie, m.runs, atTime, m.checks ?? 0, now).banner;
+  if (m.wrapTie) return <WrapBanner words={wrapUpWords(m.wrapTie, m.runs, atTime, m.checks ?? 0, now)} />;
   const { forUpdate, at } = wrapUpFor({ ...m, kind: "wrapup" });
   const runs = m.runs > 0 ? ` Waiting for ${plural(m.runs, "run", "runs")} to finish.` : "";
   if (forUpdate === "server") return `Wrapping up for the server update${at ? ` (asked at ${atTime(at)})` : ""}. Nothing new starts until it goes in; this lifts by itself then.${runs}`;
   if (forUpdate === "runner") return `Wrapping up for the runner update${at ? ` (asked at ${atTime(at)})` : ""}. Nothing new starts until it goes in; this lifts by itself when it does, fails or is cancelled.${runs}`;
-  return `You asked agents to wrap up${at ? ` at ${atTime(at)}` : ""} (no update was waiting). It lifts by itself after an hour, or sooner if you cancel it on Settings → Server and runner.${runs}`;
+  // Older server, no tie: the same words the shared record gives, with the page name linked.
+  return (
+    <>
+      {`You asked agents to wrap up${at ? ` at ${atTime(at)}` : ""} (no update was waiting). It lifts by itself after an hour, or sooner if you cancel it on `}
+      <a href={WRAP_CANCEL_LINK}>{WRAP_CANCEL_WORDS}</a>.{runs}
+    </>
+  );
 }
 
 /** BOS-2672: the reply to a Build and update runners press that was queued. The status box says when it starts, once. */
