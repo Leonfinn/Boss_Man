@@ -212,6 +212,39 @@ on_exit() {
 }
 trap on_exit EXIT
 
+# BOS-2989: a tick that was killed (SIGKILL, power loss) in the middle of a host report leaves its report folder behind
+# (BOS-2890: $D/.report-run.XXXXXX, a copy of the reporter plus the docker facts, tens of KB), and nothing else removes
+# it. This runs once per tick, right after the lock is taken, so the report that made a folder is never still running:
+# only one tick holds the lock at a time (a tick that did not get it exited above and never reaches this line), and a tick
+# removes its own folder before it ends. What is left is old. It removes only what is all of these: directly inside $D,
+# named exactly as the report names its folder (.report-run. and six letters or digits), a folder or a link (a link is
+# unlinked by name, never followed), and last changed more than 10 minutes ago. rm gets the one path, never a glob, and stays on one filesystem. A folder
+# that cannot be removed is logged and left: the sweep never fails the tick, so it cannot touch the heartbeat.
+sweep_stale_report_runs() {
+  local p name now_s mt
+  [[ -n ${D:-} && $D != / && -d $D ]] || return 0
+  now_s="$(date +%s)"
+  while IFS= read -r -d '' p; do
+    name="${p##*/}"
+    [[ $p == "$D/$name" && $name =~ ^\.report-run\.[A-Za-z0-9]{6}$ ]] || continue
+    mt="$(stat -c %Y "$p" 2>/dev/null)" || mt="" # stat without -L: a link's own time, never its target's
+    [[ $mt =~ ^[0-9]+$ ]] || mt="$now_s"
+    if ((DRY)); then
+      log "[dry-run] would remove the old report folder $name ($(((now_s - mt) / 60)) minutes old)"
+    elif [[ -L $p ]]; then
+      # A link with that name is removed by name (rm -f unlinks it and never follows it); what it points to is untouched.
+      if rm -f -- "$p" 2>/dev/null && [[ ! -L $p ]]; then log "Removed the old link $name ($(((now_s - mt) / 60)) minutes old); what it pointed to was not touched."
+      else log "Could not remove the old link $name; the next tick tries again."; fi
+    elif [[ -d $p ]] && rm -rf --one-file-system -- "$p" 2>/dev/null && [[ ! -e $p ]]; then
+      log "Removed the old report folder $name ($(((now_s - mt) / 60)) minutes old): a tick that was stopped partway left it."
+    else
+      log "Could not remove the old report folder $name; the next tick tries again."
+    fi
+  done < <(find "$D" -mindepth 1 -maxdepth 1 \( -type d -o -type l \) -name '.report-run.*' -mmin +10 -print0 2>/dev/null)
+  return 0
+}
+sweep_stale_report_runs || true
+
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
 RESTART=0 # 1 while a "restart" request runs the blue/green swap: same commit, different messages, no rollback record
@@ -766,10 +799,19 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
   git_owner() { # timeout_secs git-args: run git as the owner when uid is set (root), else as the current user; $REPO is the checkout
     local tmo=$1
     shift
+    # BOS-3084: git starts the ssh the checkout names (core.sshCommand, or the owner's ProxyCommand), and that ssh and
+    # anything it starts in the background would inherit the deploy lock (fd 9) and keep it after `timeout` kills git:
+    # every later tick then stops at `flock -n 9`. So fd 9 and the spare fds 3-8 are closed on the git command, as the
+    # reporter run closes them. As root the owner's git also gets a short environment (root's cron environment may hold
+    # secrets): HOME, a fixed PATH, and the ssh command the caller set for this one call.
     if [[ -n $uid && $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]]; then
-      (umask 022; env HOME="$home_dir" timeout "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@")
+      local -a genv=()
+      [[ -z ${GIT_SSH_COMMAND:-} ]] || genv=(GIT_SSH_COMMAND="$GIT_SSH_COMMAND")
+      (umask 022; env -i HOME="$home_dir" PATH=/usr/local/bin:/usr/bin:/bin ${genv[@]+"${genv[@]}"} \
+        timeout "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@" \
+        9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-)
     else
-      (umask 022; timeout "$tmo" git -C "$REPO" "$@")
+      (umask 022; timeout "$tmo" git -C "$REPO" "$@" 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-)
     fi
   }
   url="$(git_owner 20 remote get-url origin 2>/dev/null)" || url=""
