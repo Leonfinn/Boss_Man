@@ -95,7 +95,7 @@ describe("company purpose (BOS-3256)", () => {
     // Drop what the migration adds, so the committed SQL has to put it back, then read an existing row.
     await c.db.execute(sql.raw(`ALTER TABLE "companies" DROP COLUMN "purpose"`));
     await c.db.execute(sql.raw(`ALTER TABLE "companies" DROP COLUMN "purpose_toggles"`));
-    const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../drizzle/0219_company_purpose.sql");
+    const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../drizzle/0220_company_purpose.sql");
     for (const stmt of readFileSync(dir, "utf8").split("--> statement-breakpoint").map((s) => s.trim()).filter(Boolean)) await c.db.execute(sql.raw(stmt));
     const [row] = await c.db.select({ purpose: companies.purpose, toggles: companies.purposeToggles }).from(companies).where(eq(companies.id, co.id));
     expect(row).toEqual({ purpose: null, toggles: null });

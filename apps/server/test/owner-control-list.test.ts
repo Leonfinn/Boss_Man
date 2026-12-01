@@ -121,6 +121,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "components/TicketLinks.tsx": "Ticket",
   "components/TicketOutputs.tsx": "Ticket",
   "components/TicketRelated.tsx": "Ticket",
+  "components/RegularJob.tsx": "Ticket",
   "components/TicketReviews.tsx": "Ticket",
   // The Board's filters panel, opened by its Filter button (BOS-1194).
   "components/FilterPanel.tsx": "Board",

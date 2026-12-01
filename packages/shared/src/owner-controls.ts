@@ -98,6 +98,8 @@ export const OWNER_CONTROLS = {
     "Download CSV",
   ],
   Ticket: [
+    // BOS-3263: a regular job's schedule panel.
+    "Save schedule", "Pause schedule", "Resume schedule", "Remove schedule",
     "Save criteria", "Done", "Add a line", "Edit criteria", "Send it back", "Cancel", "Approve",
     "Release hold", "Cancel hold and review again", "Removing",
     "Approve and open a pull request", "Approve and merge", "Request changes", "Run now", "Description", "Edit",
@@ -325,7 +327,7 @@ export const OWNER_FIELDS = {
     "Filter", "Undone only", "To", "Feature", "Milestone", "Make it wait on", "Acceptance criteria, one per line",
     "What you have to do, one step per line", "Why it matters (opens the card)", "If you skip it", "What should the agent change",
     "Lesson learned (optional) — the CEO decides whether to add it to the project brief, and you are told the outcome", "Doesn't need code changes",
-    "Priority 1", "Recurring", "Blocked until (optional)", "Why (one line)", "Written by", "Assigned to", "Risk", "Size", "Watcher",
+    "Priority 1", "Recurring", "Repeats", "Every (hours)", "On", "Day of the month", "At (server time, 24-hour)", "Blocked until (optional)", "Why (one line)", "Written by", "Assigned to", "Risk", "Size", "Watcher",
     // Shown by "Copy link" when copying fails, so the address can be copied by hand (BOS-2233).
     "Page address",
     // Under a message's "Copy link" when copying fails here (BOS-2456).
@@ -449,6 +451,8 @@ export const OWNER_FIELDS = {
   Account: ["Current password", "New password", "New password again", "Use single-letter keys"],
   "Import and export": [
     "Include the wiki", "Tickets", "Package", "Company name", "Funding for every agent",
+    // BOS-3268: the role picker beside each agent that came from another tool.
+    "Boss Man role",
     // The import preview's opt-in for a tool server that reaches the stack or the private network (BOS-335 follow-up).
     "I understand this gives the runner a direct path to Boss Man's own services or your private network, and I want it anyway",
   ],

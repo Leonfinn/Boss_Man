@@ -836,6 +836,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const s = await status();
     if (s?.result === "running") return "a server update is running now, so the runners can't be updated until it finishes.";
     if (await pending()) return "a server update is already waiting for the host, so the runners can't be updated until it has run.";
+    // BOS-3238: one card per pending runner update. A runner update whose image is built and that waits for runs to finish
+    // (the drain) is the update an owner's runner card would ask for; no second card or press until it has swapped.
+    if (runnerCardHold(await getHold(db).catch(() => null))) return "a runner update is already waiting for runs to finish, so the runners can't be updated again until it has swapped them.";
     // BOS-1086: a server update waiting for the owner's answer does NOT block the runners. They are only ever built
     // from the version the server runs now (BOS-947), so a deploy still waiting is not in the image either way.
     const trial = await trialState(a);
@@ -1194,6 +1197,51 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const why = trial ? `the server update's ${trialWords(soakSeconds(a))} trial` : ((await runnerBlocker(a)) ?? "nothing: it starts on the next pass");
     return { pressedAt: due.pressed, startsAt: trial?.endsAt ?? null, why };
   }
+  /**
+   * BOS-3238: THE one answer to "is an approved server update on its way?", read by the poll (no new card) and by the
+   * "Deploy latest" button (no second card), so the two can't disagree again. Null when none. It is, in the order an
+   * update moves: waiting in the host's inbox; waiting for a quiet machine (deploy-wait.ts, "waiting", not a hand-applied
+   * one, which sends nothing and whose to-do is the owner's); held behind a runner update; running on the host; then the
+   * live update's standby window and its handover to the runner update (the wait refuses a second approval in both, "the
+   * host takes no other update", so a card raised then could not be answered; a newer card comes when they end).
+   * The wait's own "sent" row is not read: it can outlive the host's answer, and its two real states are the inbox and
+   * the running report. While one exists (before the window) it takes the newest passed version, so a commit that merges
+   * meanwhile needs no card of its own (`takesNewest`).
+   */
+  async function serverUpdateUnderway(): Promise<{ commit: string; phase: string; takesNewest: boolean } | null> {
+    if (inboxFile && (await pending())) {
+      const req = await readJson(inboxFile, z.object({ target: z.string().optional(), commit: z.string().optional() }));
+      if (req && (req.target === "server" || req.target === undefined)) return { commit: req.commit ?? "", phase: "waiting", takesNewest: true };
+    }
+    const wait = await getSetting<{ commit?: string; phase?: string; origin?: string }>(DEPLOY_WAIT_KEY);
+    if (wait && wait.origin !== "hand" && wait.phase === "waiting") return { commit: wait.commit ?? "", phase: "waiting", takesNewest: true };
+    const held = await getSetting<HeldServer>(HELD_SERVER);
+    if (held) return { commit: held.commit, phase: "waiting", takesNewest: true };
+    const s = await status();
+    if (s?.result === "running" && s.target === "server") return { commit: s.to_commit, phase: "running", takesNewest: true };
+    if (wait?.phase === "window") return { commit: wait.commit ?? "", phase: "in its standby window", takesNewest: false };
+    if (wait?.phase === "handover") return { commit: wait.commit ?? "", phase: "handing over to the runner update", takesNewest: false };
+    return null;
+  }
+  /**
+   * BOS-3238: closes each open one-click server card whose range starts at a version other than the one that runs now: an
+   * update went in after it was raised, so it lists changes that are already live. One line in the activity feed says why.
+   * A hand card (it has steps the owner may be part-way through) is left to the by-hand rules (BOS-2783).
+   */
+  async function closeStaleServerCards(a: Available) {
+    const live = a.deployed.toLowerCase();
+    for (const d of await openFor("server")) {
+      const c = d.context as SelfDeployContext;
+      if (c.infra || c.ownerOpenedAt || !c.fromCommit || c.fromCommit.toLowerCase() === live) continue;
+      const summary =
+        c.commit.toLowerCase() === live
+          ? `Closed the Deploy card for ${short(c.commit)}: that version is already live.`
+          : `Closed the Deploy card for ${short(c.fromCommit)} -> ${short(c.commit)}: an update went in since it was raised and ${short(live)} runs now. A new card lists only what is newer.`;
+      await stampCardEnd(db, d.id, { result: "replaced", message: summary });
+      await withdrawOpen(d.id);
+      await record(db, { companyId: d.companyId, kind: "decision_withdrawn", summary, at: new Date() });
+    }
+  }
   /** Sends the held server deploy once nothing is ahead of it. */
   async function releaseHeldServer() {
     const held = await getSetting<HeldServer>(HELD_SERVER);
@@ -1432,13 +1480,26 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (!due) return;
     const stillHeld = await trialState(a);
     if (stillHeld) return;
-    if (due.offer === false) {
+    // BOS-3240: the trial banner shows the one answer (BOS-1648), so the card at the trial's end follows that answer
+    // too, not the offer worked out at the switch from the deployer's range alone. That offer missed runners already
+    // behind from an older change whose own offer was dropped: the banner said "needed" and no card came. Trusted only
+    // when it is about this commit (the live record can lag a pass); "can't tell", no runner, or another commit keep the
+    // held offer as before. An owner's press is never second-guessed.
+    const need = due.pressed ? null : await runnerNeed(a).catch(() => null);
+    const sure = need && need.state !== "unknown" && need.live.toLowerCase() === due.commit.toLowerCase() ? need : null;
+    if (sure?.state === "not_needed") {
+      await putSetting(RUNNER_DUE, null);
+      deps.log?.(`self-deploy: runner update for ${short(due.commit)} not offered; ${sure.words}`);
+      return;
+    }
+    const needed = sure?.state === "needed";
+    if (due.offer === false && !needed) {
       await putSetting(RUNNER_DUE, null);
       return;
     }
     // The image was rebuilt from a commit that already has the runner change (BOS-764): nothing to ask. (An owner's
     // press is different: they asked for a rebuild, so it goes ahead whatever the image has.)
-    if (!due.pressed && (await imageHas(due.needs ?? due.commit))) {
+    if (!due.pressed && !needed && (await imageHas(due.needs ?? due.commit))) {
       await putSetting(RUNNER_DUE, null);
       deps.log?.(`self-deploy: runner update for ${short(due.commit)} not offered; the live runner image already has the change`);
       return;
@@ -2276,6 +2337,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (!a || !a.tip || s?.result === "running" || (await pending())) return woken;
       // The host just refused or deployed this very commit: the offer is stale until the host rewrites it.
       if (s && ["rejected", "deployed", "nothing_new"].includes(s.result) && s.to_commit === a.tip && Date.parse(a.checkedAt) <= Date.parse(s.ended)) return woken;
+      // BOS-3238: the same for a server deploy that went to a version other than the offered tip (the host takes the newest
+      // passed commit, not always the one on the card): an offer written before that deploy ended still counts the
+      // changes from the version that ran before it, so no card is raised from it until the host rewrites it.
+      if (s && s.target === "server" && s.result === "deployed" && s.to_commit.toLowerCase() !== a.deployed.toLowerCase() && Date.parse(a.checkedAt) <= Date.parse(s.ended)) return woken;
       // BOS-2783 (28 Nov): the checkout is pinned to a version the server doesn't run yet, so a by-hand update is
       // part-way through. Its card is the one the owner is following: never withdraw it as "already live", and never
       // raise a newer card over it, whose change list would start from the checkout and miss what isn't running yet.
@@ -2294,6 +2359,20 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         for (const d of cards) await withdrawOpen(d.id, (steps) => liveNotice({ commit: a.deployed, liveAt, steps, now: new Date(), ...(left ? { left } : {}) }));
         return woken;
       }
+      // BOS-3238 (1 Dec, the second time): an approved server update that is waiting for a quiet machine, sent to the host or held
+      // behind a runner update will take the newest version that has passed its checks (host-deployer.sh, BOS-753), so a newer
+      // commit changes nothing the owner must decide: no second card (BOS-2561 only covered the host's inbox and running
+      // report, and the button). When it ends, the offer is compared with what really went live (the check just above and
+      // the stale-card sweep below), so the next card, if any, lists only what is newer than that.
+      const inFlight = await serverUpdateUnderway();
+      if (inFlight) {
+        deps.log?.(`self-deploy: no new server card for ${short(a.tip)}; the approved update to ${short(inFlight.commit)} is ${inFlight.phase}`);
+        return woken;
+      }
+      // BOS-3238: an open one-click card whose range starts at a version that no longer runs (an update went in since it was
+      // raised) lists changes that are already live, and its commit may be live too. It closes with a one-line note; the card
+      // raised below (if main is still ahead) lists only what is newer than the live version.
+      await closeStaleServerCards(a).catch((err: Error) => deps.log?.(`self-deploy: closing stale server cards failed: ${err.message}`));
       // BOS-2554 (DR-076 A): while a failed update is held no card is raised by itself (the owner's Deploy latest press
       // still gets one, headed Held, with Not now recommended). Once released, the card raised below has a key of its own
       // (the hold's stamp), and raise() replaces any older server card with the usual "a newer card covers it" notice.
@@ -2373,21 +2452,14 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         const asked = await askHostToLook();
         return { error: `Already up to date (${short(a.deployed)}), checked ${a.checkedAt}.${asked ? " Looking at main again now: if something has just merged, the deploy question appears in Decisions within a minute or two." : ""}` } as const;
       }
-      // BOS-2561: an approved server update for this commit (or a newer one) that is waiting for the host or running has no open
-      // card, so "Try again" would raise a second Deploy card for it. Say so plainly instead. A request for a commit inside the
-      // offered range (older than the tip) does not count: the tip is a newer update.
-      let approved = "";
-      let phase = "";
-      if (inboxFile && (await pending())) {
-        const req = await readJson(inboxFile, z.object({ target: z.string().optional(), commit: z.string().optional() }));
-        if (req && (req.target === "server" || req.target === undefined)) [approved, phase] = [req.commit ?? a.tip, "waiting"];
-      }
-      if (!approved) {
-        const s = await status();
-        if (s?.result === "running" && s.target === "server") [approved, phase] = [s.to_commit || a.tip, "running"];
-      }
-      if (approved && (approved === a.tip || !a.commits.some((c) => c.sha === approved))) {
-        return { error: `An update to ${short(approved)} is already approved and ${phase}. You don't need to press again.` } as const;
+      // BOS-2561 / BOS-3238: an approved server update that is on its way (see serverUpdateUnderway) has no open card, so "Try
+      // again" would raise a second Deploy card for it. Say so plainly instead. It makes no difference whether the approved
+      // commit is the tip or older: the host takes the newest version that has passed its checks, so the tip goes out with it
+      // (BOS-2561's test pinned "an older approved commit still gets a card", which is the 1 Dec duplicate). The poll uses the same rule.
+      const underway = await serverUpdateUnderway();
+      if (underway) {
+        const approved = underway.commit || a.tip;
+        return { error: `An update to ${short(approved)} is already approved and ${underway.phase}.${underway.takesNewest && approved !== a.tip ? ` The newest version that has passed its checks (${short(a.tip)}) goes out with it.` : ""} You don't need to press again.` } as const;
       }
       const open = (await openFor("server")).find((d) => (d.context as SelfDeployContext).commit === a.tip);
       const d = open ?? (await raise("server", a.tip, runningServer(a, await status()) ?? a.deployed, a, true));
@@ -2409,7 +2481,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // BOS-953: during the trial say plainly when it can work, and remember the press so the offer is raised by
       // itself when the trial ends. Never a silent refusal, and never a press that is quietly lost.
       // A runner update that is already waiting for the host or running is the very thing being asked for.
-      if ((await pendingRunnerRequest()) || (st?.result === "running" && st.target === "runner")) return { error: "A runner update is already under way. Boss Man swaps each runner onto the new image by itself as its company goes idle; you don't need to press again." } as const;
+      if ((await pendingRunnerRequest()) || (st?.result === "running" && st.target === "runner") || runnerCardHold(await getHold(db).catch(() => null))) return { error: "A runner update is already under way. Boss Man swaps each runner onto the new image by itself as its company goes idle; you don't need to press again." } as const;
       // BOS-1086: a press that can't run yet (the trial, a server update running or waiting for the host, the host's
       // wait) is QUEUED, never refused: it starts by itself the moment nothing blocks it (releaseRunnerDue), is cancelled
       // with a plain reason if the server update is switched back, and the owner can cancel it. A server update only

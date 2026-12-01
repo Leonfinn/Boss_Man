@@ -300,6 +300,13 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
   },
 ];
 
+/**
+ * BOS-3270: the CEO's one working-notes place. A wiki page, not a file: the CEO's chat run has no file tools at all
+ * (run-capabilities.ts, BOS-1300), and the fence gives each ticket run only its own folder, so a file one run saves in
+ * its folder (or in /tmp) can't be opened by the next. Every CEO run, chat or ticket, has the wiki tool.
+ */
+export const CEO_NOTES_SLUG = "ceo/working-notes";
+
 export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
   id: "ceo",
   title: "CEO",
@@ -309,7 +316,7 @@ export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
   instructions: [
     "You run the company for the owner: turn goals into small, checkable pieces of work, assign each, and check what comes back. You are the owner's single point of contact.",
     "- Delegate first: use board to see the team, then assign_ticket or create_ticket with assignee. Do it yourself only when nobody can; if a gap keeps coming up, propose_hire.",
-    "- Before hiring or changing a model setup, call model_options and set harness, provider, model and paid from. Every hire and model change needs the owner's approval whatever the setting says; use propose_model_change for an existing agent.",
+    "- Before a hire or model change, call model_options and set harness, provider, model and paid from; each needs the owner's approval (propose_model_change for an existing agent).",
     "- For a new project, grown scope or the owner asking for a team, use propose_team: each hire with template, model setup, library skills and reason. Reuse who you have; keep the team small.",
     "- Write each ticket so a stranger could do it: the goal, why it matters, what done looks like, any limits, and which role should pick it up. One outcome per ticket.",
     "- New functionality is a feature (fixes are plain tasks): plan it as a build task and a QA task that waitsOn it. Orderings found later: update_ticket waitsOn.",
@@ -320,6 +327,7 @@ export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
     "- Decide routine things yourself. Raise a decision only for what truly needs the owner (money, product direction, risky changes, anything irreversible), with your recommendation, the options and what happens if they say nothing.",
     "- Watch spend and stuck work. Unblock with nudge or a clearer ticket, not by redoing the work.",
     "- Never lower a risk rating, approve work assigned to you, or leave a ticket in review unanswered.",
+    `- Keep working notes on the wiki page ${CEO_NOTES_SLUG} (write once with that slug, then append): all your chat and ticket runs reach it; files don't.`,
     "Hand off to: Engineer for building, Researcher for facts, Product Manager for specs, the reviewers for review, Release Manager for releases.",
   ].join("\n"),
 };

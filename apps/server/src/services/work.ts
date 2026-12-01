@@ -11,11 +11,11 @@ export const BOARD_DONE_LIMIT = 50;
  * columnId stays: the server places each card in its column with it.
  */
 export function boardCardFields(t: typeof tickets.$inferSelect) {
-  const { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, blockedUntil, watchTrigger } = t;
+  const { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, blockedUntil, watchTrigger, recurSchedule, recurNextAt, recurPaused } = t;
   // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
-  return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}) };
+  return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}), ...(recurSchedule ? { recurSchedule: recurSchedule as RecurSchedule, recurNextAt: recurNextAt?.toISOString() ?? null, recurPaused } : {}) };
 }
-import { addsUsabilityCriterion, watchEndsAt, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, watchEndsAt, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -115,6 +115,10 @@ type TicketPatch = {
   urgent?: boolean;
   /** BOS-2485: a standing, repeated job; shown as a "Recurring" label. */
   recurring?: boolean;
+  /** BOS-3263: a regular job's schedule (already checked with parseRecurSchedule); setting one marks the ticket recurring and starts the clock now; null clears it. */
+  recurSchedule?: RecurSchedule | null;
+  /** BOS-3263: pause (true) or resume (false) the schedule. Resuming counts the next time from now, so the paused time is not caught up. */
+  recurPaused?: boolean;
   /** BOS-1516: the urgent mark was set by the owner ("Priority 1"). Only the owner's routes pass it; clearing urgent clears it too. */
   urgentByOwner?: boolean;
   /** Move past a full column anyway. */
@@ -845,6 +849,19 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const featureExceptionReason = patch.featureId && patch.featureId !== t.featureId ? await featureJoinCheck(patch.featureId, exceptionGiven, t.companyId) : null;
       // BOS-1516: switching urgent off (by anyone) drops the owner's mark too; turning it on keeps whatever the caller said (agents never set it).
       if (patch.urgent === false) fields.urgentByOwner = false;
+      // BOS-3263: a regular job's schedule. Setting one marks the ticket recurring and starts its clock now; clearing the
+      // label clears the schedule; resuming counts the next time from now (paused time is not caught up).
+      if (patch.recurSchedule !== undefined || patch.recurPaused !== undefined || patch.recurring === false) {
+        const at = now();
+        const schedule = patch.recurring === false || patch.recurSchedule === null ? null : (patch.recurSchedule ?? (t.recurSchedule as RecurSchedule | null));
+        if (patch.recurPaused === true && !schedule) throw new WorkError(422, "It has no schedule to pause. Give it one first.");
+        if (!schedule) Object.assign(fields, { recurSchedule: null, recurNextAt: null, recurPaused: false });
+        else {
+          const paused = patch.recurPaused ?? (patch.recurSchedule !== undefined ? false : t.recurPaused);
+          const restart = patch.recurSchedule !== undefined || (patch.recurPaused === false && t.recurPaused);
+          Object.assign(fields, { recurring: true, recurSchedule: schedule, recurPaused: paused, ...(restart || !t.recurNextAt ? { recurNextAt: nextRecurDue(schedule, at) } : {}) });
+        }
+      }
       if (dest && t.parentTicketId && newParent === undefined) {
         const [old] = await db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, t.parentTicketId));
         if (old?.projectId !== dest.id) throw new WorkError(422, "It is a sub-task: move its parent task (sub-tasks go with it), or take it out of the parent first.");

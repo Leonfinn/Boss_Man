@@ -1,5 +1,5 @@
 {
-  "id": "97f45e2a-a584-48fa-bb84-cac4b9cdb92e",
+  "id": "0a0e6c4b-938e-41b6-ab05-de3c34c3d623",
   "prevId": "dfbe4faa-c606-4003-8d26-31a3ba6e7ee9",
   "version": "7",
   "dialect": "postgresql",
@@ -2282,18 +2282,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": 14
-        },
-        "purpose": {
-          "name": "purpose",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "purpose_toggles": {
-          "name": "purpose_toggles",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "nudges_per_hour": {
           "name": "nudges_per_hour",
@@ -12147,6 +12135,25 @@
         },
         "recurring": {
           "name": "recurring",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "recur_schedule": {
+          "name": "recur_schedule",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recur_next_at": {
+          "name": "recur_next_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recur_paused": {
+          "name": "recur_paused",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,

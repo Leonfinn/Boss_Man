@@ -515,6 +515,12 @@ export const tickets = pgTable(
     urgent: boolean("urgent").notNull().default(false),
     /** BOS-2485: a standing, repeated job that stays on the board for good; only a label, no behaviour. */
     recurring: boolean("recurring").notNull().default(false),
+    /** BOS-3263: a regular job's schedule (shared `RecurSchedule`); null on a ticket with only the label. Checked on the way in, never read blind. */
+    recurSchedule: jsonb("recur_schedule"),
+    /** BOS-3263: the next time the minute sweep reopens the ticket; null when there is no schedule. Kept while paused, recomputed on resume. */
+    recurNextAt: timestamp("recur_next_at", { withTimezone: true }),
+    /** BOS-3263: the schedule is paused: nothing reopens until it is resumed. */
+    recurPaused: boolean("recur_paused").notNull().default(false),
     /** BOS-1516: the owner's "Priority 1" switch. It is the urgent mark plus this flag (set by the owner only); tiers read `urgent`, only the merge page reads this. */
     urgentByOwner: boolean("urgent_by_owner").notNull().default(false),
     /**

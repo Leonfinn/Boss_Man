@@ -1405,8 +1405,15 @@
     {
       "idx": 219,
       "version": "7",
+      "when": 1796150313252,
+      "tag": "0219_regular_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 220,
+      "version": "7",
       "when": 1796150520576,
-      "tag": "0219_company_purpose",
+      "tag": "0220_company_purpose",
       "breakpoints": true
     }
   ]
