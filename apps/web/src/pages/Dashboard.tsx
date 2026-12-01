@@ -38,9 +38,10 @@ type DashboardData = {
 };
 
 /** "just now", "5 min ago", "3h ago", "2d ago": age.ts's words, so every page agrees. */
-/** The "Tasks in progress" small line: what moves by itself. BOS-2965: the words come from WATCH_WORDS, as on the Board. */
+/** The "Tasks in progress" small line: what moves by itself. BOS-2965: the words come from WATCH_WORDS, as on the Board. BOS-3168: say what "not counted" means, or say nothing when the list is empty. */
 export function uncountedLine(s: { nextUp?: number; beingChecked?: number; waitingGoLive?: number; watching?: number }): string {
-  return [s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.waitingGoLive ? `${s.waitingGoLive} ${WATCH_WORDS.goLive}` : "", s.watching ? `${s.watching} ${WATCH_WORDS.watching}` : ""].filter(Boolean).join(" · ") || "Nothing else is waiting";
+  const line = [s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.waitingGoLive ? `${s.waitingGoLive} ${WATCH_WORDS.goLive}` : "", s.watching ? `${s.watching} ${WATCH_WORDS.watching}` : ""].filter(Boolean).join(" · ");
+  return line ? `${line} (not counted as in progress)` : "Nothing else is waiting";
 }
 
 export function ago(iso: string, now = Date.now()) {
@@ -277,7 +278,6 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
           {s.inProgressCounted != null && (
             <small className="muted" data-testid="dash-uncounted" title={[s.waitingGoLive ? `Waiting for go-live: ${GO_LIVE_EXPLAINED}` : "", s.watching ? `Watching: ${WATCHING_EXPLAINED}` : ""].filter(Boolean).join(" ") || undefined}>
               {uncountedLine(s)}
-              {" · none counted"}
             </small>
           )}
           <small className="muted">

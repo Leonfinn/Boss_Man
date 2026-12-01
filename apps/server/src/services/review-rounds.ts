@@ -39,6 +39,25 @@ export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, c
 }
 
 /**
+ * BOS-3150: only the ticket's branch head, for sweeps that compare it with a commit. A runner with "branch-head" reads it with one
+ * rev-parse (no fetch, repo lock or diff); an older runner is asked for the full diff as before. The same head either way.
+ */
+export async function head(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<string | null> {
+  const { db, deps, ticketWithRepo } = ctx;
+  const { t, repoUrl } = await ticketWithRepo(ticketId);
+  if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no branch head.");
+  const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
+  if (!runner) throw new ReviewError(409, "The company has no runner.");
+  if (!deps.runners.can(runner.id, "branch-head")) return (await this.diff(ticketId)).head || null;
+  try {
+    const out = await deps.runners.request<{ head: string }>(runner.id, (requestId) => ({ type: "workspace.head", requestId, projectId: t.projectId, ticketId }));
+    return out.head || null;
+  } catch (err) {
+    throw new ReviewError(409, (err as Error).message);
+  }
+}
+
+/**
  * BOS-1567: remember the head a reviewer's `review diff` served, on every review they still hold open in the latest round.
  * submit() compares it with the branch as it is then, so an approval is never stamped with a head the reviewer didn't read.
  * Returns the head stored before (null when none), so the caller can tell a later page was read on another head.
