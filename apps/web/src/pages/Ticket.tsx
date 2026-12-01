@@ -35,6 +35,7 @@ import { ago } from "./Dashboard";
 import { StatusLineView, type StatusLine } from "./MergeQueue";
 import { CopyLinkButton } from "../components/CopyLinkButton";
 import { RecurringTag } from "../components/RecurringTag";
+import { RegularJob } from "../components/RegularJob";
 import { TicketDownloadButton } from "../components/TicketDownloadButton";
 import { holdWords } from "../hold-words";
 import { ReviewHeldNote, ReviewHoldBanner } from "../components/ReviewHold";
@@ -1016,9 +1017,10 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
           <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
             <input type="checkbox" checked={!!t.recurring} disabled={busy} onChange={(e) => patch({ recurring: e.target.checked })} />
             <span>
-              Recurring <span className="muted">(a standing job that stays on the board; shows a Recurring label, changes nothing else)</span>
+              Recurring <span className="muted">(a standing job that stays on the board; give it a schedule below and it reopens by itself)</span>
             </span>
           </label>
+          {t.recurring && <RegularJob schedule={t.recurSchedule ?? null} nextAt={t.recurNextAt ?? null} paused={!!t.recurPaused} state={t.systemState} busy={busy} save={patch} />}
 
           <details className="more-options" open={!!t.urgent || undefined}>
             <summary>More options</summary>
