@@ -747,7 +747,9 @@ if [[ $(id -u) == 0 ]]; then
   hasnt "$RO/deployer/deployer.log" "$secret"
   # No leftover copy of the reporter anywhere root would run again, and the secret is not in one.
   while IFS= read -r leftover; do hasnt "$leftover" "$secret"; done < <(find "$RO/deployer" -name 'host-report.sh' -type f)
-  rm -f "$RO/link-target"
+  # Remove the planted link itself, not only its target: GNU cp refuses to write through a dangling symlink ("not writing
+  # through dangling symlink"), which ended the first root run that reached this line (GitHub, BOS-2890).
+  rm -f "$RO/link-target" "$RO/src/scripts/host-report.sh"
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane (round 5): the -L check and a root cp are two steps, so a background process as the owner could swap the file
   # between them. Root now READS the reporter as the owner (setpriv ... cat) into a file it opened itself, so what root
