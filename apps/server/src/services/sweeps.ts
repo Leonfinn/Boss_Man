@@ -1056,7 +1056,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           if (!(e instanceof WorkError && (e.status === 409 || e.status === 404))) throw e;
         }
         if (!moved) {
-          skipped++; // still being worked (or it moved meanwhile): this slot passes
+          skipped++; // still being worked (or it moved meanwhile): this slot passes, and the history says so
+          await record(db, { companyId: r.companyId, ticketId: r.id, kind: "regular job skipped", summary: `Regular job (${when}) was due but it is still being worked, so it was not reopened. The next time is ${nextAt.toISOString().slice(0, 16).replace("T", " ")} UTC.`, at: t });
           continue;
         }
         reopened++;

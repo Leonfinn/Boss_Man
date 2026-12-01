@@ -1,5 +1,5 @@
 // BOS-3263: a regular job's schedule: parsing, wording, and the next due time (server-local fields, so these dates are built the same way).
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { describeRecurSchedule, nextRecurDue, parseRecurSchedule, type RecurSchedule } from "../src/recurrence.js";
 
 const H = 3_600_000;
@@ -46,6 +46,31 @@ describe("nextRecurDue", () => {
     const mondayEarly = new Date(2026, 11, 7, 8, 59);
     expect(nextRecurDue(s, mondayEarly)).toEqual(new Date(2026, 11, 7, 9, 0));
   });
+  describe("across a clock change in a zone that has one", () => {
+    const was = process.env.TZ;
+    beforeAll(() => {
+      process.env.TZ = "Europe/London";
+    });
+    afterAll(() => {
+      if (was === undefined) delete process.env.TZ;
+      else process.env.TZ = was;
+    });
+    it("weekly 09:00 stays 09:00 on the wall clock when the clocks go back (25 Oct 2026) and forward (29 Mar 2026)", () => {
+      const s: RecurSchedule = { kind: "weekly", weekday: 1, time: "09:00" };
+      const back = nextRecurDue(s, new Date(2026, 9, 25, 12, 0)); // Sunday, the day the clocks go back
+      expect([back.getDate(), back.getHours(), back.getMinutes()]).toEqual([26, 9, 0]);
+      const forward = nextRecurDue(s, new Date(2026, 2, 28, 12, 0)); // Saturday before the clocks go forward
+      expect([forward.getDate(), forward.getHours(), forward.getMinutes()]).toEqual([30, 9, 0]);
+      // The two Mondays are 168 h apart in wall-clock terms, not in elapsed time: the zone really changed offset.
+      expect(back.getTimezoneOffset()).toBe(0);
+      expect(forward.getTimezoneOffset()).toBe(-60);
+    });
+    it("monthly day 31 uses the last day of a short month", () => {
+      const next = nextRecurDue({ kind: "monthly", day: 31, time: "06:00" }, new Date(2026, 5, 1));
+      expect([next.getMonth(), next.getDate(), next.getHours()]).toEqual([5, 30, 6]);
+    });
+  });
+
   it("monthly: clamps a long day to a short month and rolls over the year", () => {
     const s: RecurSchedule = { kind: "monthly", day: 31, time: "06:00" };
     expect(nextRecurDue(s, new Date(2026, 3, 1))).toEqual(new Date(2026, 3, 30, 6, 0)); // April has 30

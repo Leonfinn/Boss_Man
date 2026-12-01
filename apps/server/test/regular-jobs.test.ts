@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { tickets, wakes } from "../src/db/schema.js";
+import { activity, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 const H = 3_600_000;
@@ -135,6 +135,9 @@ describe("restarts and missed times (criterion 3)", () => {
     expect((await c.row(t.id)).systemState).toBe("in_progress");
     expect(await c.wakesOf()).toHaveLength(0);
     expect((await c.row(t.id)).recurNextAt?.toISOString()).toBe(new Date(T0.getTime() + 96 * H).toISOString());
+    // The skip is written on the ticket's history, so nobody has to guess why nothing reopened.
+    const skips = await c.db.select().from(activity).where(eq(activity.ticketId, t.id));
+    expect(skips.filter((a) => a.kind === "regular job skipped")).toHaveLength(1);
   });
 });
 
