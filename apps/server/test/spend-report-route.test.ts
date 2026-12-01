@@ -81,4 +81,17 @@ describe("spend report route", () => {
     expect(r.rows).toEqual([expect.objectContaining({ feature: "No feature", micros: 250_000 })]);
     expect(r.totalMicros).toBe(250_000);
   });
+
+  it("carries the plan-use reconciliation (BOS-3207): recorded plan use against its tokens at list price", async () => {
+    const s = await seed();
+    const [sub] = await t.db.insert(fundingSources).values({ name: "Max", kind: "subscription", provider: "anthropic" }).returning();
+    // A claude-sonnet-5-5 run (1M in, 100k out) whose tokens price at $3.00, recorded at 7x that.
+    const [r] = await t.db.insert(runs).values({ companyId: s.co, agentId: s.ann.id, model: "claude-sonnet-5-5", inputTokens: 1_000_000, outputTokens: 100_000, startedAt: new Date(Date.now() - 2 * 86_400_000) }).returning();
+    await t.db.insert(costEvents).values({ companyId: s.co, runId: r!.id, agentId: s.ann.id, fundingSourceId: sub!.id, costMicros: 21_000_000, occurredAt: new Date(Date.now() - 2 * 86_400_000) });
+    const answer = (await get(`/api/companies/${s.co}/spend-report?days=7&tz=UTC`)).json();
+    expect(answer.reconciliation.recordedMicros).toBe(21_000_000);
+    expect(answer.reconciliation.pricedMicros).toBe(3_000_000);
+    expect(answer.reconciliation.ratio).toBeCloseTo(7);
+    expect(answer.reconciliation.agents).toEqual([expect.objectContaining({ agent: "Ann", flagged: true })]);
+  });
 });

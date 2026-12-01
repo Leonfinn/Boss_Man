@@ -81,7 +81,7 @@ cmd_check() {
   rm -f "$tmp"
   if [ -n "$bad" ]; then
     printf '%s\n' "$bad" | head -n 5
-    echo "The What's new entries of $v are not all labelled \"In image $v\" in $FILE at ${sha:0:12}, so the page would say they are not in an image yet. Label them on main first (scripts/changelog-label.sh label $v), wait for that commit's images, then run the release again."
+    echo "The What's new entries of $v are not all labelled \"In image $v\" in $FILE at ${sha:0:12}, so the page would say they are not in an image yet. Label them on main first (scripts/changelog-label.sh label $v), and record the docs check (\"Docs checked up to\") on a commit that holds the labels, since a blank commit box releases the newest checked commit; then run the release again."
     return 1
   fi
 }

@@ -38,7 +38,8 @@ export const MEMORY_MB_MAX = 1_048_576;
 
 /** `takes` and `mergeKept` (BOS-1602) are optional: left out, a new worker takes both kinds with no slot kept, as before. */
 export type WorkerSettings = { name: string; companyIds: string[]; slots: number; checkThreads: number | null; checkMemoryMb: number | null; enabled: boolean; takes?: MachineTakes; mergeKept?: number };
-export type Eligible = { id: string; name: string; limit: number; limits?: CheckLimits; policy?: SlotPolicy };
+/** `shared`: set up for more than one company, so other companies' jobs use its slots too (BOS-3191 then leaves it out of the company-wide quick-check reserve). */
+export type Eligible = { id: string; name: string; limit: number; limits?: CheckLimits; policy?: SlotPolicy; shared?: boolean };
 
 /** BOS-1602: the worker's split as the queue reads it. */
 export const workerPolicy = (w: Pick<CheckWorker, "takes" | "mergeKept">): SlotPolicy => readPolicy({ takes: w.takes, mergeKept: w.mergeKept });
@@ -219,7 +220,7 @@ export function checkWorkersService(db: Db) {
       const out: Eligible[] = [];
       for (const w of all) {
         const r = readiness(w, companyId, image.commit, image.toolchain);
-        if (r.ok) out.push({ id: w.id, name: w.name, limit: r.limit, limits: limitsOf(w), policy: workerPolicy(w) });
+        if (r.ok) out.push({ id: w.id, name: w.name, limit: r.limit, limits: limitsOf(w), policy: workerPolicy(w), shared: w.companyIds.length > 1 });
       }
       return out;
     },

@@ -1506,6 +1506,8 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
     // BOS-1841: no empty-seat or no-landing alarm while new checks are paused on purpose for a server update.
     paused: async () => (await softHold(db, opts.now?.())).on,
+    // BOS-3192: nor while the project's main is red: merges are held back for the fix on purpose.
+    mainRed: async (projectId) => (await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, projectId)))[0]?.s === "red",
   });
   // Idle check capacity (R46, BOS-1814): the CEO after 5 minutes, the owner after 30, once per machine and job.
   const checkIdle = checkIdleService({

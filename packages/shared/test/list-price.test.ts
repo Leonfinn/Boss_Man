@@ -1,6 +1,6 @@
 // BOS-1866: the list-price table and the band a recorded cost must sit in.
 import { describe, expect, it } from "vitest";
-import { checkRunCost, expectedCostMicros, listPriceFor } from "../src/list-price.js";
+import { checkRunCost, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost } from "../src/list-price.js";
 
 const M = 1_000_000;
 
@@ -11,6 +11,12 @@ describe("listPriceFor", () => {
     expect(listPriceFor("claude-opus-4-1")?.input).toEqual({ lo: 15, hi: 15 });
     expect(listPriceFor("claude-opus-4-8")?.input).toEqual({ lo: 5, hi: 5 });
     expect(listPriceFor("claude-fable-5-1")?.output).toEqual({ lo: 50, hi: 50 });
+  });
+  // BOS-3208: Fable 5.2 is $8/$40 and Fable 5.1 is $10/$50 (Anthropic's pricing page, read 1 Dec 2026).
+  it("prices Fable 5.2 at $8/$40, Fable 5.1 at $10/$50, and the bare alias as the range", () => {
+    expect(listPriceFor("claude-fable-5-2")).toEqual({ input: { lo: 8, hi: 8 }, output: { lo: 40, hi: 40 } });
+    expect(listPriceFor("claude-fable-5-1")).toEqual({ input: { lo: 10, hi: 10 }, output: { lo: 50, hi: 50 } });
+    expect(listPriceFor("fable")).toEqual({ input: { lo: 8, hi: 10 }, output: { lo: 40, hi: 50 } });
   });
   it("gives a bare alias the range of the family", () => {
     expect(listPriceFor("opus")?.input).toEqual({ lo: 4, hi: 5 });
@@ -44,5 +50,37 @@ describe("checkRunCost", () => {
     expect(checkRunCost("claude-sonnet-5-5", tokens, 0)).toEqual({ status: "skipped", reason: "no_recorded_cost" });
     expect(checkRunCost("claude-sonnet-5-5", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 5 * M)).toEqual({ status: "skipped", reason: "no_tokens" });
     expect(checkRunCost("claude-sonnet-5-5", { input: 100, output: 100, cacheRead: 0, cacheWrite: 0 }, 10_000)).toEqual({ status: "skipped", reason: "too_small" });
+  });
+});
+
+// BOS-3208: only a model this table prices may have its recorded figure counted as plan use.
+describe("hasListPrice", () => {
+  it("is true for Claude models and false for other providers'", () => {
+    expect(hasListPrice("claude-sonnet-5-5")).toBe(true);
+    expect(hasListPrice("anthropic/claude-opus-5-5")).toBe(true);
+    expect(hasListPrice("claude-fable-5-2")).toBe(true);
+    expect(hasListPrice("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    expect(hasListPrice("kimi-k2-thinking")).toBe(false);
+    expect(hasListPrice("ollama/moonshotai/Kimi-K2")).toBe(false);
+    expect(hasListPrice(null)).toBe(false);
+  });
+});
+
+// BOS-3208 review: whether to drop a run's cost is decided by its provider, not by whether the (Anthropic-only) table
+// prices the model — else a Codex plan run on gpt-* would record nothing. only the Synthetic and Ollama Cloud guesses go.
+describe("recordsPlanCost", () => {
+  it("drops only Synthetic and Ollama Cloud figures; Claude, Codex/OpenAI and unknown providers keep theirs", () => {
+    expect(recordsPlanCost("synthetic", "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    expect(recordsPlanCost("synthetic", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    expect(recordsPlanCost(null, "ollama/moonshotai/Kimi-K2")).toBe(false);
+    expect(recordsPlanCost("ollama", "Kimi-K2-Thinking")).toBe(false);
+    // Claude: its figure is kept.
+    expect(recordsPlanCost("anthropic", "claude-sonnet-5-5")).toBe(true);
+    // A Codex plan run on a gpt-* model, which the table does not price, is still real cost.
+    expect(recordsPlanCost("openai", "gpt-5")).toBe(true);
+    // An unknown provider or a null model keeps its figure (agreeing with the runner, which still sends it).
+    expect(recordsPlanCost(undefined, "qwen3:8b")).toBe(true);
+    expect(recordsPlanCost("anthropic", null)).toBe(true);
+    expect(recordsPlanCost(null, null)).toBe(true);
   });
 });

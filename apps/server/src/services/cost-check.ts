@@ -5,7 +5,7 @@
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { checkRunCost, COST_SKIP_TEXT } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { costEvents, runs } from "../db/schema.js";
+import { agents, companies, costEvents, runs, tickets } from "../db/schema.js";
 
 /** How many of a company's latest checked runs must all be in band for its alert to close. */
 export const BACK_IN_BAND_RUNS = 5;
@@ -71,6 +71,33 @@ export async function summarizeCostChecks(db: Db, where: ReturnType<typeof and>)
     else if (r.check?.startsWith("skipped:")) out.skipped.push({ model: r.model ?? "unknown model", reason: COST_SKIP_TEXT[r.check.slice(8)] ?? r.check.slice(8), runs: n });
   }
   return out;
+}
+
+export type CostFlaggedRun = { id: string; agent: string | null; ticket: string | null; model: string | null; recordedMicros: number; endedAt: string | null };
+
+/**
+ * The runs the cost check marked out of band (BOS-3208): agent, ticket, model and recorded cost, newest first. The
+ * panel's "37 flagged runs" could not be read before, so nobody could say what they had in common; this makes the list
+ * the owner or CEO can see, on the same project's tasks the panel counts.
+ */
+export async function listFlaggedRuns(db: Db, where: ReturnType<typeof and>, limit = 200): Promise<CostFlaggedRun[]> {
+  const rows = await db
+    .select({ id: runs.id, agent: agents.name, number: tickets.number, prefix: companies.ticketPrefix, model: runs.model, endedAt: runs.endedAt, recorded: sql<string>`(select coalesce(sum(${costEvents.costMicros}), 0) from ${costEvents} where ${costEvents.runId} = ${runs.id})` })
+    .from(runs)
+    .leftJoin(agents, eq(agents.id, runs.agentId))
+    .leftJoin(tickets, eq(tickets.id, runs.ticketId))
+    .leftJoin(companies, eq(companies.id, runs.companyId))
+    .where(and(where, eq(runs.costCheck, "out_of_band")))
+    .orderBy(desc(runs.endedAt))
+    .limit(limit);
+  return rows.map((r) => ({
+    id: r.id,
+    agent: r.agent,
+    ticket: r.number == null ? null : `${r.prefix || "T"}-${r.number}`,
+    model: r.model,
+    recordedMicros: Number(r.recorded),
+    endedAt: r.endedAt ? r.endedAt.toISOString() : null,
+  }));
 }
 
 /** Raises the one CEO alert for a company (raises with the same key fold into the open card; it closes itself, DR-016). */
