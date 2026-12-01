@@ -632,7 +632,11 @@ if [[ $(id -u) == 0 ]]; then
   RO="$T/root-install"; mkdir -p "$RO/src/scripts" "$RO/deployer/inbox" "$RO/deployer/outbox" "$RO/deployer/state"
   cp "$here/host-report.sh" "$here/host-deployer.sh" "$RO/src/scripts/"
   printf '#!/usr/bin/env bash\n' >"$RO/src/scripts/deploy.sh"
-  chown -R "$TEST_OWNER" "$RO/src" # the checkout is the report owner's; the deployer, its outbox and its state are root's
+  # BOS-2987: a real checkout belongs to its owner AND that owner's own primary group, and the report drops to both
+  # (`chown owner` alone leaves the folder in whatever group it had, root on GitHub, which the group refusal below then
+  # rejects). Set the group too, so the default checkout is the ordinary `user:user` install the reporter is meant for.
+  owner_group="$(id -gn "$TEST_OWNER")"
+  chown -R "$TEST_OWNER:$owner_group" "$RO/src" # the checkout is the report owner's; the deployer, its outbox and its state are root's
   chown root:root "$RO/deployer/outbox" "$RO/deployer/state"
   chmod 755 "$RO/deployer" "$RO/deployer/outbox"
   chmod 700 "$RO/deployer/state"
@@ -671,7 +675,7 @@ if [[ $(id -u) == 0 ]]; then
   env HOME="$T" git -c safe.directory='*' -C "$RO/src" config core.sshCommand "$T/probe-ssh"
   # test-lines-ok: a second `remote add` for an origin that already exists should fail, and its message is not the subject
   env HOME="$T" git -c safe.directory='*' -C "$RO/src" remote add origin "ssh://someone@git.example.test/repo.git" 2>/dev/null
-  chown -R "$TEST_OWNER" "$RO/src"
+  chown -R "$TEST_OWNER:$owner_group" "$RO/src"
   rm -f "$T/probe-as-uid" "$RO/deployer/state/repo-probe"
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   probe_uid="$(cat "$T/probe-as-uid" || true)"
@@ -690,7 +694,7 @@ if [[ $(id -u) == 0 ]]; then
   ((root_lock_free)) || fail "a background child of the owner's ssh kept the deploy lock, as root (BOS-3084)"
   rm -f "$T/probe-ssh" "$T/probe-child.pid" "$RO/deployer/state/repo-probe"
   rm -rf "$RO/src/.git"
-  chown -R "$TEST_OWNER" "$RO/src"
+  chown -R "$TEST_OWNER:$owner_group" "$RO/src"
   # Jane's blocking 1: a reporter that leaves a detached child behind must not keep the deploy lock, and must not make
   # the tick outlast its limit. Replace root's copy of the reporter with one that detaches a long sleep, then run a
   # tick: the next tick's flock -n must succeed, and this one must finish within its limit.
@@ -718,7 +722,7 @@ if [[ $(id -u) == 0 ]]; then
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a root-owned checkout still published a report (BOS-2890)"
   has "$T/out" "owned by root"
-  chown -R "$TEST_OWNER" "$RO/src"
+  chown -R "$TEST_OWNER:$owner_group" "$RO/src"
   getent group docker >/dev/null 2>&1 || groupadd -g 99 docker
   usermod -aG docker "$TEST_OWNER"
   rm -f "$RO/deployer/outbox/host.json"
@@ -732,7 +736,6 @@ if [[ $(id -u) == 0 ]]; then
   # only sheds supplementary groups. A checkout whose group is root (gid 0) or the docker group must be refused like a
   # root owner: one line, a stale line (the panel shows "Not updating"), and nothing run. The owner's uid stays non-zero
   # here, so this is the group alone. Each case restores the folder's group afterwards.
-  gname="$(getent group "$(id -gn "$TEST_OWNER")" | cut -d: -f1)"
   # 1. Primary group root is refused.
   rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
   chgrp root "$RO/src"
@@ -741,7 +744,7 @@ if [[ $(id -u) == 0 ]]; then
   has "$T/out" "group root"
   [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in group root left no stale line (BOS-2987)"
   has "$RO/deployer/outbox/host.json.stale" "group is root"
-  chgrp "$gname" "$RO/src"
+  chgrp "$owner_group" "$RO/src"
   # 2. Primary group = the docker group is refused, found by name. The docker group exists by now: the docker-owner
   #    case above makes it if the host had none.
   dgname="$(getent group docker | cut -d: -f1)"
@@ -752,7 +755,7 @@ if [[ $(id -u) == 0 ]]; then
   has "$T/out" "docker group"
   [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in the docker group left no stale line (BOS-2987)"
   has "$RO/deployer/outbox/host.json.stale" "docker group"
-  chgrp "$gname" "$RO/src"
+  chgrp "$owner_group" "$RO/src"
   # 3. An ordinary primary group (the owner's own) still reports, so the refusal never fires on a normal install and a
   #    host with no docker group at all is handled (the by-name lookup finds nothing and skips). The group here is the
   #    owner's own, never root or docker.
