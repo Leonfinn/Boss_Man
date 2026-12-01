@@ -2037,7 +2037,7 @@ export async function buildApp(opts: AppOptions) {
       const rows = await db.select({ id: runnersTable.id }).from(runnersTable);
       const [live] = await db.select({ n: count() }).from(runsTable).where(and(isNull(runsTable.endedAt), sql`${runsTable.purpose} is distinct from 'chat'`));
       const impact = { runnersTotal: rows.length, runnersConnected: rows.filter((r) => runners.isConnected(r.id)).length, runsGoing: live?.n ?? 0 };
-      return { ...(await hostFacts.sync()), ownerFacts: [...OWNER_FACTS], deployerScript: await selfDeploy.deployerScript().catch(() => ({ state: "none" as const })), impact, handling: await hostWarnings.handling().catch(() => ({})) };
+      return { ...(await hostFacts.sync()), ownerFacts: [...OWNER_FACTS], deployerScript: await selfDeploy.deployerScript().catch(() => ({ state: "none" as const })), reportAge: await hostFacts.reportAge().catch(() => null), impact, handling: await hostWarnings.handling().catch(() => ({})) };
     });
     // BOS-770: Settings → Server and runner. The .env network-guard allow entries and which ones Boss Man already covers. Read only.
     owner.get("/api/netguard-allow", async () => ({ report: await netguardAllow().catch(() => null) }));

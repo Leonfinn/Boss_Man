@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# Checks scripts/host-report.sh (BOS-2890): the "This host" report that runs without root, the two places it meets
+# the root deployer (root's docker reads, and root's check of the report before publishing), and the deployer's
+# --self-check and --report modes. Nothing here touches docker, the network or a real host.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+# test-lines-ok: the redirect only keeps `cat` from complaining about a missing file; the content is still printed and asserted on
+has() { grep -qF -- "$2" "$1" || fail "$1 lacks: $2 (has: $(cat "$1" 2>/dev/null))"; }
+hasnt() { grep -qF -- "$2" "$1" >"$T/got" || true; [[ ! -s $T/got ]] || fail "$1 should not have: $2 (has: $(cat "$T/got"))"; }
+
+# 1. The facts are built in ONE place, this reporter (Rod, round 7): the deployer, which runs as root, holds none of
+# that code, so a fix to what the report says never changes a script that runs as administrator.
+for fn in host_extra_facts docker_read env_value file_sha256 PORT_KEYS; do
+  if grep -nE "^[[:space:]]*($fn\(\)|$fn=)" "$here/host-deployer.sh"; then fail "host-deployer.sh still defines $fn: the report's facts belong to host-report.sh only"; fi
+done
+grep -q 'DEPLOYER_FACTS_END' "$here/host-deployer.sh" && fail "host-deployer.sh still marks a copied facts block"
+grep -q '^host_extra_facts() {' "$here/host-report.sh" || fail "host-report.sh does not build the facts"
+
+# 2. Both files parse, and the reporter needs no root and no docker to be written at all.
+bash -n "$here/host-report.sh" || fail "host-report.sh does not parse"
+bash -n "$here/host-deployer.sh" || fail "host-deployer.sh does not parse"
+# The reporter never runs a deploy, a build or a check script, and asks for no privilege.
+grep -nE '^\s*(sudo|doas)\b' "$here/host-report.sh" && fail "host-report.sh asks for root"
+grep -nE '(deploy|rebuild-live|update-runner)\.sh' "$here/host-report.sh" | grep -v '^\s*[0-9]*:.*#' && fail "host-report.sh runs a deploy script"
+
+# --- a checkout shaped like a real install: <install>/src/scripts and <install>/deployer ---
+I="$T/install"; mkdir -p "$I/src/scripts" "$I/src/apps/server" "$I/deployer/inbox" "$I/deployer/outbox" "$I/deployer/state"
+mkdir -p "$T/bin"
+# BOS-2890: the reporter sets a fixed PATH of its own, and only the first executable on a PATH is run, so the tests
+# point that one line at a fake-docker folder (fakes for docker, ssh and tailscale live there) instead of the system.
+sed "s#^export PATH=.*#export PATH=$T/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report.sh"
+chmod +x "$I/src/scripts/host-report.sh"
+printf '#!/usr/bin/env bash\n' >"$I/src/scripts/deploy.sh"
+cp "$here/host-deployer.sh" "$I/src/scripts/host-deployer.sh"
+printf 'a\n' >"$I/src/apps/server/a"
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+git init -q -b main "$I/src"; git -C "$I/src" add -A; git -C "$I/src" commit -qm base
+# BOS-2890: the probe says "failed" for any origin it can reach but not read, an ssh one OR a plain path (a local
+# folder, as a test uses). Give it a real-looking ssh origin so the failed-read case is what is exercised, and
+# reassign a file origin further down for the "other" case.
+printf 'mine\n' >"$I/secret.key"
+git -C "$I/src" remote add origin "ssh://git@git.example.test/repo.git"
+git -C "$I/src" config core.sshCommand "ssh -i $I/secret.key -o BatchMode=yes -o ConnectTimeout=2"
+unset BOSSMAN_DEPLOYER BOSSMAN_BACKUP_DIR BOSSMAN_DATA
+
+# 2a. The one coupling left between the two scripts (Rod, round 7): root makes the docker reads (report_docker_facts in
+# the deployer) and records each under dk_key of its arguments, and the reporter's docker_read looks each up by the
+# same key. A read the reporter asks for that root does not record is a fact that silently goes missing on every real
+# host, so: run the reporter by hand against a fake docker that logs the key of every call, run root's real
+# report_docker_facts against the same fake, and require every key the reporter asked for to be one root recorded.
+# The fake answers with a stopped server, an unhealthy database, an ntfy container and a running tailscale, so every
+# branch of the reads (exit codes, restart policy, health, networks, metrics, add-ons) is taken.
+K="$T/keys"; mkdir -p "$K/bin" "$K/root"
+cat >"$K/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+printf 'docker.%s\n' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)" >>"$FAKE_DOCKER_LOG"
+case "$*" in
+  "ps -a --filter label=com.docker.compose.project --format "*)
+    printf 'abc123def456\tbm-server-1\texited\tExited (1) 2 hours ago\t2 hours ago\tboss-man\tserver\t-\t-\n'
+    printf 'abc123def457\tbm-db-1\trunning\tUp 2 hours (unhealthy)\t2 hours ago\tboss-man\tdb\t-\t-\n' ;;
+  "ps -a --filter label=boss-man.launcher=1 --format "*) ;;
+  "ps -aq --filter label=com.docker.compose.project") printf 'abc123def456\nabc123def457\n' ;;
+  "ps --filter label=com.docker.compose.service=ntfy --format {{.Names}}") echo bm-ntfy-1 ;;
+  "ps --filter label=com.docker.compose.service=server --format {{.ID}}") echo abc123def456 ;;
+  "ps --filter label=com.docker.compose.service=server-"*) ;;
+  "ps -a --filter label=com.docker.compose.service=tailscale --format {{.ID}} {{.State}}") echo 'fedcba987654 running' ;;
+  "ps -a --filter label=com.docker.compose.service="*) ;;
+  "inspect -f {{range "*) echo bm_default ;;
+  "inspect -f {{.State.Health.FailingStreak}}"*) printf '3\n1 "probe failed"\n' ;;
+  "inspect -f {{.HostConfig.RestartPolicy.Name}}"*) echo unless-stopped ;;
+  "inspect -f {{.State.StartedAt}}"*) echo 2026-01-01T00:00:00Z ;;
+  "exec bm-ntfy-1 "*) echo 'ntfy_subscribers_total 2' ;;
+  *) echo 0 ;;
+esac
+FAKE
+chmod +x "$K/bin/docker"
+# Both sides wrap each docker read in `timeout 10`, and root records nothing for a read that ran out of time, while the
+# fake has already logged the reporter's ask. On a busy machine (a full check once took 9 minutes for the shell tests)
+# two of root's reads overran and this comparison failed with no read missing from the code. So in this comparison the
+# fake docker has no time limit; any other command keeps the real `timeout`. What it still catches: a read the
+# reporter makes that root's code never makes.
+# shellcheck disable=SC2016 # the fake's own script text, expanded when the fake runs
+printf '#!/usr/bin/env bash\n[[ ${1:-} =~ ^[0-9]+$ && ${2:-} == docker ]] && { shift; exec "$@"; }\nexec %q "$@"\n' "$(command -v timeout)" >"$K/bin/timeout"
+chmod +x "$K/bin/timeout"
+sed "s#^export PATH=.*#export PATH=$K/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-keys.sh"
+: >"$K/reporter.log"
+(cd "$I/src" && FAKE_DOCKER_LOG="$K/reporter.log" BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/by-hand.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed against the fake docker"; }
+: >"$K/root.log"
+# Root's own function, taken from the deployer as it is (with the add-on list and the two helpers it uses).
+(
+  eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
+  declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
+  PATH="$K/bin:$PATH" FAKE_DOCKER_LOG="$K/root.log" report_docker_facts "$K/root"
+)
+asked="$(sort -u "$K/reporter.log")"
+recorded="$(cd "$K/root" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
+[[ $(wc -l <<<"$asked") -ge 12 ]] || fail "the reporter made too few docker reads to compare ($(wc -l <<<"$asked")); the fake docker no longer takes every branch"
+missing="$(comm -23 <(printf '%s\n' "$asked") <(printf '%s\n' "$recorded"))"
+[[ -z $missing ]] || fail "the reporter asks for docker reads root never records (add them to report_docker_facts in host-deployer.sh): $missing"
+# And handed root's reads, the reporter says the same about the containers as when it read docker itself.
+(cd "$I/src" && FAKE_DOCKER_LOG="$K/handed.log" BOSSMAN_REPORT_DOCKER_DIR="$K/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/handed.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed on root's recorded reads"; }
+[[ ! -s $K/handed.log ]] || fail "handed root's reads, the reporter still ran docker itself"
+for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy": {'; do
+  a="$(grep -oF -- "$part" "$K/by-hand.json" >/dev/null && grep -o -- "${part}[^}]*" "$K/by-hand.json" | head -n 1)"
+  b="$(grep -o -- "${part}[^}]*" "$K/handed.json" | head -n 1 || true)"
+  [[ -n $a ]] || fail "the by-hand report has no $part section"
+  [[ $a == "$b" ]] || fail "handed root's reads, the $part section differs: by hand '$a', handed '$b'"
+done
+grep -qF '"unhealthy": 1' "$K/handed.json" || fail "the fake docker's unhealthy database was not counted"
+rm -f "$I/src/scripts/host-report-keys.sh"
+
+# 2b. Root publishes a report only if it is JSON the server can read (Freddy, round 8): report_check, taken from the
+# deployer as it is, must agree with the server's own reader (JSON.parse, one object, "version" === 1) on every case
+# below, under each awk this machine has (Debian and Ubuntu ship mawk, others gawk or busybox). Before this, root
+# checked only the first and last byte and a "version": 1 substring, so the two reports Freddy ran were published.
+J="$T/json"; mkdir -p "$J/cases"
+(
+  eval "$(sed -n "/^REPORT_JSON_AWK='/,/^'\$/p;/^report_check() {/,/^}/p" "$here/host-deployer.sh")"
+  declare -F report_check >/dev/null || fail "report_check is not in host-deployer.sh"
+  [[ -n ${REPORT_JSON_AWK:-} ]] || fail "REPORT_JSON_AWK is not in host-deployer.sh"
+  n=0
+  jc() { n=$((n + 1)); printf '%s' "$1" >"$J/cases/$n.json"; }
+  # Reports root must publish.
+  cp "$K/by-hand.json" "$J/cases/real-by-hand.json"; cp "$K/handed.json" "$J/cases/real-handed.json"
+  jc '{"version": 1}'
+  jc $'\n  {"version":1}\n\n'
+  jc $'{"version": 1,\r\n\t"a": [1, -2.5e3, 0, 0.5E+2, true, false, null, "x\\u00e9\\n\\"\\\\\\/", {"b": []}, {}, []]}\n'
+  jc '{"a": {"version": 2}, "version": 1, "c": [{"version": 3}]}'
+  jc '{"version": 1, "s": "{\"version\": 9}"}'
+  # Reports root must refuse (the server's JSON.parse would fail, or would not read version 1).
+  jc '{"version": 1, "mode": ,}]}'
+  jc '{"version": 12}'
+  jc '{"version": "1"}'
+  jc '{"version": 1,}'
+  jc '{"version": 1}}'
+  jc '{"version": 1} x'
+  jc '{"version": 1}{"version": 1}'
+  jc '[{"version": 1}]'
+  jc '"version": 1'
+  jc '{"name": "no version"}'
+  jc '{"version": 1, "a": 01}'
+  jc '{"version": 1, "a": -}'
+  jc '{"version": 1, "a": 1.}'
+  jc '{"version": 1, "a": .5}'
+  jc '{"version": 1, "a": 1e}'
+  jc '{"version": 1, "a": tru}'
+  jc '{"version": 1, "a": nul}'
+  jc '{"version": 1, "a": [1,]}'
+  jc '{"version": 1, "a": [}'
+  jc '{"version": 1, "a": {"b" 1}}'
+  jc '{"version": 1 "a": 2}'
+  jc '{"version": 1, "a": "unterminated}'
+  jc '{"version": 1, "a": "bad \x escape"}'
+  jc '{"version": 1, "a": "short \u12 escape"}'
+  jc $'{"version": 1, "a": "raw\ttab"}'
+  jc $'{"version": 1, "a": "raw\nnewline"}'
+  jc $'{"version": 1, "a": 1\f}'
+  jc 'x{"version": 1}'
+  jc '{"version": 1, "ownership": ['
+  printf '{"version": 1, "a": "nul\000byte"}' >"$J/cases/nul.json"
+  : >"$J/cases/empty.json"
+  # A big report (about 400 KB on one line) is still read whole, inside root's time limit.
+  { printf '{"version": 1, "rows": ['; for ((r = 0; r < 4000; r++)); do printf '{"path": "/srv/example/%s", "mode": "0755", "owner": 1000, "ok": true},' "$r"; done; printf '{}]}\n'; } >"$J/cases/big.json"
+  # The oracle: the server's reader.
+  # shellcheck disable=SC2016 # node code, not shell
+  node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){let ok=false;try{const t=fs.readFileSync(f,"utf8");const h=JSON.parse(t);ok=h!==null&&typeof h==="object"&&!Array.isArray(h)&&h.version===1&&!t.includes("\u0000")}catch{}console.log((ok?"ok ":"bad ")+f)}' "$J/cases"/*.json >"$J/oracle"
+  grep -qx "ok $J/cases/real-by-hand.json" "$J/oracle" || fail "the reporter's own report is not JSON the server reads: $(cat "$K/by-hand.json")"
+  [[ $(grep -c '^ok ' "$J/oracle") -eq 8 ]] || fail "the oracle should accept exactly the 8 good reports: $(grep '^ok ' "$J/oracle")"
+  # Each awk this machine has, as `awk` on the PATH report_check sees.
+  awks=0
+  for a in mawk gawk original-awk busybox awk; do
+    p="$(command -v "$a" || true)"; [[ -n $p ]] || continue
+    mkdir -p "$J/awk-$a"
+    if [[ $a == busybox ]]; then
+      busybox awk 'BEGIN { exit 0 }' </dev/null || continue
+      printf '#!/bin/sh\nexec %q awk "$@"\n' "$p" >"$J/awk-$a/awk"; chmod +x "$J/awk-$a/awk"
+    else
+      ln -s "$p" "$J/awk-$a/awk"
+    fi
+    while read -r want f; do
+      got=bad; PATH="$J/awk-$a:$PATH" report_check "$f" && got=ok
+      [[ $got == "$want" ]] || fail "with $a, report_check says $got where the server's reader says $want for $(basename "$f"): $(head -c 300 "$f")"
+    done <"$J/oracle"
+    awks=$((awks + 1))
+  done
+  ((awks > 0)) || fail "no awk found to test report_check with"
+)
+
+# 3. Run by hand, with nothing set: it writes the report, says nothing, and leaves a file Boss Man can read.
+out="$(cd "$I/src" && bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail "host-report failed when run by hand"; }
+[[ -z $out ]] || fail "host-report spoke when it had nothing to say: $out"
+[[ -f $I/deployer/outbox/host.json ]] || fail "no report written"
+has "$I/deployer/outbox/host.json" '{"version": 1, "name":'
+has "$I/deployer/outbox/host.json" "\"path\": \"$(cd "$I/deployer" && pwd)\""
+[[ $(stat -c %a "$I/deployer/outbox/host.json") == 644 ]] || fail "the report is not mode 644"
+# BOS-990, BOS-2890: scriptSha is the DEPLOYER's sha, never the reporter's (the server compares it with the checkout's
+# deployer copy to say whether this host runs the live deployer). By hand that is the checkout's copy; the deployer
+# hands its own over as BOSSMAN_REPORT_DEPLOYER_SHA, which wins even when it differs from the checkout's.
+has "$I/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$I/src/scripts/host-deployer.sh" | cut -d' ' -f1)\", \"repoSha\": \"$(sha256sum "$I/src/scripts/host-deployer.sh" | cut -d' ' -f1)\"}"
+# A failed read of origin is reported as "failed", with a short reason that keeps the token-shaped values off.
+has "$I/deployer/outbox/host.json" '"probe": "failed"'
+hasnt "$I/deployer/outbox/host.json" '"embeddedCredentials": true'
+
+# 3a. BOS-2890 review, item 1: run as the deployer runs it, the reporter writes to the file BOSSMAN_REPORT_OUT names (a
+# folder the checkout's owner can write; outbox is root's), not into outbox, and says nothing when it has nothing to say.
+rm -f "$I/deployer/outbox/host.json"
+mkdir -p "$I/deployer/state/report/out"
+out="$(cd "$I/src" && BOSSMAN_REPORT_OUT="$I/deployer/state/report/out/host.json" bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail "BOSSMAN_REPORT_OUT made the report fail (BOS-2890)"; }
+[[ -z $out ]] || fail "host-report spoke with BOSSMAN_REPORT_OUT: $out"
+[[ -s $I/deployer/state/report/out/host.json ]] || fail "the report was not written where BOSSMAN_REPORT_OUT said (BOS-2890)"
+[[ ! -e $I/deployer/outbox/host.json ]] || fail "the report also landed in outbox when BOSSMAN_REPORT_OUT was set (BOS-2890)"
+# Its folder missing is an error, never a silent drop.
+if (cd "$I/src" && BOSSMAN_REPORT_OUT="$I/deployer/state/report/nope/host.json" bash scripts/host-report.sh) >"$T/out" 2>&1; then fail "a report path under a missing folder must fail"; fi
+has "$T/out" "the folder for"
+rm -rf "$I/deployer/state/report"
+# BOS-2890 (Jane's blocking 2): the deployer names `-`, and the reporter prints the report to STDOUT and writes no file
+# at all, so root reads only a file it opened itself. Any file the reporter might have written must not appear.
+rm -f "$I/deployer/outbox/host.json"
+so="$(cd "$I/src" && BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh 2>"$T/err")" || { cat "$T/err"; fail "BOSSMAN_REPORT_OUT=- made the report fail (BOS-2890)"; }
+[[ $(printf '%s' "$so" | head -c 1) == '{' ]] || fail "BOSSMAN_REPORT_OUT=- did not print a report to stdout: ${so:0:80}"
+printf '%s\n' "$so" | grep -q '"version": 1' || fail "the stdout report has no version (BOS-2890)"
+[[ ! -e $I/deployer/outbox/host.json ]] || fail "BOSSMAN_REPORT_OUT=- also wrote outbox/host.json (BOS-2890)"
+[[ ! -e $I/deployer/outbox/.host.json.tmp ]] || fail "BOSSMAN_REPORT_OUT=- left a temporary file (BOS-2890)"
+
+# 3b. BOS-2890 review: host.conf is root-owned (mode 600), so the deployer's run as the checkout's owner cannot read it.
+# That is passed over with one warning line, never an error, and the report is still written: a host with a
+# host.conf (webhook, SOAK_SECONDS, STAGING_DIR) keeps its report after every update. A folder named host.conf reaches
+# the same "not a plain file this user can read" branch as a 600 file does for that owner. Both moves are guarded by
+# the existence check, so nothing is hidden: a missing file stops the test instead of being passed over.
+[[ ! -e $I/deployer/host.conf ]] || mv "$I/deployer/host.conf" "$I/deployer/host.conf.keep"
+mkdir "$I/deployer/host.conf"
+rm -f "$I/deployer/outbox/host.json"
+out="$(cd "$I/src" && bash scripts/host-report.sh 2>&1)" || { echo "$out"; fail "an unreadable host.conf made the report fail (BOS-2890)"; }
+[[ $out == *"is not a plain file this user can read; using the settings it was given."* ]] || fail "an unreadable host.conf was not passed over with one warning line: $out"
+[[ -f $I/deployer/outbox/host.json ]] || fail "an unreadable host.conf stopped the report being written (BOS-2890)"
+has "$I/deployer/outbox/host.json" '"container_status"'
+rmdir "$I/deployer/host.conf"
+[[ ! -e $I/deployer/host.conf.keep ]] || mv "$I/deployer/host.conf.keep" "$I/deployer/host.conf"
+
+# 4. --dry-run changes nothing; a missing outbox is an error, not a half-written file.
+before="$(cat "$I/deployer/outbox/host.json")"
+(cd "$I/src" && bash scripts/host-report.sh --dry-run) >"$T/out" 2>&1 || { cat "$T/out"; fail "host-report --dry-run failed"; }
+has "$T/out" "would write"
+[[ $(cat "$I/deployer/outbox/host.json") == "$before" ]] || fail "--dry-run changed the report"
+mv "$I/deployer/outbox" "$I/deployer/outbox.keep"
+if (cd "$I/src" && bash scripts/host-report.sh) >"$T/out" 2>&1; then fail "a missing outbox must fail"; fi
+has "$T/out" "no outbox folder"
+mv "$I/deployer/outbox.keep" "$I/deployer/outbox"
+
+# 5. A rebuild never leaves a half-written file: it writes beside and renames, so whoever reads host.json always
+# sees a whole report (the server parses it on every sync).
+old1="$(cat "$I/deployer/outbox/host.json")"
+# writtenAt is to the second, so wait for the wall clock's second to change (a poll, not a fixed sleep: a fixed one
+# flakes when the machine is slow and the second has not ticked). Ten seconds is far past a second, so it can't spin.
+sec0="$(date +%s)"; waited=0
+while [[ $(date +%s) == "$sec0" ]]; do sleep 0.05; waited=$((waited + 1)); ((waited < 200)) || fail "the wall clock did not move on in 10 s"; done
+(cd "$I/src" && bash scripts/host-report.sh) || fail "the second run failed"
+[[ $(cat "$I/deployer/outbox/host.json") != "$old1" ]] || fail "the report was not replaced"
+[[ -z $(find "$I/deployer/outbox" -name 'host.json.tmp*') ]] || fail "a temp file was left beside host.json"
+(cd "$I/src" && bash scripts/host-report.sh) || fail "the third run failed"
+before2="$(cat "$I/deployer/outbox/host.json")" # the latest report: --self-check must leave exactly this
+
+# BOS-990, BOS-2890: the deployer hands over its OWN sha as deployer.scriptSha (the file that runs), which wins over
+# the checkout's copy; never the reporter's own sha. Its own copy (a separate folder, not the checkout) stands in.
+SH="$T/sha-hand"; mkdir -p "$SH/src/scripts" "$SH/deployer/outbox" "$SH/deployer/state"
+cp "$here/host-report.sh" "$SH/deployer/host-report.sh"
+BOSSMAN_DEPLOYER="$SH/deployer" BOSSMAN_REPORT_OUTBOX="$SH/deployer/outbox" BOSSMAN_REPORT_STATE="$SH/deployer/state" \
+  BOSSMAN_REPORT_DEPLOYER_SHA="$(sha256sum "$SH/deployer/host-report.sh" | cut -d' ' -f1)" bash "$SH/deployer/host-report.sh" || fail "host-report failed when handed a deployer sha"
+has "$SH/deployer/outbox/host.json" "\"deployer\": {\"scriptSha\": \"$(sha256sum "$SH/deployer/host-report.sh" | cut -d' ' -f1)\""
+
+# 6. The deployer hands the report to this script, from the checkout it deploys, and never runs it as a deploy: see
+# scripts/host-deployer.test.sh for the tick itself. Here: the deployer knows the reporter by path and no longer
+# writes host.json itself.
+grep -q 'report_script()' "$here/host-deployer.sh" || fail "host-deployer.sh has no reporter hand-off"
+grep -q 'scripts/host-report.sh' "$here/host-deployer.sh" || fail "host-deployer.sh does not name the reporter"
+grep -n 'host_extra_facts' "$here/host-deployer.sh" | grep -vE '^\s*[0-9]+:(#|\s*#)' | grep -vE '^\s*[0-9]+:host_extra_facts\(\) \{|^\s*[0-9]+:\s*local extra|^\s*[0-9]+:\s*printf' >/dev/null && fail "the report facts are still built in the deployer outside the copied block"
+# The report is not on the INFRA list any more, so a change to it is a normal app update (BOS-2890). The deployer
+# itself stays on it.
+infra="$(grep -o "^INFRA='[^']*'" "$here/host-deployer.sh" | sed "s/^INFRA='//; s/'\$//")"
+[[ $infra =~ host-deployer ]] || fail "host-deployer.sh must stay on the INFRA list"
+[[ ! $infra =~ host-report ]] || fail "host-report.sh must not be on the INFRA list"
+
+# 7. --self-check, BOS-2884's control for a new copy of the deployer: it reads the settings and exits 0 without writing
+# or running anything. Its output names what it read, and it fails when host.conf is wrong (the copy is then not used).
+printf '#!/usr/bin/env bash\n' >"$I/src/scripts/update-runner.sh"
+(cd "$I/src" && BOSSMAN_DEPLOYER="$I/deployer" bash scripts/host-deployer.sh --self-check) >"$T/out" 2>&1 || { cat "$T/out"; fail "--self-check failed on a good host"; }
+has "$T/out" "self-check ok"
+hasnt "$T/out" "ERROR"
+[[ ! -e $I/deployer/lock ]] || fail "--self-check took the deployer lock"
+[[ ! -e $I/deployer/outbox/status.json ]] || fail "--self-check wrote a status"
+[[ $(cat "$I/deployer/outbox/host.json") == "$before2" ]] || fail "--self-check changed the report"
+[[ ! -e $I/deployer/outbox/host.json.tmp ]] || fail "--self-check left a temp report"
+# A bad SOAK_SECONDS is not a self-check failure: the deployer does not guess at it and falls back to its default
+# (main's design, host-deployer.test.sh 857). --self-check still exits 0 so a new copy is usable; the bad value only
+# keeps the trial length out of available.json.
+printf 'SOAK_SECONDS=abc\n' >"$I/deployer/host.conf"; chmod 600 "$I/deployer/host.conf"
+(cd "$I/src" && BOSSMAN_DEPLOYER="$I/deployer" bash scripts/host-deployer.sh --self-check) >"$T/out" 2>&1 || { cat "$T/out"; fail "--self-check failed on a host with a bad SOAK_SECONDS"; }
+has "$T/out" "self-check ok"
+rm -f "$I/deployer/host.conf"
+
+echo "host-report.test.sh: ok"

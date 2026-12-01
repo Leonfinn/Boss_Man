@@ -9,6 +9,8 @@ export type HostFactsView = {
   ownerFacts: string[];
   /** BOS-990: whether the host's deployer script is the live version. Absent from an older server. */
   deployerScript?: { state: "current" | "behind" | "unknown" | "none"; since?: string };
+  /** BOS-2890 review: how old the host's last report is, and whether it has gone quiet. Absent from an older server. */
+  reportAge?: { ageMs: number; stale: boolean; reportedAt: string } | null;
   /** BOS-2674: what Boss Man knows about runners and runs, and what it is doing about each warning. Absent from an older server. */
   impact?: HostImpact;
   handling?: Record<string, WarningHandling>;

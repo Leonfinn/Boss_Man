@@ -100,6 +100,10 @@ export const HOST_FACTS_KEY = "host_facts";
 export const OWNER_FACTS = ["network.publicAddress", "repo.deployKeyAdded"] as const;
 /** A report older than this is not used to merge add-on states (the deployer ticks every minute). */
 export const HOST_REPORT_FRESH_MS = 30 * 60_000;
+/** BOS-2890 review, item 5: the "This host" panel says the report has gone quiet once it is older than this. It is far
+ * under HOST_REPORT_FRESH_MS (the deployer ticks every minute) so the owner hears it while the facts are still used,
+ * and long enough that a deploy (which holds the deployer's lock, so its ticks stop until it ends) never trips it. */
+export const HOST_REPORT_STALE_MS = 15 * 60_000;
 
 const csv = (a: string[]) => a.join(",");
 /** One stopped container as the host reported it (BOS-986): its name, the state it is in, its exit code and since. */
@@ -288,5 +292,18 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return { scriptSha: rec.facts["deployer.scriptSha"]?.value ?? "", repoSha: rec.facts["deployer.repoSha"]?.value ?? "", reportedAt: rec.reportedAt };
   }
 
-  return { read, hosts, serverHost, deployerScript, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv };
+  /** BOS-2890 review, item 5: is the "This host" report older than HOST_REPORT_STALE_MS? Read from the live file (not
+   * the kept record, which outlives a report that stops coming), so a stuck report is noticed on the panel rather than
+   * only when a card happens to want a fact. null when there is no report at all (the panel says that already) or it
+   * can't be read. `ageMs` is how old it is; the panel words it. */
+  async function reportAge(): Promise<{ ageMs: number; stale: boolean; reportedAt: string } | null> {
+    const r = await read();
+    if (!r?.writtenAt) return null;
+    const at = Date.parse(r.writtenAt);
+    if (!Number.isFinite(at)) return null;
+    const ageMs = Math.max(0, now().getTime() - at);
+    return { ageMs, stale: ageMs > HOST_REPORT_STALE_MS, reportedAt: r.writtenAt };
+  }
+
+  return { read, hosts, serverHost, deployerScript, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv };
 }

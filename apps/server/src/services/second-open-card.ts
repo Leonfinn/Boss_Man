@@ -1,0 +1,73 @@
+// BOS-3181: an agent that already has an open question card on a ticket must say how a new one relates to it.
+// Spotting a repeat by its wording (similarQuestion) is beaten by a reworded card, which is what happened on BOS-3053:
+// the card checker refused the steps, the agent reworded the card, and each version stayed open. The rule here does not
+// read words. The raise is refused unless it names the card it replaces, or says in at least ALSO_OPEN_MIN characters
+// why both cards are needed (two real questions on one ticket: BOS-149, BOS-195).
+import { and, eq, sql } from "drizzle-orm";
+import { ageWords } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { decisions } from "../db/schema.js";
+
+/** The fewest characters an alsoOpen reason may have: a sentence, not a word. */
+export const ALSO_OPEN_MIN = 20;
+
+export type OpenCard = { id: string; question: string; tier: "ceo" | "owner"; createdAt: Date; context: unknown };
+
+/** The open question cards `agentId` raised on `ticketId` (plan cards and other kinds are not asks to the owner). */
+export async function openQuestionCardsOnTicket(db: Db, companyId: string, agentId: string, ticketId: string): Promise<OpenCard[]> {
+  const rows = await db
+    .select({ id: decisions.id, question: decisions.question, tier: decisions.tier, createdAt: decisions.createdAt, context: decisions.context })
+    .from(decisions)
+    .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), eq(decisions.raisedByAgentId, agentId), eq(decisions.kind, "question"), sql`${decisions.context}->>'type' = 'question'`, sql`${decisions.context}->>'plan' is null`, sql`${decisions.context}->>'ticketId' = ${ticketId}`));
+  return rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+}
+
+/** The first line of a card's question, without the record line a server-written head may add, cut to fit a list. */
+function firstLine(question: string): string {
+  const line = question.split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("Boss Man's record says")) ?? question.trim();
+  return line.length > 100 ? `${line.slice(0, 99)}…` : line;
+}
+
+/** Where the card sits: with the CEO until the time its ladder hands it on, or on the owner's queue. */
+function whereItSits(card: OpenCard): string {
+  const ladder = (card.context as { ladder?: { rung?: string; since?: string; minutes?: number } }).ladder;
+  if (card.tier === "ceo" && ladder?.rung === "ceo") {
+    const since = ladder.since ? new Date(ladder.since) : null;
+    if (since && !Number.isNaN(since.getTime()) && typeof ladder.minutes === "number") {
+      const until = new Date(since.getTime() + ladder.minutes * 60_000);
+      return `with the CEO until ${until.toISOString().slice(11, 16)} UTC`;
+    }
+    return "with the CEO";
+  }
+  return "on the owner's queue";
+}
+
+/** One line per open card: id, first line, age and place. */
+export function openCardLines(cards: OpenCard[], at: Date): string[] {
+  return cards.map((c) => `- ${c.id}: "${firstLine(c.question)}" (${ageWords(Math.max(0, at.getTime() - c.createdAt.getTime()))} old, ${whereItSits(c)})`);
+}
+
+/**
+ * Why a raise is refused, or null when it may go ahead. `replaces` is the already-resolved id of the card the new one
+ * replaces; `alsoOpen` is the agent's own reason. Naming a card that is not among the open ones on this ticket does not
+ * pass: the agent has to say what happens to the cards that are.
+ */
+export function secondOpenCardRefusal(open: OpenCard[], input: { replaces?: string | string[]; alsoOpen?: string }, at: Date): string | null {
+  if (open.length === 0) return null;
+  // BOS-3183: replaces may be a list; naming any one open card on this ticket is enough to pass.
+  const named = typeof input.replaces === "string" ? [input.replaces] : (input.replaces ?? []);
+  if (named.some((id) => open.some((c) => c.id === id))) return null;
+  const reason = input.alsoOpen?.trim() ?? "";
+  if (reason.length >= ALSO_OPEN_MIN) return null;
+  const list = openCardLines(open, at).join("\n");
+  const one = open.length === 1;
+  const short = reason ? ` Your alsoOpen is ${reason.length} characters; it needs at least ${ALSO_OPEN_MIN}.` : "";
+  const wrongReplaces = input.replaces ? ` The card you named in replaces is not one of them.` : "";
+  return [
+    `You already have ${one ? "an open question card" : `${open.length} open question cards`} on this ticket, so this card was not raised:`,
+    list,
+    `If this card is the same ask, reworded or corrected, raise it again with replaces set to ${one ? "that card's id" : "the id of the card it corrects"}: the old card closes as superseded and the owner sees only the new one.${wrongReplaces}`,
+    `If it is a different question that needs its own answer, raise it again with alsoOpen saying why both are needed (at least ${ALSO_OPEN_MIN} characters).${short}`,
+    "If the older card is no longer needed, withdraw it first (withdraw_decision). Don't raise a third card to be safe: the owner is shown every open one.",
+  ].join("\n");
+}
