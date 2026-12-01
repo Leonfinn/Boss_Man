@@ -251,7 +251,7 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
       });
       expect(open.shown).toBe(true);
       expect(open.text).toContain(`Waiting for go-live: ${GO_LIVE_EXPLAINED}`);
-      expect(open.text).toContain(`Watching: ${WATCHING_EXPLAINED}`);
+      expect(open.text).toContain(`Checking live: ${WATCHING_EXPLAINED}`);
       if (scratch) await page.screenshot({ path: `${scratch}/merged-lane-phone-390-open.png`, fullPage: false });
     } finally {
       await page.close();
