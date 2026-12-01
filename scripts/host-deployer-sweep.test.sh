@@ -25,6 +25,13 @@ old() { mkdir -p "$D/$1"; echo data >"$D/$1/stdout"; mkdir "$D/$1/copy"; echo sh
 
 # 1. A folder older than 10 minutes (with files and a subfolder in it) is removed, and the tick says so.
 old .report-run.aB3dE9
+# Run as root (GitHub's second run, SHELL_TEST_AS_ROOT=1; scripts/test-shell.sh): the way a real host does it, root removes
+# a folder whose files belong to another account and whose own mode would stop anyone else.
+if ((EUID == 0)); then
+  chown -R "${BOSSMAN_TEST_OWNER:-nobody}" "$D/.report-run.aB3dE9" && chmod 500 "$D/.report-run.aB3dE9" "$D/.report-run.aB3dE9/copy"
+else
+  echo "skipped: not root (the root-only part of the sweep test runs on GitHub)"
+fi
 # 2. A folder younger than 10 minutes is kept: a tick that does not hold the lock could be using it.
 mkdir "$D/.report-run.young1"; touch -d '5 minutes ago' "$D/.report-run.young1"
 # 3. Things that look similar but are not the report's folder are never touched.
@@ -32,7 +39,9 @@ echo keep >"$D/.report-run.file01"; touch -d '30 minutes ago' "$D/.report-run.fi
 mkdir "$D/.other-run.aB3dE9" "$D/report-run.aB3dE9" "$D/.report-run.toolong1" "$D/.report-run.short"
 touch -d '30 minutes ago' "$D/.other-run.aB3dE9" "$D/report-run.aB3dE9" "$D/.report-run.toolong1" "$D/.report-run.short"
 mkdir "$T/outside"; echo precious >"$T/outside/data"; touch -d '30 minutes ago' "$T/outside"
-ln -s "$T/outside" "$D/.report-run.link01" # a link to a folder outside, as a hostile or odd host could have
+ln -s "$T/outside" "$D/.report-run.link01" # an old link to a folder outside: removed by name, never followed
+touch -h -d '30 minutes ago' "$D/.report-run.link01"
+ln -s "$T/outside" "$D/.report-run.link02" # a young link: left alone like any young entry
 mkdir "$D/.report-run.nest001"; mkdir "$D/.report-run.nest001/.report-run.inner1"
 touch -d '30 minutes ago' "$D/.report-run.nest001/.report-run.inner1"; touch -d '5 minutes ago' "$D/.report-run.nest001"
 
@@ -60,7 +69,9 @@ has "$D/deployer.log" "Removed the old report folder .report-run.aB3dE9"
 [[ -d $D/.report-run.young1 ]] || fail "a folder younger than 10 minutes was removed"
 [[ -f $D/.report-run.file01 ]] || fail "a plain file was removed"
 for n in .other-run.aB3dE9 report-run.aB3dE9 .report-run.toolong1 .report-run.short; do [[ -d $D/$n ]] || fail "$n was removed"; done
-[[ -L $D/.report-run.link01 ]] || fail "the link was removed"
+[[ ! -e $D/.report-run.link01 && ! -L $D/.report-run.link01 ]] || fail "the old link was not removed by name"
+has "$T/out" "Removed the old link .report-run.link01"
+[[ -L $D/.report-run.link02 ]] || fail "a young link was removed"
 [[ -f $T/outside/data ]] || fail "the sweep followed a link and removed what it points to"
 [[ -d $D/.report-run.nest001/.report-run.inner1 ]] || fail "the sweep went into a folder (only the top level of the deployer folder is swept)"
 [[ -f $D/state/tick ]] || fail "the tick did not finish (no heartbeat), so the sweep may have failed it"

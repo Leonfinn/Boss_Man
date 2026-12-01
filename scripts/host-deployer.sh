@@ -217,8 +217,8 @@ trap on_exit EXIT
 # it. This runs once per tick, right after the lock is taken, so the report that made a folder is never still running:
 # only one tick holds the lock at a time (a tick that did not get it exited above and never reaches this line), and a tick
 # removes its own folder before it ends. What is left is old. It removes only what is all of these: directly inside $D,
-# named exactly as the report names its folder (.report-run. and six letters or digits), a real folder (never a link),
-# and last changed more than 10 minutes ago. rm gets the one path, never a glob, and stays on one filesystem. A folder
+# named exactly as the report names its folder (.report-run. and six letters or digits), a folder or a link (a link is
+# unlinked by name, never followed), and last changed more than 10 minutes ago. rm gets the one path, never a glob, and stays on one filesystem. A folder
 # that cannot be removed is logged and left: the sweep never fails the tick, so it cannot touch the heartbeat.
 sweep_stale_report_runs() {
   local p name now_s mt
@@ -226,17 +226,21 @@ sweep_stale_report_runs() {
   now_s="$(date +%s)"
   while IFS= read -r -d '' p; do
     name="${p##*/}"
-    [[ $p == "$D/$name" && $name =~ ^\.report-run\.[A-Za-z0-9]{6}$ && -d $p && ! -L $p ]] || continue
-    mt="$(stat -c %Y "$p" 2>/dev/null)" || mt=""
+    [[ $p == "$D/$name" && $name =~ ^\.report-run\.[A-Za-z0-9]{6}$ ]] || continue
+    mt="$(stat -c %Y "$p" 2>/dev/null)" || mt="" # stat without -L: a link's own time, never its target's
     [[ $mt =~ ^[0-9]+$ ]] || mt="$now_s"
     if ((DRY)); then
       log "[dry-run] would remove the old report folder $name ($(((now_s - mt) / 60)) minutes old)"
-    elif rm -rf --one-file-system -- "$p" 2>/dev/null && [[ ! -e $p ]]; then
+    elif [[ -L $p ]]; then
+      # A link with that name is removed by name (rm -f unlinks it and never follows it); what it points to is untouched.
+      if rm -f -- "$p" 2>/dev/null && [[ ! -L $p ]]; then log "Removed the old link $name ($(((now_s - mt) / 60)) minutes old); what it pointed to was not touched."
+      else log "Could not remove the old link $name; the next tick tries again."; fi
+    elif [[ -d $p ]] && rm -rf --one-file-system -- "$p" 2>/dev/null && [[ ! -e $p ]]; then
       log "Removed the old report folder $name ($(((now_s - mt) / 60)) minutes old): a tick that was stopped partway left it."
     else
       log "Could not remove the old report folder $name; the next tick tries again."
     fi
-  done < <(find "$D" -mindepth 1 -maxdepth 1 -type d -name '.report-run.*' -mmin +10 -print0 2>/dev/null)
+  done < <(find "$D" -mindepth 1 -maxdepth 1 \( -type d -o -type l \) -name '.report-run.*' -mmin +10 -print0 2>/dev/null)
   return 0
 }
 sweep_stale_report_runs || true
