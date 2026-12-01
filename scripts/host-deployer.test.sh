@@ -677,6 +677,18 @@ if [[ $(id -u) == 0 ]]; then
   probe_uid="$(cat "$T/probe-as-uid" || true)"
   [[ $probe_uid == "$owner_uid" ]] || fail "the repo probe's git ran as uid '$probe_uid', not the checkout owner $owner_uid (BOS-2890, CEO round 6)"
   rm -f "$T/probe-as-uid" "$T/probe-ssh" "$RO/deployer/state/repo-probe"
+  # BOS-3084: the same fake-ssh child, as root: the owner's git must not hand the deploy lock (fd 9) to the ssh it starts,
+  # so a background child left by core.sshCommand does not keep $RO/deployer/lock after the run. The child's PID is
+  # written by the fake (as the owner) and only that PID is stopped.
+  printf '#!/usr/bin/env bash\nsetsid sleep 600 >"%s/probe-child.out" 2>&1 &\nprintf "%%s\\n" "$!" >"%s/probe-child.pid"\nexit 255\n' "$T" "$T" >"$T/probe-ssh"
+  chmod +x "$T/probe-ssh"; chown "$TEST_OWNER" "$T/probe-ssh"
+  rm -f "$T/probe-child.pid" "$RO/deployer/state/repo-probe"
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  root_lock_free=1; flock -n "$RO/deployer/lock" true || root_lock_free=0
+  [[ -s $T/probe-child.pid ]] || fail "the owner's fake ssh never ran in the root repo probe (BOS-3084)"
+  kill "$(cat "$T/probe-child.pid")" || true
+  ((root_lock_free)) || fail "a background child of the owner's ssh kept the deploy lock, as root (BOS-3084)"
+  rm -f "$T/probe-ssh" "$T/probe-child.pid" "$RO/deployer/state/repo-probe"
   rm -rf "$RO/src/.git"
   chown -R "$TEST_OWNER" "$RO/src"
   # Jane's blocking 1: a reporter that leaves a detached child behind must not keep the deploy lock, and must not make
