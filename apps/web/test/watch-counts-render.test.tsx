@@ -103,9 +103,12 @@ describe("watch counts (BOS-2934)", () => {
     expect(some).toContain(`title="${GO_LIVE_EXPLAINED}"`);
   });
 
+  // BOS-3159: the hint is one line; the meanings sit behind "What's this?" and are still on the page, from the terms list.
   it("says what waiting for go-live means in the lane hint, from the owner terms list (BOS-2709)", () => {
-    expect(renderToStaticMarkup(<WatchLaneHint />)).toContain(`Waiting for go-live: ${GO_LIVE_EXPLAINED}`);
-    expect(renderToStaticMarkup(<WatchLaneHint />)).toContain(`Watching: ${WATCHING_EXPLAINED}`);
+    const hint = renderToStaticMarkup(<WatchLaneHint />);
+    expect(hint).toContain(`Waiting for go-live: ${GO_LIVE_EXPLAINED}`);
+    expect(hint).toContain(`Watching: ${WATCHING_EXPLAINED}`);
+    expect(hint).toMatch(/^<details[^>]*><summary>What&#x27;s this\?<\/summary>/);
   });
 
   // BOS-2965: the heading said "Merged, watching" with the total (60) while the strip said "58 merged, watching".
@@ -164,6 +167,7 @@ const devices = [
   { name: "phone-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, extra: "" },
   { name: "safari-1550, wide font", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2, extra: wideFont },
   { name: "phone-380, wide font", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, extra: wideFont },
+  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true, extra: "" },
 ];
 
 describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
@@ -195,6 +199,90 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
       } finally {
         await page.close();
       }
+    });
+  }
+
+  // BOS-3159: the hint was a wall of small print that pushed the lane's first card off a phone screen. It is now one
+  // line, with the meanings behind "What's this?", so at 390 px the lane's heading, counts, one-line hint and first
+  // card all fit on the first screen without scrolling.
+  it("phone-390: the lane's first card is visible without scrolling (BOS-3159)", async () => {
+    const withCard = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
+      <WorkStands working={2} counts={{ inProgress: 6, nextUp: 5, beingChecked: 6, waitingGoLive: 21, watching: 29 }} hrefFor="#/board" />,
+    )}<div class="board-scroll"><div class="board">${["Backlog", "Ready", "In progress", "Review"].map(otherLane).join("")}<section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
+      <WatchLaneHead tickets={lane} />,
+    )}<article class="ticket quietcard" data-testid="lane-first-card"><h3>Publish the beta page</h3></article></section></div></div></main></body></html>`;
+    const page = await browser!.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true });
+    try {
+      await page.setContent(withCard, { waitUntil: "load" });
+      const g = await page.evaluate(() => {
+        const box = (s: string) => { const r = document.querySelector<HTMLElement>(s)?.getBoundingClientRect(); return r ? { top: r.top, bottom: r.bottom, height: r.height } : null; };
+        const hint = document.querySelector<HTMLDetailsElement>('[data-testid="lane-watch-hint"]')!;
+        const summary = hint.querySelector("summary")!;
+        const body = hint.querySelector<HTMLElement>(".lane-watch-help-body")!;
+        return {
+          vh: window.innerHeight,
+          card: box('[data-testid="lane-first-card"]'),
+          hint: box('[data-testid="lane-watch-hint"]'),
+          line: parseFloat(getComputedStyle(summary).lineHeight),
+          open: hint.open,
+          bodyShown: body.checkVisibility(),
+          bodyText: hint.innerText,
+          summaryText: summary.innerText,
+          summaryHeight: summary.getBoundingClientRect().height,
+        };
+      });
+      // Closed by default and one line on its own (the hint's 12 px line, not the 44 px tap row): the meanings are not
+      // on the screen, only "What's this?".
+      expect(g.open).toBe(false);
+      expect(g.hint!.height).toBeLessThanOrEqual(g.line + 1);
+      expect(g.summaryHeight).toBeLessThanOrEqual(g.line + 1);
+      expect(g.bodyShown).toBe(false);
+      expect(g.bodyText).not.toContain(GO_LIVE_EXPLAINED);
+      expect(g.summaryText).toContain("What's this?");
+      // The lane's first card is on the first screen without scrolling.
+      expect(g.card).not.toBeNull();
+      expect(g.card!.bottom).toBeLessThanOrEqual(g.vh);
+      if (scratch) await page.screenshot({ path: `${scratch}/merged-lane-phone-390.png`, fullPage: false });
+      // Opened: the meanings show and each is still there.
+      await page.evaluate(() => { document.querySelector<HTMLDetailsElement>('[data-testid="lane-watch-hint"]')!.open = true; });
+      const open = await page.evaluate(() => {
+        const body = document.querySelector<HTMLElement>('[data-testid="lane-watch-hint"] .lane-watch-help-body')!;
+        return { shown: body.checkVisibility(), text: body.innerText };
+      });
+      expect(open.shown).toBe(true);
+      expect(open.text).toContain(`Waiting for go-live: ${GO_LIVE_EXPLAINED}`);
+      expect(open.text).toContain(`Watching: ${WATCHING_EXPLAINED}`);
+      if (scratch) await page.screenshot({ path: `${scratch}/merged-lane-phone-390-open.png`, fullPage: false });
+    } finally {
+      await page.close();
+    }
+  });
+
+  // BOS-3159 before/after: the same lane as it was (the whole hint as one long block of small print) and as it is
+  // now, at the phone (390) and the owner's Safari screen (1550). Only written to the scratch folder.
+  for (const d of [
+    { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, hasTouch: true },
+    { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2, hasTouch: false },
+  ]) {
+    it(`${d.name}: before and after screenshots of the Merged lane (BOS-3159)`, async () => {
+      if (!scratch) return;
+      const before = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px"><div class="board-scroll"><div class="board"><section class="lane parked" data-testid="watch-lane"><header class="lane-head"><div class="lane-title"><h2 id="lane-live-check" tabIndex={-1}>Merged</h2><span class="mono">5</span></div><span class="lane-hint lane-watch-counts">2 waiting for go-live<span aria-hidden="true"> · </span>3 watching</span><span class="lane-hint">Already merged. Waiting for go-live: ${GO_LIVE_EXPLAINED} Watching: ${WATCHING_EXPLAINED} Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.</span></header><article class="ticket quietcard"><h3>Publish the beta page</h3></article></section></div></div></main></body></html>`;
+      const after = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px"><div class="board-scroll"><div class="board"><section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
+        <WatchLaneHead tickets={lane} />,
+      )}<article class="ticket quietcard"><h3>Publish the beta page</h3></article></section></div></div></main></body></html>`;
+      const tops: Record<string, number> = {};
+      for (const [kind, html] of [["before", before], ["after", after]] as const) {
+        const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.hasTouch });
+        try {
+          await page.setContent(html, { waitUntil: "load" });
+          tops[kind] = await page.evaluate(() => document.querySelector(".ticket")!.getBoundingClientRect().top);
+          await page.screenshot({ path: `${scratch}/merged-lane-${d.name}-${kind}.png`, fullPage: false });
+        } finally {
+          await page.close();
+        }
+      }
+      // The change the owner feels: the first card starts higher up the lane.
+      expect(tops.after).toBeLessThan(tops.before!);
     });
   }
 

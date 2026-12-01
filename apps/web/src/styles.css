@@ -352,6 +352,15 @@ p { margin: 0; }
 .lane-title .mono { font-size: 12px; color: var(--muted); white-space: nowrap; flex: none; }.lane-title .count-badge { color: var(--side); }
 .lane-empty { margin: 0; font-size: 13px; color: var(--muted); }
 .lane-hint { font-size: 12px; color: var(--muted); }
+/* BOS-3159: the Merged lane's hint is one line; the meanings open behind "What's this?" The shared details rule makes
+   a summary 14 px and 44 px tall on touch; here it is the hint line it replaces (12 px, the arrow beside it), so the
+   closed hint stays one small line and the lane's first card shows on a phone. */
+.lane-watch-help > summary { cursor: pointer; display: block; min-height: 0; padding: 0; font-size: 12px; line-height: 18px; color: var(--muted); }
+.lane-watch-help > summary::before { content: "▸"; flex: none; width: 1.1em; }
+.lane-watch-help[open] > summary::before { content: "▾"; }
+.lane-watch-help-body { display: block; margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+/* The phone 44 px tap-target rule (details > summary, ~line 1391) does not apply to this one-line hint. */
+@media (pointer: coarse), (max-width: 640px) { .lane-watch-help > summary { min-height: 0; } }
 .lane-head .lane-oldest { white-space: nowrap; }
 /* BOS-2934: "N waiting for go-live · M watching": each count stays whole on a narrow lane. */
 /* A wrapping flex row, not inline text: Chrome took no line break at the space beside a nowrap count, so with a wider
