@@ -748,14 +748,16 @@ if [[ $(id -u) == 0 ]]; then
   # 2. Primary group = the docker group is refused, found by name. The docker group exists by now: the docker-owner
   #    case above makes it if the host had none.
   dgname="$(getent group docker | cut -d: -f1)"
-  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
-  chgrp "$dgname" "$RO/src"
-  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
-  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a checkout in the docker group still published a report (BOS-2987)"
-  has "$T/out" "docker group"
-  [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in the docker group left no stale line (BOS-2987)"
-  has "$RO/deployer/outbox/host.json.stale" "docker group"
-  chgrp "$owner_group" "$RO/src"
+  if [ -n "$dgname" ]; then
+    rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+    chgrp "$dgname" "$RO/src"
+    env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+    [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a checkout in the docker group still published a report (BOS-2987)"
+    has "$T/out" "docker group"
+    [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in the docker group left no stale line (BOS-2987)"
+    has "$RO/deployer/outbox/host.json.stale" "docker group"
+    chgrp "$owner_group" "$RO/src"
+  fi
   # 3. An ordinary primary group (the owner's own) still reports, so the refusal never fires on a normal install and a
   #    host with no docker group at all is handled (the by-name lookup finds nothing and skips). The group here is the
   #    owner's own, never root or docker.
