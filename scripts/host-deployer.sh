@@ -756,6 +756,22 @@ refresh_available() {
 # script's log. Exit 0 when a report was published; 1 with one line on stderr when there was none (the caller logs it
 # and goes on).
 report_script() { printf '%s/scripts/host-report.sh' "$REPO"; }
+# BOS-3064 (Freddy): close every inherited file descriptor above 2 in THIS shell, for a subshell that is about to exec
+# code the checkout's owner controls. A fixed list (3 to 9) leaves a descriptor such as fd 10, which a launcher or service
+# wrapper may have opened, readable and writable by that code. The list comes from /proc/self/fd (the shell's own, read
+# into a glob first so the directory handle is already closed); with no /proc it falls back to 3 to 255.
+close_inherited_fds() {
+  local f fd
+  if [[ -d /proc/self/fd ]]; then
+    for f in /proc/self/fd/*; do
+      fd=${f##*/}
+      [[ $fd =~ ^[0-9]+$ ]] && ((fd > 2)) && { eval "exec $fd>&-" 2>/dev/null || true; }
+    done
+  else
+    for ((fd = 3; fd <= 255; fd++)); do eval "exec $fd>&-" 2>/dev/null || true; done
+  fi
+  return 0
+}
 # BOS-2890: the facts the reporter cannot read for itself. The probe cache (`state/`) and the docker socket are root's,
 # so root does the one `git ls-remote` and the docker reads the reporter used to do, into files the reporter reads.
 report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPORT_PROBE_AT and REPORT_PROBE_ENC (the
@@ -771,7 +787,7 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
     [[ -n $home_dir && -d $home_dir ]] || home_dir=/nonexistent
   fi
   # BOS-3064: what git runs here can be the owner's own code (core.sshCommand is the checkout's setting), so as root it gets
-  # what the reporter's run gets: fds 3 to 9 closed (fd 9 is the deploy lock: a child that outlived the tick would keep it
+  # what the reporter's run gets: every fd above 2 closed (fd 9 is the deploy lock: a child that outlived the tick would keep it
   # and stop every later tick and --rollback), stdin from /dev/null, a session of its own that `timeout` stops at the limit,
   # and `env -i` with only PATH, HOME and the one GIT_SSH_COMMAND the probe sets (root's cron may have filled the rest with
   # secrets). Unprivileged, it is the same user as the deployer: the fds are closed and the lock cannot be held by a child.
@@ -779,11 +795,11 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
     local tmo=$1
     shift
     if [[ -n $uid && $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]]; then
-      (umask 022; env -i PATH="$PATH" HOME="$home_dir" ${GIT_SSH_COMMAND:+GIT_SSH_COMMAND="$GIT_SSH_COMMAND"} \
+      (umask 022; close_inherited_fds; env -i PATH="$PATH" HOME="$home_dir" ${GIT_SSH_COMMAND:+GIT_SSH_COMMAND="$GIT_SSH_COMMAND"} \
         setsid timeout -k 5 "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@" \
-        </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-)
+        </dev/null)
     else
-      (umask 022; setsid timeout -k 5 "$tmo" git -C "$REPO" "$@" </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-)
+      (umask 022; close_inherited_fds; setsid timeout -k 5 "$tmo" git -C "$REPO" "$@" </dev/null)
     fi
   }
   url="$(git_owner 20 remote get-url origin 2>/dev/null)" || url=""
@@ -1132,17 +1148,21 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     # the drop (Jane's blocking 1). HOME and GIT_SSH_COMMAND are not passed (Jane's condition 4): the facts root read.
     rc=0
     # Build the command here with NO `bash -c` wrapper and no shell function passed through it: the parent's own
-    # redirects (stdout/stderr to the root-opened files, stdin from /dev/null, and fds 9 and 3-8 closed) apply to the
+    # redirects (stdout/stderr to the root-opened files, stdin from /dev/null, and every fd above 2 closed) apply to the
     # child before it execs (Jane's blocking 1 and Freddy's blocker). Passing a function name or the file paths as
     # words to `bash -c` puts them in the wrong place, so the reporter never ran. `env -i` keeps root's own
     # environment (and secrets) out of the run, as report_env did: only the fixed settings and the facts' block reach it.
-    /usr/bin/env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
-      BOSSMAN_REPORT_OUTBOX="$OUTBOX" BOSSMAN_REPORT_DEPLOYER_SHA="$(deployer_sha)" \
-      BOSSMAN_REPORT_ENV="$(report_env_block)" \
-      /usr/bin/setsid /usr/bin/timeout -k 5 300 /usr/bin/prlimit --fsize=2097152 -- \
-      /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- /usr/bin/env -u HOME -u GIT_SSH_COMMAND \
-      BOSSMAN_REPORT_OUT=- /usr/bin/env bash "$s" \
-      1>"$so_file" 2>"$se_file" </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- &
+    # BOS-3064 (Freddy): every inherited fd above 2 is closed by `close_inherited_fds` in a subshell that then execs the
+    # command, so the exec'd process keeps the same pid (`$!`, the session leader the kill below needs).
+    (
+      close_inherited_fds
+      exec /usr/bin/env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
+        BOSSMAN_REPORT_OUTBOX="$OUTBOX" BOSSMAN_REPORT_DEPLOYER_SHA="$(deployer_sha)" \
+        BOSSMAN_REPORT_ENV="$(report_env_block)" \
+        /usr/bin/setsid /usr/bin/timeout -k 5 300 /usr/bin/prlimit --fsize=2097152 -- \
+        /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- /usr/bin/env -u HOME -u GIT_SSH_COMMAND \
+        BOSSMAN_REPORT_OUT=- /usr/bin/env bash "$s"
+    ) 1>"$so_file" 2>"$se_file" </dev/null &
     pgid=$!
     wait "$pgid" || rc=$?
     # Whatever the reporter left behind in its session is stopped now, so nothing of it outlives the tick.

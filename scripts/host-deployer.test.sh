@@ -512,6 +512,21 @@ has "$T/ssh.args" "BatchMode=yes"
 git -C "$T/src" config --unset core.sshCommand
 git -C "$T/src" remote set-url origin "$T/origin.git"
 rm -f "$D/state/repo-probe"; host_report
+# BOS-3064 (Freddy, round 6): the probe's git runs the checkout's own core.sshCommand, so no inherited descriptor above 2
+# may reach it, whatever its number (a fixed list of 3 to 9 left fd 10 open). The fake ssh lists its own fds; the launcher
+# here holds fds 10 and 200 open on purpose. This is the same-user branch, so it runs without root.
+# shellcheck disable=SC2016 # the fake ssh's own script body: it expands when it runs
+printf '#!/usr/bin/env bash\nls /proc/self/fd | tr "\\n" " " >"%s/ssh.fds"\nexit 255\n' "$T" >"$T/fd/fdssh"; chmod +x "$T/fd/fdssh"
+git -C "$T/src" config core.sshCommand "$T/fd/fdssh"
+git -C "$T/src" remote set-url origin "ssh://someone@git.example.test/repo.git"
+rm -f "$D/state/repo-probe" "$T/ssh.fds"
+env BOSSMAN_DEPLOYER="$D" REPO_PROBE_SECONDS=0 "$here/host-deployer.sh" --report 10>/dev/null 200>/dev/null >"$T/out" 2>&1 || true
+[[ -s $T/ssh.fds ]] || fail "the repo probe never ran core.sshCommand (BOS-3064)"
+ssh_fds=" $(cat "$T/ssh.fds") "
+[[ $ssh_fds != *" 9 "* && $ssh_fds != *" 10 "* && $ssh_fds != *" 200 "* ]] || fail "an inherited fd reached the repo probe's core.sshCommand:$ssh_fds(BOS-3064)"
+git -C "$T/src" config --unset core.sshCommand
+git -C "$T/src" remote set-url origin "$T/origin.git"
+rm -f "$D/state/repo-probe"; host_report
 # When inspect returns nothing for every container (removed between ps and inspect, or inspect denied), `exit` must
 # still be a string so host.json stays valid JSON and the panel keeps every other fact (Rod's must-fix).
 FAKE_INSPECT_EMPTY=1 fdfacts_run || { cat "$T/out"; fail "host-report (empty inspect) exited non-zero"; }
@@ -674,13 +689,14 @@ if [[ $(id -u) == 0 ]]; then
   chmod +x "$T/probe-ssh"; chown "$TEST_OWNER" "$T/probe-ssh"
   rm -f "$T"/probe-fds.* "$T"/probe-env.* "$RO/deployer/state/repo-probe"
   : >"$RO/deployer/lock"; chmod 644 "$RO/deployer/lock"
-  # fds 5 and 6 are spare descriptors the launcher opens on purpose; fd 9 is the tick's own lock.
+  # fds 5, 6, 10 and 200 are spare descriptors the launcher opens on purpose (a service wrapper may supply any number, Freddy
+  # round 6: a fixed list of 3 to 9 left fd 10 open); fd 9 is the tick's own lock.
   # shellcheck disable=SC2016 # this tiny shell is the one run by bash -c: its $1 is for it to expand
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 PROBE_SECRET=made-up-root-cron-secret \
-    bash -c 'exec 5>/dev/null 6>/dev/null; exec "$1"' _ "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true
+    bash -c 'exec 5>/dev/null 6>/dev/null 10>/dev/null 200>/dev/null; exec "$1"' _ "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true
   [[ -s $T/probe-fds.$owner_uid ]] || { cat "$T/out"; fail "the repo probe never ran core.sshCommand as the owner in a tick (BOS-3064)"; }
   probe_fds=" $(cat "$T/probe-fds.$owner_uid") "
-  [[ $probe_fds != *" 5 "* && $probe_fds != *" 6 "* && $probe_fds != *" 9 "* ]] || fail "an inherited fd reached the repo probe's core.sshCommand:$probe_fds(BOS-3064)"
+  [[ $probe_fds != *" 5 "* && $probe_fds != *" 6 "* && $probe_fds != *" 9 "* && $probe_fds != *" 10 "* && $probe_fds != *" 200 "* ]] || fail "an inherited fd reached the repo probe's core.sshCommand:$probe_fds(BOS-3064)"
   grep -q 'PROBE_SECRET' "$T/probe-env.$owner_uid" && fail "root's environment reached the repo probe's core.sshCommand (BOS-3064)"
   flock -n "$RO/deployer/lock" true || fail "a child of the repo probe's core.sshCommand kept the deploy lock (BOS-3064)"
   [[ $(stat -c %a "$RO/deployer/lock") == 600 ]] || fail "the deploy lock is not mode 600 after a tick (BOS-3064)"
@@ -795,9 +811,9 @@ if [[ $(id -u) == 0 ]]; then
   rm -f "$RO/deployer/outbox/host.json"
   # shellcheck disable=SC2016 # this tiny shell is the one run by bash -c: its $1 is for it to expand
   # test-lines-ok: fd 4 is opened on /dev/null on purpose, a spare descriptor the reporter must not inherit
-  env BOSSMAN_DEPLOYER="$RO/deployer" bash -c 'exec 4>/dev/null; exec "$1" --report' _ "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash -c 'exec 4>/dev/null 10>/dev/null; exec "$1" --report' _ "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true
   if [[ -s $RO/deployer/outbox/host.json ]]; then
-    node -e 'const h=require(process.argv[1]);const f=" "+(h.fdlist||"")+" ";if(/ 4 | 9 /.test(f)){console.error("fds: "+f);process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "a fd other than 0/1/2 reached the reporter (BOS-2890, Jane's condition 3)"
+    node -e 'const h=require(process.argv[1]);const f=" "+(h.fdlist||"")+" ";if(/ (4|9|10) /.test(f)){console.error("fds: "+f);process.exit(1)}' "$RO/deployer/outbox/host.json" || fail "a fd other than 0/1/2 reached the reporter (BOS-2890, Jane's condition 3)"
   fi
   cp "$T/fd-report.keep" "$RO/src/scripts/host-report.sh"; chown "$TEST_OWNER" "$RO/src/scripts/host-report.sh"
   # Jane's blocking 1 again, the other half: a report that ends with the newline the reporter always writes must be
