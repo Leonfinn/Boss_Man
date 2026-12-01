@@ -18,7 +18,7 @@ import { parkedOnPurpose } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
-import { openBlockers } from "./ticket-links.js";
+import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { activeWaits, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
@@ -152,11 +152,14 @@ export async function startExpectation(db: Db, e: { companyId: string; kind: Exp
     .onConflictDoNothing();
 }
 
-/** When a blocker counts as finished for a link, from stored times only (the merge time, or the done move's time). */
-function finishedAt(b: { mergedAt: Date | null; systemState: string; stateChangedAt: Date }, until: "merged" | "done"): { at: Date; event: "merged" | "done" } | null {
-  if (until === "merged" && b.mergedAt) return { at: b.mergedAt, event: "merged" };
-  if (b.systemState === "done") return { at: b.stateChangedAt, event: "done" };
-  return null;
+/**
+ * When a blocker counts as finished for a link: "finished" is the canonical ticketBlockerFinished (DR-061 Q1); this only
+ * picks the stored time it happened (the merge time, or the done move's time).
+ */
+function finishedAt(b: { mergedAt: Date | null; mergeCommit: string | null; systemState: string; stateChangedAt: Date }, until: "merged" | "done"): { at: Date; event: "merged" | "done" } | null {
+  if (!ticketBlockerFinished({ ticketState: b.systemState, mergeCommit: b.mergeCommit, until })) return null;
+  if (b.systemState === "done" && !(until === "merged" && b.mergedAt)) return { at: b.stateChangedAt, event: "done" };
+  return { at: b.mergedAt ?? b.stateChangedAt, event: "merged" };
 }
 
 /**
@@ -172,7 +175,7 @@ export async function startForBlockers(db: Db, opts: { blockerIds?: string[]; fi
   }
   if (opts.finishedSince) conds.push(or(gte(tickets.mergedAt, opts.finishedSince), and(eq(tickets.systemState, "done"), gte(tickets.stateChangedAt, opts.finishedSince)))!);
   const rows = await db
-    .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until, mergedAt: tickets.mergedAt, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, companyId: tickets.companyId })
+    .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until, mergedAt: tickets.mergedAt, mergeCommit: tickets.mergeCommit, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, companyId: tickets.companyId })
     .from(ticketDependencies)
     .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .where(and(...conds));
