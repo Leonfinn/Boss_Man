@@ -2987,6 +2987,31 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect(card!.question).toContain("This card holds only those steps");
     });
 
+    // BOS-3038: the host reads the live server's own commit (`running`). With no build commit in this process (a dev build) that
+    // read stands in for what runs, ahead of the checkout; the process's own BOSSMAN_COMMIT still wins when it is set.
+    it("takes what runs from the host's `running` when this process has no build commit", async () => {
+      const { c } = await pinnedByHand({ running: A }, () => delete process.env.BOSSMAN_COMMIT);
+      const [card] = await finish(c);
+      expect(card!.question).toContain("but the server still runs aaaaaaaa");
+      expect(card!.context).toMatchObject({ commit: B, fromCommit: A });
+    });
+
+    it("ignores `running` when it is missing, empty or not a commit, or when this process's own build commit says otherwise", async () => {
+      const c = (ctx = await setup());
+      delete process.env.BOSSMAN_COMMIT;
+      // A host script from before this sends no `running`: the checkout stands in, so nothing is behind.
+      for (const over of [{}, { running: "" }, { running: "not-a-commit" }]) {
+        await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT, ...over });
+        await c.selfDeploy.sync();
+        expect(await finish(c)).toHaveLength(0);
+      }
+      // The server's own build is the ground truth: it runs B, whatever the host read.
+      process.env.BOSSMAN_COMMIT = B;
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT, running: A });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(0);
+    });
+
     it("raises nothing when the server runs the checkout, or a newer card from the checkout covers it", async () => {
       // A dev build (no BOSSMAN_COMMIT): what runs is the checkout, so nothing is behind.
       const c = (ctx = await setup());

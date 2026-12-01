@@ -51,6 +51,13 @@ export function rootRunWords(files: string[], back?: { from: string; src: string
 const Available = z.object({
   checkedAt: z.string(),
   deployed: z.string(),
+  /**
+   * BOS-3038: the commit the live server's own container runs (BOSSMAN_COMMIT), as the host read it; empty when it could not.
+   * `deployed` is the source checkout's HEAD. The host counts the card's commits, files and hand-file check from `running`
+   * when it can, so a checkout a by-hand card pinned ahead of the server no longer hides what is in between.
+   * Absent from a host script from before this.
+   */
+  running: z.string().optional(),
   tip: z.string(),
   commits: z.array(z.object({ sha: z.string(), subject: z.string().optional() })).default([]),
   paths: z.array(z.string()).default([]),
@@ -492,6 +499,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (serverRun && isSha(s.to_commit) && Date.parse(s.ended) > startedAt) return s.to_commit.toLowerCase();
     const build = process.env.BOSSMAN_COMMIT;
     if (isSha(build)) return build.toLowerCase();
+    // BOS-3038: with no build commit here, the host's read of the live server's container is closer to what runs than the checkout.
+    if (isSha(a?.running)) return a.running.toLowerCase();
     if (isSha(a?.deployed)) return a.deployed.toLowerCase();
     return serverRun && isSha(s.to_commit) ? s.to_commit.toLowerCase() : null;
   }
