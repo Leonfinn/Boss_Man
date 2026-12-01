@@ -72,6 +72,7 @@ case "$*" in
   "inspect -f {{.HostConfig.RestartPolicy.Name}}"*) echo unless-stopped ;;
   "inspect -f {{.State.StartedAt}}"*) echo 2026-01-01T00:00:00Z ;;
   "exec bm-ntfy-1 "*) echo 'ntfy_subscribers_total 2' ;;
+  "system df --format "*) printf 'Images\t40.5GB\t12GB (29%%)\nBuild Cache\t30GB\t30GB (100%%)\nLocal Volumes\t5GB\t1GB (20%%)\nContainers\t2GB\t500MB (24%%)\n' ;;
   *) echo 0 ;;
 esac
 FAKE
@@ -109,7 +110,22 @@ for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy":
   [[ $a == "$b" ]] || fail "handed root's reads, the $part section differs: by hand '$a', handed '$b'"
 done
 grep -qF '"unhealthy": 1' "$K/handed.json" || fail "the fake docker's unhealthy database was not counted"
-rm -f "$I/src/scripts/host-report-keys.sh"
+# 2c. BOS-2919: Docker's disk use from `docker system df`. The fake reports all four types with sizes and reclaimable; the
+# section names each with its size and reclaimable in bytes (40.5GB -> 40500000000, 12GB (29%) -> 12000000000). By hand
+# (docker itself) and handed root's read, the section is the same, so it is part of the parity above.
+has "$K/by-hand.json" '"docker": {"images": {"size": 40500000000, "reclaimable": 12000000000}, "buildCache": {"size": 30000000000, "reclaimable": 30000000000}, "volumes": {"size": 5000000000, "reclaimable": 1000000000}, "containers": {"size": 2000000000, "reclaimable": 500000000}}'
+has "$K/handed.json" '"docker": {"images": {"size": 40500000000, "reclaimable": 12000000000}'
+hasnt "$K/handed.json" '"docker": {"probeWhy"'
+# The once-a-day guard lives in root's read (report_docker_facts): its cache file and day stamp are written under state/.
+grep -q 'report-docker-df.txt' "$here/host-deployer.sh" || fail "root's docker read has no once-a-day cache for docker system df (BOS-2919)"
+# A docker that fails (or reports nothing) leaves the section out with a reason, and the rest of the report is untouched.
+KF="$T/kfail"; mkdir -p "$KF/bin"; printf '#!/usr/bin/env bash\ncase "$*" in "system df --format "*) exit 1 ;; *) printf "abc123def456\\tbm-db-1\\trunning\\tUp 2 hours (healthy)\\t2 hours ago\\tbm\\tdb\\t-\\t-\\n" ;; esac\n' >"$KF/bin/docker"; chmod +x "$KF/bin/docker"
+sed "s#^export PATH=.*#export PATH=$KF/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-kfail.sh"
+(cd "$I/src" && BOSSMAN_REPORT_OUT=- bash scripts/host-report-kfail.sh >"$T/kfail.json" 2>"$T/kfail.err") || { cat "$T/kfail.err"; fail "a failing docker system df made the whole report fail (BOS-2919)"; }
+has "$T/kfail.json" '"docker": {"probeWhy":'
+hasnt "$T/kfail.json" '"docker": {"images"'
+has "$T/kfail.json" '"container_status": {' # the rest of the report is still there
+rm -f "$I/src/scripts/host-report-keys.sh" "$I/src/scripts/host-report-kfail.sh"
 
 # 2b. Root publishes a report only if it is JSON the server can read (Freddy, round 8): report_check, taken from the
 # deployer as it is, must agree with the server's own reader (JSON.parse, one object, "version" === 1) on every case

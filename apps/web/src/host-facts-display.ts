@@ -44,7 +44,7 @@ export { CHECK_OK, CHECK_TROUBLE, isFailingCheck } from "@boss-man/shared";
  * BOS-2481: facts a host reports as empty when all is well, so an empty value is not "missing": the reason the
  * code-host read failed (empty when it worked) and the live blue/green colour (empty on a host without blue/green).
  */
-export const NORMALLY_EMPTY_FACTS: ReadonlySet<string> = new Set(["repo.probeWhy", "compose.liveColour"]);
+export const NORMALLY_EMPTY_FACTS: ReadonlySet<string> = new Set(["repo.probeWhy", "compose.liveColour", "docker.probeWhy"]);
 
 /** The service names of unhealthy or restarting containers, "; "-joined (BOS-2481; the host writes it). */
 export const UNHEALTHY_CONTAINERS_KEY = "check.container_status.unhealthyNames";

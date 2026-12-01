@@ -896,6 +896,24 @@ report_docker_facts() { # dir
     fi
   done
   # The ntfy reach check compares the networks above; nothing more to read there.
+  # BOS-2919: Docker's disk use from `docker system df`, for the disk-trend warning. It is a heavy read on a big host,
+  # so it is made at most once a day: the result is kept in state/ (root 700) with the day it was taken, and every tick
+  # copies that day's text under the same dk_key the reporter looks up. The format is fixed and explicit (Jane's
+  # BOS-2890 condition), so the text is the same across Docker versions and the reporter can parse it.
+  local dfday dfcache dfstamp dfnow dfcache_key dfout
+  dfcache="${STATE:-$dir}/report-docker-df.txt" dfstamp="${STATE:-$dir}/report-docker-df.day"
+  dfnow="$(date -u +%Y-%m-%d)"
+  dfday="$(cat "$dfstamp" 2>/dev/null)" || dfday=""
+  if [[ $dfday != "$dfnow" ]] || [[ ! -s $dfcache ]]; then
+    if dfout="$(timeout 10 docker system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' 2>/dev/null)" && [[ -n $dfout ]]; then
+      printf '%s' "$dfout" >"$dfcache" 2>/dev/null || true
+      printf '%s' "$dfnow" >"$dfstamp" 2>/dev/null || true
+    fi
+  fi
+  if [[ -s $dfcache ]]; then
+    dfcache_key="$(dk_key system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}')"
+    cp -f "$dfcache" "$dir/$dfcache_key.txt" 2>/dev/null || true
+  fi
   return 0
 }
 # The reporter's environment as one base64 block of NUL-separated KEY=value (base64 because a command substitution

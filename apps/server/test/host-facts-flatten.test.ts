@@ -137,6 +137,32 @@ describe("flattenHostRecord: check lists", () => {
   });
 });
 
+describe("flattenHostRecord: docker disk use (BOS-2919)", () => {
+  it("keeps each category's size and reclaimable bytes as numeric string keys", () => {
+    const flat = flattenHostRecord({
+      ...base(),
+      docker: {
+        images: { size: 40_000_000_000, reclaimable: 12_000_000_000 },
+        buildCache: { size: 30_000_000_000, reclaimable: 30_000_000_000 },
+        volumes: { size: 5_000_000_000, reclaimable: 1_000_000_000 },
+        containers: { size: 2_000_000_000, reclaimable: 500_000_000 },
+      },
+    });
+    expect(flat["docker.images.size"]).toBe("40000000000");
+    expect(flat["docker.images.reclaimable"]).toBe("12000000000");
+    expect(flat["docker.buildCache.size"]).toBe("30000000000");
+    expect(flat["docker.volumes.reclaimable"]).toBe("1000000000");
+    expect(flat["docker.containers.size"]).toBe("2000000000");
+    expect("docker.probeWhy" in flat).toBe(false);
+  });
+
+  it("carries why Docker was not read, and no size keys, when the report has only that", () => {
+    const flat = flattenHostRecord({ ...base(), docker: { probeWhy: "docker system df reported nothing this report can read" } });
+    expect(flat["docker.probeWhy"]).toBe("docker system df reported nothing this report can read");
+    expect(Object.keys(flat).filter((k) => /^docker\..*\.(size|reclaimable)$/.test(k))).toEqual([]);
+  });
+});
+
 describe("flattenHostRecord: absent sections", () => {
   it("gives no memory, network or compose keys when the host reports those sections not at all", () => {
     const flat = flattenHostRecord(base());
