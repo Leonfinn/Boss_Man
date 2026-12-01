@@ -17,7 +17,7 @@ import { HOST_TOKEN_HELP, type OwnerSetupFacts, SETUP_LINE_MAX, ownerSetupFacts,
 import { loadCompanyFacts } from "./services/company-facts.js";
 import { splitSteps } from "./services/runner-image.js";
 import { EngagementError } from "./services/engagements.js";
-import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_UP_HELP, followUpCriteria, followUpNotReadyRefusal, followUpsSchema, handOffRefusal, openFollowUps, resolveFollowUpAssignees } from "./services/hand-offs.js";
+import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_UP_HELP, followUpCriteria, followUpLiveRefusal, followUpNotReadyRefusal, followUpsSchema, handOffRefusal, openFollowUps, resolveFollowUpAssignees } from "./services/hand-offs.js";
 import { getHold, WRAP_UP } from "./services/maintenance.js";
 import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
 import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriterion } from "./services/render-check-gate.js";
@@ -697,6 +697,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           // BOS-2864: the follow-up would carry the criterion as its own, so it is refused the same way (reword it on this ticket first).
           const blindCarry = runnerBlindRefusal(followUps.flatMap((_, i) => followUpCriteria(withCriteria.criteria, withCriteria.current, followUps, i)));
           if (blindCarry) return fail(`A follow-up would carry a criterion nobody can observe from the runner. Reword it on this ticket (update_ticket acceptanceCriteria), then hand it on.\n${blindCarry}`);
+          // BOS-3244: a follow-up's own before-merge criterion that needs the live host is refused once, with {text, after: "merge"} suggested.
+          const liveBad = await followUpLiveRefusal(db, { companyId: scope.companyId, ticketId, agentId: scope.agentId }, followUps);
+          if (liveBad) return fail(liveBad);
         }
       }
       if (!withCriteria) return fail("No ticket with that ID in your company.");
