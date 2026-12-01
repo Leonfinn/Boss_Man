@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ beforeEach(async () => {
   ({ cookie } = await signIn(t));
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await t.close();
 });
 
@@ -44,18 +45,26 @@ describe("funding status: the last 8 weeks", () => {
   it("keeps the peak per window and reset, the spend per week and the holds, and leaves out what is older than 8 weeks or not yet reset", async () => {
     const sub = (await post("/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json();
     const co = (await post("/api/companies", { name: "Co" })).json().company.id;
+    // The clock sits at HH:29:59.5, the half second where rounding to the nearest hour flips: every run
+    // checks the case that failed main's CI by chance, not a random minute.
+    vi.useFakeTimers({ toFake: ["Date"], now: Math.floor(Date.now() / 3_600_000) * 3_600_000 - 30 * 60_000 - 500 });
     const now = Date.now();
     const ago = (days: number) => new Date(now - days * DAY);
+    // Resets fall on the hour, as the provider's do: the server rounds each reported reset to the nearest
+    // hour, so a reset at an arbitrary minute would split a one-second jitter into two windows whenever the
+    // test ran at HH:29:59 (BOS-3287, main's CI on 1 Dec).
+    const onTheHour = Math.floor(now / 3_600_000) * 3_600_000;
+    const resetAgo = (days: number) => new Date(onTheHour - days * DAY);
     const report = (window: string, utilization: number, resetsAt: Date) =>
       post("/api/quota-samples", { fundingSourceId: sub.id, claudeMeta: { "_claude/rateLimit": { unifiedWindows: { [window]: { utilization, resetsAt: Math.floor(resetsAt.getTime() / 1000) } } } } });
 
     // Two reports in one window, the reset time a second apart: one window, the higher use kept.
-    await report("five_hour", 0.4, ago(2));
-    await report("five_hour", 0.92, new Date(ago(2).getTime() + 1000));
-    await report("five_hour", 0.5, ago(3));
+    await report("five_hour", 0.4, resetAgo(2));
+    await report("five_hour", 0.92, new Date(resetAgo(2).getTime() + 1000));
+    await report("five_hour", 0.5, resetAgo(3));
     // A reset still to come is not a reset yet; one 70 days back is out of the 8 weeks.
-    await report("five_hour", 0.99, new Date(now + DAY));
-    await report("five_hour", 0.99, ago(70));
+    await report("five_hour", 0.99, new Date(onTheHour + DAY));
+    await report("five_hour", 0.99, resetAgo(70));
 
     await post("/api/cost-events", { fundingSourceId: sub.id, companyId: co, costUsd: 4, occurredAt: ago(1).toISOString() });
     await post("/api/cost-events", { fundingSourceId: sub.id, companyId: co, costUsd: 3, occurredAt: ago(9).toISOString() });
