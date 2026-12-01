@@ -89,7 +89,7 @@ chmod +x "$K/bin/timeout"
 # it does before relying on it: on a machine where `timeout` is a builtin or a shell function `command -v` hands back no
 # path to run, the wrapper would not mean what the comparison below assumes, and a real limit could kill root's reads
 # under load and report a phantom "missing read". This fails loudly with the reason instead.
-fake_timeout="$(env PATH="$K/bin:$PATH" bash -c 'command -v timeout' 2>/dev/null || true)"
+fake_timeout="$(env PATH="$K/bin:$PATH" bash -c 'command -v timeout' 2>/dev/null || true)" # test-lines-ok: the result is asserted below; a machine with no timeout prints nothing, which is the case it names
 [[ -x "$K/bin/timeout" && $fake_timeout == "$K/bin/timeout" ]] \
   || fail "the fake docker timeout did not take effect (timeout resolves to '$fake_timeout'); the parity check needs a real timeout binary on PATH"
 sed "s#^export PATH=.*#export PATH=$K/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-keys.sh"
