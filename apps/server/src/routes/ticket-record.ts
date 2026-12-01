@@ -5,7 +5,7 @@ import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "../db/client.js";
-import { firstFailingLine } from "@boss-man/shared";
+import { changedWorkflowFiles, firstFailingLine, workflowWarningLine } from "@boss-man/shared";
 import { checkJobs, checkWorkers, costEvents, projects, runs, ticketTransitions, tickets } from "../db/schema.js";
 import { MERGE_HISTORY_PERIODS, mergeHistory } from "../services/merge-history.js";
 
@@ -14,7 +14,7 @@ const IdParam = z.object({ id: z.string().uuid() });
 /** The check's kind as the ticket page names it: the Checks table and the "Last check" line use the same word. */
 const checkWhat = (j: { kind: string; scope: string }) => (j.kind === "merge" ? "merge" : j.scope === "full" ? "full" : "quick");
 
-export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { filesChanged: (ticketId: string) => Promise<number | null> }) {
+export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { changedPaths: (ticketId: string) => Promise<string[] | null> }) {
   // BOS-2379: the Merge history page's read: the last 14 days of merges, read-only.
   // BOS-2473: optional ?days=7|14|30 (default 14); anything else is a 422.
   owner.get("/api/companies/:id/merge-history", async (req, reply) => {
@@ -58,6 +58,7 @@ export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { files
       .orderBy(desc(checkJobs.queuedAt))
       .limit(1);
 
+    const paths = await deps.changedPaths(id).catch(() => null);
     return {
       runs: { total: r?.total ?? 0, errored: r?.errored ?? 0 },
       spendMicros: Number(spend?.micros ?? 0),
@@ -66,7 +67,9 @@ export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { files
         ? { result: last.state === "passed" ? "pass" : last.state === "stuck" ? "stuck" : "fail", what: checkWhat(last), scope: last.scope, at: last.at?.toISOString() ?? null }
         : null,
       currentCheck: now ? { state: now.state, what: checkWhat(now) } : null,
-      filesChanged: await deps.filesChanged(id).catch(() => null),
+      filesChanged: paths ? paths.length : null,
+      // BOS-3123: the line for a branch that changes GitHub workflows (its new CI steps first run after review).
+      workflowWarning: paths ? workflowWarningLine(changedWorkflowFiles(paths)) || null : null,
     };
   });
 
