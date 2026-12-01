@@ -5,6 +5,7 @@ import { NoCompany } from "../components/NoCompany";
 import { CompanyReviews } from "../components/ReviewPolicy";
 
 import { Section, useAction } from "./settings/shared";
+import { PurposeSetting } from "./settings/Purpose";
 import { Runner } from "./settings/Runner";
 import { Credentials } from "./settings/Credentials";
 import { ToolServers, DeployTargets, PenpotSettings } from "./settings/Tools";
@@ -43,6 +44,21 @@ export type { SettingsPage } from "./settings-redirect";
 export { settingsPath, settingsRedirect } from "./settings-redirect";
 type SettingsEntry = { id: SettingsPage; label: string; hint: string; help: string; allCompanies?: boolean; jump?: Array<{ id: string; label: string }> };
 export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly SettingsEntry[] }> = [
+  {
+    label: "Company",
+    items: [
+      {
+        id: "company",
+        label: "Purpose and toggles",
+        hint: "What the company is for, and what that sets up",
+        help: "The company's purpose, and the toggles it fills in. Each toggle can be changed on its own and is kept as you leave it.",
+        jump: [
+          { id: "purpose-h", label: "Purpose" },
+          { id: "purpose-toggles-h", label: "Toggles" },
+        ],
+      },
+    ],
+  },
   {
     label: "Money and access",
     items: [
@@ -289,6 +305,13 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
     </NoCompany>
   ) : null;
   const panels: Record<SettingsPage, ReactNode> = {
+    company: company ? (
+      <div key={company.id} style={{ display: "contents" }}>
+        <PurposeSetting company={company} onChanged={onChanged} />
+      </div>
+    ) : (
+      line
+    ),
     funding: (
       <>
         {company ? (

@@ -185,6 +185,11 @@ function ProjectStep({ company, work, onWork, onChanged }: { company: Company; w
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <WorkChoice work={work} onWork={onWork} />
+      {company.purpose === "media" && (
+        <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+          Large files such as video: Boss Man hands them over as links for now.
+        </p>
+      )}
       <p style={{ margin: 0 }}>
         <GuideLink slug="work-that-isnt-code">Work that isn't code: what you can skip</GuideLink>
       </p>
@@ -551,8 +556,12 @@ export function Setup({ companies, go, onChanged }: { companies: Company[]; go: 
     save({ work: w });
     list.reload();
   };
+  // BOS-3256: a company with a purpose takes its "setup guide shows the git, repo and checks steps" toggle; one with no
+  // purpose keeps BOS-2813's answer, so nothing changes for an existing company.
+  const purposeCodeSteps = company?.purpose ? (company.purposeToggles?.setupCodeSteps ?? true) : null;
+  const showCodeSteps = purposeCodeSteps ?? work === "code";
   const CODE_ONLY = ["git", "checks"];
-  const visible = STEPS.map((x, i) => ({ x, i })).filter(({ x }) => work === "code" || !CODE_ONLY.includes(x.id));
+  const visible = STEPS.map((x, i) => ({ x, i })).filter(({ x }) => showCodeSteps || !CODE_ONLY.includes(x.id));
   // After any save in a step: re-read the checklist (so "Next" appears now) and the companies (the CEO's funding).
   const refresh = () => (list.reload(), onChanged());
   const save = (patch: Partial<Progress>) => void api("/api/setup-progress", { method: "PUT", body: patch }).catch(() => {});

@@ -1,0 +1,30 @@
+// A company's purpose and its toggles (BOS-3256). The preset table and every word about it live in the shared
+// module (packages/shared/src/purpose.ts); this file is the small server side: reading the toggles as they are now,
+// applying a change to them, and a plain line for the activity log.
+import { eq } from "drizzle-orm";
+import { DEFAULT_TOGGLES, PURPOSE_TOGGLES, presetToggles, purposeLabel, toggleWords, type Purpose, type PurposeToggles, type PurposeToggle } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { companies } from "../db/schema.js";
+
+/** The toggles as the company has them now: a company that never picked a purpose reads today's behaviour for every one. */
+export const togglesOf = (t: PurposeToggles | null | undefined): PurposeToggles => ({ ...DEFAULT_TOGGLES, ...(t ?? {}) });
+
+/** Apply the owner's changes to the toggles as they are now, so one toggle changed on its own doesn't reset the rest. */
+export function mergeToggles(current: PurposeToggles | null | undefined, patch: Partial<Record<PurposeToggle, boolean | string[]>>): PurposeToggles {
+  return { ...togglesOf(current), ...patch } as PurposeToggles;
+}
+
+/** What a purpose change the owner confirmed would change, in plain words, for the activity log. */
+export function presetChangeLine(purpose: Purpose, before: PurposeToggles | null | undefined): string {
+  const from = togglesOf(before);
+  const to = presetToggles(purpose);
+  const changed = PURPOSE_TOGGLES.filter((k) => JSON.stringify(from[k]) !== JSON.stringify(to[k]));
+  if (!changed.length) return `Owner picked the purpose ${purposeLabel(purpose)}; no toggle changed`;
+  return `Owner picked the purpose ${purposeLabel(purpose)}; toggles changed: ${changed.map((k) => `${k} ${toggleWords(from[k])} → ${toggleWords(to[k])}`).join(", ")}`;
+}
+
+/** A company's stored purpose and toggles, for a route that has to know what a change would do. */
+export async function readPurpose(db: Db, companyId: string) {
+  const [c] = await db.select({ purpose: companies.purpose, toggles: companies.purposeToggles }).from(companies).where(eq(companies.id, companyId));
+  return c ?? null;
+}
