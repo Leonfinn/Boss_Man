@@ -73,6 +73,8 @@ const WAKE_TABLE = {
   "idle agents": "scheduled",
   // BOS-2997: a Backlog ticket's re-check date passed; its assignee (or the CEO) decides. Boss Man moves nothing.
   "backlog re-check": "scheduled",
+  // BOS-3263: a regular job's next time came; Boss Man reopened the ticket and its assignee does the round.
+  "regular job due": "scheduled",
   "spare capacity": "scheduled",
   "status check": "scheduled",
   resume: "scheduled",
