@@ -1,4 +1,4 @@
-import { watchEndsAt } from "@boss-man/shared";
+import { isParkedByDate, watchEndsAt } from "@boss-man/shared";
 import { dayAndTimeWords, dayWords } from "./dates";
 
 /** The facts of a ticket the wait line reads (all already in the ticket page's data). */
@@ -12,8 +12,22 @@ export type WaitLineTicket = {
   mergedAt?: string | null;
   blockedUntil?: string | null;
   blockedUntilReason?: string | null;
+  /** A standing, repeated job: parked (not blocked) while its date is ahead. */
+  recurring?: boolean | null;
   checkHoldAt?: string | null;
 };
+
+/**
+ * BOS-3162: the words for a ticket in Blocked with a date. A repeating job whose date is still ahead is "Parked until 5 Dec"
+ * (the Board's lane name, a day only, since the job runs on its day); any other ticket is "Blocked until 5 Dec, 17:37".
+ * The reason's own full stop is not doubled ("Runs every Saturday." never becomes "Runs every Saturday..").
+ */
+export function blockedUntilWords(t: { recurring?: boolean | null; blockedUntil?: string | null; blockedUntilReason?: string | null }, now: number = Date.now()): string {
+  if (!t.blockedUntil) return "";
+  const parked = !!t.recurring && isParkedByDate(t, now);
+  const reason = t.blockedUntilReason?.trim();
+  return `${parked ? `Parked until ${dayWords(t.blockedUntil)}` : `Blocked until ${dayAndTimeWords(t.blockedUntil)}`}${reason ? `: ${reason}` : ""}${reason && /[.!?]$/.test(reason) ? "" : "."}`;
+}
 
 /** BOS-3157: the open owner card a ticket waits on, so the watching line can ask for it instead of saying nothing is needed. */
 export type OpenOwnerCard = { id: string; question: string };
@@ -30,7 +44,7 @@ export function watchingWords(t: { watchingFor?: string | null; watchUntil?: str
  * words (BOS-1907 "Watching for", BOS-2934 go-live, BOS-1906 "Being checked"), and whether the owner has anything to do.
  * Null when the ticket waits for nothing a card would name (the page already says the rest).
  */
-export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, ownerCard: OpenOwnerCard | null = null): WaitLine | null {
+export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, ownerCard: OpenOwnerCard | null = null, now: number = Date.now()): WaitLine | null {
   if (t.systemState === "watching") {
     // The go-live card note (BOS-1546) already says this in its own box.
     if (t.goLiveNote) return null;
@@ -43,7 +57,9 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, ownerCard: Ope
     return { kind: "watching", text: `Merged and live. ${words}.`, ownerAction: "Nothing is stuck. This is not blocked and nothing here asks anything of you." };
   }
   if (t.systemState === "blocked" && t.blockedUntil) {
-    return { kind: "blocked-until", text: `Blocked until ${dayAndTimeWords(t.blockedUntil)}${t.blockedUntilReason ? `: ${t.blockedUntilReason}` : ""}.`, ownerAction: "Nothing for you to do. It carries on by itself after that time." };
+    // BOS-3162: a repeating job waiting for its date is parked, not blocked (the Board's "Parked until" lane).
+    const parked = !!t.recurring && isParkedByDate(t, now);
+    return { kind: "blocked-until", text: blockedUntilWords(t, now), ownerAction: parked ? "Nothing is stuck. This repeating job runs again by itself on that day." : "Nothing for you to do. It carries on by itself after that time." };
   }
   if (t.systemState === "review" && t.checkHoldAt && !reviewsOpen) {
     return { kind: "checking", text: "Being checked: its quick check is queued or running. Reviewers are woken when it passes.", ownerAction: "Nothing for you to do yet." };

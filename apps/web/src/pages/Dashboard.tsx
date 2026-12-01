@@ -6,6 +6,7 @@ import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
 import { NoCompany } from "../components/NoCompany";
 import { raisedAgo } from "../age";
+import { dayWords } from "../dates";
 import { useHasCode, usePoll } from "../hooks";
 import { away } from "../server-watch";
 import { Avatar } from "../components/Avatar";
@@ -32,7 +33,7 @@ type DashboardData = {
   stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
   runsByDay: Day[];
   ticketsByDay: Day[];
-  recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string }>;
+  recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string; /** BOS-3162: the date a repeating job is parked until (so it is not tagged Blocked); missing otherwise and from an older server. */ parkedUntil?: string | null }>;
   /** The "Right now" lines the server reads (BOS-1507); absent on an older server, so those lines say "not known". */
   health?: HealthData;
 };
@@ -350,7 +351,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
             {d.recentTickets.length === 0 && <li className="muted">No tasks yet.</li>}
             {d.recentTickets.map((t) => (
               <li key={t.id}>
-                <span className={`tag ${STATE_TONE[t.state] ?? ""}`}>{t.state === "done" && t.outcome === "cancelled" ? "Cancelled" : t.state.charAt(0).toUpperCase() + t.state.slice(1).replace(/_/g, " ")}</span>
+                <span className={`tag ${t.parkedUntil ? "" : (STATE_TONE[t.state] ?? "")}`}>{t.parkedUntil ? `Parked until ${dayWords(t.parkedUntil)}` : t.state === "done" && t.outcome === "cancelled" ? "Cancelled" : t.state.charAt(0).toUpperCase() + t.state.slice(1).replace(/_/g, " ")}</span>
                 <a href={`#/tickets/${t.id}`}>{t.title}</a>
                 <span className="muted">{t.assignee ?? "Unassigned"}</span>
                 <time className="muted">{ago(t.lastActivityAt)}</time>
