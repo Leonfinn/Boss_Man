@@ -345,12 +345,29 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const holdEnds = new Map<string, number>();
     for (const h of await db.select({ ticketId: reviewHolds.ticketId, closedAt: reviewHolds.closedAt }).from(reviewHolds).where(and(inArray(reviewHolds.ticketId, ids), isNotNull(reviewHolds.closedAt))))
       holdEnds.set(h.ticketId, Math.max(holdEnds.get(h.ticketId) ?? 0, h.closedAt!.getTime()));
+    // BOS-3154: a review-loop escalation the CEO has taken up (the Scrum Master's escalate, or Boss Man's after two snoozes) or a
+    // review-loop card that was answered settles the loop: only send-backs after it count, so it does not fire again on the same ones.
+    const settledAt = new Map<string, number>();
+    const settle = (ticketId: string | null, at: Date | null) => {
+      if (ticketId && at) settledAt.set(ticketId, Math.max(settledAt.get(ticketId) ?? 0, at.getTime()));
+    };
+    for (const a of await db
+      .select({ ticketId: watchdogActions.ticketId, createdAt: watchdogActions.createdAt })
+      .from(watchdogActions)
+      .innerJoin(watchdogFlags, eq(watchdogFlags.id, watchdogActions.flagId))
+      .where(and(inArray(watchdogActions.ticketId, ids), eq(watchdogFlags.rule, "review_loop"), inArray(watchdogActions.kind, ["escalate", "auto_escalate"]), isNull(watchdogActions.undoneAt), notRecorded)))
+      settle(a.ticketId, a.createdAt);
+    for (const d of await db
+      .select({ context: decisions.context, answeredAt: decisions.answeredAt })
+      .from(decisions)
+      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), sql`${decisions.context}->>'type' = 'review_loop'`, isNotNull(decisions.answeredAt))))
+      settle((d.context as { ticketId?: string }).ticketId ?? null, d.answeredAt);
     const bounces = new Map<string, number>();
     for (const r of await db
       .select({ ticketId: ticketReviews.ticketId, createdAt: ticketReviews.createdAt })
       .from(ticketReviews)
       .where(and(inArray(ticketReviews.ticketId, ids), eq(ticketReviews.verdict, "changes_requested"))))
-      if (r.createdAt.getTime() > (holdEnds.get(r.ticketId) ?? 0)) bounces.set(r.ticketId, (bounces.get(r.ticketId) ?? 0) + 1);
+      if (r.createdAt.getTime() > Math.max(holdEnds.get(r.ticketId) ?? 0, settledAt.get(r.ticketId) ?? 0)) bounces.set(r.ticketId, (bounces.get(r.ticketId) ?? 0) + 1);
     const runRows = await db
       .select({ id: runs.id, ticketId: runs.ticketId, agentId: runs.agentId, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome })
       .from(runs)
