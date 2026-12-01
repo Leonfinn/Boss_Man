@@ -167,7 +167,8 @@ echo "$notes" | grep -q "What's new in this rc" || fail "notes heading should us
 # "Docs checked up to X" had reached main in commit L, but code had merged between X and L, so no commit holding the line was
 # covered and the gate refused. Re-recording on a busy main races the same way. Here: the Release Manager checks the docs at
 # X2 (which holds the What's new entries), code merges while his line waits in the merge line, his line lands (L2), then a
-# test-only commit lands (the run #8 head).
+# test-only commit lands (the run #8 head; run #8's file was the shared wrapTextWords test, given here a
+# made-up name so scripts/shell-tests-needed.test.sh doesn't take it for a repo file this test reads).
 echo '[{"tagName":"v0.1.0-beta.2"}]' >"$S/fake/releases.json"
 echo "Status: beta." >"$G/README.md"
 LABELLED=$'**In image 0.1.0-beta.4**\n\n- A new thing you will notice.'
@@ -176,12 +177,12 @@ X2="$(commit "what's new for the release, labels")"
 echo "code 4" >"$G/apps/server/src/a.ts"; commit "code merged while the docs line waited" >/dev/null
 changelog "$X2" "$LABELLED"
 L2="$(commit "docs checked up to X2")"
-mkdir -p "$G/packages/shared/test"; echo "test" >"$G/packages/shared/test/wrap-text-words.test.ts"
+mkdir -p "$G/packages/shared/test"; echo "test" >"$G/packages/shared/test/run8-test-only.test.ts"
 HEAD8="$(commit "a test-only merge: run #8's head")"
 git -C "$G" update-ref refs/remotes/origin/main "$HEAD8"
 # The press on main's head is still refused (code after X2), and now says what to press instead.
 out="$(run 0.1.0-beta.4 "$HEAD8" "$PREV")" && fail "main's head has unchecked code after X2 and must still be refused: $out"
-echo "$out" | tail -n 1 | grep -q "docs check not recorded for this commit: docs were last checked up to ${X2:0:12}, and a later commit changed packages/shared/test/wrap-text-words.test.ts, which is not a docs file" \
+echo "$out" | tail -n 1 | grep -q "docs check not recorded for this commit: docs were last checked up to ${X2:0:12}, and a later commit changed packages/shared/test/run8-test-only.test.ts, which is not a docs file" \
   || fail "run #8's refusal names the checked commit and the unchecked file: $out"
 echo "$out" | tail -n 1 | grep -q "run Release again with the commit box blank; it takes ${X2:0:12}" \
   || fail "the refusal must say to leave the commit box blank and which commit that releases: $out"
