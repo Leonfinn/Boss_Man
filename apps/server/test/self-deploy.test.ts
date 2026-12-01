@@ -3035,6 +3035,35 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       }
     });
 
+    // BOS-3180 (1 Dec 08:10, card 32242a15): a blue/green deploy B -> C went live, B kept as the trial's standby. The
+    // offer file, rewritten only every 5 minutes, still said the checkout was at B, and the card asked for a rebuild to B.
+    it("never asks to rebuild back to an older commit: not from an offer file older than the deploy, nor a checkout the server contains", async () => {
+      const c = (ctx = await setup());
+      const [co] = await c.db.select().from(companies).limit(1);
+      const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+      await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Earlier merge", number: 1400, mergeCommit: B, mergedAt: new Date(Date.now() - 60_000) });
+      await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Later merge", number: 1401, mergeCommit: C, mergedAt: new Date() });
+      process.env.BOSSMAN_COMMIT = C;
+      await c.status({ from_commit: A, to_commit: C, ended: "2026-10-20T12:03:00Z" });
+      // The offer file from before the deploy: its checkout is the commit the deploy replaced (A, which merge order can't
+      // place, so only the file's age tells it is stale).
+      await c.available({ checkedAt: "2026-10-20T12:00:00Z", deployed: A, tip: C, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(0);
+      // A fresh file whose checkout really is behind what runs: the server contains B, so nothing is left to rebuild.
+      // tip B, so no one-click card from B is raised to count as cover: only the merge order stops this one.
+      await c.available({ checkedAt: "2026-10-20T12:05:00Z", deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(0);
+      // Control, same company and files: the checkout ahead of what runs (live B, checkout C) still gets its card.
+      process.env.BOSSMAN_COMMIT = B;
+      await c.status({ from_commit: A, to_commit: B, ended: "2026-10-20T12:03:00Z" });
+      await c.available({ checkedAt: "2026-10-20T12:06:00Z", deployed: C, tip: C, commits: [], paths: [], ...LAYOUT });
+      await c.selfDeploy.sync();
+      const [card] = await finish(c);
+      expect(card!.question).toContain("is at cccccccc, but the server still runs bbbbbbbb");
+    });
+
     it("a card already open closes when a newer update card takes over the rebuild", async () => {
       const { c } = await pinnedByHand();
       const [card] = await finish(c);

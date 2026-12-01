@@ -1937,6 +1937,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       else return;
     }
     if (!ahead || !live || !checkout || s?.result === "running" || (await pending())) return;
+    // BOS-3180 (1 Dec 08:10): "differs" is not "ahead". The host rewrites available.json every 5 minutes and never on
+    // the tick that runs a deploy, so just after one its `deployed` is still the commit the deploy replaced. A checkout
+    // the server already contains (behind it, e.g. the trial's standby commit) would make rebuild-live.sh roll back.
+    if (offerPredatesDeploy(a!, s, live) || serverContains(live, checkout, order)) return;
     if ((await getSetting<{ commit: string }>(FINISH_REBUILD_SEEN))?.commit === checkout) return;
     // DR-076 A: no "rebuild" card for a commit whose failed update is being diagnosed. Not marked seen, so it comes once the hold lifts.
     if (await heldFor(db, "server_deploy", checkout)) return;
@@ -1946,6 +1950,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     await putSetting(FINISH_REBUILD_SEEN, { commit: checkout });
     await raiseOwnerTodo(db, { companyId, question: c.question, key: `${FINISH_REBUILD_CARD}:${checkout}`, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", commit: checkout, fromCommit: live });
     deps.log?.(`self-deploy: the checkout is at ${short(checkout)} but the server runs ${short(live)} and no card covers it; raised "${FINISH_REBUILD_LABEL}"`);
+  }
+
+  /** BOS-3180: the host wrote this offer file before the server deploy that put `live` in, so its `deployed` is stale. */
+  function offerPredatesDeploy(a: Available, s: DeployStatus | null, live: string): boolean {
+    if (!s || (s.target !== "server" && s.target !== "restart") || (s.result !== "deployed" && s.result !== "rolled_back")) return false;
+    return s.to_commit?.toLowerCase() === live && Date.parse(a.checkedAt) <= Date.parse(s.ended);
   }
 
   /** The finish-the-update card's text and steps, on the recorded host and folders (the same commands as a hand card's). */
