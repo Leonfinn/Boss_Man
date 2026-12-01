@@ -126,28 +126,62 @@ export type SlotUse = { merge: number; check: number; longCheck: number };
  *    last free one for a waiting quick check even when there is only one (that is the "either" slot's point);
  *  - checks-only machine: the rule still holds between full and quick pre-review checks;
  *  - merges-only machine: no quick check can wait for it, so no reserve.
+ * BOS-3191: the reserve is checked for the company, not per machine: `otherQuickRoom` is what the company's other machines
+ * still hold for quick checks (`quickRoom`), and the clause refuses only when that is none as well.
  * A merge that fixes main is exempt from the reserve, as before. Neither kind starves: a job is refused only when every slot
  * it may use is busy, or a quick check is waiting for the last free either slot (and quick checks finish in minutes).
  *
  * `dedicatedOnly` (the dispatcher's first pass): only kept slots, merges-only and checks-only machines, so a quick check goes
  * to a checks-only machine before an either slot and a merge to a kept slot before an either slot.
  */
-export function admits(limit: number, p: SlotPolicy, use: SlotUse, j: Pick<CheckJob, "kind" | "scope" | "fixesMain">, opts: { quickWaits: boolean; dedicatedOnly?: boolean }): boolean {
+export function admits(
+  limit: number,
+  p: SlotPolicy,
+  use: SlotUse,
+  j: Pick<CheckJob, "kind" | "scope" | "fixesMain">,
+  opts: { quickWaits: boolean; dedicatedOnly?: boolean; otherQuickRoom?: number },
+): boolean {
   if (use.merge + use.check >= limit) return false;
   const s = slotShape(limit, p);
   const long = isLong(j);
+  // BOS-3191: the reserve is one slot per company, not one per machine. When the company's other machines still hold a slot a
+  // quick check can use (`quickRoom`), a long job may take this machine's last one. With no other machine (or none with room)
+  // this is the per-machine rule of BOS-1435, unchanged.
+  const roomElsewhere = (opts.otherQuickRoom ?? 0) >= 1;
   if (j.kind === "merge") {
     if (use.merge < s.mergeOnly) return true;
   } else if (s.checkOnly > 0) {
     // A checks-only machine: DR-056 between full and quick pre-review checks.
-    return !(long && opts.quickWaits && limit >= 2 && use.longCheck >= limit - 1);
+    return !(long && opts.quickWaits && !roomElsewhere && limit >= 2 && use.longCheck >= limit - 1);
   }
   if (opts.dedicatedOnly || s.either === 0) return false;
   const mergeInEither = Math.max(0, use.merge - s.mergeOnly);
   if (mergeInEither + use.check >= s.either) return false;
-  if (long && opts.quickWaits && !j.fixesMain && s.either >= (s.mergeOnly > 0 ? 1 : 2) && mergeInEither + use.longCheck >= s.either - 1) return false;
+  if (long && opts.quickWaits && !j.fixesMain && !roomElsewhere && s.either >= (s.mergeOnly > 0 ? 1 : 2) && mergeInEither + use.longCheck >= s.either - 1) return false;
   return true;
 }
+
+/**
+ * BOS-3191: how many of a machine's slots a waiting quick check can still count on: slots a quick check may use that no long
+ * job holds (free, or running a quick check, which ends in minutes). It is the same count `admits` keeps at one or more per
+ * machine, so a machine that applies the reserve never lets it fall below one by itself. A machine that applies no reserve
+ * (a one-slot machine, where a long job may take the only slot) adds nothing, since its slot can vanish at any claim. A
+ * machine in a runner drain's quick-only mode (`quickOnly`) starts no long job, so its free slots count whatever its size.
+ */
+export function quickRoom(limit: number, p: SlotPolicy, use: SlotUse, quickOnly = false): number {
+  const s = slotShape(limit, p);
+  if (s.checkOnly > 0) return quickOnly || limit >= 2 ? Math.max(0, limit - use.merge - use.longCheck) : 0;
+  if (s.either === 0) return 0;
+  if (!quickOnly && s.either < (s.mergeOnly > 0 ? 1 : 2)) return 0;
+  return Math.max(0, s.either - Math.max(0, use.merge - s.mergeOnly) - use.longCheck);
+}
+
+/**
+ * BOS-3191: another machine the company's quick checks can use, as the claim for one machine sees it. `workerId` null is the
+ * company runner. The caller lists only machines that are up and serve this company alone (a check worker shared with other
+ * companies is left out: their long jobs could take the slot this company counts on).
+ */
+export type OtherMachine = { workerId: string | null; limit: number; policy: SlotPolicy; quickOnly?: boolean };
 
 /** Normalise a stored or posted policy; anything unknown reads as the default. */
 export function readPolicy(v: unknown): SlotPolicy {
@@ -472,14 +506,14 @@ export function checkQueue(db: Db) {
   }
 
   /** Give the free slots (per company: one runner each) to the next jobs, marking them running on this runner. Returns what to start. */
-  async function claimNext(runnerId: string | null, now = new Date(), companyId?: string, runnerSlots?: number, opts: { dedicatedOnly?: boolean; othersUp?: OthersUp } = {}): Promise<CheckJob[]> {
+  async function claimNext(runnerId: string | null, now = new Date(), companyId?: string, runnerSlots?: number, opts: { dedicatedOnly?: boolean; othersUp?: OthersUp; others?: OtherMachine[] } = {}): Promise<CheckJob[]> {
     return (await claimNextWhy(runnerId, now, companyId, runnerSlots, opts)).jobs;
   }
 
   /** `claimNext` with the reason a free runner slot took nothing (R46). */
-  async function claimNextWhy(runnerId: string | null, now = new Date(), companyId?: string, runnerSlots?: number, opts: { dedicatedOnly?: boolean; othersUp?: OthersUp } = {}): Promise<ClaimResult> {
+  async function claimNextWhy(runnerId: string | null, now = new Date(), companyId?: string, runnerSlots?: number, opts: { dedicatedOnly?: boolean; othersUp?: OthersUp; others?: OtherMachine[] } = {}): Promise<ClaimResult> {
     // BOS-1471: never more than the runner says it runs at once, or the extra jobs show as running while they wait for its slot lock.
-    return claimOnWhy(runnerId, Math.min(await slots(), runnerSlots ?? Infinity), now, companyId, undefined, { policy: await runnerPolicy(), dedicatedOnly: opts.dedicatedOnly, othersUp: opts.othersUp });
+    return claimOnWhy(runnerId, Math.min(await slots(), runnerSlots ?? Infinity), now, companyId, undefined, { policy: await runnerPolicy(), dedicatedOnly: opts.dedicatedOnly, othersUp: opts.othersUp, others: opts.others });
   }
 
   /** Running jobs on one machine by kind (see `admits`). */
@@ -506,7 +540,7 @@ export function checkQueue(db: Db) {
     now = new Date(),
     companyId?: string,
     skip?: (jobId: string) => boolean,
-    opts: { policy?: SlotPolicy; dedicatedOnly?: boolean; othersUp?: OthersUp } = {},
+    opts: { policy?: SlotPolicy; dedicatedOnly?: boolean; othersUp?: OthersUp; others?: OtherMachine[] } = {},
   ): Promise<CheckJob[]> {
     return (await claimOnWhy(machine, limit, now, companyId, skip, opts)).jobs;
   }
@@ -522,7 +556,7 @@ export function checkQueue(db: Db) {
     now = new Date(),
     companyId?: string,
     skip?: (jobId: string) => boolean,
-    opts: { policy?: SlotPolicy; dedicatedOnly?: boolean; quickOnly?: boolean; othersUp?: OthersUp } = {},
+    opts: { policy?: SlotPolicy; dedicatedOnly?: boolean; quickOnly?: boolean; othersUp?: OthersUp; others?: OtherMachine[] } = {},
   ): Promise<ClaimResult> {
     // A server update waiting for a quiet machine (BOS-420): running jobs finish, queued ones wait (they don't fail).
     // BOS-1748: the hold parks the company runner and every merge check, but a separate check worker still takes quick
@@ -559,13 +593,18 @@ export function checkQueue(db: Db) {
     // DR-056: long jobs (merge or full scope) count against the reserve; only a quick-scope job may use the reserved slot.
     // BOS-1435: the reserve is per machine, with that machine's own limit. BOS-1602: `admits` holds both rules, and the
     // owner's per-machine split (what it takes, slots kept for merges); with nothing set it is the rule above, unchanged.
+    // BOS-3191: one reserve per company, not per machine. Two machines each keeping a slot held a busy merge train to 3 merge
+    // checks on 5 slots. The other machines' quick room is read here, under the same claim lock every machine takes, so no
+    // concurrent claim can use it up between this read and the update below. Their use does not change while this machine claims.
     const use = await useOn(tx as unknown as Db, onMachine);
     if (use.merge + use.check >= limit) return { jobs: [], declined: null };
     const quickWaits = candidates.some((j) => !isLong(j));
+    let otherQuickRoom = 0;
+    if (quickWaits) for (const o of opts.others ?? []) otherQuickRoom += quickRoom(o.limit, o.policy, await useOn(tx as unknown as Db, machineCond(o.workerId, companyId)), o.quickOnly);
     const claimed: CheckJob[] = [];
     for (const j of candidates) {
       if (use.merge + use.check >= limit) break;
-      if (!admits(limit, policy, use, j, { quickWaits, dedicatedOnly: opts.dedicatedOnly })) continue;
+      if (!admits(limit, policy, use, j, { quickWaits, dedicatedOnly: opts.dedicatedOnly, otherQuickRoom })) continue;
       // Guarded on state so two callers can't both start the same job.
       const [row] = await tx
         .update(checkJobs)
@@ -590,7 +629,7 @@ export function checkQueue(db: Db) {
       : checksOnly
         ? declineOf(j0, "machine_policy", "this machine is set to take pre-review checks only", true)
         : isLong(j0) && quickWaits
-          ? declineOf(j0, "reserve", "the last free slot is kept for a quick check that is waiting", false)
+          ? declineOf(j0, "reserve", "the last slot free for quick checks across your machines is kept for one that is waiting", false)
           : declineOf(j0, "slot_rules", "this machine's slot rules (slots kept for merges) do not allow it yet", false);
     return { jobs: [], declined };
     });
