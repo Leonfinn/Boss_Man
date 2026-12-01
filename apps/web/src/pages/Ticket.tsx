@@ -818,7 +818,14 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const earlyDecide = beingChecked || approvedMerging;
   // BOS-3163: what a Blocked ticket waits on, named by reference as the Board's group line does.
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
-  const wait = waitLine(t, open.length > 0, (links.data?.waitsOn ?? []).map((w) => ({ ...w, ref: ticketRef(prefix, w.number) })));
+  // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.
+  const openCard = (links.data?.waitsOn ?? []).find((w) => w.kind === "decision" && w.open);
+  const wait = waitLine(
+    t,
+    open.length > 0,
+    (links.data?.waitsOn ?? []).map((w) => ({ ...w, ref: ticketRef(prefix, w.number) })),
+    openCard ? { id: openCard.id, question: openCard.title.split("\n")[0]!.trim() } : null,
+  );
   // A reviewer's hold on the merge (BOS-808): the owner can let it go on (the normal approval and merge follow) or withdraw the reviewer's pass.
   const endReviewHold = async (how: "release" | "cancel") => {
     setBusy(true);

@@ -49,14 +49,23 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const merged: WaitLineTicket = { systemState: "watching", watchingFor: "No spam message reaches the inbox for three days", watchUntil: "2026-12-01T09:00:00Z" };
 const blockedUntil: WaitLineTicket = { systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "the vendor ships the fix on 12/2, then the agent retries the import" };
 const checking: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" };
+// BOS-3157: the same watching facts, with an open owner card, in a block of its own.
+const card = { id: "card-1", question: "Shall I keep watching another week?" };
 // BOS-3163: a Blocked task that waits on another task (linked) or on an event.
 const onTask: WaitLineTicket = { systemState: "blocked" };
 const onTaskLinks: WaitLineBlocker[] = [{ kind: "ticket", id: "b1", number: 10, ref: "FERN-10", state: "watching", open: true, until: "done", link: "#/tickets/b1" }];
 const onEvent: WaitLineTicket = { systemState: "blocked", watchTrigger: "server_update" };
-const states: Record<string, [WaitLineTicket, WaitLineBlocker[]]> = { watching: [merged, []], "blocked-until": [blockedUntil, []], checking: [checking, []], "blocked-on-ticket": [onTask, onTaskLinks], "blocked-on-event": [onEvent, []] };
+const states: Record<string, [WaitLineTicket, WaitLineBlocker[], typeof card | null]> = {
+  watching: [merged, [], null],
+  "watching-card": [merged, [], card],
+  "blocked-until": [blockedUntil, [], null],
+  checking: [checking, [], null],
+  "blocked-on-ticket": [onTask, onTaskLinks, null],
+  "blocked-on-event": [onEvent, [], null],
+};
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${Object.entries(states)
-  .map(([k, [t, w]]) => `<section data-state="${k}"><header class="page-head"><div><p class="label">Fernleaf · task · FERN-18</p><h1>A ticket title</h1></div></header>${renderToStaticMarkup(<TicketWaitLine wait={waitLine(t, false, w)!} />)}</section>`)
+  .map(([k, [t, w, c]]) => `<section data-state="${k}"><header class="page-head"><div><p class="label">Fernleaf · task · FERN-18</p><h1>A ticket title</h1></div></header>${renderToStaticMarkup(<TicketWaitLine wait={waitLine(t, false, w, c)!} />)}</section>`)
   .join("")}</main></body></html>`;
 
 const read = () =>
@@ -96,14 +105,20 @@ describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-30
         expect(first.state).toBe("watching");
         expect(first.bottom).toBeLessThanOrEqual(d.viewport.height);
         for (const g of got) {
-          expect(g.text).toMatch(/Nothing|Reviewers are woken/);
+          expect(g.text).toMatch(/Nothing|asks anything of you|Reviewers are woken/);
           expect(g.overflow).toBeLessThanOrEqual(1);
           expect(g.pageOverflow).toBeLessThanOrEqual(1);
           expect(g.inside).toBe(true);
-          expect(g.linkInside).toBe(g.state === "blocked-on-ticket" ? true : null);
+          // A linked line (the blocking task, or the open card) keeps its link inside the line.
+          expect(g.linkInside).toBe(g.state === "blocked-on-ticket" || g.state === "watching-card" ? true : null);
         }
         expect(got.find((g) => g.state === "blocked-on-ticket")?.text).toMatch(/^Blocked: waits on FERN-10 \(merged, watching\)\./);
         expect(got.find((g) => g.state === "blocked-on-event")?.text).toMatch(/^Blocked: waits for the next server update\./);
+        // BOS-3157: with a card open on the ticket, the line names the question and links to it, and never says nothing is needed.
+        const withCard = got.find((g) => g.state === "watching-card")!;
+        expect(withCard.text).toContain("One question needs your answer: Shall I keep watching another week?.");
+        expect(withCard.text).not.toContain("asks anything of you");
+        expect(got.find((g) => g.state === "watching")!.text).toContain("asks anything of you");
         if (scratch) await page.screenshot({ path: `${scratch}/ticket-wait-line-${d.name}.png` });
       } finally {
         await page.close();

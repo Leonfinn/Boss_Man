@@ -162,6 +162,20 @@ describe("decision queue", () => {
     expect(screen.getByText("Runner update afterwards: not needed.")).toBeTruthy();
   });
 
+  // BOS-3116: the quiet line beside "merge checks running" also names the merges waiting on GitHub CI.
+  it("the update's quiet line names the merges waiting on GitHub CI beside the running checks (BOS-3116)", () => {
+    const d = decision({
+      kind: "question",
+      question: "Apply the update now?",
+      options: ["Done, it's applied", "Not yet"],
+      recommendedOption: "Done, it's applied",
+      blocks: [],
+      context: { type: "owner_todo", target: "server", quiet: { ready: true, runs: 1, checks: 0, ciWaiting: 5, freeMb: 6144, needMb: 4096, why: [], at: new Date().toISOString() } as never },
+    });
+    render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByText(/1 runs going, 0 merge checks running, 5 waiting for GitHub CI/)).toBeTruthy();
+  });
+
   // BOS-1826: the card showed "+17 more" for the rest of the first 20 and "and 4 more" for those past 20: two counts for one list.
   it("a deploy card has one 'and N more' line counting every ticket not on screen (BOS-1826)", () => {
     const changes = Array.from({ length: 20 }, (_, i) => ({ ticketId: `t${i + 1}`, ref: `APP-${i + 1}`, title: `Change ${i + 1}` }));
