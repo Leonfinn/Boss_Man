@@ -228,6 +228,46 @@ describe("question cards: replaced only when asked, or repeated (BOS-1193)", () 
     expect(isError(bad)).toBe(true);
     expect((await cardOf(c, ceoOwn.id)).status).toBe("open");
   });
+
+  // BOS-3183: one corrected card closes every earlier version. The old schema took a single id and refused a list.
+  it("raise_decision replaces takes a list: each old card closes as superseded, and one wrong id closes none", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Reworded twice");
+    const a = await ask(c, "Shall I wait for the build?", t.id);
+    const b = await ask(c, "Is it fine to hold for the build?", t.id, { options: ["Hold", "Go"], recommended: "Hold" });
+    const other = await c.ticket("Another ticket");
+    const unrelated = await ask(c, "Which colour for the footer?", other.id);
+    const mcp = await c.mcp(c.worker.id);
+    const args = { question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", triedFirst: "Checked the live state", blocksTicketId: t.id };
+    // A list with a card nobody can find changes nothing.
+    const bad = await mcp.callTool({ name: "raise_decision", arguments: { ...args, replaces: [a.id, b.id, randomUUID()] } });
+    expect(isError(bad)).toBe(true);
+    expect(textOf(bad)).toMatch(/replaces: no open card with ID/);
+    expect((await cardOf(c, a.id)).status).toBe("open");
+    expect((await cardOf(c, b.id)).status).toBe("open");
+    const r = await mcp.callTool({ name: "raise_decision", arguments: { ...args, replaces: [a.id, b.id.slice(0, 8), a.id] } });
+    expect(isError(r), textOf(r)).toBe(false);
+    const newId = /Decision ([0-9a-f-]{36})/.exec(textOf(r))![1]!;
+    for (const id of [a.id, b.id]) expect((await cardOf(c, id)).context).toMatchObject({ withdrawn: { by: "system", note: `superseded by ${newId}` } });
+    expect((await cardOf(c, newId)).status).toBe("open");
+    expect((await cardOf(c, unrelated.id)).status).toBe("open");
+  });
+
+  it("raise_decision replaces: a list may not reach another agent's card, name a plan card, or run past 10", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Reworded twice");
+    const mine = await ask(c, "Shall I wait for the build?", t.id);
+    const ceoOwn = await c.decisions.raise({ companyId: c.company.id, agentId: c.ceo.id, question: "The CEO's own question", options: ["A", "B"], recommended: "A", triedFirst: "Looked" });
+    const mcp = await c.mcp(c.worker.id);
+    const args = { question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", triedFirst: "Checked the live state", blocksTicketId: t.id };
+    const foreign = await mcp.callTool({ name: "raise_decision", arguments: { ...args, replaces: [mine.id, ceoOwn.id] } });
+    expect(isError(foreign)).toBe(true);
+    expect(textOf(foreign)).toMatch(/you can only replace a card you raised/);
+    const many = await mcp.callTool({ name: "raise_decision", arguments: { ...args, replaces: Array.from({ length: 11 }, () => mine.id) } });
+    expect(isError(many)).toBe(true);
+    expect((await cardOf(c, mine.id)).status).toBe("open");
+    expect((await cardOf(c, ceoOwn.id)).status).toBe("open");
+  });
 });
 
 // BOS-3050 (F1): a ticket a card Boss Man closed by itself frees gets the "unblocked" wake its "Starts when …" note promises.

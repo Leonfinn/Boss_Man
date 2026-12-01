@@ -175,4 +175,9 @@ describe("secondOpenCardRefusal", () => {
     expect(said).toContain('- b: "Should we ship it?" (30 minutes old, with the CEO until 09:45 UTC)');
     expect(secondOpenCardRefusal([card("a")], { replaces: "zzz" }, at)).toMatch(/not one of them/);
   });
+
+  it("BOS-3183: a replaces list passes when it names an open card, and is refused when it names none", () => {
+    expect(secondOpenCardRefusal([card("a"), card("b")], { replaces: ["zzz", "b"] }, at)).toBeNull();
+    expect(secondOpenCardRefusal([card("a"), card("b")], { replaces: ["y", "zzz"] }, at)).toMatch(/not one of them/);
+  });
 });
