@@ -1,7 +1,7 @@
 // BOS-2709: the owner terms list, the glossary that must carry it, and the "New words:" line.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { glossaryLine, newWordsLine, newWordsProblem, ownerTerm, OWNER_TERMS, OWNER_TERM_MIN_CHARS, ownerTermsIn, touchesOwnerScreen } from "../src/owner-terms.js";
+import { authorNewWordsRefusal, glossaryLine, newWordsLine, newWordsProblem, ownerTerm, OWNER_TERMS, OWNER_TERM_MIN_CHARS, ownerTermsIn, touchesOwnerScreen } from "../src/owner-terms.js";
 
 describe("the list", () => {
   it("gives every term a plain meaning, a unique id and a pattern that finds its own word", () => {
@@ -43,5 +43,19 @@ describe("New words line", () => {
     expect(touchesOwnerScreen(["apps/web/src/pages/Roadmap.tsx"])).toBe(true);
     expect(touchesOwnerScreen(["apps/web/src/components/Term.tsx"])).toBe(true);
     expect(touchesOwnerScreen(["apps/web/src/api.ts", "apps/web/test/a.test.tsx", "apps/server/src/a.ts"])).toBe(false);
+  });
+});
+
+describe("BOS-3144: the author's move to review", () => {
+  const screen = ["apps/web/src/pages/Ticket.tsx"];
+  it("needs no line when no owner screen changed", () => {
+    expect(authorNewWordsRefusal(["apps/server/src/a.ts"], "done")).toBeNull();
+  });
+  it("asks for the line when an owner screen changed", () => {
+    expect(authorNewWordsRefusal(screen, "done")).toMatch(/move to review needs a "New words:" line/);
+  });
+  it("takes none, and refuses an unlisted word by name", () => {
+    expect(authorNewWordsRefusal(screen, "done\nNew words: none")).toBeNull();
+    expect(authorNewWordsRefusal(screen, "done\nNew words: velocity")).toMatch(/"velocity".*not in the owner terms list/);
   });
 });

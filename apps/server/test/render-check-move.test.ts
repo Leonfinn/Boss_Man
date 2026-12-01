@@ -78,7 +78,7 @@ async function agent() {
   return c;
 }
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
-const toReview = async (id: string, extra: Record<string, unknown> = {}) => textOf(await (await agent()).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "review", summary: "Built it.", surfaces: "Board lane header", ...extra } }));
+const toReview = async (id: string, extra: Record<string, unknown> = {}) => textOf(await (await agent()).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "review", summary: "Built it. New words: none", surfaces: "Board lane header", ...extra } }));
 const stateOf = async (id: string) => (await ctx.db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
 
 describe("BOS-2511: a screen change at the move to review", () => {
@@ -140,11 +140,11 @@ describe("BOS-2511: a screen change at the move to review", () => {
   it("BOS-3094: refuses noVisualChange while a criterion asking for before and after screenshots isn't marked pass", async () => {
     const t = await ctx.ticket();
     await ctx.db.update(tickets).set({ acceptanceCriteria: ["Before and after screenshots of the board are attached"] }).where(eq(tickets.id, t.id));
-    const out = await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 fail: no shots yet." });
+    const out = await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 fail: no shots yet. New words: none" });
     expect(out).toContain("acceptance criteria ask for before and after screenshots");
     expect(out).toContain("screenshot.mjs --api (and --before");
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
-    await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 pass: shots attached." });
+    await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 pass: shots attached. New words: none" });
     expect((await stateOf(t.id)).systemState).toBe("review");
   });
 
