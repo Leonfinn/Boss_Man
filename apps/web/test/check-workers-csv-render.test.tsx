@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi } from "./real-page";
 
 // BOS-2519: Settings → Check workers has two "Download CSV" buttons (the machines' 7 days, the check line's 7 days).
@@ -49,6 +49,21 @@ const PROFILES = [
 ];
 
 describe.skipIf(!can)("Settings → Check workers: Download CSV (BOS-2519, real page)", () => {
+  // BOS-3293: the first page load makes Vite compile the whole app on request, which on a slow, busy machine (GitHub's
+  // runners; scripts/squeeze-test.sh) took most of the first test's 60 s and left no room for the rest, so whichever
+  // profile ran first could time out. Pay that cost once here, with its own limit, so each profile's 60 s covers only
+  // its own work.
+  beforeAll(async () => {
+    const page = await browser!.newPage({ viewport: { width: 1550, height: 1000 } });
+    try {
+      await stubApi(page, api);
+      await page.goto(`${server!.resolvedUrls.local[0]}#settings/c1/limits`, { waitUntil: "networkidle", timeout: 100_000 });
+      await page.waitForSelector("[data-testid=check-workers]", { timeout: 100_000 });
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
   for (const p of PROFILES) {
     it(`${p.name}: both buttons save their file and fit the screen`, async () => {
       const page = await browser!.newPage({ viewport: { width: p.width, height: p.height }, deviceScaleFactor: p.ratio, hasTouch: p.touch, isMobile: p.touch });
