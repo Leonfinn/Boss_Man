@@ -921,7 +921,9 @@ report_docker_facts() { # dir
   # every id (a running container can be unhealthy); the rest only for the stopped ones.
   # shellcheck disable=SC2016 # the braces are a Go template for docker, not shell expansion
   local allids
-  allids="$(awk -F'\t' '$1 ~ /^[0-9a-f]{6,64}$/ { print $1 }' <<<"$listing" | sort -u)"
+  # BOS-3230: no {6,64} in the awk regex. mawk 1.3.4 (Debian bookworm's default awk) has no interval braces, so it
+  # matched nothing and root recorded no per-container read; the length test means the same under every awk.
+  allids="$(awk -F'\t' '$1 ~ /^[0-9a-f]+$/ && length($1) >= 6 && length($1) <= 64 { print $1 }' <<<"$listing" | sort -u)"
   for cid in $allids; do
     dkr inspect -f '{{.State.StartedAt}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.StartPeriod}}{{end}}' "$cid"
     dkr inspect -f '{{.State.Health.FailingStreak}}{{range .State.Health.Log}}{{"\n"}}{{.ExitCode}} {{json .Output}}{{end}}' "$cid"
