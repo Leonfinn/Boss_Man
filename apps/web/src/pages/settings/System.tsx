@@ -167,7 +167,7 @@ export function DockerLine({ docker }: { docker: ServerHealthView["docker"] }) {
       <details style={{ display: "inline-block", fontSize: 14, verticalAlign: "top" }}>
         <summary>{rows.map((r) => `${NAME[r.key]} ${healthGb(r.sizeBytes)}`).join(" · ")}</summary>
         <p className="muted" style={{ margin: "4px 0" }}>
-          What Docker keeps on the disk. <strong>Rebuild leftovers</strong> are pieces Docker keeps to speed up building a server update; they are safe to clear.
+          What Docker keeps on the disk. <strong>Rebuild leftovers</strong>: pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.
         </p>
         <div style={{ overflowX: "auto", marginTop: 4 }}>
           <table style={{ borderCollapse: "collapse" }}>

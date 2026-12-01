@@ -267,10 +267,10 @@ describe("server health", () => {
     const disk = h.warnings.join(" ");
     expect(disk).toMatch(/filling up/);
     // Build cache grew 40 GB (30 -> 70); images only 2 GB. The warning names the build cache with its reclaimable bytes.
-    expect(disk).toMatch(/Docker build cache \+40\.0 GB this week, 68\.0 GB of it reclaimable/);
+    expect(disk).toMatch(/Rebuild leftovers \+40\.0 GB this week, 68\.0 GB of it reclaimable/);
     expect(disk).not.toMatch(/Docker images \+/);
     expect(await svc.checkWarnings()).toBe(1);
-    expect((await db.select().from(decisions).where(eq(decisions.companyId, companyId)))[0]!.question).toMatch(/Docker build cache \+40\.0 GB this week/);
+    expect((await db.select().from(decisions).where(eq(decisions.companyId, companyId)))[0]!.question).toMatch(/Rebuild leftovers \+40\.0 GB this week/);
   });
 
   it("names no Docker grower when none grew, and keeps the plain disk wording", async () => {
@@ -310,7 +310,7 @@ describe("server health", () => {
     const disk = h.warnings.join(" ");
     expect(disk).toMatch(/filling up/);
     expect(disk).toMatch(/most of the growth in ticket workspaces \+12\.0 GB this week/);
-    expect(disk).not.toMatch(/Docker build cache \+/);
+    expect(disk).not.toMatch(/Rebuild leftovers \+/);
     expect(await svc.checkWarnings()).toBe(1);
     expect((await db.select().from(decisions).where(eq(decisions.companyId, companyId)))[0]!.question).toMatch(/ticket workspaces \+12\.0 GB this week/);
   });
@@ -328,7 +328,7 @@ describe("server health", () => {
       workspacesBytes: 9 * GB, // grew 1 GB
     });
     const disk = (await svc.read()).warnings.join(" ");
-    expect(disk).toMatch(/Docker build cache \+40\.0 GB this week, 68\.0 GB of it reclaimable/);
+    expect(disk).toMatch(/Rebuild leftovers \+40\.0 GB this week, 68\.0 GB of it reclaimable/);
     expect(disk).not.toMatch(/ticket workspaces \+/);
   });
 
