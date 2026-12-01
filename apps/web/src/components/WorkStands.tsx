@@ -11,12 +11,37 @@ export type WorkStandsCounts = { inProgress: number; nextUp: number; beingChecke
 /** The id of each lane's heading on the Board (`lane-<column id>`, or its own name for the review and blocked sub-lanes). */
 export type WorkStandsTargets = { inProgress?: string; nextUp?: string; beingChecked?: string; waitingGoLive?: string; watching?: string; blocked?: string; parkedUntil?: string };
 
-/** Moves the view to a lane and puts keyboard focus on its heading. Plain `#lane-x` links would collide with the hash router. */
+/**
+ * Moves the view to a lane and puts keyboard focus on its heading. Plain `#lane-x` links would collide with the hash router.
+ * BOS-3164: the tap centres the lane's column sideways and puts its heading at the top of the screen with the first card
+ * showing; before, "block: nearest" left a lane below the fold scrolled only to the screen's last line, so it looked as
+ * though nothing had happened.
+ */
 export function goToLane(id: string) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
-  el.focus({ preventScroll: true });
+  // Some lanes are given by a heading inside them (the "Merged" lane's is "lane-live-check"), so find the heading's lane
+  // too. The heading is what focuses; its scroll-margin-top (12px) is where the page step below lands it.
+  const head = document.getElementById(id);
+  const lane = head?.closest<HTMLElement>("section.lane") ?? null;
+  if (!head) return;
+  // Bring the lane's column into view sideways (the Board scrolls horizontally on every width): the nearest ancestor
+  // whose content is wider than its box and that scrolls, which is the board's sideways scroller (the lane's own parent
+  // is the board grid, which overflows but does not scroll).
+  const scrolls = (el: HTMLElement) => /auto|scroll/.test(getComputedStyle(el).overflowX);
+  let scroller: HTMLElement | null = lane?.parentElement ?? null;
+  while (scroller && !(scrolls(scroller) && scroller.scrollWidth > scroller.clientWidth + 1)) scroller = scroller.parentElement;
+  const box = lane?.getBoundingClientRect();
+  if (scroller && box) scroller.scrollLeft = scroller.scrollLeft + box.left - (scroller.clientWidth - box.width) / 2;
+  // Put the heading at the top, so its first card shows (BOS-3164). Before, "nearest" left a lane below the fold scrolled
+  // only to the screen's last line, and the tap looked like nothing happened. The board re-renders after a sideways move
+  // (its "more columns to the right" note disappears), which lifts the lanes; so re-read the heading's document place on
+  // the next frame, once that has settled, and scroll the page to it (less its 12px scroll margin). An already-at-top
+  // heading (a second tap) is left where it is.
+  const toTop = () => {
+    const top = head.getBoundingClientRect().top;
+    if (top < 0 || top > 48) window.scrollBy({ top: top - 12, behavior: "smooth" });
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => requestAnimationFrame(toTop)); else toTop();
+  head.focus({ preventScroll: true });
 }
 
 type Item = { key: keyof WorkStandsCounts; icon: string; words: string; /** Its meaning, from the owner terms list. */ title?: string };
