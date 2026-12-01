@@ -1380,7 +1380,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       <div>
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>{d.context.quiet.ready ? "Ready: the machine is quiet" : "Making room on the machine"}</p>
                         <p style={{ fontSize: 14 }}>
-                          {d.context.quiet.ready ? "You can apply the update now." : `Not yet: ${d.context.quiet.why.join("; ")}.`} {d.context.quiet.runs} runs going, {d.context.quiet.checks} merge checks running
+                          {d.context.quiet.ready ? "You can apply the update now." : `Not yet: ${d.context.quiet.why.join("; ")}.`} {d.context.quiet.runs} runs going, {d.context.quiet.checks} merge checks running{d.context.quiet.ciWaiting ? `, ${d.context.quiet.ciWaiting} waiting for GitHub CI` : ""}
                           {d.context.quiet.freeMb != null && d.context.quiet.needMb != null ? `, ${(d.context.quiet.freeMb / 1024).toFixed(1)} GB of memory free (the update needs ${(d.context.quiet.needMb / 1024).toFixed(1)} GB)` : ""}.
                         </p>
                         <p className="muted" style={{ fontSize: 12 }}>Checked {when(d.context.quiet.at)}</p>
