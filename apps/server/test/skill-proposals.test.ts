@@ -206,11 +206,14 @@ describe("review", () => {
     expect(commands[0]!.prompt).toContain("Give it a recommend verdict");
   });
 
-  it("refuses a script draft when there is no Security Reviewer, and stores nothing", async () => {
+  // BOS-3260: no Security Reviewer no longer refuses. The CEO's own draft is not reviewed by anyone and goes to the
+  // owner with the checklist; no review ticket is opened. (The CEO-review path is in skill-no-reviewer.test.ts.)
+  it("sends a CEO script draft straight to the owner when there is no Security Reviewer, with no review ticket", async () => {
     const c = (ctx = await setup());
     await nameSecurityReviewer(c.db, c.reviewer.id, false);
-    await expect(withScript(c)).rejects.toThrow(/no Security Reviewer/);
-    expect(await c.svc.list(c.company.id)).toHaveLength(0);
+    const p = await withScript(c);
+    expect(p).toMatchObject({ reviewBy: "owner", status: "awaiting_owner", reviewTicketId: null, verdict: null });
+    expect(await c.svc.list(c.company.id)).toHaveLength(1);
   });
 
   // BOS-198: the Security Reviewer is whoever Settings > Reviews names for security, a list included.

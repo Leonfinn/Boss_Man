@@ -317,7 +317,8 @@ describe("proposing a change", () => {
     for (const r of rows.slice(3)) await c.db.insert(ticketReviews).values({ ticketId: r.id, reviewer: "Ed", verdict: "approved", comments: [] });
     await c.retro.start(c.company.id);
     const evidence = [await ref(c, rows[0]!.id), await ref(c, rows[1]!.id)];
-    const pm = await c.mcp(c.pm!.id);
+    // With no Product Manager the CEO runs the retro.
+    const pm = await c.mcp(opts.pm === false ? c.ceo.id : c.pm!.id);
     return { c, pm, rows, evidence, p: (over: Record<string, unknown> = {}) => propose(pm, { evidence, ...over }) };
   }
 
