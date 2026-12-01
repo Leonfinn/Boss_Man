@@ -1535,7 +1535,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                         {shown.filter((t) => t.wipExempt).length} left out of "in progress" above
                       </span>
                     )}
-                    {blockGroups && <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(shown.length, blockGroups)}</span>}
+                    {blockGroups && blockedHeading(blockGroups) && <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(blockGroups)}</span>}
                     {oldestAge(shown) && <span className="lane-hint mono lane-oldest" title="The longest any card here has sat in its state">{oldestAge(shown)}</span>}
                     {col.name !== DEFAULT_LABEL[col.systemState] && (
                       <span className="lane-hint">
