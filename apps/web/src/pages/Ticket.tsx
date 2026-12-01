@@ -378,7 +378,7 @@ const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_pro
  */
 function refusedStatuses(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "checksParentMerged" | "acceptanceCriteria" | "stateNote">): Set<string> {
   const mergedOrCheckMerged = !!t.mergeCommit || !!t.checksParentMerged;
-  const watchingOk = t.mergeCommit ? unreportedAfterMerge(t.acceptanceCriteria, t.stateNote).length > 0 : !!t.checksParentMerged;
+  const watchingOk = t.mergeCommit ? unreportedAfterMerge(t.acceptanceCriteria ?? [], t.stateNote).length > 0 : !!t.checksParentMerged;
   const out = new Set<string>();
   if (mergedOrCheckMerged) out.add("blocked");
   if (!watchingOk) out.add("watching");
