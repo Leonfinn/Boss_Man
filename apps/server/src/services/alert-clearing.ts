@@ -21,6 +21,7 @@ import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
 import { expectationMetReason, updateWaitGoneReason } from "./stuck-ledger.js";
+import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
 export type ClearWhen =
@@ -249,6 +250,8 @@ export type AlertClearingDeps = {
   landingTurnHeld?: (companyId: string, ticketId: string) => Promise<boolean>;
   /** The commit this server was built from (BOSSMAN_COMMIT); without it a "server has commit" condition never clears. */
   liveCommit?: () => string | null;
+  /** DR-085: the live update waits with the landing facts (app.ts currentUpdateWaits); absent: activeWaits(db) alone. */
+  updateWaits?: () => Promise<ActiveWait[]>;
   now?: () => Date;
 };
 
@@ -388,9 +391,9 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return h.status === "open" ? null : `the hold was ${h.status}${h.closedBy ? ` by ${h.closedBy}` : ""}`;
       }
       case "expectationMet":
-        return expectationMetReason(db, c.expectationId, now());
+        return expectationMetReason(db, c.expectationId, now(), deps.updateWaits);
       case "updateWaitGone":
-        return updateWaitGoneReason(db, c.waitKind, c.since);
+        return updateWaitGoneReason(db, c.waitKind, c.since, deps.updateWaits);
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
         return (await deps.landingTurnHeld(c.companyId, c.ticketId)) ? null : "that ticket no longer holds the landing turn";

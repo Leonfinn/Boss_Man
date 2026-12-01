@@ -77,6 +77,7 @@ import type { serverStatusService } from "./services/server-status.js";
 import { ADDONS, type AddonFacts } from "./services/addons.js";
 import { CAP, criteriaWarning, criterionArg, criterionAt, criterionLines, cut, fail, findProject, FIXES_LIVE_HELP, managerIn, REF, refsOf, stagingTexts, stagingWarning, STATES, text, thinTicketWarning, TREE_REASON, TREE_ROOT_LINE, treeRefusal, urgentHeldMessage, withNote, type Scope } from "./mcp-common.js";
 import { registerClearCheck, registerScheduleCheck, registerTicketAdmin, registerTicketMoves } from "./mcp-tickets.js";
+import { recordFaultPlan } from "./services/stuck-ledger.js";
 import { registerAgentAdminTools } from "./mcp-agent-admin.js";
 import { buildPaServer } from "./mcp-pa.js";
 import { registerRetro, registerWatchdog } from "./mcp-watchdog.js";
@@ -342,6 +343,21 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   );
 
   registerScheduleCheck(server, db, { work, review }, scope, hooks);
+
+  // DR-085 (BOS-3245): the fixer's answer to a stuck-work fault card. The decisions tool is the CEO's, and the fixer is usually a worker.
+  server.registerTool(
+    "fault",
+    {
+      description:
+        "Answer a stuck-work fault Boss Man raised to you (its wake names the fault id). Usually you just do the work: a run on the ticket, or the cause going away, closes the fault by itself. When it can't be done now, action plan says what you will do and by when (at most 24 hours ahead); that time becomes the fault's deadline, and if it is still stuck then, it goes to the CEO. Only the agent the fault is with now can answer.",
+      inputSchema: { action: z.enum(["plan"]), id: z.string().uuid(), plan: z.string().min(1).max(500), by: z.string().datetime({ offset: true }) },
+    },
+    async ({ id, plan, by }) => {
+      if (!scope.agentId) return fail("Only an agent can answer a fault.");
+      const refused = await recordFaultPlan(db, { companyId: scope.companyId, agentId: scope.agentId, decisionId: id, plan, by: new Date(by), now: new Date() });
+      return refused ? fail(refused) : text(`Recorded. The fault's deadline is now ${by}; if it is still stuck then, it goes to the CEO.`);
+    },
+  );
 
   server.registerTool(
     "request_check",

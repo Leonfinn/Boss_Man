@@ -67,6 +67,8 @@ export type Ladder = {
   fixerAgentId?: string | null;
   /** DR-085: the wake that delivered the card to its current rung, which the ledger checks for a receipt. */
   delivery?: { wakeId: string; rung: Rung; at: string; /** Set when the receipt failed on a rung it can't climb from. */ failed?: string } | null;
+  /** DR-085: the time the holder said its plan is done by (the `fault` tool); it is the rung's new deadline. */
+  planBy?: string;
   hops: Array<{ to: Rung; at: string; why: string }>;
 };
 
