@@ -27,6 +27,22 @@ const PROVIDER_NAMES: Record<string, string> = { anthropic: "Claude", openai: "C
 
 const n = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
+/** The flagged runs behind the "cost does not match tokens" count, under a fold (BOS-3208): so the owner can see which they are. */
+export function FlaggedRunsList({ runs }: { runs: FlaggedRun[] }) {
+  return (
+    <details style={{ margin: "4px 0 8px" }} data-flagged-runs open>
+      <summary className="muted" style={{ fontSize: 13, cursor: "pointer" }}>Which runs they are ({runs.length})</summary>
+      <ul className="muted" style={{ fontSize: 13, margin: "6px 0", paddingLeft: 18 }}>
+        {runs.map((r) => (
+          <li key={r.id}>
+            {r.agent ?? "No agent"} · {r.ticket ?? "no ticket"} · {r.model ?? "unknown model"} · ${(r.recordedMicros / 1e6).toFixed(2)} recorded{r.endedAt ? ` · ${r.endedAt.slice(0, 10)}` : ""}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 type TopTicket = { id: string; title: string; micros: number; planMicros: number };
 
 /** The "Costliest tasks" list as CSV (BOS-2543), one row per task in the page's order, dollars like the page. */
@@ -126,18 +142,7 @@ export function ProjectBudget({ project }: { project: Project }) {
           Check these figures: {s.costCheck.outOfBand} run{s.costCheck.outOfBand === 1 ? "" : "s"} on this project's tasks recorded a cost that does not match {s.costCheck.outOfBand === 1 ? "its" : "their"} tokens at list price, so the dollar figures here may be wrong. The CEO has been told; you do not need to do anything.
         </p>
       )}
-      {s.costCheck && s.costCheck.outOfBand > 0 && s.flaggedRuns && s.flaggedRuns.length > 0 && (
-        <details style={{ margin: "4px 0 8px" }}>
-          <summary className="muted" style={{ fontSize: 13, cursor: "pointer" }}>Which runs they are ({s.flaggedRuns.length})</summary>
-          <ul className="muted" style={{ fontSize: 13, margin: "6px 0", paddingLeft: 18 }}>
-            {s.flaggedRuns.map((r) => (
-              <li key={r.id}>
-                {r.agent ?? "No agent"} · {r.ticket ?? "no ticket"} · {r.model ?? "unknown model"} · ${(r.recordedMicros / 1e6).toFixed(2)} recorded{r.endedAt ? ` · ${r.endedAt.slice(0, 10)}` : ""}
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
+      {s.costCheck && s.costCheck.outOfBand > 0 && s.flaggedRuns && s.flaggedRuns.length > 0 && <FlaggedRunsList runs={s.flaggedRuns} />}
       {s.costCheck && s.costCheck.skipped.length > 0 && (
         <p className="muted" style={{ fontSize: 13, margin: "4px 0" }}>
           Not cross-checked against list prices: {s.costCheck.skipped.map((k) => `${k.runs} run${k.runs === 1 ? "" : "s"} on ${k.model} (${k.reason})`).join("; ")}.
