@@ -1238,6 +1238,7 @@ if [[ $1 == stats ]]; then # stats --no-stream --format {{.MemUsage}} <id>
   echo "$FAKE_STATS"; exit 0
 fi
 if [[ $1 == inspect && $3 == *compose.project* ]]; then echo bmtest; exit 0; fi # the project label (BOS-487)
+if [[ $1 == inspect && $3 == *Config.Env* ]]; then if [[ -f $W/env.$4 ]]; then cat "$W/env.$4"; fi; exit 0; fi # BOS-3038: the image's environment, one NAME=value per line, from $W/env.<container id>
 if [[ $1 == inspect && $3 == "{{.State.StartedAt}}" ]]; then # the start time of the database (BOS-487)
   echo "docker inspect $*" >>"$DL"; cat "$W/started.db" || true; exit 0
 fi
@@ -1874,6 +1875,52 @@ has "$D/outbox/status.json" "This version changed daily-backup.sh, deploy.sh, up
 hasnt "$D/outbox/status.json" "host-deployer.sh, which"
 has "$D/outbox/status.json" "no automatic way back. If one of them is the cause, go back by hand: cd $T/src && git reset --hard $before_fail"
 unset BOSSMAN_RUN_WRAPPER
+# BOS-3038: the card's range starts at the commit the live server runs (BOSSMAN_COMMIT in its container), not at the checkout.
+# A by-hand card pins the checkout ahead of what runs; the files in between (here a hand-only file and a db change, as on 28 Nov
+# docker-compose.yml and this script) must still show. rn0 runs, rn1 is the checkout, rnT the tip.
+export COMPOSE_FILE="docker-compose.yml:deploy/truenas.yml:deploy/truenas-bluegreen.yml" # blue/green on, blue live (reset_world)
+rn0="$(pushc .npmrc "x$RANDOM")"
+pushc svc-db "x$RANDOM" >/dev/null
+rnH="$(pushc deploy/caddy/Caddyfile "x$RANDOM")"
+rn1="$(pushc .npmrc "x$RANDOM")"
+rnT="$(pushc .npmrc "x$RANDOM")"
+runs() { printf '%s\n' "PATH=/usr/bin" "BOSSMAN_COMMIT=$1" "OTHER=1" >"$W/env.${2:-cid}"; } # commit [container id]: the image's environment
+fell_back() { # the card counts from the checkout: nothing in the range needs hands, nothing from before it shows
+  [[ $(avail deployed) == "$rn1" ]] || fail "BOS-3038 $1: deployed: $(cat "$D/outbox/available.json")"
+  [[ $(avail infraPaths) == "" ]] || fail "BOS-3038 $1: counted from the running commit: $(cat "$D/outbox/available.json")"
+  hasnt "$D/outbox/available.json" "$rnH"; has "$D/outbox/available.json" "$rnT"
+  has "$D/outbox/available.json" '"changedServices": []'
+}
+rm -f "$D/state/avail.running.note" "$W/env.cid"; at "$rn1"; svc_check # the container's environment cannot be read: today's behaviour, and the file is still valid
+has "$D/outbox/available.json" '"running": ""'; fell_back "unreadable"
+has "$D/deployer.log" "Counting the next update from the checkout: the running server's commit could not be read."
+runs dev; at "$rn1"; svc_check; has "$D/outbox/available.json" '"running": ""'; fell_back "a dev build"
+runs "${rn0:0:12}"; at "$rn1"; svc_check; has "$D/outbox/available.json" '"running": ""'; fell_back "a short commit"
+runs "$(printf '%040d' 0)"; at "$rn1"; svc_check; has "$D/outbox/available.json" "\"running\": \"$(printf '%040d' 0)\""; fell_back "a commit the checkout does not have"
+side="$(git -C "$T/src" commit-tree -p "$rn0" -m side "$rn0^{tree}")" # a commit the checkout has that main does not
+runs "$side"; at "$rn1"; svc_check; has "$D/outbox/available.json" "\"running\": \"$side\""; fell_back "a commit that is not on main"
+has "$D/deployer.log" "Counting the next update from the checkout: the running server's commit ${side:0:12} is not an ancestor of main in this checkout."
+at "$rn1"; svc_check # a second refresh with the same reason adds no line
+[[ $(grep -c "commit ${side:0:12} is not an ancestor" "$D/deployer.log") == 1 ]] || fail "BOS-3038: the fallback line must be logged once per reason"
+runs "$rnT"; at "$rn1"; svc_check; fell_back "the tip itself (nothing left to count from)"
+# the real case: the checkout is ahead of what runs
+runs "$rn0"; at "$rn1"; svc_check; no_changes_made
+has "$D/outbox/available.json" "\"running\": \"$rn0\""; has "$D/outbox/available.json" '"bluegreen": true'
+[[ $(avail deployed) == "$rn1" ]] || fail "BOS-3038: deployed must stay the checkout's commit: $(cat "$D/outbox/available.json")"
+[[ $(avail infraPaths) == *deploy/caddy/Caddyfile* ]] || fail "BOS-3038: the hand file between running and the checkout was missed: $(cat "$D/outbox/available.json")"
+has "$D/outbox/available.json" "$rnH"; has "$D/outbox/available.json" "$rnT"
+has "$D/outbox/available.json" '"changedServices": ["db"]'
+runs "$rn0"; at "$rn1"; svc_check; has "$D/outbox/available.json" "\"running\": \"$rn0\"" # safe to run twice
+# the colour that takes traffic is read, never the standby
+echo cidG >"$W/cid.green"; touch "$W/running.green"; runs "$rn1" cidG
+at "$rn1"; svc_check; has "$D/outbox/available.json" "\"running\": \"$rn0\""
+rm -f "$W/cid.green" "$W/running.green" "$W/env.cidG"
+# a single server (no blue/green) reads the server service, whatever the colour containers hold
+echo cidS >"$W/cid.server"; runs "$rn1"; runs "$rn0" cidS
+at "$rn1"; COMPOSE_FILE=docker-compose.yml svc_check; has "$D/outbox/available.json" "\"running\": \"$rn0\""
+[[ $(avail infraPaths) == *deploy/caddy/Caddyfile* ]] || fail "BOS-3038 single server: $(cat "$D/outbox/available.json")"
+rm -f "$W/cid.server" "$W/env.cidS" "$W/env.cid"
+unset COMPOSE_FILE
 }
 
 # no deploy path starts, stops or recreates the database or the proxy: the server deploy rolls the colours only (DR-020 B)

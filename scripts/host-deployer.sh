@@ -621,6 +621,28 @@ needs_hand() { # head commit
 
 service_container() { compose ps -q "$1" 2>/dev/null | head -n 1 || true; } # service: its container id, empty if none
 
+# BOS-3038: the commit the live server really runs, from its own container: the server image bakes BOSSMAN_COMMIT in as an
+# environment variable (the Dockerfile's ARG -> ENV), the value /api/health answers. The checkout's HEAD is not that: a
+# by-hand card pins the checkout first and rebuilds later, so for a while the checkout is ahead of what runs. Blue/green
+# reads the colour the proxy sends traffic to (never the standby); a single server reads the `server` service.
+# Read-only. Prints one 40-character lowercase commit, or nothing for any failure (no docker, no container, a `dev`
+# build, a value that is not a full commit); it never fails, so the caller falls back to the checkout.
+running_commit() {
+  local cid="" c line sha=""
+  if bluegreen_enabled; then
+    c="$(live_colour 2>/dev/null)" || return 0
+    cid="$(service_container "server-$c")"
+  else
+    cid="$(service_container server)"
+  fi
+  [[ -n $cid ]] || return 0
+  while IFS= read -r line; do
+    if [[ $line == BOSSMAN_COMMIT=* ]]; then sha="${line#BOSSMAN_COMMIT=}"; fi
+  done < <(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null || true)
+  if [[ $sha =~ ^[0-9a-f]{40}$ ]]; then printf '%s\n' "$sha"; fi
+  return 0
+}
+
 # A service is "pending" when the live checkout's settings for it differ from what it last ran with and it has not been
 # recreated since: the container id is the proof (a recreate gives a new one, a plain restart or reboot keeps it). The
 # first look records the present state as applied. Reads state; writes only $STATE/applied-services.
@@ -642,21 +664,29 @@ pending_services() { # live-hashes-file: prints the pending service names
 }
 
 # Sets SVC_CHANGED (space-separated names), SVC_CHECKED (true/false), SVC_PENDING, DB_STARTED and DB_CID for available.json.
-service_report() { # live-commit tip-commit (tip empty or equal to live: nothing to compare)
+service_report() { # live-commit tip-commit [from-commit] (tip empty or equal to live: nothing to compare)
+  # BOS-3038: "changed services" count from what runs (the optional third argument, the running server's commit) when it
+  # is given; "pending" always reads the checkout's settings (the first argument), because it asks whether the live
+  # checkout's db/proxy settings were applied, and a checkout that is ahead of the running server is exactly the case.
   SVC_CHANGED="" SVC_CHECKED=false SVC_PENDING="" DB_STARTED="" DB_CID=""
   [[ $SERVICE_COMPARE == 1 ]] || { log "Service compare is off (SERVICE_COMPARE in host.conf)."; return 0; }
-  local project live="$STATE/svc.live" next="$STATE/svc.tip"
+  local project live="$STATE/svc.live" next="$STATE/svc.tip" from="${3:-$1}" base="$STATE/svc.base"
   project="$(compose_project)"
   render_hashes "$1" "$project" >"$live" || { rm -f "$live"; return 0; }
-  if [[ -n $2 && $2 != "$1" ]]; then
+  if [[ -n $2 && $2 != "$from" ]]; then
     render_hashes "$2" "$project" >"$next" || { rm -f "$live" "$next"; return 0; }
-    SVC_CHANGED="$(changed_between "$live" "$next" | tr '\n' ' ')"
+    if [[ $from != "$1" ]]; then
+      render_hashes "$from" "$project" >"$base" || { rm -f "$live" "$next" "$base"; return 0; }
+      SVC_CHANGED="$(changed_between "$base" "$next" | tr '\n' ' ')"
+    else
+      SVC_CHANGED="$(changed_between "$live" "$next" | tr '\n' ' ')"
+    fi
   fi
   SVC_CHECKED=true
   SVC_PENDING="$(pending_services "$live" | tr '\n' ' ')"
   DB_CID="$(service_container db)"
   if [[ -n $DB_CID ]]; then DB_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$DB_CID" 2>/dev/null || true)"; fi
-  rm -f "$live" "$next"
+  rm -f "$live" "$next" "$base"
 }
 json_names() { # space-separated names: a JSON array of strings
   local n out="" sep=""
@@ -671,19 +701,39 @@ refresh_available() {
   if [[ -e $INBOX/check || -L $INBOX/check ]]; then asked=1; ((DRY)) || rm -f "$INBOX/check"; fi
   if ((!asked)) && [[ -e $f && -z $(find "$f" -mmin +$((AVAILABLE_REFRESH_SECONDS / 60)) 2>/dev/null) ]]; then return 0; fi
   ((DRY)) && { log "[dry-run] would refresh $f"; return 0; }
-  local head tip commits="$STATE/avail.commits" paths="$STATE/avail.paths"
+  local head tip running base note commits="$STATE/avail.commits" paths="$STATE/avail.paths"
   head="$(g rev-parse HEAD)"; tip="$(remote_tip)"
   [[ -n $tip ]] || { log "Could not read main from origin; will try again."; return 0; }
   [[ $tip != "$(cat "$STATE/hold" 2>/dev/null)" ]] || tip="$head" # held after a manual rollback until main moves on
+  # BOS-3038: the range of what is waiting starts at the commit the live server runs, not at the checkout. A by-hand card's
+  # first step pins the checkout ahead of what runs; counting from the checkout then hid every file in between (28 Nov:
+  # docker-compose.yml, this script, launcher and runner files), so a card could offer a phone Approve that needed hands.
+  # `running` is published as it is read; it becomes the range start (`base`) only when it is a commit this checkout has,
+  # is an ancestor of the tip, and is not the tip itself. Anything else keeps the checkout: today's behaviour. When the
+  # checkout is already at the tip nothing is offered, as before (the server's own hand-card logic covers that case).
+  running="$(running_commit)"; base="$head"
   : >"$commits"; : >"$paths"
   if [[ $tip != "$head" ]]; then
     g fetch --quiet origin main || { log "git fetch failed; will try again."; return 0; }
+    if [[ -n $running && $running != "$head" && $running != "$tip" ]] \
+      && g cat-file -e "$running^{commit}" 2>/dev/null && g merge-base --is-ancestor "$running" "$tip" 2>/dev/null; then
+      base="$running"
+      rm -f "$STATE/avail.running.note"
+    elif [[ $running != "$head" && $running != "$tip" ]]; then
+      # One line, once per reason (this refresh runs often): why the card counts from the checkout.
+      note="the running server's commit could not be read"
+      [[ -z $running ]] || note="the running server's commit ${running:0:12} is not an ancestor of main in this checkout"
+      if [[ $(cat "$STATE/avail.running.note" 2>/dev/null) != "$note" ]]; then
+        printf '%s\n' "$note" >"$STATE/avail.running.note"
+        log "Counting the next update from the checkout: $note."
+      fi
+    fi
     if g merge-base --is-ancestor "$head" "$tip"; then
       # The whole range, never a page of it: the card's change count, its ticket list and the "urgent fix" heading are all
       # read from this list. Until BOS-1826 it stopped at the newest 30 (-n 30), so a long gap between deploys showed
       # "30 changes" and dropped older merges, live fixes among them. A line is ~120 bytes, so even 1,000 commits is small.
-      g log --format='%H %s' "$head..$tip" >"$commits"
-      g diff --name-only "$head" "$tip" >"$paths"
+      g log --format='%H %s' "$base..$tip" >"$commits"
+      g diff --name-only "$base" "$tip" >"$paths"
     else
       tip="" # main is not a fast-forward of what runs: nothing can be offered
     fi
@@ -705,7 +755,7 @@ refresh_available() {
   done <"$paths"
   # Only what really sends the update to the hand path (BOS-2885): the same verdict as the refusal and pick_newest_checked.
   local hreason="" phone="" phonepaths="" pplist=""
-  if [[ $tip != "$head" ]] && needs_hand "$head" "$tip"; then
+  if [[ $tip != "$head" ]] && needs_hand "$base" "$tip"; then
     while IFS= read -r p; do
       [[ -n $p ]] || continue
       ilist+="${ilist:+, }$(jstr "$p")"
@@ -719,12 +769,12 @@ refresh_available() {
     while IFS= read -r c; do
       [[ -n $c && $c != "$tip" ]] || continue
       grep -q "^$c " "$commits" || continue # only commits the card lists
-      if needs_hand "$head" "$c"; then continue; fi
+      if needs_hand "$base" "$c"; then continue; fi
       phone="$c"; break
-    done < <(g rev-list --first-parent "$tip" "^$head" 2>/dev/null || true)
+    done < <(g rev-list --first-parent "$tip" "^$base" 2>/dev/null || true)
     HAND_FILES="$keep_files" HAND_REASON="$keep_reason"
     if [[ -n $phone ]]; then
-      phonepaths="$(g diff --name-only "$head" "$phone" 2>/dev/null | while IFS= read -r p; do [[ -n $p ]] && printf '%s\n' "$p"; done || true)"
+      phonepaths="$(g diff --name-only "$base" "$phone" 2>/dev/null | while IFS= read -r p; do [[ -n $p ]] && printf '%s\n' "$p"; done || true)"
       local pr=false prlist=""
       while IFS= read -r p; do
         [[ -n $p ]] || continue
@@ -747,11 +797,13 @@ refresh_available() {
     if [[ $SOAK_SECONDS =~ ^[0-9]{1,6}$ ]]; then soak=", \"soakSeconds\": $SOAK_SECONDS"; else log "SOAK_SECONDS is not a whole number of seconds; not reporting the trial length."; fi
   fi
   # Which services the update changes, and which of db/proxy still run with older settings than the live checkout (BOS-487).
-  service_report "$head" "$tip"
+  service_report "$head" "$tip" "$base"
   local svc
   svc=", \"changedServices\": $(json_names "$SVC_CHANGED"), \"servicesChecked\": $SVC_CHECKED, \"pendingServices\": $(json_names "$SVC_PENDING")"
   if [[ -n $DB_CID ]]; then svc+=", \"dbContainerId\": $(jstr "$DB_CID"), \"dbStartedAt\": $(jstr "$DB_STARTED")"; fi
   svc+="$hreason"
+  # BOS-3038: the live server's own commit (empty when it could not be read); `deployed` stays the checkout's HEAD.
+  svc+=", \"running\": $(jstr "$running")"
   printf '{"version": 1, "checkedAt": %s, "deployed": %s, "tip": %s, "commits": %s, "paths": [%s], "infraPaths": [%s], "rootScripts": %s, "rootReason": %s, "rootPaths": [%s], "runnerChanged": %s, "srcDir": %s, "deployerDir": %s, "bluegreen": %s, "liveColour": %s%s%s}' \
     "$(jstr "$(now)")" "$(jstr "$head")" "$(jstr "$tip")" "$clist" "$plist" "$ilist" "$(jstr "$ROOT_SCRIPTS")" "$(jstr "$ROOT_REASON")" "$rlist" "$runner" "$(jstr "$srcdir")" "$(jstr "$deployerdir")" "$bg" "$(jstr "$colour")" "$soak" "$svc" >"$f.tmp"
   chmod 644 "$f.tmp"; mv "$f.tmp" "$f"

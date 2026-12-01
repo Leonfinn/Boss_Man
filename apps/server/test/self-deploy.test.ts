@@ -2907,6 +2907,36 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect(left!.question).toContain("Finish the by-hand update: the server already runs bbbbbbbb");
     });
 
+    // BOS-3038 (Freddy's review): the host counts the card's range from what runs (A) while its checkout is ahead (B). The
+    // card must start from A too: from the checkout it closed as "applied" with A still running, and its go-back step
+    // checked out the checkout, not the running version.
+    it("a hand card raised with the checkout ahead starts from what runs: its to-do stays open until the server runs the update, and it goes back to what ran", async () => {
+      const c = (ctx = await setup());
+      process.env.BOSSMAN_COMMIT = A;
+      const ahead = { deployed: B, tip: C, running: A, commits: [{ sha: C, subject: "Change the compose file" }], paths: ["docker-compose.yml"], infraPaths: ["docker-compose.yml"], runnerChanged: false, ...LAYOUT };
+      await c.available(ahead);
+      await c.selfDeploy.sync();
+      const [card] = await serverCards(c);
+      expect(card!.context).toMatchObject({ infra: true, commit: C, fromCommit: A, rollback: expect.stringContaining(`git checkout ${A} && scripts/rebuild-live.sh`) });
+      expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Approve" })).statusCode).toBe(200);
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      expect(todo!.context).toMatchObject({ commit: C, fromCommit: A });
+      // The owner chose "Quiet the machine first": a hand wait holds merge checks and runs until the update reaches the server.
+      await writeFile(path.join(c.dir, "outbox", "headroom.json"), JSON.stringify({ version: 1, writtenAt: new Date().toISOString(), availableMb: 8192, needMb: 4096 }));
+      expect((await c.req("POST", `/api/decisions/${todo!.id}/answer`, { answer: "Quiet the machine first" })).statusCode).toBe(200);
+      // The owner's step 1 has pinned the checkout; the host reports the same, and the server still runs A.
+      await c.available({ ...ahead, deployed: C });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("open");
+      // Freddy's second round: pinning the checkout is not the update reaching the server, so the wait and its hold stay.
+      expect(await c.deployWait.step()).not.toBeNull();
+      // rebuild-live.sh finished: the C build runs, and the to-do closes by itself.
+      process.env.BOSSMAN_COMMIT = C;
+      await c.available({ ...ahead, deployed: C, tip: C, running: C, commits: [], paths: [], infraPaths: [] });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("answered");
+    });
+
     it("a hand card not yet approved is not withdrawn as live, and no newer card replaces it, while the server runs the old build", async () => {
       const { c, card } = await handCard();
       process.env.BOSSMAN_COMMIT = A;
@@ -2985,6 +3015,31 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect(steps).toContain(`(umask 022 && cd /srv/bm/src && scripts/deploy.sh --commit ${B} --force)`);
       expect(steps).not.toContain("rebuild-live.sh");
       expect(card!.question).toContain("This card holds only those steps");
+    });
+
+    // BOS-3038: the host reads the live server's own commit (`running`). With no build commit in this process (a dev build) that
+    // read stands in for what runs, ahead of the checkout; the process's own BOSSMAN_COMMIT still wins when it is set.
+    it("takes what runs from the host's `running` when this process has no build commit", async () => {
+      const { c } = await pinnedByHand({ running: A }, () => delete process.env.BOSSMAN_COMMIT);
+      const [card] = await finish(c);
+      expect(card!.question).toContain("but the server still runs aaaaaaaa");
+      expect(card!.context).toMatchObject({ commit: B, fromCommit: A });
+    });
+
+    it("ignores `running` when it is missing, empty or not a commit, or when this process's own build commit says otherwise", async () => {
+      const c = (ctx = await setup());
+      delete process.env.BOSSMAN_COMMIT;
+      // A host script from before this sends no `running`: the checkout stands in, so nothing is behind.
+      for (const over of [{}, { running: "" }, { running: "not-a-commit" }]) {
+        await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT, ...over });
+        await c.selfDeploy.sync();
+        expect(await finish(c)).toHaveLength(0);
+      }
+      // The server's own build is the ground truth: it runs B, whatever the host read.
+      process.env.BOSSMAN_COMMIT = B;
+      await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT, running: A });
+      await c.selfDeploy.sync();
+      expect(await finish(c)).toHaveLength(0);
     });
 
     it("raises nothing when the server runs the checkout, or a newer card from the checkout covers it", async () => {

@@ -51,6 +51,13 @@ export function rootRunWords(files: string[], back?: { from: string; src: string
 const Available = z.object({
   checkedAt: z.string(),
   deployed: z.string(),
+  /**
+   * BOS-3038: the commit the live server's own container runs (BOSSMAN_COMMIT), as the host read it; empty when it could not.
+   * `deployed` is the source checkout's HEAD. The host counts the card's commits, files and hand-file check from `running`
+   * when it can, so a checkout a by-hand card pinned ahead of the server no longer hides what is in between.
+   * Absent from a host script from before this.
+   */
+  running: z.string().optional(),
   tip: z.string(),
   commits: z.array(z.object({ sha: z.string(), subject: z.string().optional() })).default([]),
   paths: z.array(z.string()).default([]),
@@ -492,6 +499,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (serverRun && isSha(s.to_commit) && Date.parse(s.ended) > startedAt) return s.to_commit.toLowerCase();
     const build = process.env.BOSSMAN_COMMIT;
     if (isSha(build)) return build.toLowerCase();
+    // BOS-3038: with no build commit here, the host's read of the live server's container is closer to what runs than the checkout.
+    if (isSha(a?.running)) return a.running.toLowerCase();
     if (isSha(a?.deployed)) return a.deployed.toLowerCase();
     return serverRun && isSha(s.to_commit) ? s.to_commit.toLowerCase() : null;
   }
@@ -501,6 +510,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const live = runningServer(a, s);
     return a && live ? { ...a, deployed: live } : a;
   }
+
+  /**
+   * BOS-3038: `available` with `deployed` set to what the server runs (asRunning). The quiet-machine wait asks "has the
+   * hand update reached the server?" of this, because a by-hand card's first step pins the checkout, which moves
+   * `deployed` away from the card's from-version (the running commit) long before the rebuild has run.
+   */
+  const availableAsRunning = async (): Promise<Available | null> => asRunning(await available(), await status());
 
   /** A by-hand server update the owner may be following: an open hand card, or an approved hand-apply to-do. */
   async function handUnderway(): Promise<boolean> {
@@ -1064,8 +1080,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         return pair.phone ? c.afterPhone === commit : !!pair.afterPhone && c.commit === pair.afterPhone && !c.infra;
       };
       const older = (await openFor("server")).filter((d) => d.id !== row.id && !pairedWith(d));
-      const reached = (d: (typeof older)[number]) => { const c = d.context as SelfDeployContext; return !!c.infra && !!a?.deployed && a.deployed !== c.fromCommit; };
-      const left = older.some(reached) ? await handLeftNote(a) : undefined;
+      // BOS-3038: "reached" is about what runs, which the card's fromCommit now names; the checkout can be ahead of it.
+      const runsNow = runningServer(a, await status()) ?? a?.deployed;
+      const reached = (d: (typeof older)[number]) => { const c = d.context as SelfDeployContext; return !!c.infra && !!runsNow && runsNow !== c.fromCommit; };
+      const left = older.some(reached) ? await handLeftNote(asRunning(a, await status())) : undefined;
       for (const d of older) await withdrawOpen(d.id, (steps) => newerNotice({ newerId: row.id, label, steps, now: new Date(), ...(left && reached(d) ? { left } : {}) }));
       // BOS-1086: an open runner card is NOT closed here any more. Runners are built from the version the server runs
       // when the update starts (BOS-947), so the card stays valid; closing and re-raising it on every deploy is what
@@ -1908,12 +1926,14 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (!companyId) return;
     const order = await allMergeOrder(db, companyId);
     // A card raised from this checkout (fromCommit) is for main's tip, which the host lists as ahead of it: a fast-forward.
+    // BOS-3038: a card raised while the checkout is ahead starts from what runs, and its range holds the checkout too.
     const covered = async (commit: string) =>
       (await handUnderway()) ||
       (await openFor("server")).some((d) => {
         const ctx = d.context as SelfDeployContext;
         const c = ctx.commit.toLowerCase();
-        return c !== commit && (ctx.fromCommit?.toLowerCase() === commit || serverContains(c, commit, order));
+        const from = ctx.fromCommit?.toLowerCase();
+        return c !== commit && (from === commit || (!!live && from === live) || serverContains(c, commit, order));
       });
     const [open] = await db
       .select({ key: decisions.dedupeKey, context: decisions.context })
@@ -2148,6 +2168,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     /** What the host deployer last reported: its last request's result, and what is live and on main (BOS-420's wait reads both). */
     status,
     available,
+    availableAsRunning,
     stagingLane,
     stagingStatus,
     stagingBlock,
@@ -2285,15 +2306,19 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // rest. Only when the host named a phoneTip that is one of the listed commits, ahead of what runs and not the tip itself;
       // anything else (an older host script, a stale file) raises the one card as before.
       const at = a.phoneTip ? a.commits.findIndex((c) => c.sha === a.phoneTip) : -1;
+      // BOS-3038: the card's "from" is what the server runs, which the host counted its change list from. The checkout
+      // (`deployed`) can be ahead of it; a card that named the checkout would close as "applied" while the old version still
+      // ran, and its go-back step would check out the checkout, not the running version.
+      const from = runningServer(a, s) ?? a.deployed;
       if (a.infraPaths.length > 0 && a.phoneTip && a.phoneTip !== a.tip && a.phoneTip !== a.deployed && at > 0) {
         const phoneOffer: Available = { ...a, tip: a.phoneTip, commits: a.commits.slice(at), paths: a.phonePaths ?? [], rootPaths: a.phoneRootPaths ?? (a.phonePaths ?? []).filter((p) => (a.rootPaths ?? []).includes(p)), infraPaths: [], runnerChanged: a.phoneRunnerChanged ?? false, changedServices: [] };
         const handOffer: Available = { ...a, commits: a.commits.slice(0, at) };
         const phoneHeld = await heldFor(db, "server_deploy", a.phoneTip);
-        if (!phoneHeld) await raise("server", a.phoneTip, a.deployed, phoneOffer, false, false, { phone: true });
-        await raise("server", a.tip, a.deployed, handOffer, false, false, phoneHeld ? {} : { afterPhone: a.phoneTip });
+        if (!phoneHeld) await raise("server", a.phoneTip, from, phoneOffer, false, false, { phone: true });
+        await raise("server", a.tip, from, handOffer, false, false, phoneHeld ? {} : { afterPhone: a.phoneTip });
         return woken;
       }
-      await raise("server", a.tip, a.deployed, a);
+      await raise("server", a.tip, from, a);
       return woken;
     },
 
@@ -2365,7 +2390,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         return { error: `An update to ${short(approved)} is already approved and ${phase}. You don't need to press again.` } as const;
       }
       const open = (await openFor("server")).find((d) => (d.context as SelfDeployContext).commit === a.tip);
-      const d = open ?? (await raise("server", a.tip, a.deployed, a, true));
+      const d = open ?? (await raise("server", a.tip, runningServer(a, await status()) ?? a.deployed, a, true));
       return d ? ({ decisionId: d.id } as const) : ({ error: "Create a company first: decisions belong to one." } as const);
     },
 
