@@ -1414,13 +1414,26 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (!due) return;
     const stillHeld = await trialState(a);
     if (stillHeld) return;
-    if (due.offer === false) {
+    // BOS-3240: the trial banner shows the one answer (BOS-1648), so the card at the trial's end follows that answer
+    // too, not the offer worked out at the switch from the deployer's range alone. That offer missed runners already
+    // behind from an older change whose own offer was dropped: the banner said "needed" and no card came. Trusted only
+    // when it is about this commit (the live record can lag a pass); "can't tell", no runner, or another commit keep the
+    // held offer as before. An owner's press is never second-guessed.
+    const need = due.pressed ? null : await runnerNeed(a).catch(() => null);
+    const sure = need && need.state !== "unknown" && need.live.toLowerCase() === due.commit.toLowerCase() ? need : null;
+    if (sure?.state === "not_needed") {
+      await putSetting(RUNNER_DUE, null);
+      deps.log?.(`self-deploy: runner update for ${short(due.commit)} not offered; ${sure.words}`);
+      return;
+    }
+    const needed = sure?.state === "needed";
+    if (due.offer === false && !needed) {
       await putSetting(RUNNER_DUE, null);
       return;
     }
     // The image was rebuilt from a commit that already has the runner change (BOS-764): nothing to ask. (An owner's
     // press is different: they asked for a rebuild, so it goes ahead whatever the image has.)
-    if (!due.pressed && (await imageHas(due.needs ?? due.commit))) {
+    if (!due.pressed && !needed && (await imageHas(due.needs ?? due.commit))) {
       await putSetting(RUNNER_DUE, null);
       deps.log?.(`self-deploy: runner update for ${short(due.commit)} not offered; the live runner image already has the change`);
       return;

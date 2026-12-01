@@ -1374,6 +1374,48 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ target: "runner", commit: B });
     });
 
+    // BOS-3240: the trial banner shows the one runner answer (BOS-1648), so (a) that answer must be about the version on
+    // trial, not the one before it, and (b) the card at the trial's end must agree with it: one card exactly when it
+    // said "needed". The deployer's own diff says no runner change in both cases, as when the runners are already
+    // behind from an older change whose offer was dropped (Brains, 1 Dec): before the fix no card came while the
+    // banner said "needed".
+    it.each([
+      ["needed", true],
+      ["not_needed", false],
+    ] as const)("the trial's runner answer is about the trial version, and a card follows at its end only when it says needed (%s)", async (state, touches) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-03T01:00:00Z"));
+      const c = (ctx = await setup());
+      const [co] = await c.db.select().from(companies).limit(1);
+      await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+      const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+      await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Older merge", number: 3001, mergeCommit: A, mergedAt: new Date("2026-11-02T10:00:00Z"), touchesRunner: false });
+      await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "On trial", number: 3002, mergeCommit: B, mergedAt: new Date("2026-11-02T11:00:00Z"), touchesRunner: touches });
+      // The runners were built from A, what the server ran before.
+      await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
+      await c.available({ deployed: A, tip: A });
+      await c.selfDeploy.sync();
+      // A server update to B with no self-deploy card and no runner change in the deployer's range.
+      await c.status({ id: "", result: "deployed", message: "Switched in.", from_commit: A, to_commit: B, ended: "2026-11-03T01:01:00Z" });
+      await c.available({ deployed: B, tip: B, runnerChanged: false });
+      await c.selfDeploy.sync();
+      // In the trial: the page's answer is about B (the trial version), naming its ticket.
+      vi.setSystemTime(new Date("2026-11-03T01:05:00Z"));
+      await c.selfDeploy.sync();
+      const view = (await c.req("GET", "/api/self-deploy")).json() as { trial: unknown; runnerUpdate: { state: string; tickets: string[]; words: string } };
+      expect(view.trial).not.toBeNull();
+      expect((await c.db.select().from(settings).where(eq(settings.key, `live_release:${co!.id}`)))[0]!.value).toMatchObject({ new: B });
+      expect(view.runnerUpdate.state).toBe(state);
+      expect(view.runnerUpdate.words).toContain("BOS-3002");
+      expect(await runnerCards(c, B)).toHaveLength(0);
+      // After the trial: one runner card exactly when the answer said needed.
+      vi.setSystemTime(new Date("2026-11-03T01:16:30Z"));
+      await c.selfDeploy.sync();
+      await c.selfDeploy.sync();
+      expect(await runnerCards(c, B)).toHaveLength(state === "needed" ? 1 : 0);
+      expect((await c.req("GET", "/api/self-deploy")).json().runnerUpdate.state).toBe(state);
+    });
+
     it("falls back to 15 minutes when an older host reports no trial length", async () => {
       const { c } = await deployedInTrial();
       expect((await c.req("POST", "/api/self-deploy/update-runners")).json().message).toContain("15-minute trial");
