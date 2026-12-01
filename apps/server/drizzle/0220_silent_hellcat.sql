@@ -1,0 +1,1 @@
+ALTER TABLE "server_size_readings" ADD COLUMN "workspaces_bytes" bigint;

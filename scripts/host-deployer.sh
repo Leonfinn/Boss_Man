@@ -900,17 +900,29 @@ report_docker_facts() { # dir
   # so it is made at most once a day: the result is kept in state/ (root 700) with the day it was taken, and every tick
   # copies that day's text under the same dk_key the reporter looks up. The format is fixed and explicit (Jane's
   # BOS-2890 condition), so the text is the same across Docker versions and the reporter can parse it.
-  local dfday dfcache dfstamp dfnow dfcache_key dfout
-  dfcache="${STATE:-$dir}/report-docker-df.txt" dfstamp="${STATE:-$dir}/report-docker-df.day"
+  # Dougal's infra review: a failure is stamped too, so it does not retry every tick (an attempt at most hourly); the
+  # cache is copied only when it is today's, so yesterday's figures are never published as today's (with no read this
+  # day, the reporter finds no key and writes docker.probeWhy, which is what "records why" asks for). The timeout is
+  # longer than the other reads because on a big host `system df` is slow.
+  local dfday dfcache dfstamp dfattempt dfnow dfcache_key dfout
+  dfcache="${STATE:-$dir}/report-docker-df.txt" dfstamp="${STATE:-$dir}/report-docker-df.day" dfattempt="${STATE:-$dir}/report-docker-df.attempt"
   dfnow="$(date -u +%Y-%m-%d)"
   dfday="$(cat "$dfstamp" 2>/dev/null)" || dfday=""
-  if [[ $dfday != "$dfnow" ]] || [[ ! -s $dfcache ]]; then
-    if dfout="$(timeout 10 docker system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' 2>/dev/null)" && [[ -n $dfout ]]; then
+  # No read yet today, and the last attempt is at least an hour old (or there is none): try once.
+  local dfnow_s dfattempt_s
+  dfnow_s="$(date -u +%s)"
+  dfattempt_s="$(cat "$dfattempt" 2>/dev/null)" || dfattempt_s=""
+  [[ $dfattempt_s =~ ^[0-9]+$ ]] || dfattempt_s=0
+  if [[ $dfday != "$dfnow" ]] && ((dfnow_s - dfattempt_s >= 3600)); then
+    printf '%s' "$dfnow_s" >"$dfattempt" 2>/dev/null || true
+    if dfout="$(timeout 45 docker system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' 2>/dev/null)" && [[ -n $dfout ]]; then
       printf '%s' "$dfout" >"$dfcache" 2>/dev/null || true
       printf '%s' "$dfnow" >"$dfstamp" 2>/dev/null || true
+      dfday="$dfnow"
     fi
   fi
-  if [[ -s $dfcache ]]; then
+  # Only today's read is published; a cache from another day is left alone and the reporter reports nothing for Docker.
+  if [[ $dfday == "$dfnow" ]] && [[ -s $dfcache ]]; then
     dfcache_key="$(dk_key system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}')"
     cp -f "$dfcache" "$dir/$dfcache_key.txt" 2>/dev/null || true
   fi

@@ -17,12 +17,12 @@ afterEach(async () => {
 
 const disk = (freeGb: number, totalGb = 100) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024 });
 
-async function setup(opts: { freeGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null> } = {}) {
+async function setup(opts: { freeGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null> } = {}) {
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");
   const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
-  const svc = dataHealthService(opened.db, { now: () => clock, statfs: disk(opts.freeGb ?? 50), dockerDf: opts.dockerDf });
+  const svc = dataHealthService(opened.db, { now: () => clock, statfs: disk(opts.freeGb ?? 50), dockerDf: opts.dockerDf, workspacesBytes: opts.workspacesBytes ?? (async () => null) });
   return { db: opened.db, svc, companyId: co!.id, setClock: (d: Date) => (clock = d) };
 }
 
@@ -289,5 +289,79 @@ describe("server health", () => {
     const disk = (await svc.read()).warnings.join(" ");
     expect(disk).toMatch(/filling up/);
     expect(disk).not.toMatch(/most of the growth in/);
+  });
+
+  // BOS-2919, criterion 3: Boss Man's workspaces take part in the biggest-7-day-grower comparison alongside Docker.
+  it("names the workspaces when they grew more than any Docker category", async () => {
+    const df: DockerDf = { buildCache: { size: 30 * GB, reclaimable: 30 * GB }, images: { size: 40 * GB, reclaimable: 5 * GB }, volumes: { size: 5 * GB, reclaimable: 1 * GB }, containers: { size: 2 * GB, reclaimable: 0 } };
+    // Disk filling fast so the warning fires; build cache grew 5 GB, but workspaces grew 12 GB: the workspaces win.
+    const { svc, db, companyId } = await setup({ freeGb: 15, dockerDf: async () => df, workspacesBytes: async () => 20 * GB });
+    await db.insert(serverSizeReadings).values({
+      day: "2026-11-16",
+      dbBytes: 50_000_000,
+      diskUsedBytes: 79 * GB,
+      diskTotalBytes: 100 * GB,
+      dockerBuildCacheBytes: 25 * GB,
+      dockerImagesBytes: 40 * GB,
+      workspacesBytes: 8 * GB,
+    });
+    const h = await svc.read();
+    expect(h.workspaces).toEqual({ sizeBytes: 20 * GB, weekAgoBytes: 8 * GB });
+    const disk = h.warnings.join(" ");
+    expect(disk).toMatch(/filling up/);
+    expect(disk).toMatch(/most of the growth in ticket workspaces \+12\.0 GB this week/);
+    expect(disk).not.toMatch(/Docker build cache \+/);
+    expect(await svc.checkWarnings()).toBe(1);
+    expect((await db.select().from(decisions).where(eq(decisions.companyId, companyId)))[0]!.question).toMatch(/ticket workspaces \+12\.0 GB this week/);
+  });
+
+  it("still names a Docker grower when Docker grew more than the workspaces", async () => {
+    const df: DockerDf = { buildCache: { size: 70 * GB, reclaimable: 68 * GB }, images: { size: 40 * GB, reclaimable: 5 * GB }, volumes: { size: 5 * GB, reclaimable: 1 * GB }, containers: { size: 2 * GB, reclaimable: 0 } };
+    const { svc, db } = await setup({ freeGb: 15, dockerDf: async () => df, workspacesBytes: async () => 10 * GB });
+    await db.insert(serverSizeReadings).values({
+      day: "2026-11-16",
+      dbBytes: 50_000_000,
+      diskUsedBytes: 79 * GB,
+      diskTotalBytes: 100 * GB,
+      dockerBuildCacheBytes: 30 * GB, // grew 40 GB
+      dockerImagesBytes: 40 * GB,
+      workspacesBytes: 9 * GB, // grew 1 GB
+    });
+    const disk = (await svc.read()).warnings.join(" ");
+    expect(disk).toMatch(/Docker build cache \+40\.0 GB this week, 68\.0 GB of it reclaimable/);
+    expect(disk).not.toMatch(/ticket workspaces \+/);
+  });
+
+  // BOS-2919, code review: when the day's first reading comes before the host has reported Docker (or workspaces), the
+  // row is inserted without them; they must be filled in when they arrive, so a week later there is a week-old row.
+  it("fills today's Docker and workspace columns when the data arrives after the first reading", async () => {
+    let df: DockerDf | null = null;
+    let ws: number | null = null;
+    const { svc, db } = await setup({ dockerDf: async () => df, workspacesBytes: async () => ws });
+    await svc.read(); // first reading of the day: no Docker, no workspaces yet
+    let [row] = await db.select().from(serverSizeReadings);
+    expect(row!.dockerImagesBytes).toBeNull();
+    expect(row!.workspacesBytes).toBeNull();
+    // The host reports Docker and the runner reports its disk use; the next reading fills the same day's row.
+    df = { images: { size: 40 * GB, reclaimable: 12 * GB } };
+    ws = 9 * GB;
+    const h = await svc.read();
+    [row] = await db.select().from(serverSizeReadings);
+    expect(await db.select().from(serverSizeReadings)).toHaveLength(1); // still one row for the day
+    expect(row).toMatchObject({ dockerImagesBytes: 40 * GB, dockerImagesReclaimableBytes: 12 * GB, workspacesBytes: 9 * GB });
+    expect(h.docker.find((d) => d.key === "images")?.sizeBytes).toBe(40 * GB);
+    expect(h.workspaces?.sizeBytes).toBe(9 * GB);
+  });
+
+  it("never overwrites a value already recorded that day when filling the rest", async () => {
+    let df: DockerDf | null = { images: { size: 40 * GB, reclaimable: 12 * GB } };
+    let ws: number | null = 9 * GB;
+    const { svc, db } = await setup({ dockerDf: async () => df, workspacesBytes: async () => ws });
+    await svc.read(); // records images 40 GB, workspaces 9 GB
+    df = { images: { size: 99 * GB, reclaimable: 12 * GB }, buildCache: { size: 30 * GB, reclaimable: 30 * GB } };
+    ws = 1 * GB;
+    await svc.read();
+    const [row] = await db.select().from(serverSizeReadings);
+    expect(row).toMatchObject({ dockerImagesBytes: 40 * GB, workspacesBytes: 9 * GB, dockerBuildCacheBytes: 30 * GB }); // image and ws keep the first value; build cache (was null) is filled
   });
 });

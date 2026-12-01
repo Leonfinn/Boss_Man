@@ -2568,6 +2568,9 @@ export const serverSizeReadings = pgTable("server_size_readings", {
   dockerVolumesReclaimableBytes: bigint("docker_volumes_reclaimable_bytes", { mode: "number" }),
   dockerContainersBytes: bigint("docker_containers_bytes", { mode: "number" }),
   dockerContainersReclaimableBytes: bigint("docker_containers_reclaimable_bytes", { mode: "number" }),
+  /** BOS-2919 criterion 3: Boss Man's own ticket workspaces on the runner that day, from its last disk report (null on
+   * rows from before, or when no runner reported one that day). Part of the same biggest-7-day-grower comparison. */
+  workspacesBytes: bigint("workspaces_bytes", { mode: "number" }),
   recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

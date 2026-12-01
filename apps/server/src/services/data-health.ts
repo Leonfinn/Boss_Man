@@ -1,9 +1,9 @@
 // BOS-2380: data and database health for the server health box (not server-health.ts, the memory and freeze alerts): free space on the data disk, database size and growth, query limit hits,
 // long-running queries. Read on demand; checkWarnings() runs inside the hourly disk pass (services/disk.ts).
 import { statfsSync } from "node:fs";
-import { desc, gte, sql } from "drizzle-orm";
+import { desc, eq, gte, isNotNull, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, decisions, serverSizeReadings } from "../db/schema.js";
+import { companies, decisions, runners, serverSizeReadings } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
@@ -45,6 +45,8 @@ export type DataHealth = {
   diskTrend: { perDayBytes: number; growthPercent7d: number; daysToFull: number | null } | null;
   /** BOS-2919: Docker's disk use today by category, with the 7-day-ago size when a week-old reading exists. Empty: not measured. */
   docker: DockerCategory[];
+  /** BOS-2919 criterion 3: Boss Man's ticket workspaces on the runner today, with the size 7 days ago when known. Null: not measured. */
+  workspaces: { sizeBytes: number; weekAgoBytes: number | null } | null;
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -66,12 +68,32 @@ export function dataHealthService(
     statfs?: (dir: string) => { bavail: number; blocks: number; bsize: number };
     /** BOS-2919: Docker's disk use as the host last reported it (null when none was reported). Absent: Docker is not measured. */
     dockerDf?: () => Promise<DockerDf | null>;
+    /** BOS-2919 criterion 3: the runner's ticket-workspace used bytes from its last disk report (null when none reported).
+     * Absent: workspaces are not measured. */
+    workspacesBytes?: () => Promise<number | null>;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
   const dataDir = () => deps.dataDir ?? process.env.BOSSMAN_PGLITE_DIR ?? process.cwd();
   const statfs = deps.statfs ?? ((dir: string) => statfsSync(dir));
   const dockerDf = deps.dockerDf ?? (async () => null);
+  // BOS-2919 criterion 3: Boss Man's ticket workspaces on the runner, from its last disk report (R54). The most
+  // recently checked runner's figure, which is the disk the host report is about; null when none has reported.
+  const workspacesBytes =
+    deps.workspacesBytes ??
+    (async () => {
+      try {
+        const [r] = await db
+          .select({ bytes: runners.diskUsedBytes })
+          .from(runners)
+          .where(isNotNull(runners.diskCheckedAt))
+          .orderBy(desc(runners.diskCheckedAt))
+          .limit(1);
+        return r?.bytes ?? null;
+      } catch {
+        return null;
+      }
+    });
 
   function disk() {
     try {
@@ -112,19 +134,37 @@ export function dataHealthService(
   /** Keeps today's reading (first one of the day wins) and returns the readings from `days` days ago and the day before. */
   async function recordAndRead(bytes: number | null, d: ReturnType<typeof disk>) {
     const at = now();
-    // BOS-2919: Docker's disk use, when the host reported it. Its columns stay null when it did not, which reads as
-    // "not measured" and is never compared. `dbBytes` is notNull, so a row is only written when the database size reads.
+    const day = dayKey(at);
+    // BOS-2919: Docker's disk use and Boss Man's workspaces, when they are known. Their columns stay null when not
+    // reported, which reads as "not measured" and is never compared. `dbBytes` is notNull, so a row is only written
+    // when the database size reads.
     const df = await dockerDf().catch(() => null);
+    const wsBytes = await workspacesBytes().catch(() => null);
     const dockerValues: Partial<typeof serverSizeReadings.$inferInsert> = {};
     if (df?.images) Object.assign(dockerValues, { dockerImagesBytes: df.images.size, dockerImagesReclaimableBytes: df.images.reclaimable });
     if (df?.buildCache) Object.assign(dockerValues, { dockerBuildCacheBytes: df.buildCache.size, dockerBuildCacheReclaimableBytes: df.buildCache.reclaimable });
     if (df?.volumes) Object.assign(dockerValues, { dockerVolumesBytes: df.volumes.size, dockerVolumesReclaimableBytes: df.volumes.reclaimable });
     if (df?.containers) Object.assign(dockerValues, { dockerContainersBytes: df.containers.size, dockerContainersReclaimableBytes: df.containers.reclaimable });
+    const extraValues: Partial<typeof serverSizeReadings.$inferInsert> = { ...dockerValues };
+    if (wsBytes !== null) extraValues.workspacesBytes = wsBytes;
     if (bytes !== null) {
+      // BOS-2919: the day's first reading wins the disk and database figures, but Docker and workspace figures can
+      // arrive later that day (just after a restart, before the host has reported). Insert first, then fill only the
+      // columns still null on today's row from data that has now arrived, so a week later there is a week-old row to
+      // compare against and the biggest-7-day-grower can be named. `isNull` means a value is never overwritten.
       await db
         .insert(serverSizeReadings)
-        .values({ day: dayKey(at), dbBytes: bytes, diskUsedBytes: d ? d.totalBytes - d.freeBytes : null, diskTotalBytes: d ? d.totalBytes : null, ...dockerValues, recordedAt: at })
+        .values({ day, dbBytes: bytes, diskUsedBytes: d ? d.totalBytes - d.freeBytes : null, diskTotalBytes: d ? d.totalBytes : null, ...extraValues, recordedAt: at })
         .onConflictDoNothing();
+      // Fill only the columns still null on today's row (never overwrite a value from an earlier reading that day).
+      if (Object.keys(extraValues).length) {
+        const fill: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(extraValues)) {
+          const col = serverSizeReadings[k as keyof typeof serverSizeReadings] as unknown as AnyColumn;
+          fill[k] = sql`coalesce(${col}, ${v})`;
+        }
+        await db.update(serverSizeReadings).set(fill).where(eq(serverSizeReadings.day, day));
+      }
     }
     const since = dayKey(new Date(at.getTime() - 13 * DAY_MS));
     const rows = await db.select().from(serverSizeReadings).where(gte(serverSizeReadings.day, since)).orderBy(desc(serverSizeReadings.day));
@@ -145,7 +185,9 @@ export function dataHealthService(
       const weekAgoRaw = weekRow?.[DOCKER_COLUMNS[k].weekAgo] ?? null;
       docker.push({ key: k, sizeBytes: v.size, reclaimableBytes: v.reclaimable, weekAgoBytes: weekAgoRaw === null ? null : Number(weekAgoRaw) });
     }
-    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker };
+    const wsWeekRaw = weekRow?.workspacesBytes ?? null;
+    const workspaces = wsBytes === null ? null : { sizeBytes: wsBytes, weekAgoBytes: wsWeekRaw === null ? null : Number(wsWeekRaw) };
+    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces };
   }
 
   /** BOS-2918: the disk's 7-day rate, from today's used bytes against the reading 7 days ago. Null without a week-old reading. */
@@ -160,9 +202,10 @@ export function dataHealthService(
     };
   }
 
-  /** BOS-2919: the biggest 7-day grower among Docker's categories, with its reclaimable bytes, or null when none grew.
-   * The example the ticket wants: "Docker build cache +40 GB this week, 38 GB reclaimable". */
-  function biggestDockerGrower(docker: DockerCategory[]): string | null {
+  /** BOS-2919 criterion 3: the biggest 7-day grower among Docker's categories AND Boss Man's workspaces, with its
+   * reclaimable bytes where it has them, or null when none grew. The example the ticket wants: "Docker build cache
+   * +40 GB this week, 38 GB reclaimable"; when the workspaces grew most: "ticket workspaces +9 GB this week". */
+  function biggestGrower(docker: DockerCategory[], workspaces: DataHealth["workspaces"]): string | null {
     let best: { name: string; grew: number; reclaimable: number } | null = null;
     for (const c of docker) {
       if (c.weekAgoBytes === null) continue;
@@ -170,10 +213,16 @@ export function dataHealthService(
       if (grew <= 0) continue;
       if (!best || grew > best.grew) best = { name: DOCKER_NAMES[c.key], grew, reclaimable: c.reclaimableBytes };
     }
-    return best ? `${best.name} +${gb(best.grew)} this week, ${gb(best.reclaimable)} of it reclaimable` : null;
+    if (workspaces && workspaces.weekAgoBytes !== null) {
+      const grew = workspaces.sizeBytes - workspaces.weekAgoBytes;
+      // Workspaces have no reclaimable figure (the clean-up pass frees old ones by its own rule), so they carry none.
+      if (grew > 0 && (!best || grew > best.grew)) best = { name: "ticket workspaces", grew, reclaimable: -1 };
+    }
+    if (!best) return null;
+    return best.reclaimable < 0 ? `${best.name} +${gb(best.grew)} this week` : `${best.name} +${gb(best.grew)} this week, ${gb(best.reclaimable)} of it reclaimable`;
   }
 
-  function warningsFor(d: ReturnType<typeof disk>, bytes: number | null, weekAgo: number | null, diskWeekAgoUsed: number | null = null, docker: DockerCategory[] = []): string[] {
+  function warningsFor(d: ReturnType<typeof disk>, bytes: number | null, weekAgo: number | null, diskWeekAgoUsed: number | null = null, docker: DockerCategory[] = [], workspaces: DataHealth["workspaces"] = null): string[] {
     const out: string[] = [];
     const trend = diskTrend(d, diskWeekAgoUsed);
     if (d && trend) {
@@ -181,7 +230,7 @@ export function dataHealthService(
       const soon = trend.daysToFull !== null && trend.daysToFull < HEALTH_LIMITS.diskDaysToFull;
       if (fast || soon) {
         const rate = `${gb(trend.perDayBytes)} a day`;
-        const grower = biggestDockerGrower(docker);
+        const grower = biggestGrower(docker, workspaces);
         out.push(
           `The server's disk is filling up: ${gb(diskWeekAgoUsed as number)} to ${gb(d.totalBytes - d.freeBytes)} used in 7 days (${rate}, ${(trend.growthOfDisk7d * 100).toFixed(0)}% of the disk)` +
             (grower ? `, most of the growth in ${grower}` : "") +
@@ -203,7 +252,7 @@ export function dataHealthService(
     async read(): Promise<DataHealth> {
       const d = disk();
       const bytes = await dbBytes();
-      const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker } = await recordAndRead(bytes, d);
+      const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces } = await recordAndRead(bytes, d);
       const trend = diskTrend(d, diskWeekAgoUsed);
       return {
         diskHistory,
@@ -212,9 +261,10 @@ export function dataHealthService(
         database: { bytes, dayAgoBytes: dayAgo, weekAgoBytes: weekAgo, growthPercent7d: bytes !== null && weekAgo ? Math.round((bytes / weekAgo - 1) * 100) : null },
         history,
         docker,
+        workspaces,
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         slowQueries: await slowQueries(),
-        warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker),
+        warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces),
       };
     },
 
@@ -222,8 +272,8 @@ export function dataHealthService(
     async checkWarnings(): Promise<number> {
       const d = disk();
       const bytes = await dbBytes();
-      const { weekAgo, diskWeekAgoUsed, docker } = await recordAndRead(bytes, d);
-      const warnings = warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker);
+      const { weekAgo, diskWeekAgoUsed, docker, workspaces } = await recordAndRead(bytes, d);
+      const warnings = warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces);
       if (!warnings.length) return 0;
       let raised = 0;
       for (const c of await db.select({ id: companies.id }).from(companies)) {

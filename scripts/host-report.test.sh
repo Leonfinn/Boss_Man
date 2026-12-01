@@ -141,6 +141,62 @@ hasnt "$T/kfail.json" '"docker": {"images"'
 has "$T/kfail.json" '"container_status": {' # the rest of the report is still there
 rm -f "$I/src/scripts/host-report-keys.sh" "$I/src/scripts/host-report-kfail.sh"
 
+# 2d. BOS-2919: `report_docker_facts` reads `docker system df` at most once a day, does not retry a failed read every
+# tick, and never publishes a cache from another day (Dougal's infra review). Run the real function against a fake
+# docker that counts its `system df` calls, with a fake `date` that we set to control the day and the attempt hour.
+DD="$T/dfday"; mkdir -p "$DD/bin" "$DD/facts"
+cat >"$DD/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+if [[ $1 == system && $2 == df ]]; then
+  printf 'system df\n' >>"$FAKE_DF_CALLS"
+  [[ ${FAKE_DF_FAIL:-} == 1 ]] && exit 1
+  printf 'Images\t40GB\t12GB (29%%)\nBuild Cache\t30GB\t30GB (100%%)\n'
+  exit 0
+fi
+exit 0
+FAKE
+# A fake `date` for the two forms the function uses: "-u +%Y-%m-%d" (the day) and "-u +%s" (now, in seconds). Anything
+# else falls through to the real date. FAKE_DF_EPOCH sets the clock.
+cat >"$DD/bin/date" <<'FAKE'
+#!/usr/bin/env bash
+if [[ -n ${FAKE_DF_EPOCH:-} ]]; then
+  if [[ $* == "-u +%Y-%m-%d" ]]; then date -u -d "@$FAKE_DF_EPOCH" +%Y-%m-%d; exit 0; fi
+  if [[ $* == "-u +%s" ]]; then echo "$FAKE_DF_EPOCH"; exit 0; fi
+fi
+exec /bin/date "$@"
+FAKE
+chmod +x "$DD/bin/docker" "$DD/bin/date"
+dfcall() { # epoch [fail]: run the real report_docker_facts once with the fake clock; prints the system df call count
+  : >"$DD/calls"
+  (
+    eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
+    declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
+    rm -rf "$DD/facts"; mkdir -p "$DD/facts" "$DD/state"
+    STATE="$DD/state" PATH="$DD/bin:$PATH" FAKE_DF_CALLS="$DD/calls" FAKE_DF_EPOCH="$1" FAKE_DF_FAIL="${2:-}" report_docker_facts "$DD/facts"
+  )
+  wc -l <"$DD/calls" | tr -d ' '
+}
+DFKEY="$(printf 'docker.%s' "$(printf '%s\0' system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' | sha256sum | cut -c1-24)").txt"
+# Day 1000, first tick: one read, and the read is published for the reporter.
+[[ $(dfcall 86400000) == 1 ]] || fail "the first tick of the day should read docker system df once"
+[[ -s $DD/facts/$DFKEY ]] || fail "today's docker system df read was not published"
+# Same day, a later tick: no new read (at most once a day).
+[[ $(dfcall 86400300) == 0 ]] || fail "a second tick on the same day must not read docker system df again (at most once a day)"
+# Next day: one more read.
+[[ $(dfcall 172800000) == 1 ]] || fail "the first tick of the next day should read docker system df once"
+# A failed read is stamped: the next tick the same hour does not retry (no 10 s hammering every minute).
+rm -f "$DD/state"/report-docker-df.day
+[[ $(dfcall 259200000 1) == 1 ]] || fail "a failed day read should be attempted once"
+[[ $(dfcall 259200060 1) == 0 ]] || fail "a failed read must not retry on the next tick (it is stamped for the hour)"
+# An old cache is never published as today's: yesterday's text with no read today leaves the key out (the reporter then
+# writes docker.probeWhy). Set a day-old cache and stamp, make today's read fail, and check nothing is published.
+rm -rf "$DD/state" "$DD/facts"; mkdir -p "$DD/state" "$DD/facts"
+printf 'Images\t99GB\t1GB (1%%)\n' >"$DD/state/report-docker-df.txt"
+date -u -d "@$((518400000 - 86400))" +%Y-%m-%d >"$DD/state/report-docker-df.day"
+[[ $(dfcall 518400000 1) == 1 ]] || fail "a day-old cache with no read today should still make one attempt"
+[[ ! -e $DD/facts/$DFKEY ]] || fail "a cache from another day must never be published as today's figures (BOS-2919, Dougal)"
+rm -rf "$DD"
+
 # 2b. Root publishes a report only if it is JSON the server can read (Freddy, round 8): report_check, taken from the
 # deployer as it is, must agree with the server's own reader (JSON.parse, one object, "version" === 1) on every case
 # below, under each awk this machine has (Debian and Ubuntu ship mawk, others gawk or busybox). Before this, root

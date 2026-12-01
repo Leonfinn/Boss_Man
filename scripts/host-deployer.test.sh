@@ -190,9 +190,10 @@ fdreport_facts() { # dir: fills <dir>-facts from the fake docker, as root's read
       grep -q ' running$' <<<"$tids" && dkr "$1" exec "$(head -n1 <<<"$tids" | cut -d' ' -f1)" tailscale status --json
     fi
   done
-  # BOS-2919: docker system df, at most once a day, recorded under the same dk_key (the real deployer keeps the read in
-  # state/ and copies it each tick; here dkr records it like every other read). Mirrors report_docker_facts so the parity
-  # check (host-report.test.sh 2a) still holds. dkr is the helper above, which already carries its test-lines-ok marker.
+  # BOS-2919: docker system df, recorded under the same dk_key. The real deployer makes the read at most once a day
+  # (state/ cache with an attempt stamp) and copies it each tick; here the fixture's fake docker answers it every run,
+  # which is enough for the parity check (host-report.test.sh 2a) to hold: the parity is about which read the reporter
+  # asks for, not the cache. The once-a-day behaviour is tested directly against the real function in host-report.test.sh.
   dkr "$1" system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}'
 }
 req() { # target commit [id]: write a request the way the server does
