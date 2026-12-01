@@ -91,9 +91,11 @@ export function openCardLines(cards: OpenCard[], at: Date): string[] {
  * replaces; `alsoOpen` is the agent's own reason. Naming a card that is not among the open ones on this ticket does not
  * pass: the agent has to say what happens to the cards that are.
  */
-export function secondOpenCardRefusal(open: OpenCard[], input: { replaces?: string; alsoOpen?: string }, at: Date): string | null {
+export function secondOpenCardRefusal(open: OpenCard[], input: { replaces?: string | string[]; alsoOpen?: string }, at: Date): string | null {
   if (open.length === 0) return null;
-  if (input.replaces && open.some((c) => c.id === input.replaces)) return null;
+  // BOS-3183: replaces may be a list; naming any one open card on this ticket is enough to pass.
+  const named = typeof input.replaces === "string" ? [input.replaces] : (input.replaces ?? []);
+  if (named.some((id) => open.some((c) => c.id === id))) return null;
   const reason = input.alsoOpen?.trim() ?? "";
   if (reason.length >= ALSO_OPEN_MIN) return null;
   const list = openCardLines(open, at).join("\n");
