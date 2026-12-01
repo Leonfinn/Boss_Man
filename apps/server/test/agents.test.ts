@@ -5,7 +5,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { AGENT_TEMPLATES } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { teamCostLine } from "../src/services/agents.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -61,6 +61,38 @@ describe("the Agents tab (R62)", () => {
     expect(start.prompt).toContain("You report; you do not do the work");
     // The model comes from the agent's setting, which wins over any model its instructions name.
     expect(start.prompt).toContain("Your model is set in Boss Man: deepseek/deepseek-4.1-flash, with low thinking. If anything in your instructions names a different model, this setting is the right one.");
+  });
+
+  it("a Scrum Master hired from the template becomes the watchdog's when none is picked; a second keeps the first; the owner can still change it (BOS-3257)", async () => {
+    const c = (ctx = await setup());
+    const hire = async (name: string, template: string) => (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name, template })).json() as { id: string; duty: string | null };
+    const picked = async () => ((await c.req("GET", `/api/companies/${c.company.id}/watchdog`)).json() as { scrumMaster: { id: string } | null }).scrumMaster?.id ?? null;
+    expect(await picked()).toBeNull();
+    // Another template doesn't pick anybody.
+    expect((await hire("Eve", "engineer")).duty).toBeNull();
+    expect(await picked()).toBeNull();
+    // The first Scrum Master becomes the watchdog's, and the change is in the activity log.
+    const sam = await hire("Sam", "scrum-master");
+    expect(sam.duty).toBe("scrum_master");
+    expect(await picked()).toBe(sam.id);
+    const log = await c.db.select().from(activity).where(eq(activity.companyId, c.company.id));
+    expect(log.some((r) => r.kind === "settings" && r.summary.includes("Sam") && r.summary.includes("Scrum Master"))).toBe(true);
+    // A second one is hired but the company keeps the one it has.
+    const dee = await hire("Dee", "scrum-master");
+    expect(dee.duty).toBeNull();
+    expect(await picked()).toBe(sam.id);
+    // The owner can still pick somebody else in Settings.
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}/watchdog`, { scrumMasterAgentId: dee.id })).statusCode).toBe(200);
+    expect(await picked()).toBe(dee.id);
+  });
+
+  it("a company whose owner removed the Scrum Master pick gets the next template hire picked (BOS-3257)", async () => {
+    const c = (ctx = await setup());
+    const sam = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Sam", template: "scrum-master" })).json() as { id: string };
+    await c.req("PATCH", `/api/companies/${c.company.id}/watchdog`, { scrumMasterAgentId: null });
+    const dee = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Dee", template: "scrum-master" })).json() as { id: string; duty: string | null };
+    expect(sam.id).not.toBe(dee.id);
+    expect(dee.duty).toBe("scrum_master");
   });
 
   it("clears stored resume sessions when the harness or provider changes", async () => {

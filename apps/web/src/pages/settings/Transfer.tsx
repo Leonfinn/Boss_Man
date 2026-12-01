@@ -8,7 +8,9 @@ import { Section, useAction } from "./shared";
 type ImportPreview = {
   company: { name: string; nameTaken: boolean };
   counts: Record<"agents" | "skills" | "projects" | "objectives" | "features" | "toolServers" | "wikiPages" | "tickets", number>;
-  agents: Array<{ name: string; role: string; title: string | null; agentKind: string; model: string | null; instructions: string | null }>;
+  /** BOS-3268: the last three are absent from a server from before it. `imported` agents come from another tool and get a role pick. */
+  agents: Array<{ name: string; role: string; title: string | null; agentKind: string; model: string | null; instructions: string | null; imported?: boolean; suggestedTemplate?: string | null; oldToolLines?: string[] }>;
+  templates?: Array<{ id: string; title: string }>;
   skills: Array<{ name: string; renamedFrom: string | null; description: string; scripts: string[] }>;
   secrets: Array<{ name: string; envName: string; agents: string[] }>;
   projects: Array<{ name: string; verifyCommand: string | null; deepVerifyCommand: string | null }>;
@@ -54,12 +56,15 @@ export function ImportCompany({ go, onChanged }: { go: (to: string) => void; onC
   const [name, setName] = useState("");
   const [funding, setFunding] = useState("");
   const [allowStack, setAllowStack] = useState(false);
+  // BOS-3268: the owner's role pick per imported agent, by name; an agent with no entry shows its suggestion.
+  const [roles, setRoles] = useState<Record<string, string>>({});
   const [done, setDone] = useState<{ companyId: string; name: string; checklist: string[] } | null>(null);
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, "sources");
   const act = useAction();
   const look = async (z: string, n?: string) => {
     const p = await api<ImportPreview>("/api/companies/import/preview", { method: "POST", body: { zip: z, ...(n ? { name: n } : {}) } });
     setPreview(p);
+    setRoles({});
     setAllowStack(false);
     setName(p.company.name);
   };
@@ -118,7 +123,23 @@ export function ImportCompany({ go, onChanged }: { go: (to: string) => void; onC
                 <li key={a.name}>
                   <strong>{a.name}</strong>: {a.title ?? a.role}, {a.agentKind}
                   {a.model ? `, ${a.model}` : ""}
-                  {a.instructions && <ReadOnlyText text={a.instructions} label={`${a.name}'s instructions`} />}
+                  {a.imported && (
+                    <div style={{ marginTop: 4 }}>
+                      <label>
+                        Boss Man role{" "}
+                        <select aria-label={`${a.name}'s Boss Man role`} value={roles[a.name] ?? a.suggestedTemplate ?? "keep"} onChange={(e) => setRoles({ ...roles, [a.name]: e.target.value })}>
+                          {(preview.templates ?? []).map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.title}
+                            </option>
+                          ))}
+                          <option value="keep">Keep as is (the CEO gets a ticket to rewrite it)</option>
+                        </select>
+                      </label>
+                      {(roles[a.name] ?? a.suggestedTemplate ?? "keep") !== "keep" && a.instructions ? <p className="muted" style={{ fontSize: 13 }}>It gets the role's instructions; the ones it came with are kept on a wiki page.</p> : null}
+                    </div>
+                  )}
+                  {a.instructions && <ReadOnlyText text={a.instructions} label={a.imported ? `Imported instructions (${a.name})` : `${a.name}'s instructions`} />}
                 </li>
               ))}
             </ul>
@@ -227,7 +248,7 @@ export function ImportCompany({ go, onChanged }: { go: (to: string) => void; onC
               disabled={act.busy || !zip || !name.trim() || nameChanged || preview.company.nameTaken || (stackTools.length > 0 && !allowStack)}
               onClick={() =>
                 void act.run(async () => {
-                  const r = await api<{ companyId: string; name: string; checklist: string[] }>("/api/companies/import", { method: "POST", body: { zip, name: name.trim(), fundingSourceId: funding || null, allowStackServices: allowStack } });
+                  const r = await api<{ companyId: string; name: string; checklist: string[] }>("/api/companies/import", { method: "POST", body: { zip, name: name.trim(), fundingSourceId: funding || null, allowStackServices: allowStack, templates: Object.fromEntries(preview.agents.filter((a) => a.imported).map((a) => [a.name, roles[a.name] ?? a.suggestedTemplate ?? "keep"])) } });
                   setDone(r);
                   onChanged();
                 })

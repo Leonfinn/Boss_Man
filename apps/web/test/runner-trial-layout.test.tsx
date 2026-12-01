@@ -17,7 +17,8 @@ const markup = renderToStaticMarkup(
     <h2>Updates</h2>
     <p style={{ fontSize: 14 }}>Last deploy: deployed, server aaaaaaaa, 9 Nov 15:18. Switched in.</p>
     <p className="muted" style={{ fontSize: 14 }}>Up to date as of 9 Nov 15:27.</p>
-    <TrialLines trial={{ endsAt: "2026-11-09T15:33:00Z" }} wait={{ until: "2026-11-09T15:31:00Z" }} now={now} />
+    {/* BOS-3240: the longest answer, a needed update naming 12 tickets (10 and "2 more"), must still fit. */}
+    <TrialLines trial={{ endsAt: "2026-11-09T15:33:00Z" }} wait={{ until: "2026-11-09T15:31:00Z" }} now={now} runnerUpdate={{ state: "needed", words: "x", tickets: Array.from({ length: 12 }, (_, i) => `BOS-${3200 + i}`) }} />
   </section>,
 );
 const HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
@@ -108,7 +109,8 @@ describe.skipIf(!browser)("Updates trial line fits the window (BOS-953)", () => 
       const m = (await page.evaluate(measure)) as Measure;
       expect(m.trialVisible).toBe(true);
       expect(m.waitVisible).toBe(true);
-      expect(m.trialText).toContain("you can also press Build and update runners");
+      expect(m.trialText).toContain("Runner update needed: BOS-3200,");
+      expect(m.trialText).toContain("and 2 more. Press Build and update runners now");
       expect(m.waitText).toContain("You can deploy again from");
       expect(m.trialFits).toBe(true);
       expect(m.waitFits).toBe(true);
