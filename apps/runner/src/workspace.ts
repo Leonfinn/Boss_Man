@@ -936,6 +936,22 @@ export class Workspaces {
     });
   }
 
+  /**
+   * BOS-3150: the ticket's branch head, the same commit `diff` reports as `head`, read without a fetch, the repo lock or a diff:
+   * the copy's HEAD, or the branch ref when the copy is gone (reopen would rebuild the copy at that ref). Read-only: it never
+   * rebuilds a copy or syncs a branch.
+   */
+  async head(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<string> {
+    const dir = this.ticketDir(spec.ticketId);
+    const repo = this.repoDir(spec.projectId);
+    if (existsSync(path.join(dir, ".git"))) return this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
+    const none = "That ticket has no workspace or branch on this runner.";
+    if (!existsSync(path.join(repo, "HEAD"))) throw new Error(none);
+    return this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo }).catch(() => {
+      throw new Error(none);
+    });
+  }
+
   private async cloneIfMissing(spec: Pick<WorkspaceSpec, "projectId" | "repoUrl">, auth: Record<string, string>) {
     const repo = this.repoDir(spec.projectId);
     if (existsSync(path.join(repo, "HEAD"))) return this.recordUrl(repo, spec.repoUrl);
