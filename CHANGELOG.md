@@ -66,6 +66,12 @@ Release step: adding to this file is part of every release (Release Manager, on 
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
    that already holds them, and record that commit's sha. A sha from before the labels landed releases a commit with no
    labels, and the label gate refuses it. A pressed Release with the commit box blank takes the same checked commit.
+   One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
+   commit whose workflow files differ from main's, so the run then stops and asks for a newer check. So on the evening
+   before the weekly run, and again just before anyone is told to press Release, run
+   scripts/release-docs-gate.sh newest-covered on an up-to-date main. A sha means the release will take it; a refusal
+   means record the check again on a newer commit (it names the reason). The check is good however many other merges
+   come after it.
 
 8. Label the week's entries, so the What's new page says which weekly version has each group of entries (BOS-2840, with the
    label format from 2/3 and the gate from BOS-2841). On every Monday docs-vs-code check (BOS-2667), work out the next
