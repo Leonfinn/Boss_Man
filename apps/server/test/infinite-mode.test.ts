@@ -226,11 +226,9 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     const paidRun = ctx.commands.find((c) => c.agentId === normal.id)!;
     // The infinite run's cost event is dropped...
     await ctx.emit({ type: "run.cost", runId: freeRun.runId, fundingSourceId: p.id, costMicrosDelta: 12_345, model: INF });
-    await new Promise((r) => setTimeout(r, 50));
     expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, freeRun.runId))).toEqual([]);
     // ...and so is a normal run's whose model has no first-party list price (BOS-3208: a DeepSeek guess is not plan use).
     await ctx.emit({ type: "run.cost", runId: paidRun.runId, fundingSourceId: p.id, costMicrosDelta: 12_345, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
-    await new Promise((r) => setTimeout(r, 50));
     expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, paidRun.runId))).toEqual([]);
   });
 
@@ -243,7 +241,6 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     await ctx.req("POST", "/api/scheduler/tick");
     const run = ctx.commands.find((c) => c.agentId === claude.id)!;
     await ctx.emit({ type: "run.cost", runId: run.runId, fundingSourceId: p.id, costMicrosDelta: 12_345, model: "claude-sonnet-5-5" });
-    await new Promise((r) => setTimeout(r, 50));
     expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, run.runId))).toHaveLength(1);
   });
 
