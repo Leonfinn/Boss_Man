@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, hasListPrice, isInfiniteModel, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -258,6 +258,11 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         // Infinite mode (BOS-279) doesn't spend the plan's credits, so its runs add nothing to any usage or budget
         // reading. The adapter's figure for a free model is a list-price guess, not money spent.
         if (isInfiniteModel(run?.model) || isInfiniteModel(event.model)) return [];
+        // A model with no first-party list price (another provider's: Synthetic DeepSeek, a Kimi model on Ollama Cloud)
+        // has no price the plan-use figure can use. The adapter's figure for it is a guess (one 0-token Kimi run recorded
+        // $0.32), so it is left out rather than counted as plan use (BOS-3208). The runner no longer sends one; this
+        // also covers a runner image that still does. The run's cost is checked as no_list_price, which marks it skipped.
+        if (!hasListPrice(run?.model) && !hasListPrice(event.model)) return [];
         const [eng] = run?.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
         // The project the run worked on (BOS-1564), so a project spending limit counts it.
         const ticketId = run?.ticketId ?? run?.runTicketId;

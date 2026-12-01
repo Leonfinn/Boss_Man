@@ -21,7 +21,8 @@ function BudgetForecastLine({ monthMicros, monthStart, capMicros }: { monthMicro
 }
 
 type Tokens = { input: number; output: number; cacheRead?: number; cacheWrite?: number };
-type Spend = { months?: ProjectMonth[]; costCheck?: { outOfBand: number; checked: number; skipped: { model: string; reason: string; runs: number }[] }; tokens?: { month: Tokens; total: Tokens }; monthMicros: number; totalMicros: number; ticketCostCapMicros: number | null; monthlyCapMicros: number | null; monthStart: string; plan?: { provider: string; monthRuns: number; totalRuns: number; monthMicros: number; totalMicros: number }[]; topTickets: { id: string; title: string; micros: number; planMicros: number }[] };
+type FlaggedRun = { id: string; agent: string | null; ticket: string | null; model: string | null; recordedMicros: number; endedAt: string | null };
+type Spend = { months?: ProjectMonth[]; costCheck?: { outOfBand: number; checked: number; skipped: { model: string; reason: string; runs: number }[] }; flaggedRuns?: FlaggedRun[]; tokens?: { month: Tokens; total: Tokens }; monthMicros: number; totalMicros: number; ticketCostCapMicros: number | null; monthlyCapMicros: number | null; monthStart: string; plan?: { provider: string; monthRuns: number; totalRuns: number; monthMicros: number; totalMicros: number }[]; topTickets: { id: string; title: string; micros: number; planMicros: number }[] };
 const PROVIDER_NAMES: Record<string, string> = { anthropic: "Claude", openai: "Codex", synthetic: "Synthetic" };
 
 const n = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
@@ -124,6 +125,18 @@ export function ProjectBudget({ project }: { project: Project }) {
         <p role="alert" style={{ fontSize: 14, margin: "8px 0" }}>
           Check these figures: {s.costCheck.outOfBand} run{s.costCheck.outOfBand === 1 ? "" : "s"} on this project's tasks recorded a cost that does not match {s.costCheck.outOfBand === 1 ? "its" : "their"} tokens at list price, so the dollar figures here may be wrong. The CEO has been told; you do not need to do anything.
         </p>
+      )}
+      {s.costCheck && s.costCheck.outOfBand > 0 && s.flaggedRuns && s.flaggedRuns.length > 0 && (
+        <details style={{ margin: "4px 0 8px" }}>
+          <summary className="muted" style={{ fontSize: 13, cursor: "pointer" }}>Which runs they are ({s.flaggedRuns.length})</summary>
+          <ul className="muted" style={{ fontSize: 13, margin: "6px 0", paddingLeft: 18 }}>
+            {s.flaggedRuns.map((r) => (
+              <li key={r.id}>
+                {r.agent ?? "No agent"} · {r.ticket ?? "no ticket"} · {r.model ?? "unknown model"} · ${(r.recordedMicros / 1e6).toFixed(2)} recorded{r.endedAt ? ` · ${r.endedAt.slice(0, 10)}` : ""}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
       {s.costCheck && s.costCheck.skipped.length > 0 && (
         <p className="muted" style={{ fontSize: 13, margin: "4px 0" }}>

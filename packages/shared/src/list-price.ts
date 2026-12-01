@@ -6,6 +6,10 @@
 // Prices are US dollars per million tokens, Anthropic's first-party list prices. A bare alias ("opus") could be any
 // recent version of that family, so it carries a range, and the check only flags a figure outside the whole range.
 // Update this table when a model's price changes; a model missing from it is skipped (never flagged) and named.
+//
+// Fable (BOS-3208): Fable 5.2 is $8/$40 and Fable 5.1 is $10/$50 (platform.claude.com/docs/en/about-claude/pricing,
+// read 1 Dec 2026). The family alias carries both as a range, so a run that really ran 5.1 is not flagged, while a
+// recorded figure of 0.2x to 0.5x of the $10/$50 row is still caught.
 
 export type PriceRange = { lo: number; hi: number };
 export type ListPrice = { input: PriceRange; output: PriceRange };
@@ -14,7 +18,9 @@ const p = (lo: number, hi = lo): PriceRange => ({ lo, hi });
 
 /** First match wins, so specific versions come before the family's alias. Matched on the model id after any "provider/" prefix. */
 const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
-  { match: /fable/, price: { input: p(10), output: p(50) } },
+  { match: /fable-5-1/, price: { input: p(10), output: p(50) } },
+  { match: /fable-5-2|fable-5(?![0-9.-])/, price: { input: p(8), output: p(40) } },
+  { match: /fable/, price: { input: p(8, 10), output: p(40, 50) } },
   { match: /opus-5-5|opus-5\.5/, price: { input: p(4), output: p(20) } },
   { match: /opus-(5|4-[5-9]|4\.[5-9])(?![0-9])/, price: { input: p(5), output: p(25) } },
   { match: /opus-4(-1)?(?![0-9.-])|opus-4-1|opus-4\.1|opus-4-20/, price: { input: p(15), output: p(75) } },
@@ -43,6 +49,14 @@ export function listPriceFor(model: string | null | undefined): ListPrice | null
   for (const row of PRICES) if (row.match.test(bare)) return row.price;
   return null;
 }
+
+/**
+ * Whether this table knows the model's price, i.e. it is a Claude model it prices. Another provider's model (Synthetic
+ * DeepSeek, Ollama Cloud's Kimi, ...) has no first-party list price here, so the agent tool's figure for it is a guess
+ * and must not be counted as plan (subscription) use (BOS-3208). It is not flagged as out of band either: the same
+ * `no_list_price` skip, but named, so a caller that stores the checked cost says why it is left out of the plan figure.
+ */
+export const hasListPrice = (model: string | null | undefined): boolean => listPriceFor(model) !== null;
 
 export type RunTokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
 
