@@ -187,6 +187,12 @@ export function agentRunsRoutes(
     const q = z.object({ after: z.coerce.number().int().min(0).optional(), limit: z.coerce.number().int().min(1).max(1000).optional() }).parse(req.query);
     return runsSvc.transcript(id, q).catch(runErrors(reply));
   });
+  // One run's stored cost records (BOS-3290): its per-turn run.cost deltas and final run.ended usage.
+  // Owner only, like the transcript; the events hold only numbers and a model name.
+  owner.get("/api/runs/:id/cost-events", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    return runsSvc.costEvents(id).catch(runErrors(reply));
+  });
   // What each permission rule decided in one run (BOS-2185), kept 60 days.
   owner.get("/api/runs/:id/permissions", async (req) => permissionsForRun(db, IdParam.parse(req.params).id));
   // End every run going now, in every company (BOS-837): the owner's emergency stop, behind the Runs page's confirm.
