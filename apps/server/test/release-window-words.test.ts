@@ -1,0 +1,64 @@
+// BOS-3274 (row 132 of the untested-helpers page): the words for an open release window. `windowCloses` says when it
+// closes (the next Release run ends, or the UTC time limit; a run still going is the only clause then), and `windowWhy`
+// says why it is open (the record cut to 12 characters, the opening time in UTC, and the workflow folder it protects).
+// Both format a `ReleaseWindowOpen` they are given: fixed inputs here, no clock, database or network.
+import { describe, expect, it } from "vitest";
+import { windowCloses, windowWhy, type ReleaseWindowOpen } from "../src/services/release-window.js";
+
+const open = (over: Partial<ReleaseWindowOpen> = {}): ReleaseWindowOpen => ({
+  record: "a".repeat(40),
+  openedAt: "2026-12-01T10:00:00.000Z",
+  closesBy: "2026-12-03T22:00:00.000Z",
+  ...over,
+});
+
+describe("windowCloses", () => {
+  it("names the UTC date when no Release run is going", () => {
+    expect(windowCloses(open())).toBe("closes when the next Release run ends, or at 3 Dec 22:00 UTC");
+  });
+
+  it("reads the close time in UTC with a zero-padded hour and minute and an unpadded day", () => {
+    expect(windowCloses(open({ closesBy: "2026-12-01T09:05:00.000Z" }))).toBe("closes when the next Release run ends, or at 1 Dec 09:05 UTC");
+    expect(windowCloses(open({ closesBy: "2026-12-31T23:59:00.000Z" }))).toBe("closes when the next Release run ends, or at 31 Dec 23:59 UTC");
+  });
+
+  it("reads the close instant in UTC, not the string's own offset", () => {
+    expect(windowCloses(open({ closesBy: "2026-12-04T01:00:00+02:00" }))).toBe("closes when the next Release run ends, or at 3 Dec 23:00 UTC");
+  });
+
+  it("switches to the run-goes-now wording when a Release run is still going", () => {
+    expect(windowCloses(open({ runGoing: { id: 7, url: "https://github.example.com/runs/7" } }))).toBe("closes when the Release run going now ends");
+  });
+
+  it("uses the run-goes-now wording even at or past its time limit", () => {
+    expect(windowCloses(open({ closesBy: "2026-12-01T10:00:00.000Z", runGoing: { id: 7, url: "https://github.example.com/runs/7" } }))).toBe("closes when the Release run going now ends");
+  });
+});
+
+describe("windowWhy", () => {
+  it("gives the full reason with the record cut to 12 characters and the opening time in UTC", () => {
+    expect(windowWhy(open({ record: "0123456789abcdef0123456789abcdef01234567" }))).toBe(
+      "The docs check up to 0123456789ab reached main at 1 Dec 10:00 UTC. A Release can only use it while main's workflow files stay as they are, so approved changes to .github/workflows/ wait until the next Release run ends.",
+    );
+  });
+
+  it("leaves a record of 12 characters or fewer whole", () => {
+    expect(windowWhy(open({ record: "0123456789ab" }))).toBe(
+      "The docs check up to 0123456789ab reached main at 1 Dec 10:00 UTC. A Release can only use it while main's workflow files stay as they are, so approved changes to .github/workflows/ wait until the next Release run ends.",
+    );
+    expect(windowWhy(open({ record: "abc" }))).toContain("The docs check up to abc reached main");
+  });
+
+  it("reads the opening time in UTC with a zero-padded hour and minute and an unpadded day", () => {
+    expect(windowWhy(open({ openedAt: "2026-12-01T09:05:00.000Z" }))).toContain("reached main at 1 Dec 09:05 UTC.");
+    expect(windowWhy(open({ openedAt: "2026-12-31T23:59:00.000Z" }))).toContain("reached main at 31 Dec 23:59 UTC.");
+  });
+
+  it("reads the opening instant in UTC, not the string's own offset", () => {
+    expect(windowWhy(open({ openedAt: "2026-12-02T01:00:00+02:00" }))).toContain("reached main at 1 Dec 23:00 UTC.");
+  });
+
+  it("says the same thing whether or not a Release run is going", () => {
+    expect(windowWhy(open())).toBe(windowWhy(open({ runGoing: { id: 7, url: "https://github.example.com/runs/7" } })));
+  });
+});
