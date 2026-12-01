@@ -511,6 +511,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return a && live ? { ...a, deployed: live } : a;
   }
 
+  /**
+   * BOS-3038: `available` with `deployed` set to what the server runs (asRunning). The quiet-machine wait asks "has the
+   * hand update reached the server?" of this, because a by-hand card's first step pins the checkout, which moves
+   * `deployed` away from the card's from-version (the running commit) long before the rebuild has run.
+   */
+  const availableAsRunning = async (): Promise<Available | null> => asRunning(await available(), await status());
+
   /** A by-hand server update the owner may be following: an open hand card, or an approved hand-apply to-do. */
   async function handUnderway(): Promise<boolean> {
     if ((await openFor("server")).some((d) => !!(d.context as SelfDeployContext).infra)) return true;
@@ -2151,6 +2158,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     /** What the host deployer last reported: its last request's result, and what is live and on main (BOS-420's wait reads both). */
     status,
     available,
+    availableAsRunning,
     stagingLane,
     stagingStatus,
     stagingBlock,

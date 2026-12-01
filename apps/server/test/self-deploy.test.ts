@@ -2921,10 +2921,15 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Approve" })).statusCode).toBe(200);
       const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
       expect(todo!.context).toMatchObject({ commit: C, fromCommit: A });
+      // The owner chose "Quiet the machine first": a hand wait holds merge checks and runs until the update reaches the server.
+      await writeFile(path.join(c.dir, "outbox", "headroom.json"), JSON.stringify({ version: 1, writtenAt: new Date().toISOString(), availableMb: 8192, needMb: 4096 }));
+      expect((await c.req("POST", `/api/decisions/${todo!.id}/answer`, { answer: "Quiet the machine first" })).statusCode).toBe(200);
       // The owner's step 1 has pinned the checkout; the host reports the same, and the server still runs A.
       await c.available({ ...ahead, deployed: C });
       await c.selfDeploy.sync();
       expect((await byId(c, todo!.id)).status).toBe("open");
+      // Freddy's second round: pinning the checkout is not the update reaching the server, so the wait and its hold stay.
+      expect(await c.deployWait.step()).not.toBeNull();
       // rebuild-live.sh finished: the C build runs, and the to-do closes by itself.
       process.env.BOSSMAN_COMMIT = C;
       await c.available({ ...ahead, deployed: C, tip: C, running: C, commits: [], paths: [], infraPaths: [] });
