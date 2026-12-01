@@ -394,7 +394,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         .from(ticketDependencies)
         .where(or(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerTicketId, ticketId)));
       const tIds = [...new Set(rows.flatMap((r) => [r.blockedTicketId, r.blockerTicketId]).filter((x): x is string => !!x && x !== ticketId))];
-      const ts = tIds.length ? await db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, tIds)) : [];
+      const ts = tIds.length ? await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, tIds)) : [];
       const eIds = rows.flatMap((r) => (r.blockerEngagementId ? [r.blockerEngagementId] : []));
       const es = eIds.length ? await db.select({ id: engagements.id, title: engagements.title, status: engagements.status }).from(engagements).where(inArray(engagements.id, eIds)) : [];
       const dIds = rows.flatMap((r) => (r.blockerDecisionId ? [r.blockerDecisionId] : []));
@@ -408,7 +408,8 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
           .map((r) => {
             if (r.blockerTicketId) {
               const b = t(r.blockerTicketId);
-              return { dependencyId: r.id, kind: "ticket" as const, id: r.blockerTicketId, title: b?.title ?? "", state: b?.state ?? "", open: !ticketBlockerFinished({ ticketState: b?.state ?? null, mergeCommit: b?.mergeCommit ?? null, until: r.until }), until: r.until, link: `#/tickets/${r.blockerTicketId}` };
+              // number: the ticket page's top line names the blocker as the Board does ("waits on BOS-10", BOS-3163).
+              return { dependencyId: r.id, kind: "ticket" as const, id: r.blockerTicketId, number: b?.number ?? null, title: b?.title ?? "", state: b?.state ?? "", open: !ticketBlockerFinished({ ticketState: b?.state ?? null, mergeCommit: b?.mergeCommit ?? null, until: r.until }), until: r.until, link: `#/tickets/${r.blockerTicketId}` };
             }
             if (r.blockerEngagementId) {
               const e = es.find((x) => x.id === r.blockerEngagementId);

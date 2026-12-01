@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import { TicketWaitLine } from "../src/components/TicketWaitLine";
-import { waitLine, type WaitLineTicket } from "../src/ticket-wait-line";
+import { waitLine, type WaitLineBlocker, type WaitLineTicket } from "../src/ticket-wait-line";
 
 // BOS-3077: the ticket page says at the top what the ticket waits for. This lays the real line out with the real
 // styles.css under the page heading, in a headless browser at the owner's two devices and a 390 phone, and checks the
@@ -49,13 +49,23 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const merged: WaitLineTicket = { systemState: "watching", watchingFor: "No spam message reaches the inbox for three days", watchUntil: "2026-12-01T09:00:00Z" };
 const blockedUntil: WaitLineTicket = { systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "the vendor ships the fix on 12/2, then the agent retries the import" };
 const checking: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" };
-const watchingWithCard: WaitLineTicket = { ...merged };
-const states = { watching: merged, "watching-card": watchingWithCard, "blocked-until": blockedUntil, checking };
 // BOS-3157: the same watching facts, with an open owner card, in a block of its own.
 const card = { id: "card-1", question: "Shall I keep watching another week?" };
+// BOS-3163: a Blocked task that waits on another task (linked) or on an event.
+const onTask: WaitLineTicket = { systemState: "blocked" };
+const onTaskLinks: WaitLineBlocker[] = [{ kind: "ticket", id: "b1", number: 10, ref: "FERN-10", state: "watching", open: true, until: "done", link: "#/tickets/b1" }];
+const onEvent: WaitLineTicket = { systemState: "blocked", watchTrigger: "server_update" };
+const states: Record<string, [WaitLineTicket, WaitLineBlocker[], typeof card | null]> = {
+  watching: [merged, [], null],
+  "watching-card": [merged, [], card],
+  "blocked-until": [blockedUntil, [], null],
+  checking: [checking, [], null],
+  "blocked-on-ticket": [onTask, onTaskLinks, null],
+  "blocked-on-event": [onEvent, [], null],
+};
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${Object.entries(states)
-  .map(([k, t]) => `<section data-state="${k}"><header class="page-head"><div><p class="label">Fernleaf · task · FERN-18</p><h1>A ticket title</h1></div></header>${renderToStaticMarkup(<TicketWaitLine wait={waitLine(t, false, k === "watching-card" ? card : null)!} />)}</section>`)
+  .map(([k, [t, w, c]]) => `<section data-state="${k}"><header class="page-head"><div><p class="label">Fernleaf · task · FERN-18</p><h1>A ticket title</h1></div></header>${renderToStaticMarkup(<TicketWaitLine wait={waitLine(t, false, w, c)!} />)}</section>`)
   .join("")}</main></body></html>`;
 
 const read = () =>
@@ -69,6 +79,11 @@ const read = () =>
       overflow: line.scrollWidth - line.clientWidth,
       pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       inside: r.left >= -0.5 && r.right <= window.innerWidth + 0.5,
+      // BOS-3163: the blocking task's link, laid out inside the line.
+      linkInside: (() => {
+        const a = line.querySelector("a")?.getBoundingClientRect();
+        return a ? a.width > 0 && a.left >= r.left - 0.5 && a.right <= r.right + 0.5 : null;
+      })(),
     };
   });
 
@@ -94,7 +109,11 @@ describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-30
           expect(g.overflow).toBeLessThanOrEqual(1);
           expect(g.pageOverflow).toBeLessThanOrEqual(1);
           expect(g.inside).toBe(true);
+          // A linked line (the blocking task, or the open card) keeps its link inside the line.
+          expect(g.linkInside).toBe(g.state === "blocked-on-ticket" || g.state === "watching-card" ? true : null);
         }
+        expect(got.find((g) => g.state === "blocked-on-ticket")?.text).toMatch(/^Blocked: waits on FERN-10 \(merged, watching\)\./);
+        expect(got.find((g) => g.state === "blocked-on-event")?.text).toMatch(/^Blocked: waits for the next server update\./);
         // BOS-3157: with a card open on the ticket, the line names the question and links to it, and never says nothing is needed.
         const withCard = got.find((g) => g.state === "watching-card")!;
         expect(withCard.text).toContain("One question needs your answer: Shall I keep watching another week?.");

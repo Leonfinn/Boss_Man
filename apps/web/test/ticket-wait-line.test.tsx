@@ -5,7 +5,8 @@ import type { Company } from "../src/api";
 import { Ticket } from "../src/pages/Ticket";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { waitLine, watchingWords } from "../src/ticket-wait-line";
+import { waitLine, watchingWords, type WaitLineBlocker } from "../src/ticket-wait-line";
+import { blockGroupKey } from "@boss-man/shared";
 import { stubFetchByUrl } from "./stub-fetch";
 
 // BOS-3077: the ticket page says at the top what the ticket waits for, as the Board card does.
@@ -125,6 +126,59 @@ describe("waitLine", () => {
   });
 });
 
+// BOS-3163: a Blocked ticket that waits on a task or an event says so at the top, in the Board group line's words.
+const blocker = (over: Partial<WaitLineBlocker>): WaitLineBlocker => ({ kind: "ticket", id: "b1", number: 10, ref: "FERN-10", state: "review", open: true, until: "merged", link: "#/tickets/b1", ...over });
+const boardWhat = (t: Parameters<typeof blockGroupKey>[0]) => blockGroupKey(t, Date.now(), (n) => (n ? `FERN-${n}` : null)).what;
+
+describe("waitLine for a Blocked ticket's task or event (BOS-3163)", () => {
+  it("names and links the task, with the same words the Board group builds", () => {
+    const w = waitLine({ systemState: "blocked" }, false, [blocker({})])!;
+    expect(w.kind).toBe("blocked-on-ticket");
+    expect(`${w.text}${w.link!.label}${w.link!.after}`).toBe("Blocked: waits on FERN-10 (in review).");
+    expect(w.link!.label).toBe(boardWhat({ systemState: "blocked", blockedBy: [{ ticketId: "b1", ticketNumber: 10, ticketState: "review", engagementId: null, decisionId: null }] }));
+    expect(w.link!.href).toBe("#/tickets/b1");
+    expect(w.ownerAction).toMatch(/carries on by itself when that task is merged/);
+  });
+  it("a merged blocker still being watched reads 'merged, watching', and 'done' waits say done", () => {
+    const w = waitLine({ systemState: "blocked" }, false, [blocker({ state: "watching", until: "done" })])!;
+    expect(w.link!.label).toBe("FERN-10 (merged, watching)");
+    expect(w.ownerAction).toMatch(/when that task is done/);
+  });
+  it("picks the lowest-numbered open task, as the Board does, and skips finished ones", () => {
+    const w = waitLine({ systemState: "blocked" }, false, [blocker({ id: "b3", number: 30, ref: "FERN-30", link: "#/tickets/b3" }), blocker({ id: "b2", number: 20, ref: "FERN-20", link: "#/tickets/b2" }), blocker({ open: false })])!;
+    expect(w.link).toMatchObject({ label: "FERN-20 (in review)", href: "#/tickets/b2" });
+  });
+  it("a task blocker wins over a date, as on the Board", () => {
+    expect(waitLine({ systemState: "blocked", blockedUntil: "2099-01-01T00:00:00Z" }, false, [blocker({})])?.kind).toBe("blocked-on-ticket");
+  });
+  it("names the event", () => {
+    const w = waitLine({ systemState: "blocked", watchTrigger: "server_update" }, false)!;
+    expect(w.kind).toBe("blocked-on-event");
+    expect(w.text).toBe(`Blocked: waits for ${boardWhat({ systemState: "blocked", watchTrigger: "server_update" })}.`);
+    expect(w.text).toBe("Blocked: waits for the next server update.");
+  });
+  it("an open card is left to the cards box at the top, so no task or event line", () => {
+    expect(waitLine({ systemState: "blocked", watchTrigger: "server_update" }, false, [blocker({ kind: "decision", id: "d1", number: null, ref: null })])).toBeNull();
+  });
+  it("a ticket not in Blocked gets no blocked line even with links", () => {
+    expect(waitLine({ systemState: "in_progress" }, false, [blocker({})])).toBeNull();
+  });
+});
+
+describe("ticket page: Blocked on a task or an event (BOS-3163)", () => {
+  it("shows the task at the top, linked", async () => {
+    show({ systemState: "blocked", ref: "FERN-19" }, [{ dependencyId: "x", kind: "ticket", id: "b1", number: 10, title: "Other", state: "watching", open: true, until: "done", link: "#/tickets/b1" }]);
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toMatch(/^Blocked: waits on FERN-10 \(merged, watching\)\./);
+    expect(line.querySelector("a")?.getAttribute("href")).toBe("#/tickets/b1");
+  });
+  it("shows the event at the top", async () => {
+    show({ systemState: "blocked", ref: "FERN-24", watchTrigger: "server_update" });
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toMatch(/^Blocked: waits for the next server update\. Nothing for you to do/);
+  });
+});
+
 describe("watching line and an open owner card (BOS-3157)", () => {
   const watching = { systemState: "watching", mergeCommit: "a", watchingFor: "No spam reaches the inbox", watchUntil: dec1 };
   const card = { id: "card-1", question: "Shall I keep watching another week?" };
@@ -137,7 +191,7 @@ describe("watching line and an open owner card (BOS-3157)", () => {
   });
 
   it("names the open question and links to its card, instead of saying nothing is needed", () => {
-    const line = waitLine(watching, false, card)!;
+    const line = waitLine(watching, false, [], card)!;
     expect(line.kind).toBe("watching");
     expect(line.text).toContain("Watching for: No spam reaches the inbox");
     expect(line.text).toContain(`One question needs your answer: ${card.question}.`);

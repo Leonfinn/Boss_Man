@@ -1,4 +1,4 @@
-import { isParkedByDate, watchEndsAt } from "@boss-man/shared";
+import { blockGroupKey, isParkedByDate, watchEndsAt } from "@boss-man/shared";
 import { dayAndTimeWords, dayWords } from "./dates";
 
 /** The facts of a ticket the wait line reads (all already in the ticket page's data). */
@@ -15,7 +15,12 @@ export type WaitLineTicket = {
   /** A standing, repeated job: parked (not blocked) while its date is ahead. */
   recurring?: boolean | null;
   checkHoldAt?: string | null;
+  /** The event (WATCH_TRIGGERS) a blocked ticket waits for (BOS-3163). */
+  watchTrigger?: string | null;
 };
+
+/** What the ticket still waits on, from the page's links request (only the open ones count, as on the Board). */
+export type WaitLineBlocker = { kind: "ticket" | "engagement" | "decision"; id: string; number?: number | null; ref: string | null; state: string; open: boolean; until?: "merged" | "done"; link: string };
 
 /**
  * BOS-3162: the words for a ticket in Blocked with a date. A repeating job whose date is still ahead is "Parked until 5 Dec"
@@ -32,7 +37,15 @@ export function blockedUntilWords(t: { recurring?: boolean | null; blockedUntil?
 /** BOS-3157: the open owner card a ticket waits on, so the watching line can ask for it instead of saying nothing is needed. */
 export type OpenOwnerCard = { id: string; question: string };
 
-export type WaitLine = { kind: "watching" | "go-live" | "blocked-until" | "checking"; text: string; ownerAction: string; /** BOS-3157: the card's link when one is open on the ticket. */ cardLink?: string };
+export type WaitLine = {
+  kind: "watching" | "go-live" | "blocked-until" | "checking" | "blocked-on-ticket" | "blocked-on-event";
+  text: string;
+  ownerAction: string;
+  /** BOS-3163: the task it waits on, linked, after `text`; `after` closes the sentence. */
+  link?: { label: string; href: string; after: string };
+  /** BOS-3157: the card's link when one is open on the ticket. */
+  cardLink?: string;
+};
 
 /** The Board card's "Watching for: … · until …" words, shared so the card and the ticket page can't drift apart (BOS-3077). Ends without a full stop. */
 export function watchingWords(t: { watchingFor?: string | null; watchUntil?: string | null; watchEndsAt?: string | null }): string {
@@ -44,7 +57,7 @@ export function watchingWords(t: { watchingFor?: string | null; watchUntil?: str
  * words (BOS-1907 "Watching for", BOS-2934 go-live, BOS-1906 "Being checked"), and whether the owner has anything to do.
  * Null when the ticket waits for nothing a card would name (the page already says the rest).
  */
-export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, ownerCard: OpenOwnerCard | null = null, now: number = Date.now()): WaitLine | null {
+export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitLineBlocker[] = [], ownerCard: OpenOwnerCard | null = null, now: number = Date.now()): WaitLine | null {
   if (t.systemState === "watching") {
     // The go-live card note (BOS-1546) already says this in its own box.
     if (t.goLiveNote) return null;
@@ -55,6 +68,18 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, ownerCard: Ope
     const words = watchingWords({ watchingFor: t.watchingFor, watchUntil: t.watchUntil, watchEndsAt: end?.toISOString() ?? null });
     if (ownerCard) return { kind: "watching", text: `Merged and live. ${words}. One question needs your answer: ${ownerCard.question}.`, ownerAction: "Nothing is stuck: the work itself is fine; the card below is the only step.", cardLink: `#/decisions/${ownerCard.id}` };
     return { kind: "watching", text: `Merged and live. ${words}.`, ownerAction: "Nothing is stuck. This is not blocked and nothing here asks anything of you." };
+  }
+  if (t.systemState === "blocked") {
+    // BOS-3163: a task or an event, in the Board group line's words (blockGroupKey: same order, same "BOS-10 (in review)").
+    // A card is shown by its own box at the top (TicketOpenCards), and a date by the line below, so those fall through.
+    const open = waitsOn.filter((w) => w.open);
+    const blockedBy = open.map((w) => ({ ticketId: w.kind === "ticket" ? w.id : null, ticketNumber: w.kind === "ticket" ? (w.number ?? null) : null, ticketState: w.kind === "ticket" ? w.state : null, engagementId: w.kind === "engagement" ? w.id : null, decisionId: w.kind === "decision" ? w.id : null }));
+    const g = blockGroupKey({ ...t, blockedBy }, now, (n) => (n ? (open.find((w) => w.kind === "ticket" && w.number === n)?.ref ?? null) : null));
+    if (g.kind === "ticket") {
+      const b = open.find((w) => `ticket:${w.id}` === g.key)!;
+      return { kind: "blocked-on-ticket", text: "Blocked: waits on ", link: { label: g.what, href: b.link, after: "." }, ownerAction: `Nothing for you to do. It carries on by itself when that task is ${b.until === "merged" ? "merged" : "done"}.` };
+    }
+    if (g.kind === "event") return { kind: "blocked-on-event", text: `Blocked: waits for ${g.what}.`, ownerAction: "Nothing for you to do. Its agent is woken when that happens." };
   }
   if (t.systemState === "blocked" && t.blockedUntil) {
     // BOS-3162: a repeating job waiting for its date is parked, not blocked (the Board's "Parked until" lane).
