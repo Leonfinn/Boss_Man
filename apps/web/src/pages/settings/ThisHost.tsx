@@ -257,7 +257,7 @@ export function NetguardAllow() {
   return (
     <Section id="netguard-allow-h" title="Network guard">
       <p className="muted" style={{ fontSize: 14 }}>
-        Two lists: the addresses Boss Man opens for your runners by itself, and any extra addresses you added in your .env. This page only reports; it never changes .env.
+        The addresses Boss Man opens for your runners by itself, any extra addresses you added in your .env, and the extra addresses you open for one company at the bottom. The first two only report; this page never changes .env.
       </p>
       {r.mode === "off" && <p>The network guard is turned off (BOSSMAN_NETGUARD=off), so these lists aren't used.</p>}
       <h3 style={{ fontSize: 15, fontWeight: 600 }}>Allowed automatically</h3>
