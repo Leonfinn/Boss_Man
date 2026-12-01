@@ -62,35 +62,44 @@ const waitAtTop = (page: Page) =>
     return r.top >= 0 && r.top < 48;
   }, { timeout: 5_000 });
 
-describe.skipIf(skip)("a strip link lands a lane at the top on a phone (BOS-3164, real page)", () => {
-  it("phone-380: tapping \"watching\" puts the lane heading at the top with its first card showing", async () => {
-    const page = await open(380, 800);
-    try {
-      // Before the tap: the lane is below the fold, so the page has to scroll to reach it (the owner's case).
-      const before = await measure(page);
-      expect(before.headingTop, "the lane starts below the fold").toBeGreaterThan(800);
+const shot = async (page: Page, dir: string | undefined, name: string) => {
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  await page.screenshot({ path: path.join(dir, `bos-3164-${name}.png`) });
+};
 
-      await page.evaluate(() => (document.querySelector('[data-testid="standing-watching"]') as HTMLElement).click());
-      await waitAtTop(page);
+// The ticket's criteria: 390 px (a phone) and 1550 px (a desktop). At each, a before shot (the strip, the lane not yet
+// reached), then the tap, then the after shot with the heading measured inside the top quarter of the screen.
+const cases: Array<[string, number, number]> = [["390", 390, 844], ["1550", 1550, 1000]];
 
-      const after = await measure(page);
-      // The heading sits at the top of the screen, not on its last line.
-      expect(after.headingTop, "heading at the top").toBeGreaterThanOrEqual(0);
-      expect(after.headingTop, "heading not on the last line").toBeLessThan(48);
-      // Its first card is in view below the heading.
-      expect(after.cardTop, "a card is in the lane").not.toBeNull();
-      expect(after.cardTop!, "first card below the heading").toBeGreaterThan(after.headingBottom);
-      expect(after.cardTop!, "first card inside the screen").toBeLessThan(after.viewport);
-
+describe.skipIf(skip)("a strip link lands a lane at the top (BOS-3164, real page)", () => {
+  for (const [label, w, h] of cases) {
+    it(`${label}px: tapping "watching" puts the lane heading in the top quarter with its first card showing`, async () => {
+      const page = await open(w, h);
       const dir = process.env.BOSSMAN_SCRATCH;
-      if (dir) {
-        mkdirSync(dir, { recursive: true });
-        await page.screenshot({ path: path.join(dir, "bos-3164-after-phone-380.png") });
+      try {
+        const before = await measure(page);
+        await shot(page, dir, `before-${label}`);
+
+        await page.evaluate(() => (document.querySelector('[data-testid="standing-watching"]') as HTMLElement).click());
+        await waitAtTop(page);
+        await shot(page, dir, `after-${label}`);
+
+        const after = await measure(page);
+        // The heading sits in the top quarter of the screen, not on its last line.
+        expect(after.headingTop, "heading at the top").toBeGreaterThanOrEqual(0);
+        expect(after.headingTop, "heading in the top quarter").toBeLessThan(h / 4);
+        // Its first card is in view below the heading.
+        expect(after.cardTop, "a card is in the lane").not.toBeNull();
+        expect(after.cardTop!, "first card below the heading").toBeGreaterThan(after.headingBottom);
+        expect(after.cardTop!, "first card inside the screen").toBeLessThan(after.viewport);
+        // The tap actually moved the view (it was below before, or at least not already there).
+        if (before.headingTop > h) expect(after.headingTop).toBeLessThan(before.headingTop);
+      } finally {
+        await page.close();
       }
-    } finally {
-      await page.close();
-    }
-  }, 60_000);
+    }, 60_000);
+  }
 
   it("foldable-720: tapping \"watching\" puts the lane heading at the top", async () => {
     const page = await open(720, 900);
