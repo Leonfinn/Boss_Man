@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, isLiveCheckWait, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, groupBlocked, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -723,10 +723,10 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
             {buildWords(t.build)}
           </span>
         )}
-        {isLiveCheckWait(t) && <span className="tag green">Merged</span>}
-        {isLiveCheckWait(t) && t.goLiveWaiting && <span className="tag" title={GO_LIVE_EXPLAINED}>Waiting for go-live</span>}
-        {isLiveCheckWait(t) && watchNoDateDays(t) !== null && <span className="tag amber">No date · {watchNoDateDays(t)} days</span>}
-        {t.wipExempt === "busy" && !isLiveCheckWait(t) && <span className="tag">Agent busy</span>}
+        {t.systemState === "watching" && <span className="tag green">Merged</span>}
+        {t.systemState === "watching" && t.goLiveWaiting && <span className="tag" title={GO_LIVE_EXPLAINED}>Waiting for go-live</span>}
+        {t.systemState === "watching" && watchNoDateDays(t) !== null && <span className="tag amber">No date · {watchNoDateDays(t)} days</span>}
+        {t.wipExempt === "busy" && t.systemState !== "watching" && <span className="tag">Agent busy</span>}
         {t.hold && (
           <span className="tag amber" title={t.hold.reason}>
             Held: {t.hold.label}
@@ -761,7 +761,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
         </span>
       )}
       {t.systemState === "ready" && <QueuedBehindLine refs={t.queuedBehind} who={first} />}
-      {t.wipExempt && t.wipExempt !== "live" && !isLiveCheckWait(t) && (
+      {t.wipExempt && t.wipExempt !== "live" && t.systemState !== "watching" && (
         <span className={t.wipExempt === "busy" ? "state-line" : "note"} title="This ticket can't move right now, so it doesn't count towards the work-in-progress limit.">
           {t.wipExempt === "busy" ? (
             <>
@@ -843,7 +843,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
           {t.goLiveNote.cardId && <a href={`#/decisions/${t.goLiveNote.cardId}`}>Open the card</a>}
         </span>
       )}
-      {isLiveCheckWait(t) && !t.goLiveNote && (
+      {t.systemState === "watching" && !t.goLiveNote && (
         <span className="state-line" data-testid="board-live-check-note">
           <span className="ico" aria-hidden="true">👁</span>
           <span>
@@ -1026,18 +1026,15 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const nowMs = Date.now();
   const laneList = (board.data?.columns ?? []).flatMap((col): Array<{ col: typeof col; tickets: typeof col.tickets; mine: boolean; merging?: boolean; held?: boolean; liveCheck?: boolean; checking?: boolean; parkedUntil?: boolean }> => {
     const open = col.tickets.filter((t) => !t.waitingOnOwner);
-    // BOS-1636: merged work in Blocked that only waits for its after-merge check is not stuck: its own lane, shown only when there is some.
-    // BOS-1907: the lane is "Merged" (BOS-2965). A merged ticket still in In progress (merged before the change) shows here too.
-    // DR-080 (BOS-3108): the Watching column's tickets show in that same lane until step B gives the column its own view,
-    // so each card shows once; the column itself adds no lane.
+    // DR-080 step B (BOS-3110): merged work waiting for its after-merge check is in the stored Watching state. The Watching
+    // column is the "Merged" lane (BOS-1636, BOS-2965), shown only when there is some; Blocked holds only real blocks.
+    if (col.systemState === "watching") return open.length ? [{ col, tickets: open, mine: false, liveCheck: true }] : [];
     if (col.systemState === "blocked") {
-      const live = [...open.filter(isLiveCheckWait), ...(board.data?.columns ?? []).filter((c) => c.systemState === "in_progress" || c.systemState === "watching").flatMap((c) => c.tickets.filter((t) => !t.waitingOnOwner && isLiveCheckWait(t)))];
       // BOS-3106: a recurring job parked until its date is not stuck: its own lane, apart from the real blocks and from the Blocked count.
       const parkedUntil = open.filter((t) => blockBucket(t, nowMs) === "parked");
-      return [{ col, tickets: open.filter((t) => blockBucket(t, nowMs) === "waiting"), mine: false }, ...(live.length ? [{ col, tickets: live, mine: false, liveCheck: true }] : []), ...(parkedUntil.length ? [{ col, tickets: parkedUntil, mine: false, parkedUntil: true }] : [])];
+      return [{ col, tickets: open.filter((t) => blockBucket(t, nowMs) === "waiting"), mine: false }, ...(parkedUntil.length ? [{ col, tickets: parkedUntil, mine: false, parkedUntil: true }] : [])];
     }
-    if (col.systemState === "watching") return [];
-    if (col.systemState === "in_progress") return [{ col, tickets: open.filter((t) => !isLiveCheckWait(t)), mine: false }];
+    if (col.systemState === "in_progress") return [{ col, tickets: open, mine: false }];
     // BOS-1909: in Ready the "Next up" tickets (an agent's one waiting start) sit on top.
     if (col.systemState === "ready") return [{ col, tickets: [...open].sort((a, b) => Number(!!b.nextUp) - Number(!!a.nextUp)), mine: false }];
     if (col.systemState !== "review") return [{ col, tickets: open, mine: false }];

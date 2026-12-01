@@ -4,7 +4,7 @@
 // allowed actions run here too, so the hourly cap, the log and undo hold whichever way they're
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, or, sql } from "drizzle-orm";
-import { GO_LIVE_WAIT_MAX_MS, currentReportSamples, handOverRefusal, inWatch, splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { GO_LIVE_WAIT_MAX_MS, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import type { AlertInput } from "./alert-ladder.js";
@@ -345,12 +345,29 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const holdEnds = new Map<string, number>();
     for (const h of await db.select({ ticketId: reviewHolds.ticketId, closedAt: reviewHolds.closedAt }).from(reviewHolds).where(and(inArray(reviewHolds.ticketId, ids), isNotNull(reviewHolds.closedAt))))
       holdEnds.set(h.ticketId, Math.max(holdEnds.get(h.ticketId) ?? 0, h.closedAt!.getTime()));
+    // BOS-3154: a review-loop escalation the CEO has taken up (the Scrum Master's escalate, or Boss Man's after two snoozes) or a
+    // review-loop card that was answered settles the loop: only send-backs after it count, so it does not fire again on the same ones.
+    const settledAt = new Map<string, number>();
+    const settle = (ticketId: string | null, at: Date | null) => {
+      if (ticketId && at) settledAt.set(ticketId, Math.max(settledAt.get(ticketId) ?? 0, at.getTime()));
+    };
+    for (const a of await db
+      .select({ ticketId: watchdogActions.ticketId, createdAt: watchdogActions.createdAt })
+      .from(watchdogActions)
+      .innerJoin(watchdogFlags, eq(watchdogFlags.id, watchdogActions.flagId))
+      .where(and(inArray(watchdogActions.ticketId, ids), eq(watchdogFlags.rule, "review_loop"), inArray(watchdogActions.kind, ["escalate", "auto_escalate"]), isNull(watchdogActions.undoneAt), notRecorded)))
+      settle(a.ticketId, a.createdAt);
+    for (const d of await db
+      .select({ context: decisions.context, answeredAt: decisions.answeredAt })
+      .from(decisions)
+      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), sql`${decisions.context}->>'type' = 'review_loop'`, isNotNull(decisions.answeredAt))))
+      settle((d.context as { ticketId?: string }).ticketId ?? null, d.answeredAt);
     const bounces = new Map<string, number>();
     for (const r of await db
       .select({ ticketId: ticketReviews.ticketId, createdAt: ticketReviews.createdAt })
       .from(ticketReviews)
       .where(and(inArray(ticketReviews.ticketId, ids), eq(ticketReviews.verdict, "changes_requested"))))
-      if (r.createdAt.getTime() > (holdEnds.get(r.ticketId) ?? 0)) bounces.set(r.ticketId, (bounces.get(r.ticketId) ?? 0) + 1);
+      if (r.createdAt.getTime() > Math.max(holdEnds.get(r.ticketId) ?? 0, settledAt.get(r.ticketId) ?? 0)) bounces.set(r.ticketId, (bounces.get(r.ticketId) ?? 0) + 1);
     const runRows = await db
       .select({ id: runs.id, ticketId: runs.ticketId, agentId: runs.agentId, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome })
       .from(runs)
@@ -472,11 +489,6 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const nums = await db.select({ number: tickets.number }).from(tickets).where(inArray(tickets.id, ids));
       heldBehind.set(r.id, nums.map((n) => ticketRef(c?.prefix, n.number) ?? `#${n.number}`));
     }
-    // BOS-3104: a check ticket's watch runs from its build's go-live; the build is often done already, so not in `rows`.
-    const buildIds = [...new Set(rows.flatMap((r) => (r.checksTicketId ? [r.checksTicketId] : [])))];
-    const builds = new Map(
-      (buildIds.length ? await db.select({ id: tickets.id, mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt }).from(tickets).where(inArray(tickets.id, buildIds)) : []).map((b) => [b.id, b]),
-    );
     const snapTickets: SnapTicket[] = rows.map((r) => ({
       queuedBehind: queuedBehind.get(r.id),
       heldBehind: heldBehind.get(r.id),
@@ -487,9 +499,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       stateChangedAt: r.stateChangedAt,
       blockedUntil: r.blockedUntil,
       // Waiting for go-live (BOS-1021) is a plan, not a stall; after GO_LIVE_WAIT_MAX_MS nobody may have deployed, so it counts again.
-      // BOS-1907: a merged ticket is quiet until its watch ends (the agent's date, else 14 days after go-live); then the usual hand-offs apply.
-      // BOS-3104: and a check ticket whose build is merged, until its own date or the default from the build's go-live.
-      watching: inWatch(r, r.checksTicketId ? builds.get(r.checksTicketId) : null, now()),
+      // DR-080 step B: a watching ticket is skipped by state in watchdog-rules; no derived "watching" flag is sent.
       scheduled: !!r.monitorAt || (!!r.goLiveWait && !!r.goLiveWaitSince && Date.now() - r.goLiveWaitSince.getTime() < GO_LIVE_WAIT_MAX_MS) || (!!r.assigneeAgentId && waiting.has(`${r.assigneeAgentId}:${r.id}`)),
       awaitingPlan: r.planFirst && !r.planApprovedAt,
       withOwner: withOwner.has(r.id),

@@ -206,7 +206,7 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     const c = (ctx = await setup());
     const a = await c.company("App Co", "app-co");
     const [p] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
-    const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: a.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: a.ceo, systemState: "blocked", mergeCommit: "a".repeat(40), watchingFor, watchTrigger }).returning();
+    const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: a.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: a.ceo, systemState: "watching", mergeCommit: "a".repeat(40), watchingFor, watchTrigger }).returning();
     const [byTrigger] = await watch(901, "the next runner update", "runner_update");
     const [byWords] = await watch(902, "the next real runner update ends by itself", null);
     await watch(903, "a server update", "server_update");

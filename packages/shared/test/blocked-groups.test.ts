@@ -8,8 +8,7 @@ const blocked = (over: Partial<BlockWaitInput> = {}): BlockWaitInput => ({ syste
 const on = (n: number, state = "review") => ({ ticketId: `t${n}`, ticketNumber: n, ticketState: state, engagementId: null, decisionId: null });
 
 describe("blockBucket", () => {
-  it("merged work and recurring jobs parked by date are not blocked", () => {
-    expect(blockBucket(blocked({ mergeCommit: "a".repeat(40) }), NOW)).toBe("merged");
+  it("recurring jobs parked by date are not blocked (merged work is in the Watching state, not here)", () => {
     expect(blockBucket(blocked({ recurring: true, blockedUntil: "2026-12-01T00:00:00Z" }), NOW)).toBe("parked");
     expect(blockBucket(blocked(), NOW)).toBe("waiting");
   });

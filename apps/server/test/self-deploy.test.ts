@@ -270,7 +270,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const [co] = await c.db.select().from(companies).limit(1);
     const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co!.id), eq(agents.role, "ceo")));
     const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
-    const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: ceo!.id, systemState: "blocked", mergeCommit: A, watchingFor, watchTrigger }).returning();
+    const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: ceo!.id, systemState: "watching", mergeCommit: A, watchingFor, watchTrigger }).returning();
     const [byTrigger] = await watch(801, "the next server update", "server_update");
     // A watch set before the trigger existed names the update only in words.
     const [byWords] = await watch(802, "the next real server update where the owner presses Ask agents to wrap up", null);
@@ -2778,7 +2778,7 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
       const [co] = await c.db.select().from(companies).limit(1);
       const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co!.id), eq(agents.role, "ceo")));
       const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
-      const watch = (number: number, trigger: string) => c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: ceo!.id, systemState: "blocked", mergeCommit: "a".repeat(40), watchingFor: "host script live", watchTrigger: trigger }).returning();
+      const watch = (number: number, trigger: string) => c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: ceo!.id, systemState: "watching", mergeCommit: "a".repeat(40), watchingFor: "host script live", watchTrigger: trigger }).returning();
       const [w] = await watch(701, "host_script_live");
       await watch(702, "gate_ci_failed");
       const woken = async () => (await c.db.select().from(wakes)).filter((x) => x.reason === "watch trigger");

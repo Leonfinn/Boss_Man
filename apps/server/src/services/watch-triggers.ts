@@ -1,10 +1,11 @@
 // BOS-2288: a ticket in "Merged, watching" may name the event that wakes it (set_ticket_state watching_for +
 // watch_trigger). When the event happens, the watchers of that trigger are woken once each, on their own ticket.
 // BOS-2082 sat watching while 20 GitHub runs failed and nothing woke its owner; this closes that gap.
-import { and, eq, gte, isNotNull, isNull, lte, ne, or } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, or } from "drizzle-orm";
 import { WATCH_TRIGGERS, type WatchTrigger } from "@boss-man/shared";
 import { tickets, updateHolds } from "../db/schema.js";
 import type { Db } from "../db/client.js";
+import { markFired, pruneEndedSubscriptions, subscribersOf } from "./event-subscriptions.js";
 
 export type WatchNotify = (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
 
@@ -36,24 +37,29 @@ const UPDATE_WORDS: Partial<Record<WatchTrigger, RegExp>> = {
 export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trigger: WatchTrigger, detail: string, opts?: { exceptTicketId?: string }): Promise<number> {
   if (!notify || !WATCH_TRIGGERS.includes(trigger)) return 0;
   const words = UPDATE_WORDS[trigger];
+  // BOS-3111: the subscription table is the record of who waits on which event; the trigger column and the words stay
+  // as a second way in during the move (one wake per ticket either way).
+  await pruneEndedSubscriptions(db).catch(() => undefined);
+  const subs = await subscribersOf(db, trigger);
   const rows = await db
     .select({ id: tickets.id, agentId: tickets.assigneeAgentId, title: tickets.title, watchingFor: tickets.watchingFor, watchTrigger: tickets.watchTrigger })
     .from(tickets)
     .where(
       and(
-        words ? or(eq(tickets.watchTrigger, trigger), and(isNull(tickets.watchTrigger), isNotNull(tickets.watchingFor))) : eq(tickets.watchTrigger, trigger),
+        or(words ? or(eq(tickets.watchTrigger, trigger), and(isNull(tickets.watchTrigger), isNotNull(tickets.watchingFor))) : eq(tickets.watchTrigger, trigger), subs.length ? inArray(tickets.id, subs) : undefined),
         isNotNull(tickets.assigneeAgentId),
         // BOS-2417: a check ticket that took the watch of its parent (closed at go-live) has no merge of its own.
-        // DR-080: Watching is where these wait now; Blocked with a merge until the watching sweep has moved the old rows.
-        or(eq(tickets.systemState, "watching"), and(eq(tickets.systemState, "blocked"), isNotNull(tickets.mergeCommit)), and(ne(tickets.systemState, "done"), isNotNull(tickets.checksTicketId))),
+        // DR-080 step B: Watching is where these wait, read from the stored state alone.
+        or(eq(tickets.systemState, "watching"), and(ne(tickets.systemState, "done"), isNotNull(tickets.checksTicketId))),
       ),
     );
   let woken = 0;
   for (const r of rows) {
     if (!r.agentId || r.id === opts?.exceptTicketId) continue;
-    if (r.watchTrigger !== trigger && !(words && r.watchingFor && words.test(r.watchingFor))) continue;
+    if (!subs.includes(r.id) && r.watchTrigger !== trigger && !(words && r.watchingFor && words.test(r.watchingFor))) continue;
     const w = (await notify(r.agentId, { ticketId: r.id, reason: WATCH_TRIGGER_REASON, priority: 2, note: `Your watch fired: ${WHAT[trigger]} (${detail}). You were watching for: ${r.watchingFor ?? r.title}. Look at it now and report on this ticket, or keep watching.` }).catch(() => null)) as { status?: string } | null;
     if (w && w.status !== "dropped") woken++;
+    if (subs.includes(r.id)) await markFired(db, r.id, trigger, detail);
   }
   return woken;
 }

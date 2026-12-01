@@ -35,7 +35,7 @@ import { derivedSignoff, refreshSignoffCards, sweepMissingSignoffs, sweepNoRevie
 import { progressSweep } from "./progress.js";
 import { noProgressSweep } from "./no-progress.js";
 import { runTimeLimitSweep } from "./run-time-limit.js";
-import { sweepStepGuard } from "./sweep-step-guard.js";
+import { stepAlone, sweepStepGuard } from "./sweep-step-guard.js";
 import { spendRateSweep } from "./spend-rate.js";
 import { fenceDefaultSweep, guardHoldSweep } from "./fence-default.js";
 import { HELD_AGENT } from "./fair-share.js";
@@ -572,6 +572,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   // An agent with a live run (chat aside) or any waiting wake is busy: its other tickets are just queued behind that.
   // The rule lives in agent-wip.ts (`agentBusy`, DR-061 Q3); this is its many-agents form.
   const busyAgents = () => busyAgentIds(db);
+
+  // BOS-3150: a step that must not overlap its own earlier, timed-out run.
+  const alone = stepAlone();
 
   /** A review whose turn it is, with an idle reviewer and no verdict: wake the reviewer again, then tell the owner. */
   const clashAskedAt = new Map<string, number>(); // review id -> when the runner was last asked about a clash (BOS-426); lost on restart, harmless because the sweep just asks once more
@@ -1925,7 +1928,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       await step("no-reviewer cards", () => sweepNoReviewerCards(db, tellCeo, opts.branchHead), 0);
       // BOS-1879: a ticket stuck In progress or Blocked on a head the owner signed off goes back to review, where the gate merges.
       // BOS-1906: a ticket "Being checked" whose check ended without this process seeing it (a restart in between) is settled now.
-      if (!held && opts.checkHold) await step("check hold", () => opts.checkHold!(), undefined);
+      if (!held && opts.checkHold) await step("check hold", alone("check hold", () => opts.checkHold!()), undefined);
       if (!held && opts.branchHead) await step("signed-off stuck", () => sweepSignedOffStuck(db, { headOf: opts.branchHead!, now: t, graceMs: 30 * 60_000 }), 0);
       // An owner-wait note with no card (BOS-1576): hourly backup for notes written before the rule or left by a withdrawn card. It wakes the CEO, so not during a hold.
       if (!held) await step("owner wait", () => ownerWait.run(), undefined);

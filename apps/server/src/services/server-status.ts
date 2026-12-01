@@ -17,6 +17,7 @@ import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
 import { lastRestart } from "./runner-restarts.js";
+import { dryRunEventWatches } from "./event-subscriptions.js";
 import { ownerSetupFacts } from "./owner-record.js";
 import type { StallSummary } from "./stall-monitor.js";
 
@@ -238,6 +239,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         },
         // Freezes over 1 s with memory, GC and requests in flight (BOS-432), plus the memory reading now.
         stalls: deps.stalls?.() ?? null,
+        // BOS-3111: the trial run of the one-watch-per-event move: which open watches map to an event and which match none (read-only).
+        eventWatches: await dryRunEventWatches(db, companyId).catch(() => null),
         // Reserved CPU threads (BOS-586): on or off, which threads, and why.
         cpuReserve: (await deps.cpuReserve?.()) ?? null,
         // The owner's BOSSMAN_NETGUARD_ALLOW entries (BOS-770): what the launcher uses, what .env holds, which ones Boss Man covers anyway.

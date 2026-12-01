@@ -50,15 +50,14 @@ afterAll(async () => {
 
 const scratch = process.env.BOSSMAN_SCRATCH;
 
-const merged = "a".repeat(40);
 // Two builds waiting for go-live (one with its check ticket, counted once), and three live watches.
 const lane = [
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: true },
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: true },
-  { systemState: "blocked", mergeCommit: null, checksParentMerged: true, goLiveWaiting: true, countedWithParent: true },
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: false },
-  { systemState: "in_progress", mergeCommit: merged, goLiveWaiting: false },
-  { systemState: "blocked", mergeCommit: null, checksParentMerged: true, goLiveWaiting: false, countedWithParent: false },
+  { systemState: "watching", goLiveWaiting: true },
+  { systemState: "watching", goLiveWaiting: true },
+  { systemState: "watching", goLiveWaiting: true, countedWithParent: true },
+  { systemState: "watching", goLiveWaiting: false },
+  { systemState: "watching", goLiveWaiting: false },
+  { systemState: "watching", goLiveWaiting: false, countedWithParent: false },
 ];
 
 const otherLane = (name: string) => `<section class="lane"><header class="lane-head"><div class="lane-title"><h2>${name}</h2><span class="mono">3</span></div></header></section>`;
@@ -71,17 +70,17 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</st
 // BOS-2965: the owner's Board on 28 Nov: 2 waiting for go-live and 58 watching (one check ticket counted with its
 // build). The Board (strip + lane) and the Dashboard (strip + "Tasks in progress" line) side by side as one page.
 const ownerLane = [
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: true },
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: true },
-  ...Array.from({ length: 58 }, () => ({ systemState: "blocked", mergeCommit: merged, goLiveWaiting: false })),
-  { systemState: "blocked", mergeCommit: null, checksParentMerged: true, goLiveWaiting: false, countedWithParent: true },
+  { systemState: "watching", goLiveWaiting: true },
+  { systemState: "watching", goLiveWaiting: true },
+  ...Array.from({ length: 58 }, () => ({ systemState: "watching", goLiveWaiting: false })),
+  { systemState: "watching", goLiveWaiting: false, countedWithParent: true },
 ];
 const ownerCounts = { inProgress: 6, nextUp: 5, beingChecked: 1, waitingGoLive: 2, watching: 58 };
 const ownerHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px"><div data-testid="board-page">${renderToStaticMarkup(
   <WorkStands working={2} counts={ownerCounts} />,
 )}<div class="board-scroll"><div class="board">${["Ready", "In progress", "Review"].map(otherLane).join("")}<section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
   <WatchLaneHead tickets={ownerLane} />,
-)}</section></div></div></div><div data-testid="dashboard-page">${renderToStaticMarkup(<WorkStands working={2} counts={ownerCounts} hrefFor="#/board" />)}<a class="card stat"><strong>6</strong><span>Tasks in progress</span><small class="muted" data-testid="dash-uncounted">${uncountedLine(ownerCounts)} · none counted</small></a></div></main></body></html>`;
+)}</section></div></div></div><div data-testid="dashboard-page">${renderToStaticMarkup(<WorkStands working={2} counts={ownerCounts} hrefFor="#/board" />)}<a class="card stat"><strong>6</strong><span>Tasks in progress</span><small class="muted" data-testid="dash-uncounted">${uncountedLine(ownerCounts)}</small></a></div></main></body></html>`;
 
 describe("watch counts (BOS-2934)", () => {
   it("counts each watch once, go-live apart from watching", () => {
@@ -89,7 +88,9 @@ describe("watch counts (BOS-2934)", () => {
     expect(text).toContain("2 waiting for go-live");
     expect(text).toContain("3 watching");
     // An older server sends no go-live flags: everything in the lane reads as watching, as before.
-    expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "blocked", mergeCommit: merged }]} />)).toContain("0 waiting for go-live");
+    expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "watching" }]} />)).toContain("0 waiting for go-live");
+    // DR-080 step B: only the stored state puts a ticket in the lane; a merged ticket left in Blocked counts for nothing.
+    expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "blocked" }]} />)).toContain("0 watching");
   });
   it("the strip hides waiting for go-live at 0 and shows it apart when there is one", () => {
     const none = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 0, watching: 4 }} />);
@@ -121,6 +122,12 @@ describe("watch counts (BOS-2934)", () => {
     expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "Merged", n: 5 }])).toEqual([]);
     // A heading that reused a strip phrase for its total would be named.
     expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "watching", n: 5 }])).toEqual(['"watching" shows 3 and 5']);
+  });
+
+  // BOS-3168: the Dashboard's small line said "· none counted"; it now says what those tasks are not counted as.
+  it("says what the extra tasks are not counted as, and drops it when there are none (BOS-3168)", () => {
+    expect(uncountedLine(ownerCounts)).toBe("5 next up · 1 being checked · 2 waiting for go-live · 58 watching (not counted as in progress)");
+    expect(uncountedLine({})).toBe("Nothing else is waiting");
   });
 });
 
@@ -211,7 +218,7 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
         expect(`${t.heading} ${t.headingN}`).toBe("Merged 60");
         expect(t.headingW).toBeGreaterThan(0);
         expect(t.board.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 watching");
-        expect(t.dash.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 watching · none counted");
+        expect(t.dash.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 watching (not counted as in progress)");
         expect(t.body).not.toMatch(/merged, watching/i);
         // Board and Dashboard text, built from the same counts here: each phrase has one number.
         const heads = [{ phrase: t.heading, n: t.headingN }];

@@ -12,6 +12,7 @@ import { providerLiveValidator } from "./services/secrets.js";
 import { checkLimitReconciler, readRunnerAgents } from "./services/check-limit.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
+import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 
 const env = process.env;
@@ -182,6 +183,8 @@ leader.onPromote(async () => {
   signalled = false;
   await recordTakeover(db, { cause, commit }); // one row per company, merge waiting or not
   await closeOpenOnStart(db, processStartedAt).catch((err) => app.log.warn({ err }, "closing runner connection rows left open failed")); // BOS-2459
+  // BOS-3111: the move of today's watches onto event subscriptions. Idempotent; only watches the old trigger path already wakes are mapped, so it changes no wake.
+  await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
   bg.startBackground();
   void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
 });

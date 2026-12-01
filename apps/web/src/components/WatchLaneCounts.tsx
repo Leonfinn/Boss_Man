@@ -6,7 +6,7 @@
 import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, watchGroup } from "@boss-man/shared";
 import type { BoardTicket } from "../api";
 
-type LaneTicket = Pick<BoardTicket, "systemState" | "mergeCommit" | "checksParentMerged" | "goLiveWaiting" | "countedWithParent">;
+type LaneTicket = Pick<BoardTicket, "systemState" | "goLiveWaiting" | "countedWithParent">;
 
 const counts = (tickets: ReadonlyArray<LaneTicket>) => ({
   goLive: tickets.filter((t) => watchGroup(t) === "go-live").length,

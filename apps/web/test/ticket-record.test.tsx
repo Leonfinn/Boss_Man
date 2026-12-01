@@ -21,6 +21,18 @@ describe("What Boss Man recorded (BOS-2175)", () => {
     expect(screen.getByTestId("record-files").textContent).toContain("4");
   });
 
+  it("shows the workflow warning only when the server sends one (BOS-3123)", async () => {
+    const base = { runs: { total: 1, errored: 0 }, spendMicros: 0, capMicros: null, lastCheck: null, filesChanged: 2 };
+    apiMock.mockResolvedValue({ ...base, workflowWarning: "This branch changes .github/workflows/ci.yml: its new or changed CI steps have not run on GitHub yet. Their first run will be after review, when the branch is joined with main to merge." });
+    render(<TicketRecord ticketId="t1" />);
+    expect((await screen.findByTestId("record-workflow-warning")).textContent).toContain("joined with main to merge");
+    cleanup();
+    apiMock.mockResolvedValue({ ...base, workflowWarning: null });
+    render(<TicketRecord ticketId="t2" />);
+    await screen.findByTestId("record-runs");
+    expect(screen.queryByTestId("record-workflow-warning")).toBeNull();
+  });
+
   it("says 'No runs yet' and 'none yet' for a ticket nothing has happened on", async () => {
     apiMock.mockResolvedValue({ runs: { total: 0, errored: 0 }, spendMicros: 0, capMicros: null, lastCheck: null, filesChanged: 0 });
     render(<TicketRecord ticketId="t1" />);

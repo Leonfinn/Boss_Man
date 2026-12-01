@@ -18,7 +18,7 @@ import { TicketChecks } from "../components/TicketChecks";
 import { TicketStateHistory } from "../components/TicketStateHistory";
 import { ScrumMasterLog } from "../components/ScrumMasterLog";
 import { TicketOutputs, type Artifact } from "../components/TicketOutputs";
-import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, readVerdicts, type Criterion } from "@boss-man/shared";
+import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, readVerdicts, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
 import { usePoll } from "../hooks";
 import { clearDraft, readDraft, saveDraft as keepDraftText } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
@@ -372,6 +372,72 @@ const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready"
 const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
 
 /**
+ * The states the "Change status" menu leaves out because the server would refuse the move (BOS-3158), using the same rule as
+ * the server's ownerMoveRefusal (DR-080): Blocked never holds merged work (or a check of a merged build), and Watching is only
+ * for merged work whose after-merge checks are still to report, or a check ticket whose build merged.
+ */
+function refusedStatuses(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "acceptanceCriteria" | "stateNote">): Set<string> {
+  // DR-080: a check ticket whose build merged is stored as Watching, so the stored state stands in for the old derived flag.
+  const mergedOrCheckMerged = !!t.mergeCommit || t.systemState === "watching";
+  const watchingOk = t.mergeCommit ? unreportedAfterMerge(t.acceptanceCriteria ?? [], t.stateNote).length > 0 : t.systemState === "watching";
+  const out = new Set<string>();
+  if (mergedOrCheckMerged) out.add("blocked");
+  if (!watchingOk) out.add("watching");
+  return out;
+}
+
+/** A refusal in the owner's words: record numbers like "(DR-080)" are dropped before it is shown (BOS-3158). */
+const plainRefusal = (text: string) => text.replace(/\s*\((?:DR|R)-\d+[^)]*\)/g, "").replace(/\s{2,}/g, " ").trim();
+
+/** Why a status move is greyed out in the menu, in the owner's words (BOS-3158). */
+function refusedReason(t: Pick<TicketDetail, "systemState" | "mergeCommit">, state: string): string | undefined {
+  if (state === "blocked" && (t.mergeCommit || t.systemState === "watching")) return "A merged task goes in Watching, not Blocked, until its after-merge checks are reported.";
+  if (state === "watching" && !t.mergeCommit && t.systemState !== "watching") return "Watching is only for merged work whose after-merge checks are still to report.";
+  return undefined;
+}
+
+/** The one-line note under the menu naming the greyed moves and why, or null when nothing is greyed (BOS-3158). */
+function refusedNote(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "acceptanceCriteria" | "stateNote">): string | null {
+  const refused = refusedStatuses(t);
+  if (!refused.size) return null;
+  const names = [...refused].map((k) => STATE_LABEL[k]).join(" and ");
+  if (refused.has("blocked") && refused.has("watching")) return null;
+  const reason = refused.has("blocked") ? "a merged task goes in Watching, not Blocked" : "Watching is only for merged work whose after-merge checks are still to report";
+  return `${names} is greyed out: ${reason}.`;
+}
+
+/**
+ * The "Change status" menu and the line under it (BOS-3158): moves the server would refuse are greyed with the reason, and a
+ * refused move shows beside the menu in plain words. Its own component so a rendering test can measure it inside the panel.
+ */
+export function StatusMovesMenu({ t, refusal, onMove }: { t: Pick<TicketDetail, "systemState" | "mergeCommit" | "acceptanceCriteria" | "stateNote">; refusal: string | null; onMove: (state: string) => void }) {
+  const refused = refusedStatuses(t);
+  const note = refusedNote(t);
+  return (
+    <>
+      <select aria-label="Change status" value="" onChange={(e) => e.target.value && onMove(e.target.value)}>
+        <option value="">Change…</option>
+        {Object.entries(STATE_LABEL).map(([k, label]) => (
+          <option key={k} value={k} disabled={k === t.systemState || refused.has(k)} title={k === t.systemState ? undefined : refusedReason(t, k)}>
+            {label}
+          </option>
+        ))}
+      </select>
+      {note && (
+        <small className="muted" style={{ display: "block" }} data-testid="refused-moves">
+          {note}
+        </small>
+      )}
+      {refusal && (
+        <p role="alert" className="error" style={{ margin: "6px 0 0" }} data-testid="move-refusal">
+          {refusal}
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
  * The quota hold notice in the owner's words (BOS-471): who is paused, which account is nearly used up,
  * what that pauses, and when it resets. It names another ticket only when one really holds the agent.
  */
@@ -439,6 +505,8 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const [lesson, setLesson] = useState("");
   const [sendingBack, setSendingBack] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  // A status move the server refused, shown beside the Status menu in plain words (BOS-3158).
+  const [moveRefusal, setMoveRefusal] = useState<string | null>(null);
   // A text field someone else changed since this page loaded it (BOS-905): the save was refused and the owner's draft is kept.
   const [conflict, setConflict] = useState<{ field: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -488,23 +556,25 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const [blocking, setBlocking] = useState<{ until: string; reason: string } | null>(null);
   const block = async () => {
     if (!blocking) return;
+    setMoveRefusal(null);
     try {
       const until = blocking.until ? new Date(blocking.until).toISOString() : undefined;
       await api(`/api/tickets/${id}/state`, { method: "POST", body: { state: "blocked", ...(until ? { blockedUntil: until, ...(blocking.reason.trim() ? { blockedUntilReason: blocking.reason.trim() } : {}) } : {}) } });
       setBlocking(null);
       ticket.reload();
     } catch (err) {
-      setNote({ ok: false, text: (err as Error).message });
+      setMoveRefusal(plainRefusal((err as Error).message));
     }
   };
   const moveTo = async (state: string) => {
+    setMoveRefusal(null);
     if (state === "blocked") return setBlocking({ until: "", reason: "" });
     if (state === "done" && !window.confirm("Mark done without merging? Any unmerged work on its branch stays on the branch.")) return;
     try {
       await api(`/api/tickets/${id}/state`, { method: "POST", body: { state } });
       ticket.reload();
     } catch (err) {
-      setNote({ ok: false, text: (err as Error).message });
+      setMoveRefusal(plainRefusal((err as Error).message));
     }
   };
   /** The watcher (R80): an agent that posts a short status update every so often. */
@@ -1208,14 +1278,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             <dd>
               <span className={`tag ${t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? "")}`}>{t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[t.systemState] ?? t.systemState)}</span>
               {t.recurring && <RecurringTag />}
-              <select aria-label="Change status" value="" onChange={(e) => e.target.value && void moveTo(e.target.value)}>
-                <option value="">Change…</option>
-                {Object.entries(STATE_LABEL).map(([k, label]) => (
-                  <option key={k} value={k} disabled={k === t.systemState}>
-                    {label}
-                  </option>
-                ))}
-              </select>
+              <StatusMovesMenu t={t} refusal={moveRefusal} onMove={(state) => void moveTo(state)} />
               {blocking && (
                 <div>
                   <label htmlFor="t-blocked-until">Blocked until (optional)</label>

@@ -10,7 +10,7 @@ t="$(mktemp -d)"; holder=""; trap '[ -z "$holder" ] || kill "$holder" 2>/dev/nul
 fail() { echo "FAIL: $*"; exit 1; }
 
 repo="$t/repo"; mkdir -p "$repo/scripts" "$t/bin"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/shell-tests-for-changes.sh" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$repo/scripts/"
 cat >"$repo/scripts/check-shell.sh" <<'S'
 #!/usr/bin/env bash
 echo "check-shell" >>"$LOG"
@@ -38,6 +38,8 @@ if [ "$1" = "-p" ]; then
   case "$2" in *apps/web*) echo @boss-man/web;; *apps/server*) echo @boss-man/server;; *apps/site*) echo @boss-man/site;; *packages/shared*) echo @boss-man/shared;; *) echo @boss-man/other;; esac
   exit 0
 fi
+# BOS-3145: broad() counts the related tests through the import graph; that script always runs for real, unlogged.
+if [[ "${1:-}" == *related-tests-count.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
@@ -539,6 +541,31 @@ g checkout -q -B few origin/main
 many=(); for i in $(seq 1 15); do many+=("apps/server/src/m$i.ts"); done; commit "${many[@]}"
 run 0 "15 files is not broad" env
 logged "vitest related" "15 files"
+# BOS-3145: a short list is broad when what it reaches through imports is over CHECK_QUICK_BROAD_TESTS tests (db/schema.ts
+# reached 587 server tests, and five pre-review checks ran out of time on it). Its nearest tests run instead; the gate runs all.
+g checkout -q -B fanout origin/main
+wr apps/server/src/db/schema.ts 'export const t = 1;'
+wr apps/server/src/svc.ts 'import { t } from "./db/schema.js"; export const s = t;'
+for i in 1 2 3 4; do wr "apps/server/test/s$i.test.ts" 'import { t } from "../src/db/schema.js";'; done
+wr apps/server/test/svc.test.ts 'import { s } from "../src/svc.js";'
+g add -A; g commit -q -m base; g update-ref refs/remotes/origin/main HEAD
+commit apps/server/src/db/schema.ts apps/server/src/svc.ts
+run 0 "under the limit: not broad" env
+logged "vitest related --run src/db/schema.ts src/svc.ts" "fan-out under the limit"
+run 0 "fan-out over the limit, hand run" env CHECK_QUICK_BROAD_TESTS=4 CHECK_QUICK_HUB_TESTS=3
+grep -qF "SKIP related tests: too broad for a hand run, the merge gate runs them (apps/server;" "$t/out" || fail "fan-out: no SKIP line: $(cat "$t/out")"
+grep -qF "INFO  the nearest tests run instead: 1 (" "$t/out" || fail "fan-out: no near line: $(cat "$t/out")"
+notlogged "vitest related" "fan-out over the limit"
+logged "pnpm --filter @boss-man/server exec vitest run test/svc.test.ts" "near tests: schema.ts is a hub, svc.ts's direct test runs"
+run 0 "fan-out, pre-review check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_BROAD_TESTS=4 CHECK_QUICK_HUB_TESTS=3
+grep -q "^PASS  tests near @boss-man/server changes (1 files)" "$t/out" || fail "pre-review fan-out: no near step: $(cat "$t/out")"
+notlogged "vitest related" "pre-review fan-out"
+run 0 "fan-out, merge gate" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_BROAD_TESTS=4
+logged "vitest related --run src/db/schema.ts src/svc.ts" "merge gate runs the whole related list"
+notlogged "exec vitest run test/svc.test.ts" "merge gate: no near run"
+run 0 "fan-out, cap" env CHECK_QUICK_BROAD_TESTS=4 CHECK_QUICK_NEAR_MAX=2
+grep -qF "INFO  the nearest tests run instead: 2 of 5 (CHECK_QUICK_NEAR_MAX)" "$t/out" || fail "fan-out cap: $(cat "$t/out")"
+logged "exec vitest run test/s1.test.ts test/s2.test.ts" "cap keeps the first by path"
 
 # A fresh tree with no node_modules (BOS-952: the server-owned check queue runs check-quick in a new worktree) installs the
 # packages first, before typecheck, the related tests and the web build; a tree that has node_modules does not.

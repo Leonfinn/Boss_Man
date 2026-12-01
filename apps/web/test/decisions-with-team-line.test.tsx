@@ -23,7 +23,7 @@ const rows = (withTeam: TeamAlert[]) => {
   stubFetchByUrl({ "/api/decisions/tally*": { open: 0, waiting: 0 }, "/api/decisions/answered*": [] });
   render(<Decisions decisions={[]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} withTeam={withTeam} />);
   // The row's own line, before the muted "· with … since …".
-  return [...document.querySelectorAll('[data-testid="with-team-row"]')].map((li) => (li.textContent ?? "").split(" · with ")[0]!.trim());
+  return [...document.querySelectorAll('[data-testid="with-team-row"], [data-testid="with-team-row-owner"]')].map((li) => (li.textContent ?? "").split(" · with ")[0]!.trim());
 };
 const noThirdPersonOwner = (line: string) => {
   expect(line).not.toMatch(/the owner/i);

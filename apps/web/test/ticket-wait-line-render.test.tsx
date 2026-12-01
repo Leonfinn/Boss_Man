@@ -46,7 +46,7 @@ afterAll(async () => {
 });
 const scratch = process.env.BOSSMAN_SCRATCH;
 
-const merged: WaitLineTicket = { systemState: "blocked", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: "2026-12-01T09:00:00Z" };
+const merged: WaitLineTicket = { systemState: "watching", watchingFor: "No spam message reaches the inbox for three days", watchUntil: "2026-12-01T09:00:00Z" };
 const blockedUntil: WaitLineTicket = { systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "the vendor ships the fix on 12/2, then the agent retries the import" };
 const checking: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" };
 const watchingWithCard: WaitLineTicket = { ...merged };

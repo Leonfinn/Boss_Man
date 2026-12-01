@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, agents, companies, decisions, notifications, quotaSamples, reviewHolds, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, decisions, notifications, quotaSamples, reviewHolds, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { readWatchdogSettings } from "@boss-man/shared";
@@ -145,6 +145,45 @@ describe("the watchdog sweep (BOS-58)", () => {
     await ctx.db.update(reviewHolds).set({ status: "released", closedAt: ctx.ago(1) }).where(eq(reviewHolds.id, hold!.id));
     await ctx.watchdog.run();
     expect((await flagged()).sort()).toEqual([control.id, held.id].sort());
+  });
+
+  it("a review loop the CEO has taken up is not flagged again until a new send-back (BOS-3154)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Bounced often", systemState: "review", stateChangedAt: ctx.ago(240) });
+    const bounce = (minsAgo: number) => ctx.db.insert(ticketReviews).values({ ticketId: t.id, reviewer: "Jane", verdict: "changes_requested", comments: [], fingerprints: [], createdAt: ctx.ago(minsAgo) });
+    for (const m of [50, 45, 40, 35, 30]) await bounce(m);
+    const loopFlags = async () => (await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop"), eq(watchdogFlags.status, "open")))).length;
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(1);
+    // The CEO took it up: an escalation on that flag.
+    const [flag] = await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop")));
+    await ctx.db.insert(watchdogActions).values({ companyId: ctx.companyId, ticketId: t.id, flagId: flag!.id, kind: "escalate", reason: "loop", createdAt: ctx.ago(10) });
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(0);
+    // A new send-back after the ruling is counted from scratch: one is not a loop.
+    await bounce(5);
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(0);
+    // Enough new real send-backs after the ruling make it a loop again.
+    for (const m of [4, 3, 2]) await bounce(m);
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(1);
+  });
+
+  it("check time-outs and cancelled superseded runs are not send-backs (BOS-3154)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Slow check", systemState: "review", stateChangedAt: ctx.ago(240) });
+    // Two real send-backs: below the threshold on their own.
+    for (const m of [60, 55]) await ctx.db.insert(ticketReviews).values({ ticketId: t.id, reviewer: "Jane", verdict: "changes_requested", comments: [], fingerprints: [], createdAt: ctx.ago(m) });
+    // Many check returns with no failing test: a time-out and a run GitHub cancelled as superseded.
+    const rows = [50, 45, 40, 35, 30, 25].map((m, i) => ({
+      companyId: ctx.companyId, projectId: t.projectId, ticketId: t.id, kind: "pre_review", scope: "quick", commit: `c${i}`, tree: `t${i}`,
+      state: i % 2 ? "cancelled" : "timed_out", reason: i % 2 ? "superseded by a newer run" : "check timed out, no failing test", queuedAt: ctx.ago(m), endedAt: ctx.ago(m - 1),
+    }));
+    await ctx.db.insert(checkJobs).values(rows);
+    await ctx.watchdog.run();
+    const open = await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop"), eq(watchdogFlags.status, "open")));
+    expect(open).toHaveLength(0);
   });
 
   it("wakes the Scrum Master once per sweep with every due problem, and not at all when nothing trips", async () => {
@@ -742,42 +781,39 @@ describe("back-off for repeat flags and scheduled checks (BOS-121)", () => {
 
   // BOS-1907 criterion 6 and 7: a merged ticket in Blocked is quiet until its watch ends, then the usual hand-off follows
   // (the assignee first); the watchdog never opens an owner flag for it. An existing row with no watch recorded gets 14 days from go-live.
-  it("a merged ticket stays quiet until its watch date, then is flagged for its assignee, and an old row gets the 14-day default", async () => {
+  // DR-080 step B: the state decides. A merged ticket in Watching is never flagged, however old; the same merged ticket left
+  // in Blocked is an ordinary Blocked ticket (no derived "in its watch" exemption), so the usual limit flags it.
+  it("a merged ticket in Watching is never flagged; the same ticket in Blocked is flagged like any other", async () => {
     await ctx.switchOn();
     const days = (n: number) => new Date(ctx.now().getTime() + n * 24 * H);
-    const base = { systemState: "blocked" as const, stateChangedAt: ctx.ago(60 * 24 * 20), mergeCommit: "a".repeat(40), mergedAt: days(-20) };
-    const dated = await ctx.ticket({ ...base, title: "Watches a week", watchingFor: "a week of real use", watchUntil: days(3), liveAt: days(-20) });
-    const lapsed = await ctx.ticket({ ...base, title: "Watch ended", watchingFor: "a week of real use", watchUntil: days(-1), liveAt: days(-20) });
-    const freshOld = await ctx.ticket({ ...base, title: "Old row, live 5 days ago", liveAt: days(-5) });
-    const staleOld = await ctx.ticket({ ...base, title: "Old row, live 15 days ago", liveAt: days(-15) });
+    const base = { stateChangedAt: ctx.ago(60 * 24 * 20), mergeCommit: "a".repeat(40), mergedAt: days(-20), liveAt: days(-20) };
+    const watching = await ctx.ticket({ ...base, systemState: "watching" as const, title: "Watching, past its date", watchingFor: "a week of real use", watchUntil: days(-1) });
+    const blocked = await ctx.ticket({ ...base, systemState: "blocked" as const, title: "Merged but left in Blocked" });
     await ctx.watchdog.run();
     const flags = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.status, "open"));
     const flagged = new Set(flags.map((f) => f.ticketId));
-    expect(flagged.has(dated.id)).toBe(false);
-    expect(flagged.has(freshOld.id)).toBe(false);
-    expect(flagged.has(lapsed.id)).toBe(true);
-    expect(flagged.has(staleOld.id)).toBe(true);
+    expect(flagged.has(watching.id)).toBe(false);
+    expect(flagged.has(blocked.id)).toBe(true);
     expect(flags.some((f) => f.rule === "owner_decision_waiting")).toBe(false);
   });
 
   // BOS-3104: a check ticket (checksTicketId) has no merge of its own. Boss Man opens them in Blocked with no date
   // (BOS-3016), and they went "Looks stuck" after the normal Blocked limit while the lane said "Nothing is stuck". Its
   // watch runs from its build's go-live (the build closed and done, as at go-live), or to its own date when it has one.
-  it("a check ticket whose build is merged stays quiet in its watch, and is flagged once the watch has ended", async () => {
+  it("a check ticket in Watching is never flagged, at any age; one in Blocked behind an unmerged build is", async () => {
     await ctx.switchOn();
     const days = (n: number) => new Date(ctx.now().getTime() + n * 24 * H);
     const build = (liveDaysAgo: number) => ctx.ticket({ title: `Build live ${liveDaysAgo} days ago`, systemState: "done", mergeCommit: "b".repeat(40), mergedAt: days(-liveDaysAgo), liveAt: days(-liveDaysAgo) });
-    const check = async (b: { id: string }, patch: Partial<typeof tickets.$inferInsert> = {}) => ctx.ticket({ title: "Watch for criterion 4", systemState: "blocked", stateChangedAt: ctx.ago(60 * 24 * 5), checksTicketId: b.id, checksCriterion: 4, ...patch });
+    const check = async (b: { id: string }, patch: Partial<typeof tickets.$inferInsert> = {}) => ctx.ticket({ title: "Watch for criterion 4", systemState: "watching", stateChangedAt: ctx.ago(60 * 24 * 5), checksTicketId: b.id, checksCriterion: 4, ...patch });
     const fresh = await check(await build(1));
-    // 48 hours quiet, with a watch of its own ending in 5 days (BOS-3026's shape: a runner_update watch).
     const ownDate = await check(await build(20), { stateChangedAt: ctx.ago(60 * 48), watchingFor: "the next runner update", watchTrigger: "runner_update", watchUntil: days(5) });
     const ended = await check(await build(20));
-    const unmerged = await check(await ctx.ticket({ title: "Build not merged", systemState: "review" }));
+    const unmerged = await check(await ctx.ticket({ title: "Build not merged", systemState: "review" }), { systemState: "blocked" });
     await ctx.watchdog.run();
     const flagged = new Set((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.status, "open"))).map((f) => f.ticketId));
     expect(flagged.has(fresh.id)).toBe(false);
     expect(flagged.has(ownDate.id)).toBe(false);
-    expect(flagged.has(ended.id)).toBe(true);
+    expect(flagged.has(ended.id)).toBe(false);
     expect(flagged.has(unmerged.id)).toBe(true);
   });
 
@@ -803,19 +839,19 @@ describe("back-off for repeat flags and scheduled checks (BOS-121)", () => {
     expect(await openOn()).toEqual([]);
   });
 
-  // BOS-2141: the agent's own blocked-until date on a merged, watching ticket still trips blocked_until_passed.
-  it("a watching ticket with its own blocked-until date is flagged once that date has passed, and stays quiet before it", async () => {
+  // DR-080 step B: Blocked with its own date still trips blocked_until_passed; a Watching ticket has no such date and is skipped.
+  it("a Blocked ticket's own date is flagged once it has passed; a Watching ticket never is", async () => {
     await ctx.switchOn();
     const days = (n: number) => new Date(ctx.now().getTime() + n * 24 * H);
-    const base = { systemState: "blocked" as const, stateChangedAt: ctx.ago(60 * 24 * 2), mergeCommit: "a".repeat(40), mergedAt: days(-2), liveAt: days(-2), watchingFor: "a week of real use", watchUntil: days(10) };
-    const passed = await ctx.ticket({ ...base, title: "Date passed", blockedUntil: days(-1), blockedUntilReason: "waiting for the check" });
-    const ahead = await ctx.ticket({ ...base, title: "Date ahead", blockedUntil: days(1), blockedUntilReason: "waiting for the check" });
-    const noDate = await ctx.ticket({ ...base, title: "No date" });
+    const base = { stateChangedAt: ctx.ago(60 * 24 * 2), liveAt: days(-2), watchingFor: "a week of real use", watchUntil: days(10) };
+    const passed = await ctx.ticket({ ...base, systemState: "blocked" as const, title: "Date passed", blockedUntil: days(-1), blockedUntilReason: "waiting for the check" });
+    const ahead = await ctx.ticket({ ...base, systemState: "blocked" as const, title: "Date ahead", blockedUntil: days(1), blockedUntilReason: "waiting for the check" });
+    const watching = await ctx.ticket({ ...base, systemState: "watching" as const, title: "Watching", mergeCommit: "a".repeat(40), mergedAt: days(-2) });
     await ctx.watchdog.run();
     const flags = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.status, "open"));
     expect(flags.filter((f) => f.ticketId === passed.id).map((f) => f.rule)).toEqual(["blocked_until_passed"]);
     expect(flags.some((f) => f.ticketId === ahead.id)).toBe(false);
-    expect(flags.some((f) => f.ticketId === noDate.id)).toBe(false);
+    expect(flags.some((f) => f.ticketId === watching.id)).toBe(false);
   });
 
   it("the backtest gives an idle ticket at most two hand-offs in four hours", async () => {

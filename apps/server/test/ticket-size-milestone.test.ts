@@ -39,8 +39,8 @@ async function setup() {
   const t = {
     own: await mk("Own sized", { milestoneId: beta!.id, size: 3 }),
     viaFeature: await mk("Via feature unsized", { featureId: feat!.id }),
-    live: await mk("Merged and live", { milestoneId: beta!.id, size: 5, systemState: "in_progress", mergeCommit: "abc123" }),
-    waiting: await mk("Merged waiting go-live", { milestoneId: beta!.id, size: 2, systemState: "blocked", mergeCommit: "def456", goLiveWait: "server update" }),
+    live: await mk("Merged and live", { milestoneId: beta!.id, size: 5, systemState: "watching", mergeCommit: "abc123" }),
+    waiting: await mk("Merged waiting go-live", { milestoneId: beta!.id, size: 2, systemState: "watching", mergeCommit: "def456", goLiveWait: "server update" }),
     done: await mk("Finished", { milestoneId: beta!.id, size: 8, systemState: "done" }),
     cancelled: await mk("Dropped", { milestoneId: beta!.id, size: 1, systemState: "done", outcome: "cancelled" }),
     elsewhere: await mk("Other milestone", { milestoneId: other!.id, size: 1 }),
@@ -133,8 +133,10 @@ describe("ticket size and milestone in agents' lookups (BOS-2720)", () => {
     expect(notInPointsLeft({ ...base, size: null, state: "backlog" })).toBe("no size");
     expect(notInPointsLeft({ ...base, size: 0, state: "backlog" })).toBe("no size");
     expect(notInPointsLeft({ ...base, size: 3, state: "done" })).toBe("done");
-    expect(notInPointsLeft({ size: 3, state: "blocked", mergeCommit: "x", goLiveWait: null })).toBe("merged and live: counts as done");
-    expect(notInPointsLeft({ size: 3, state: "blocked", mergeCommit: "x", goLiveWait: "server update" })).toBeNull();
+    expect(notInPointsLeft({ size: 3, state: "watching", mergeCommit: "x", goLiveWait: null })).toBe("merged and live: counts as done");
+    expect(notInPointsLeft({ size: 3, state: "watching", mergeCommit: "x", goLiveWait: "server update" })).toBeNull();
+    // DR-080 step B: a merge commit alone (a ticket left in Blocked) no longer reads as delivered.
+    expect(notInPointsLeft({ size: 3, state: "blocked", mergeCommit: "x", goLiveWait: null })).toBeNull();
     expect(notInPointsLeft({ size: 3, state: "review", mergeCommit: "x", goLiveWait: null })).toBeNull();
   });
 });
