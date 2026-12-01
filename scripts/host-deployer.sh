@@ -973,7 +973,9 @@ report_docker_facts() { # dir
   # every id (a running container can be unhealthy); the rest only for the stopped ones.
   # shellcheck disable=SC2016 # the braces are a Go template for docker, not shell expansion
   local allids
-  allids="$(awk -F'\t' '$1 ~ /^[0-9a-f]{6,64}$/ { print $1 }' <<<"$listing" | sort -u)"
+  # BOS-3230: no {6,64} in the awk regex. mawk 1.3.4 (Debian bookworm's default awk) has no interval braces, so it
+  # matched nothing and root recorded no per-container read; the length test means the same under every awk.
+  allids="$(awk -F'\t' '$1 ~ /^[0-9a-f]+$/ && length($1) >= 6 && length($1) <= 64 { print $1 }' <<<"$listing" | sort -u)"
   for cid in $allids; do
     dkr inspect -f '{{.State.StartedAt}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.StartPeriod}}{{end}}' "$cid"
     dkr inspect -f '{{.State.Health.FailingStreak}}{{range .State.Health.Log}}{{"\n"}}{{.ExitCode}} {{json .Output}}{{end}}' "$cid"
@@ -1180,7 +1182,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # CEO/Jane (round 6): root never opens a path inside the checkout as root. The reporter is read as the checkout's
   # owner (report_make_copy), and the repo probe's git runs as that owner too (report_probe), so the checkout's .git and
   # its deploy key are only ever read with the owner's own rights, exactly as that user's `git fetch` would. Read the
-  # owner by number first, and refuse uid 0 and any docker-group uid before anything runs (below).
+  # owner by number first, and refuse uid 0 and any root or docker PRIMARY group before anything runs (below).
   if ((EUID == 0)); then
     uid="$(stat -c %u "$REPO" 2>/dev/null)" || uid=""
     gid="$(stat -c %g "$REPO" 2>/dev/null)" || gid=""
@@ -1188,6 +1190,33 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     if ((uid == 0)); then
       printf 'host reporting skipped: the checkout %s is owned by root (uid 0), and a report run as root would be code a merged change controls run as root.\n' "$REPO" >&2
       report_stale "the checkout is owned by root; the report is not run as root"; return 1
+    fi
+    # BOS-2987 (Jane's round 6): the run drops to the checkout's owner by uid AND gid, and `--clear-groups` only sheds
+    # SUPPLEMENTARY groups. The primary group (`--regid`) survives, so a checkout whose group is root or the docker group
+    # would start the reporter with that group: read/write on group-root files, or read on the Docker socket (root on the
+    # host). Refuse both here, as the root owner above is refused, so nothing runs and the panel says "Not updating".
+    if ((gid == 0)); then
+      printf 'host reporting skipped: the checkout %s has group root (gid 0) as its group, and a report run with that as its primary group could touch root-only files.\n' "$REPO" >&2
+      report_stale "the checkout's group is root; the report is not run with group root"; return 1
+    fi
+    # The docker group's gid is looked up by NAME, never a fixed number: TrueNAS, a Proxmox VM or LXC and plain Linux
+    # put it at whatever gid that host chose. Only a CONFIRMED absence of the group ("no such group", getent exit 2)
+    # lets an ordinary checkout report; any other outcome fails closed (Freddy's round 1). A lookup that errors
+    # (NSS/LDAP down, exit 1) or prints something that is not `<name>:...:<gid>:` must refuse, because its empty
+    # result is otherwise indistinguishable from "no docker group" and would let a docker-gid checkout through.
+    local dgid="" dgrc=0
+    if dgout="$(getent group docker 2>/dev/null)"; then dgrc=0; else dgrc=$?; fi
+    if ((dgrc == 2)); then
+      : # no such group: the host has no docker group, so there is no docker gid to refuse
+    elif ((dgrc == 0)) && [[ $dgout =~ ^docker:[^:]*:([0-9]{1,10}): ]]; then
+      dgid="${BASH_REMATCH[1]}"
+    else
+      printf 'host reporting skipped: could not find the docker group to check the checkout %s (exit %s), so it cannot be shown safe to start with that group.\n' "$REPO" "$dgrc" >&2
+      report_stale "the docker group could not be looked at; the host facts are skipped"; return 1
+    fi
+    if [[ -n $dgid ]] && ((gid == dgid)); then
+      printf 'host reporting skipped: the checkout %s has the docker group (gid %s) as its group, and a report started with it as its primary group could reach the Docker socket.\n' "$REPO" "$dgid" >&2
+      report_stale "the checkout's group is the docker group; the report is not started with access to Docker"; return 1
     fi
   fi
   # The facts root reads for it: the repo probe (the same hour-long cache, in state/) and the docker chain (under the
@@ -1207,9 +1236,11 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then
     # As root: run it as the checkout's owner, by NUMBER. A root-owned checkout is refused above (uid 0), because that
-    # would run merged code as root. A docker-group owner is NOT refused: the reporter is started with `--clear-groups`,
-    # so it never carries the owner's supplementary docker group and cannot reach the docker socket (BOS-2890, Dougal
-    # and Freddy round 5). Refusing it broke the documented install, where the checkout's owner is in the docker group.
+    # would run merged code as root, and so is a checkout whose PRIMARY group is root or the docker group (BOS-2987).
+    # A docker-group OWNER is still NOT refused: the reporter is started with `--clear-groups`, so it never carries the
+    # owner's supplementary docker group and cannot reach the docker socket (BOS-2890, Dougal and Freddy round 5).
+    # Refusing that owner broke the documented install, where the checkout's owner is in the docker group; the primary
+    # group is the case `--clear-groups` cannot touch.
     # One folder for this run under the deployer folder (root:root 755 on every host), mode 711 so the checkout's owner
     # can reach in but not list it. It cannot sit under state/: that is root:root 700 by docs/09, so a run dropped to the
     # owner could not even open its own copy of the reporter. Removed after the run.

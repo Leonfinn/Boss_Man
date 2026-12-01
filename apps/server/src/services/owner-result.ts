@@ -99,16 +99,20 @@ export function ownContentOf(
 
 const short = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
 
-/** What the owner reads the moment their answer goes in: who has it, and that a result follows. */
+/**
+ * What the owner reads the moment their answer goes in: who has it, and that a result follows. It says the answer is
+ * with the raiser (the answer path wakes them in the same step), never that they are looking at it: no run backs that
+ * yet (settled fact who-is-acting, BOS-3243).
+ */
 export function answerReceivedLine(raiser: string, question: string, ticketId: string | null): string {
-  return `Boss Man: your answer to "${short(question, 120)}" is in. ${raiser} is looking at it, and the result and the next step will come to you here, without you asking.${ticketId ? ` Ticket: #/tickets/${ticketId}` : ""}`;
+  return `Boss Man: your answer to "${short(question, 120)}" is in. It is with ${raiser}, and the result and the next step will come to you here, without you asking.${ticketId ? ` Ticket: #/tickets/${ticketId}` : ""}`;
 }
 
 /** The owner's feed flag at the same moment. */
 export function answerReceivedFlag(raiser: string, question: string, ticketId: string | null): { title: string; body: string; link: string } {
   return {
     title: `Your answer is with ${raiser}`,
-    body: `You sent what "${short(question, 120)}" needed. ${raiser} is looking at it, and the result and the next step will come to you here, without you asking.`,
+    body: `You sent what "${short(question, 120)}" needed. It is with ${raiser}, and the result and the next step will come to you here, without you asking.`,
     link: ticketId ? `#/tickets/${ticketId}` : "#/notifications",
   };
 }
