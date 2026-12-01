@@ -794,8 +794,17 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
   git_owner() { # timeout_secs git-args: run git as the owner when uid is set (root), else as the current user; $REPO is the checkout
     local tmo=$1
     shift
+    # BOS-3084: git starts the ssh the checkout names (core.sshCommand, or the owner's ProxyCommand), and that ssh and
+    # anything it starts in the background would inherit the deploy lock (fd 9) and keep it after `timeout` kills git:
+    # every later tick then stops at `flock -n 9`. So the inherited fds are closed on the git command, as the
+    # reporter run closes them. As root the owner's git also gets a short environment (root's cron environment may hold
+    # secrets): HOME, a fixed PATH, and the ssh command the caller set for this one call.
     if [[ -n $uid && $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]]; then
-      (umask 022; close_inherited_fds; env -i PATH="$PATH" HOME="$home_dir" ${GIT_SSH_COMMAND:+GIT_SSH_COMMAND="$GIT_SSH_COMMAND"} \
+      # BOS-3064 on top of BOS-3084: every fd above 2 closed (not a fixed 3 to 9), stdin from /dev/null, a session of its own
+      # that `timeout -k` stops at the limit, and BOS-3084's short environment with its fixed PATH.
+      local -a genv=()
+      [[ -z ${GIT_SSH_COMMAND:-} ]] || genv=(GIT_SSH_COMMAND="$GIT_SSH_COMMAND")
+      (umask 022; close_inherited_fds; env -i HOME="$home_dir" PATH=/usr/local/bin:/usr/bin:/bin ${genv[@]+"${genv[@]}"} \
         setsid timeout -k 5 "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@" \
         </dev/null)
     else
