@@ -624,9 +624,19 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
 
     await applySettings(tx as unknown as Db, companyId, companySettings, (slug) => agentId.get(slug));
 
+    const packageRefs = new Set(pkg.tickets.map((x) => x.ref));
+    let parkedCount = 0;
     for (const t of pkg.tickets) {
       const project = projectId.get(t.project);
       if (!project) throw new ImportError(400, `Ticket "${t.title}" is in project "${t.project}", which isn't in the package.`);
+      // BOS-3254: an imported ticket must not start or raise cards by itself. Blocked is kept only when every blocker came
+      // over as a link: otherwise nothing holds it, and the "nothing holds it any more" sweep (releaseStrandedBlocked) moves
+      // it to Ready ten minutes later. Review is parked too: a Review ticket opens its reviews and the owner's "Approve and
+      // merge" card, and an imported branch is not on this server. Both wait in Backlog with a note for the CEO to place.
+      const unplacedBlock = t.state === "blocked" && (t.waitsOn.length === 0 || t.waitsOn.some((r) => !packageRefs.has(r) || r === t.ref));
+      const parkWhy = unplacedBlock ? "It was Blocked in the old system, and what it waited on did not come over." : t.state === "review" ? "It was In review in the old system." : null;
+      const state = parkWhy ? "backlog" : t.state;
+      if (parkWhy) parkedCount++;
       // A ref like HOL-228 stays searchable; Boss Man's own ids mean nothing on another server.
       const body = UUID.test(t.ref) ? (t.body ?? null) : `${t.body ? `${t.body}\n\n` : ""}Imported from ${t.ref}`;
       const assignee = t.assignee && t.assignee !== "owner" ? (agentId.get(t.assignee) ?? null) : null;
@@ -639,10 +649,11 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
           title: t.title,
           number: numberOf.get(t.ref) ?? null,
           body,
-          systemState: t.state,
+          systemState: state,
+          ...(parkWhy ? { stateNote: `Parked in Backlog by the import: ${parkWhy} Check it, then move it to where it belongs.`, stateNoteAt: new Date() } : {}),
           outcome: t.outcome ?? null,
           risk: t.risk ?? null,
-          columnId: columnsOf.get(project)!.find((col) => col.systemState === t.state)?.id ?? null,
+          columnId: columnsOf.get(project)!.find((col) => col.systemState === state)?.id ?? null,
           featureId: (t.feature && featureId.get(t.feature)) || null,
           milestoneId: (t.milestone && milestoneId.get(t.milestone)) || null,
           assigneeAgentId: assignee,
@@ -714,6 +725,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       ...companySettings.todo,
       ...(opts.fundingSourceId ? [] : ["Give each agent a funding source."]),
       ...pkg.skills.filter((s) => s.files.some((f) => SCRIPT.test(f.path))).map((s) => `Read the scripts in the skill ${s.name} before agents use it.`),
+      ...(parkedCount ? [`${parkedCount} imported ticket${parkedCount === 1 ? " was" : "s were"} parked in Backlog (they were Blocked with blockers that did not come over, or In review). Each has a note; move them on when you are ready.`] : []),
       ...(plans.some((p) => p.templateId) ? [`${plans.filter((p) => p.templateId).map((p) => p.a.name).join(", ")} now work from a Boss Man role template; the instructions they came with are on wiki pages under Imported.`] : []),
       ...(rewrites.length && firstProject ? [`${rewrites.map((p) => p.a.name).join(", ")} kept the instructions they came with. There is a ticket for the CEO to rewrite each one for Boss Man.`] : []),
       ...(noTicket.length ? [`${noTicket.join(", ")} kept the instructions they came with, and the package has no project to hold a ticket: ask the CEO to rewrite them.`] : []),
