@@ -143,7 +143,11 @@ RUNNER_PATHS='^(apps/runner/Dockerfile$|apps/runner/package\.json$|apps/runner/s
 # Git as root must not run hooks from a checkout that agents' commits land in; deploy.sh inherits this.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_TERMINAL_PROMPT=0
 # Every git command that can write the checkout runs under umask 022: from a root shell or cron with umask 077 it would leave files the server (user node) cannot read (BOS-562).
-g() { (umask 022; git -C "$REPO" "$@"); }
+# BOS-3194: git starts the ssh the checkout names (core.sshCommand, ProxyCommand), and anything that ssh leaves running in the
+# background would inherit the deploy lock (fd 9) and keep it after git is killed: every later tick would then stop at
+# `flock -n 9`. So every inherited fd above 2 is closed on the git command, as git_owner (the repo probe) and the reporter do.
+# close_inherited_fds is defined further down; g is only called after it exists.
+g() { (umask 022; close_inherited_fds; git -C "$REPO" "$@"); }
 # BEGIN readable-check (the same text is in rebuild-live.sh, host-deployer.sh and deploy.sh; deploy.test.sh keeps them equal)
 # BOS-562: the server image copies file modes as they are on disk and the server runs as user node, so a git-tracked
 # file that others can't read (or a folder they can't read and search) makes it crash at start. Reads modes only and
