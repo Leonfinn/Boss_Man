@@ -240,9 +240,12 @@ describe("review", () => {
     await c.db.update(agents).set({ reviewKind: null }).where(eq(agents.id, c.reviewer.id));
     const setSecurity = (security: string) =>
       c.db.update(companies).set({ reviewPolicy: { ...DEFAULT_REVIEW_POLICY, high: { ...DEFAULT_REVIEW_POLICY.high, kinds: { security } } } }).where(eq(companies.id, c.company.id));
-    // A cell naming the CEO names nobody here: the CEO proposes skills. The error points to Settings.
+    // A cell naming the CEO names nobody here: the CEO proposes skills. With no Security Reviewer the CEO's own skill
+    // is not refused any more (BOS-3260): nobody reviews it and the owner decides with the checklist. The refusal that
+    // points to Settings is for a company whose reviewer is named but unavailable (below).
     await setSecurity("ceo");
-    await expect(withScript(c)).rejects.toThrow(/name one in Settings → Reviews → Security review/);
+    await expect(withScript(c)).resolves.toMatchObject({ reviewBy: "owner", status: "awaiting_owner" });
+    await c.db.delete(skillProposals);
     await setSecurity(c.reviewer.id);
     const p = await withScript(c);
     const [t] = await c.db.select().from(tickets).where(eq(tickets.id, p.reviewTicketId!));

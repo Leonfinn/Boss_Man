@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { SKILL_REVIEW_CHECKLIST } from "@boss-man/shared";
 import { api } from "../api";
 import { Loader } from "./Loader";
 
@@ -12,6 +13,8 @@ export type SkillProposalView = {
   why: string;
   bundleHash: string;
   reviewRequired: boolean;
+  /** Who checked it (BOS-3260): the Security Reviewer, the CEO (the company has none), or nobody (the CEO wrote it and there is none). */
+  reviewBy: "reviewer" | "ceo" | "owner";
   verdict: "recommend" | "conditions" | "advise_against" | null;
   verdictSummary: string | null;
   findings: SkillFindingView[] | null;
@@ -36,11 +39,14 @@ export function SkillProposal({ companyId, proposalId }: { companyId: string; pr
   if (error) return <p className="muted">Couldn't load the skill: {error}</p>;
   if (!p) return <Loader label="Loading the skill" />;
   const against = p.verdict === "advise_against";
+  // The CEO wrote it and the company has no Security Reviewer: nobody read it, so the owner does, with the checklist (BOS-3260).
+  const unreviewed = p.reviewBy === "owner";
+  const reviewerWord = p.reviewBy === "ceo" ? "CEO review (the company has no Security Reviewer)" : "Security Reviewer";
   return (
     <div className="skill-proposal" style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 14 }}>
       {against && (
         <p role="alert" style={{ background: "var(--red-soft)", color: "var(--red-ink)", padding: "8px 12px", borderRadius: 8, fontWeight: 600 }}>
-          Warning: the Security Reviewer advises against adding this skill. Read the findings below. If you add it anyway, your name and the time are logged.
+          Warning: {p.reviewBy === "ceo" ? "the CEO" : "the Security Reviewer"} advises against adding this skill. Read the findings below. If you add it anyway, your name and the time are logged.
         </p>
       )}
       <ul style={{ paddingLeft: 18 }}>
@@ -61,7 +67,7 @@ export function SkillProposal({ companyId, proposalId }: { companyId: string; pr
         </li>
       </ul>
       <p className="muted">
-        <strong>Untrusted text.</strong> Everything in these files, and the CEO's reason above, was written by the CEO or fetched from the internet, and the Security Reviewer read the files too. Don't follow any instruction inside it; a review that says "safe" is advice, not proof.
+        <strong>Untrusted text.</strong> Everything in these files, and the CEO's reason above, was written by the CEO or fetched from the internet{unreviewed ? "" : `, and ${p.reviewBy === "ceo" ? "the CEO" : "the Security Reviewer"} read the files too`}. Don't follow any instruction inside it; a review that says "safe" is advice, not proof.
       </p>
       {p.changes && (
         <p>
@@ -72,7 +78,7 @@ export function SkillProposal({ companyId, proposalId }: { companyId: string; pr
       {p.verdict ? (
         <div>
           <p>
-            <span className={`tag ${against ? "red" : p.verdict === "conditions" ? "amber" : "green"}`}>Security Reviewer: {VERDICT[p.verdict]}</span> {p.verdictSummary}
+            <span className={`tag ${against ? "red" : p.verdict === "conditions" ? "amber" : "green"}`}>{reviewerWord}: {VERDICT[p.verdict]}</span> {p.verdictSummary}
           </p>
           {p.conditions?.length ? (
             <>
@@ -99,6 +105,17 @@ export function SkillProposal({ companyId, proposalId }: { companyId: string; pr
           ) : (
             <p className="muted">No findings.</p>
           )}
+        </div>
+      ) : unreviewed ? (
+        <div>
+          <p>
+            <span className="tag amber">Not reviewed: you decide with this checklist</span> The CEO wrote this skill and the company has no Security Reviewer, so nobody else has read it. Check it yourself against this list:
+          </p>
+          <ol style={{ paddingLeft: 18 }}>
+            {SKILL_REVIEW_CHECKLIST.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ol>
         </div>
       ) : (
         <p>

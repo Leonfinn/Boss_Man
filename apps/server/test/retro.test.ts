@@ -570,14 +570,33 @@ describe("proposing a change", () => {
     expect(linkedAtPropose).toBe(proposal!.id);
   });
 
-  it("a playbook is skipped, and reaches nobody, when there is no Security Reviewer", async () => {
+  // BOS-3260: with no Security Reviewer a playbook is no longer skipped. The Product Manager's retro is not the CEO, so the CEO reviews it.
+  it("with no Security Reviewer a playbook goes to the CEO for review, then to the owner, and reaches nobody before the owner adds it", async () => {
     const { c, p } = await ready({ reviewer: false });
     await p({ lever: "playbook", target: "engineer", change: { name: "null-checks", description: "d", body: "b" } });
     const { id, ch } = await decisionOf(c, "playbook");
     expect((await answer(c, id, "Apply")).statusCode).toBe(200);
     expect(await c.db.select().from(skills).where(eq(skills.name, "null-checks"))).toHaveLength(0);
-    expect(await c.db.select().from(skillProposals)).toHaveLength(0);
+    const [proposal] = await c.db.select().from(skillProposals);
+    expect(proposal).toMatchObject({ name: "null-checks", reviewBy: "ceo", status: "in_review" });
+    const [t] = await c.db.select().from(tickets).where(eq(tickets.id, proposal!.reviewTicketId!));
+    expect(t!.assigneeAgentId).toBe(c.ceo.id);
+    expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]!.status).toBe("applied");
+    await c.skillProposals.recordVerdict(c.company.id, c.ceo.id, proposal!.id, { bundleHash: proposal!.bundleHash, verdict: "recommend", summary: "No scripts." });
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `skill:${proposal!.id}`));
+    expect((await answer(c, card!.id, SKILL_REJECT)).statusCode).toBe(200);
+    expect(await c.db.select().from(skills).where(eq(skills.name, "null-checks"))).toHaveLength(0);
     expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]!.status).toBe("skipped");
+  });
+
+  it("with no Security Reviewer and the CEO running the retro, the playbook goes straight to the owner with no review", async () => {
+    const { c, p } = await ready({ reviewer: false, pm: false });
+    await p({ lever: "playbook", target: "engineer", change: { name: "null-checks", description: "d", body: "b" } });
+    const { id } = await decisionOf(c, "playbook");
+    expect((await answer(c, id, "Apply")).statusCode).toBe(200);
+    const [proposal] = await c.db.select().from(skillProposals);
+    expect(proposal).toMatchObject({ reviewBy: "owner", status: "awaiting_owner", reviewTicketId: null });
+    expect(await c.db.select().from(skills).where(eq(skills.name, "null-checks"))).toHaveLength(0);
   });
 
   it("a playbook the owner rejects reaches nobody", async () => {
