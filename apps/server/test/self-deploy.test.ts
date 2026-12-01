@@ -1849,6 +1849,116 @@ describe("self-deploy waits for a quiet machine (BOS-420)", () => {
   });
 });
 
+// BOS-3238 (1 Dec, the second time): BOS-2561 stopped a second card for the SAME commit only, and only from the button. A newer
+// commit that passed while an approved update waited for a quiet machine raised a second Deploy card listing the same tickets.
+describe("no second Deploy card while an approved server update is on its way (BOS-3238)", () => {
+  const headroom = (c: Awaited<ReturnType<typeof setup>>, availableMb: number) =>
+    writeFile(path.join(c.dir, "outbox", "headroom.json"), JSON.stringify({ version: 1, writtenAt: new Date().toISOString(), availableMb, needMb: 4096 }));
+  const NEWER = { sha: C, subject: "Newer work" };
+  const BOTH = [{ sha: B, subject: "Add rate limiting" }, NEWER];
+
+  it("raises no card for a commit that passes while the approved update waits for a quiet machine; after it ran, a card lists only what is newer than the live version", async () => {
+    const c = (ctx = await setup());
+    await headroom(c, 1024);
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    expect(await readdir(path.join(c.dir, "inbox"))).toEqual([]); // not sent: the machine is not quiet
+    // main moves on while the update waits: the host will take the newest passed version, so nothing new to decide
+    await c.available({ tip: C, commits: BOTH });
+    await c.selfDeploy.sync();
+    expect(await c.open()).toHaveLength(0);
+    // The machine goes quiet; the request is sent, taken and done: it went to B (the host took B, C came after).
+    await headroom(c, 8192);
+    await c.deployWait.step();
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    await c.status({ id: d!.id, result: "deployed", from_commit: A, to_commit: B, ended: "2026-10-20T12:03:00Z" });
+    await c.deployWait.step();
+    await c.available({ deployed: B, tip: C, commits: [NEWER], checkedAt: "2026-10-20T12:10:00Z" });
+    await c.selfDeploy.sync();
+    const open = await c.open();
+    expect(open).toHaveLength(1);
+    expect(open[0]!.context).toMatchObject({ target: "server", commit: C, fromCommit: B });
+    // It lists only the change since the live version, not the ones the update already carried.
+    expect(open[0]!.question).toContain(`${B.slice(0, 8)} -> ${C.slice(0, 8)}`);
+    expect(JSON.stringify(open[0]!.context)).toContain("Newer work");
+    expect(JSON.stringify(open[0]!.context)).not.toContain("Add rate limiting");
+  });
+
+  it("raises no card while the approved update is held behind a runner update either", async () => {
+    const c = (ctx = await setup());
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    // The shape a queued runner update leaves while it waits for its trial to end: the approval is kept in the server's
+    // own row and nothing is in the host's inbox.
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    const soon = new Date(Date.now() + 10 * 60_000).toISOString();
+    await c.db.insert(settings).values({ key: "self_deploy_runner_due", value: { commit: A, fromCommit: A, after: soon, offer: true, needs: A, pressed: new Date().toISOString() } });
+    await c.db.insert(settings).values({ key: "self_deploy_held_server", value: { id: d!.id, commit: B, since: new Date().toISOString() } });
+    await c.available({ tip: C, commits: BOTH });
+    await c.selfDeploy.sync();
+    expect(await c.open()).toHaveLength(0);
+  });
+
+  it("deployLatest says the approved update is waiting, with nothing in the host's inbox yet", async () => {
+    const c = (ctx = await setup());
+    await headroom(c, 1024);
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    expect(await readdir(path.join(c.dir, "inbox"))).toEqual([]);
+    expect(await c.selfDeploy.deployLatest()).toMatchObject({ error: expect.stringContaining("already approved and waiting") });
+    expect(await c.open()).toHaveLength(0);
+  });
+
+  it("raises nothing from an offer written before the host's last server deploy ended, whatever version that deploy took", async () => {
+    const c = (ctx = await setup());
+    // The host deployed B (the newest passed version when it ran); this offer still counts from A to C.
+    await c.status({ result: "deployed", from_commit: A, to_commit: B, ended: "2026-10-20T12:03:00Z" });
+    await c.available({ deployed: A, tip: C, commits: BOTH, checkedAt: "2026-10-20T12:00:00Z" });
+    await c.selfDeploy.sync();
+    expect(await c.open()).toHaveLength(0);
+    // The host rewrites its offer from B: now the card is for the one change after it.
+    await c.available({ deployed: B, tip: C, commits: [NEWER], checkedAt: "2026-10-20T12:10:00Z" });
+    await c.selfDeploy.sync();
+    expect((await c.open()).map((d) => d.context)).toMatchObject([{ commit: C, fromCommit: B }]);
+  });
+
+  it("closes an open card whose range starts at a version that no longer runs, with a line in the feed, and raises the right one", async () => {
+    const c = (ctx = await setup());
+    await c.available();
+    await c.selfDeploy.sync();
+    const [old] = await c.open();
+    expect(old!.context).toMatchObject({ commit: B, fromCommit: A });
+    // Something else put a version in (the same tip is still offered): the old card counts changes that are already live.
+    const D = "d".repeat(40);
+    await c.available({ deployed: D, tip: B, commits: [{ sha: B, subject: "Add rate limiting" }], checkedAt: "2026-10-20T12:10:00Z" });
+    await c.selfDeploy.sync();
+    const [gone] = await c.db.select().from(decisions).where(eq(decisions.id, old!.id));
+    expect(gone).toMatchObject({ status: "withdrawn" });
+    expect((gone!.context as { result?: { message: string } }).result?.message).toContain(`${D.slice(0, 8)} runs now`);
+    expect((await c.db.select().from(activity)).some((a) => a.summary.includes(`Closed the Deploy card for ${A.slice(0, 8)} -> ${B.slice(0, 8)}`))).toBe(true);
+    const open = await c.open();
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(old!.id);
+    expect(open[0]!.context).toMatchObject({ commit: B, fromCommit: D });
+  });
+
+  it("a runner update waiting for runs to finish takes the press and the second card", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: A, tip: A, commits: [] });
+    const since = new Date();
+    const value = { reason: "runner update", kind: "update", since: since.toISOString(), deadline: new Date(since.getTime() + 30 * 60_000).toISOString(), minutes: 30 };
+    await c.db.insert(settings).values({ key: "maintenance", value });
+    expect(await c.selfDeploy.updateRunners()).toMatchObject({ error: expect.stringContaining("already under way") });
+    expect((await c.open()).filter((d) => (d.context as { target: string }).target === "runner")).toHaveLength(0);
+  });
+});
+
 // BOS-639: on 6–7 Nov the BOS-410 memory fix merged at 08:44, but its deploy card looked like every other
 // one, and the live server stayed on the old code for 12 hours. A ticket marked "fixes live" now heads the
 // card, pages the owner once and sorts first; an unmarked card is unchanged.
