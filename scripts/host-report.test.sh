@@ -85,14 +85,22 @@ chmod +x "$K/bin/docker"
 # shellcheck disable=SC2016 # the fake's own script text, expanded when the fake runs
 printf '#!/usr/bin/env bash\n[[ ${1:-} =~ ^[0-9]+$ && ${2:-} == docker ]] && { shift; exec "$@"; }\nexec %q "$@"\n' "$(command -v timeout)" >"$K/bin/timeout"
 chmod +x "$K/bin/timeout"
+# The fake has no real `timeout` in it; if `timeout` resolves to this script, it drops the limit for docker. Check that
+# it does before relying on it: on a machine where `timeout` is a builtin or a shell function `command -v` hands back no
+# path to run, the wrapper would not mean what the comparison below assumes, and a real limit could kill root's reads
+# under load and report a phantom "missing read". This fails loudly with the reason instead.
+fake_timeout="$(env PATH="$K/bin:$PATH" bash -c 'command -v timeout' 2>/dev/null || true)"
+[[ -x "$K/bin/timeout" && $fake_timeout == "$K/bin/timeout" ]] \
+  || fail "the fake docker timeout did not take effect (timeout resolves to '$fake_timeout'); the parity check needs a real timeout binary on PATH"
 sed "s#^export PATH=.*#export PATH=$K/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-keys.sh"
 : >"$K/reporter.log"
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/reporter.log" BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/by-hand.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed against the fake docker"; }
 # One parity pass: run root's own function against the fake into a fresh folder and return the keys the reporter asked
 # for that root never recorded. A real gap (a read the reporter makes but root's code never makes) is deterministic, so
 # it shows on every pass; a single rare miss (a read that did not finish on a heavily loaded machine) does not. The
-# comparison is run twice and only fails when a key is missing both times, so a one-off miss cannot fail the build while
-# a real one still does.
+# comparison is run three times and only fails when a key is missing every time, so a one-off miss cannot fail the build
+# while a real one still does. (Three, not two: a full check has been seen to lose this same two-read pair of the second
+# container twice under load, so two passes were not enough.)
 root_parity() { # dir out-file -> prints the missing keys
   local dir=$1 log=$2
   mkdir -p "$dir"
@@ -109,10 +117,11 @@ root_parity() { # dir out-file -> prints the missing keys
 }
 : >"$K/root.log"
 missing="$(root_parity "$K/root" "$K/root.log")"
-if [[ -n $missing ]]; then
-  : >"$K/root2.log"
-  missing="$(root_parity "$K/root2" "$K/root2.log")"
-fi
+for pass in 2 3; do
+  [[ -z $missing ]] && break
+  : >"$K/root$pass.log"
+  missing="$(root_parity "$K/root$pass" "$K/root$pass.log")"
+done
 [[ -z $missing ]] || fail "the reporter asks for docker reads root never records (add them to report_docker_facts in host-deployer.sh): $missing"
 # And handed root's reads, the reporter says the same about the containers as when it read docker itself.
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/handed.log" BOSSMAN_REPORT_DOCKER_DIR="$K/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/handed.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed on root's recorded reads"; }
