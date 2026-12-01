@@ -11,12 +11,21 @@ export type WorkStandsCounts = { inProgress: number; nextUp: number; beingChecke
 /** The id of each lane's heading on the Board (`lane-<column id>`, or its own name for the review and blocked sub-lanes). */
 export type WorkStandsTargets = { inProgress?: string; nextUp?: string; beingChecked?: string; waitingGoLive?: string; watching?: string; blocked?: string; parkedUntil?: string };
 
-/** Moves the view to a lane and puts keyboard focus on its heading. Plain `#lane-x` links would collide with the hash router. */
+/**
+ * Moves the view to a lane and puts keyboard focus on its heading. Plain `#lane-x` links would collide with the hash router.
+ * On a phone the board scrolls sideways, so `inline: "center"` brings the lane into view without scrolling the page. If the
+ * lane is already in view ("nearest") the page does not move at all, so the tap looks like nothing happened (BOS-3164):
+ * only jump when the heading is more than a little below the top, and then put it at the top with its first card showing.
+ */
 export function goToLane(id: string) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
-  el.focus({ preventScroll: true });
+  // Some lanes are given by a heading inside them (the "Merged" lane's is "lane-live-check"), so find the lane too: it is
+  // what scrolls, and the heading focuses. Its scroll-margin-top keeps the heading below the lane's top edge.
+  const head = document.getElementById(id);
+  const lane = head?.closest<HTMLElement>("section.lane") ?? null;
+  if (!head) return;
+  if (head.getBoundingClientRect().top > 48) (lane ?? head).scrollIntoView({ behavior: "smooth", block: "start", inline: "center" });
+  else (lane ?? head).scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+  head.focus({ preventScroll: true });
 }
 
 type Item = { key: keyof WorkStandsCounts; icon: string; words: string; /** Its meaning, from the owner terms list. */ title?: string };

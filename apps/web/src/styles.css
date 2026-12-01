@@ -353,6 +353,8 @@ p { margin: 0; }
 .lane-empty { margin: 0; font-size: 13px; color: var(--muted); }
 .lane-hint { font-size: 12px; color: var(--muted); }
 .lane-head .lane-oldest { white-space: nowrap; }
+/* BOS-3164: a strip link puts the lane's heading at the top of the screen, so its first card shows below it. */
+.lane, .lane-head h2 { scroll-margin-top: 12px; }
 /* BOS-2934: "N waiting for go-live · M watching": each count stays whole on a narrow lane. */
 /* A wrapping flex row, not inline text: Chrome took no line break at the space beside a nowrap count, so with a wider
    fallback font (GitHub's runners) the whole line ran past the lane. Here each count is its own item and wraps whole. */

@@ -25,16 +25,38 @@ describe("Where work stands strip", () => {
     expect(screen.getByTestId("work-stands").textContent).toContain("0 in progress");
   });
 
-  it("moves focus to the lane heading instead of changing the page hash", () => {
+  const laneFor = (id: string, top: number) => {
+    const lane = document.createElement("section");
+    lane.className = "lane";
     const h = document.createElement("h2");
-    h.id = "lane-live-check";
+    h.id = id;
     h.tabIndex = -1;
-    h.scrollIntoView = () => {};
-    document.body.appendChild(h);
+    h.getBoundingClientRect = () => ({ top, bottom: top + 20, left: 0, right: 100, width: 100, height: 20, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    const calls: ScrollIntoViewOptions[] = [];
+    lane.scrollIntoView = (o?: boolean | ScrollIntoViewOptions) => { if (o && typeof o === "object") calls.push(o); };
+    lane.appendChild(h);
+    document.body.appendChild(lane);
+    return { lane, h, calls };
+  };
+
+  it("moves focus to the lane heading instead of changing the page hash, and puts the lane at the top", () => {
+    // BOS-3164: the lane sits down the page, so the tap takes it to the top (block: "start"), not the nearest edge.
+    const { lane, h, calls } = laneFor("lane-live-check", 900);
     render(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, watching: 2 }} targets={{ watching: "lane-live-check" }} />);
     fireEvent.click(screen.getByTestId("standing-watching"));
     expect(document.activeElement).toBe(h);
-    h.remove();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.block).toBe("start");
+    lane.remove();
+  });
+
+  it("a lane already near the top is left where it is (BOS-3164)", () => {
+    const { lane, h, calls } = laneFor("lane-being-checked", 12);
+    render(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 3, watching: 0 }} targets={{ beingChecked: "lane-being-checked" }} />);
+    fireEvent.click(screen.getByTestId("standing-beingChecked"));
+    expect(document.activeElement).toBe(h);
+    expect(calls[0]!.block).toBe("nearest");
+    lane.remove();
   });
 
   it("off the Board its items link to the Board", () => {
