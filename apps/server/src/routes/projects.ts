@@ -12,7 +12,7 @@ import type { gitHostService } from "../services/git-hosts.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
-import { liveCheckWaitSql, parkedByDateSql } from "../services/go-live-note.js";
+import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks } from "../services/cost-check.js";
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
@@ -146,7 +146,7 @@ export function projectRoutes(
         // BOS-2463: really blocked, leaving out merged work only waiting for a live check (the Dashboard's split).
         // BOS-2532 (G2): points and unsized count the same set, so a task saved with a size of 0 is unsized here too, not
         // "no points and not unsized" (the forecast reads it the same way, via effectiveSize in planning.ts).
-        blocked: sql<string>`count(${tickets.id}) filter (where ${tickets.systemState} = 'blocked' and not ${liveCheckWaitSql} and not ${parkedByDateSql})`,
+        blocked: sql<string>`count(${tickets.id}) filter (where ${tickets.systemState} = 'blocked' and not ${parkedByDateSql})`,
         points: sql<string>`coalesce(sum(greatest(${tickets.size}, 1)) filter (where ${open} and ${tickets.size} > 0), 0)`,
         unsized: sql<string>`count(${tickets.id}) filter (where ${open} and (${tickets.size} is null or ${tickets.size} <= 0))`,
         finished: sql<string>`count(${tickets.id}) filter (where ${tickets.systemState} = 'done' and ${tickets.outcome} is distinct from 'cancelled' and ${tickets.stateChangedAt} >= ${since})`,

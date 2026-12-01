@@ -37,10 +37,19 @@ const board = {
         card({ id: "a3", title: "Wait A3", blockedBy: [on(2890, "review")] }),
         card({ id: "d1", title: "Wait date", blockedUntil: future }),
         card({ id: "n1", title: "Wait nothing" }),
-        card({ id: "m1", title: "Merged one", mergeCommit: sha }),
-        card({ id: "m2", title: "Merged two", mergeCommit: sha, goLiveWaiting: true }),
         card({ id: "r1", title: "Weekly job one", recurring: true, blockedUntil: future }),
         card({ id: "r2", title: "Weekly job two", recurring: true, blockedUntil: future }),
+      ],
+    },
+    // DR-080 step B: merged watches are in the stored Watching state, so they never reach the Blocked column.
+    {
+      id: "col5",
+      name: "Watching",
+      systemState: "watching",
+      wipLimit: null,
+      tickets: [
+        card({ id: "m1", title: "Merged one", systemState: "watching", mergeCommit: sha }),
+        card({ id: "m2", title: "Merged two", systemState: "watching", mergeCommit: sha, goLiveWaiting: true }),
       ],
     },
   ],

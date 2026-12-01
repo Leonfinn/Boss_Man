@@ -41,7 +41,7 @@ afterAll(async () => {
   await browser?.close();
 });
 
-const merged = { systemState: "blocked", mergeCommit: "abc1234", checksParentMerged: false, acceptanceCriteria: [{ text: "A week of real use", after: "merge" as const }], stateNote: null };
+const merged = { systemState: "blocked", mergeCommit: "abc1234",acceptanceCriteria: [{ text: "A week of real use", after: "merge" as const }], stateNote: null };
 const refusal = "Watching is only for merged work with after-merge checks still to report, or a check of a merged build; this ticket is neither.";
 const body = renderToStaticMarkup(<StatusMovesMenu t={merged} refusal={refusal} onMove={() => {}} />);
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="ticket-layout"><main class="main"></main><aside class="card ticket-props" aria-label="Properties"><div id="ticket-props-body"><dl><dt>Status</dt><dd id="status-dd">${body}</dd></dl></div></aside></div></body></html>`;

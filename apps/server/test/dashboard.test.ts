@@ -111,7 +111,7 @@ describe("dashboard (R74)", () => {
     const mk = async (title: string) => ((await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title, assigneeAgentId: c.worker.id })).json() as { id: string }).id;
     const [work, merged, next, checking] = [await mk("Working"), await mk("Merged"), await mk("Next"), await mk("Checking")];
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, work));
-    await c.db.update(tickets).set({ systemState: "blocked", mergedAt: new Date(), mergeCommit: "abc1234" }).where(eq(tickets.id, merged));
+    await c.db.update(tickets).set({ systemState: "watching", mergedAt: new Date(), mergeCommit: "abc1234" }).where(eq(tickets.id, merged));
     await c.db.update(tickets).set({ systemState: "ready", nextUpAt: new Date() }).where(eq(tickets.id, next));
     await c.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, checking));
     const stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats;

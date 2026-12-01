@@ -30,7 +30,7 @@ const t = (id: string, state: string, n: number, over: Record<string, unknown> =
   planFirst: false, plan: null, planApprovedAt: null, featureId: null, body: null, lastActivityAt: new Date().toISOString(), waitingOnOwner: false, reviewStage: null, ...over,
 });
 const watch = (n: number, endsInDays: number) =>
-  t(`w${n}`, "blocked", 300 + n, { mergeCommit: "abc", watchingFor: "no new errors", watchUntil: "x", watchEndsAt: new Date(Date.now() + endsInDays * day).toISOString() });
+  t(`w${n}`, "watching", 300 + n, { mergeCommit: "abc", watchingFor: "no new errors", watchUntil: "x", watchEndsAt: new Date(Date.now() + endsInDays * day).toISOString() });
 const col = (id: string, state: string, tickets: unknown[], wip: number | null = null) => ({ id, name: state, systemState: state, wipLimit: wip, tickets });
 const board = {
   project: { id: "p1", companyId: "c1", name: "App" },
@@ -39,7 +39,8 @@ const board = {
   columns: [
     col("c-ready", "ready", [t("r1", "ready", 1, { nextUp: true }), t("r2", "ready", 2), t("r3", "ready", 3, { nextUp: true })]),
     col("c-prog", "in_progress", [t("p1", "in_progress", 10), t("p2", "in_progress", 11)], 3),
-    col("c-blk", "blocked", [t("b1", "blocked", 20), ...[1, 2, 3, 4, 5, 6].map((n, i) => watch(n, i === 3 ? -3 : 10 + n))]),
+    col("c-blk", "blocked", [t("b1", "blocked", 20)]),
+    col("c-watch", "watching", [1, 2, 3, 4, 5, 6].map((n, i) => watch(n, i === 3 ? -3 : 10 + n))),
     col("c-rev", "review", [t("v1", "review", 30, { reviewStage: "checking" }), t("v2", "review", 31, { reviewStage: "checking" }), t("v3", "review", 32, { reviewStage: "awaiting_review" })]),
     col("c-done", "done", []),
   ],

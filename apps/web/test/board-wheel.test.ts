@@ -96,10 +96,10 @@ const agent = { id: "a1", name: "Bungle - Web Developer", role: "engineer", stat
 const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, ticketPrefix: "BOS", agents: [agent] };
 const project = { id: "p1", companyId: "c1", name: "Development", repoUrl: null, defaultBranch: "main", verifyCommand: null, deepVerifyCommand: null, landing: "merge", gitHost: null, gitApiBase: null, starred: false, ticketCostCapMicros: null, monthlyCapMicros: null };
 const ticket = (id: string, state: string, n: number, extra: Record<string, unknown> = {}) => ({ id, title: `Ticket number ${n} with a title long enough to wrap onto two lines in a card`, number: n, systemState: state, outcome: null, assigneeAgentId: "a1", assignedToOwner: false, dueDate: null, blockedBy: [], branch: "b", risk: "low", size: 2, planFirst: false, plan: null, planApprovedAt: null, featureId: null, body: null, lastActivityAt: new Date().toISOString(), waitingOnOwner: false, ...extra });
-const counts = { backlog: 13, ready: 1, in_progress: 19, blocked: 19, review: 0, done: 20 } as const;
+const counts = { backlog: 13, ready: 1, in_progress: 19, blocked: 19, watching: 0, review: 0, done: 20 } as const;
 const columns = (Object.keys(counts) as Array<keyof typeof counts>).map((state, i) => {
   const tickets = Array.from({ length: counts[state] }, (_, j) => ticket(`t${i}-${j}`, state, i * 100 + j));
-  if (state === "blocked") for (let j = 0; j < 16; j++) tickets.push(ticket(`lc${j}`, state, 900 + j, { mergeCommit: "abc1234", goLiveNote: "Merged and live. Waiting for the agent to report the after-merge check. Nothing for you to do." }));
+  if (state === "watching") for (let j = 0; j < 16; j++) tickets.push(ticket(`lc${j}`, state, 900 + j, { mergeCommit: "abc1234", goLiveNote: "Merged and live. Waiting for the agent to report the after-merge check. Nothing for you to do." }));
   if (state === "review") {
     for (let j = 0; j < 8; j++) tickets.push(ticket(`m${j}`, state, 800 + j, { reviewStage: "merging" }));
     tickets.push(ticket("w1", state, 700, { waitingOnOwner: true }), ticket("w2", state, 701, { waitingOnOwner: true }));
