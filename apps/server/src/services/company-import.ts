@@ -692,7 +692,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     // The old instructions of an agent that got a template stay on a wiki page, for reference.
     const oldPages = plans
       .filter((p) => p.templateId && p.a.instructions)
-      .map((p) => ({ slug: `imported/${p.a.slug}-imported-instructions`, folder: "Imported", title: `${p.a.name}: imported instructions`, body: `The instructions ${p.a.name} came with, kept for reference. ${p.a.name} now works from the ${p.templateId} role template.\n\n${p.a.instructions}`.slice(0, MAX_BODY), ticket: null }));
+      .map((p) => ({ slug: `imported/${p.a.slug}-imported-instructions`, folder: "Imported", title: `Imported instructions: ${p.a.name}`, body: `The instructions ${p.a.name} came with, kept for reference. ${p.a.name} now works from the ${p.templateId} role template.\n\n${p.a.instructions}`.slice(0, MAX_BODY), ticket: null }));
     const pages = pkg.wiki.length + oldPages.length
       ? await tx
           .insert(wikiPages)
