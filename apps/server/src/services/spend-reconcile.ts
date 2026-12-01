@@ -249,11 +249,16 @@ export function reconcileQuestion(m: ReconcileMonth): string {
  * for the same months; a month that becomes flagged later that day is still raised.
  */
 export function reconcileSweep(db: Db, opts: { alert: (input: Record<string, unknown>) => Promise<unknown>; now: () => Date }) {
+  const runKey = "spend_reconcile_sweep_at";
   return {
     run: async (): Promise<{ raised: number }> => {
       const now = opts.now();
       const months = monthsToCheck(now);
       const today = now.toISOString().slice(0, 10);
+      // A month is judged monthly: once an hour is plenty, and it keeps a three-month scan off every minute's pass.
+      const [last] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, runKey));
+      const lastAt = (last?.value as { at?: string } | undefined)?.at;
+      if (lastAt && now.getTime() - new Date(lastAt).getTime() < 60 * 60_000) return { raised: 0 };
       const cos = await db.select({ id: companies.id }).from(companies).where(eq(companies.paused, false));
       let raised = 0;
       for (const c of cos) {
@@ -285,6 +290,8 @@ export function reconcileSweep(db: Db, opts: { alert: (input: Record<string, unk
         const monthsToday = [...(mark && (mark.value as { day?: string }).day === today ? seen : new Set<string>()), ...flagged.map((m) => m.month)];
         await db.insert(settings).values({ key: reconcileMarkKey(c.id), value: { day: today, months: [...new Set(monthsToday)] } }).onConflictDoUpdate({ target: settings.key, set: { value: { day: today, months: [...new Set(monthsToday)] } } });
       }
+      // Marked after the scan: a pass that threw is tried again next time, not held off an hour.
+      await db.insert(settings).values({ key: runKey, value: { at: now.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { at: now.toISOString() } } });
       return { raised };
     },
   };

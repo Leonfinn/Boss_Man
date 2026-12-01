@@ -131,6 +131,16 @@ describe("the monthly check's CEO card (BOS-3207)", () => {
     expect((await sweep(NOW, raised).run()).raised).toBe(0);
   });
 
+  it("checks at most once an hour, and again once the hour has passed", async () => {
+    await run(ceoId, 21_000_000, new Date("2026-11-05T10:00:00Z"));
+    const raised: Array<Record<string, unknown>> = [];
+    expect((await sweep(NOW, raised).run()).raised).toBe(1);
+    // A different month flagged within the hour is not looked at until the hour is up.
+    await run(ceoId, 21_000_000, new Date("2026-10-05T10:00:00Z"));
+    expect((await sweep(new Date("2026-11-21T12:30:00Z"), raised).run()).raised).toBe(0);
+    expect((await sweep(new Date("2026-11-21T13:05:00Z"), raised).run()).raised).toBe(1);
+  });
+
   it("raises nothing for a month inside the band", async () => {
     await run(ceoId, 3_000_000, new Date("2026-11-05T10:00:00Z"));
     const raised: Array<Record<string, unknown>> = [];
