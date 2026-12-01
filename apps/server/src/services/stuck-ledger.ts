@@ -368,7 +368,9 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       if (!w) why = "its wake is no longer on record";
       else if (w.status === "dropped" && w.statusReason !== SUPERSEDED) why = `its wake was dropped (${w.statusReason ?? "no reason given"})`;
       else if (w.status === "deferred") why = `its wake was held (${w.statusReason ?? "no reason given"})`;
-      else if (w.status === "queued" && t.getTime() - w.createdAt.getTime() >= QUEUED_RECEIPT_MIN * 60_000) why = `its wake did not start within ${QUEUED_RECEIPT_MIN} minutes`;
+      // Counted from the hand-over on the card (the ladder's clock), not the wake row's createdAt: a wake merged into an
+      // older queued one would otherwise climb at once.
+      else if (w.status === "queued" && t.getTime() - Date.parse(del.at) >= QUEUED_RECEIPT_MIN * 60_000) why = `its wake did not start within ${QUEUED_RECEIPT_MIN} minutes`;
       else if (w.status === "launched" && w.runId) {
         const [r] = await db.select({ endedAt: runs.endedAt, outcome: runs.outcome }).from(runs).where(eq(runs.id, w.runId));
         if (r?.endedAt && (START_FAILED_OUTCOME.test(r.outcome ?? "") || USAGE_OR_AUTH_OUTCOME.test(r.outcome ?? ""))) why = `its run did not get going (${r.outcome})`;
