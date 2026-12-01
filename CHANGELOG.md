@@ -85,17 +85,29 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 9d2806702dae65231013b9c18a9d8596dfd17a0c -->
+<!-- Docs checked up to 7f5e287a39c39eb40611a0fec54ffce8aac795ac -->
+
+## 1 December 2026
+
+**In image 0.1.0-beta.4**
+
+- On the Board, the Blocked lane now groups tickets by what they wait on (for example "7 wait on BOS-2890", "11 wait on the 1 Dec release"). A ticket waiting only to see a live result sits in a new "Watching" lane instead of Blocked, and leaves by itself when the result is read. (BOS-3161, BOS-3110, BOS-3156, BOS-3160)
+- On a ticket's Status menu, only moves the server will accept are listed, and a refusal says why in plain words. A blocked task says at the top what it waits on (a task or an event), and a task parked until a date says "Parked until <date>". (BOS-3158, BOS-3163, BOS-3162)
+- On a phone, choosing a lane from the Board's strip brings that lane's heading to the top of the screen. (BOS-3164)
+- On Decisions, the "Merges are stuck" alarm sits above the cards, a withdrawn card is not listed under Answered, and a team alert that needs you is no longer folded under "Being handled by the team". (BOS-3136, BOS-3167)
+- On Settings → Server and runner → Updates, the wrap-up banner names the Updates page and links to it. (BOS-3139)
+- On the Merge queue, a change waiting on GitHub's own checks says so beside "merge checks running", so it no longer looks idle. (BOS-3123)
+- A plan card's note now takes a pasted picture or an attached file, like a to-do card's. (BOS-3140)
 
 ## 28 November 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.4**
 
 - If you installed with the ready-made Docker images, Boss Man now backs up its database every day by itself, and keeps the newest 14. The "backup overdue" card closes on its own once the first backup is made. A copy stays on this machine, so copy it off now and then; the install guide now has copy-and-paste commands to copy the backups and the keys off, and to restore onto a fresh install. An install made before this change gets it by downloading the new `docker-compose.images.yml` from the release page and running the start command again.
 
 ## 27 November 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.4**
 
 - The first time you move around Boss Man with the keyboard on a computer (pressing Tab outside a text box, or Ctrl K), a small tip at the bottom left says "Boss Man has keyboard shortcuts. Press ? any time to see them." Press Show shortcuts to open the list, or Got it (or Escape) to close it. It shows once per login, in any browser. It never shows on a phone, or if you have unticked "Use single-letter keys" in Settings → Account → Keyboard shortcuts.
 - Pin the pages you open most. Press **Add to shortcuts** beside the title of any page inside Product, Team, Activity or Settings (for example Settings → Server and runner → Updates). The page then appears in a Shortcuts section at the top of the menu, on every device you sign in from. You can have up to 6. Press the button again, or Undo, to take it out. The menu is unchanged until you add one.
@@ -104,7 +116,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 26 November 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.4**
 
 - Keyboard shortcuts are easier to find. On a computer, press the keyboard button at the bottom of the menu, between Settings and Log out (or press ?), to see them, starting with the keys for the page you're on. Hover over a menu item to see its key, for example "Decisions (g then i)". Don't want single-letter keys, for example because you use voice control? Untick "Use single-letter keys" in Settings → Account → Keyboard shortcuts. The choice follows your login to every browser, and Ctrl K for search always works.
 - A new beta release now goes out by itself every Tuesday morning (10:00 UTC), with that week's changes in its notes, as long as the newest code has passed its checks and its images are ready. If there is nothing new or nothing ready, it skips that week. You don't need to press anything.
