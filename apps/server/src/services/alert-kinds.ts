@@ -254,6 +254,12 @@ export const ALERT_KINDS = {
   cost_out_of_band: {
     topRung: "ceo",
   },
+  // spend-reconcile.ts (BOS-3207): a month's recorded cost is outside 0.4 to 1.5 of its runs' tokens at list price.
+  // Stops at the CEO, never the owner; one card per company and month, closed by itself (spendReconcileClosed) once
+  // the month is back in band or a month after it ended.
+  spend_reconcile: {
+    topRung: "ceo",
+  },
   // idle-slots-alert.ts (BOS-1881): free run slots outnumbered the startable Ready tickets, with an agent idle, for 30
   // minutes. Stops at the CEO, never the owner; one card per company, closes by itself (idleSlotsGone).
   // BOS-2358 replaced the rule: no non-chat work run for 15 minutes while a Ready or In-progress ticket of an unpaused

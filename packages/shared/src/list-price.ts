@@ -36,6 +36,9 @@ export const COST_BAND_FACTOR = 2;
 /** Below this the two figures are not compared: a few cents of rounding or short-run overhead is not a wrong figure. */
 export const COST_BAND_MIN_MICROS = 50_000;
 
+/** The monthly reconciliation's band (BOS-3207): recorded over token-priced outside 0.4 to 1.5 is flagged. */
+export const RECONCILE_BAND = { lo: 0.4, hi: 1.5 } as const;
+
 export function listPriceFor(model: string | null | undefined): ListPrice | null {
   if (!model) return null;
   const id = model.trim().toLowerCase();

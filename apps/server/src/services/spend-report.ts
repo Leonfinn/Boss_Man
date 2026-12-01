@@ -2,6 +2,7 @@ import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import { dateIn, isTimeZone, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, features, fundingSources, projects, runs, tickets } from "../db/schema.js";
+import { reconcilePeriod, type PeriodReconcile } from "./spend-reconcile.js";
 
 export const SPEND_REPORT_PERIODS = [7, 30, 90] as const;
 
@@ -71,6 +72,8 @@ export type SpendReport = {
   models: SpendModelRow[];
   /** The same per local day and model, for the chart and CSV. */
   modelDays: SpendModelRow[];
+  /** BOS-3207: the period's plan (subscription) cost against the same runs' tokens at list price, for the check beside plan use. */
+  reconciliation: PeriodReconcile;
 };
 
 export const UNKNOWN_MODEL = "Unknown model";
@@ -240,5 +243,8 @@ export async function spendReport(db: Db, companyId: string, opts: { days: numbe
   const modelDays = [...modelByDay.values()].map(finish).sort((a, b) => a.date.localeCompare(b.date) || b.micros - a.micros || a.model.localeCompare(b.model));
   const list = (m: Map<string, SpendPreviousItem>) => [...m.values()].sort((a, b) => b.micros - a.micros || a.name.localeCompare(b.name));
   const previous: SpendPrevious = { days: opts.days, totalMicros: prevTotal, agents: list(prev.agents), features: list(prev.features), projects: list(prev.projects), models: list(prev.models) };
-  return { previous, timeZone, days, rows, totalMicros, topTickets, models, modelDays };
+  // BOS-3207: the plan use shown for the period, against the same runs' tokens at list price, so the page can show the
+  // ratio beside it. A day of slack either side of the zone, as the events query above.
+  const reconciliation = await reconcilePeriod(db, companyId, { since: new Date(Date.parse(`${first}T00:00:00Z`) - 86_400_000), until: now });
+  return { previous, timeZone, days, rows, totalMicros, topTickets, models, modelDays, reconciliation };
 }

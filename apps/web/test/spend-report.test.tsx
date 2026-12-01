@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { SpendChart, SpendTable, changeText, chartData, headlineText, stacksBy, toCsv, toModelCsv, totalsBy, withPrevious, type SpendData, type SpendModelRow, type SpendPrevious, type SpendRow } from "../src/pages/SpendReport";
+import { ReconcileLine, SpendChart, SpendTable, changeText, chartData, headlineText, stacksBy, toCsv, toModelCsv, totalsBy, withPrevious, type ReconcileAgent, type SpendData, type SpendModelRow, type SpendPrevious, type SpendRow } from "../src/pages/SpendReport";
 
 // BOS-2194: the Spend page's totals, stacks, table and CSV.
 
@@ -226,5 +226,37 @@ describe("withPrevious", () => {
     const out = withPrevious(current, undefined);
     expect(out.map((r) => [r.key, r.before])).toEqual([["m-alpha", 0], ["m-beta", 0]]);
     expect(out.some((r) => r.gone)).toBe(false);
+  });
+});
+
+// BOS-3207: the plan-use figure's monthly reconciliation, shown beside it in plain words.
+describe("ReconcileLine", () => {
+  const agent = (name: string, recorded: number, priced: number, flagged = false): ReconcileAgent => ({ agentId: `a-${name}`, agent: name, recordedMicros: recorded, pricedMicros: priced, ratio: priced ? recorded / priced : null, unpriced: false, flagged });
+
+  it("shows plan use, its token-priced figure and the ratio, and says it is a list-price estimate", () => {
+    render(<ReconcileLine reconciliation={{ recordedMicros: 3_000_000, pricedMicros: 2_800_000, ratio: 3_000_000 / 2_800_000, agents: [agent("Ann", 3_000_000, 2_800_000)] }} />);
+    const line = screen.getByTestId("spend-reconcile");
+    expect(within(line).getByText("$3.00")).toBeTruthy();
+    expect(within(line).getByText("$2.80")).toBeTruthy();
+    expect(line.textContent).toContain("1.1x");
+    expect(line.textContent).toContain("list-price estimate, not a bill");
+    expect(line.textContent).toContain("in line");
+    expect(line.textContent).not.toContain("Check these");
+  });
+
+  it("names the agents out of band when the month is flagged, and shows the ratio", () => {
+    render(<ReconcileLine reconciliation={{ recordedMicros: 21_000_000, pricedMicros: 3_000_000, ratio: 7, agents: [agent("Marlow", 21_000_000, 3_000_000, true), agent("Ivy", 3_000_000, 3_000_000)] }} />);
+    const line = screen.getByTestId("spend-reconcile");
+    expect(line.textContent).toContain("7.0x");
+    expect(line.textContent).toContain("outside 0.4 to 1.5");
+    expect(line.textContent).toContain("Marlow recorded $21.00 against $3.00");
+    expect(line.textContent).not.toContain("Ivy recorded");
+  });
+
+  it("renders nothing with no reconciliation, and says no tokens are priced when there is no ratio", () => {
+    const { container } = render(<ReconcileLine reconciliation={undefined} />);
+    expect(container.firstChild).toBeNull();
+    render(<ReconcileLine reconciliation={{ recordedMicros: 500_000, pricedMicros: 0, ratio: null, agents: [] }} />);
+    expect(screen.getByTestId("spend-reconcile").textContent).toContain("no tokens priced");
   });
 });

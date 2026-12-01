@@ -9,6 +9,7 @@ import { LoadError } from "../components/LoadError";
 import { usePoll } from "../hooks";
 import { buildCsv, download } from "../csv";
 import { away } from "../server-watch";
+import { RECONCILE_BAND } from "@boss-man/shared";
 
 export type SpendRow = {
   date: string;
@@ -46,6 +47,10 @@ export type SpendModelRow = {
 /** One name's money in the previous period of the same length (BOS-2432). */
 export type PreviousItem = { key: string; name: string; micros: number };
 export type SpendPrevious = { days: number; totalMicros: number; agents: PreviousItem[]; features: PreviousItem[]; projects: PreviousItem[]; models: PreviousItem[] };
+/** A name (agent) in the monthly reconciliation (BOS-3207): recorded against token-priced, and flagged when out of band. */
+export type ReconcileAgent = { agentId: string | null; agent: string; recordedMicros: number; pricedMicros: number; ratio: number | null; unpriced: boolean; flagged: boolean };
+/** BOS-3207: plan (subscription) cost recorded against the same runs' tokens at list price, for the period shown. */
+export type PeriodReconcile = { recordedMicros: number; pricedMicros: number; ratio: number | null; agents: ReconcileAgent[] };
 export type SpendData = {
   previous?: SpendPrevious;
   timeZone: string;
@@ -55,6 +60,7 @@ export type SpendData = {
   topTickets?: SpendTopTicket[];
   models?: SpendModelRow[];
   modelDays?: SpendModelRow[];
+  reconciliation?: PeriodReconcile;
 };
 export type Split = "agent" | "feature" | "project" | "model";
 
@@ -183,6 +189,27 @@ export function withPrevious<T extends { key: string; name: string; micros: numb
 
 const dayLabel =(d: string) => `${Number(d.slice(8, 10))}/${Number(d.slice(5, 7))}`;
 const pct = (share: number) => (share > 0 && share < 0.01 ? "<1%" : `${Math.round(share * 100)}%`);
+
+/** "3.1x", "0.7x", or "no tokens priced" when the plan use has no priced tokens to compare with. */
+export const ratioText = (ratio: number | null) => (ratio === null ? "no tokens priced" : `${ratio.toFixed(1)}x`);
+
+/**
+ * BOS-3207: beside the plan use for the period, what the same runs' tokens price at, and how recorded compares with it.
+ * "On target" inside 0.4 to 1.5; otherwise it names the agents with the biggest gap, in plain words. The figure is a
+ * list-price estimate, not a bill.
+ */
+export function ReconcileLine({ reconciliation }: { reconciliation: PeriodReconcile | undefined }) {
+  if (!reconciliation || (reconciliation.recordedMicros === 0 && reconciliation.pricedMicros === 0)) return null;
+  const { recordedMicros, pricedMicros, ratio } = reconciliation;
+  const flagged = reconciliation.agents.filter((a) => a.flagged).sort((a, b) => b.recordedMicros - a.recordedMicros);
+  const inBand = ratio !== null && ratio >= RECONCILE_BAND.lo && ratio <= RECONCILE_BAND.hi;
+  return (
+    <p className="muted" style={{ fontSize: 14, margin: 0 }} data-testid="spend-reconcile">
+      Plan use <span className="mono">{usd(recordedMicros)}</span> against <span className="mono">{usd(pricedMicros)}</span> from the same runs' tokens at list prices ({ratioText(ratio)}, {inBand ? "in line" : `outside ${RECONCILE_BAND.lo} to ${RECONCILE_BAND.hi}`}). This is a list-price estimate, not a bill.
+      {flagged.length > 0 ? ` Check these: ${flagged.map((a) => `${a.agent} recorded ${usd(a.recordedMicros)} against ${usd(a.pricedMicros)} (${ratioText(a.ratio)})`).join("; ")}. The CEO has been told; nothing to correct by hand yet.` : null}
+    </p>
+  );
+}
 
 export function SpendChart({ data, by }: { data: SpendData; by: Split }) {
   const stacks = stacksBy(data, by);
@@ -428,6 +455,7 @@ export function SpendReport({ company }: { company: Company | undefined }) {
               {data.previous.totalMicros > 0 ? ` (${usd(data.previous.totalMicros)})` : ""}.
             </p>
           ) : null}
+          <ReconcileLine reconciliation={data.reconciliation} />
           <SpendChart data={chartData(data, by)} by={by} />
           {by === "model" ? (
             (data.models ?? []).length === 0 ? <p className="muted">No model use in the last {days} days.</p> : <ModelTable models={data.models ?? []} previous={data.previous} />
