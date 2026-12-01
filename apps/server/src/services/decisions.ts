@@ -1982,7 +1982,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
    */
   async function replacingCardOnSameTicket(d: typeof decisions.$inferSelect, replacement: Replacement | undefined): Promise<typeof decisions.$inferSelect | null> {
     if (!replacement) return null;
-    const rb = parseReplacedBy({ reason: "reason read by the caller", ...replacement });
+    // Only the card id matters here; the caller parses the whole field again with the real reason.
+    const reasonStandIn = "stand-in reason, not stored";
+    const rb = parseReplacedBy({ reason: reasonStandIn, ...replacement });
     if (!rb.ok || rb.replacedBy.kind !== "card" || rb.replacedBy.id === d.id) return null;
     type Q = { type?: string; plan?: boolean; ownerOnly?: string; ticketId?: unknown; ladder?: { ticketId?: string | null } };
     const plain = (x: typeof decisions.$inferSelect) => {
