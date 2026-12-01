@@ -24,6 +24,6 @@ describe("reportStaleLine", () => {
     expect(line).toContain(`last at ${new Date(at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`);
   });
 
-  // Known gap (BOS-3281): a clock skew (ageMs < 0) currently renders "-1 minutes ago".
+  // Known gap (BOS-3291): a clock skew (ageMs < 0) currently renders "-1 minutes ago".
   // No assertion here until the fix lands; this test must not encode the buggy wording.
 });
