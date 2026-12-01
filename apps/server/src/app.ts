@@ -77,7 +77,7 @@ import { holdView } from "./services/review-holds.js";
 import { returnHeldToReview } from "./services/overlap-return.js";
 import { type CI_TIMING,isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING } from "./services/ci-publish.js";
-import { ciPreflightService, type PreflightHoldState } from "./services/ci-preflight.js";
+import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
 import { checkPolicy as checkPolicyIn, effectivePolicy } from "./services/review-policy.js";
 import { listReviews } from "./services/review-kinds.js";
 import { openSignoffCard, signoffState } from "./services/signoff.js";
@@ -144,7 +144,7 @@ import { checkBundleRoutes } from "./routes/check-bundles.js";
 import { checkBundleStore } from "./services/check-bundles.js";
 import { CheckBundleInfo, type GoLiveWait } from "@boss-man/shared";
 import { goLiveNote, openUpdateCards } from "./services/go-live-note.js";
-import { checkRequestService } from "./services/check-request.js";
+import { checkRequestService, projectCheckCommand } from "./services/check-request.js";
 import { checkQueue } from "./services/check-queue.js";
 import { retierWaiting, trainFacts } from "./services/merge-train.js";
 import { runnerIngestWaiting, runnerSocketRoutes } from "./routes/runner-socket.js";
@@ -1598,7 +1598,7 @@ export async function buildApp(opts: AppOptions) {
     settleHold: async (ticketId) => (await checkHold?.settle(ticketId)) ?? "none",
     // BOS-3118: an approval that came while the run went was held; the run's end starts that merge.
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
-    context: async (t) => {
+    context: homeCompanyOnly(db, async (t) => {
       const [p] = await db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase, defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId));
       const repo = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
       if (!p || p.gitHost !== "github" || !p.gitApiBase || !repo) return null;
@@ -1628,10 +1628,14 @@ export async function buildApp(opts: AppOptions) {
         mainWorkflows,
         unpublish: () => merge("unpublish"),
       };
-    },
+    }),
   });
   ciPreflightLate = ciPreflight;
-  const checkRequests = checkRequestService(db, { preflight: ciPreflight, command: async (scope, projectId) => { if (scope === "quick") return "scripts/check-quick.sh"; const [p] = await db.select({ v: projects.verifyCommand }).from(projects).where(eq(projects.id, projectId)); return p?.v ?? "scripts/check-all.sh"; }, diff: async (runnerId, projectId, ticketId) => {
+  // BOS-3262: the project's own check, else the repo's script when the branch has it, else none. The runner says "There's
+  // no <path>" only when the branch lacks the file; any other failure keeps the script, as before.
+  const branchHas = (runnerId: string, t: { id: string; projectId: string }) => (file: string) =>
+    runners.request(runnerId, (requestId) => ({ type: "workspace.file", requestId, projectId: t.projectId, ticketId: t.id, path: file })).then(() => true, (err: Error) => !/^There's no /.test(err?.message ?? ""));
+  const checkRequests = checkRequestService(db, { preflight: ciPreflight, command: (scope, t, runnerId) => projectCheckCommand(db, scope, t.projectId, branchHas(runnerId, t)), diff: async (runnerId, projectId, ticketId) => {
     // BOS-2984: measured from the merge-base with the default branch, like the review diff. From the recorded start, a branch
     // moved onto a newer main counted main's CI and image files as its own and got GitHub's CI run before review for them.
     const [p] = await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, projectId));
