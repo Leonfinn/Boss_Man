@@ -205,6 +205,8 @@ export const OWNER_CONTROLS = {
     "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners (finish runs first)",
     // The update wait (BOS-420): the same button reads by phase.
     "Stop making room", "Lift the hold now",
+    // Settings → Server and runner → This server → Network guard → Extra addresses for a company (BOS-3267).
+    "Add address",
     // The server-wide hold (BOS-836); Resume is on the banner every screen shows while it is on.
     "Stop all work",
     // The safety cards under the runner (BOS-938).
@@ -388,6 +390,8 @@ export const OWNER_FIELDS = {
     // Settings → Server and runner → Private details to block (BOS-979).
     "New list (replaces the saved one; leave empty and save to clear it)",
     // Settings → Server and runner → Agents at once (BOS-1029).
+    // Settings → Server and runner → This server → Network guard → Extra addresses for a company (BOS-3267).
+    "Company", "Address and port", "Note (optional)", "This is a real device on my network, not part of Boss Man",
     "Tickets in progress per agent (leave empty for no limit)",
     "Tickets in progress, whole company (leave empty for no limit)",
     // Settings → Server and runner → Main's CI (BOS-1072).
@@ -498,7 +502,7 @@ export const OWNER_SECTIONS = {
   "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],
-  "This server": ["Server", "This host", "Facts only you can give", "Network guard", "Allowed automatically", "Extra lines from your .env"],
+  "This server": ["Server", "This host", "Facts only you can give", "Network guard", "Allowed automatically", "Extra lines from your .env", "Extra addresses for a company"],
   "Devices and privacy": ["Your devices", "Private details to block"],
   "Import and export": ["Import a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],

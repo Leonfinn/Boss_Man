@@ -341,6 +341,7 @@ reads:
 ## #/settings/<company>/server
 sections: 
   - Allowed automatically
+  - Extra addresses for a company
   - Extra lines from your.env
   - Facts only you can give
   - Network guard
@@ -352,6 +353,7 @@ reads:
   - /api/health
   - /api/host-facts
   - /api/netguard-allow
+  - /api/netguard-extras
 
 ## #/settings/<company>/team
 sections: 

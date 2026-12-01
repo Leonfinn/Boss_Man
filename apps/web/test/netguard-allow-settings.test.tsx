@@ -2,6 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NetguardAllow } from "../src/pages/Settings";
+import { stubFetchByUrl } from "./stub-fetch";
 
 // Settings → Server and runner (BOS-770, BOS-791): what runners may reach. The addresses Boss Man opens by itself (each
 // with what it is and its company, and any the guard drops marked not allowed), then the owner's .env lines with the
@@ -13,6 +14,7 @@ afterEach(() => {
 });
 
 const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } });
+const NO_EXTRAS = { extras: [], companies: [{ id: "c1", name: "Acme" }], limits: { perCompany: 20, noteLength: 80 } };
 const NOT_ALLOWED = "Not allowed. Boss Man allows this name, but it now points at a private address on your home network.";
 
 const report = (over: Record<string, unknown> = {}) => ({
@@ -33,7 +35,7 @@ const report = (over: Record<string, unknown> = {}) => ({
 
 describe("Network guard addresses in Settings", () => {
   it("shows the two lists: what Boss Man opens by itself (with company and kind), and the .env lines", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => json(report())));
+    stubFetchByUrl({ "/api/netguard-allow": report(), "/api/netguard-extras": NO_EXTRAS });
     render(<NetguardAllow />);
     const automatic = await screen.findByTestId("netguard-automatic");
     expect(automatic.textContent).toContain("tools.example.net:443");
@@ -54,7 +56,7 @@ describe("Network guard addresses in Settings", () => {
   });
 
   it("marks an address the guard drops as not allowed, with the reason, instead of leaving it out", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => json(report())));
+    stubFetchByUrl({ "/api/netguard-allow": report(), "/api/netguard-extras": NO_EXTRAS });
     render(<NetguardAllow />);
     const automatic = await screen.findByTestId("netguard-automatic");
     expect(automatic.textContent).toContain("evil.example.org:5432");
@@ -71,7 +73,7 @@ describe("Network guard addresses in Settings", () => {
   });
 
   it("says the automatic list is unknown when Boss Man couldn't work it out", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => json(report({ automatic: null }))));
+    stubFetchByUrl({ "/api/netguard-allow": report({ automatic: null }), "/api/netguard-extras": NO_EXTRAS });
     render(<NetguardAllow />);
     expect((await screen.findByTestId("netguard-automatic-unknown")).textContent).toContain("couldn't work out");
   });
