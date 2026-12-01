@@ -24,6 +24,7 @@ import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriter
 import { readVerdicts, authorNewWordsRefusal, describeRecurSchedule, parseRecurSchedule } from "@boss-man/shared";
 import { renderCheckForMove } from "./services/render-check-move.js";
 import { ownerFacingFiles, SURFACES_MAX, surfacesProblem, surfacesRefusal } from "./services/surfaces-gate.js";
+import { termsOnBranch } from "./services/branch-owner-terms.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
 import { wipQueuedNote } from "./services/agent-wip.js";
@@ -915,7 +916,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const ownerFacing = withRepo?.url ? ownerFacingFiles(await reads.diff(ticketId, scope.companyId).catch(() => ({ files: [] }))) : [];
         const surfacesRefused = ownerFacing.length ? surfacesRefusal(ownerFacing) : undefined;
         // BOS-3144: the "New words:" line the reviewer's approval needs (BOS-2709), asked of the author first. An unreadable diff skips it.
-        const wordsRefused = await reads.diff(ticketId, scope.companyId).then((d) => authorNewWordsRefusal(d.files.map((f) => f.path), summary), () => null);
+        // BOS-3283: a term the branch adds to owner-terms.ts counts, read from the branch's own copy of the file.
+        const wordsRefused = await reads.diff(ticketId, scope.companyId).then(async (d) => {
+          const paths = d.files.map((f) => f.path);
+          const first = authorNewWordsRefusal(paths, summary);
+          return first ? authorNewWordsRefusal(paths, summary, await termsOnBranch(reads, ticketId, scope.companyId)) : null;
+        }, () => null);
         if (r.refusal || guardRefusal || surfacesRefused || wordsRefused) return fail([r.refusal, guardRefusal, surfacesRefused, wordsRefused].filter(Boolean).join("\n\n"));
         if (surfaces?.trim()) summary = `${summary?.trim() ?? ""}\nSurfaces: ${surfaces.trim()}`;
         if (r.skipped) renderUnread = "\n\nThe branch's diff couldn't be read, so the screen-change check (BOS-2511) was skipped: if this changes a screen's layout, add a render test and before/after screenshots anyway; the reviewer will ask for them.";
