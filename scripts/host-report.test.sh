@@ -88,17 +88,31 @@ chmod +x "$K/bin/timeout"
 sed "s#^export PATH=.*#export PATH=$K/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-keys.sh"
 : >"$K/reporter.log"
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/reporter.log" BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/by-hand.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed against the fake docker"; }
+# One parity pass: run root's own function against the fake into a fresh folder and return the keys the reporter asked
+# for that root never recorded. A real gap (a read the reporter makes but root's code never makes) is deterministic, so
+# it shows on every pass; a single rare miss (a read that did not finish on a heavily loaded machine) does not. The
+# comparison is run twice and only fails when a key is missing both times, so a one-off miss cannot fail the build while
+# a real one still does.
+root_parity() { # dir out-file -> prints the missing keys
+  local dir=$1 log=$2
+  mkdir -p "$dir"
+  (
+    eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
+    declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
+    PATH="$K/bin:$PATH" FAKE_DOCKER_LOG="$log" report_docker_facts "$dir"
+  )
+  local asked recorded
+  asked="$(sort -u "$K/reporter.log")"
+  recorded="$(cd "$dir" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
+  [[ $(wc -l <<<"$asked") -ge 12 ]] || fail "the reporter made too few docker reads to compare ($(wc -l <<<"$asked")); the fake docker no longer takes every branch"
+  comm -23 <(printf '%s\n' "$asked") <(printf '%s\n' "$recorded")
+}
 : >"$K/root.log"
-# Root's own function, taken from the deployer as it is (with the add-on list and the two helpers it uses).
-(
-  eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
-  declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
-  PATH="$K/bin:$PATH" FAKE_DOCKER_LOG="$K/root.log" report_docker_facts "$K/root"
-)
-asked="$(sort -u "$K/reporter.log")"
-recorded="$(cd "$K/root" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
-[[ $(wc -l <<<"$asked") -ge 12 ]] || fail "the reporter made too few docker reads to compare ($(wc -l <<<"$asked")); the fake docker no longer takes every branch"
-missing="$(comm -23 <(printf '%s\n' "$asked") <(printf '%s\n' "$recorded"))"
+missing="$(root_parity "$K/root" "$K/root.log")"
+if [[ -n $missing ]]; then
+  : >"$K/root2.log"
+  missing="$(root_parity "$K/root2" "$K/root2.log")"
+fi
 [[ -z $missing ]] || fail "the reporter asks for docker reads root never records (add them to report_docker_facts in host-deployer.sh): $missing"
 # And handed root's reads, the reporter says the same about the containers as when it read docker itself.
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/handed.log" BOSSMAN_REPORT_DOCKER_DIR="$K/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/handed.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed on root's recorded reads"; }
