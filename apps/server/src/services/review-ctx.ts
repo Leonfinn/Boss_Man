@@ -104,6 +104,11 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   // until the landing ends (land()'s `finally`), so a merged one is held until its record is written (BOS-1645).
   // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends every merge (DR-014).
   const pushing = new Map<string, number>();
+  // BOS-3192: tickets whose landing has used its one retry after a push/fetch failure to the git host (BOS-1860), shared by
+  // land() and the merge train's in-place retry (merge-rounds.ts gitOnce), so a landing retries once in all, not once each.
+  // land() clears it when the landing ends.
+  // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends every merge (DR-014).
+  const gitRetried = new Set<string>();
   // BOS-2361: a turn promoted from the line, or released by server_status past its cap, writes its merge-line row here.
   // The ticket is looked up in this server's database; a ticket it doesn't hold (another ctx's) is skipped.
   landingTurns.onEvent = (e) => {
@@ -730,6 +735,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     ciWaits,
     turnWaits,
     pushing,
+    gitRetried,
     ciPassedTrees,
     ciCardWaiting,
     ciTiming,

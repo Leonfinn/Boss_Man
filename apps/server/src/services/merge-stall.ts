@@ -133,11 +133,18 @@ export function mergeStallService(
     trains?: () => Array<{ projectId: string; facts: TrainFacts }>;
     /** Whether new checks are paused on purpose now (the soft hold for a server update). */
     paused?: () => Promise<boolean>;
+    /**
+     * BOS-3192: whether the project's main is red now. A red main holds merges back on purpose (the fix goes first, and the
+     * train is off while it is red), so it is treated like the pause: no empty-seat or no-landing stall, and its time not counted.
+     */
+    mainRed?: (projectId: string) => Promise<boolean>;
   },
 ) {
   // The last pass that saw the pause on: a stall told after the pause measures from here. Only a sweep that sees the pause refreshes
   // it, so up to one sweep interval of pause may still count. Lost on a restart, which errs to fewer alarms.
   let pauseFloor = 0;
+  // BOS-3192: the same floor per project, for a red main. shortcut: lost on restart, which errs to fewer alarms, as pauseFloor.
+  const redFloor = new Map<string, number>();
   const now = deps.now ?? (() => new Date());
   const trains = deps.trains ?? (() => trainProjects().flatMap((projectId) => {
     const facts = trainFacts(projectId);
@@ -183,9 +190,14 @@ export function mergeStallService(
       // BOS-1841: a deliberate pause on new checks (the soft hold) raises no empty-seat or no-landing stall, and its time is not counted.
       const paused = deps.paused ? await deps.paused().catch(() => false) : false;
       if (paused) pauseFloor = at;
-      const pause = { on: paused, floor: pauseFloor };
       const raw = new Map<string, number>();
+      // Projects whose empty-seat and no-landing stalls are on hold this pass: all while paused, else those with a red main.
+      const held = new Set<string>();
       for (const { projectId, facts } of live) {
+        const red = deps.mainRed ? await deps.mainRed(projectId).catch(() => false) : false;
+        if (red) redFloor.set(projectId, at);
+        if (paused || red) held.add(projectId);
+        const pause = { on: paused || red, floor: Math.max(pauseFloor, redFloor.get(projectId) ?? 0) };
         for (const s of stalls(facts, at)) raw.set(KEY(projectId, s.cause), s.since);
         for (const s of stalls(facts, at, pause)) standing.set(KEY(projectId, s.cause), { projectId, facts, ...s });
       }
@@ -197,7 +209,8 @@ export function mergeStallService(
         const s = standing.get(row.key);
         // An episode raised before the pause stays as it is: not cleared during it, and not re-told after it for the same start.
         const pausable = row.key.endsWith(":empty_seat") || row.key.endsWith(":no_landing");
-        if (e && pausable && (paused || raw.get(row.key) === e.since)) {
+        const keyProject = row.key.slice("merge_stall:".length, row.key.lastIndexOf(":"));
+        if (e && pausable && (paused || held.has(keyProject) || raw.get(row.key) === e.since)) {
           episodes.set(row.key, e);
           if (s) s.since = e.since;
           continue;

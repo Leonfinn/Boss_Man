@@ -1,8 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, companies, projects, settings, tickets } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, projects, settings, tickets } from "../src/db/schema.js";
 import { checkQueue } from "../src/services/check-queue.js";
+import { lastLandingAt, MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 
 // BOS-1504: with the merge train on, the check queue follows the train. Seated members are served in seat order, ahead of the
@@ -196,5 +197,32 @@ describe("restart seed order (BOS-1504)", () => {
     // Ended jobs don't count.
     await s.db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.ticketId, ordinary));
     expect(await s.q.liveMergeOrder(s.projectId)).toEqual([later, lane]);
+  });
+
+  it("BOS-3192: the stall clocks' seed: the oldest live merge job's queue time, and the project's newest landing within a day", async () => {
+    const s = await setup();
+    expect(await s.q.liveMergeSince(s.projectId)).toBeNull();
+    const old = await s.merge({ minutesAgo: 50 });
+    const newer = await s.merge({ minutesAgo: 20 });
+    const queuedAt = async (ticketId: string) => (await s.db.select({ at: checkJobs.queuedAt }).from(checkJobs).where(eq(checkJobs.ticketId, ticketId)))[0]!.at.getTime();
+    const since = await s.q.liveMergeSince(s.projectId);
+    expect(since).toBeInstanceOf(Date);
+    expect(since!.getTime()).toBe(await queuedAt(old));
+    // An ended job doesn't count.
+    await s.db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.ticketId, old));
+    expect((await s.q.liveMergeSince(s.projectId))!.getTime()).toBe(await queuedAt(newer));
+
+    const now = new Date();
+    const ago = (m: number) => new Date(now.getTime() - m * 60_000);
+    expect(await lastLandingAt(s.db, s.co.id, s.projectId, now)).toBeNull();
+    const [t1, t2] = [await s.ticket(), await s.ticket()];
+    const [other] = await s.db.insert(projects).values({ companyId: s.co.id, name: "Other" }).returning();
+    const [t3] = await s.db.insert(tickets).values({ companyId: s.co.id, projectId: other!.id, title: "Elsewhere", number: 99 }).returning();
+    const row = (ticketId: string, event: string, m: number) => ({ companyId: s.co.id, ticketId, kind: MERGE_LINE_KIND, summary: event, detail: { event }, at: ago(m) });
+    await s.db.insert(activity).values([row(t1, "merged", 25 * 60), row(t1, "merged", 90), row(t2, "attempt", 5), row(t3!.id, "merged", 10)]);
+    // Only this project's merged rows, the newest: 90 minutes ago (the other project's 10 minutes and t2's attempt don't count).
+    expect((await lastLandingAt(s.db, s.co.id, s.projectId, now))?.getTime()).toBe(ago(90).getTime());
+    // Older than a day: not looked at.
+    expect(await lastLandingAt(s.db, s.co.id, s.projectId, new Date(now.getTime() + 23 * 60 * 60_000))).toBeNull();
   });
 });

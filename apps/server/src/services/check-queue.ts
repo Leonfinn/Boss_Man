@@ -439,6 +439,12 @@ export function checkQueue(db: Db) {
     return [...by.entries()].sort(([ia, a], [ib, b]) => a.tier - b.tier || a.place - b.place || ia.localeCompare(ib)).map(([id]) => id);
   }
 
+  /** BOS-3192: when this project's merge line became busy: the queue time of its oldest live merge job (null: none live). Seeds the train's stall clock after a restart. */
+  async function liveMergeSince(projectId: string): Promise<Date | null> {
+    const [row] = await db.select({ at: sql<Date | string | null>`min(${checkJobs.queuedAt})` }).from(checkJobs).where(and(eq(checkJobs.projectId, projectId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, [...LIVE])));
+    return row?.at ? new Date(row.at) : null;
+  }
+
   /**
    * BOS-1384: put a waiting merge next in line (below a fix for a red main). Only a merge job still queued can move; a running one is
    * never touched, and nothing here skips a check: the job runs in full when it is served. Returns the job, or null if none waits.
@@ -895,5 +901,5 @@ export function checkQueue(db: Db) {
 
   const place = (ticketId: string) => mergePlace(db, ticketId);
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, laneAge, setLaneAge, place, liveMergeOrder, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }
