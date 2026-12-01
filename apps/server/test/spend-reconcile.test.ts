@@ -108,8 +108,18 @@ describe("reconcilePeriod", () => {
 });
 
 describe("monthsToCheck", () => {
-  it("is this month and the two before it", () => {
-    expect(monthsToCheck(NOW).map((m) => m.month)).toEqual(["2026-09", "2026-10", "2026-11"]);
+  it("skips a month past its close day and keeps the three-month window otherwise", () => {
+    // 2026-09-15: Jul ended 07-31 and its close day (08-30) has passed, so Aug and Sep remain of the three-month window.
+    expect(monthsToCheck(new Date("2026-09-15T12:00:00Z")).map((m) => m.month)).toEqual(["2026-08", "2026-09"]);
+    // Sep ended 2026-09-30; its close day is +30 days (2026-10-30). On that last day it is still checked.
+    expect(monthsToCheck(new Date("2026-10-30T23:59:00Z")).map((m) => m.month)).toEqual(["2026-09", "2026-10"]);
+    // From the next day, Sep is past its close day and out of the scan, so the sweep can't re-raise it.
+    expect(monthsToCheck(new Date("2026-10-31T00:01:00Z")).map((m) => m.month)).toEqual(["2026-10"]);
+  });
+
+  it("is this month and the three-month window before any close day has passed", () => {
+    // NOW is 2026-11-21: Sep ended 09-30 and its close day (10-30) has passed, so only Oct and Nov remain.
+    expect(monthsToCheck(NOW).map((m) => m.month)).toEqual(["2026-10", "2026-11"]);
     expect(monthsToCheck(NOW).at(-1)!.until).toEqual(new Date("2026-12-01T00:00:00Z"));
   });
 });
@@ -125,7 +135,7 @@ describe("the monthly check's CEO card (BOS-3207)", () => {
     expect(raised[0]!.clearWhen).toEqual([{ kind: "spendReconcileClosed", companyId, month: "2026-11" }]);
     expect(clearWhenOf({ clearWhen: raised[0]!.clearWhen })).toEqual([{ kind: "spendReconcileClosed", companyId, month: "2026-11" }]);
     expect(String(raised[0]!.question)).toContain("Marlow");
-    expect(String(raised[0]!.question)).toContain("The CEO owns this check");
+    expect(String(raised[0]!.question)).toContain("Marlow owns this check");
     expect(ALERT_KINDS.spend_reconcile.topRung).toBe("ceo");
     // Once that day, not again on the next pass.
     expect((await sweep(NOW, raised).run()).raised).toBe(0);
@@ -152,6 +162,19 @@ describe("the monthly check's CEO card (BOS-3207)", () => {
     await db.update(companies).set({ paused: true });
     const raised: Array<Record<string, unknown>> = [];
     expect((await sweep(NOW, raised).run()).raised).toBe(0);
+  });
+
+  it("does not re-raise a month it raised, closed, and that is still out of band past its close day", async () => {
+    // The BOS-3207 shape: a month flagged at 7x. Raised in November.
+    await run(ceoId, 21_000_000, new Date("2026-11-05T10:00:00Z"));
+    const raised: Array<Record<string, unknown>> = [];
+    expect((await sweep(NOW, raised).run()).raised).toBe(1);
+    // A month after the month ended, the card closes itself ("the month is over") even though the month is still flagged.
+    const later = new Date("2027-01-05T12:00:00Z"); // well past 2026-11-30 + 30 days
+    expect(await reconcileClosedReason(db, companyId, "2026-11", later)).toBe("the month is over");
+    // November is now past its close day and has left the scan window: the sweep does not raise it again.
+    expect(monthsToCheck(later).map((m) => m.month)).not.toContain("2026-11");
+    expect((await sweep(later, raised).run()).raised).toBe(0);
   });
 });
 

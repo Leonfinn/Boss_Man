@@ -3,15 +3,17 @@
 // it flagged went unanswered. This compares each month's and each agent's totals instead: the cost Boss Man recorded
 // against the same runs' tokens at list price (packages/shared/src/list-price.ts). Outside RECONCILE_BAND it flags the
 // month and agent, the spend page says so beside its plan-use figure, and the CEO gets one card per company and month
-// naming the agent with the biggest gap, with them as its owner (cost-check.ts, BOS-1866 sets that rule). The card
+// naming the agent with the biggest gap and the CEO as its owner (cost-check.ts, BOS-1866 sets that rule). The card
 // closes by itself once the month is back in band or the month is over (a month later).
-import { and, eq, gte, lt, max, sql } from "drizzle-orm";
+import { and, eq, gte, isNull, lt, max, sql } from "drizzle-orm";
 import { expectedCostMicros, isInfiniteModel, listPriceFor, RECONCILE_BAND, type RunTokens } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, runs, settings } from "../db/schema.js";
 
-/** Recorded over token-priced outside RECONCILE_BAND (0.4 to 1.5, BOS-3207) is flagged. */
-/** Below these the figures are not compared: a few cents of rounding or short-run overhead is not a wrong figure. */
+/**
+ * Below these the figures are not compared: a few cents of rounding or short-run overhead is not a wrong figure.
+ * (Recorded over token-priced outside RECONCILE_BAND, 0.4 to 1.5, is flagged; BOS-3207.)
+ */
 export const RECONCILE_MIN_MICROS = 50_000;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -161,10 +163,14 @@ export async function reconcileMonths(db: Db, companyId: string, opts: { since: 
 
 /** How far back the check looks: the current month and the two before it, enough to catch last month's figure. */
 export const RECONCILE_MONTHS = 3;
+/** A month's card closes a month after it ends; see reconcileClosedReason. */
+export const RECONCILE_CLOSE_AFTER_MS = 30 * 86_400_000;
 
 /**
  * The spend page's figures beside its plan use (BOS-3207): the plan (subscription) cost the period records against the
- * same runs' tokens at list price. `pricedMicros` is the low-high midpoint; `ratio` is recorded over priced.
+ * same runs' tokens at list price. `pricedMicros` is the low-high midpoint; `ratio` is recorded over priced. Both figures
+ * come from the caller's period, so they read the same rows; a run that lands between the page's query and this one can
+ * nudge the ratio at the edge by a run's worth, not a month's.
  */
 export async function reconcilePeriod(db: Db, companyId: string, opts: { since: Date; until: Date }): Promise<PeriodReconcile> {
   const groups = new Map<string, Group>();
@@ -216,12 +222,16 @@ export function monthStart(now: Date, back: number): Date {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1));
 }
 
-/** The company's months to check now: the last RECONCILE_MONTHS, including this one so far. */
+/**
+ * The company's months to check now: the last RECONCILE_MONTHS, including this one so far, but never a month whose card
+ * would already have closed by the time it ended (a month after it ends, reconcileClosedReason). Scanning a month past
+ * its close day would re-raise a card the close rule keeps shutting, once a day until it leaves the window.
+ */
 export function monthsToCheck(now: Date): Array<{ month: string; since: Date; until: Date }> {
   return Array.from({ length: RECONCILE_MONTHS }, (_, i) => {
     const back = RECONCILE_MONTHS - 1 - i;
     return { month: monthStart(now, back).toISOString().slice(0, 7), since: monthStart(now, back), until: monthStart(now, back - 1) };
-  });
+  }).filter((m) => now.getTime() < m.until.getTime() + RECONCILE_CLOSE_AFTER_MS);
 }
 
 /** The month as one line for the card: "Nov 2026: $54,843 recorded, $17,500 at list prices (3.1x)". */
@@ -230,14 +240,14 @@ export function reconcileLine(m: ReconcileMonth): string {
   return `${monthLabel(m.month)}: ${usd(m.recordedMicros)} recorded, ${usd(m.pricedMicros)} at list prices (${ratio})`;
 }
 
-/** The flagged month's card: the agent with the biggest recorded figure rides with it, and the CEO is its owner. */
-export function reconcileQuestion(m: ReconcileMonth): string {
+/** The flagged month's card: the agent with the biggest recorded figure rides with it, and it names who owns the check. */
+export function reconcileQuestion(m: ReconcileMonth, owner = "the CEO"): string {
   const worst = m.agents.filter((a) => a.flagged).sort((a, b) => b.recordedMicros - a.recordedMicros)[0];
   const agentLine = worst ? `Most of it is ${worst.agent}: ${usd(worst.recordedMicros)} recorded against ${usd(worst.pricedMicros)} at list prices.` : "";
   return [
     `${monthLabel(m.month)}'s recorded cost does not match its runs' tokens at list price: ${reconcileLine(m)}. The spend page says so beside its plan-use figure.`,
     agentLine,
-    `The CEO owns this check: look at that month's cost rows, say what the cost counter did, and open a ticket for a fix if it is still live. It closes by itself once the month is back in band, or if it is still flagged a month later.`,
+    `${owner} owns this check: look at that month's cost rows, say what the cost counter did, and open a ticket for a fix if it is still live. It closes by itself once the month is back in band, or if it is still flagged a month later.`,
   ]
     .filter(Boolean)
     .join(" ");
@@ -265,6 +275,9 @@ export function reconcileSweep(db: Db, opts: { alert: (input: Record<string, unk
         const found = (await reconcileMonths(db, c.id, { since: months[0]!.since, until: now })).filter((m) => months.some((x) => x.month === m.month));
         const flagged = found.filter((m) => m.flagged);
         if (flagged.length === 0) continue;
+        // Named on the card so it says who answers it: `from: "ceo"` routes it to the CEO, and this is that person's name.
+        const [ceo] = await db.select({ name: agents.name }).from(agents).where(and(eq(agents.companyId, c.id), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+        const owner = ceo?.name ?? "the CEO";
         const [mark] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, reconcileMarkKey(c.id)));
         const seen = new Set<string>((mark?.value as { months?: string[] } | undefined)?.months ?? []);
         const fresh = flagged.filter((m) => mark && (mark.value as { day?: string }).day === today ? !seen.has(m.month) : true);
@@ -274,7 +287,7 @@ export function reconcileSweep(db: Db, opts: { alert: (input: Record<string, unk
             await opts.alert({
               companyId: c.id,
               kind: "spend_reconcile",
-              question: reconcileQuestion(m),
+              question: reconcileQuestion(m, owner),
               from: "ceo",
               why: "a month's cost figure that disagrees with its tokens at list price is the CEO's to chase, not the owner's",
               dedupeKey: reconcileKey(c.id, m.month),
@@ -312,7 +325,7 @@ export async function reconcileClosedReason(db: Db, companyId: string, month: st
     .where(and(eq(costEvents.companyId, companyId), gte(costEvents.occurredAt, since), lt(costEvents.occurredAt, until)));
   const latest = row?.latest ? new Date(row.latest) : null;
   // Over a month after the month ended: the card has had its time, and the next month's card carries the check on.
-  if (now.getTime() >= until.getTime() + 30 * 86_400_000) return "the month is over";
+  if (now.getTime() >= until.getTime() + RECONCILE_CLOSE_AFTER_MS) return "the month is over";
   if (!latest) return null;
   const found = await reconcileMonths(db, companyId, { since, until });
   const m0 = found.find((x) => x.month === month);
