@@ -203,20 +203,33 @@ echo "$out" | grep -q "a later commit changed apps/server/src/a.ts" || fail "L2'
 # A commit older than the checked one: refused, with a reason that says so.
 out="$(cd "$G" && "$GATE" covered "$PREV" 2>&1)" && fail "a commit before the checked one is not covered"
 echo "$out" | grep -q "newer than ${PREV:0:12}" || fail "should say the check is newer than the commit: $out"
+# RCA-012 G3: the check still counts when far more than 30 commits have merged after it (main merges 30 in about 9 hours;
+# the 30 Nov check was 58 merges back by the 1 Dec weekly run). Before, only main's newest 30 were looked at.
+for i in $(seq 1 35); do echo "code 4.$i" >"$G/apps/server/src/a.ts"; commit "code merge $i after the check" >/dev/null; done
+git -C "$G" update-ref refs/remotes/origin/main "$(git -C "$G" rev-parse HEAD)"
+got="$(cd "$G" && "$GATE" newest-covered 2>&1)" || fail "a check 37 merges back must still be found: $got"
+[ "$got" = "$X2" ] || fail "newest-covered 37 merges on should still be X2 ($X2), got $got"
+out="$(run 0.1.0-beta.4 "$(git -C "$G" rev-parse HEAD)" "$PREV")" && fail "main's head is unchecked: $out"
+echo "$out" | tail -n 1 | grep -q "commit box blank; it takes ${X2:0:12}" || fail "the refusal 37 merges on should still offer X2: $out"
 # A workflow file changes on main after X2: X2 can no longer be released (GitHub's 403, BOS-2602), so a blank box must not
 # take it (RCA-012 H3); the reason says so.
 mkdir -p "$G/.github/workflows"; echo "on: push" >"$G/.github/workflows/release.yml"; WF="$(commit "a workflow change")"
 git -C "$G" update-ref refs/remotes/origin/main "$WF"
 out="$(cd "$G" && "$GATE" newest-covered 2>&1)" && fail "a checked commit older than a workflow change must not be offered: $out"
 echo "$out" | grep -q "main's workflow files changed after it" || fail "should say the workflow files changed: $out"
-# No covered commit at all (the line on main names a commit after which only code came): plain words, what to do.
+# A check recorded after the workflow change: the newest covered commit is the docs-only line commit after it, never the
+# code commit on main's head.
 echo "code 5" >"$G/apps/server/src/a.ts"; C5="$(commit "code")"
-changelog "$C5" "- A new thing you will notice."; commit "docs checked up to C5" >/dev/null
+changelog "$C5" "- A new thing you will notice."; L5="$(commit "docs checked up to C5")"
 echo "code 6" >"$G/apps/server/src/a.ts"; HEAD9="$(commit "more code")"
 git -C "$G" update-ref refs/remotes/origin/main "$HEAD9"
-# (The newest 2 would find the docs-only line commit, which C5 covers; the newest 1 is only the code commit.)
-[ "$(cd "$G" && "$GATE" newest-covered 2)" != "$HEAD9" ] || fail "a code commit after the check is never picked"
-out="$(cd "$G" && "$GATE" newest-covered 1 2>&1)" && fail "no covered commit among the newest 1 must fail: $out"
+got="$(cd "$G" && "$GATE" newest-covered 2>&1)" || fail "C5 and its docs-only line commit are covered: $got"
+[ "$got" = "$L5" ] || fail "newest-covered should be the docs-only line commit L5 ($L5), not the code head, got $got"
+# No usable record at all (the line names a commit that isn't in the history): plain words, what to do.
+changelog 0123456789abcdef0123456789abcdef01234567 "- A new thing you will notice."; HEAD10="$(commit "a line naming an unknown commit")"
+git -C "$G" update-ref refs/remotes/origin/main "$HEAD10"
+out="$(cd "$G" && "$GATE" newest-covered 2>&1)" && fail "a record naming an unknown commit covers nothing: $out"
+echo "$out" | grep -q "is not in this repository's history" || fail "should say the recorded commit is unknown: $out"
 echo "$out" | grep -q "the Release Manager must compare the docs with a newer main commit" || fail "should say who acts: $out"
 echo "$out" | grep -q "press Release again with the commit box blank" || fail "should say what to press after: $out"
 # The ref is read from RELEASE_DOCS_RECORD_REF; a missing ref falls back to the released commit's own tree (the old rule).

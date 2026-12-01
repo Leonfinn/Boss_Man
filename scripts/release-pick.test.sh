@@ -59,6 +59,7 @@ chmod +x "$S/bin/gh" "$S/bin/docker" "$S/bin/cosign"
 mkdir -p "$S/fake/uncovered"
 cat >"$S/bin/fake-gate" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1" = candidates ]; then git rev-list --first-parent -n "${2:-30}" origin/main; exit; fi
 [ "$1" = covered ] || exit 99
 if [ -e "$FAKE/uncovered/$2" ]; then echo "docs were last checked up to 0123456789ab, and a later commit changed x" >&2; exit 1; fi
 EOF
@@ -143,7 +144,8 @@ out="$(pick)"
 [ "$(field "$out" version)" = "0.1.0-beta.1" ] || fail "first beta should be 0.1.0-beta.1, got: $out"
 [ -z "$(field "$out" prev_sha)" ] || fail "no previous commit"
 
-# 7. The depth limit: only the newest RELEASE_PICK_DEPTH commits are looked at.
+# 7. The depth limit: only the newest RELEASE_PICK_DEPTH commits are looked at (the walk the gate's `candidates` gives
+# when there is no usable docs record; with one, case 11 shows the walk reaching back to it).
 reset; good "$C2"
 out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" RELEASE_PICK_DEPTH=1 "$REPO_ROOT/scripts/release-pick.sh" pick 2>/dev/null) )"
@@ -205,6 +207,15 @@ good "$L10"
 out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 [ "$(field "$out" sha)" = "$L10" ] || fail "with a check recorded after the workflow change, the newest covered commit is picked, got: $out ($(cat "$S/err"))"
+
+# 11. BOS-3203 (RCA-012 G3): 35 green code merges land after the check (main merges 30 in about 9 hours; the 30 Nov check
+# was 58 merges back at the 1 Dec weekly run). The pick still reaches back to the checked commits and releases L10; before,
+# it looked only at the newest 30 and refused.
+for i in $(seq 1 35); do echo "code $i" >"$G9/apps/server/src/a.ts"; good "$(c9 "code merge $i after the check")"; done
+git -C "$G9" update-ref refs/remotes/origin/main "$(git -C "$G9" rev-parse HEAD)"
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+[ "$(field "$out" sha)" = "$L10" ] || fail "a check 36 merges back must still be picked, got: $out ($(tail -n 3 "$S/err"))"
 
 # BOS-3203: a pressed run with a blank commit box takes the newest checked commit (release-docs-gate.sh newest-covered), and
 # it does so before resolve-commit checks the commit, so main's newest commit is never released unchecked.

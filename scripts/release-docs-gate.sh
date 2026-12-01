@@ -8,8 +8,10 @@
 #                                             heading and the wording check below all use it.
 #   release-docs-gate.sh prev                 the commit the newest GitHub release was made from (empty when none)
 #   release-docs-gate.sh covered <sha>        is a recorded docs check good for that commit? (exit 0 or 1, reason on stderr)
-#   release-docs-gate.sh newest-covered [n]   the newest of main's last n (30) first-parent commits that is covered; what a
-#                                             pressed run with a blank commit box releases (fails with what to do, on stderr)
+#   release-docs-gate.sh candidates [n]       main's first-parent commits, newest first, back to the one holding the
+#                                             docs-checked commit (the newest n, 30, when there is no usable record)
+#   release-docs-gate.sh newest-covered [n]   the newest of those that is covered; what a pressed run with a blank
+#                                             commit box releases (fails with what to do, on stderr)
 #   release-docs-gate.sh check <version> <sha> [prev-sha]
 #                                             the whole gate: prints one "file:line: reason" per problem, then one line
 #                                             "Release blocked: ..." and exits 1; exits 0 when everything is fine.
@@ -118,24 +120,49 @@ cmd_covered() {
 # What to do when no commit can be released, one sentence. Shared by `newest-covered` and the gate's refusal.
 RECORD_HINT="Nothing to press yet: the Release Manager must compare the docs with a newer main commit and record it (the \"Docs checked up to\" line in $CHANGELOG), then press Release again with the commit box blank."
 
+# The commits a release may be picked from (BOS-3203, RCA-012 G3), newest first: main's first-parent commits back to the
+# oldest one that holds the recorded checked commit X. No older commit can be covered (it doesn't hold X), and no fixed
+# count may stop short of X: main merges 30 commits in about 9 hours, so "the newest 30" lost a Monday check by Tuesday's
+# weekly run (58 merges later, 1 Dec 2026). With no usable record, the newest [n] (RELEASE_PICK_DEPTH, 30), as before.
+# RELEASE_DOCS_WALK_MAX (5000) only stops a runaway walk.
+cmd_candidates() {
+  local depth="${1:-${RELEASE_PICK_DEPTH:-30}}" ref x sha
+  ref="$(record_ref HEAD)"
+  if x="$(checked_sha "$ref" 2>/dev/null)" && x="$(git rev-parse --verify -q "$x^{commit}")"; then
+    while read -r sha; do
+      git merge-base --is-ancestor "$x" "$sha" || return 0
+      echo "$sha"
+    done < <(git rev-list --first-parent -n "${RELEASE_DOCS_WALK_MAX:-5000}" "$ref")
+  else
+    git rev-list --first-parent -n "$depth" "$ref"
+  fi
+}
+
 # The newest commit on main's first-parent line that a recorded docs check covers (BOS-3203). A pressed run with a blank
 # commit box releases this, as the weekly run does (release-pick.sh), not main's newest commit, which is almost never
 # covered while main moves. Fails with one plain line saying why and what to do.
+# Walked oldest first: once a commit C is not covered (a code change in X..C), no newer first-parent commit is either (it
+# holds C, so its X..range holds that change too), so the walk stops there and costs one short git log per commit.
 cmd_newest_covered() {
-  local depth="${1:-${RELEASE_PICK_DEPTH:-30}}" ref sha why first_why="" wf_why=""
+  local ref sha why best="" first_why="" wf_why="" list
   ref="$(record_ref HEAD)"
+  list="$(cmd_candidates "$@")"
   while read -r sha; do
     [ -n "$sha" ] || continue
-    if why="$(cmd_covered "$sha" 2>&1)"; then
-      # A commit whose workflow files differ from main's can't be released by this workflow (GitHub answers 403, BOS-2602),
-      # so it is never offered: after a workflow change, the docs check must name a commit from after it.
-      if git diff --quiet "$sha" "$ref" -- .github/workflows/; then echo "$sha"; return 0; fi
-      wf_why="docs were checked up to ${sha:0:12}, but main's workflow files changed after it, and GitHub refuses a release there"
-      continue
-    fi
-    [ -n "$first_why" ] || first_why="$why"
-  done < <(git rev-list --first-parent -n "$depth" "$ref")
-  echo "No commit among main's newest $depth has its docs checked (${wf_why:-${first_why:-no commits}}). $RECORD_HINT" >&2
+    if ! why="$(cmd_covered "$sha" 2>&1)"; then first_why="$why"; break; fi
+    best="$sha"
+  done < <(printf '%s\n' "$list" | tac)
+  if [ -n "$best" ]; then
+    # A commit whose workflow files differ from main's can't be released by this workflow (GitHub answers 403, BOS-2602),
+    # so it is never offered: after a workflow change, the docs check must name a commit from after it. Workflow files are
+    # not docs paths, so every covered commit has the same ones as the newest covered.
+    if git diff --quiet "$best" "$ref" -- .github/workflows/; then echo "$best"; return 0; fi
+    wf_why="docs were checked up to ${best:0:12}, but main's workflow files changed after it, and GitHub refuses a release there"
+  elif [ -z "$first_why" ]; then
+    # No candidate at all: the recorded commit is not on main's line. covered on main's head says why.
+    first_why="$(cmd_covered "$(git rev-parse "$ref")" 2>&1)" || true
+  fi
+  echo "No commit on main has its docs checked (${wf_why:-${first_why:-no commits}}). $RECORD_HINT" >&2
   return 1
 }
 
@@ -249,6 +276,7 @@ case "${1:-}" in
   stage-of) shift; stage_of "${1:?version}" || { echo "release-docs-gate: can't tell the stage of '$1'" >&2; exit 1; } ;;
   prev) cmd_prev ;;
   covered) shift; cmd_covered "$@" ;;
+  candidates) shift; cmd_candidates "$@" ;;
   newest-covered) shift; cmd_newest_covered "$@" ;;
   check) shift; cmd_check "$@" ;;
   *) sed -n '2,15p' "$0" >&2; exit 2 ;;
