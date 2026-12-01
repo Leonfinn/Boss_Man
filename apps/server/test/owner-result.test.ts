@@ -114,6 +114,10 @@ describe("the exact words the owner and the CEO read", () => {
     expect(line).toContain(question);
     expect(line).toContain(`Ticket: #/tickets/${ticketId}`);
     expect(answerReceivedLine("Dougal", question, null)).not.toContain("#/tickets/");
+    // BOS-3243 (settled fact who-is-acting): the answer is with the raiser; no run backs "is looking at it" yet.
+    expect(line).toContain("It is with Dougal, and the result");
+    expect(answerReceivedFlag("Dougal", question, null).body).toContain("It is with Dougal, and the result");
+    expect(`${line} ${answerReceivedFlag("Dougal", question, null).body}`).not.toMatch(/looking at/);
   });
 
   it("answerReceivedLine squashes a long question with newlines and repeated spaces to one 120-character line", () => {

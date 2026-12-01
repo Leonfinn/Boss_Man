@@ -1,7 +1,7 @@
 // The owner-card checker (R19–R49): the pure functions that decide whether an agent's card, its text, steps and
 // routing, may go to the owner. Moved out of decisions.ts unchanged (BOS-1842) so card-rule fixes stop clashing in
 // that file; decisions.ts re-exports everything here, so callers and tests import it from either place.
-import { splitOwnerSteps, type StepSource } from "@boss-man/shared";
+import { settledFactRefusal, splitOwnerSteps, type StepSource } from "@boss-man/shared";
 import { type LintOverrideInput, cleanOverride, overrideTooShort, resolveOverride } from "./lint-override.js";
 import { composeFactsFrom } from "./compose-steps.js";
 import { type CardLint, type HostFacts, type SelfDeployFacts, NOT_OVERRIDABLE, fillHostTokens, fillHostTokensIn, fillServerHost, lintLines, placeFindings, placeMissingText, unfilledTokens, lintOwnerSteps, parseProof } from "./steps.js";
@@ -87,6 +87,10 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   const text = fillCardText({ question: a.question, options: a.options, triedFirst: a.triedFirst.trim() }, a.hostValues);
   if ("error" in text) return { error: text.error };
   const shown = { question: text.question, options: text.options, triedFirst: text.triedFirst };
+  // BOS-3243: wording the owner has ruled out (packages/shared/src/settled-facts.ts, entries with cardLint) is refused
+  // on every card, the CEO's included, and quoted back with the ruling. Not overridable: the owner has already ruled.
+  const settled = settledFactRefusal([shown.question, ...(shown.options ?? []), shown.triedFirst, ...(a.steps ?? [])]);
+  if (settled) return { error: settled };
   if (!a.steps?.length) return { error: null, ...shown };
   const proof = a.proof?.trim() ? parseProof(a.proof) : undefined;
   if (typeof proof === "string") return { error: `The ${proof}.` };

@@ -184,7 +184,8 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
       cause: "no_landing",
       title: sinceLandingMin === null ? `Nothing has merged lately, with ${figureText("mergeQueue.forBossMan", stalled)}` : `Nothing has merged for ${waitedText(sinceLandingMin)}`,
       reason: `${figureText("mergeQueue.forBossMan", stalled)}, and none has landed in that time${running.length ? "; the running check is not finishing" : "; no check is running"}${turnWaiting.length ? `; ${turnWaiting.length} wait${turnWaiting.length === 1 ? "s" : ""} for another ticket's landing turn` : ""}`,
-      fix: "The CEO looks at the line (seats, running checks, runner, the landing turn's holder) and gets it moving.",
+      // BOS-3243 (settled fact who-is-acting): says what fixes it, never a fixed "the CEO looks at", which no run backs.
+      fix: "Get the line moving again: check its seats, running checks, runner and the landing turn's holder.",
       others: stalled - 1,
     };
   }
@@ -199,7 +200,7 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
         cause: "fix_stalled",
         title: `The fix for main, ${fixName(stalled)}, has stalled`,
         reason: `${figureText("mergeQueue.heldBehindFix", hb.held)} it, and ${stalled.stalled!.reason}`,
-        fix: `The CEO looks at ${fixName(stalled)}.`,
+        fix: `Get ${fixName(stalled)} moving again; the work held behind it merges once it lands.`,
         others: hb.held,
       };
     }
