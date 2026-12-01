@@ -2907,6 +2907,31 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       expect(left!.question).toContain("Finish the by-hand update: the server already runs bbbbbbbb");
     });
 
+    // BOS-3038 (Freddy's review): the host counts the card's range from what runs (A) while its checkout is ahead (B). The
+    // card must start from A too: from the checkout it closed as "applied" with A still running, and its go-back step
+    // checked out the checkout, not the running version.
+    it("a hand card raised with the checkout ahead starts from what runs: its to-do stays open until the server runs the update, and it goes back to what ran", async () => {
+      const c = (ctx = await setup());
+      process.env.BOSSMAN_COMMIT = A;
+      const ahead = { deployed: B, tip: C, running: A, commits: [{ sha: C, subject: "Change the compose file" }], paths: ["docker-compose.yml"], infraPaths: ["docker-compose.yml"], runnerChanged: false, ...LAYOUT };
+      await c.available(ahead);
+      await c.selfDeploy.sync();
+      const [card] = await serverCards(c);
+      expect(card!.context).toMatchObject({ infra: true, commit: C, fromCommit: A, rollback: expect.stringContaining(`git checkout ${A} && scripts/rebuild-live.sh`) });
+      expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Approve" })).statusCode).toBe(200);
+      const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
+      expect(todo!.context).toMatchObject({ commit: C, fromCommit: A });
+      // The owner's step 1 has pinned the checkout; the host reports the same, and the server still runs A.
+      await c.available({ ...ahead, deployed: C });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("open");
+      // rebuild-live.sh finished: the C build runs, and the to-do closes by itself.
+      process.env.BOSSMAN_COMMIT = C;
+      await c.available({ ...ahead, deployed: C, tip: C, running: C, commits: [], paths: [], infraPaths: [] });
+      await c.selfDeploy.sync();
+      expect((await byId(c, todo!.id)).status).toBe("answered");
+    });
+
     it("a hand card not yet approved is not withdrawn as live, and no newer card replaces it, while the server runs the old build", async () => {
       const { c, card } = await handCard();
       process.env.BOSSMAN_COMMIT = A;
