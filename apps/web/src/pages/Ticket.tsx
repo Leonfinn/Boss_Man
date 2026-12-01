@@ -376,9 +376,10 @@ const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_pro
  * the server's ownerMoveRefusal (DR-080): Blocked never holds merged work (or a check of a merged build), and Watching is only
  * for merged work whose after-merge checks are still to report, or a check ticket whose build merged.
  */
-function refusedStatuses(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "checksParentMerged" | "acceptanceCriteria" | "stateNote">): Set<string> {
-  const mergedOrCheckMerged = !!t.mergeCommit || !!t.checksParentMerged;
-  const watchingOk = t.mergeCommit ? unreportedAfterMerge(t.acceptanceCriteria ?? [], t.stateNote).length > 0 : !!t.checksParentMerged;
+function refusedStatuses(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "acceptanceCriteria" | "stateNote">): Set<string> {
+  // DR-080: a check ticket whose build merged is stored as Watching, so the stored state stands in for the old derived flag.
+  const mergedOrCheckMerged = !!t.mergeCommit || t.systemState === "watching";
+  const watchingOk = t.mergeCommit ? unreportedAfterMerge(t.acceptanceCriteria ?? [], t.stateNote).length > 0 : t.systemState === "watching";
   const out = new Set<string>();
   if (mergedOrCheckMerged) out.add("blocked");
   if (!watchingOk) out.add("watching");
@@ -389,14 +390,14 @@ function refusedStatuses(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "
 const plainRefusal = (text: string) => text.replace(/\s*\((?:DR|R)-\d+[^)]*\)/g, "").replace(/\s{2,}/g, " ").trim();
 
 /** Why a status move is greyed out in the menu, in the owner's words (BOS-3158). */
-function refusedReason(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "checksParentMerged">, state: string): string | undefined {
-  if (state === "blocked" && (t.mergeCommit || t.checksParentMerged)) return "A merged task goes in Watching, not Blocked, until its after-merge checks are reported.";
-  if (state === "watching" && !t.mergeCommit && !t.checksParentMerged) return "Watching is only for merged work whose after-merge checks are still to report.";
+function refusedReason(t: Pick<TicketDetail, "systemState" | "mergeCommit">, state: string): string | undefined {
+  if (state === "blocked" && (t.mergeCommit || t.systemState === "watching")) return "A merged task goes in Watching, not Blocked, until its after-merge checks are reported.";
+  if (state === "watching" && !t.mergeCommit && t.systemState !== "watching") return "Watching is only for merged work whose after-merge checks are still to report.";
   return undefined;
 }
 
 /** The one-line note under the menu naming the greyed moves and why, or null when nothing is greyed (BOS-3158). */
-function refusedNote(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "checksParentMerged" | "acceptanceCriteria" | "stateNote">): string | null {
+function refusedNote(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "acceptanceCriteria" | "stateNote">): string | null {
   const refused = refusedStatuses(t);
   if (!refused.size) return null;
   const names = [...refused].map((k) => STATE_LABEL[k]).join(" and ");
@@ -409,7 +410,7 @@ function refusedNote(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "chec
  * The "Change status" menu and the line under it (BOS-3158): moves the server would refuse are greyed with the reason, and a
  * refused move shows beside the menu in plain words. Its own component so a rendering test can measure it inside the panel.
  */
-export function StatusMovesMenu({ t, refusal, onMove }: { t: Pick<TicketDetail, "systemState" | "mergeCommit" | "checksParentMerged" | "acceptanceCriteria" | "stateNote">; refusal: string | null; onMove: (state: string) => void }) {
+export function StatusMovesMenu({ t, refusal, onMove }: { t: Pick<TicketDetail, "systemState" | "mergeCommit" | "acceptanceCriteria" | "stateNote">; refusal: string | null; onMove: (state: string) => void }) {
   const refused = refusedStatuses(t);
   const note = refusedNote(t);
   return (

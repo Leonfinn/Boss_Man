@@ -90,7 +90,7 @@ type MilestoneRow = typeof milestones.$inferSelect;
 /**
  * BOS-2579: a merged ticket with no go-live wait left is live, so it counts as delivered, not blocked.
  */
-const delivered = (t: { state: string; mergeCommit: string | null; goLiveWait: string | null }) => (t.state === "blocked" || t.state === "in_progress") && !!t.mergeCommit && !t.goLiveWait;
+const delivered = (t: { state: string; goLiveWait: string | null }) => t.state === "watching" && !t.goLiveWait; // DR-080 step B: the stored state
 
 /**
  * BOS-2720: why a milestone's ticket adds nothing to its points left, or null when its size does count. The same rules
@@ -269,7 +269,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const nowMs = Date.parse(`${today}T00:00:00Z`);
       const extra = new Map(
         left.map((t) => {
-          const delivered = (t.state === "blocked" || t.state === "in_progress") && !!t.mergeCommit && !t.goLiveWait;
+          const delivered = t.state === "watching" && !t.goLiveWait;
           const mine = deps.filter((d) => d.to === t.id);
           const waits: Array<{ kind: "ticket" | "card" | "engagement" | "date" | "note"; text: string; id?: string }> = [];
           let cardId: string | null = null;

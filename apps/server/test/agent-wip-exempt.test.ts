@@ -102,16 +102,17 @@ describe("tickets that can't move don't count towards the WIP limit", () => {
     expect(Date.parse(onBoard.watchEndsAt!)).toBeCloseTo(Date.now() - 6 * 86_400_000, -6);
   });
 
-  // BOS-1907 criterion 5: a split-out check ticket joins the lane through its parent link.
-  it("a split-out check ticket of a merged parent is flagged for the Merged, watching lane", async () => {
+  // DR-080 step B: the lane is the stored Watching state. A check ticket whose build is also Watching is counted with the build.
+  it("a Watching check ticket of a Watching build is counted with it; a Blocked check of a merged build is not in the lane", async () => {
     ctx = await setup();
     const c = ctx;
-    const parent = await c.ticket("blocked", { mergedAt: new Date(), mergeCommit: "b".repeat(40) });
-    const check = await c.ticket("blocked", { checksTicketId: parent.id, checksCriterion: 2 });
+    const parent = await c.ticket("watching", { mergedAt: new Date(), mergeCommit: "b".repeat(40) });
+    const check = await c.ticket("watching", { checksTicketId: parent.id, checksCriterion: 2 });
     const plain = await c.ticket("blocked");
-    const cards = (await c.board()) as Array<{ id: string; checksParentMerged?: boolean }>;
-    expect(cards.find((t) => t.id === check.id)?.checksParentMerged).toBe(true);
-    expect(cards.find((t) => t.id === plain.id)?.checksParentMerged).toBe(false);
+    const cards = (await c.board()) as Array<{ id: string; countedWithParent?: boolean }>;
+    expect(cards.find((t) => t.id === check.id)?.countedWithParent).toBe(true);
+    expect(cards.find((t) => t.id === parent.id)?.countedWithParent).toBeUndefined();
+    expect(cards.find((t) => t.id === plain.id)?.countedWithParent).toBeUndefined();
   });
 });
 

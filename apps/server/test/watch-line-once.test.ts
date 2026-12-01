@@ -54,7 +54,7 @@ async function setup() {
     const liveAt = x.liveDaysAgo === null ? null : new Date(x.at.getTime() - x.liveDaysAgo * DAY);
     const [t] = await db
       .insert(tickets)
-      .values({ companyId: co.company.id, projectId: project.id, title: "A build", systemState: "blocked", assigneeAgentId: x.assignee === undefined ? dev.id : x.assignee, mergeCommit: "a".repeat(40), mergedAt: liveAt ?? new Date(x.at.getTime() - HOUR), liveAt, goLiveWait: liveAt ? null : "server", acceptanceCriteria: x.criteria as never, stateNote: x.note ?? "1 pass", createdAt: x.createdAt ?? OLD, watchUntil: x.watchUntil ?? null })
+      .values({ companyId: co.company.id, projectId: project.id, title: "A build", systemState: "watching", assigneeAgentId: x.assignee === undefined ? dev.id : x.assignee, mergeCommit: "a".repeat(40), mergedAt: liveAt ?? new Date(x.at.getTime() - HOUR), liveAt, goLiveWait: liveAt ? null : "server", acceptanceCriteria: x.criteria as never, stateNote: x.note ?? "1 pass", createdAt: x.createdAt ?? OLD, watchUntil: x.watchUntil ?? null })
       .returning();
     return t!;
   };
@@ -62,7 +62,7 @@ async function setup() {
   const check = async (parentId: string, n: number, text: string, x: { createdAt?: Date; assignee?: string | null } = {}) => {
     const [c] = await db
       .insert(tickets)
-      .values({ companyId: co.company.id, projectId: project.id, title: `Watch for criterion ${n}`, systemState: "blocked", noCode: true, assigneeAgentId: x.assignee === undefined ? dev.id : x.assignee, checksTicketId: parentId, checksCriterion: n, acceptanceCriteria: [text], createdAt: x.createdAt ?? OLD })
+      .values({ companyId: co.company.id, projectId: project.id, title: `Watch for criterion ${n}`, systemState: "watching", noCode: true, assigneeAgentId: x.assignee === undefined ? dev.id : x.assignee, checksTicketId: parentId, checksCriterion: n, acceptanceCriteria: [text], createdAt: x.createdAt ?? OLD })
       .returning();
     return c!;
   };
@@ -102,7 +102,7 @@ describe("BOS-2934: old watches get an end date and close by themselves", () => 
     expect(closed.stateNote).toBe(`1 pass: ${OLD_WATCH_NOT_OBSERVED}`);
     const parent = await c.row(b1.id);
     expect(readVerdicts(parent.acceptanceCriteria as never, parent.stateNote).map((r) => r.verdict)).toEqual(["pass", "pass"]);
-    expect((await c.row(k2.id)).systemState).toBe("blocked");
+    expect((await c.row(k2.id)).systemState).toBe("watching");
     // BOS-2962: nothing closes unwarned, so a pass a day before the end warns first (as the minute sweep always does;
     // a day's notice in full leaves the end where it was), then the end closes it.
     expect((await c.sweep(new Date(at.getTime() + 4 * DAY))).checks).toEqual({ warned: 1, closed: 0 });
@@ -135,7 +135,8 @@ describe("BOS-2934: old watches get an end date and close by themselves", () => 
     const r = await c.sweep(new Date(at.getTime() + 2 * DAY));
     // DR-080 (BOS-3108): the duration watch ends too (go-live + 14 days has passed), so "other" closes after its notice.
     expect(r.builds.closed).toBe(1);
-    expect((await c.row(read.id)).systemState).toBe("blocked");
+    // DR-080 step B: the reading was already reported, so a Watching build with it closes by itself (it is not in Blocked any more).
+    expect((await c.row(read.id)).systemState).toBe("done");
     expect((await c.row(waiting.id)).watchUntil).toBeNull();
     const o = await c.row(other.id);
     expect(o.systemState).toBe("done");
@@ -164,7 +165,7 @@ describe("BOS-2934: old runner-blind criteria finish instead of watching for eve
     const f = await c.row(fresh.id);
     expect(f.systemState).toBe("done");
     expect(f.stateNote).toContain("2 pass: not observed in 7 days and covered by the merged tests");
-    expect((await c.row(withFact.id)).systemState).toBe("blocked");
+    expect((await c.row(withFact.id)).systemState).toBe("watching");
   });
 });
 
@@ -217,7 +218,7 @@ describe("BOS-2962: every after-merge watch but a duration ends 7 days after go-
     expect((await c.row(k.id)).stateNote).toBe("1 pass: not observed in 7 days; covered by the merged tests");
     expect((await c.row(checked.id)).systemState).toBe("done");
     // (durBuild itself closed on the first pass: its only watch is on its check, BOS-2934.)
-    for (const id of [dur.id, durCheck.id]) expect((await c.row(id)).systemState).toBe("blocked");
+    for (const id of [dur.id, durCheck.id]) expect((await c.row(id)).systemState).toBe("watching");
     // A re-run finds nothing left to do.
     const again = await c.sweep(new Date(at.getTime() + 6 * DAY));
     expect(again).toMatchObject({ checks: { warned: 0, closed: 0 }, builds: { warned: 0, ended: 0, closed: 0 } });
@@ -267,7 +268,7 @@ describe("BOS-2934: one watch, one entry", () => {
     const r = await c.sweep(at);
     expect(r.builds.closed).toBe(1);
     expect((await c.row(b.id)).systemState).toBe("done");
-    expect((await c.row(k.id)).systemState).toBe("blocked");
+    expect((await c.row(k.id)).systemState).toBe("watching");
     expect(await watchCounts(c.db, c.co.company.id)).toEqual({ goLive: 0, watching: 1 });
     expect(watchGroup(await c.card(k.id))).toBe("watching");
     // The check still reports on the closed build.
@@ -285,8 +286,8 @@ describe("BOS-2934: one watch, one entry", () => {
     const open = await c.build({ criteria: [BEFORE, PLAIN, EVENT], at, liveDaysAgo: 0, createdAt: at });
     await c.check(open.id, 3, EVENT.text, { createdAt: at });
     expect((await c.sweep(at)).builds.closed).toBe(0);
-    expect((await c.row(failed.id)).systemState).toBe("blocked");
-    expect((await c.row(open.id)).systemState).toBe("blocked");
+    expect((await c.row(failed.id)).systemState).toBe("in_progress");
+    expect((await c.row(open.id)).systemState).toBe("watching");
     // Each build and its check: two watches shown, but each counted once (the check with its build).
     expect(await watchCounts(c.db, c.co.company.id)).toEqual({ goLive: 0, watching: 2 });
   });

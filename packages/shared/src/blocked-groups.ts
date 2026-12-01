@@ -1,12 +1,9 @@
 // BOS-3106: the Blocked lane grouped by what its tickets wait on, and the rule for what counts as Blocked at all.
 // One place, so the Board lane, the "Where work stands" strip and the Dashboard (whose count the server makes with the
 // SQL twin in go-live-note.ts) give the same numbers. Pure: no clock, no company names; the caller passes `now` and `ref`.
-import { isLiveCheckWait } from "./go-live.js";
 
 export type BlockWaitInput = {
   systemState: string;
-  mergeCommit?: string | null;
-  checksParentMerged?: boolean | null;
   /** A standing, repeated job. */
   recurring?: boolean | null;
   /** When it may start again (ISO). Sent by the board only when set. */
@@ -16,16 +13,16 @@ export type BlockWaitInput = {
   blockedBy?: Array<{ ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; engagementId: string | null; decisionId: string | null }>;
 };
 
-/** "merged": merged work waiting for its live check (Merged, watching). "parked": a recurring job waiting for its date (Parked until). "waiting": really blocked. */
-export type BlockBucket = "merged" | "parked" | "waiting";
+/** "parked": a recurring job waiting for its date (Parked until). "waiting": really blocked. Merged work is in the Watching state, never here (DR-080). */
+export type BlockBucket = "parked" | "waiting";
 
 /** A recurring job that sits in Blocked only until its date. It is not stuck, so it is never counted as Blocked. */
 export const isParkedByDate = (t: { recurring?: boolean | null; blockedUntil?: string | null }, now: number): boolean =>
   !!t.recurring && !!t.blockedUntil && new Date(t.blockedUntil).getTime() > now;
 
-/** Where a Blocked ticket counts: merged work and parked recurring jobs never count as Blocked. */
+/** Where a Blocked ticket counts: parked recurring jobs never count as Blocked. */
 export const blockBucket = (t: BlockWaitInput, now: number): BlockBucket =>
-  isLiveCheckWait(t) ? "merged" : isParkedByDate(t, now) ? "parked" : "waiting";
+  isParkedByDate(t, now) ? "parked" : "waiting";
 
 export type BlockGroupKind = "nothing" | "ticket" | "decision" | "engagement" | "event" | "date";
 

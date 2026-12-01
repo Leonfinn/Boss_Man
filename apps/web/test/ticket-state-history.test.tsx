@@ -10,6 +10,7 @@ vi.mock("../src/api", async (importOriginal) => ({ ...(await importOriginal<type
 afterEach(() => {
   cleanup();
   apiMock.mockReset();
+  vi.restoreAllMocks();
 });
 
 const H = 3_600_000;
@@ -22,6 +23,12 @@ const list: StateChange[] = [
   { from: "review", to: "in_progress", at: at(6) },
   { from: "in_progress", to: "review", at: at(8) },
   { from: "review", to: "done", at: at(9) },
+];
+const watched: StateChange[] = [
+  { from: null, to: "backlog", at: at(0) },
+  { from: "backlog", to: "in_progress", at: at(1) },
+  { from: "in_progress", to: "review", at: at(2) },
+  { from: "review", to: "watching", at: at(3) },
 ];
 
 describe("stateLabel (BOS-2596)", () => {
@@ -42,6 +49,10 @@ describe("state history sums (BOS-2419)", () => {
     expect(spanText(11 * H)).toBe("11 h 0 min");
     expect(spanText(100 * H)).toBe("4 d 4 h");
   });
+  it("includes time spent in Watching (BOS-3166)", () => {
+    const t = totals(watched, T0 + 3 * H + (6 * 24 + 3) * H);
+    expect(t.watching).toBe((6 * 24 + 3) * H);
+  });
 });
 
 describe("TicketStateHistory", () => {
@@ -53,6 +64,12 @@ describe("TicketStateHistory", () => {
     expect(rows[1]!.textContent).toContain("Backlog → In progress");
     expect(rows[5]!.textContent).toContain("so far");
     expect(screen.getByTestId("state-history-totals").textContent).toContain("Sent back1 time");
+  });
+  it("shows a Watching total (BOS-3166)", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(T0 + 3 * H + (6 * 24 + 3) * H);
+    apiMock.mockResolvedValue({ state: "watching", complete: true, transitions: watched });
+    render(<TicketStateHistory ticketId="t1" />);
+    expect((await screen.findByTestId("state-history-totals")).textContent).toContain("Watching6 d 3 h");
   });
   it("says where the history starts for a ticket older than the records", async () => {
     apiMock.mockResolvedValue({ state: "review", complete: false, transitions: list.slice(2) });

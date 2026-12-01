@@ -41,7 +41,7 @@ function showWith(over: Record<string, unknown>, links: unknown) {
 
 describe("ticket page wait line (BOS-3077)", () => {
   it("a merged ticket that is only watched says Merged and Watching for, with the end date, and that nothing is stuck", async () => {
-    show({ systemState: "blocked", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 });
+    show({ systemState: "watching", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 });
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toMatch(/Merged and live\. Watching for: No spam message reaches the inbox for three days · until /);
     expect(line.textContent).toMatch(/not blocked/);
@@ -50,8 +50,8 @@ describe("ticket page wait line (BOS-3077)", () => {
     expect(line.textContent).not.toMatch(/\d{1,2}[./]\d{1,2}[./]\d{2,4}/);
   });
 
-  it("a split-out check ticket with no merge of its own, whose parent merged, says Watching for too", async () => {
-    show({ systemState: "blocked", mergeCommit: null, checksParentMerged: true, watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 });
+  it("a split-out check ticket in the Watching state with no merge of its own says Watching for too", async () => {
+    show({ systemState: "watching", mergeCommit: null, watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 });
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toMatch(/Watching for: No spam message reaches the inbox/);
   });
@@ -84,9 +84,9 @@ describe("ticket page wait line (BOS-3077)", () => {
 describe("page and Board card use the same words (BOS-3077)", () => {
   it("the ticket page's watching line contains exactly the words the Board card builds from the same facts", () => {
     const facts = { watchingFor: "No spam reaches the inbox", watchUntil: dec1 };
-    const page = waitLine({ systemState: "blocked", mergeCommit: "a", ...facts }, false)!;
+    const page = waitLine({ systemState: "watching", ...facts }, false)!;
     expect(page.text).toContain(watchingWords({ ...facts, watchEndsAt: facts.watchUntil }));
-    const noDate = waitLine({ systemState: "blocked", mergeCommit: "a", watchingFor: "x", mergedAt: "2026-11-20T00:00:00Z" }, false)!;
+    const noDate = waitLine({ systemState: "watching", watchingFor: "x", mergedAt: "2026-11-20T00:00:00Z" }, false)!;
     expect(noDate.text).toMatch(/\(14-day default\)/);
   });
   it("the Board card builds its words with the same function, so they cannot drift", () => {
@@ -96,10 +96,12 @@ describe("page and Board card use the same words (BOS-3077)", () => {
 
 describe("waitLine", () => {
   it("merged and waiting for the update says go-live, not watching", () => {
-    expect(waitLine({ systemState: "blocked", mergeCommit: "a", goLiveWait: "server" }, false)?.kind).toBe("go-live");
+    expect(waitLine({ systemState: "watching", goLiveWait: "server" }, false)?.kind).toBe("go-live");
+    // DR-080 step B: a merged ticket left in Blocked is not read as a watch any more.
+    expect(waitLine({ systemState: "blocked", goLiveWait: "server" }, false)).toBeNull();
   });
   it("leaves the go-live card note to its own box", () => {
-    expect(waitLine({ systemState: "blocked", mergeCommit: "a", goLiveWait: "server", goLiveNote: { text: "x" } }, false)).toBeNull();
+    expect(waitLine({ systemState: "watching", goLiveWait: "server", goLiveNote: { text: "x" } }, false)).toBeNull();
   });
   it("a check with a reviewer already open is not 'being checked'", () => {
     expect(waitLine({ systemState: "review", checkHoldAt: "x" }, true)).toBeNull();

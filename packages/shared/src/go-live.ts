@@ -129,10 +129,8 @@ export const GO_LIVE_WAIT_MAX_MS = 3 * 24 * 60 * 60 * 1000;
  * parent is merged and not cancelled (`checksParentMerged`, set by the server from the parent link; BOS-2417: a parent
  * closed at go-live leaves its check in the lane).
  */
-// DR-080 (BOS-3108): a ticket in the stored "watching" state is in the lane whatever else is true; Blocked/In progress
-// with a merge stay in it during the rollout (the sweep moves them), until step B reads the state alone.
-export const isLiveCheckWait = (t: { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null }): boolean =>
-  t.systemState === "watching" || ((t.systemState === "blocked" || t.systemState === "in_progress") && (!!t.mergeCommit || !!t.checksParentMerged));
+// DR-080 step B (BOS-3110): the lane is the stored "watching" state, read directly. The derived copies (isLiveCheckWait,
+// inWatch, the SQL twin liveCheckWaitSql) are gone: Boss Man puts a ticket in Watching and takes it out.
 
 /**
  * BOS-2934: which count of the "Merged, watching" lane a card is in. "go-live": merged, and it (or, for a check ticket,
@@ -141,8 +139,8 @@ export const isLiveCheckWait = (t: { systemState: string; mergeCommit?: string |
  * lane (`countedWithParent`): the build's card counts that watch, so one watch is one entry.
  */
 export type WatchGroup = "go-live" | "watching";
-export const watchGroup = (t: { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null; goLiveWaiting?: boolean | null; countedWithParent?: boolean | null }): WatchGroup | null =>
-  !isLiveCheckWait(t) || t.countedWithParent ? null : t.goLiveWaiting ? "go-live" : "watching";
+export const watchGroup = (t: { systemState: string; goLiveWaiting?: boolean | null; countedWithParent?: boolean | null }): WatchGroup | null =>
+  t.systemState !== "watching" || t.countedWithParent ? null : t.goLiveWaiting ? "go-live" : "watching";
 
 /** BOS-1907: days a merged ticket is watched when the agent gave no end date for an open-ended event. */
 export const WATCH_DEFAULT_DAYS = 14;
@@ -208,18 +206,4 @@ export function watchEndsAt(t: { watchUntil?: Date | string | null; liveAt?: Dat
   if (t.watchUntil) return new Date(t.watchUntil);
   const from = t.liveAt ?? t.mergedAt;
   return from ? new Date(new Date(from).getTime() + WATCH_DEFAULT_DAYS * 24 * 60 * 60 * 1000) : null;
-}
-
-type WatchFacts = { mergeCommit?: string | null; watchUntil?: Date | string | null; liveAt?: Date | string | null; mergedAt?: Date | string | null };
-
-/**
- * BOS-3104: whether a ticket is in its watch ("Merged, watching"), so the watchdog stays quiet and the board shows no
- * "Looks stuck": merged, or a split-out check ticket whose build (`build`, the checksTicketId ticket) is merged, and the
- * watch has not ended. A check ticket has no merge of its own: its watch ends on its own date, else WATCH_DEFAULT_DAYS
- * after its build's go-live (or merge). Check tickets Boss Man opens (BOS-3016) carry no date, so reading only the
- * ticket's own merge let them go "stuck" after the normal Blocked limit while the lane said "Nothing is stuck".
- */
-export function inWatch(t: WatchFacts, build: WatchFacts | null | undefined, now: Date): boolean {
-  const end = t.mergeCommit ? watchEndsAt(t) : build?.mergeCommit ? watchEndsAt({ watchUntil: t.watchUntil, liveAt: build.liveAt, mergedAt: build.mergedAt }) : null;
-  return !!end && end.getTime() > now.getTime();
 }

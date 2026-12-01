@@ -2,7 +2,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { isLiveCheckWait } from "@boss-man/shared";
 import { companies, decisions, projects, tickets } from "../src/db/schema.js";
 import { blockedSplit, goLiveNote, openUpdateCards } from "../src/services/go-live-note.js";
 
@@ -18,13 +17,13 @@ afterAll(async () => close());
 
 // BOS-1636: "N blocked" counts only real blocks; merged work waiting for its live check is counted apart.
 describe("blocked split", () => {
-  it("counts a blocked ticket with a merge as a live-check wait, not a block", async () => {
+  it("counts a watching ticket as a live-check wait, not a block (DR-080 step B: the stored state, no derived rule)", async () => {
     const PROJECT = "00000000-0000-4000-8000-0000000000a1";
     await db.insert(projects).values({ id: PROJECT, companyId: COMPANY, name: "P", repoUrl: "x" });
     const base = { companyId: COMPANY, projectId: PROJECT, systemState: "blocked" as const };
     await db.insert(tickets).values([
       { ...base, title: "stuck" },
-      { ...base, title: "merged waiting", mergeCommit: "a".repeat(40) },
+      { ...base, title: "merged waiting", systemState: "watching" as const, mergeCommit: "a".repeat(40) },
       { ...base, title: "merged done", systemState: "done" as const, mergeCommit: "b".repeat(40) },
     ]);
     const split = await blockedSplit(db, COMPANY);
@@ -39,9 +38,9 @@ describe("blocked split", () => {
     // No real block: nothing.
     await db.update(tickets).set({ systemState: "ready" }).where(eq(tickets.title, "stuck"));
     expect((await blockedSplit(db, COMPANY)).oldest).toBeNull();
-    expect(isLiveCheckWait({ systemState: "blocked", mergeCommit: "a" })).toBe(true);
-    expect(isLiveCheckWait({ systemState: "blocked", mergeCommit: null })).toBe(false);
-    expect(isLiveCheckWait({ systemState: "done", mergeCommit: "a" })).toBe(false);
+    // A merged ticket left in Blocked is not read as a watch any more: the agreement test and the sweep move it.
+    await db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.title, "merged waiting"));
+    expect(await blockedSplit(db, COMPANY)).toMatchObject({ blocked: 1, liveCheck: 0 });
   });
 });
 

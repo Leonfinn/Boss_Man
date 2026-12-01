@@ -27,7 +27,7 @@ async function setup() {
   /** A merged, blocked ("Merged, watching") ticket with the given watch words and no trigger. */
   const watcher = async (title: string, watchingFor: string) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId: worker.id })).json() as { id: string };
-    await db.update(tickets).set({ systemState: "blocked", mergeCommit: "a".repeat(40), watchingFor }).where(eq(tickets.id, t.id));
+    await db.update(tickets).set({ systemState: "watching", mergeCommit: "a".repeat(40), watchingFor }).where(eq(tickets.id, t.id));
     return t.id;
   };
   return { ...built, db, close, worker, watcher };

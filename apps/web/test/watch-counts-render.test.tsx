@@ -50,15 +50,14 @@ afterAll(async () => {
 
 const scratch = process.env.BOSSMAN_SCRATCH;
 
-const merged = "a".repeat(40);
 // Two builds waiting for go-live (one with its check ticket, counted once), and three live watches.
 const lane = [
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: true },
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: true },
-  { systemState: "blocked", mergeCommit: null, checksParentMerged: true, goLiveWaiting: true, countedWithParent: true },
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: false },
-  { systemState: "in_progress", mergeCommit: merged, goLiveWaiting: false },
-  { systemState: "blocked", mergeCommit: null, checksParentMerged: true, goLiveWaiting: false, countedWithParent: false },
+  { systemState: "watching", goLiveWaiting: true },
+  { systemState: "watching", goLiveWaiting: true },
+  { systemState: "watching", goLiveWaiting: true, countedWithParent: true },
+  { systemState: "watching", goLiveWaiting: false },
+  { systemState: "watching", goLiveWaiting: false },
+  { systemState: "watching", goLiveWaiting: false, countedWithParent: false },
 ];
 
 const otherLane = (name: string) => `<section class="lane"><header class="lane-head"><div class="lane-title"><h2>${name}</h2><span class="mono">3</span></div></header></section>`;
@@ -71,10 +70,10 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</st
 // BOS-2965: the owner's Board on 28 Nov: 2 waiting for go-live and 58 watching (one check ticket counted with its
 // build). The Board (strip + lane) and the Dashboard (strip + "Tasks in progress" line) side by side as one page.
 const ownerLane = [
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: true },
-  { systemState: "blocked", mergeCommit: merged, goLiveWaiting: true },
-  ...Array.from({ length: 58 }, () => ({ systemState: "blocked", mergeCommit: merged, goLiveWaiting: false })),
-  { systemState: "blocked", mergeCommit: null, checksParentMerged: true, goLiveWaiting: false, countedWithParent: true },
+  { systemState: "watching", goLiveWaiting: true },
+  { systemState: "watching", goLiveWaiting: true },
+  ...Array.from({ length: 58 }, () => ({ systemState: "watching", goLiveWaiting: false })),
+  { systemState: "watching", goLiveWaiting: false, countedWithParent: true },
 ];
 const ownerCounts = { inProgress: 6, nextUp: 5, beingChecked: 1, waitingGoLive: 2, watching: 58 };
 const ownerHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px"><div data-testid="board-page">${renderToStaticMarkup(
@@ -89,7 +88,9 @@ describe("watch counts (BOS-2934)", () => {
     expect(text).toContain("2 waiting for go-live");
     expect(text).toContain("3 watching");
     // An older server sends no go-live flags: everything in the lane reads as watching, as before.
-    expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "blocked", mergeCommit: merged }]} />)).toContain("0 waiting for go-live");
+    expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "watching" }]} />)).toContain("0 waiting for go-live");
+    // DR-080 step B: only the stored state puts a ticket in the lane; a merged ticket left in Blocked counts for nothing.
+    expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "blocked" }]} />)).toContain("0 watching");
   });
   it("the strip hides waiting for go-live at 0 and shows it apart when there is one", () => {
     const none = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 0, watching: 4 }} />);

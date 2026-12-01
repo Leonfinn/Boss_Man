@@ -38,7 +38,7 @@ describe("GET /api/companies/:id/projects-summary", () => {
       // BOS-2463: two really blocked; one merged and only waiting for a live check, which "blocked" leaves out.
       { ...base, title: "Stuck", systemState: "blocked", size: 1 },
       { ...base, title: "Also stuck", systemState: "blocked", size: 1 },
-      { ...base, title: "Waiting to go live", systemState: "blocked", size: 1, mergeCommit: "abc1234" },
+      { ...base, title: "Waiting to go live", systemState: "watching", size: 1, mergeCommit: "abc1234" },
     ]);
     const [src] = await db.insert(fundingSources).values({ name: "API", kind: "api_credit", provider: "anthropic" }).returning();
     const [t] = await db.select().from(tickets).limit(1);
