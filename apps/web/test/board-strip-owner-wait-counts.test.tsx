@@ -37,6 +37,6 @@ describe("Board strip counts tasks that wait on the owner (BOS-3156)", () => {
     render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
     const blocked = await screen.findByTestId("standing-blocked");
     expect(blocked.textContent).toContain("2 blocked");
-    expect(screen.getByTestId("standing-watching").textContent).toContain("2 watching");
+    expect(screen.getByTestId("standing-watching").textContent).toContain("2 checking live");
   });
 });
