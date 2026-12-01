@@ -38,6 +38,11 @@ export function SkillProposal({ companyId, proposalId }: { companyId: string; pr
   }, [companyId, proposalId]);
   if (error) return <p className="muted">Couldn't load the skill: {error}</p>;
   if (!p) return <Loader label="Loading the skill" />;
+  return <SkillProposalBody p={p} />;
+}
+
+/** The loaded proposal; split from the fetch so a render test can show it without a server. */
+export function SkillProposalBody({ p }: { p: SkillProposalView }) {
   const against = p.verdict === "advise_against";
   // The CEO wrote it and the company has no Security Reviewer: nobody read it, so the owner does, with the checklist (BOS-3260).
   const unreviewed = p.reviewBy === "owner";
