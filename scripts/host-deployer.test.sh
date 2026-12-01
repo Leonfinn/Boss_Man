@@ -702,6 +702,40 @@ if [[ $(id -u) == 0 ]]; then
     hasnt "$T/out" "docker group"
     gpasswd -d "$TEST_OWNER" docker
   fi
+  # BOS-2987 (Jane's round 6): the drop to the checkout's owner keeps its PRIMARY group (`--regid`); `--clear-groups`
+  # only sheds supplementary groups. A checkout whose group is root (gid 0) or the docker group must be refused like a
+  # root owner: one line, a stale line (the panel shows "Not updating"), and nothing run. The owner's uid stays non-zero
+  # here, so this is the group alone. Each case restores the folder's group afterwards.
+  gname="$(getent group "$(id -gn "$TEST_OWNER")" | cut -d: -f1)"
+  # 1. Primary group root is refused.
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  chgrp root "$RO/src"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a checkout in group root still published a report (BOS-2987)"
+  has "$T/out" "group root"
+  [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in group root left no stale line (BOS-2987)"
+  has "$RO/deployer/outbox/host.json.stale" "group is root"
+  chgrp "$gname" "$RO/src"
+  # 2. Primary group = the docker group is refused, found by name (the group exists from the case above; make it if a
+  #    host had it absent, so this case always runs where a docker group can be made).
+  getent group docker >/dev/null 2>&1 || groupadd docker
+  dgname="$(getent group docker | cut -d: -f1)"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  chgrp "$dgname" "$RO/src"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a checkout in the docker group still published a report (BOS-2987)"
+  has "$T/out" "docker group"
+  [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in the docker group left no stale line (BOS-2987)"
+  has "$RO/deployer/outbox/host.json.stale" "docker group"
+  chgrp "$gname" "$RO/src"
+  # 3. An ordinary primary group (the owner's own) still reports, so the refusal never fires on a normal install and a
+  #    host with no docker group at all is handled (the by-name lookup finds nothing and skips). The group here is the
+  #    owner's own, never root or docker.
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "an ordinary-group checkout failed to report (BOS-2987)"; }
+  [[ -s $RO/deployer/outbox/host.json ]] || fail "an ordinary-group checkout published no report (BOS-2987)"
+  hasnt "$T/out" "group is root"
+  hasnt "$T/out" "docker group"
   # Jane's blocking (symlink hole): the reporter runs as the checkout's owner and must not be able to write into, or
   # replace, the folder root hands the docker facts over in. Root makes and fills $run/docker itself (755, files 644)
   # before the drop; the owner can read it but not write or swap it. A fake reporter tries both, as the owner, and
