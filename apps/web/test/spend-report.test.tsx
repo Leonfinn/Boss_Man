@@ -251,6 +251,10 @@ describe("ReconcileLine", () => {
     expect(line.textContent).toContain("outside 0.4 to 1.5");
     expect(line.textContent).toContain("Marlow recorded $21.00 against $3.00");
     expect(line.textContent).not.toContain("Ivy recorded");
+    // The sweep only checks calendar months once an hour, so a flagged 7/30/90-day window may have no card behind it:
+    // the page must not claim the CEO has been told (BOS-3207 round 3).
+    expect(line.textContent).not.toContain("CEO has been told");
+    expect(line.textContent).not.toContain("nothing to correct");
   });
 
   it("renders nothing with no reconciliation, and says no tokens are priced when there is no ratio", () => {

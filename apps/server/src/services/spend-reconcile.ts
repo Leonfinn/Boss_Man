@@ -40,6 +40,8 @@ export type ReconcileMonth = {
   ratio: number | null;
   unpriced: boolean;
   flagged: boolean;
+  /** Cost rows with no run to price against tokens (run deleted); left out of the figures, so they can't look like an excess. */
+  notTiedToRunMicros: number;
   agents: ReconcileAgent[];
 };
 
@@ -48,6 +50,8 @@ export type PeriodReconcile = {
   recordedMicros: number;
   pricedMicros: number;
   ratio: number | null;
+  /** Cost rows with no run to price against tokens (run deleted); left out of the figures, so they can't look like an excess. */
+  notTiedToRunMicros: number;
   agents: ReconcileAgent[];
 };
 
@@ -69,7 +73,7 @@ function pricedRun(model: string | null, t: RunTokens): { lo: number; hi: number
   return expectedCostMicros(model, t);
 }
 
-type Group = { agentId: string | null; agent: string; recorded: number; lo: number; hi: number; unpriced: boolean };
+type Group = { agentId: string | null; agent: string; recorded: number; lo: number; hi: number; unpriced: boolean; notTiedToRun: number };
 
 /** One group's figures: the low-high midpoint of the price band, the ratio, and whether it is flagged. */
 function finishAgent(g: Group): ReconcileAgent {
@@ -104,7 +108,7 @@ export async function reconcileMonths(db: Db, companyId: string, opts: { since: 
     const k = run.agentId ?? "";
     let g = m.get(k);
     if (!g) {
-      g = { agentId: run.agentId, agent: run.agent ?? "No agent", recorded: 0, lo: 0, hi: 0, unpriced: false };
+      g = { agentId: run.agentId, agent: run.agent ?? "No agent", recorded: 0, lo: 0, hi: 0, unpriced: false, notTiedToRun: 0 };
       m.set(k, g);
     }
     return g;
@@ -120,8 +124,14 @@ export async function reconcileMonths(db: Db, companyId: string, opts: { since: 
   const recordedByRun = new Map<string, number>();
   for (const c of costs) {
     const month = monthOf(new Date(c.at));
-    group(month, c).recorded += Number(c.recorded ?? 0);
-    if (c.runId) recordedByRun.set(c.runId, (recordedByRun.get(c.runId) ?? 0) + Number(c.recorded ?? 0));
+    // A cost row with no run (the run was deleted) has no tokens to price against, so it is held apart: counting it as
+    // recorded would inflate the ratio and fire a card for something that is not a counter fault (BOS-3207 round 3).
+    if (c.runId) {
+      group(month, c).recorded += Number(c.recorded ?? 0);
+      recordedByRun.set(c.runId, (recordedByRun.get(c.runId) ?? 0) + Number(c.recorded ?? 0));
+    } else {
+      group(month, c).notTiedToRun += Number(c.recorded ?? 0);
+    }
   }
 
   // The same runs' tokens at list price, grouped by the month the run started.
@@ -156,7 +166,8 @@ export async function reconcileMonths(db: Db, companyId: string, opts: { since: 
     const recordedMicros = list.reduce((n, a) => n + a.recordedMicros, 0);
     const pricedMicros = list.reduce((n, a) => n + a.pricedMicros, 0);
     const unpriced = list.some((a) => a.unpriced);
-    out.push({ month, recordedMicros, pricedMicros, ratio: ratioOf(recordedMicros, pricedMicros), unpriced, flagged: !unpriced && outOfBand(recordedMicros, pricedMicros), agents: list });
+    const notTiedToRunMicros = [...groups.values()].reduce((n, g) => n + g.notTiedToRun, 0);
+    out.push({ month, recordedMicros, pricedMicros, ratio: ratioOf(recordedMicros, pricedMicros), unpriced, flagged: !unpriced && outOfBand(recordedMicros, pricedMicros), notTiedToRunMicros, agents: list });
   }
   return out.sort((a, b) => b.month.localeCompare(a.month));
 }
@@ -178,7 +189,7 @@ export async function reconcilePeriod(db: Db, companyId: string, opts: { since: 
     const k = run.agentId ?? "";
     let g = groups.get(k);
     if (!g) {
-      g = { agentId: run.agentId, agent: run.agent ?? "No agent", recorded: 0, lo: 0, hi: 0, unpriced: false };
+      g = { agentId: run.agentId, agent: run.agent ?? "No agent", recorded: 0, lo: 0, hi: 0, unpriced: false, notTiedToRun: 0 };
       groups.set(k, g);
     }
     return g;
@@ -193,8 +204,13 @@ export async function reconcilePeriod(db: Db, companyId: string, opts: { since: 
     .groupBy(costEvents.runId, costEvents.agentId, agents.name, costEvents.occurredAt);
   const recordedByRun = new Map<string, number>();
   for (const c of costs) {
-    group(c).recorded += Number(c.recorded ?? 0);
-    if (c.runId) recordedByRun.set(c.runId, (recordedByRun.get(c.runId) ?? 0) + Number(c.recorded ?? 0));
+    // Held apart like reconcileMonths: a run-less row has no tokens to price, so it is not part of the ratio (BOS-3207).
+    if (c.runId) {
+      group(c).recorded += Number(c.recorded ?? 0);
+      recordedByRun.set(c.runId, (recordedByRun.get(c.runId) ?? 0) + Number(c.recorded ?? 0));
+    } else {
+      group(c).notTiedToRun += Number(c.recorded ?? 0);
+    }
   }
   const priced = await db
     .select({ id: runs.id, agentId: runs.agentId, agent: agents.name, model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
@@ -214,7 +230,8 @@ export async function reconcilePeriod(db: Db, companyId: string, opts: { since: 
   const list = [...groups.values()].map(finishAgent).filter((a) => a.recordedMicros > 0 || a.pricedMicros > 0).sort((a, b) => b.recordedMicros - a.recordedMicros || a.agent.localeCompare(b.agent));
   const recordedMicros = list.reduce((n, a) => n + a.recordedMicros, 0);
   const pricedMicros = list.reduce((n, a) => n + a.pricedMicros, 0);
-  return { recordedMicros, pricedMicros, ratio: ratioOf(recordedMicros, pricedMicros), agents: list };
+  const notTiedToRunMicros = [...groups.values()].reduce((n, g) => n + g.notTiedToRun, 0);
+  return { recordedMicros, pricedMicros, ratio: ratioOf(recordedMicros, pricedMicros), notTiedToRunMicros, agents: list };
 }
 
 /** The first day of the month `back` months before `now`, in UTC. */

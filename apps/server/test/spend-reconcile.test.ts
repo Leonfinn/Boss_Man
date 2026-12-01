@@ -91,6 +91,19 @@ describe("reconcileMonths", () => {
     expect(monthOf(months, "2026-11").recordedMicros).toBe(3_000_000);
     expect(monthOf(months, "2026-11").flagged).toBe(false);
   });
+
+  it("leaves a cost row with no run out of the ratio, so a deleted run does not flag the month", async () => {
+    // One healthy run in band, plus a cost row whose run was deleted (runId null): its tokens are gone, so it must not
+    // count as recorded or the month would look 7x too high (BOS-3207 round 3).
+    await run(ceoId, 3_000_000, new Date("2026-11-05T10:00:00Z"));
+    await db.insert(costEvents).values({ companyId, runId: null, agentId: ceoId, fundingSourceId: sourceId, costMicros: 18_000_000, occurredAt: new Date("2026-11-05T10:00:00Z") });
+    const months = await reconcileMonths(db, companyId, { since: new Date("2026-11-01T00:00:00Z"), until: NOW });
+    const nov = monthOf(months, "2026-11");
+    expect(nov.recordedMicros).toBe(3_000_000);
+    expect(nov.pricedMicros).toBe(3_000_000);
+    expect(nov.notTiedToRunMicros).toBe(18_000_000);
+    expect(nov.flagged).toBe(false);
+  });
 });
 
 describe("reconcilePeriod", () => {
@@ -104,6 +117,16 @@ describe("reconcilePeriod", () => {
     expect(p.recordedMicros).toBe(9_000_000);
     expect(p.pricedMicros).toBe(3_000_000);
     expect(p.ratio).toBeCloseTo(3);
+  });
+
+  it("leaves a run-less cost row out of the ratio but keeps it as a not-tied-to-a-run figure", async () => {
+    await run(ceoId, 3_000_000, new Date("2026-11-19T10:00:00Z"));
+    await db.insert(costEvents).values({ companyId, runId: null, agentId: ceoId, fundingSourceId: sourceId, costMicros: 21_000_000, occurredAt: new Date("2026-11-19T10:00:00Z") });
+    const p = await reconcilePeriod(db, companyId, { since: new Date("2026-11-15T00:00:00Z"), until: NOW });
+    expect(p.recordedMicros).toBe(3_000_000);
+    expect(p.pricedMicros).toBe(3_000_000);
+    expect(p.ratio).toBeCloseTo(1);
+    expect(p.notTiedToRunMicros).toBe(21_000_000);
   });
 });
 

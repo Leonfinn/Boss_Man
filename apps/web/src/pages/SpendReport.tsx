@@ -50,7 +50,7 @@ export type SpendPrevious = { days: number; totalMicros: number; agents: Previou
 /** A name (agent) in the monthly reconciliation (BOS-3207): recorded against token-priced, and flagged when out of band. */
 export type ReconcileAgent = { agentId: string | null; agent: string; recordedMicros: number; pricedMicros: number; ratio: number | null; unpriced: boolean; flagged: boolean };
 /** BOS-3207: plan (subscription) cost recorded against the same runs' tokens at list price, for the period shown. */
-export type PeriodReconcile = { recordedMicros: number; pricedMicros: number; ratio: number | null; agents: ReconcileAgent[] };
+export type PeriodReconcile = { recordedMicros: number; pricedMicros: number; ratio: number | null; notTiedToRunMicros?: number; agents: ReconcileAgent[] };
 export type SpendData = {
   previous?: SpendPrevious;
   timeZone: string;
@@ -206,7 +206,7 @@ export function ReconcileLine({ reconciliation }: { reconciliation: PeriodReconc
   return (
     <p className="muted" style={{ fontSize: 14, margin: 0 }} data-testid="spend-reconcile">
       Plan use <span className="mono">{usd(recordedMicros)}</span> against <span className="mono">{usd(pricedMicros)}</span> from the same runs' tokens at list prices ({ratioText(ratio)}, {inBand ? "in line" : `outside ${RECONCILE_BAND.lo} to ${RECONCILE_BAND.hi}`}). This is a list-price estimate, not a bill.
-      {flagged.length > 0 ? ` Check these: ${flagged.map((a) => `${a.agent} recorded ${usd(a.recordedMicros)} against ${usd(a.pricedMicros)} (${ratioText(a.ratio)})`).join("; ")}. The CEO has been told; nothing to correct by hand yet.` : null}
+      {flagged.length > 0 ? ` Check these: ${flagged.map((a) => `${a.agent} recorded ${usd(a.recordedMicros)} against ${usd(a.pricedMicros)} (${ratioText(a.ratio)})`).join("; ")}.` : null}
     </p>
   );
 }
