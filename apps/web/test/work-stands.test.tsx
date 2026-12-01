@@ -14,7 +14,7 @@ describe("Where work stands strip", () => {
     const quiet = screen.getByRole("group", { name: "Moving by itself, nothing to do" });
     expect(quiet.textContent).toContain("5 next up");
     // BOS-2965: "watching" alone; "merged" is the Board lane's total, never this count.
-    expect(quiet.textContent).toContain("19 watching");
+    expect(quiet.textContent).toContain("19 checking live");
     expect(quiet.textContent).not.toContain("merged");
     expect(quiet.textContent).not.toContain("being checked");
   });

@@ -50,18 +50,25 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bwaiting for go-live\b/i,
   },
   {
-    // BOS-2965: "watching" is only the live half of the Board's "Merged" lane, never the lane's total.
+    // BOS-3160: "Watching" is the Board lane (and stored state) for merged work still waiting on go-live or its live check.
     id: "watching",
     term: "Watching",
-    meaning: "Merged and live, and its after-merge check is still being made. It moves on by itself.",
+    meaning: "Merged work that is waiting for its update to go live or for its after-merge check. It moves on by itself.",
     pattern: /\bwatching\b/i,
+  },
+  {
+    // BOS-2965, BOS-3160: the live half of the Watching lane, never the lane's total.
+    id: "checking-live",
+    term: "Checking live",
+    meaning: "Merged and live, and its after-merge check is still being made. It moves on by itself.",
+    pattern: /\bchecking live\b/i,
   },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
 export const GO_LIVE_EXPLAINED = OWNER_TERMS.find((t) => t.id === "waiting-for-go-live")!.meaning;
 /** BOS-2965: the meaning of "watching", for the screens that show the word. */
-export const WATCHING_EXPLAINED = OWNER_TERMS.find((t) => t.id === "watching")!.meaning;
+export const WATCHING_EXPLAINED = OWNER_TERMS.find((t) => t.id === "checking-live")!.meaning;
 
 /**
  * BOS-2965: the words for the merged-work counts, one phrase per count. The owner read "Merged, watching 60" on the
@@ -70,9 +77,10 @@ export const WATCHING_EXPLAINED = OWNER_TERMS.find((t) => t.id === "watching")!.
  */
 export const WATCH_WORDS = {
   /** The lane heading; its number is goLive + watching. */
-  lane: "Merged",
+  lane: "Watching",
   goLive: "waiting for go-live",
-  watching: "watching",
+  // BOS-3160: the lane is headed "Watching" (its number is the total), so the live half cannot also be "N watching".
+  watching: "checking live",
 } as const;
 
 const norm = (s: string): string => s.trim().toLowerCase().replace(/[\s_]+/g, "-");
