@@ -50,6 +50,7 @@ describe("blockGroupKey", () => {
     expect(blockGroupKey(blocked({ blockedBy: [ticket(5, "in_progress")] }), NOW, ref).what).toBe("BOS-5 (in progress)");
     expect(blockGroupKey(blocked({ blockedBy: [ticket(5, "review")] }), NOW, ref).what).toBe("BOS-5 (in review)");
     expect(blockGroupKey(blocked({ blockedBy: [ticket(5, "blocked")] }), NOW, ref).what).toBe("BOS-5 (blocked)");
+    expect(blockGroupKey(blocked({ blockedBy: [ticket(5, "watching")] }), NOW, ref).what).toBe("BOS-5 (merged, watching)");
     expect(blockGroupKey(blocked({ blockedBy: [ticket(5, "done")] }), NOW, ref).what).toBe("BOS-5 (done)");
   });
 
@@ -101,17 +102,17 @@ describe("blockGroupKey", () => {
     expect(blockGroupKey(blocked({ blockedUntil: "2026-11-30T10:00:00Z" }), NOW, ref)).toEqual({
       kind: "nothing",
       key: "nothing",
-      what: "nothing named",
+      what: "",
     });
     expect(blockGroupKey(blocked({ blockedUntil: "2026-11-29T00:00:00Z" }), NOW, ref)).toEqual({
       kind: "nothing",
       key: "nothing",
-      what: "nothing named",
+      what: "",
     });
   });
 
-  it("says nothing named when there is no wait at all", () => {
-    expect(blockGroupKey(blocked(), NOW, ref)).toEqual({ kind: "nothing", key: "nothing", what: "nothing named" });
+  it("records no blocker when there is no wait at all", () => {
+    expect(blockGroupKey(blocked(), NOW, ref)).toEqual({ kind: "nothing", key: "nothing", what: "" });
   });
 
   it("first match wins: ticket, then card, then engagement, then event, then date", () => {
