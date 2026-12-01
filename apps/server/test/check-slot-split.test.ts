@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, checkWorkers, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
-import { admits, CHECK_QUEUE_MODE_KEY, CHECK_SLOTS_KEY, checkQueue, DEFAULT_SLOT_POLICY, type SlotPolicy, type SlotUse } from "../src/services/check-queue.js";
+import { admits, CHECK_QUEUE_MODE_KEY, CHECK_SLOTS_KEY, checkQueue, DEFAULT_SLOT_POLICY, quickRoom, type SlotPolicy, type SlotUse } from "../src/services/check-queue.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
 import { BUNDLE_FEATURE, checkWorkersService } from "../src/services/check-workers.js";
 
@@ -15,6 +15,37 @@ const quick = { kind: "pre_review", scope: "quick", fixesMain: false } as const;
 const full = { kind: "pre_review", scope: "full", fixesMain: false } as const;
 const use = (merge: number, check = 0, longCheck = 0): SlotUse => ({ merge, check, longCheck });
 const kept = (n: number): SlotPolicy => ({ takes: "both", mergeKept: n });
+
+describe("admits with the company's other machines (BOS-3191: one quick-check reserve per company)", () => {
+  const p = DEFAULT_SLOT_POLICY;
+  it("a 3-slot machine takes a third merge when another machine still has a slot for quick checks, and refuses it when none has", () => {
+    expect(admits(3, p, use(2), merge, { quickWaits: true, otherQuickRoom: 2 })).toBe(true);
+    expect(admits(3, p, use(2), merge, { quickWaits: true, otherQuickRoom: 1 })).toBe(true);
+    expect(admits(3, p, use(2), merge, { quickWaits: true, otherQuickRoom: 0 })).toBe(false);
+    expect(admits(3, p, use(2), merge, { quickWaits: true })).toBe(false);
+    // A full pre-review check is long too, on a both machine and a checks-only one.
+    expect(admits(3, p, use(1, 1, 1), full, { quickWaits: true, otherQuickRoom: 1 })).toBe(true);
+    expect(admits(2, { takes: "checks", mergeKept: 0 }, use(0, 1, 1), full, { quickWaits: true, otherQuickRoom: 1 })).toBe(true);
+    expect(admits(2, { takes: "checks", mergeKept: 0 }, use(0, 1, 1), full, { quickWaits: true, otherQuickRoom: 0 })).toBe(false);
+    // A merge that fixes main is exempt either way; a full machine stays full.
+    expect(admits(3, p, use(2), fixMain, { quickWaits: true, otherQuickRoom: 0 })).toBe(true);
+    expect(admits(3, p, use(3), merge, { quickWaits: true, otherQuickRoom: 5 })).toBe(false);
+  });
+
+  it("quickRoom: slots a quick check may use that no long job holds; a machine with no reserve of its own adds nothing", () => {
+    expect(quickRoom(2, p, use(0))).toBe(2);
+    expect(quickRoom(2, p, use(1))).toBe(1);
+    expect(quickRoom(2, p, use(1, 1))).toBe(1); // a running quick check ends in minutes: still room
+    expect(quickRoom(2, p, use(0, 2, 1))).toBe(1);
+    expect(quickRoom(3, p, use(3))).toBe(0);
+    expect(quickRoom(1, p, use(0))).toBe(0); // one slot: a merge may take it at any claim
+    expect(quickRoom(1, p, use(0), true)).toBe(1); // ...unless the machine takes quick checks only (runner drain)
+    expect(quickRoom(3, kept(2), use(2))).toBe(1); // merges in kept slots leave the either slot
+    expect(quickRoom(3, kept(2), use(3))).toBe(0);
+    expect(quickRoom(2, { takes: "checks", mergeKept: 0 }, use(0, 1, 1))).toBe(1); // a checks-only machine elsewhere counts
+    expect(quickRoom(2, { takes: "merge", mergeKept: 0 }, use(0))).toBe(0);
+  });
+});
 
 describe("admits: which job a machine may start (BOS-1602)", () => {
   it("with nothing set, is the DR-056 / BOS-1264 rule: a long job may not take the last slot while a quick check waits", () => {
@@ -126,20 +157,32 @@ async function setup(o: { runnerSlots: number; runnerPolicy?: SlotPolicy }) {
 }
 
 describe("dispatch with the owner's split (BOS-1602)", () => {
-  it("runner 3 slots with 2 kept for merges, worker 2 slots quick checks only: merges on the runner, quick checks on the worker first, the third runner slot to a waiting quick check", async () => {
+  it("runner 3 slots with 2 kept for merges, worker 2 slots quick checks only: merges on the runner, quick checks on the worker first; the third runner slot goes to a merge, since the worker's slots are the company's quick-check room (BOS-3191)", async () => {
     const s = await setup({ runnerSlots: 3, runnerPolicy: kept(2) });
     await s.worker(2, { takes: "checks", mergeKept: 0 });
     const m1 = await s.req("merge");
     const m2 = await s.req("merge");
     const m3 = await s.req("merge");
+    const m4 = await s.req("merge");
     const q1 = await s.req("pre_review");
     const q2 = await s.req("pre_review");
     const q3 = await s.req("pre_review");
     await s.pump();
-    expect(s.toRunner).toEqual([m1, m2, q3]);
+    expect(s.toRunner).toEqual([m1, m2, m3]);
     expect(s.toWorker).toEqual([q1, q2]);
     const view = await s.q.list(s.co.id, new Date(), await s.d.capacity(s.co.id), await s.d.machines(s.co.id));
-    expect(view.rows.find((r) => r.id === m3)).toMatchObject({ state: "waiting", heldBy: "waiting for a merge slot: 3 of the 3 slots that take merge checks busy" });
+    expect(view.rows.find((r) => r.id === m4)).toMatchObject({ state: "waiting", heldBy: "waiting for a merge slot: 3 of the 3 slots that take merge checks busy" });
+    expect(view.rows.find((r) => r.id === q3)).toMatchObject({ state: "waiting" });
+  });
+
+  it("runner 3 slots with 2 kept, and no worker: the third slot still goes to a waiting quick check (BOS-3191 leaves one machine alone as before)", async () => {
+    const s = await setup({ runnerSlots: 3, runnerPolicy: kept(2) });
+    const m1 = await s.req("merge");
+    const m2 = await s.req("merge");
+    await s.req("merge");
+    const q1 = await s.req("pre_review");
+    await s.pump();
+    expect(s.toRunner).toEqual([m1, m2, q1]);
   });
 
   it("a quick check goes to the quick-checks-only worker before the runner's either slot, and a merge never goes to that worker", async () => {

@@ -233,6 +233,56 @@ describe("check workers: scheduling (BOS-1435)", () => {
     expect((await s.job(m2.id)).state).toBe("queued");
   });
 
+  describe("one quick-check reserve per company (BOS-3191)", () => {
+    const running = async (s: Awaited<ReturnType<typeof setup>>) => {
+      const rows = await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
+      return { merge: rows.filter((r) => r.kind === "merge").length, quick: rows.filter((r) => r.kind !== "merge").length };
+    };
+    const line = async (s: Awaited<ReturnType<typeof setup>>) => {
+      const merges = [];
+      for (let i = 0; i < 6; i++) merges.push(await s.req(s.co, { kind: "merge", scope: "full" }));
+      const quicks = [await s.req(s.co), await s.req(s.co)];
+      return { merges, quicks };
+    };
+
+    it("runner 3 slots + worker 2, a busy line: 4 merge checks and 1 quick run (per machine it was 3 + 2), and a freed slot goes to the waiting quick check", async () => {
+      const s = await setup({ runnerSlots: 3 });
+      const w = await s.worker({ slots: 2, reported: 2 });
+      const { quicks } = await line(s);
+      await s.d.pump();
+      expect(await running(s)).toEqual({ merge: 4, quick: 1 });
+      const first = (await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"))).find((r) => r.kind !== "merge")!;
+      // The quick check ends: its slot goes to the other waiting quick check, not to a fifth merge.
+      const done = { jobId: first.id, commit: first.commit, exitCode: 0, timedOut: false, tail: "ok" };
+      if (first.workerId) await s.d.onWorkerDone(w.id, done);
+      else await s.d.onDone(s.co.runnerId, done);
+      await s.d.pump();
+      expect(await running(s)).toEqual({ merge: 4, quick: 1 });
+      expect((await s.job(first.id)).state).toBe("passed");
+      expect(quicks.map((q) => q.id).filter((id) => id !== first.id)).toContain((await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"))).find((r) => r.kind !== "merge")!.id);
+    });
+
+    it("one machine alone keeps its own reserve, as before: 3 slots run 2 merges and 1 quick", async () => {
+      const s = await setup({ runnerSlots: 3 });
+      await line(s);
+      await s.d.pump();
+      expect(await running(s)).toEqual({ merge: 2, quick: 1 });
+    });
+
+    it("a worker shared with another company is not counted as room: the runner keeps its own quick slot, and the worker may fill up", async () => {
+      const s = await setup({ runnerSlots: 3 });
+      const other = await s.company("Other");
+      const w = await s.worker({ companyIds: [s.co.id, other.id], slots: 2, reported: 2 });
+      await line(s);
+      await s.d.pump();
+      const rows = await s.db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
+      // The runner (first) can't count the shared worker, so it keeps its last slot for a quick check: 2 merges + 1 quick.
+      expect(rows.filter((r) => !r.workerId).map((r) => r.kind).sort()).toEqual(["merge", "merge", "pre_review"]);
+      // The worker may count the runner's kept slot (only this company's jobs use it), so it takes 2 merges.
+      expect(rows.filter((r) => r.workerId === w.id).map((r) => r.kind)).toEqual(["merge", "merge"]);
+    });
+  });
+
   it("sends the worker's per-check caps with the job, and the owner's private-details list only with a merge job", async () => {
     const { db } = await shared;
     const s = await setup({ runnerSlots: 1 });
