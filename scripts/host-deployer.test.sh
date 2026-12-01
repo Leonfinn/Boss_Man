@@ -662,7 +662,30 @@ if [[ $(id -u) == 0 ]]; then
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   probe_uid="$(cat "$T/probe-as-uid" || true)"
   [[ $probe_uid == "$owner_uid" ]] || fail "the repo probe's git ran as uid '$probe_uid', not the checkout owner $owner_uid (BOS-2890, CEO round 6)"
-  rm -f "$T/probe-as-uid" "$T/probe-ssh" "$RO/deployer/state/repo-probe"
+  # BOS-3064 (Jane, round 6): the same probe runs the checkout's own core.sshCommand, which the owner can set. In a real
+  # tick (the lock is taken, fd 9) it must see no fd but 0, 1 and 2, none of root's environment, and a child it leaves
+  # behind must not keep the deploy lock. The fake ssh lists its own fds and environment into files named by its uid (so a
+  # run as root could not be mistaken for the owner's), then detaches a long sleep with no redirects of its own held open.
+  # A 644 lock left by an older copy must be 600 afterwards, and a fresh one is made 600.
+  probe_marker="$$"
+  # shellcheck disable=SC2016 # the fake ssh's own script body: its "$(id -u)" and "$u" expand when it runs
+  # test-lines-ok: the detached sleep's own output is silenced on purpose; it is not a step whose failure the test must see
+  printf '#!/usr/bin/env bash\nu="$(id -u)"\nls /proc/self/fd | tr "\\n" " " >"%s/probe-fds.$u"\nenv >"%s/probe-env.$u"\nsetsid sleep 601.%s >/dev/null 2>&1 </dev/null &\nexit 255\n' "$T" "$T" "$probe_marker" >"$T/probe-ssh"
+  chmod +x "$T/probe-ssh"; chown "$TEST_OWNER" "$T/probe-ssh"
+  rm -f "$T"/probe-fds.* "$T"/probe-env.* "$RO/deployer/state/repo-probe"
+  : >"$RO/deployer/lock"; chmod 644 "$RO/deployer/lock"
+  # fds 5 and 6 are spare descriptors the launcher opens on purpose; fd 9 is the tick's own lock.
+  # shellcheck disable=SC2016 # this tiny shell is the one run by bash -c: its $1 is for it to expand
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 PROBE_SECRET=made-up-root-cron-secret \
+    bash -c 'exec 5>/dev/null 6>/dev/null; exec "$1"' _ "$RO/src/scripts/host-deployer.sh" >"$T/out" 2>&1 || true
+  [[ -s $T/probe-fds.$owner_uid ]] || { cat "$T/out"; fail "the repo probe never ran core.sshCommand as the owner in a tick (BOS-3064)"; }
+  probe_fds=" $(cat "$T/probe-fds.$owner_uid") "
+  [[ $probe_fds != *" 5 "* && $probe_fds != *" 6 "* && $probe_fds != *" 9 "* ]] || fail "an inherited fd reached the repo probe's core.sshCommand:$probe_fds(BOS-3064)"
+  grep -q 'PROBE_SECRET' "$T/probe-env.$owner_uid" && fail "root's environment reached the repo probe's core.sshCommand (BOS-3064)"
+  flock -n "$RO/deployer/lock" true || fail "a child of the repo probe's core.sshCommand kept the deploy lock (BOS-3064)"
+  [[ $(stat -c %a "$RO/deployer/lock") == 600 ]] || fail "the deploy lock is not mode 600 after a tick (BOS-3064)"
+  pkill -f "sleep 601\.$probe_marker" || true
+  rm -f "$T/probe-as-uid" "$T/probe-ssh" "$RO/deployer/state/repo-probe" "$T"/probe-fds.* "$T"/probe-env.*
   rm -rf "$RO/src/.git"
   chown -R "$TEST_OWNER" "$RO/src"
   # Jane's blocking 1: a reporter that leaves a detached child behind must not keep the deploy lock, and must not make

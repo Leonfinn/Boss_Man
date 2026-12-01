@@ -196,7 +196,14 @@ jfield() { # field
 
 [[ -d $INBOX && -d $OUTBOX ]] || { echo "ERROR: $INBOX and $OUTBOX must exist (docs/06-install-truenas.md, Install the host deployer)." >&2; exit 1; }
 mkdir -p "$STATE"
+# BOS-3064: the lock file is mode 600. flock(2) works on a read-only descriptor, so with the file readable by others any
+# local user could hold the lock (`flock "$D/lock" sleep infinity`) and stop every tick and --rollback. Created under umask
+# 077; the chmod fixes a file an older copy made at 644 (it also runs when we then fail to get the lock, so a host whose
+# lock is held still ends up closed). Nothing but the deployer's own user and the by-hand scripts (root) open it.
+_umask="$(umask)"; umask 077
 exec 9>"$D/lock"
+umask "$_umask"; unset _umask
+chmod 600 "$D/lock" 2>/dev/null || true
 if ((ROLLBACK)); then flock -w 120 9 || { echo "ERROR: another deployer run holds the lock; try again in a minute." >&2; exit 1; }
 else flock -n 9 || exit 0; fi # a run is already going; the next minute tries again
 # BOS-2884: the heartbeat. A tick that got the lock and ended without an error touches state/tick on its way out. Only the
@@ -763,13 +770,20 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
     home_dir="$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)"
     [[ -n $home_dir && -d $home_dir ]] || home_dir=/nonexistent
   fi
+  # BOS-3064: what git runs here can be the owner's own code (core.sshCommand is the checkout's setting), so as root it gets
+  # what the reporter's run gets: fds 3 to 9 closed (fd 9 is the deploy lock: a child that outlived the tick would keep it
+  # and stop every later tick and --rollback), stdin from /dev/null, a session of its own that `timeout` stops at the limit,
+  # and `env -i` with only PATH, HOME and the one GIT_SSH_COMMAND the probe sets (root's cron may have filled the rest with
+  # secrets). Unprivileged, it is the same user as the deployer: the fds are closed and the lock cannot be held by a child.
   git_owner() { # timeout_secs git-args: run git as the owner when uid is set (root), else as the current user; $REPO is the checkout
     local tmo=$1
     shift
     if [[ -n $uid && $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]]; then
-      (umask 022; env HOME="$home_dir" timeout "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@")
+      (umask 022; env -i PATH="$PATH" HOME="$home_dir" ${GIT_SSH_COMMAND:+GIT_SSH_COMMAND="$GIT_SSH_COMMAND"} \
+        setsid timeout -k 5 "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@" \
+        </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-)
     else
-      (umask 022; timeout "$tmo" git -C "$REPO" "$@")
+      (umask 022; setsid timeout -k 5 "$tmo" git -C "$REPO" "$@" </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&-)
     fi
   }
   url="$(git_owner 20 remote get-url origin 2>/dev/null)" || url=""
