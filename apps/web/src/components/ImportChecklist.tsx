@@ -17,7 +17,8 @@ export function useImportChecklist(companyId: string | undefined) {
 export function ImportChecklist({ companyId }: { companyId: string | undefined }) {
   const list = useImportChecklist(companyId);
   const c = list.data;
-  if (!c || c.done >= c.total) return null;
+  // A response from an older server, or a stub that answers something else, has no steps; leave the dashboard as it was.
+  if (!c || !Array.isArray(c.steps) || c.done >= c.total) return null;
   return (
     <section aria-labelledby="import-checklist-h" data-testid="import-checklist" className="card" style={{ marginBlock: 16 }}>
       <h2 id="import-checklist-h" className="section-label">
