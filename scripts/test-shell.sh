@@ -20,7 +20,7 @@ done < <(git ls-files '*.test.sh')
 # switch lives here, not in a workflow step, because GitHub's run before review uses main's workflows but this branch's
 # scripts: a new step would first run on the merge copy, after sign-off. TEST_SHELL_ROOT_TESTS overrides the list for
 # test-shell.test.sh.
-read -r -a root_tests <<<"${TEST_SHELL_ROOT_TESTS:-scripts/host-deployer.test.sh}"
+read -r -a root_tests <<<"${TEST_SHELL_ROOT_TESTS:-scripts/host-deployer.test.sh scripts/host-deployer-sweep.test.sh}"
 as_root=0
 if [ -n "${GITHUB_ACTIONS:-}" ] && [ "$EUID" -ne 0 ] && [ -z "${SHELL_TEST_AS_ROOT:-}" ]; then
   for t in "${tests[@]}"; do

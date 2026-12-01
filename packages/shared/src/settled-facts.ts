@@ -1,0 +1,173 @@
+// Settled owner facts (BOS-3243): the owner's rulings on how Boss Man words something, kept in one list so a later ticket
+// can't bring the old wording back.
+//
+// Why: a ruling used to live only in the ticket that made it. BOS-1648 (16 Nov) gave "is a runner update needed?" one
+// answer, and on 30 Nov BOS-3079 wrote a new banner that hedged ("If its build changed how the runners work…"), because
+// nothing outside BOS-1648's own tests knew the owner had ruled. The owner caught it on 1 Dec ([[engineering/boss-man-
+// cock-ups-from-27-nov-2026]], 1 Dec ~17:10). Each entry below is one ruling: the fact, the owner's own words and date,
+// the wording it bans, and the function that gives the right words instead.
+//
+// What enforces it:
+// - packages/shared/test/settled-facts.test.ts runs one guard per entry over the owner-facing source (web pages, server
+//   card and alert text, shared wording, the site guides and docs/), unless the entry names its own older guard
+//   (`guardedBy`); either way the entry's real banned example must be caught, and its answering function must exist.
+// - The card lint (checkAsk in apps/server/src/services/card-check.ts) refuses an agent's or the CEO's card that uses the
+//   banned wording of an entry with `cardLint: true`, quoting the owner's ruling back.
+// - scripts/check-guards.sh settled-facts (also in `all`) runs the guard in under a minute.
+//
+// Adding a ruling: one entry here, nothing else. Quote the owner exactly (≥ 20 characters) with the date and where they
+// said it (chat id, card id or ticket); give narrow banned shapes, not single words; put the real line that broke the
+// ruling in `bannedExample`; name the function whose words replace it. Run scripts/check-guards.sh settled-facts: any
+// current text it finds is fixed through that function, or listed in `allowed` with why it does not carry the banned
+// meaning. A pattern must be case-insensitive (/i); the scanner matches whole words only.
+
+export type SettledFactScan = "web" | "server" | "shared" | "guides" | "docs";
+
+export type SettledFact = {
+  /** Stable name, used by the guard's describe block and the card lint's refusal. */
+  id: string;
+  /** What must always be said instead, one sentence. */
+  fact: string;
+  /** The owner's words, quoted exactly. */
+  ownerWords: string;
+  /** The day the owner said it, YYYY-MM-DD. */
+  ruledOn: string;
+  /** Where they said it: chat or card id, ticket ref, and the fix ticket. */
+  source: string;
+  /** The banned shapes: narrow phrases, case-insensitive. */
+  banned: RegExp[];
+  /** A real line that broke the ruling; the guard must catch it. */
+  bannedExample: { file: string; text: string };
+  /** The function whose words answer the fact. Its file must still export it. */
+  answeredBy: { file: string; name: string };
+  /** The owner-facing sources the guard scans. */
+  scan: SettledFactScan[];
+  /** Refuse the banned wording on owner cards too (agent and CEO cards). */
+  cardLint: boolean;
+  /** Current text that matches a banned shape without its meaning: repo path, the text run, and why. */
+  allowed: Array<{ file: string; text: string; why: string }>;
+  /** An older guard that already scans for this ruling with its own allowed list; the generic scan skips this entry. */
+  guardedBy?: string;
+};
+
+export const SETTLED_FACTS: SettledFact[] = [
+  {
+    id: "runner-update-needed",
+    fact: "Say whether a runner update is needed (needed, not needed, or can't tell and why), from runnerUpdateNeed; never leave the owner to guess.",
+    ownerWords: "this should say if a runner update is needed, not leave the user to guess",
+    ruledOn: "2026-12-01",
+    source: "owner chat 519cc964 (1 Dec 17:10) on the Updates trial banner; BOS-1648 built the answer, BOS-3240 fixed the banner, BOS-3243 keeps it",
+    banned: [
+      /if (?:its|the|this) (?:build|update|release|version) changed how the runners? work/i,
+      /runners? (?:may|might|could) (?:also )?need (?:updating|rebuilding|an update|a rebuild|to be (?:updated|rebuilt))/i,
+      /(?:may|might|could) (?:also )?need (?:a |the )?runner (?:update|rebuild)/i,
+      // Not "if a runner update is needed": "say if a runner update is needed" asks for the answer (the owner's own words).
+      /if the runners (?:need|changed)/i,
+      /Build and update runners (?:too |as well |also )?(?:if|in case)\b/i,
+    ],
+    bannedExample: {
+      file: "apps/web/src/pages/settings/System.tsx",
+      text: `              : "If its build changed how the runners work, you can also press Build and update runners now; it is optional and queues the runner update to start when the trial ends."}`,
+    },
+    answeredBy: { file: "apps/server/src/services/runner-update-need.ts", name: "runnerUpdateNeed" },
+    scan: ["web", "server", "shared", "guides", "docs"],
+    cardLint: true,
+    allowed: [],
+  },
+  {
+    id: "owner-steps-one-version",
+    fact: "Steps given to the owner are complete and correct on their own; never 'follow guide X with these changes' or 'same as the last card except'.",
+    ownerWords: "I have to flick between different versions of instructions to see which is correct, just give me the correct instructions",
+    ruledOn: "2026-10-31",
+    source: "CEO lasting note e6cdbd96 (31 Oct 16:32), quoting the owner",
+    banned: [
+      /follow [^.\n]{0,40}?\b(?:guide|doc|docs|steps|card|instructions|runbook)(?:'s)?\b[^.\n]{0,80}\bwith (?:these|the following) changes/i,
+      /same (?:steps )?as (?:the |in the |on the )?(?:guide|doc|docs|last card|previous card|earlier card|other card)\b[^.\n]{0,60}\bexcept\b/i,
+    ],
+    bannedExample: { file: "card steps", text: "Follow the install guide's step 4 with these changes: use port 3100 instead of 3000." },
+    answeredBy: { file: "apps/server/src/services/steps.ts", name: "lintOwnerSteps" },
+    scan: ["web", "server", "shared", "guides", "docs"],
+    cardLint: true,
+    allowed: [],
+  },
+  {
+    id: "who-is-acting",
+    fact: "Say someone is acting only from a started run, a ticket's assignee or an alert's time (actionClaim); never a fixed 'X is looking into it' or 'X looks at it'.",
+    ownerWords: "Make sure someone does pick these up if it says they are in future",
+    ruledOn: "2026-11-25",
+    source: "owner chat 0240cdbd (25 Nov 16:07); R60 (BOS-2737); 'looks at' added after the 1 Dec ~15:50 banner 'the CEO looks at BOS-3230' (BOS-3243)",
+    banned: [
+      /being looked into/i,
+      /looking into/i,
+      /looked into/i,
+      /has been told/i,
+      /have been told/i,
+      /is handling/i,
+      /(?:is|are|'s) on it/i,
+      // A named actor only: "until someone looks at why" claims nobody.
+      /(?:CEO|Scrum Master|Manager|\$\{[^}]*\})\s+(?:looks|is looking|will look) at\b/i,
+    ],
+    bannedExample: { file: "apps/server/src/services/merge-line-health.ts", text: "        fix: `The CEO looks at ${fixName(stalled)}.`," },
+    answeredBy: { file: "packages/shared/src/action-claim.ts", name: "actionClaim" },
+    scan: ["web", "server", "shared"],
+    cardLint: false,
+    allowed: [],
+    guardedBy: "packages/shared/test/owner-figures-wording.test.ts (R60, BOS-2737): CLAIM_ALLOWED",
+  },
+  {
+    id: "owner-led-counts",
+    fact: "A count of what waits on the owner is named and worded in one place (owner-figures, figureText), so two screens can't count different things under the same words.",
+    ownerWords: "why are there 3 tickets saying answer in decisions but only 2 decision cards",
+    ruledOn: "2026-11-25",
+    source: "owner, 25 Nov (engineering/boss-man-cock-ups); R43 (BOS-2578, BOS-2583)",
+    banned: [/waiting on you/i, /waiting for you/i, /you owe/i, /answers owed/i],
+    bannedExample: { file: "apps/web/src/components/Board.tsx", text: "  return <p>{`${tasks} tasks are waiting on you.`}</p>;" },
+    answeredBy: { file: "packages/shared/src/owner-figures.ts", name: "figureText" },
+    scan: ["web"],
+    cardLint: false,
+    allowed: [],
+    guardedBy: "packages/shared/test/owner-figures-wording.test.ts (R43, BOS-2583): ALLOWED",
+  },
+];
+
+/** The entry with this id; throws on a typo so a caller can't silently read nothing. */
+export function settledFact(id: string): SettledFact {
+  const f = SETTLED_FACTS.find((x) => x.id === id);
+  if (!f) throw new Error(`no settled owner fact "${id}"`);
+  return f;
+}
+
+export type SettledFactHit = { fact: SettledFact; match: string };
+
+const isLetter = (c: string | undefined) => !!c && /[A-Za-z]/.test(c);
+
+/** Every banned phrase in `text`, as whole words (the scanner's rule), from the entries `which` picks. Pure. */
+export function settledFactHits(text: string, which: (f: SettledFact) => boolean = () => true): SettledFactHit[] {
+  const hits: SettledFactHit[] = [];
+  for (const fact of SETTLED_FACTS.filter(which)) {
+    for (const p of fact.banned) {
+      for (const m of text.matchAll(new RegExp(p.source, "gi"))) {
+        const at = m.index ?? 0;
+        if (isLetter(text[at - 1]) || isLetter(text[at + m[0].length])) continue;
+        hits.push({ fact, match: m[0] });
+        break;
+      }
+    }
+  }
+  return hits;
+}
+
+/**
+ * The card lint's refusal (BOS-3243) when owner card text uses wording the owner has ruled out, or null. Only entries
+ * with `cardLint` are checked. Not overridable: the owner has already ruled.
+ */
+export function settledFactRefusal(texts: Array<string | null | undefined>): string | null {
+  const text = texts.filter(Boolean).join("\n");
+  if (!text) return null;
+  const hits = settledFactHits(text, (f) => f.cardLint);
+  const seen = new Set<string>();
+  const parts = hits
+    .filter((h) => (seen.has(h.fact.id) ? false : (seen.add(h.fact.id), true)))
+    .map((h) => `It says "${h.match}". The owner settled this on ${h.fact.ruledOn}: "${h.fact.ownerWords}". ${h.fact.fact} (settled fact ${h.fact.id}; the words come from ${h.fact.answeredBy.name})`);
+  return parts.length ? `This card uses wording the owner has ruled out. ${parts.join(" ")} Rewrite it and raise the card again.` : null;
+}

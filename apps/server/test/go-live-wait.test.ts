@@ -230,7 +230,7 @@ describe("after-merge checks wait for go-live", () => {
     expect(held).toContain("Nothing will wake you when it goes live (no go-live wait is booked for it), so call schedule_check");
     expect(held).not.toContain("Boss Man wakes you when it is live");
     await serverRuns(NEW);
-    const live = textOf(await c.callTool({ name: "raise_decision", arguments: { ...ask, question: "Is it live now?" } }));
+    const live = textOf(await c.callTool({ name: "raise_decision", arguments: { ...ask, question: "Is it live now?", alsoOpen: "Asked again once the commit is live, a second question on the one ticket (BOS-3181)." } }));
     const rows = await ctx.db.select({ question: decisions.question }).from(decisions);
     expect(rows.some((r) => r.question.startsWith("Is it live now?") && !r.question.includes("isn't live yet"))).toBe(true);
     expect(live).not.toContain("isn't live yet");

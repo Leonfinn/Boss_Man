@@ -26,14 +26,15 @@ const view = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("Settings → Updates shows the runner trial and rate-limit wait from the real time (BOS-953)", () => {
-  it("offers the runner press as optional during the trial, without naming the trial's end again (BOS-3079)", async () => {
+  it("says the runner update is needed during the trial, without naming the trial's end again (BOS-3079, BOS-3240)", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-09T15:27:00Z"));
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.endsWith("/api/self-deploy") ? json(view({ trial: { endsAt: "2026-11-09T15:33:00Z", seconds: 900 } })) : json([]))));
+    const runnerUpdate = { state: "needed", words: "Runner update needed: BOS-7 changes what the runners are built from.", tickets: ["BOS-7"] };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.endsWith("/api/self-deploy") ? json(view({ trial: { endsAt: "2026-11-09T15:33:00Z", seconds: 900 }, runnerUpdate })) : json([]))));
     render(<SelfDeploy go={() => {}} />);
     const line = await screen.findByTestId("runner-trial");
-    expect(line.textContent).toContain("you can also press Build and update runners");
-    expect(line.textContent).toContain("optional");
+    expect(line.textContent).toBe("Runner update needed: BOS-7. Press Build and update runners now to queue it for when the trial ends, or Boss Man raises a card for it then.");
+    expect(line.textContent).not.toMatch(/\bif\b|optional|\bmay\b|might/i);
     // The trial's end is named once, by the status box's own sentence; this line doesn't repeat the clock time.
     expect(line.textContent).not.toContain("in about 6 minutes");
     expect(line.textContent).not.toMatch(/\d{1,2}[:.]\d{2}/);
@@ -45,7 +46,8 @@ describe("Settings → Updates shows the runner trial and rate-limit wait from t
   it("drops the trial line once the end time has passed, by itself, without a new poll", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     vi.setSystemTime(new Date("2026-11-09T15:32:00Z"));
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.endsWith("/api/self-deploy") ? json(view({ trial: { endsAt: "2026-11-09T15:33:00Z", seconds: 900 } })) : json([]))));
+    const runnerUpdate = { state: "not_needed", words: "Runners are up to date.", tickets: ["BOS-8"] };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.endsWith("/api/self-deploy") ? json(view({ trial: { endsAt: "2026-11-09T15:33:00Z", seconds: 900 }, runnerUpdate })) : json([]))));
     render(<SelfDeploy go={() => {}} />);
     expect(await screen.findByTestId("runner-trial")).toBeTruthy();
     // The clock ticks past the end with no further request: the line goes.
@@ -53,6 +55,29 @@ describe("Settings → Updates shows the runner trial and rate-limit wait from t
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000);
     });
+    expect(screen.queryByTestId("runner-trial")).toBeNull();
+  });
+
+  // BOS-3240: the banner gives the server's one answer (BOS-1648), never "if its build changed how the runners work".
+  it("says exactly one of needed, not needed or can't tell, from the server's runner answer", () => {
+    const now = Date.parse("2026-11-09T15:27:00Z");
+    const trial = { endsAt: "2026-11-09T15:33:00Z" };
+    const line = () => screen.getByTestId("runner-trial").textContent ?? "";
+    const { rerender } = render(<TrialLines trial={trial} now={now} runnerUpdate={{ state: "needed", words: "x", tickets: ["BOS-7", "BOS-9"] }} />);
+    expect(line()).toBe("Runner update needed: BOS-7, BOS-9. Press Build and update runners now to queue it for when the trial ends, or Boss Man raises a card for it then.");
+    rerender(<TrialLines trial={trial} now={now} runnerUpdate={{ state: "not_needed", words: "x", tickets: ["BOS-8", "BOS-10"] }} />);
+    expect(line()).toBe("No runner update needed: the changes in this update (BOS-8, BOS-10) are server-only.");
+    rerender(<TrialLines trial={trial} now={now} runnerUpdate={{ state: "not_needed", words: "x", tickets: [] }} />);
+    expect(line()).toBe("No runner update needed: the runners were already built from a version that has everything this one runs.");
+    const cantTell = "Boss Man can't tell whether a runner update is needed, because the runners haven't said which version their image was built from. Press Build and update runners once.";
+    rerender(<TrialLines trial={trial} now={now} runnerUpdate={{ state: "unknown", words: cantTell, tickets: [] }} />);
+    expect(line()).toBe(cantTell);
+    // More than 10 tickets: the first 10 and a count, as the server's own words do.
+    const many = Array.from({ length: 12 }, (_, i) => `BOS-${i + 1}`);
+    rerender(<TrialLines trial={trial} now={now} runnerUpdate={{ state: "needed", words: "x", tickets: many }} />);
+    expect(line()).toContain("BOS-10 and 2 more.");
+    // No runner on this install: nothing to say about a runner update, so no line at all.
+    rerender(<TrialLines trial={trial} now={now} runnerUpdate={null} />);
     expect(screen.queryByTestId("runner-trial")).toBeNull();
   });
 

@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, recordsPlanCost, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -10,7 +10,7 @@ import { checkEndedRun } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { redact } from "./error-buffer.js";
-import { costEvents, decisions, engagements, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
+import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
 
 /** How many times one event may fail with an unexplained (uncoded) error before it is stored, marked and acked (BOS-606). */
@@ -258,6 +258,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         // Infinite mode (BOS-279) doesn't spend the plan's credits, so its runs add nothing to any usage or budget
         // reading. The adapter's figure for a free model is a list-price guess, not money spent.
         if (isInfiniteModel(run?.model) || isInfiniteModel(event.model)) return [];
+        // The agent tool's guess for a provider Boss Man prices nobody first-party (Synthetic, Ollama Cloud) is not
+        // money spent: one 0-token Kimi run recorded $0.32, about 3% of the plan figure (BOS-3208). Drop it here too,
+        // for a runner image that still sends it. A Claude model, or a Codex plan run on a gpt-* model, is kept: the
+        // model's provider decides, not whether this table happens to price it (the table is Anthropic's prices only).
+        const [provider] = event.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, event.fundingSourceId)) : [];
+        if (!recordsPlanCost(provider?.provider, run?.model ?? event.model)) return [];
         const [eng] = run?.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
         // The project the run worked on (BOS-1564), so a project spending limit counts it.
         const ticketId = run?.ticketId ?? run?.runTicketId;

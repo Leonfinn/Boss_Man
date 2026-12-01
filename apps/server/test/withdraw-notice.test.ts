@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, notifications, tickets } from "../src/db/schema.js";
+import { decisions, notifications, ticketDependencies, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { parseReplacedBy, recentClosedNotices, withdrawnNotice } from "../src/services/closed-notice.js";
 
@@ -209,5 +209,119 @@ describe("withdrawn owner cards tell the owner (DR-058)", () => {
     expect(parseReplacedBy({ reason: WHY, replacedBy: "none" }).ok).toBe(true);
     expect(parseReplacedBy({ reason: "short none", replacedBy: "none" }).ok).toBe(false);
     expect(parseReplacedBy({ reason: WHY, replacedBy: "card:nope" }).ok).toBe(false);
+  });
+});
+
+// BOS-3183: the CEO may withdraw an agent's question card (even an ownerOnly one) when `replacedBy` names another open
+// question card on the same ticket, so the reworded repeats of BOS-3053 can close. Each refusal row is a case the old code
+// refused too and must keep refusing; the "allowed" rows fail on the old code, which only cleared exact-text duplicates.
+describe("the CEO withdraws a reworded question card replaced by an open card on the same ticket (BOS-3183)", () => {
+  const withdraw = async (c: S, id: string, replacedBy: string, extra: Record<string, unknown> = {}) =>
+    (await c.mcp(c.ceo.id)).callTool({ name: "decisions", arguments: { action: "withdraw", id, note: "A reworded card asks the same thing; the newer one stands.", replacedBy, ...extra } });
+  type S = Awaited<ReturnType<typeof setup>>;
+  const status = async (c: S, id: string) => (await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!.status;
+  const OWNER_ONLY = { ownerOnly: "owner_choice", ownerOnlyWhy: "Product direction" };
+
+  it("a card that reached the owner closes, the owner gets the replaced-by notice, and the ticket's hold moves to the newer card", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Act report");
+    const old = await c.card(t.id, { question: "Please can you send the Act report to the board?" });
+    const fresh = await c.card(t.id, { question: "Shall I send the Act report to the board now?" });
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: old.id });
+    const r = await withdraw(c, old.id, `card:${fresh.id}`);
+    expect(isError(r), textOf(r)).toBe(false);
+    expect(await status(c, old.id)).toBe("withdrawn");
+    expect(await status(c, fresh.id)).toBe("open");
+    const notice = ((await c.db.select().from(decisions).where(eq(decisions.id, old.id)))[0]!.context as { closedNotice?: { why: string; text: string; newer?: { decisionId: string } } }).closedNotice!;
+    expect(notice.why).toBe("withdrawn");
+    expect(notice.newer?.decisionId).toBe(fresh.id);
+    expect(notice.text).toContain("a newer card covers it");
+    expect(await c.feed()).toHaveLength(1);
+    // The ticket still waits on the question: its hold is on the newer card now.
+    const holds = await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, t.id));
+    expect(holds.map((h) => h.blockerDecisionId)).toEqual([fresh.id]);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.systemState).toBe("blocked");
+  });
+
+  it("a card already handed over to the owner (ladder rung owner) closes the same way", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Act report");
+    const old = await c.card(t.id, { question: "Can the Act report go to the board?", rung: "owner" });
+    const fresh = await c.card(t.id, { question: "Shall I send the Act report to the board now?" });
+    const r = await withdraw(c, old.id, `card:${fresh.id}`);
+    expect(isError(r), textOf(r)).toBe(false);
+    expect(await status(c, old.id)).toBe("withdrawn");
+  });
+
+  it("an ownerOnly card closes when the newer card is ownerOnly too, but not when the newer one could go to the CEO", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Act report");
+    const old = await c.card(t.id, { question: "Can the Act report go to the board?", context: OWNER_ONLY });
+    const toCeo = await c.card(t.id, { question: "Shall I send the Act report to the board now?", rung: "ceo" });
+    const refused = await withdraw(c, old.id, `card:${toCeo.id}`);
+    expect(isError(refused)).toBe(true);
+    expect(await status(c, old.id)).toBe("open");
+    // At the owner's tier but not marked ownerOnly: still not as owner-bound as the card it would replace.
+    const plain = await c.card(t.id, { question: "Is it fine to send the Act report to the board?" });
+    expect(isError(await withdraw(c, old.id, `card:${plain.id}`))).toBe(true);
+    expect(await status(c, old.id)).toBe("open");
+    const fresh = await c.card(t.id, { question: "Shall I send the Act report to the board today?", context: OWNER_ONLY });
+    const ok = await withdraw(c, old.id, `card:${fresh.id}`);
+    expect(isError(ok), textOf(ok)).toBe(false);
+    expect(await status(c, old.id)).toBe("withdrawn");
+  });
+
+  it("a card that reached the owner is not swapped for one still with the CEO", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Act report");
+    const old = await c.card(t.id, { question: "Can the Act report go to the board?" });
+    const toCeo = await c.card(t.id, { question: "Shall I send the Act report to the board now?", rung: "ceo" });
+    expect(isError(await withdraw(c, old.id, `card:${toCeo.id}`))).toBe(true);
+    expect(await status(c, old.id)).toBe("open");
+  });
+
+  it("is refused when the newer card is on another ticket, not open, itself, in another company, or not a question card", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Act report");
+    const other = await c.ticket("Something else");
+    const old = await c.card(t.id, { question: "Can the Act report go to the board?" });
+    const elsewhere = await c.card(other.id, { question: "Shall I send the Act report to the board now?" });
+    const closed = await c.card(t.id, { question: "Is the Act report ready to send?" });
+    await c.db.update(decisions).set({ status: "withdrawn" }).where(eq(decisions.id, closed.id));
+    const answered = await c.card(t.id, { question: "Is the Act report ready to go out?" });
+    await c.db.update(decisions).set({ status: "answered", answer: "Yes" }).where(eq(decisions.id, answered.id));
+    const [plan] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "approval", question: "Approve the plan?", options: ["Approve plan"], recommendedOption: "Approve plan", raisedByAgentId: c.brian.id, tier: "owner", context: { type: "permission", plan: true, ticketId: t.id, runId: randomUUID(), requestId: randomUUID(), runnerId: randomUUID() } as never }).returning();
+    const company2 = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const [foreign] = await c.db.insert(decisions).values({ companyId: company2.company.id, kind: "question", question: "Shall I send the Act report?", options: ["Yes", "No"], recommendedOption: "Yes", tier: "owner", context: { type: "question", ticketId: t.id } }).returning();
+    for (const id of [elsewhere.id, closed.id, answered.id, old.id, plan!.id, foreign!.id]) {
+      const r = await withdraw(c, old.id, `card:${id}`);
+      expect(isError(r), `card:${id}`).toBe(true);
+      expect(await status(c, old.id)).toBe("open");
+    }
+    // No card named: ticket:/none still need the card to be stale or an exact duplicate.
+    expect(isError(await withdraw(c, old.id, "none", { note: "The question is no longer needed, since the report was sent by hand." }))).toBe(true);
+    expect(isError(await withdraw(c, old.id, "ticket:BOS-1", { when: "later" }))).toBe(true);
+    expect(await status(c, old.id)).toBe("open");
+  });
+
+  it("the owner's own types, permission cards, plan cards and a card with no ticket stay stale-only", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Act report");
+    const fresh = await c.card(t.id, { question: "Shall I send the Act report to the board now?" });
+    const insert = async (kind: "question" | "approval", question: string, context: object, tier = "owner") =>
+      (await c.db.insert(decisions).values({ companyId: c.company.id, kind, question, options: ["Yes", "No"], recommendedOption: "Yes", raisedByAgentId: c.brian.id, tier: tier as "owner", context: context as never }).returning())[0]!;
+    const rows = [
+      await insert("question", "Hire a designer?", { type: "hire", ticketId: t.id }),
+      await insert("question", "Run this on the host?", { type: "owner_setup", ticketId: t.id }),
+      await insert("question", "Plan for the report?", { type: "question", plan: true, ticketId: t.id }),
+      await insert("approval", "Allow the command?", { type: "permission", ticketId: t.id, runId: randomUUID(), requestId: randomUUID(), runnerId: randomUUID() }),
+      await insert("question", "A question with no ticket", { type: "question" }),
+    ];
+    for (const old of rows) {
+      const r = await withdraw(c, old.id, `card:${fresh.id}`);
+      expect(isError(r), old.question).toBe(true);
+      expect(await status(c, old.id)).toBe("open");
+    }
   });
 });

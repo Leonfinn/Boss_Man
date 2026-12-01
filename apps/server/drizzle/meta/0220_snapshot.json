@@ -1,6 +1,6 @@
 {
-  "id": "572c78f3-16d1-40d5-9649-065e01430075",
-  "prevId": "9536ef35-6cc8-4c33-b3f4-2a43f69f152a",
+  "id": "f1f166f3-c57f-455b-a6c8-a39ecd84f313",
+  "prevId": "0a0e6c4b-938e-41b6-ab05-de3c34c3d623",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -12189,6 +12189,25 @@
         },
         "recurring": {
           "name": "recurring",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "recur_schedule": {
+          "name": "recur_schedule",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recur_next_at": {
+          "name": "recur_next_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recur_paused": {
+          "name": "recur_paused",
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,

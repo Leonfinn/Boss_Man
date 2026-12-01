@@ -186,6 +186,20 @@ describe("the watchdog sweep (BOS-58)", () => {
     expect(open).toHaveLength(0);
   });
 
+  it("a Scrum Master hired from the template, with nobody picked, is the one the next sweep wakes (BOS-3257)", async () => {
+    // Nobody picked: the default-on watchdog reaches nobody.
+    await ctx.stalled({ title: "Fix login", stateChangedAt: ctx.ago(130) });
+    await ctx.watchdog.run();
+    expect(await ctx.smWakes()).toHaveLength(0);
+    const sam = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Sam", template: "scrum-master" })).json() as { id: string };
+    expect((await ctx.watchdog.status(ctx.companyId)).scrumMaster?.id).toBe(sam.id);
+    ctx.advance(30);
+    await ctx.watchdog.run();
+    const wakeRows = await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, sam.id), eq(wakes.reason, WATCHDOG_REASON)));
+    expect(wakeRows).toHaveLength(1);
+    expect(wakeRows[0]!.note).toContain('"Fix login"');
+  });
+
   it("wakes the Scrum Master once per sweep with every due problem, and not at all when nothing trips", async () => {
     await ctx.switchOn();
     await ctx.watchdog.run();

@@ -12,7 +12,7 @@ import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
 import { MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
-import { lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
+import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
 import { mainGen, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { mergeHolds } from "./review-holds.js";
@@ -22,6 +22,8 @@ import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { COVERED_WHY, type CiStepParts, type Early } from "./merge-ci-step.js";
 import type { CiOutcome, CiStop } from "./ci-publish.js";
+import { GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
+import { gitRetryWait } from "./merge-land.js";
 
 /**
  * BOS-3115: a train seat whose own GitHub run failed still waits on GitHub CI: the runs of the members ahead decide its fate.
@@ -68,7 +70,7 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 }
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
-  const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, refuseIfHeld, turnWaits, pushing } = ctx;
+  const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks, ci } = a;
   const { publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
@@ -193,6 +195,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       const files = early.notCarried?.files;
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Main changed ${files?.length ? files.slice(0, 3).join(", ") + (files.length > 3 ? ", …" : "") : "shared files"} while this merge waited for another ticket's landing turn, so it is rebuilt and checked again now rather than when that turn ends. Nothing to do.` });
     }
+    if (!early) await heldBeforePush();
     let fin = early ?? (fin0 ? await fin0() : await finish(prep, undefined, carryOn));
     for (let race = 0; fin?.status === "main_moved" && fin.carryEligible && race < 3; race++) fin = await finish(prep, undefined, carryOn);
     if (fin?.status === "merged" && fin.carried) await lineEvent(db, t, { event: "carried_across", ...fin.carried });
@@ -392,6 +395,17 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     if (round === 0) return;
     const waiting = await holdForWaits(ticketId);
     if (waiting) throw waiting;
+    const window = await holdForWindow(ticketId);
+    if (window) throw window;
+  };
+  /**
+   * BOS-3211: a release window that opened while this merge's check ran still stops a workflow-file change before it
+   * reaches main: the push is the moment a Release's docs-check record would be spoiled. Held, the attempt ends as
+   * "Passed, held" and the window's close starts it again.
+   */
+  const heldBeforePush = async () => {
+    const window = await holdForWindow(ticketId);
+    if (window) throw window;
   };
   type ServerMergeEnd = MergeResult | Stuck | { status: "job_superseded" } | { status: "left_review" } | { status: "handed_over" };
   // Server mode: build the merge commit, queue a merge job for its tree, wait on the job's row (and GitHub CI beside it when
@@ -493,6 +507,11 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       // BOS-1289: the first landing after a server start seeds the old order from the merge jobs still live, ordered the way
       // admit orders (tier, then place: BOS-1504), so a background-lane ticket isn't seated right behind the head.
       train.seedOrder(await queue.liveMergeOrder(t.projectId));
+      // BOS-3192: and its stall clocks from the database, so a stall that spans a server update (a takeover rebuilds the train)
+      // is still told at 45 minutes instead of starting its clock again. Any trouble: unseeded, as before.
+      const busy = await queue.liveMergeSince(t.projectId).catch(() => null);
+      const landed = await lastLandingAt(db, t.companyId, t.projectId).catch(() => null);
+      train.seedClocks({ busySince: busy?.getTime() ?? null, lastLandingAt: landed?.getTime() ?? null });
     }
     const pl = await queue.place(ticketId);
     // BOS-1403 tiers: urgent/fix 0, ordinary 1, background lane 2; a ticket at the front of the line counts as 0.
@@ -511,9 +530,42 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       return ok;
     };
     // A copy that is no longer in charge (blue/green hand-over, BOS-1289) stops: the server in charge rebuilds its own train.
-    const gone = async (): Promise<ServerMergeEnd | null> => {
+    const gone = async (): Promise<{ status: "left_review" } | { status: "handed_over" } | null> => {
       if (deps.isLeader && !deps.isLeader()) return { status: "handed_over" };
       return (await leftReview()) ? { status: "left_review" } : null;
+    };
+    type Gone = { status: "left_review" } | { status: "handed_over" };
+    const isGone = (r: unknown): r is Gone => !!r && typeof r === "object" && "status" in r && (r.status === "left_review" || r.status === "handed_over");
+    /**
+     * BOS-3192: a call to the git host (prepare, finish, the GitHub CI publish) that fails on the network is tried once more
+     * here, after BOS-1860's 30 s wait, keeping the seat. Before, the throw left the train (`finally`): the commit this member
+     * had prepared went to `lost`, every seat behind it restacked and lost its GitHub run, and land()'s retry seated it again
+     * behind them. Retrying the same call keeps the same commit, so nothing behind changes. The retry is the landing's one
+     * (ctx.gitRetried, shared with land()): a second fault is thrown, and land() raises BOS-1860's card for it. A lost runner,
+     * a copy no longer in charge, or a retry already used: thrown as before. `cancelled` (the CI side halted meanwhile) and a
+     * ticket gone from review during the wait end it with no second call.
+     */
+    const gitOnce = async <R>(call: () => Promise<R>, cancelled?: () => boolean): Promise<R | Gone | "cancelled"> => {
+      try {
+        return await call();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (err instanceof RunnerGone || !isGitTransportFault(message) || gitRetried.has(ticketId) || (deps.isLeader && !deps.isLeader())) throw err;
+        gitRetried.add(ticketId);
+        const phase = phases.get(ticketId);
+        await gitRetryWait(ctx, t, message);
+        if (cancelled?.()) return "cancelled";
+        const stop = await gone();
+        if (stop) return stop;
+        if (phase) phases.set(ticketId, phase);
+        await setGitNote(ticketId, null, [GIT_RETRY_NOTE]).catch(() => undefined);
+        return call();
+      }
+    };
+    /** prepare() through gitOnce; a ticket gone during the wait comes back as its stop, which the caller returns. */
+    const prepareOnce = async (base?: string): Promise<MergeResult | Gone> => {
+      const r = await gitOnce(() => prepare(base));
+      return r === "cancelled" ? { status: "left_review" } : r;
     };
     /**
      * BOS-2360: GitHub CI for one prepared member, beside its own check (the train's alongsideCi). Each member publishes its
@@ -557,7 +609,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         train.ciState(ticketId, prep.commit, "pending");
         let o: CiOutcome;
         try {
-          o = await publishAndWait(prep, ciStop);
+          // BOS-3192: a network fault on the publish push is retried in place (same commit), so the seat and the seats behind keep theirs.
+          const r = await gitOnce(() => publishAndWait(prep, ciStop), () => ciStop.stopped);
+          o = r === "cancelled" || isGone(r) ? { kind: "stopped" } : r;
         } finally {
           finished = true;
         }
@@ -688,7 +742,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           }
             b = train.baseFor(ticketId);
           }
-          const prep = await prepare(b.base ?? undefined);
+          const prep = await prepareOnce(b.base ?? undefined);
+          if (isGone(prep)) return prep;
           if (prep.status === "main_moved" && b.base) {
             badBase = b.base;
             continue;
@@ -700,7 +755,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               // no check job, the same call the head makes). A clash with main itself is the real answer, so it goes back at
               // once instead of holding the line until the train drains; only a clash with the tickets ahead waits as head
               // only. main_moved isn't an answer, so that case waits too (fails safe).
-              const alone = await prepare();
+              const alone = await prepareOnce();
+              if (isGone(alone)) return alone;
               if (alone.status !== "prepared" && alone.status !== "main_moved") return alone;
               // That was a try on main just now: the waiting trial starts from here.
               if (alone.status === "prepared") {
@@ -827,9 +883,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             if (!(await restack(why))) return { status: "main_moved" };
             continue;
           }
-          await touch();
           haltWhy = "the merge attempt ended";
-          const fin = await finish(ref.prep, ref.prep.targetSha);
+          await heldBeforePush();
+          await touch();
+          // BOS-3192: a network fault on the push is retried in place: same commit, same expectBase. A push that reached main
+          // while its answer was lost then reads main_moved below (BOS-1604's path, as land()'s retry did).
+          const fin0 = await gitOnce(() => finish(ref.prep, ref.prep.targetSha));
+          if (fin0 === "cancelled" || isGone(fin0)) return settle(fin0 === "cancelled" ? { status: "left_review" as const } : fin0);
+          const fin = fin0;
           if (fin.status === "merged") {
             train.landed(ticketId);
             return fin;

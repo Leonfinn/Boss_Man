@@ -41,12 +41,14 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   runner_need_unknown: "an alert marker",
   "spend-rate": "this server's daily spend figures",
   spend_rate_alerted: "an alert marker",
+  spend_reconcile_raised: "an alert marker",
   "unblocked-catchup": "a card marker",
   // Not settings rows: rate counters and card keys that happen to be shaped like one.
   act: "a portal rate counter, not a setting",
   idea: "a portal rate counter, not a setting",
   mail: "a portal rate counter, not a setting",
   portal: "a portal rate counter, not a setting",
+  "spend-reconcile": "a card dedupe key, not a setting",
 };
 
 /**

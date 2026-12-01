@@ -1,7 +1,7 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, PortalShowVerdict } from "@boss-man/shared";
+import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport };
 
@@ -330,6 +330,10 @@ export type Ticket = {
   urgent?: boolean;
   /** BOS-2485: a standing, repeated job; shown with a "Recurring" label. */
   recurring?: boolean;
+  /** BOS-3263: a regular job's schedule, its next time (ISO) and whether it is paused; sent only for a ticket that has a schedule. */
+  recurSchedule?: RecurSchedule | null;
+  recurNextAt?: string | null;
+  recurPaused?: boolean;
   /** BOS-1516: the urgent mark is the owner's "Priority 1" switch. */
   urgentByOwner?: boolean;
   /** A held wake's reset time and why, when routine work is paused by the quota hold. */

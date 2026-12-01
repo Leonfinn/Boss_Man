@@ -106,9 +106,10 @@ describe("ask the CEO for advice", () => {
     expect(screen.queryByRole("button", { name: "Ask the CEO for advice" })).toBeNull();
   });
 
-  it("shows 'CEO is looking at this' greyed but still answerable", () => {
+  it("says it was sent to the CEO for advice (never a fixed 'CEO is looking at this', BOS-3243), still answerable", () => {
     render(<Decisions decisions={[decision({ context: { advice: { state: "asking", note: "What is A?" } } })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    expect(screen.getByRole("status").textContent).toMatch(/CEO is looking at this/);
+    expect(screen.getByRole("status").textContent).toMatch(/^Sent to the CEO for advice · you asked: What is A\?\. You can still answer it yourself\.$/);
+    expect(screen.getByRole("status").textContent).not.toMatch(/looking at/);
     expect(screen.getByRole("button", { name: /^A\b/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Ask the CEO for advice" })).toBeNull();
   });

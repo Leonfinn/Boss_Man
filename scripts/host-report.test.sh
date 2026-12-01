@@ -95,34 +95,55 @@ fake_timeout="$(env PATH="$K/bin:$PATH" bash -c 'command -v timeout' 2>/dev/null
 sed "s#^export PATH=.*#export PATH=$K/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-keys.sh"
 : >"$K/reporter.log"
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/reporter.log" BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/by-hand.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed against the fake docker"; }
-# One parity pass: run root's own function against the fake into a fresh folder and return the keys the reporter asked
-# for that root never recorded. A real gap (a read the reporter makes but root's code never makes) is deterministic, so
-# it shows on every pass; a single rare miss (a read that did not finish on a heavily loaded machine) does not. The
-# comparison is run three times and only fails when a key is missing every time, so a one-off miss cannot fail the build
-# while a real one still does. (Three, not two: a full check has been seen to lose this same two-read pair of the second
-# container twice under load, so two passes were not enough.)
-root_parity() { # dir out-file -> prints the missing keys
-  local dir=$1 log=$2
+asked="$(sort -u "$K/reporter.log")"
+[[ $(wc -l <<<"$asked") -ge 12 ]] || fail "the reporter made too few docker reads to compare ($(wc -l <<<"$asked")); the fake docker no longer takes every branch"
+# One folder per awk this machine has, each holding that awk as `awk` (Debian and Ubuntu ship mawk, others gawk or
+# busybox). BOS-3230: root's read list once used an awk regex with {6,64}, which mawk 1.3.4 cannot read, so on a
+# machine whose awk is mawk root recorded no per-container read and this comparison failed there only.
+awk_dirs=()
+for a in mawk gawk original-awk busybox awk; do
+  p="$(command -v "$a" || true)"; [[ -n $p ]] || continue
+  mkdir -p "$T/awk-$a"
+  if [[ $a == busybox ]]; then
+    busybox awk 'BEGIN { exit 0 }' </dev/null || continue
+    printf '#!/bin/sh\nexec %q awk "$@"\n' "$p" >"$T/awk-$a/awk"; chmod +x "$T/awk-$a/awk"
+  else
+    ln -s "$p" "$T/awk-$a/awk"
+  fi
+  awk_dirs+=("$T/awk-$a")
+done
+((${#awk_dirs[@]} > 0)) || fail "no awk found to test with"
+# One parity pass: run root's own function against the fake into a fresh folder, under the given awk folder, and return
+# the keys the reporter asked for that root never recorded. A real gap (a read the reporter makes but root's code never
+# makes) is deterministic, so it shows on every pass; a single rare miss (a read that did not finish on a heavily loaded
+# machine) does not. So each awk's comparison is run three times and only fails when a key is missing every time, so a
+# one-off miss cannot fail the build while a real one still does. (Three, not two: a full check has been seen to lose
+# this same two-read pair of the second container twice under load, so two passes were not enough.)
+root_parity() { # awkdir dir out-file -> prints the missing keys
+  local awkdir=$1 dir=$2 log=$3
   mkdir -p "$dir"
   (
     eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
     declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
-    PATH="$K/bin:$PATH" FAKE_DOCKER_LOG="$log" report_docker_facts "$dir"
+    PATH="$awkdir:$K/bin:$PATH" FAKE_DOCKER_LOG="$log" report_docker_facts "$dir"
   )
-  local asked recorded
-  asked="$(sort -u "$K/reporter.log")"
+  local recorded
   recorded="$(cd "$dir" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
-  [[ $(wc -l <<<"$asked") -ge 12 ]] || fail "the reporter made too few docker reads to compare ($(wc -l <<<"$asked")); the fake docker no longer takes every branch"
   comm -23 <(printf '%s\n' "$asked") <(printf '%s\n' "$recorded")
 }
-: >"$K/root.log"
-missing="$(root_parity "$K/root" "$K/root.log")"
-for pass in 2 3; do
-  [[ -z $missing ]] && break
-  : >"$K/root$pass.log"
-  missing="$(root_parity "$K/root$pass" "$K/root$pass.log")"
+# Root's own function, taken from the deployer as it is (with the add-on list and the two helpers it uses), run once
+# under each awk. The last run (the machine's own `awk`) leaves the reads in $K/root that the steps below hand over.
+for d in "${awk_dirs[@]}"; do
+  a="${d##*/awk-}"
+  rm -rf "$K/root"; mkdir -p "$K/root"; : >"$K/root.log"
+  missing="$(root_parity "$d" "$K/root" "$K/root.log")"
+  for pass in 2 3; do
+    [[ -z $missing ]] && break
+    rm -rf "$K/root"; : >"$K/root$pass.log"
+    missing="$(root_parity "$d" "$K/root" "$K/root$pass.log")"
+  done
+  [[ -z $missing ]] || fail "with $a as awk, the reporter asks for docker reads root never records (add them to report_docker_facts in host-deployer.sh, and keep its awk portable): $missing"
 done
-[[ -z $missing ]] || fail "the reporter asks for docker reads root never records (add them to report_docker_facts in host-deployer.sh): $missing"
 # And handed root's reads, the reporter says the same about the containers as when it read docker itself.
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/handed.log" BOSSMAN_REPORT_DOCKER_DIR="$K/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/handed.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed on root's recorded reads"; }
 [[ ! -s $K/handed.log ]] || fail "handed root's reads, the reporter still ran docker itself"
@@ -263,24 +284,14 @@ J="$T/json"; mkdir -p "$J/cases"
   node -e 'const fs=require("fs");for(const f of process.argv.slice(1)){let ok=false;try{const t=fs.readFileSync(f,"utf8");const h=JSON.parse(t);ok=h!==null&&typeof h==="object"&&!Array.isArray(h)&&h.version===1&&!t.includes("\u0000")}catch{}console.log((ok?"ok ":"bad ")+f)}' "$J/cases"/*.json >"$J/oracle"
   grep -qx "ok $J/cases/real-by-hand.json" "$J/oracle" || fail "the reporter's own report is not JSON the server reads: $(cat "$K/by-hand.json")"
   [[ $(grep -c '^ok ' "$J/oracle") -eq 8 ]] || fail "the oracle should accept exactly the 8 good reports: $(grep '^ok ' "$J/oracle")"
-  # Each awk this machine has, as `awk` on the PATH report_check sees.
-  awks=0
-  for a in mawk gawk original-awk busybox awk; do
-    p="$(command -v "$a" || true)"; [[ -n $p ]] || continue
-    mkdir -p "$J/awk-$a"
-    if [[ $a == busybox ]]; then
-      busybox awk 'BEGIN { exit 0 }' </dev/null || continue
-      printf '#!/bin/sh\nexec %q awk "$@"\n' "$p" >"$J/awk-$a/awk"; chmod +x "$J/awk-$a/awk"
-    else
-      ln -s "$p" "$J/awk-$a/awk"
-    fi
+  # Each awk this machine has (the folders made in 2a), as `awk` on the PATH report_check sees.
+  for d in "${awk_dirs[@]}"; do
+    a="${d##*/awk-}"
     while read -r want f; do
-      got=bad; PATH="$J/awk-$a:$PATH" report_check "$f" && got=ok
+      got=bad; PATH="$d:$PATH" report_check "$f" && got=ok
       [[ $got == "$want" ]] || fail "with $a, report_check says $got where the server's reader says $want for $(basename "$f"): $(head -c 300 "$f")"
     done <"$J/oracle"
-    awks=$((awks + 1))
   done
-  ((awks > 0)) || fail "no awk found to test report_check with"
 )
 
 # 3. Run by hand, with nothing set: it writes the report, says nothing, and leaves a file Boss Man can read.

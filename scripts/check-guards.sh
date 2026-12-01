@@ -5,11 +5,12 @@
 # BOS-3095 adds the three cheap repo-wide guards that bounced five tickets in one week at the quick check or the merge, after
 # their authors had run the typecheck and their own test files: the test-lines ratchet, the owner-figures wording list (R43)
 # and the "someone is on it" wording lint (R60). `all` runs every guard (under a minute), so an author runs it before review.
-# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|test-lines|owner-figures|claim-wording>
+# BOS-3243 adds settled-facts: one guard per owner ruling on wording in packages/shared/src/settled-facts.ts.
+# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|test-lines|owner-figures|claim-wording|settled-facts>
 # On failure it prints the file to edit and what to add, after the test's own output (whose "add to ..." lines are the exact edits).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
-guards="wake-classes owner-controls screen-inventory update-waits test-lines owner-figures claim-wording"
+guards="wake-classes owner-controls screen-inventory update-waits test-lines owner-figures claim-wording settled-facts"
 guard="${1:-}"
 if [ "$guard" = all ]; then
   # Every guard runs even after one fails, so one pass shows every list to fix; the exit is 1 if any failed.
@@ -32,6 +33,7 @@ case "$guard" in
   test-lines) pkg="" file="" ;;
   owner-figures) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R43, BOS-2583)" ;;
   claim-wording) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R60, BOS-2737)" ;;
+  settled-facts) pkg=@boss-man/shared file=test/settled-facts.test.ts ;;
   *) echo "usage: scripts/check-guards.sh all|${guards// /|}" >&2; exit 2 ;;
 esac
 rc=0
@@ -83,5 +85,9 @@ case "$guard" in
     echo "guard: a fixed \"someone is on it\" claim (\"looked into\", \"has been told\", \"is handling\", \"on it\") is at the file and line above (R60)." >&2
     echo "       Word it with actionClaim (packages/shared/src/action-claim.ts), or add it to CLAIM_ALLOWED in" >&2
     echo "       packages/shared/test/owner-figures-wording.test.ts with why. The lint reads line by line: the second line of a /* */ comment is read as code." >&2 ;;
+  settled-facts)
+    echo "guard: a screen, card text or guide uses wording the owner has ruled out (the failing block names the settled fact and quotes the ruling)." >&2
+    echo "       Word the line with the function the failure names; if the line does not carry the banned meaning, add it to that fact's" >&2
+    echo "       allowed list in packages/shared/src/settled-facts.ts with why. A stale allowed entry above: remove it." >&2 ;;
 esac
 exit "$rc"
