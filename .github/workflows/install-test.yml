@@ -194,6 +194,18 @@ jobs:
             echo "::error::Install test failed for v$version; the release is marked."
             exit 1
           fi
+      - name: Say in the release notes that Boss Man publishes the website (BOS-3288)
+        # Only when the GitHub `site` job is not opted in (it adds its own line then). One plain line, replacing an earlier
+        # "Website ..." line so a re-run does not stack them. It never fails the run: the notes are a courtesy.
+        if: ${{ always() && vars.SITE_PUBLISH_IN_GITHUB != 'true' && (steps.join.outputs.result == 'pass' || steps.join.outputs.result == 'fail') }}
+        continue-on-error: true
+        env:
+          VERSION_FROM_JOIN: ${{ steps.join.outputs.version }} # checked against the version pattern by the join step
+        run: |
+          set -euo pipefail
+          version="$VERSION_FROM_JOIN"
+          body="$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json body --jq .body | grep -v '^Website ' || true)"
+          gh release edit "v$version" --repo "$GITHUB_REPOSITORY" --notes "$body"$'\n\n'"Website: publishes from this release's commit once its install test finishes (Boss Man), not from GitHub."
       - name: Keep the joined result for the site job
         if: ${{ always() && steps.join.outputs.result != '' }}
         uses: actions/upload-artifact@v4
@@ -203,15 +215,20 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # BOS-2787: republishes the website from the release's own commit with that release's result, pass or fail, so the install
-  # guide's "Last tested" line is never stale and nobody has to run scripts/publish-site.sh by hand. It runs after a failed
-  # result too (the guide then says the test failed). The publish settings are in the "site" environment (Settings >
-  # Environments > site): variables SITE_URL and CF_PAGES_PROJECT, secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID
-  # (docs/18-website.md). Only main may use the environment (Deployment branches and tags: main only), and the secrets are
-  # environment secrets, not repository ones, so no other branch's workflow can read the token. Not set up (a fork with no
-  # website): a warning and a "Website NOT republished" line in the release notes, nothing published. A failed publish fails
-  # this job and adds "Website republish FAILED" to the release notes; the old page stays live. The Release Manager reads
-  # those lines on its "Release log: record" wake (CHANGELOG.md step 6); a workflow cannot message Boss Man itself.
+  # BOS-3288: this job is OPT-IN, and off by default. Boss Man's own publish is the normal path: the Release Manager runs
+  # scripts/publish-site.sh from the release's commit once the install test has finished, with the Cloudflare settings it
+  # already holds in Settings > Secrets (docs/18-website.md), so GitHub never needs a copy of them. Without the repository
+  # variable SITE_PUBLISH_IN_GITHUB set to "true" (Settings > Secrets and variables > Actions > Variables) this job does not
+  # run, and the `record` job above says in one line in the release notes that Boss Man publishes the site.
+  # BOS-2787: with the opt-in on, it republishes the website from the release's own commit with that release's result, pass or
+  # fail, so the install guide's "Last tested" line is never stale without anyone running scripts/publish-site.sh. It runs
+  # after a failed result too (the guide then says the test failed). The publish settings are in the "site" environment
+  # (Settings > Environments > site): variables SITE_URL and CF_PAGES_PROJECT, secrets CLOUDFLARE_API_TOKEN and
+  # CLOUDFLARE_ACCOUNT_ID (docs/18-website.md). Only main may use the environment (Deployment branches and tags: main only),
+  # and the secrets are environment secrets, not repository ones, so no other branch's workflow can read the token. Opted in
+  # but not set up: a warning and a "Website NOT republished" line in the release notes, nothing published. A failed publish
+  # fails this job and adds "Website republish FAILED" to the release notes; the old page stays live. The Release Manager
+  # reads those lines on its "Release log: record" wake (CHANGELOG.md step 6); a workflow cannot message Boss Man itself.
   # BOS-2801: the main-only environment is not enough on its own. A workflow_dispatch started on main can name any version,
   # and `record` still reports that version (result "fail") when no release exists, after which this job would check out
   # `v<version>`. If that tag pointed at an unreviewed commit, its pnpm install and publish script would run with the
@@ -226,7 +243,7 @@ jobs:
     # of main (Deployment branches and tags), so GitHub hands out the secrets only when this outermost workflow is a main
     # run: never when another workflow (say, one started from a branch) reactivates this run with its token.
     needs: record
-    if: ${{ always() && github.ref == 'refs/heads/main' && !contains(fromJSON('["pull_request","pull_request_target","release","issue_comment","workflow_call","repository_dispatch"]'), github.event_name) && (needs.record.result == 'success' || needs.record.result == 'failure') && (needs.record.outputs.result == 'pass' || needs.record.outputs.result == 'fail') }}
+    if: ${{ always() && vars.SITE_PUBLISH_IN_GITHUB == 'true' && github.ref == 'refs/heads/main' && !contains(fromJSON('["pull_request","pull_request_target","release","issue_comment","workflow_call","repository_dispatch"]'), github.event_name) && (needs.record.result == 'success' || needs.record.result == 'failure') && (needs.record.outputs.result == 'pass' || needs.record.outputs.result == 'fail') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: site
