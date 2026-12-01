@@ -56,7 +56,7 @@ const tickets = [
   t("a", "Wait on the gate fix", { blockedBy: [on(2890, "review")] }),
   t("b", "A second task waiting on the same fix, with a long title that has to wrap inside a narrow phone lane", { blockedBy: [on(2890, "review")] }),
   t("c", "Needs the 1 Dec release", { blockedUntil: "2026-12-01T00:00:00Z" }),
-  t("d", "Waits on nothing named"),
+  t("d", "Waits with no blocker recorded"),
 ];
 const groups = groupBlocked(tickets, NOW, ref);
 
@@ -70,7 +70,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</st
             <h2>Blocked</h2>
             <span className="mono">{tickets.length}</span>
           </div>
-          <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(tickets.length, groups)}</span>
+          <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(groups)}</span>
         </header>
         <BlockGroups groups={groups} card={(x) => <article className="ticket" key={x.id}><a href="#/t">{x.title}</a></article>} />
       </section>
@@ -107,7 +107,7 @@ describe.skipIf(!browser)("Blocked lane groups in a real browser (BOS-3106)", ()
       try {
         await page.setContent(html, { waitUntil: "load" });
         const g = await page.evaluate(read);
-        expect(g.heading).toBe("Blocked: 4, waiting on 2 things");
+        expect(g.heading).toBe("waiting on 2 things");
         expect(g.strip).toContain("4 blocked");
         expect(g.strip).toContain("2 parked until a date");
         expect(g.groups).toHaveLength(3);

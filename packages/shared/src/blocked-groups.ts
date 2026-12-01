@@ -35,6 +35,7 @@ const EVENT_WORDS: Record<string, string> = {
 };
 export type BlockGroupKey = { kind: BlockGroupKind; key: string; /** What the group's tickets wait on: "BOS-2890 (in review)", "1 Dec", "nothing named". */ what: string };
 
+// BOS-3161: a Watching blocker is merged (live, check running), so say so instead of leaving the state out.
 const STATE_WORDS: Record<string, string> = { backlog: "not started", ready: "ready", in_progress: "in progress", review: "in review", blocked: "blocked", watching: "merged, watching", done: "done" };
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -60,12 +61,15 @@ export function blockGroupKey(t: BlockWaitInput, now: number, ref: (n: number | 
     const day = dayWords(t.blockedUntil);
     return { kind: "date", key: `date:${day}`, what: day };
   }
-  return { kind: "nothing", key: "nothing", what: "nothing named" };
+  return { kind: "nothing", key: "nothing", what: "" };
 }
 
-export type BlockGroup<T> = BlockGroupKey & { tickets: T[]; /** "7 wait on BOS-2890 (in review)", "4 until 1 Dec", "2 wait on nothing named". */ line: string };
+export type BlockGroup<T> = BlockGroupKey & { tickets: T[]; /** "7 wait on BOS-2890 (in review)", "4 until 1 Dec", "2 have no blocker recorded". */ line: string };
 
-/** Groups the really-blocked tickets: "waits on nothing named" first (a fault), then the biggest group first. */
+/** BOS-3161: the fault group is not "nothing named"; it says what it is and the owner's next step. */
+export const NOTHING_LINE = (n: number) => `${n} ${n === 1 ? "has" : "have"} no blocker recorded. Boss Man frees these by itself within a few minutes; if they stay, tell the CEO.`;
+
+/** Groups the really-blocked tickets: the "no blocker recorded" group first (a fault), then the biggest group first. */
 export function groupBlocked<T extends BlockWaitInput>(tickets: T[], now: number, ref: (n: number | null | undefined) => string | null): Array<BlockGroup<T>> {
   const by = new Map<string, BlockGroup<T>>();
   for (const t of tickets) {
@@ -76,12 +80,12 @@ export function groupBlocked<T extends BlockWaitInput>(tickets: T[], now: number
   }
   const rank = (g: BlockGroup<T>) => (g.kind === "nothing" ? 0 : 1);
   return [...by.values()]
-    .map((g) => ({ ...g, line: g.kind === "date" ? `${g.tickets.length} until ${g.what}` : `${g.tickets.length} wait${g.tickets.length === 1 ? "s" : ""} ${g.kind === "event" ? "for" : "on"} ${g.what}` }))
+    .map((g) => ({ ...g, line: g.kind === "nothing" ? NOTHING_LINE(g.tickets.length) : g.kind === "date" ? `${g.tickets.length} until ${g.what}` : `${g.tickets.length} wait${g.tickets.length === 1 ? "s" : ""} ${g.kind === "event" ? "for" : "on"} ${g.what}` }))
     .sort((a, b) => rank(a) - rank(b) || b.tickets.length - a.tickets.length || a.what.localeCompare(b.what));
 }
 
-/** The lane heading's sentence: "Blocked: 12, waiting on 3 things". Groups that are the fault ("nothing named") are not things. */
-export function blockedHeading(total: number, groups: Array<{ kind: BlockGroupKind }>): string {
+/** The lane heading's sentence, with the count said once (the lane badge already shows it): "waiting on 3 things". The "no blocker recorded" group is not a thing waited on. */
+export function blockedHeading(groups: Array<{ kind: BlockGroupKind }>): string {
   const things = groups.filter((g) => g.kind !== "nothing").length;
-  return things > 0 ? `Blocked: ${total}, waiting on ${things} ${things === 1 ? "thing" : "things"}` : `Blocked: ${total}`;
+  return things > 0 ? `waiting on ${things} ${things === 1 ? "thing" : "things"}` : "";
 }
