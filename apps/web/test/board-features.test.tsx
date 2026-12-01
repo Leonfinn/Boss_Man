@@ -220,11 +220,11 @@ describe("board lanes", () => {
     withColumns([]);
     render(<Board companies={[{ ...company, agents: [dev] } as unknown as Company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
     // BOS-2965: the lane is "Merged", its number the two counts under it added up.
-    const lane = await screen.findByRole("region", { name: "Merged" });
+    const lane = await screen.findByRole("region", { name: "Watching" });
     expect(within(lane).getByTestId("lane-merged-total").textContent).toBe("5");
-    expect(within(lane).getByTestId("lane-watch-counts").textContent).toBe("0 waiting for go-live · 5 watching");
+    expect(within(lane).getByTestId("lane-watch-counts").textContent).toBe("0 waiting for go-live · 5 checking live");
     // The strip at the top counts the same lane: one phrase, one number on the page.
-    expect(screen.getByTestId("standing-watching").textContent).toBe("👁5 watching");
+    expect(screen.getByTestId("standing-watching").textContent).toBe("👁5 checking live");
     expect(phrasesWithTwoNumbers(document.body.textContent ?? "", [{ phrase: within(lane).getByRole("heading", { level: 2 }).textContent ?? "", n: 5 }])).toEqual([]);
     // BOS-1909: a parked lane shows 4 cards, then "Show N more" (5 cards here).
     fireEvent.click(within(lane).getByRole("button", { name: "Show 1 more" }));

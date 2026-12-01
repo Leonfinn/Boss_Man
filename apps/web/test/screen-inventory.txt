@@ -39,7 +39,6 @@ sections:
   - Being checked
   - Costliest tasks
   - Filter tasks
-  - Merged
   - Month by month
   - On your subscriptions
   - Parked until
@@ -48,6 +47,7 @@ sections:
   - Project brief
   - Spending limit
   - Tokens
+  - Watching
   - Your review
 reads: 
   - /api/companies/:id/features

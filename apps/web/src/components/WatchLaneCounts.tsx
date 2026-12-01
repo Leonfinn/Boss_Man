@@ -17,7 +17,7 @@ const counts = (tickets: ReadonlyArray<LaneTicket>) => ({
 export function WatchLaneHint() {
   return (
     <span className="lane-hint" data-testid="lane-watch-hint">
-      Already merged. Waiting for go-live: {GO_LIVE_EXPLAINED} Watching: {WATCHING_EXPLAINED} Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.
+      Already merged. Waiting for go-live: {GO_LIVE_EXPLAINED} Checking live: {WATCHING_EXPLAINED} Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.
     </span>
   );
 }
@@ -44,7 +44,7 @@ export function WatchLaneHead({ tickets }: { tickets: ReadonlyArray<LaneTicket> 
   return (
     <header className="lane-head">
       <div className="lane-title">
-        <h2 id="lane-live-check" tabIndex={-1}>Merged</h2>
+        <h2 id="lane-live-check" tabIndex={-1}>Watching</h2>
         <span className="mono" data-testid="lane-merged-total">{c.goLive + c.watching}</span>
       </div>
       <WatchLaneCounts tickets={tickets} />

@@ -85,7 +85,7 @@ describe.skipIf(!browser)("Watching column in a real browser (BOS-3110)", () => 
         const g = await page.evaluate(read);
         // After Blocked, in the lane row (the board scrolls sideways on a phone, so right of it, or below on a stacked layout).
         expect(g.watching!.left > g.blocked!.left || g.watching!.top >= g.blocked!.bottom - 1).toBe(true);
-        expect(g.countsText).toBe("1 waiting for go-live · 1 watching");
+        expect(g.countsText).toBe("1 waiting for go-live · 1 checking live");
         expect(g.counts!.left).toBeGreaterThanOrEqual(g.watching!.left);
         expect(g.counts!.right).toBeLessThanOrEqual(g.watching!.right + 1);
         expect(g.blockedText).not.toMatch(/Merged/);

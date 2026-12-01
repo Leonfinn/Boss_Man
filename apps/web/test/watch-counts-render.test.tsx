@@ -86,16 +86,16 @@ describe("watch counts (BOS-2934)", () => {
   it("counts each watch once, go-live apart from watching", () => {
     const text = renderToStaticMarkup(<WatchLaneCounts tickets={lane} />);
     expect(text).toContain("2 waiting for go-live");
-    expect(text).toContain("3 watching");
+    expect(text).toContain("3 checking live");
     // An older server sends no go-live flags: everything in the lane reads as watching, as before.
     expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "watching" }]} />)).toContain("0 waiting for go-live");
     // DR-080 step B: only the stored state puts a ticket in the lane; a merged ticket left in Blocked counts for nothing.
-    expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "blocked" }]} />)).toContain("0 watching");
+    expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "blocked" }]} />)).toContain("0 checking live");
   });
   it("the strip hides waiting for go-live at 0 and shows it apart when there is one", () => {
     const none = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 0, watching: 4 }} />);
     expect(none).not.toContain("waiting for go-live");
-    expect(none).toContain("watching");
+    expect(none).toContain("checking live");
     expect(none).not.toContain("merged");
     expect(none).toContain(`title="${WATCHING_EXPLAINED}"`);
     const some = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 3, watching: 4 }} />);
@@ -105,13 +105,13 @@ describe("watch counts (BOS-2934)", () => {
 
   it("says what waiting for go-live means in the lane hint, from the owner terms list (BOS-2709)", () => {
     expect(renderToStaticMarkup(<WatchLaneHint />)).toContain(`Waiting for go-live: ${GO_LIVE_EXPLAINED}`);
-    expect(renderToStaticMarkup(<WatchLaneHint />)).toContain(`Watching: ${WATCHING_EXPLAINED}`);
+    expect(renderToStaticMarkup(<WatchLaneHint />)).toContain(`Checking live: ${WATCHING_EXPLAINED}`);
   });
 
   // BOS-2965: the heading said "Merged, watching" with the total (60) while the strip said "58 merged, watching".
   it("heads the lane \"Merged\" with the two counts added up, so no phrase names two numbers", () => {
     const head = renderToStaticMarkup(<WatchLaneHead tickets={lane} />).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
-    expect(head).toContain("Merged 5 ");
+    expect(head).toContain("Watching 5 ");
     // The heading is literal text (so the screen inventory lists it); it must stay the table's word.
     expect(head).toContain(`${WATCH_WORDS.lane} 5 `);
     expect(head).not.toMatch(/merged, watching/i);
@@ -119,14 +119,14 @@ describe("watch counts (BOS-2934)", () => {
     const old = "2 waiting for go-live · 58 merged, watching … 2 waiting for go-live · 58 watching";
     expect(phrasesWithTwoNumbers(old, [{ phrase: "Merged, watching", n: 60 }], ["merged, watching", "waiting for go-live"])).toEqual(['"merged, watching" shows 58 and 60']);
     const strip = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 2, watching: 3 }} />).replace(/<[^>]+>/g, " ");
-    expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "Merged", n: 5 }])).toEqual([]);
+    expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "Watching", n: 5 }])).toEqual([]);
     // A heading that reused a strip phrase for its total would be named.
-    expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "watching", n: 5 }])).toEqual(['"watching" shows 3 and 5']);
+    expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "checking live", n: 5 }])).toEqual(['"checking live" shows 3 and 5']);
   });
 
   // BOS-3168: the Dashboard's small line said "· none counted"; it now says what those tasks are not counted as.
   it("says what the extra tasks are not counted as, and drops it when there are none (BOS-3168)", () => {
-    expect(uncountedLine(ownerCounts)).toBe("5 next up · 1 being checked · 2 waiting for go-live · 58 watching (not counted as in progress)");
+    expect(uncountedLine(ownerCounts)).toBe("5 next up · 1 being checked · 2 waiting for go-live · 58 checking live (not counted as in progress)");
     expect(uncountedLine({})).toBe("Nothing else is waiting");
   });
 });
@@ -175,16 +175,16 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
         const g = await page.evaluate(read);
         // Dashboard strip: two items, each inside the dashed box, go-live first.
         expect(g.stripText).toContain("21 waiting for go-live");
-        expect(g.stripText).toContain("29 watching");
+        expect(g.stripText).toContain("29 checking live");
         expect(g.stripText).not.toMatch(/merged/i);
-        expect(g.titleText).toBe("Merged 5");
+        expect(g.titleText).toBe("Watching 5");
         for (const it of [g.goLiveItem!, g.watchingItem!]) {
           expect(it.left).toBeGreaterThanOrEqual(g.quiet!.left);
           expect(it.right).toBeLessThanOrEqual(g.quiet!.right + 1);
         }
         expect(g.goLiveItem!.left < g.watchingItem!.left || g.goLiveItem!.top < g.watchingItem!.top).toBe(true);
         // Board lane: the two counts under the heading, inside the lane, each on one line (never broken mid-count).
-        expect(g.countsText).toBe("2 waiting for go-live · 3 watching");
+        expect(g.countsText).toBe("2 waiting for go-live · 3 checking live");
         expect(g.counts!.top).toBeGreaterThanOrEqual(g.title!.bottom - 1);
         for (const part of [g.goLive!, g.watching!]) {
           expect(part.left).toBeGreaterThanOrEqual(g.lane!.left);
@@ -215,10 +215,10 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
             headingW: el('[data-testid="watch-lane"] h2')?.getBoundingClientRect().width ?? 0,
           };
         });
-        expect(`${t.heading} ${t.headingN}`).toBe("Merged 60");
+        expect(`${t.heading} ${t.headingN}`).toBe("Watching 60");
         expect(t.headingW).toBeGreaterThan(0);
-        expect(t.board.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 watching");
-        expect(t.dash.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 watching (not counted as in progress)");
+        expect(t.board.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 checking live");
+        expect(t.dash.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 checking live (not counted as in progress)");
         expect(t.body).not.toMatch(/merged, watching/i);
         // Board and Dashboard text, built from the same counts here: each phrase has one number.
         const heads = [{ phrase: t.heading, n: t.headingN }];

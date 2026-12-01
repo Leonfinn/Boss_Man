@@ -723,7 +723,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
             {buildWords(t.build)}
           </span>
         )}
-        {t.systemState === "watching" && <span className="tag green">Merged</span>}
+        {t.systemState === "watching" && <span className="tag green">Watching</span>}
         {t.systemState === "watching" && t.goLiveWaiting && <span className="tag" title={GO_LIVE_EXPLAINED}>Waiting for go-live</span>}
         {t.systemState === "watching" && watchNoDateDays(t) !== null && <span className="tag amber">No date · {watchNoDateDays(t)} days</span>}
         {t.wipExempt === "busy" && t.systemState !== "watching" && <span className="tag">Agent busy</span>}
