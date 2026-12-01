@@ -9,6 +9,7 @@ import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthro
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, decisions, reviewRequests, runners, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
+import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
@@ -191,12 +192,14 @@ export async function submit(
     if (carries && (usabilityGated(t) || touchesInstallSurface(await this.diff(ticketId).then((d) => d.files.map((f) => f.path), () => [] as string[])))) throw new ReviewError(422, REAL_USE_REFUSAL);
   }
   // BOS-2709: a code approval of a change to an owner screen (web pages and components) carries a "New words:" line,
-  // "none" or the words, each of which is in the owner terms list.
-  if (input.verdict === "approved" && input.reviewerAgentId && newWordsLine(input.summary) === null) {
+  // "none" or the words, each of which is in the owner terms list. BOS-3262: Boss Man's own screens and terms list, so only
+  // for the company whose merges this server deploys; another company's apps/web/src is its own app.
+  const ownRepo = input.verdict === "approved" && !!input.reviewerAgentId && (await serverIsGoLive(db, t.companyId));
+  if (ownRepo && newWordsLine(input.summary) === null) {
     const openKinds = rows.filter((r) => r.reviewerAgentId === input.reviewerAgentId && r.status === "pending" && (!input.kind || r.kind === input.kind)).map((r) => r.kind);
     if ((!rows.length || openKinds.some((k) => k === "code")) && touchesOwnerScreen(await this.diff(ticketId).then((d) => d.files.map((f) => f.path), () => [] as string[]))) throw new ReviewError(422, NEW_WORDS_REFUSAL);
   }
-  if (input.verdict === "approved" && input.reviewerAgentId) {
+  if (ownRepo) {
     const problem = newWordsLine(input.summary) ? newWordsProblem(input.summary) : null;
     if (problem) throw new ReviewError(422, problem);
   }

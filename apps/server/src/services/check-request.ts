@@ -4,7 +4,7 @@
 import { and, desc, eq } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { checkJobs, runners, tickets } from "../db/schema.js";
+import { checkJobs, projects, runners, tickets } from "../db/schema.js";
 import { checkQueue, type CheckScope } from "./check-queue.js";
 import { checkPriority } from "./check-gate.js";
 import { checkPlace } from "./check-wording.js";
@@ -13,14 +13,39 @@ import type { CiPreflight } from "./ci-preflight.js";
 
 export class CheckRequestError extends Error {}
 
+/** The repo scripts a project with no check of its own falls back to, per scope (Boss Man's own repo has both). */
+export const REPO_CHECK_SCRIPT: Record<CheckScope, string> = { quick: "scripts/check-quick.sh", full: "scripts/check-all.sh" };
+
+/**
+ * BOS-3262: the command a pre-review check of this ticket runs, or null for none. The project's own check comes first
+ * ("Before merging, Boss Man will…", the one the merge gate runs for low and medium work). Without one, the repo's
+ * script for the scope when the ticket's branch has it; before this, that script was sent for every repo, and in a
+ * repo without it the check failed with 127 and no move to review could pass (apps/runner/test/check-job-no-script.test.ts).
+ * `hasFile` says whether the branch has a file: false only when it surely hasn't, so a runner that can't answer keeps
+ * the old default rather than skipping a check.
+ */
+export async function projectCheckCommand(db: Db, scope: CheckScope, projectId: string, hasFile: (path: string) => Promise<boolean>): Promise<string | null> {
+  const [p] = await db.select({ verify: projects.verifyCommand }).from(projects).where(eq(projects.id, projectId));
+  if (p?.verify?.trim()) return p.verify;
+  const script = REPO_CHECK_SCRIPT[scope];
+  return (await hasFile(script)) ? script : null;
+}
+
+/** BOS-3262: why no quick check ran, as the ticket's state note and the move's reply say it. */
+export const NO_CHECK_COMMAND = "No quick check is set for this project, so the move to review ran none. The owner can set one in Settings → Projects, under \"Before merging, Boss Man will\".";
+
 /** Activity kind of a request_check answered by an existing job (a pass on the same tree, or the ticket's live job). */
 export const CHECK_REUSED_KIND = "check_reused";
 
 export type CheckRequestDeps = {
   /** Ask the company's runner for the ticket's diff (workspace.diff). */
   diff: (runnerId: string, projectId: string, ticketId: string) => Promise<WorkspaceDiff>;
-  /** Commands per scope, from the project's settings; a missing one falls back to the runner's default. */
-  command?: (scope: CheckScope, projectId: string) => Promise<string | null>;
+  /**
+   * The command per scope (BOS-3262): the project's check ("Before merging, Boss Man will…"), else the repo's own
+   * scripts/check-quick.sh (check-all.sh for full) when the ticket's branch has it. null: the project has no check, so
+   * nothing is queued. Without this dep the job carries no command and the dispatcher's default runs (tests).
+   */
+  command?: (scope: CheckScope, t: { id: string; projectId: string }, runnerId: string) => Promise<string | null>;
   /** GitHub's CI jobs before review for a branch that changes CI or image files (BOS-1664). */
   preflight?: CiPreflight;
 };
@@ -85,6 +110,8 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
       // BOS-1664: a branch that changes CI or image files also gets GitHub's own jobs run on it, merged with main.
       const pre = await deps.preflight?.start(t, input.agentId, d, input.ciNotApplicable).catch((err: Error) => `GitHub's CI jobs could not be started (${err.message}); the move to review will say what is still needed.`);
       const extra = pre ? `\n\n${pre}` : "";
+      const command = deps.command ? await deps.command(scope, t, runner.id) : null;
+      if (deps.command && command === null) throw new CheckRequestError(`This project has no ${scope} check set and its repo has no ${scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh"}, so there is nothing to run and nothing was queued. Run the project's own tests yourself; the move to review goes ahead without a check and says so on the ticket.${extra}`);
       const { job, reused } = await queue.enqueue({
         companyId: input.companyId,
         projectId: t.projectId,
@@ -93,7 +120,7 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
         scope,
         commit: d.head,
         tree: d.tree,
-        command: (await deps.command?.(scope, t.projectId)) ?? null,
+        command,
         priority: checkPriority(t),
         requestedBy: input.agentId,
       });
@@ -125,7 +152,7 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
      * or anything that can't be read leaves held false, so the move to review opens the reviews as it always did. The job carries no
      * requestedBy: a pass opens the review slots (no agent run in between); a failure wakes the agent from the hold sweep.
      */
-    async holdForReview(input: { companyId: string; agentId: string | null; ticketId: string }): Promise<{ held: false } | { held: true; where: string }> {
+    async holdForReview(input: { companyId: string; agentId: string | null; ticketId: string }): Promise<{ held: false; noCheck?: true } | { held: true; where: string }> {
       const no = { held: false } as const;
       try {
         if (!input.agentId) return no;
@@ -135,6 +162,9 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
         if (!runner) return no;
         const d = await deps.diff(runner.id, t.projectId, t.id);
         if (!d.tree || !d.head || !d.commits.length || d.unsynced) return no;
+        const command = deps.command ? await deps.command("quick", t, runner.id) : null;
+        // BOS-3262: no check set and no check script in the repo: the move goes to review unchecked, and the caller says so.
+        if (deps.command && command === null) return { held: false, noCheck: true };
         const { job, reused } = await queue.enqueue({
           companyId: input.companyId,
           projectId: t.projectId,
@@ -143,7 +173,7 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
           scope: "quick",
           commit: d.head,
           tree: d.tree,
-          command: (await deps.command?.("quick", t.projectId)) ?? null,
+          command,
           priority: checkPriority(t),
           requestedBy: null,
         });

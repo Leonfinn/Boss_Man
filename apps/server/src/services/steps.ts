@@ -79,7 +79,21 @@ const ADDON_STATE_WORDS: Record<AddonState, string> = { not_set_up: "not set up"
  * up and that Boss Man has no record for yet (`newHost`, DR-046), the card's options, and the machine's own update
  * card for R15 (DR-036) with the drain in progress (`selfDeploy.hold`, for R16, DR-046 part 2). Each may be absent,
  * and then that rule only checks what it can without them. */
-export type LintFacts = { /** The host's compose files, blue/green state and live colour, for R31 (compose-steps.ts); absent: R31 stays quiet. */ compose?: ComposeFacts; addons?: AddonFacts; setsUp?: Addon; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; options?: readonly string[]; selfDeploy?: SelfDeployFacts; /** Ticket image id (lower case) → created-at, for R19's 30-day rule; absent when the caller couldn't look them up. */ images?: Record<string, string>; /** Sites (siteKey) whose docs misled the owner → when (ISO), for R19b; absent when the caller has no record to give. */ mismatchedSites?: Record<string, string>; /** The clock for R19; tests set it. */ now?: Date };
+export type LintFacts = { /** The host's compose files, blue/green state and live colour, for R31 (compose-steps.ts); absent: R31 stays quiet. */ compose?: ComposeFacts; addons?: AddonFacts; setsUp?: Addon; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; options?: readonly string[]; selfDeploy?: SelfDeployFacts; /** Ticket image id (lower case) → created-at, for R19's 30-day rule; absent when the caller couldn't look them up. */ images?: Record<string, string>; /** Sites (siteKey) whose docs misled the owner → when (ISO), for R19b; absent when the caller has no record to give. */ mismatchedSites?: Record<string, string>; /** The clock for R19; tests set it. */ now?: Date; /** BOS-3262: another company's own product names (otherProducts); a step naming one skips R7 and R8. Absent for Boss Man Co. */ products?: readonly string[] };
+
+/**
+ * BOS-3262: whether a step's sentences name one of the company's own products (its name or a project's, as a whole word,
+ * any case) and not Boss Man. Names under 3 characters are too likely to match an ordinary word, so they never count.
+ */
+export function namesOtherProduct(prose: string, products: readonly string[] | undefined): boolean {
+  if (!products?.length || /\bboss\s*man\b/i.test(prose)) return false;
+  return products.some((name) => {
+    const n = name.trim();
+    if (n.length < 3) return false;
+    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+    return new RegExp(`(?<![\\p{L}\\p{N}])${esc}(?![\\p{L}\\p{N}])`, "iu").test(prose);
+  });
+}
 
 /**
  * The drain state R16 needs (DR-046 part 2): a runner image update or setting change that is waiting for runs to
@@ -1008,8 +1022,14 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     // A `{{host.…}}` token is filled in by `fillHostTokens` before this lint runs (checkAsk), so one left here had no
     // recorded fact behind it, or the caller has no host facts; any other token never has a value.
     for (const m of text.matchAll(/\{\{\s*([^}]*?)\s*\}\}/g)) refuse.push({ step, rule: "R4", problem: `has {{${m[1]}}}, which Boss Man has no value for. Write the value itself` });
-    const { missing, pressed } = controlsIn(prose, own);
-    const screens = screenFindings(prose, pressed);
+    const { missing: ours, pressed } = controlsIn(prose, own);
+    const found = screenFindings(prose, pressed);
+    // BOS-3262: a step about another company's own product ("In HolidayHours, open Settings → Users") is about its screens,
+    // not Boss Man's, so Boss Man's screen paths (R8) and buttons (R7) don't judge it. A step that also names Boss Man is
+    // judged as before. Only callers from another company pass `products` (otherProducts), so Boss Man Co's cards are unchanged.
+    const aboutOther = namesOtherProduct(prose, given.products);
+    const missing = aboutOther ? [] : ours;
+    const screens = aboutOther ? { ...found, r8: [] } : found;
     for (const name of missing) {
       const screen = screens.screen ?? screenIn(prose);
       const there = screen ? ` The buttons on ${screen} are: ${OWNER_CONTROLS[screen].join(", ")}.` : "";
