@@ -212,6 +212,35 @@ on_exit() {
 }
 trap on_exit EXIT
 
+# BOS-2989: a tick that was killed (SIGKILL, power loss) in the middle of a host report leaves its report folder behind
+# (BOS-2890: $D/.report-run.XXXXXX, a copy of the reporter plus the docker facts, tens of KB), and nothing else removes
+# it. This runs once per tick, right after the lock is taken, so the report that made a folder is never still running:
+# only one tick holds the lock at a time (a tick that did not get it exited above and never reaches this line), and a tick
+# removes its own folder before it ends. What is left is old. It removes only what is all of these: directly inside $D,
+# named exactly as the report names its folder (.report-run. and six letters or digits), a real folder (never a link),
+# and last changed more than 10 minutes ago. rm gets the one path, never a glob, and stays on one filesystem. A folder
+# that cannot be removed is logged and left: the sweep never fails the tick, so it cannot touch the heartbeat.
+sweep_stale_report_runs() {
+  local p name now_s mt
+  [[ -n ${D:-} && $D != / && -d $D ]] || return 0
+  now_s="$(date +%s)"
+  while IFS= read -r -d '' p; do
+    name="${p##*/}"
+    [[ $p == "$D/$name" && $name =~ ^\.report-run\.[A-Za-z0-9]{6}$ && -d $p && ! -L $p ]] || continue
+    mt="$(stat -c %Y "$p" 2>/dev/null)" || mt=""
+    [[ $mt =~ ^[0-9]+$ ]] || mt="$now_s"
+    if ((DRY)); then
+      log "[dry-run] would remove the old report folder $name ($(((now_s - mt) / 60)) minutes old)"
+    elif rm -rf --one-file-system -- "$p" 2>/dev/null && [[ ! -e $p ]]; then
+      log "Removed the old report folder $name ($(((now_s - mt) / 60)) minutes old): a tick that was stopped partway left it."
+    else
+      log "Could not remove the old report folder $name; the next tick tries again."
+    fi
+  done < <(find "$D" -mindepth 1 -maxdepth 1 -type d -name '.report-run.*' -mmin +10 -print0 2>/dev/null)
+  return 0
+}
+sweep_stale_report_runs || true
+
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
 RESTART=0 # 1 while a "restart" request runs the blue/green swap: same commit, different messages, no rollback record
