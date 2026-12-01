@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, companies, companyNetworkExtras } from "../src/db/schema.js";
+import { activity, companies, companyNetworkExtras, projects } from "../src/db/schema.js";
 import { exportCompany } from "../src/services/company-export.js";
 import { readPackage } from "../src/services/company-import.js";
 import { MAX_EXTRAS_PER_COMPANY } from "../src/services/netguard-extras.js";
@@ -81,6 +81,19 @@ describe("extra addresses for a company (BOS-3267)", () => {
     await c.req("POST", `/api/companies/${c.other}/netguard-extras`, { address: "192.168.1.60:80" });
     expect(allowPuts(c, "other-co").at(-1)!.body).toEqual({ allow: ["192.168.1.60:80"], private: ["192.168.1.60:80"] });
     expect(allowPuts(c, "home-lab-co").at(-1)!.body?.allow).toEqual(["192.168.1.50:8443"]);
+  });
+
+  it("a company with no extras gets exactly the list it got before this change: only its git host, and the other company none", async () => {
+    const c = (ctx = await setup());
+    // A project created before the feature (a git host, no extras row anywhere).
+    await c.db.insert(projects).values({ companyId: c.homelab, name: "Site", repoUrl: "https://git.example.com/acme/site.git" });
+    expect(await c.launcher.syncAllow(c.homelab)).toBe("sent");
+    expect(allowPuts(c, "home-lab-co").at(-1)!.body).toEqual({ allow: ["git.example.com:443"], private: [] });
+    expect(await c.launcher.syncAllow(c.other)).toBe("sent");
+    expect(allowPuts(c, "other-co").at(-1)!.body).toEqual({ allow: [], private: [] });
+    // The .env line (BOSSMAN_NETGUARD_ALLOW) is read by the launcher itself, never through this list, so adding an extra later leaves it alone.
+    await c.req("POST", `/api/companies/${c.homelab}/netguard-extras`, { address: "192.168.1.50:8443" });
+    expect([...(allowPuts(c, "home-lab-co").at(-1)!.body?.allow ?? [])].sort()).toEqual(["192.168.1.50:8443", "git.example.com:443"]);
   });
 
   it("makes one entry per port, lists them with the company and note, and removes them", async () => {
