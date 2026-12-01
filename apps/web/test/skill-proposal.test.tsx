@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SKILL_REVIEW_CHECKLIST } from "@boss-man/shared";
 import type { Company, Decision } from "../src/api";
 import { Decisions } from "../src/pages/Decisions";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -76,7 +77,7 @@ describe("skill decision", () => {
 
   // BOS-3260: the company has no Security Reviewer.
   it("says nobody reviewed a skill the CEO wrote when the company has no Security Reviewer, and lists the checklist", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(proposal({ source: "draft", sourceUrl: null, pinnedRef: null, hasScripts: false, verdict: null, findings: null, reviewBy: "owner" })), { status: 200 })));
+    stubFetchByUrl({ "/api/companies/c1/skill-proposals/p1": proposal({ source: "draft", sourceUrl: null, pinnedRef: null, hasScripts: false, verdict: null, findings: null, reviewBy: "owner" }), "/api/decisions/d1/opened": { ok: true }, "/api/decisions/tally*": { open: 1, waiting: 0 } });
     render(<Decisions decisions={[decision({ options: ["Add the skill", "Don't add it"], recommendedOption: "Don't add it" })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(screen.getByText("Not reviewed: you decide with this checklist")).toBeTruthy());
     expect(screen.queryByText("Security review pending")).toBeNull();
@@ -87,7 +88,7 @@ describe("skill decision", () => {
   });
 
   it("names the CEO as the reviewer, not the Security Reviewer, when the CEO reviewed it", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(proposal({ reviewBy: "ceo" })), { status: 200 })));
+    stubFetchByUrl({ "/api/companies/c1/skill-proposals/p1": proposal({ reviewBy: "ceo" }), "/api/decisions/d1/opened": { ok: true }, "/api/decisions/tally*": { open: 1, waiting: 0 } });
     render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/the CEO advises against/));
     expect(screen.getByText(/CEO review \(the company has no Security Reviewer\): Advised against/)).toBeTruthy();
