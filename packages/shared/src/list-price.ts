@@ -6,6 +6,10 @@
 // Prices are US dollars per million tokens, Anthropic's first-party list prices. A bare alias ("opus") could be any
 // recent version of that family, so it carries a range, and the check only flags a figure outside the whole range.
 // Update this table when a model's price changes; a model missing from it is skipped (never flagged) and named.
+//
+// Fable (BOS-3208): Fable 5.2 is $8/$40 and Fable 5.1 is $10/$50 (platform.claude.com/docs/en/about-claude/pricing,
+// read 1 Dec 2026). The family alias carries both as a range, so a run that really ran 5.1 is not flagged, while a
+// recorded figure of 0.2x to 0.5x of the $10/$50 row is still caught.
 
 export type PriceRange = { lo: number; hi: number };
 export type ListPrice = { input: PriceRange; output: PriceRange };
@@ -14,7 +18,9 @@ const p = (lo: number, hi = lo): PriceRange => ({ lo, hi });
 
 /** First match wins, so specific versions come before the family's alias. Matched on the model id after any "provider/" prefix. */
 const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
-  { match: /fable/, price: { input: p(10), output: p(50) } },
+  { match: /fable-5-1/, price: { input: p(10), output: p(50) } },
+  { match: /fable-5-2|fable-5(?![0-9.-])/, price: { input: p(8), output: p(40) } },
+  { match: /fable/, price: { input: p(8, 10), output: p(40, 50) } },
   { match: /opus-5-5|opus-5\.5/, price: { input: p(4), output: p(20) } },
   { match: /opus-(5|4-[5-9]|4\.[5-9])(?![0-9])/, price: { input: p(5), output: p(25) } },
   { match: /opus-4(-1)?(?![0-9.-])|opus-4-1|opus-4\.1|opus-4-20/, price: { input: p(15), output: p(75) } },
@@ -45,6 +51,34 @@ export function listPriceFor(model: string | null | undefined): ListPrice | null
   const bare = id.slice(id.lastIndexOf("/") + 1).replace(/^claude[-.]/, "").replace(/\[.*\]$/, "");
   for (const row of PRICES) if (row.match.test(bare)) return row.price;
   return null;
+}
+
+/**
+ * Whether this table knows the model's price. These are Anthropic's first-party list prices, so only a Claude model has
+ * a figure here (another provider's model, under any prefix, does not).
+ */
+export const hasListPrice = (model: string | null | undefined): boolean => listPriceFor(model) !== null;
+
+/**
+ * Whether a run on this funding provider should leave the agent tool's cost out of the plan-use figure (BOS-3208).
+ *
+ * The table prices only Claude models, but "no list price for the model" alone must not decide this: a Codex plan run
+ * on a gpt-* model or an opencode run on a provider this table doesn't know still records a real cost the page needs
+ * (the reviewer's point on BOS-3208: dropping every unpriced model would zero the Codex plan figure). The fault was
+ * narrower: the OpenCode adapter reports a list-price *guess* for Synthetic and Ollama Cloud models (a 0-token Kimi run
+ * recorded $0.32), so only those two providers' guesses are dropped. Claude (any adapter) and Codex/OpenAI keep theirs.
+ */
+const UNPRICED_PROVIDER_PREFIX = /^(synthetic|ollama)\b|\b(synthetic|ollama)\//;
+
+export function recordsPlanCost(provider: string | null | undefined, model: string | null | undefined): boolean {
+  // A known provider decides on its own: Synthetic and Ollama Cloud's figures are guesses, everything else (Claude,
+  // Codex/OpenAI, ...) is kept.
+  if (provider === "synthetic" || provider === "ollama") return false;
+  if (provider === "anthropic" || provider === "openai") return true;
+  // An unknown provider (the runner has only the agent kind): fall back to the model's provider prefix, as OpenCode
+  // launches it ("synthetic/…", "ollama/…"). A model with neither prefix, or no model, keeps its figure.
+  if (!model) return true;
+  return !UNPRICED_PROVIDER_PREFIX.test(model.trim().toLowerCase());
 }
 
 export type RunTokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
