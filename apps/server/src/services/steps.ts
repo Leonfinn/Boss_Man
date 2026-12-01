@@ -1024,7 +1024,7 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     for (const m of text.matchAll(/\{\{\s*([^}]*?)\s*\}\}/g)) refuse.push({ step, rule: "R4", problem: `has {{${m[1]}}}, which Boss Man has no value for. Write the value itself` });
     const { missing: ours, pressed } = controlsIn(prose, own);
     const found = screenFindings(prose, pressed);
-    // BOS-3262: a step about another company's own product ("In HolidayHours, open Settings → Users") is about its screens,
+    // BOS-3262: a step about another company's own product ("In HolidayHours, open its Users settings") is about its screens,
     // not Boss Man's, so Boss Man's screen paths (R8) and buttons (R7) don't judge it. A step that also names Boss Man is
     // judged as before. Only callers from another company pass `products` (otherProducts), so Boss Man Co's cards are unchanged.
     const aboutOther = namesOtherProduct(prose, given.products);

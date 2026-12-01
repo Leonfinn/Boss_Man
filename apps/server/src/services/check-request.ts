@@ -32,7 +32,7 @@ export async function projectCheckCommand(db: Db, scope: CheckScope, projectId: 
 }
 
 /** BOS-3262: why no quick check ran, as the ticket's state note and the move's reply say it. */
-export const NO_CHECK_COMMAND = "No quick check is set for this project, so the move to review ran none. The owner can set one in Settings → Projects, under \"Before merging, Boss Man will\".";
+export const NO_CHECK_COMMAND = "No quick check is set for this project, so the move to review ran none. The owner can set one on the Projects page, under \"Before merging, Boss Man will\".";
 
 /** Activity kind of a request_check answered by an existing job (a pass on the same tree, or the ticket's live job). */
 export const CHECK_REUSED_KIND = "check_reused";
