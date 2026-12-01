@@ -47,7 +47,11 @@ export type ClearWhen =
    */
   | { kind: "secretReplaced"; secretId: string; version: number };
 
-export type AlertRung = "scrum_master" | "ceo" | "owner";
+/**
+ * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
+ * waiting ticket's assignee, the infra engineer). Only fault cards (stuck-ledger.ts) start there.
+ */
+export type AlertRung = "fixer" | "scrum_master" | "ceo" | "owner";
 
 /** What a raise says about itself, when it doesn't bring its own condition or cause key. */
 export type AlertCause = {
@@ -70,7 +74,14 @@ export type AlertCause = {
   /** A runner boot (DR-017 B): everything a restart leaves behind folds into one card per boot. */
   runnerId?: string;
   bootId?: string;
+  /** DR-085 (BOS-3245): a stuck-work fault's key (one card per key) and the words its folded heading starts with. */
+  faultKey?: string;
+  faultWords?: string;
 };
+
+/** DR-085: both fault kinds fold on the fault key and say how many times the ledger found it. */
+const faultGroup = (c: AlertCause) => (c.companyId && c.faultKey ? `fault:${c.companyId}:${c.faultKey}` : null);
+const faultTitle = (c: AlertCause, n: number) => `${c.faultWords ?? "Stuck work"}${n > 1 ? ` (found ${n} times)` : ""}`;
 
 export type AlertKindRow = {
   /** The highest rung this card may reach. A CEO-ceiling card never falls through to the owner (DR-015). */
@@ -322,6 +333,20 @@ export const ALERT_KINDS = {
   review_hold_unreleased_owner: {
     topRung: "owner",
   },
+  // stuck-ledger.ts raiseFault (DR-085, BOS-3245): a deadline in the stuck-work ledger passed with its wait not over. It
+  // starts with the rule's fixer, skips the Scrum Master, and climbs once to the CEO, where it stops. One card per fault
+  // key; closes by itself (expectationMet, updateWaitGone) as soon as the cause is gone.
+  fault: {
+    topRung: "ceo",
+    groupBy: faultGroup,
+    title: faultTitle,
+  },
+  // The same when the rule says the fault blocks the owner (an urgent ticket): it may reach the owner, through the CEO.
+  fault_owner: {
+    topRung: "owner",
+    groupBy: faultGroup,
+    title: faultTitle,
+  },
   // A plain raise (the scheduler's add-on notice and any caller that only says where it may go).
   alert: {
     topRung: "ceo",
@@ -344,6 +369,13 @@ export const ALERT_KINDS = {
 export type AlertKind = keyof typeof ALERT_KINDS;
 
 export const ALERT_KIND_NAMES = Object.keys(ALERT_KINDS) as AlertKind[];
+
+/** DR-085: the wake a fault card sends, to its fixer and to the CEO. Waiting class; passes update holds (wake-classes.ts). */
+export const FAULT_REASON = "fault";
+/** DR-085: the CEO's answer that says a fault card was a false alarm; counted in detector_tallies.closed_not_fault. */
+export const NOT_A_FAULT = "Not a fault";
+/** A stuck-work fault card (DR-085): it starts with a fixer, skips the Scrum Master, and a held wake is not delivered. */
+export const isFaultLadder = (l: { kind?: AlertKind } | null | undefined) => l?.kind === "fault" || l?.kind === "fault_owner";
 
 export function isAlertKind(x: unknown): x is AlertKind {
   return typeof x === "string" && Object.prototype.hasOwnProperty.call(ALERT_KINDS, x);
