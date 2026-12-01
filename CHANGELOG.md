@@ -65,7 +65,10 @@ Release step: adding to this file is part of every release (Release Manager, on 
    what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
    that already holds them, and record that commit's sha. A sha from before the labels landed releases a commit with no
-   labels, and the label gate refuses it. A pressed Release with the commit box blank takes the same checked commit.
+   labels, and the label gate refuses it. Record only a commit whose GitHub CI passed and whose images are published
+   (the release ships that commit's images; a commit with none yet stops at the publish step). A pressed Release with
+   the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
+   when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
    One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
    commit whose workflow files differ from main's, so the run then stops and asks for a newer check. So on the evening
    before the weekly run, and again just before anyone is told to press Release, run
