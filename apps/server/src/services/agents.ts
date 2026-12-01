@@ -3,6 +3,7 @@
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
+import { SCRUM_MASTER } from "./run-capabilities.js";
 import { giveBuiltinsToAgent } from "./skills.js";
 import type { Db } from "../db/client.js";
 import { agentAvatars, agentChanges, agents, ceoChapters, companies, costEvents, decisions, fundingSources, paAnswers, projects, runs, settings, skills, ticketImages, tickets, wakes } from "../db/schema.js";
@@ -689,11 +690,15 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       if (problem) throw new AgentError(422, problem);
       // One assistant per company (R87); it starts paused so the owner picks its (cheap) model first.
       if (tpl?.duty && (await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.duty, tpl.duty), isNull(agents.retiredAt)))).length) throw new AgentError(409, `This company already has an active ${tpl.title}; retire it first.`);
+      // BOS-3257: the watchdog is on in every company but reaches nobody until a Scrum Master is picked. A Scrum
+      // Master hired from the template becomes the picked one when the company has none; a company that already
+      // has one keeps it, and the owner can still change the pick in Settings (watchdog.update).
+      const becomesWatchdogScrumMaster = tpl?.id === "scrum-master" && !(await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.duty, SCRUM_MASTER), isNull(agents.retiredAt)))).length;
       const [a] = await db
         .insert(agents)
         .values({
           companyId,
-          duty: tpl?.duty ?? null,
+          duty: tpl?.duty ?? (becomesWatchdogScrumMaster ? SCRUM_MASTER : null),
           paused: !!tpl?.duty,
           name: input.name,
           role: input.role ?? tpl?.role ?? "worker",
@@ -711,6 +716,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       // before the new agent can be woken, not only the CEO's propose_hire and team-plan paths (BOS-2631 review).
       await giveBuiltinsToAgent(db, companyId, a!.id, tpl?.id);
       await record(a!, "hired", null, { name: a!.name, title: a!.title, template: a!.template }, byAgentId);
+      if (becomesWatchdogScrumMaster) await logActivity(db, { companyId, kind: "settings", summary: `${a!.name} was hired as the Scrum Master, so the watchdog's Scrum Master is now ${a!.name}`, detail: { scrumMasterAgentId: a!.id, previous: null, automatic: true } });
       return a!;
     },
 
