@@ -81,16 +81,16 @@ describe("ticket page wait line (BOS-3077)", () => {
       [{ dependencyId: "d1", kind: "decision", id: "card-1", title: "Shall I keep watching another week?\nSecond line", state: "open", open: true, link: "#/decisions/card-1" }],
     );
     const line = await screen.findByTestId("ticket-wait-line");
-    expect(line.textContent).toContain("One question is waiting for you: Shall I keep watching another week?.");
-    expect(line.textContent).not.toContain("needs nothing from you");
+    expect(line.textContent).toContain("One question needs your answer: Shall I keep watching another week?.");
+    expect(line.textContent).not.toContain("asks anything of you");
     const link = within(line).getByTestId("ticket-wait-line-card-link");
     expect(link.getAttribute("href")).toBe("#/decisions/card-1");
   });
 
-  it("a Watching task with no open card still says it needs nothing from the owner (BOS-3157)", async () => {
+  it("a Watching task with no open card still says nothing is asked of the owner (BOS-3157)", async () => {
     show({ systemState: "blocked", mergeCommit: "abc1234", watchingFor: "No spam message reaches the inbox for three days", watchUntil: dec1 });
     const line = await screen.findByTestId("ticket-wait-line");
-    expect(line.textContent).toContain("needs nothing from you");
+    expect(line.textContent).toContain("asks anything of you");
     expect(within(line).queryByTestId("ticket-wait-line-card-link")).toBeNull();
   });
 });
@@ -127,10 +127,10 @@ describe("watching line and an open owner card (BOS-3157)", () => {
   const watching = { systemState: "blocked", mergeCommit: "a", watchingFor: "No spam reaches the inbox", watchUntil: dec1 };
   const card = { id: "card-1", question: "Shall I keep watching another week?" };
 
-  it("still says it needs nothing from the owner when no card is open", () => {
+  it("still says nothing is asked of the owner when no card is open", () => {
     const line = waitLine(watching, false)!;
-    expect(line.ownerAction).toContain("needs nothing from you");
-    expect(line.text).not.toMatch(/question is waiting/);
+    expect(line.ownerAction).toContain("asks anything of you");
+    expect(line.text).not.toMatch(/needs your answer/);
     expect(line.cardLink).toBeUndefined();
   });
 
@@ -138,8 +138,8 @@ describe("watching line and an open owner card (BOS-3157)", () => {
     const line = waitLine(watching, false, card)!;
     expect(line.kind).toBe("watching");
     expect(line.text).toContain("Watching for: No spam reaches the inbox");
-    expect(line.text).toContain(`One question is waiting for you: ${card.question}.`);
-    expect(line.ownerAction).not.toContain("needs nothing from you");
+    expect(line.text).toContain(`One question needs your answer: ${card.question}.`);
+    expect(line.ownerAction).not.toContain("asks anything of you");
     expect(line.cardLink).toBe("#/decisions/card-1");
   });
 });

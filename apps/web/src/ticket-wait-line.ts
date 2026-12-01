@@ -38,11 +38,11 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, ownerCard: Ope
     if (t.goLiveNote) return null;
     if (t.goLiveWait) return { kind: "go-live", text: "Merged. Waiting for go-live: the work is not running on your server yet.", ownerAction: "Nothing is stuck. The update card, if one is open, is the only step." };
     const end = watchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt });
-    // BOS-3157: with a card open on the ticket, "needs nothing from you" would sit right above "Waiting on your decision".
+    // BOS-3157: with a card open on the ticket, "nothing here asks anything of you" would sit right above "Waiting on your decision".
     // The Board card already says it waits for the owner's answer; the page says which question, with its link.
     const words = watchingWords({ watchingFor: t.watchingFor, watchUntil: t.watchUntil, watchEndsAt: end?.toISOString() ?? null });
-    if (ownerCard) return { kind: "watching", text: `Merged and live. ${words}. One question is waiting for you: ${ownerCard.question}.`, ownerAction: "Nothing is stuck: the work itself needs nothing; the card below is the only step.", cardLink: `#/decisions/${ownerCard.id}` };
-    return { kind: "watching", text: `Merged and live. ${words}.`, ownerAction: "Nothing is stuck. This is not blocked and needs nothing from you." };
+    if (ownerCard) return { kind: "watching", text: `Merged and live. ${words}. One question needs your answer: ${ownerCard.question}.`, ownerAction: "Nothing is stuck: the work itself is fine; the card below is the only step.", cardLink: `#/decisions/${ownerCard.id}` };
+    return { kind: "watching", text: `Merged and live. ${words}.`, ownerAction: "Nothing is stuck. This is not blocked and nothing here asks anything of you." };
   }
   if (t.systemState === "blocked" && t.blockedUntil) {
     return { kind: "blocked-until", text: `Blocked until ${dayAndTimeWords(t.blockedUntil)}${t.blockedUntilReason ? `: ${t.blockedUntilReason}` : ""}.`, ownerAction: "Nothing for you to do. It carries on by itself after that time." };
