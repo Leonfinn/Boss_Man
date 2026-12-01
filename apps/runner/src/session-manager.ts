@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, hasListPrice, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
+import { FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
@@ -1055,11 +1055,12 @@ export class SessionManager {
     // model and the reported one agree (BOS-279).
     if (cmd.agentKind === "opencode" && isInfiniteModel(cmd.model)) cmd = { ...cmd, model: infiniteLaunchModel(cmd.model!) };
 
-    // A model with no first-party list price (another provider's: Synthetic DeepSeek, Ollama Cloud's Kimi, ...) has no
-    // real per-token price for Boss Man to record. The adapter's figure for it is a list-price guess, and counting it as
-    // plan use is what made the spend page add ~3% that nobody spent (BOS-3208). Its cost is not sent at all, so no
-    // cost event is written and the plan-use figure is tokens-only for such a run. Infinite models are already free above.
-    const recordsCost = !cmd.model || hasListPrice(cmd.model);
+    // The OpenCode adapter reports a list-price *guess* for the providers Boss Man has no first-party price for
+    // (Synthetic DeepSeek, Ollama Cloud's Kimi): a 0-token Kimi run recorded $0.32, about 3% of the spend page that
+    // nobody spent (BOS-3208). Such a figure is not sent, so no cost event is written and plan use for that run is
+    // tokens-only. A Claude model, or a Codex plan run on a gpt-* model, keeps its figure (the model is judged by its
+    // provider prefix, not by whether this table happens to price it: the table is Anthropic's).
+    const recordsCost = recordsPlanCost(null, cmd.model);
 
     // Fail closed (BOS-373, DR-047): a run asked to be fenced never starts unfenced on its own. Unfenced, it runs as the
     // runner's own user and can read the runner's key and the git login of a daemon fetch. Only the owner's choice (fence

@@ -51,12 +51,32 @@ export function listPriceFor(model: string | null | undefined): ListPrice | null
 }
 
 /**
- * Whether this table knows the model's price, i.e. it is a Claude model it prices. Another provider's model (Synthetic
- * DeepSeek, Ollama Cloud's Kimi, ...) has no first-party list price here, so the agent tool's figure for it is a guess
- * and must not be counted as plan (subscription) use (BOS-3208). It is not flagged as out of band either: the same
- * `no_list_price` skip, but named, so a caller that stores the checked cost says why it is left out of the plan figure.
+ * Whether this table knows the model's price. These are Anthropic's first-party list prices, so only a Claude model has
+ * a figure here (another provider's model, under any prefix, does not).
  */
 export const hasListPrice = (model: string | null | undefined): boolean => listPriceFor(model) !== null;
+
+/**
+ * Whether a run on this funding provider should leave the agent tool's cost out of the plan-use figure (BOS-3208).
+ *
+ * The table prices only Claude models, but "no list price for the model" alone must not decide this: a Codex plan run
+ * on a gpt-* model or an opencode run on a provider this table doesn't know still records a real cost the page needs
+ * (the reviewer's point on BOS-3208: dropping every unpriced model would zero the Codex plan figure). The fault was
+ * narrower: the OpenCode adapter reports a list-price *guess* for Synthetic and Ollama Cloud models (a 0-token Kimi run
+ * recorded $0.32), so only those two providers' guesses are dropped. Claude (any adapter) and Codex/OpenAI keep theirs.
+ */
+const UNPRICED_PROVIDER_PREFIX = /^(synthetic|ollama)\b|\b(synthetic|ollama)\//;
+
+export function recordsPlanCost(provider: string | null | undefined, model: string | null | undefined): boolean {
+  // A known provider decides on its own: Synthetic and Ollama Cloud's figures are guesses, everything else (Claude,
+  // Codex/OpenAI, ...) is kept.
+  if (provider === "synthetic" || provider === "ollama") return false;
+  if (provider === "anthropic" || provider === "openai") return true;
+  // An unknown provider (the runner has only the agent kind): fall back to the model's provider prefix, as OpenCode
+  // launches it ("synthetic/…", "ollama/…"). A model with neither prefix, or no model, keeps its figure.
+  if (!model) return true;
+  return !UNPRICED_PROVIDER_PREFIX.test(model.trim().toLowerCase());
+}
 
 export type RunTokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
 

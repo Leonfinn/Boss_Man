@@ -232,15 +232,16 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, paidRun.runId))).toEqual([]);
   });
 
-  it("records a plan run's cost when its model has a list price, so the guard is specific to unpriced models (BOS-3208)", async () => {
+  it("records a Codex plan run's cost on a gpt-* model, so the guard is specific to unpriced providers (BOS-3208)", async () => {
     ctx = await setup();
-    const p = await ctx.plan();
-    const claude = await ctx.worker("Claudey");
-    await ctx.req("PATCH", `/api/agents/${claude.id}`, { fundingSourceId: p.id, model: "claude-sonnet-5-5" });
-    await ctx.req("POST", `/api/agents/${claude.id}/wake`, { reason: "woken by owner" });
+    // An OpenAI (ChatGPT/Codex) plan: the table prices only Claude models, but a Codex run's figure is real cost.
+    const codex = (await ctx.req("POST", "/api/funding-sources", { name: "ChatGPT Plus", kind: "subscription", provider: "openai" })).json() as { id: string };
+    const agent = await ctx.worker("Codie");
+    await ctx.req("PATCH", `/api/agents/${agent.id}`, { fundingSourceId: codex.id, model: "gpt-5" });
+    await ctx.req("POST", `/api/agents/${agent.id}/wake`, { reason: "woken by owner" });
     await ctx.req("POST", "/api/scheduler/tick");
-    const run = ctx.commands.find((c) => c.agentId === claude.id)!;
-    await ctx.emit({ type: "run.cost", runId: run.runId, fundingSourceId: p.id, costMicrosDelta: 12_345, model: "claude-sonnet-5-5" });
+    const run = ctx.commands.find((c) => c.agentId === agent.id)!;
+    await ctx.emit({ type: "run.cost", runId: run.runId, fundingSourceId: codex.id, costMicrosDelta: 12_345, model: "gpt-5" });
     expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, run.runId))).toHaveLength(1);
   });
 
