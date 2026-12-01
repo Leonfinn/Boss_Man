@@ -80,7 +80,7 @@ const ownerHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css
   <WorkStands working={2} counts={ownerCounts} />,
 )}<div class="board-scroll"><div class="board">${["Ready", "In progress", "Review"].map(otherLane).join("")}<section class="lane parked" data-testid="watch-lane">${renderToStaticMarkup(
   <WatchLaneHead tickets={ownerLane} />,
-)}</section></div></div></div><div data-testid="dashboard-page">${renderToStaticMarkup(<WorkStands working={2} counts={ownerCounts} hrefFor="#/board" />)}<a class="card stat"><strong>6</strong><span>Tasks in progress</span><small class="muted" data-testid="dash-uncounted">${uncountedLine(ownerCounts)} · none counted</small></a></div></main></body></html>`;
+)}</section></div></div></div><div data-testid="dashboard-page">${renderToStaticMarkup(<WorkStands working={2} counts={ownerCounts} hrefFor="#/board" />)}<a class="card stat"><strong>6</strong><span>Tasks in progress</span><small class="muted" data-testid="dash-uncounted">${uncountedLine(ownerCounts)}</small></a></div></main></body></html>`;
 
 describe("watch counts (BOS-2934)", () => {
   it("counts each watch once, go-live apart from watching", () => {
@@ -122,6 +122,12 @@ describe("watch counts (BOS-2934)", () => {
     expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "Merged", n: 5 }])).toEqual([]);
     // A heading that reused a strip phrase for its total would be named.
     expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "watching", n: 5 }])).toEqual(['"watching" shows 3 and 5']);
+  });
+
+  // BOS-3168: the Dashboard's small line said "· none counted"; it now says what those tasks are not counted as.
+  it("says what the extra tasks are not counted as, and drops it when there are none (BOS-3168)", () => {
+    expect(uncountedLine(ownerCounts)).toBe("5 next up · 1 being checked · 2 waiting for go-live · 58 watching (not counted as in progress)");
+    expect(uncountedLine({})).toBe("Nothing else is waiting");
   });
 });
 
@@ -212,7 +218,7 @@ describe.skipIf(!browser)("watch counts in a real browser (BOS-2934)", () => {
         expect(`${t.heading} ${t.headingN}`).toBe("Merged 60");
         expect(t.headingW).toBeGreaterThan(0);
         expect(t.board.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 watching");
-        expect(t.dash.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 watching · none counted");
+        expect(t.dash.replace(/\s+/g, " ")).toContain("2 waiting for go-live · 58 watching (not counted as in progress)");
         expect(t.body).not.toMatch(/merged, watching/i);
         // Board and Dashboard text, built from the same counts here: each phrase has one number.
         const heads = [{ phrase: t.heading, n: t.headingN }];

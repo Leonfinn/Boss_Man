@@ -21,9 +21,15 @@ export type WrapTieView = {
   tellAt?: string | null;
 };
 
-export type WrapWords = {
-  /** The top banner on every page. */
+/**
+ * What the screen needs to word a wrap-up: the banner (one string, or the pieces when a word in it is a link), the status
+ * box's bold sentence and its grey line.
+ */
+export type WrapWordsView = {
+  /** The top banner on every page: the one string, for the server's record and for reading the words. */
   banner: string;
+  /** The banner as pieces, when a word in it links to a page (BOS-3139). Absent: the banner is plain words. */
+  bannerParts?: WrapText[];
   /** The status box's bold sentence. */
   say: string;
   /** The status box's grey line. */
@@ -32,6 +38,19 @@ export type WrapWords = {
 
 /** The one phrase for a wrap-up's lift time when nothing is tied. */
 export const STANDALONE_WRAPUP_MINUTES = 60;
+
+/**
+ * One piece of a wrap-up's words: plain text, or a word that opens a page of the app (BOS-3139). Shared has no React, so
+ * a linked word is named here and the web renders it as a link; the server records the plain words.
+ */
+export type WrapText = string | { link: string; text: string };
+
+/** Where the Cancel wrap-up button is: the Updates page, named by its menu path (BOS-3139). */
+export const WRAP_CANCEL_LINK = "#/settings/updates";
+export const WRAP_CANCEL_WORDS = "Settings → Server and runner → Updates";
+
+/** The words of a WrapText as the owner would read them (the server's record and tests). */
+export const wrapTextWords = (t: WrapText): string => (typeof t === "string" ? t : t.text);
 
 const runsWord = (n: number) => `${n} ${n === 1 ? "run" : "runs"}`;
 const checksWord = (n: number) => `${n} ${n === 1 ? "check" : "checks"}`;
@@ -42,14 +61,14 @@ const checksWord = (n: number) => `${n} ${n === 1 ? "check" : "checks"}`;
  * instant as a clock time; `now` (ms) says whether Boss Man's ask to agents is still to come. "No update was waiting"
  * appears only when nothing is tied.
  */
-export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => string, checks = 0, now: number = Date.now()): WrapWords {
+export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => string, checks = 0, now: number = Date.now()): WrapWordsView {
   const s = v.server ?? null;
   const r = v.runner ?? null;
   const server = s ? `the server update${s.approvedAt ? ` you approved at ${at(s.approvedAt)}` : ""}` : "";
   const left = [...(runs > 0 ? [runsWord(runs)] : []), ...(checks > 0 ? [checksWord(checks)] : [])].join(" and ");
   const finishing = runs > 0 ? `${runs} ${runs === 1 ? "agent is" : "agents are"} still finishing the step ${runs === 1 ? "it is" : "they are"} on.${checks > 0 ? ` ${checksWord(checks)} still running.` : ""}` : checks > 0 ? `Every agent has finished; ${checksWord(checks)} still running.` : "Every agent has finished.";
   const waitingRuns = left ? ` Waiting for ${left} to finish.` : "";
-  const out = (lead: string, lift: string): WrapWords => ({ banner: `${lead} ${lift}${waitingRuns}`, say: `${lead} ${finishing}`, more: lift });
+  const out = (lead: string, lift: string): WrapWordsView => ({ banner: `${lead} ${lift}${waitingRuns}`, say: `${lead} ${finishing}`, more: lift });
 
   // J (BOS-2786): Boss Man started it for a runner update queued behind a trial, and nobody has to press anything.
   if (v.by === "boss-man" && r && r.stage === "queued") {
@@ -61,11 +80,18 @@ export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => s
   }
 
   // A: tied to nothing. The only state that says no update was waiting, and it has no update line beside it.
+  // BOS-3139: the banner names the Updates page (where the Cancel wrap-up button is) and links the page name there.
   if (!s && !r) {
     const asked = at(v.since);
     const lifts = v.liftsAt ? at(v.liftsAt) : null;
+    const bannerParts: WrapText[] = [
+      `You asked agents to wrap up at ${asked}. No update was approved, going in or queued, so this lifts by itself${lifts ? ` at ${lifts}` : " after an hour"}, or press Cancel wrap-up on `,
+      { link: WRAP_CANCEL_LINK, text: WRAP_CANCEL_WORDS },
+      `.${waitingRuns}`,
+    ];
     return {
-      banner: `You asked agents to wrap up at ${asked}. No update was approved, going in or queued, so this lifts by itself${lifts ? ` at ${lifts}` : " after an hour"}, or press Cancel wrap-up on Settings → Server and runner.${waitingRuns}`,
+      banner: bannerParts.map(wrapTextWords).join(""),
+      bannerParts,
       say: `No update was waiting when you asked at ${asked}. ${finishing}`,
       more: `Lifts by itself${lifts ? ` at ${lifts}` : " after an hour"}, or press Cancel wrap-up to restart work now.`,
     };

@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, agents, companies, decisions, notifications, quotaSamples, reviewHolds, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, decisions, notifications, quotaSamples, reviewHolds, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { readWatchdogSettings } from "@boss-man/shared";
@@ -145,6 +145,45 @@ describe("the watchdog sweep (BOS-58)", () => {
     await ctx.db.update(reviewHolds).set({ status: "released", closedAt: ctx.ago(1) }).where(eq(reviewHolds.id, hold!.id));
     await ctx.watchdog.run();
     expect((await flagged()).sort()).toEqual([control.id, held.id].sort());
+  });
+
+  it("a review loop the CEO has taken up is not flagged again until a new send-back (BOS-3154)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Bounced often", systemState: "review", stateChangedAt: ctx.ago(240) });
+    const bounce = (minsAgo: number) => ctx.db.insert(ticketReviews).values({ ticketId: t.id, reviewer: "Jane", verdict: "changes_requested", comments: [], fingerprints: [], createdAt: ctx.ago(minsAgo) });
+    for (const m of [50, 45, 40, 35, 30]) await bounce(m);
+    const loopFlags = async () => (await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop"), eq(watchdogFlags.status, "open")))).length;
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(1);
+    // The CEO took it up: an escalation on that flag.
+    const [flag] = await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop")));
+    await ctx.db.insert(watchdogActions).values({ companyId: ctx.companyId, ticketId: t.id, flagId: flag!.id, kind: "escalate", reason: "loop", createdAt: ctx.ago(10) });
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(0);
+    // A new send-back after the ruling is counted from scratch: one is not a loop.
+    await bounce(5);
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(0);
+    // Enough new real send-backs after the ruling make it a loop again.
+    for (const m of [4, 3, 2]) await bounce(m);
+    await ctx.watchdog.run();
+    expect(await loopFlags()).toBe(1);
+  });
+
+  it("check time-outs and cancelled superseded runs are not send-backs (BOS-3154)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Slow check", systemState: "review", stateChangedAt: ctx.ago(240) });
+    // Two real send-backs: below the threshold on their own.
+    for (const m of [60, 55]) await ctx.db.insert(ticketReviews).values({ ticketId: t.id, reviewer: "Jane", verdict: "changes_requested", comments: [], fingerprints: [], createdAt: ctx.ago(m) });
+    // Many check returns with no failing test: a time-out and a run GitHub cancelled as superseded.
+    const rows = [50, 45, 40, 35, 30, 25].map((m, i) => ({
+      companyId: ctx.companyId, projectId: t.projectId, ticketId: t.id, kind: "pre_review", scope: "quick", commit: `c${i}`, tree: `t${i}`,
+      state: i % 2 ? "cancelled" : "timed_out", reason: i % 2 ? "superseded by a newer run" : "check timed out, no failing test", queuedAt: ctx.ago(m), endedAt: ctx.ago(m - 1),
+    }));
+    await ctx.db.insert(checkJobs).values(rows);
+    await ctx.watchdog.run();
+    const open = await ctx.db.select().from(watchdogFlags).where(and(eq(watchdogFlags.ticketId, t.id), eq(watchdogFlags.rule, "review_loop"), eq(watchdogFlags.status, "open")));
+    expect(open).toHaveLength(0);
   });
 
   it("wakes the Scrum Master once per sweep with every due problem, and not at all when nothing trips", async () => {

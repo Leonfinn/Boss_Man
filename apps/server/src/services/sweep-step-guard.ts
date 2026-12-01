@@ -42,6 +42,29 @@ export type StepGuardOpts = {
   homeCompany?: () => Promise<string | null>;
 };
 
+/**
+ * BOS-3150: a timed-out step is not cancelled (above), so the next pass would start the same work again on top of it; on
+ * 30 Nov the "check hold" step's runner requests piled up that way while the runner was busiest. Made once per sweep
+ * service (it outlives a pass): a step wrapped with `alone(name, fn)` is not started while its earlier run is still going,
+ * and that pass counts it as failed (its work isn't being done), so a run that never ends still raises the card after
+ * FAIL_PASSES passes instead of going quiet.
+ */
+export function stepAlone(clock: () => number = Date.now) {
+  const startedAt = new Map<string, number>(); // step name -> when its unfinished run started; lost on restart, harmless because a restart ends that run too
+  return function alone<T>(name: string, fn: () => Promise<T>): () => Promise<T> {
+    return async () => {
+      const since = startedAt.get(name);
+      if (since !== undefined) throw new Error(`its run from an earlier pass is still going (${Math.round((clock() - since) / 1000)} s), so it was not started again`);
+      startedAt.set(name, clock());
+      try {
+        return await fn();
+      } finally {
+        startedAt.delete(name);
+      }
+    };
+  };
+}
+
 /** One guard per sweep pass: wrap each step with `step`, then call `finish` once. */
 export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
   const before = await readCounts(db).catch(() => ({}) as Record<string, number>);

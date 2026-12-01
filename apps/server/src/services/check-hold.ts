@@ -15,6 +15,12 @@ import { systemMoveTicket } from "./ticket-transition.js";
 import { tellOnce } from "./tell-once.js";
 import type { PreflightHoldState } from "./ci-preflight.js";
 
+/**
+ * BOS-3150: at most this many branch heads are read per standing-sweep pass. Each is a runner request; on 30 Nov 13 tickets
+ * with live checks, each read as a fetch and a full diff, ran the sweep step past its 20 s limit. The rest wait a minute.
+ */
+export const SWEEP_HEADS_MAX = 10;
+
 export type CheckHoldDeps = {
   /** Opens the review round for a ticket that was held (requests the reviews its tier needs and wakes the reviewers). */
   openReviews: (ticketId: string) => Promise<unknown>;
@@ -129,18 +135,26 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
   async function sweepProgress(): Promise<{ held: number; returned: number }> {
     const out = { held: 0, returned: 0 };
     if (!deps.branchHead) return out;
-    const live = await db.selectDistinct({ ticketId: checkJobs.ticketId }).from(checkJobs).where(and(eq(checkJobs.kind, "pre_review"), inArray(checkJobs.state, ["queued", "running"])));
+    // Oldest live check first, so the cap below serves the longest waits first.
+    const live = await db.select({ ticketId: checkJobs.ticketId }).from(checkJobs).where(and(eq(checkJobs.kind, "pre_review"), inArray(checkJobs.state, ["queued", "running"]))).orderBy(asc(checkJobs.queuedAt));
     if (!live.length) return out;
-    const rows = await db.select().from(tickets).where(and(inArray(tickets.id, live.map((l) => l.ticketId)), inArray(tickets.systemState, ["in_progress", "review"]), isNull(tickets.mergedAt), eq(tickets.noCode, false)));
-    const own = await withOwnRun(rows);
+    const order = [...new Set(live.map((l) => l.ticketId))];
+    const found = await db.select().from(tickets).where(and(inArray(tickets.id, order), inArray(tickets.systemState, ["in_progress", "review"]), isNull(tickets.mergedAt), eq(tickets.noCode, false)));
+    const own = await withOwnRun(found);
+    // BOS-3150: everything that can be told from the database is told before any branch head is read (a runner request per
+    // ticket): only an In progress ticket that could move in (no run of its own, every before-merge criterion reported) or a
+    // held one whose agent runs again needs its head, and at most SWEEP_HEADS_MAX of them per pass.
+    // A request_check made mid-work queues the same job as one on finished work. Only a ticket whose agent has reported every
+    // before-merge criterion is taken to be finished; any other stays In progress, so the reviews never open on unfinished code.
+    const finished = (t: (typeof found)[number]) => missingVerdicts(readCriteria(t.acceptanceCriteria), t.stateNote, "before").length === 0;
+    const candidate = (t: (typeof found)[number]) => (t.systemState === "in_progress" && !own.has(t.id) && finished(t)) || (t.systemState === "review" && !!t.checkHoldAt && own.has(t.id));
+    const byId = new Map(found.map((t) => [t.id, t]));
+    const rows = order.map((id) => byId.get(id)).filter((t): t is (typeof found)[number] => !!t && candidate(t)).slice(0, SWEEP_HEADS_MAX);
     for (const t of rows) {
       const head = await deps.branchHead(t.id).catch(() => null);
       if (!head) continue;
       const [job] = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, t.id), eq(checkJobs.kind, "pre_review"), eq(checkJobs.commit, head), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
-      // A request_check made mid-work queues the same job as one on finished work. Only a ticket whose agent has reported every
-      // before-merge criterion is taken to be finished; any other stays In progress, so the reviews never open on unfinished code.
-      const finished = missingVerdicts(readCriteria(t.acceptanceCriteria), t.stateNote, "before").length === 0;
-      if (t.systemState === "in_progress" && job && !own.has(t.id) && finished) {
+      if (t.systemState === "in_progress" && job) {
         // Through moveTicket (BOS-922): no hooks, so no review round opens and no reviewer is woken until the check passes.
         const at = now();
         const moved = await moveTicket(db, t.id, "review", { from: ["in_progress"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: only its quick check was left", fields: { checkHoldAt: at }, now: at }).then((r) => r.changed, () => false);
