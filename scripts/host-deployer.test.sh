@@ -1147,6 +1147,7 @@ if [[ $1 == stats ]]; then # stats --no-stream --format {{.MemUsage}} <id>
   echo "$FAKE_STATS"; exit 0
 fi
 if [[ $1 == inspect && $3 == *compose.project* ]]; then echo bmtest; exit 0; fi # the project label (BOS-487)
+if [[ $1 == inspect && $3 == *Config.Env* ]]; then cat "$W/env.$4" 2>/dev/null || true; exit 0; fi # BOS-3038: the image's environment, one NAME=value per line, from $W/env.<container id>
 if [[ $1 == inspect && $3 == "{{.State.StartedAt}}" ]]; then # the start time of the database (BOS-487)
   echo "docker inspect $*" >>"$DL"; cat "$W/started.db" || true; exit 0
 fi
