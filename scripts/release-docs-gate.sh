@@ -8,11 +8,13 @@
 #                                             heading and the wording check below all use it.
 #   release-docs-gate.sh prev                 the commit the newest GitHub release was made from (empty when none)
 #   release-docs-gate.sh covered <sha>        is a recorded docs check good for that commit? (exit 0 or 1, reason on stderr)
+#   release-docs-gate.sh newest-covered [n]   the newest of main's last n (30) first-parent commits that is covered; what a
+#                                             pressed run with a blank commit box releases (fails with what to do, on stderr)
 #   release-docs-gate.sh check <version> <sha> [prev-sha]
 #                                             the whole gate: prints one "file:line: reason" per problem, then one line
 #                                             "Release blocked: ..." and exits 1; exits 0 when everything is fine.
 #
-# The three rules (all read from the git tree of <sha>, not the working copy):
+# The three rules (read from the git tree of <sha>, not the working copy; rule 3's line comes from main, see below):
 # 1. Stage wording. README.md and the other root guides, docs/*.md, the website source (apps/site/src), the description
 #    of every package.json and the GitHub "About" text (when the API gives it) must not name an OLDER stage than the one
 #    being released ("alpha" in a beta). CHANGELOG.md is left out: it is the history. A real mention that is not about the
@@ -25,6 +27,9 @@
 #    commit that comes after the code it covers, so "no older than the release commit" would refuse every single week. A
 #    code commit after the checked sha means nobody has compared the docs with it yet, so that commit is not released
 #    (release-pick.sh uses the same rule to choose the newest commit that is covered).
+#    BOS-3203: the line is read from main's newest commit (RELEASE_DOCS_RECORD_REF, default origin/main), not from the commit
+#    being released. Read from the released commit, the line had to be in it, and other code always merged between the
+#    check and the line's own merge, so no commit was ever covered (release #8). Rules 1 and 2 still read the released commit.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,10 +60,22 @@ older_words() {
   esac
 }
 
-# The checked sha written in the CHANGELOG at commit $1; prints it, or returns 1 with the reason on stderr.
+# Where the "Docs checked up to" line is read from (BOS-3203): main's newest commit, not the commit being released. The line
+# reaches main through the merge line, after other code has merged, so a released commit that had to hold it was never
+# covered (release #8, 1 Dec 2026: no commit on main passed). Read from main, the line covers its checked commit X and any
+# later docs-only commits, wherever on main the line itself landed. Falls back to the released commit's own tree only when
+# the ref is missing (a local copy with no origin/main): that is the stricter, older rule, never a looser one.
+record_ref() {
+  local ref="${RELEASE_DOCS_RECORD_REF:-origin/main}"
+  if git rev-parse --verify -q "$ref^{commit}" >/dev/null; then echo "$ref"; else echo "$1"; fi
+}
+
+# The checked sha written in the CHANGELOG (on main, see record_ref) for releasing commit $1; prints it, or returns 1 with
+# the reason on stderr.
 checked_sha() {
-  local text n
-  text="$(git show "$1:$CHANGELOG" 2>/dev/null)" || { echo "$CHANGELOG is missing at ${1:0:12}" >&2; return 1; }
+  local text n src
+  src="$(record_ref "$1")"
+  text="$(git show "$src:$CHANGELOG" 2>/dev/null)" || { echo "$CHANGELOG is missing at ${src:0:12}" >&2; return 1; }
   n="$(printf '%s\n' "$text" | grep -cE '^<!-- Docs checked up to [0-9a-f]{7,40} -->$' || true)"
   if [ "$n" = 0 ]; then echo "$CHANGELOG has no line \"<!-- Docs checked up to <sha> -->\"" >&2; return 1; fi
   if [ "$n" != 1 ]; then echo "$CHANGELOG has $n \"Docs checked up to\" lines, it must have exactly one" >&2; return 1; fi
@@ -80,7 +97,14 @@ cmd_covered() {
   local sha="${1:?commit}" checked full bad="" f
   checked="$(checked_sha "$sha")" || return 1
   full="$(git rev-parse --verify -q "$checked^{commit}")" || { echo "the docs-checked sha $checked is not in this repository's history" >&2; return 1; }
-  git merge-base --is-ancestor "$full" "$sha" || { echo "the docs-checked sha ${full:0:12} is not an ancestor of ${sha:0:12}" >&2; return 1; }
+  if ! git merge-base --is-ancestor "$full" "$sha"; then
+    if git merge-base --is-ancestor "$sha" "$full"; then
+      echo "docs were checked up to ${full:0:12}, which is newer than ${sha:0:12}" >&2
+    else
+      echo "the docs-checked sha ${full:0:12} is not an ancestor of ${sha:0:12}" >&2
+    fi
+    return 1
+  fi
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     path_is_docs "$f" || { bad="$f"; break; }
@@ -89,6 +113,24 @@ cmd_covered() {
     echo "docs were last checked up to ${full:0:12}, and a later commit changed $bad, which is not a docs file" >&2
     return 1
   fi
+}
+
+# What to do when no commit can be released, one sentence. Shared by `newest-covered` and the gate's refusal.
+RECORD_HINT="Nothing to press yet: the Release Manager must compare the docs with a newer main commit and record it (the \"Docs checked up to\" line in $CHANGELOG), then press Release again with the commit box blank."
+
+# The newest commit on main's first-parent line that a recorded docs check covers (BOS-3203). A pressed run with a blank
+# commit box releases this, as the weekly run does (release-pick.sh), not main's newest commit, which is almost never
+# covered while main moves. Fails with one plain line saying why and what to do.
+cmd_newest_covered() {
+  local depth="${1:-${RELEASE_PICK_DEPTH:-30}}" ref sha why first_why=""
+  ref="$(record_ref HEAD)"
+  while read -r sha; do
+    [ -n "$sha" ] || continue
+    if why="$(cmd_covered "$sha" 2>&1)"; then echo "$sha"; return 0; fi
+    [ -n "$first_why" ] || first_why="$why"
+  done < <(git rev-list --first-parent -n "$depth" "$ref")
+  echo "No commit among main's newest $depth has its docs checked (${first_why:-no commits}). $RECORD_HINT" >&2
+  return 1
 }
 
 # "path:line: text" hits of an older stage word in the tree of $1; allowlisted ones removed.
@@ -159,15 +201,30 @@ cmd_check() {
   fi
 
   # 3. Docs checked.
+  local todo=""
   if ! why="$(cmd_covered "$sha" 2>&1)"; then
     echo "$CHANGELOG: $why"
     problems+=("docs check not recorded for this commit: $why")
+    # BOS-3203: say what to press instead. A checked commit exists: leave the box blank (the run then picks it). None: the
+    # Release Manager records a check first.
+    # The suggested commit must also pass the image label gate, or the next press is refused there (1 Dec 2026: the
+    # recorded check named a commit from before the week's labels landed).
+    local ok label="$HERE/changelog-label.sh"
+    if ok="$(cmd_newest_covered 2>/dev/null)" && [ "$ok" != "$sha" ]; then
+      if [ -x "$label" ] && ! RELEASE_NOTES_FILE="$CHANGELOG" "$label" check "$version" "$prev" "$ok" >/dev/null 2>&1; then
+        todo=" The newest commit whose docs were checked, ${ok:0:12}, does not hold the \"In image $version\" labels. $RECORD_HINT (Record it on a commit that holds the labels.)"
+      else
+        todo=" To release now: run Release again with the commit box blank; it takes ${ok:0:12}, the newest commit whose docs were checked."
+      fi
+    else
+      todo=" $RECORD_HINT"
+    fi
   fi
 
   if [ "${#problems[@]}" -gt 0 ]; then
     local joined="" p
     for p in "${problems[@]}"; do joined="${joined:+$joined; }$p"; done
-    echo "Release blocked: $joined"
+    echo "Release blocked: $joined.$todo"
     return 1
   fi
   echo "release-docs-gate: ok for $version ($stage) at ${sha:0:12}"
@@ -186,6 +243,7 @@ case "${1:-}" in
   stage-of) shift; stage_of "${1:?version}" || { echo "release-docs-gate: can't tell the stage of '$1'" >&2; exit 1; } ;;
   prev) cmd_prev ;;
   covered) shift; cmd_covered "$@" ;;
+  newest-covered) shift; cmd_newest_covered "$@" ;;
   check) shift; cmd_check "$@" ;;
-  *) sed -n '2,12p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,15p' "$0" >&2; exit 2 ;;
 esac

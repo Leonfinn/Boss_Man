@@ -165,6 +165,33 @@ reset; good "$C1"; touch "$S/fake/uncovered/$C1" "$S/fake/ci/$C1"
 out="$(pick)"
 case "$out" in skip=*) ;; *) fail "nothing new since the release is a skip, got: $out" ;; esac
 
+# 9. BOS-3203, release #8's shape with the real docs gate. The Release Manager checked the docs at X (which holds the What's
+# new lines); code merged while his "Docs checked up to X" line waited in the merge line; the line landed (L); a test-only
+# commit is main's head. Before BOS-3203 the gate read the line from the commit being released, so no commit was covered
+# and the weekly run refused. Now the line is read from main: X is covered and picked.
+G9="$S/repo9"; mkdir -p "$G9/apps/server/src" "$G9/packages/shared/test"
+git -C "$G9" init -q -b main
+git -C "$G9" config user.email t@example.com; git -C "$G9" config user.name t
+c9() { git -C "$G9" add -A; git -C "$G9" commit -qm "$1"; git -C "$G9" rev-parse HEAD; }
+echo one >"$G9/apps/server/src/a.ts"; printf "# What's new\n\n## 1 January 2026\n\n- Old line.\n" >"$G9/CHANGELOG.md"
+R9="$(c9 "the last release")"
+printf "# What's new\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" >"$G9/CHANGELOG.md"
+X9="$(c9 "what's new for the release")"
+echo two >"$G9/apps/server/src/a.ts"; c9 "code merged meanwhile" >/dev/null
+printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$X9" >"$G9/CHANGELOG.md"
+L9="$(c9 "docs checked up to X")"
+echo t >"$G9/packages/shared/test/w.test.ts"; H9="$(c9 "test-only head")"
+git -C "$G9" update-ref refs/remotes/origin/main "$H9"
+reset; echo "$R9" >"$S/fake/target"; for c in "$X9" "$L9" "$H9"; do good "$c"; done
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+[ "$(field "$out" sha)" = "$X9" ] || fail "release #8's shape: the weekly pick should release the checked commit X, got: $out ($(cat "$S/err"))"
+
+# BOS-3203: a pressed run with a blank commit box takes the newest checked commit (release-docs-gate.sh newest-covered), and
+# it does so before resolve-commit checks the commit, so main's newest commit is never released unchecked.
+awk '/release-docs-gate.sh newest-covered/{if(!n)n=NR} /publish-images.sh resolve-commit/{if(!r)r=NR} END{exit !(n && r && n < r)}' "$REPO_ROOT/.github/workflows/release.yml" \
+  || fail "release.yml's pressed path must take a blank commit box from newest-covered, before resolve-commit"
+
 # --- notes -------------------------------------------------------------------------------------------------------------
 N="$REPO_ROOT/scripts/release-notes.sh"
 notes="$(cd "$G" && "$N" "$C1" "$C4")"

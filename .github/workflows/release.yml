@@ -2,10 +2,10 @@ name: Release
 
 # The owner's "beta" button (BOS-973, plan: BOS-935, DR-050): Actions > Release > Run workflow, branch main, type a
 # version such as 0.1.0-beta.1. It builds nothing. It takes the images the Publish workflow already built and signed
-# for the newest commit on main (or, when the optional "commit" box holds the full 40-character sha of an older green
-# main commit whose images are published, for that commit: main moves every few minutes while the merge line is busy),
-# gives them the version tag and the moving "beta" tag in every registry, and signs and
-# publishes release.json, the list of exact image digests per architecture that the updater (BOS-941) trusts.
+# for the newest commit on main whose docs were checked (BOS-3203, scripts/release-docs-gate.sh newest-covered; main's
+# newest commit or a little older), or, when the optional "commit" box holds the full 40-character sha of an older green
+# main commit whose images are published, for that commit (main moves every few minutes while the merge line is busy),
+# gives them the version tag and the moving "beta" tag in every registry, and signs and publishes release.json, the list of exact image digests per architecture that the updater (BOS-941) trusts.
 # Settings are the same as publish.yml (docs/25-published-images.md).
 #
 # The weekly beta (BOS-2662): GitHub starts this workflow by itself once a week (the cron line below), with no one pressing
@@ -26,7 +26,7 @@ on:
         required: true
         type: string
       commit:
-        description: "Optional: full 40-character sha of a commit on main whose images are published. Blank = main's newest commit"
+        description: "Optional: full 40-character sha of a commit on main whose images are published. Blank = the newest commit on main whose docs were checked"
         required: false
         default: ""
         type: string
@@ -175,6 +175,18 @@ jobs:
             input="$held"
             echo "::notice title=Resuming $VERSION::Its images were already tagged from commit $held, so this run finishes that release (the commit box was blank)."
           fi
+          # BOS-3203: run #8 released main's newest commit for a blank box, and the docs gate refused it: code merges after
+          # every docs check, so main's newest commit is almost never covered. A blank box now takes the newest commit whose
+          # docs were checked, as the weekly run does (release-pick.sh). None: refuse here, saying who acts and what to press.
+          if [ -z "$input" ]; then
+            if ! input="$(scripts/release-docs-gate.sh newest-covered 2> "$RUNNER_TEMP/err")"; then
+              echo "::error title=Release blocked: no commit with checked docs::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600)"; exit 1
+            fi
+            newest="$(git rev-parse origin/main)"
+            if [ "$input" != "$newest" ]; then
+              echo "::notice title=Releasing ${input:0:12}::The commit box was blank, so this run releases ${input:0:12}, the newest commit on main whose docs were checked (main's newest, ${newest:0:12}, has changes after that check)."
+            fi
+          fi
           # Refuses a commit that is not 40 hex or not on main, before anything is tagged.
           if ! SHA="$(scripts/publish-images.sh resolve-commit "$input" "$GITHUB_SHA" 2> "$RUNNER_TEMP/err")"; then
             echo "::error title=Commit refused::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-400)"; exit 1
@@ -207,7 +219,8 @@ jobs:
           if ! out="$(scripts/release-docs-gate.sh check "$VERSION" "$SHA" 2>&1)"; then
             echo "$out"
             # The last line is the one-line reason; the lines above it are file:line. Annotations are readable without the log.
-            echo "::error title=Release blocked by the docs gate::$(printf '%s\n' "$out" | tail -n 1 | cut -c1-400)"
+            # 800: the reason ends with what to press instead (BOS-3203); 400 cut it off.
+            echo "::error title=Release blocked by the docs gate::$(printf '%s\n' "$out" | tail -n 1 | cut -c1-800)"
             exit 1
           fi
           echo "$out"
@@ -222,7 +235,7 @@ jobs:
           # have no image to tag. Here the label is only proven to have reached the commit that is tagged; before any tag.
           if ! out="$(scripts/changelog-label.sh check "$VERSION" "${RELEASE_PREV_SHA:-}" "$SHA" 2>&1)"; then
             echo "$out"
-            echo "::error title=Release blocked: What's new is not labelled for this image::$(printf '%s\n' "$out" | tail -n 1 | cut -c1-400)"
+            echo "::error title=Release blocked: What's new is not labelled for this image::$(printf '%s\n' "$out" | tail -n 1 | cut -c1-800)"
             exit 1
           fi
           echo "What's new entries of $VERSION carry their image label at ${SHA:0:12}."

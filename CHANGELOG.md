@@ -61,6 +61,11 @@ Release step: adding to this file is part of every release (Release Manager, on 
    button) refuses any commit that is after that sha and touched anything but docs (scripts/release-docs-paths.txt), has
    an older stage word in the docs, or has no new "What's new" entry, and it stops with a one-line reason.
    The weekly run is Tuesday 10:00 UTC: record the check before then, or that week's release is refused.
+   Since BOS-3203 the line is read from main's newest commit, not from the commit being released, so it does not matter
+   what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
+   one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
+   that already holds them, and record that commit's sha. A sha from before the labels landed releases a commit with no
+   labels, and the label gate refuses it. A pressed Release with the commit box blank takes the same checked commit.
 
 8. Label the week's entries, so the What's new page says which weekly version has each group of entries (BOS-2840, with the
    label format from 2/3 and the gate from BOS-2841). On every Monday docs-vs-code check (BOS-2667), work out the next
