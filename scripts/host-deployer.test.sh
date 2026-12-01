@@ -716,9 +716,8 @@ if [[ $(id -u) == 0 ]]; then
   [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in group root left no stale line (BOS-2987)"
   has "$RO/deployer/outbox/host.json.stale" "group is root"
   chgrp "$gname" "$RO/src"
-  # 2. Primary group = the docker group is refused, found by name (the group exists from the case above; make it if a
-  #    host had it absent, so this case always runs where a docker group can be made).
-  getent group docker >/dev/null 2>&1 || groupadd docker
+  # 2. Primary group = the docker group is refused, found by name. The docker group exists by now: the docker-owner
+  #    case above makes it if the host had none.
   dgname="$(getent group docker | cut -d: -f1)"
   rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
   chgrp "$dgname" "$RO/src"
