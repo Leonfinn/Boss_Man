@@ -14,6 +14,18 @@ while IFS= read -r f; do
   tests+=("$f")
 done < <(git ls-files '*.test.sh')
 [ "$#" -eq 0 ] || tests=("$@")
+# BOS-3241: the tests are written for GNU Awk. On a machine whose awk is mawk (a stale check-worker or runner image) some
+# fail for that reason alone, and it looks like broken code on every branch. Say which awk this is, and when it is not GNU
+# Awk stop with a machine-fault line before any test runs (scripts/check-awk.sh). TEST_SHELL_ANY_AWK=1 lets a person run anyway.
+if [ "${#tests[@]}" -gt 0 ]; then
+  awk_rc=0
+  scripts/check-awk.sh --require || awk_rc=$?
+  if [ "$awk_rc" -eq 3 ]; then
+    echo "test-shell: FAILED: machine fault, no shell test ran (see the line above); this is not a test failure" >&2
+    exit 3
+  fi
+  [ "$awk_rc" -eq 0 ] || exit "$awk_rc"
+fi
 # BOS-2890: tests with root-only cases (the reporter's drop of privileges, the deploy lock and the fds). On GitHub, where
 # the runner has password-free sudo, each of these runs a second time as root with SHELL_TEST_AS_ROOT=1; elsewhere (a
 # laptop, our runners, the merge gate) only the ordinary run happens and those cases print "skipped: not root". The

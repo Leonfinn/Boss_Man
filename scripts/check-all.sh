@@ -260,6 +260,8 @@ BOSSMAN_CHECK_THREADS="${BOSSMAN_CHECK_THREADS:-$(BOSSMAN_CHECK_SLOTS="${SLOTS:-
 [[ "$BOSSMAN_CHECK_THREADS" =~ ^[1-9][0-9]{0,3}$ ]] || BOSSMAN_CHECK_THREADS=2
 export BOSSMAN_CHECK_THREADS GOMAXPROCS="${GOMAXPROCS:-$BOSSMAN_CHECK_THREADS}" RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-$BOSSMAN_CHECK_THREADS}" TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-$BOSSMAN_CHECK_THREADS}"
 echo "check-all: CPU budget $BOSSMAN_CHECK_THREADS threads per step (BOSSMAN_CHECK_THREADS)"
+# BOS-3241: name the awk of this machine in every log (the shell tests need GNU Awk; the shell-test step stops with a machine-fault line otherwise).
+"$(dirname "$self")/check-awk.sh" || true
 # One memory ceiling per check (BOS-1165; see scripts/check-mem-guard.mjs): the runner has one Docker limit for everything in it, and
 # without this a runaway check could take all of it. BOSSMAN_CHECK_MEMORY_MB sets it (default 6912 = 1.5 times the largest peak measured,
 # 4.5 GB; the slot is sized at 3 GB for the average; 0 = no ceiling, measure only). A nested check-all (the script tests) is already inside the outer check's ceiling.
