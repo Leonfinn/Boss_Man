@@ -7,7 +7,7 @@ import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
 import { RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable } from "@boss-man/shared";
-import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
+import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
@@ -2680,7 +2680,11 @@ export async function buildApp(opts: AppOptions) {
 
     owner.patch("/api/tickets/:id", async (req) => {
       const { id } = IdParam.parse(req.params);
-      const { costCapUsd, ...fields } = TicketFields.extend({ costCapUsd: z.number().positive().nullable() }).partial().parse(req.body);
+      // BOS-3263: a regular job's schedule and its pause switch; the schedule is checked by parseRecurSchedule, not by zod.
+      const { costCapUsd, recurSchedule: scheduleIn, ...rest } = TicketFields.extend({ costCapUsd: z.number().positive().nullable(), recurSchedule: z.unknown().nullable(), recurPaused: z.boolean() }).partial().parse(req.body);
+      const parsedSchedule = scheduleIn === undefined || scheduleIn === null ? null : parseRecurSchedule(scheduleIn);
+      if (parsedSchedule && !parsedSchedule.ok) throw new WorkError(422, parsedSchedule.error);
+      const fields = { ...rest, ...(scheduleIn === null ? { recurSchedule: null } : parsedSchedule?.ok ? { recurSchedule: parsedSchedule.schedule } : {}) };
       // DR-080: a Board drag into Blocked or Watching follows the same rule as set_ticket_state.
       if (fields.state || fields.columnId) {
         const refused = await ownerMoveRefusal(db, id, { state: fields.state, columnId: fields.columnId });
