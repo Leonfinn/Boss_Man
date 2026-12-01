@@ -39,3 +39,29 @@ it("lists the flagged runs under the warning, with agent, ticket, model and reco
   const item = await screen.findByText(/Brains · DEV-7 · claude-opus-4-1 · \$24\.00 recorded/);
   expect(item.textContent).toContain("2026-11-20");
 });
+
+it("says when the list is cut to its newest 200 of a larger count", async () => {
+  const monthStart = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            monthMicros: 0,
+            totalMicros: 0,
+            ticketCostCapMicros: null,
+            monthlyCapMicros: null,
+            monthStart,
+            plan: [],
+            topTickets: [],
+            costCheck: { outOfBand: 250, checked: 5, skipped: [] },
+            flaggedRuns: [{ id: "r1", agent: "Brains", ticket: "DEV-7", model: "claude-opus-4-1", recordedMicros: 24_000_000, endedAt: "2026-11-20T10:00:00Z" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    ),
+  );
+  render(<ProjectBudget project={project} />);
+  expect(await screen.findByText(/Which runs they are \(newest 1 of 250\)/)).toBeTruthy();
+});
