@@ -1112,10 +1112,21 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
       report_stale "the checkout's group is root; the report is not run with group root"; return 1
     fi
     # The docker group's gid is looked up by NAME, never a fixed number: TrueNAS, a Proxmox VM or LXC and plain Linux
-    # put it at whatever gid that host chose. A host with no docker group (`getent` empty, or no number) skips this
-    # check, so an ordinary host without a docker group still reports.
-    dgid="$(getent group docker 2>/dev/null | cut -d: -f3)" || dgid=""
-    if [[ $dgid =~ ^[0-9]{1,10}$ ]] && ((gid == dgid)); then
+    # put it at whatever gid that host chose. Only a CONFIRMED absence of the group ("no such group", getent exit 2)
+    # lets an ordinary checkout report; any other outcome fails closed (Freddy's round 1). A lookup that errors
+    # (NSS/LDAP down, exit 1) or prints something that is not `<name>:...:<gid>:` must refuse, because its empty
+    # result is otherwise indistinguishable from "no docker group" and would let a docker-gid checkout through.
+    local dgid="" dgrc=0
+    if dgout="$(getent group docker 2>/dev/null)"; then dgrc=0; else dgrc=$?; fi
+    if ((dgrc == 2)); then
+      : # no such group: the host has no docker group, so there is no docker gid to refuse
+    elif ((dgrc == 0)) && [[ $dgout =~ ^docker:[^:]*:([0-9]{1,10}): ]]; then
+      dgid="${BASH_REMATCH[1]}"
+    else
+      printf 'host reporting skipped: could not find the docker group to check the checkout %s (exit %s), so it cannot be shown safe to start with that group.\n' "$REPO" "$dgrc" >&2
+      report_stale "the docker group could not be looked at; the host facts are skipped"; return 1
+    fi
+    if [[ -n $dgid ]] && ((gid == dgid)); then
       printf 'host reporting skipped: the checkout %s has the docker group (gid %s) as its group, and a report started with it as its primary group could reach the Docker socket.\n' "$REPO" "$dgid" >&2
       report_stale "the checkout's group is the docker group; the report is not started with access to Docker"; return 1
     fi

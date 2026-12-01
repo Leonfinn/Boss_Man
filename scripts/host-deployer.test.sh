@@ -758,14 +758,38 @@ if [[ $(id -u) == 0 ]]; then
     has "$RO/deployer/outbox/host.json.stale" "docker group"
     chgrp "$owner_group" "$RO/src"
   fi
-  # 3. An ordinary primary group (the owner's own) still reports, so the refusal never fires on a normal install and a
-  #    host with no docker group at all is handled (the by-name lookup finds nothing and skips). The group here is the
-  #    owner's own, never root or docker.
+  # 3. An ordinary primary group (the owner's own) still reports, so the refusal never fires on a normal install. The
+  #    group here is the owner's own, never root or docker, and the docker group exists by now.
   rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "an ordinary-group checkout failed to report (BOS-2987)"; }
   [[ -s $RO/deployer/outbox/host.json ]] || fail "an ordinary-group checkout published no report (BOS-2987)"
   hasnt "$T/out" "group is root"
   hasnt "$T/out" "docker group"
+  # 4. A host with NO docker group still reports (Freddy's round 1: the docker-owner case above always creates the
+  #    group, so without this nothing proves the "no such group" branch). Run the deployer with a `getent` on PATH that
+  #    answers 2 only for `group docker` and passes every other lookup to the real getent.
+  mkdir -p "$T/nodg"
+  mkgen() { # exit code for `group docker`: every other lookup is the real getent's
+    # shellcheck disable=SC2016 # this is the fake getent's own script body: its "$1"/"$2"/"$@" expand when it runs
+    printf '#!/usr/bin/env bash\nif [[ $1 == group && $2 == docker ]]; then exit %s; fi\nexec %s "$@"\n' "$1" "$(command -v getent)" >"$T/nodg/getent"
+    chmod 755 "$T/nodg/getent"
+    sed "s#^export PATH=.*#export PATH=$T/nodg:\$PATH#" "$here/host-deployer.sh" >"$T/nodg/hd.sh"; chmod +x "$T/nodg/hd.sh"
+  }
+  mkgen 2
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$T/nodg/hd.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "a host with no docker group failed to report (BOS-2987)"; }
+  [[ -s $RO/deployer/outbox/host.json ]] || { cat "$T/out"; fail "a host with no docker group published no report (BOS-2987)"; }
+  hasnt "$T/out" "could not find the docker group"
+  # 5. A lookup that ERRORS (NSS down, exit 1) fails closed (Freddy's round 1): the empty result must not be mistaken
+  #    for "no docker group", so nothing is published and the panel says why.
+  mkgen 1
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$T/nodg/hd.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "an errored docker-group lookup still published a report (BOS-2987)"
+  has "$T/out" "could not find the docker group"
+  [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "an errored docker-group lookup left no stale line (BOS-2987)"
+  has "$RO/deployer/outbox/host.json.stale" "could not be looked at"
+  rm -rf "$T/nodg"
   # Jane's blocking (symlink hole): the reporter runs as the checkout's owner and must not be able to write into, or
   # replace, the folder root hands the docker facts over in. Root makes and fills $run/docker itself (755, files 644)
   # before the drop; the owner can read it but not write or swap it. A fake reporter tries both, as the owner, and
