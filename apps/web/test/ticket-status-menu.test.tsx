@@ -57,9 +57,9 @@ describe("the Status menu leaves out moves the server refuses (BOS-3158)", () =>
     expect(menu()["Blocked"]).toBe(false);
   });
 
-  it("keeps Watching on a check ticket whose build merged, and greys Blocked", async () => {
-    await show({ ...base, systemState: "blocked", checksParentMerged: true }, () => json({}));
-    expect(menu()["Watching"]).toBe(false);
+  it("greys Blocked on a check ticket whose build merged (stored as Watching)", async () => {
+    await show({ ...base, systemState: "watching" }, () => json({}));
+    expect(menu()["Watching"]).toBe(true); // greyed because it is the current state
     expect(menu()["Blocked"]).toBe(true);
   });
 
