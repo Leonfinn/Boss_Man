@@ -617,6 +617,32 @@ host
 : >"$D/inbox/check"; host
 [[ $(jget "$D/outbox/available.json" tip) == "$c1" ]] || fail "inbox/check did not refresh the offer"
 [[ ! -e $D/inbox/check ]] || fail "inbox/check was left behind"
+# BOS-3194: the tick's own git (g: the ls-remote that reads main and the fetch that follows) starts the ssh the checkout
+# names, and a background child of that ssh must not inherit the deploy lock (fd 9): it would keep the lock after the tick
+# and stop every later tick at `flock -n 9`. The fake core.sshCommand leaves a detached child running (started before the
+# transport runs, so it is already there when git finishes; no wait is needed), then serves the local origin, so the fetch
+# succeeds and the offer is refreshed. Each child's PID is recorded; the cleanup stops those PIDs only.
+cat >"$T/fd/lockfetchssh" <<'SH'
+#!/usr/bin/env bash
+setsid sleep 600 >"$LOCKKID_DIR/lock-kid.out" 2>&1 &
+printf '%s\n' "$!" >>"$LOCKKID_DIR/lock-kid.pids"
+cmd="${*: -1}"
+exec sh -c "git ${cmd#git-}"
+SH
+chmod +x "$T/fd/lockfetchssh"
+git -C "$T/src" config core.sshCommand "$T/fd/lockfetchssh"
+git -C "$T/src" remote set-url origin "ssh://someone@git.example.test$T/origin.git"
+rm -f "$T/lock-kid.pids"
+printf '{"tip":"stale"}\n' >"$D/outbox/available.json"
+: >"$D/inbox/check"; LOCKKID_DIR="$T" host
+lock_free=1; flock -n "$D/lock" true || lock_free=0
+[[ -s $T/lock-kid.pids ]] || fail "the tick's git never ran the fake core.sshCommand (BOS-3194)"
+while read -r kid; do kill "$kid" || true; done <"$T/lock-kid.pids"
+[[ $(jget "$D/outbox/available.json" tip) == "$c1" ]] || fail "the tick did not fetch through the fake core.sshCommand (BOS-3194): $(cat "$T/out")"
+((lock_free)) || fail "a background child of the tick's git ssh kept the deploy lock (BOS-3194)"
+git -C "$T/src" config --unset core.sshCommand
+git -C "$T/src" remote set-url origin "$T/origin.git"
+rm -f "$D/state/repo-probe"
 conf 0
 
 # 1c. The default layout: with no BOSSMAN_BACKUP_DIR the backups live in the install folder itself, so that one
