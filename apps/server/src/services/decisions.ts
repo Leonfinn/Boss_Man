@@ -3,7 +3,7 @@
 // whatever was waiting on it. The open queue is ranked by an explainable score (R20).
 import { randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
-import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, recheckBackBy as backByAt, recheckLine, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
+import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, recheckBackBy as backByAt, recheckLine, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
 import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
@@ -396,6 +396,9 @@ export type Withdrawal ={ by: "ceo" | "system"; agentId?: string; name?: string;
  * choice: dropping one as a "duplicate" would take away that choice.
  */
 const STALE_ONLY_WITHDRAW_TYPES = new Set(["review_loop", "check_stuck"]);
+
+/** BOS-3183: the most cards one raise_decision `replaces` list may close. */
+export const REPLACES_MAX = 10;
 
 /**
  * Withdraws the open "must merge first" cards the carried-work gate raised on this ticket (BOS-733) once every
@@ -1970,6 +1973,37 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   }
 
   /**
+   * BOS-3183: the open card that takes an agent's question card's place, when the CEO's withdraw names it (`replacedBy`
+   * card:<id>) and it is on the same ticket. A reworded repeat is not an exact duplicate (cardSubject), so this is the way
+   * to close the older versions. Null when the withdraw doesn't qualify; the usual stale or duplicate rules then apply.
+   * Only plain question cards qualify (type "question": never a plan, alert, permission or an owner-only type), and the replacement must
+   * keep the question at least as close to the owner: an ownerOnly card needs an ownerOnly replacement, and a card that
+   * reached the owner needs one that reaches them too, so a swap can never move an owner's question to the CEO.
+   */
+  async function replacingCardOnSameTicket(d: typeof decisions.$inferSelect, replacement: Replacement | undefined): Promise<typeof decisions.$inferSelect | null> {
+    if (!replacement) return null;
+    const rb = parseReplacedBy({ reason: "reason read by the caller", ...replacement });
+    if (!rb.ok || rb.replacedBy.kind !== "card" || rb.replacedBy.id === d.id) return null;
+    type Q = { type?: string; plan?: boolean; ownerOnly?: string; ticketId?: unknown; ladder?: { ticketId?: string | null } };
+    const plain = (x: typeof decisions.$inferSelect) => {
+      const c = x.context as Q;
+      return x.kind === "question" && c.type === "question" && c.plan !== true && !isSystemCard(x);
+    };
+    const ticketOf = (x: typeof decisions.$inferSelect) => {
+      const c = x.context as Q;
+      return typeof c.ticketId === "string" ? c.ticketId : (c.ladder?.ticketId ?? null);
+    };
+    if (!plain(d)) return null;
+    const [n] = await db.select().from(decisions).where(and(eq(decisions.id, rb.replacedBy.id), eq(decisions.companyId, d.companyId), eq(decisions.status, "open")));
+    if (!n || !plain(n)) return null;
+    const ticket = ticketOf(d);
+    if (!ticket || ticketOf(n) !== ticket) return null;
+    if ((d.context as Q).ownerOnly && !(n.context as Q).ownerOnly) return null;
+    if (reachedOwner(d) && !reachedOwner(n)) return null;
+    return n;
+  }
+
+  /**
    * What this run already decided about the same tool ask (same title and command), for a repeat that
    * comes back as a new request (BOS-376). An Allow once within the last few minutes settles the repeat;
    * a Deny, now or inside that window, means the repeat is a new card. Null when this run has said
@@ -2308,7 +2342,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       return { outcome, rule, decisionId: row?.id ?? null };
     },
 
-    async raise(input: { /** The open question card this one replaces (BOS-1193): it closes as superseded in the same call. Your own card, or any card for the CEO. */ replaces?: string; companyId: string; agentId: string | null; question: string; options: string[]; recommended: string; blocksTicketId?: string; /** Other tickets this one card holds too, so one answer releases them all (BOS-1591). */ alsoBlocksTicketIds?: string[]; /** Hold blocksTicketId's merge until this is answered (BOS-1078). */ holdsMerge?: boolean; triedFirst?: string; steps?: string[]; stepSources?: Array<StepSource | null>; stillNeeded?: string; ownerMustDo?: boolean; /** BOS-1660: the opening of a card with steps. */ opening?: CardOpening; approveSummary?: string; lint?: CardLint; setsUp?: Addon; /** Checkable conditions that close the card by itself (BOS-1161), already validated by the tool. */ clearWhen?: ClearWhen[]; /** The after-merge criteria this card settles, 0-based indexes into the ticket's list (BOS-963). */ criterionIndexes?: number[]; /** What each option means for those criteria (BOS-1155). */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** The ticket's plan (BOS-531): stored on the ticket; approving the card sets planApprovedAt. */ plan?: string; doAfter?: OrderLink[]; doBefore?: OrderLink[]; resetsOnRestart?: boolean; /** Why only the owner can take this card (BOS-1318); it stays on the owner's queue. */ ownerOnly?: OwnerOnlyKind; /** The one-line reason an owner_choice card is the owner's. */ ownerOnlyWhy?: string; /** An agent's card via raise_decision (BOS-1318): goes to the CEO first unless it needs the owner. Plans and system cards leave it out and keep their routing. */ ceoFirst?: boolean; /** BOS-1797: the card asks what Boss Man's record has a value for; with ceoFirst it goes to the CEO first. */ recordSays?: boolean; /** BOS-2085: stored as goLive on the card, with the commit it names. */ goLive?: boolean; releasesCommit?: string; /** BOS-2742: options that need a screenshot attached; each must be one of the options. */ attachOptions?: string[]; /** BOS-2798: options that need text in the note; each must be one of the options. */ noteOptions?: string[] }) {
+    async raise(input: { /** The open question card this one replaces (BOS-1193): it closes as superseded in the same call. Your own card, or any card for the CEO. BOS-3183: a list closes every one of them. */ replaces?: string | string[]; companyId: string; agentId: string | null; question: string; options: string[]; recommended: string; blocksTicketId?: string; /** Other tickets this one card holds too, so one answer releases them all (BOS-1591). */ alsoBlocksTicketIds?: string[]; /** Hold blocksTicketId's merge until this is answered (BOS-1078). */ holdsMerge?: boolean; triedFirst?: string; steps?: string[]; stepSources?: Array<StepSource | null>; stillNeeded?: string; ownerMustDo?: boolean; /** BOS-1660: the opening of a card with steps. */ opening?: CardOpening; approveSummary?: string; lint?: CardLint; setsUp?: Addon; /** Checkable conditions that close the card by itself (BOS-1161), already validated by the tool. */ clearWhen?: ClearWhen[]; /** The after-merge criteria this card settles, 0-based indexes into the ticket's list (BOS-963). */ criterionIndexes?: number[]; /** What each option means for those criteria (BOS-1155). */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** The ticket's plan (BOS-531): stored on the ticket; approving the card sets planApprovedAt. */ plan?: string; doAfter?: OrderLink[]; doBefore?: OrderLink[]; resetsOnRestart?: boolean; /** Why only the owner can take this card (BOS-1318); it stays on the owner's queue. */ ownerOnly?: OwnerOnlyKind; /** The one-line reason an owner_choice card is the owner's. */ ownerOnlyWhy?: string; /** An agent's card via raise_decision (BOS-1318): goes to the CEO first unless it needs the owner. Plans and system cards leave it out and keep their routing. */ ceoFirst?: boolean; /** BOS-1797: the card asks what Boss Man's record has a value for; with ceoFirst it goes to the CEO first. */ recordSays?: boolean; /** BOS-2085: stored as goLive on the card, with the commit it names. */ goLive?: boolean; releasesCommit?: string; /** BOS-2742: options that need a screenshot attached; each must be one of the options. */ attachOptions?: string[]; /** BOS-2798: options that need text in the note; each must be one of the options. */ noteOptions?: string[] }) {
       // BOS-1318: where this card goes. Decided by routeAgentCard from the card's structure, never its wording.
       if (input.ownerOnly === "owner_choice" && !input.ownerOnlyWhy?.trim()) throw new AnswerError("ownerOnly owner_choice needs ownerOnlyWhy: one line saying why this choice is the owner's.");
       // DR-078 (BOS-2798): an agent's option that promises a hand-over ("output pasted in my note", "link below") must be
@@ -2325,14 +2359,17 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (route.tier === "ceo") ceoRow = ceo;
       }
       // A card this one replaces (BOS-1193): checked before anything is written, so a wrong id changes nothing.
-      let replaced: { id: string; question: string; companyId: string } | null = null;
-      if (input.replaces) {
-        const [old] = await db.select().from(decisions).where(and(eq(decisions.id, input.replaces), eq(decisions.companyId, input.companyId), eq(decisions.status, "open")));
-        if (!old) throw new AnswerError("replaces: no open card with that ID in your company.");
+      // BOS-3183: one id or a list; every card is checked before any is closed, so one wrong id changes nothing.
+      const replacedAll: Array<{ id: string; question: string; companyId: string }> = [];
+      const replaceIds = [...new Set(typeof input.replaces === "string" ? [input.replaces] : (input.replaces ?? []))];
+      if (replaceIds.length > REPLACES_MAX) throw new AnswerError(`replaces: at most ${REPLACES_MAX} cards at once.`);
+      for (const replaceId of replaceIds) {
+        const [old] = await db.select().from(decisions).where(and(eq(decisions.id, replaceId), eq(decisions.companyId, input.companyId), eq(decisions.status, "open")));
+        if (!old) throw new AnswerError(`replaces: no open card with ID ${replaceId} in your company.`);
         const [me] = input.agentId ? await db.select({ role: agents.role }).from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))) : [];
         if (!me || (me.role !== "ceo" && old.raisedByAgentId !== input.agentId)) throw new AnswerError("replaces: you can only replace a card you raised.");
         if (old.kind !== "question" || (old.context as { type?: string }).type !== "question") throw new AnswerError("replaces: only a question card can be replaced this way; a plan card is replaced by submitting the new plan.");
-        replaced = old;
+        replacedAll.push(old);
       }
       // Ordering links may only point at open cards in the raiser's own company (BOS-625).
       const after = await keepOpenInCompany(db, input.companyId, input.doAfter, "doAfter");
@@ -2365,7 +2402,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             .where(and(eq(decisions.companyId, input.companyId), eq(decisions.status, "open"), eq(decisions.raisedByAgentId, input.agentId), eq(decisions.kind, "question"), sql`${decisions.context}->>'type' = 'question'`, sql`${decisions.context}->>'plan' is null`, input.blocksTicketId ? sql`${decisions.context}->>'ticketId' = ${input.blocksTicketId}` : sql`${decisions.context}->>'ticketId' is null`));
           const sameChoices = (o: (typeof same)[number]) => o.recommendedOption === input.recommended && [...((o.options as string[] | null) ?? [])].sort().join("\u0000") === [...input.options].sort().join("\u0000");
           const repeats = same.filter((o) => similarQuestion(o.question, input.question) && sameChoices(o)).sort((a, b) => a.id.localeCompare(b.id));
-          if (repeats.length && (!replaced || !repeats.some((o) => o.id === replaced!.id))) {
+          if (repeats.length && !repeats.some((o) => replacedAll.some((r) => r.id === o.id))) {
             if (raced) lostToId = repeats[0]!.id;
             else repeatedId = repeats[0]!.id;
           }
@@ -2421,7 +2458,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // BOS-3050 (F1): a ticket this frees gets the "unblocked" wake, so its "Starts when X has a free slot" note is booked,
         // not left to the idle-slot sweep.
         const closeDeps = { markRead: (id: string, when: Date) => markDecisionNotificationRead(db, id, when), release: (id: string) => releaseIfFree(id), now, notify: feed };
-        if (replaced) await closeCardBySystem(db, replaced, `superseded by ${raised.row.id}`, closeDeps).catch((err) => log(`closing the replaced card ${replaced!.id} failed: ${(err as Error).message}`));
+        for (const old of replacedAll) await closeCardBySystem(db, old, `superseded by ${raised.row.id}`, closeDeps).catch((err) => log(`closing the replaced card ${old.id} failed: ${(err as Error).message}`));
         // A racer that lost the advisory lock closes its own card: the winner's card is the one the owner keeps, so two
         // raises at once leave one open card. Any other repeat is a later raise, and the older card closes (BOS-1193).
         if (raised.lostToId) await closeCardBySystem(db, raised.row, `superseded by ${raised.lostToId}`, closeDeps).catch((err) => log(`closing the repeated card ${raised.row.id} failed: ${(err as Error).message}`));
@@ -3433,7 +3470,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // A folded account card (account_limit) can name several agents' live failures, and `cardInvalidReason` sees only
       // its first raise's ticket, so it stays out of this: it closes itself once the cause is gone (BOS-469).
       const ownerTierInfo = ctx.ladder?.rung === "owner" && isSystemCard(d) && ctx.type !== "check_stuck" && !OWNER_ONLY_ANSWER_TYPES.has(ctx.type) && !STALE_ONLY_WITHDRAW_TYPES.has(ctx.type) && (ctx as { decisionsKind?: string }).decisionsKind !== "alert:account_limit";
-      if (ctx.ladder?.rung === "owner" && !ownerTierInfo) throw new AnswerError("This alert is already with the owner, so it isn't yours to withdraw. Leave it for them.");
+      // BOS-3183: an agent's question that another open card on the same ticket replaces (reworded repeats) may go even when
+      // it reached the owner or is ownerOnly; the owner gets the "withdrawn, replaced by" notice below.
+      const replacingCard = await replacingCardOnSameTicket(d, input.replacement);
+      if (ctx.ladder?.rung === "owner" && !ownerTierInfo && !replacingCard) throw new AnswerError("This alert is already with the owner, so it isn't yours to withdraw. Leave it for them.");
       if (ownerTierInfo && !(await cardInvalidReason(db, d))) throw new AnswerError("This alert is with the owner. Clear it only once it is stale (its ticket is done or merged, or the card is otherwise dead).");
       // A permission request holds a live run and is the owner's alone: the CEO never withdraws it,
       // stale or not. It expires on its own (BOS-149).
@@ -3453,8 +3493,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (!(await cardInvalidReason(db, d))) {
           throw new AnswerError("This card is the owner's own choice. Withdraw it only when its ticket is finished or merged.");
         }
-      } else if (!direct && !inRecheck && !(await cardInvalidReason(db, d)) && !(await isDuplicate(d))) {
-        throw new AnswerError("This card is the owner's. Withdraw it only when it is dead (its ticket is finished or merged) or a duplicate of another open card.");
+      } else if (!direct && !inRecheck && !replacingCard && !(await cardInvalidReason(db, d)) && !(await isDuplicate(d))) {
+        throw new AnswerError("This card is the owner's. Withdraw it only when it is dead (its ticket is finished or merged), a duplicate of another open card, or replaced by another open question card on the same ticket (replacedBy card:<id>).");
       }
       const withdrawal: Withdrawal = { by: "ceo", agentId: input.agentId, name: ceo.name, note, at: now().toISOString() };
       // DR-058 B, after the checks above so a card the CEO may not withdraw is refused for that reason first.
@@ -3479,8 +3519,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // otherwise. A ticket is never blocked on a decision nobody can answer.
       const freed = await db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id));
       if (freed.length) {
-        const subject = await cardSubject(d);
-        const sibling = subject ? await openSibling(d, subject) : null;
+        // BOS-3183: a card replaced by another hands its holds to that card, so the ticket still waits on the question.
+        const subject = replacingCard ? null : await cardSubject(d);
+        const sibling = replacingCard ?? (subject ? await openSibling(d, subject) : null);
         for (const f of freed) {
           if (sibling) {
             const [already] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, f.blockedTicketId), eq(ticketDependencies.blockerDecisionId, sibling.id)));
