@@ -11,6 +11,8 @@ type Record_ = {
   /** The newest queued or running check (BOS-3137); absent from a server older than that. */
   currentCheck?: { state: string; what: TicketCheck["what"] } | null;
   filesChanged: number | null;
+  /** BOS-3123: set when the branch changes GitHub workflows: their new CI steps have not run yet. */
+  workflowWarning?: string | null;
 };
 
 const RESULT = { pass: "passed", fail: "failed", stuck: "stuck" } as const;
@@ -71,6 +73,11 @@ export function TicketRecord({ ticketId }: { ticketId: string }) {
           ) : null}
         </li>
         )}
+        {hasCode && r.workflowWarning ? (
+          <li data-testid="record-workflow-warning" style={{ color: "var(--amber-ink, var(--red-ink))" }}>
+            {r.workflowWarning}
+          </li>
+        ) : null}
       </ul>
     </section>
   );

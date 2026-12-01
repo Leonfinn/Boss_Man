@@ -6,7 +6,7 @@ import { checkRequestService, CheckRequestError } from "./services/check-request
 import { checkQueue } from "./services/check-queue.js";
 import { setKeyResultValue } from "./services/key-result-readings.js";
 import { failedChecksText } from "./services/check-failures.js";
-import { FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
+import { changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -1493,6 +1493,10 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
       // BOS-2907: GitHub's images job per architecture and how far install-images.test.sh got, for Docker-only criteria.
       const imagesLines = await review.imagesJobLines(ticketId, scope.companyId);
       const liveLine = await goLiveLine(db, t);
+      // BOS-3123: an unmerged branch that changes GitHub workflows says its new CI steps have not run yet.
+      const workflowLine = t.branch && !t.mergeCommit && ["in_progress", "review", "blocked"].includes(t.systemState)
+        ? await review.diff(t.id, scope.companyId).then((d) => workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path))), () => "")
+        : "";
       // One page covers the whole thing, description through conversation, so a long owner message is
       // followed rather than cut; the whole text is paged by offset, and a long line is split and continued.
       const head = [
@@ -1509,6 +1513,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
         ...(liveLine ? [liveLine] : []),
         ...(t.systemState === "blocked" && t.blockedUntil ? [`Blocked until ${t.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${t.blockedUntilReason ? `: ${t.blockedUntilReason}` : ""}.`] : []),
         t.branch ? `Branch: ${t.branch}${row.repoUrl ? ` in ${row.repoUrl}` : ""}${t.mergeCommit ? `, merged as ${t.mergeCommit}` : ", not merged"}.` : "No branch yet.",
+        ...(workflowLine ? [`WARNING: ${workflowLine}`] : []),
         "",
         "## Description",
         t.body || "(none)",
