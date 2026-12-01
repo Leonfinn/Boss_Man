@@ -925,12 +925,13 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "runs",
     {
       description:
-        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write) and costMicros (millionths of a dollar, summed from the run's cost records; 0 when none); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500).",
+        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price.",
       inputSchema: {
         action: z.enum(["list", "message", "stop", "history"]),
         from: z.string().max(40).optional(),
         to: z.string().max(40).optional(),
         limit: z.number().int().min(1).max(500).optional(),
+        costCheck: z.enum(["out_of_band"]).optional(),
         runId: z.string().uuid().optional(),
         message: z.string().max(20_000).optional(),
         interrupt: z.boolean().optional(),
@@ -946,11 +947,11 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         if (from >= to) return fail("from must be before to.");
         if (to.getTime() - from.getTime() > 14 * 86_400_000) return fail("Ask for at most 14 days at a time.");
         const rows = await db
-          .select({ id: runsTable.id, agent: agents.name, number: tickets.number, origin: runsTable.origin, model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens })
+          .select({ id: runsTable.id, agent: agents.name, number: tickets.number, origin: runsTable.origin, model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, costCheck: runsTable.costCheck })
           .from(runsTable)
           .leftJoin(agents, eq(agents.id, runsTable.agentId))
           .leftJoin(tickets, eq(tickets.id, runsTable.ticketId))
-          .where(and(eq(runsTable.companyId, scope.companyId), sql`${runsTable.endedAt} is not null`, sql`${runsTable.startedAt} >= ${from}`, sql`${runsTable.startedAt} < ${to}`))
+          .where(and(eq(runsTable.companyId, scope.companyId), sql`${runsTable.endedAt} is not null`, sql`${runsTable.startedAt} >= ${from}`, sql`${runsTable.startedAt} < ${to}`, input.costCheck === "out_of_band" ? eq(runsTable.costCheck, "out_of_band") : undefined))
           .orderBy(desc(runsTable.startedAt))
           .limit(input.limit ?? 100);
         const ref = await refsOf(db, scope.companyId);

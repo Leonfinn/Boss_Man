@@ -199,6 +199,28 @@ export function wrapUpBannerText(m: { runs: number; checks?: number; wrapSince?:
   );
 }
 
+/**
+ * BOS-3240: the trial banner's runner sentence, from the server's one answer (BOS-1648's runnerUpdateNeed), never
+ * "if its build changed how the runners work". Needed names the tickets that touch the runners; not needed names the
+ * server-only ones; can't tell is the answer's own fault text (the server's sync has already woken the CEO about it).
+ * `pressBlocked` (BOS-2701): the button can't take a press now, so "needed" says the card follows instead of "press".
+ */
+export function trialRunnerLine(ru: SelfDeployView["runnerUpdate"], pressBlocked = false): string | null {
+  if (!ru) return null;
+  const MAX = 10;
+  const list = (refs: string[]) => (refs.length > MAX ? `${refs.slice(0, MAX).join(", ")} and ${refs.length - MAX} more` : refs.join(", "));
+  if (ru.state === "unknown") return ru.words;
+  if (ru.state === "needed") {
+    const named = ru.tickets.length ? `: ${list(ru.tickets)}` : "";
+    return pressBlocked
+      ? `Runner update needed${named}. Boss Man raises a card for it when the trial ends.`
+      : `Runner update needed${named}. Press Build and update runners now to queue it for when the trial ends, or Boss Man raises a card for it then.`;
+  }
+  return ru.tickets.length
+    ? `No runner update needed: the changes in this update (${list(ru.tickets)}) are server-only.`
+    : "No runner update needed: the runners were already built from a version that has everything this one runs.";
+}
+
 /** BOS-2672: the reply to a Build and update runners press that was queued. The status box says when it starts, once. */
 export const RUNNER_QUEUED_REPLY = "Runner update queued; the status above says when it starts.";
 /** BOS-2859: the reply to a press that went ahead now. The press is the approval (no card); the status box shows its progress. */
