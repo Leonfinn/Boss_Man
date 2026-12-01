@@ -1,7 +1,18 @@
 import { mkdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { API, openApp, stubApi, launch, startVite, type Page } from "./real-page";
+import { API, stubApi, launch, startVite, type Page } from "./real-page";
+
+// Drives the real headless Chromium (playwright) at the owner's devices and a 390 px phone, so the stripe of pixels
+// measured is the browser's own layout, not jsdom's zeros.
+const playwright = (() => {
+  try {
+    return createRequire(import.meta.url)("playwright") as { chromium: { launch: (o?: { executablePath?: string }) => Promise<unknown> } };
+  } catch {
+    return null;
+  }
+})();
 
 // BOS-3164: on a phone, tapping a "Where work stands" strip link scrolled so the lane's heading sat on the very last line
 // of the screen, with none of its cards showing, so it looked as though nothing happened. The tap now puts the lane's
@@ -34,7 +45,7 @@ const board: BoardFixture = {
   ...base,
   columns: [
     ...base.columns,
-    { id: "colwatch", name: "Watching", systemState: "watching", wipLimit: null, tickets: [watchTicket("w1", 900), watchTicket("w2", 901)] },
+    { id: "colwatch", name: "Watching", systemState: "watching", wipLimit: null, tickets: Array.from({ length: 12 }, (_, i) => watchTicket(`w${i}`, 900 + i)) },
   ],
 };
 const api = { ...API, "/api/projects/p1/board": board };
@@ -73,6 +84,11 @@ const shot = async (page: Page, dir: string | undefined, name: string) => {
 describe.skipIf(skip)("a strip link lands a lane at the top (BOS-3164, real board)", () => {
   it("styles.css gives the lane heading the scroll margin the jump relies on", () => {
     expect(css).toMatch(/\.lane, \.lane-head h2 \{ scroll-margin-top: 12px; \}/);
+  });
+
+  it("playwright chromium is what the geometry below is measured in", () => {
+    // Nothing to drive without it; the suite skips rather than fails where no browser is installed.
+    expect(playwright === null ? skip : typeof playwright.chromium.launch).toBe(skip ? true : "function");
   });
 
   // The ticket's criteria: 390 px (a phone) and 1550 px (a desktop). At each, a before shot, the tap, then the after shot
