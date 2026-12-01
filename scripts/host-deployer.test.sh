@@ -190,20 +190,10 @@ fdreport_facts() { # dir: fills <dir>-facts from the fake docker, as root's read
       grep -q ' running$' <<<"$tids" && dkr "$1" exec "$(head -n1 <<<"$tids" | cut -d' ' -f1)" tailscale status --json
     fi
   done
-  # BOS-2919: docker system df, at most once a day, kept in a day stamp and copied under the same dk_key (stands in for
-  # root's state/ cache). Mirrors report_docker_facts so the parity check (host-report.test.sh 2a) still holds.
-  local dfday dfcache="$1-df-cache.txt" dfstamp="$1-df-cache.day" dfnow
-  dfnow="$(date -u +%Y-%m-%d)"
-  dfday="$(cat "$dfstamp" 2>/dev/null)" || dfday=""
-  if [[ $dfday != "$dfnow" ]] || [[ ! -s $dfcache ]]; then
-    if dfout="$(timeout 10 "$1/docker" system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' 2>/dev/null)" && [[ -n $dfout ]]; then
-      printf '%s' "$dfout" >"$dfcache" 2>/dev/null || true
-      printf '%s' "$dfnow" >"$dfstamp" 2>/dev/null || true
-    fi
-  fi
-  if [[ -s $dfcache ]]; then
-    cp -f "$dfcache" "$fdir/$(printf 'docker.%s' "$(printf '%s\0' system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' | sha256sum | cut -c1-24)").txt" 2>/dev/null || true
-  fi
+  # BOS-2919: docker system df, at most once a day, recorded under the same dk_key (the real deployer keeps the read in
+  # state/ and copies it each tick; here dkr records it like every other read). Mirrors report_docker_facts so the parity
+  # check (host-report.test.sh 2a) still holds. dkr is the helper above, which already carries its test-lines-ok marker.
+  dkr "$1" system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}'
 }
 req() { # target commit [id]: write a request the way the server does
   # Build the id first and check it, so a failed node start under load stops here with a clear message.
