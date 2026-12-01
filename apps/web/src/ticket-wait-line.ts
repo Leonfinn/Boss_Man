@@ -22,7 +22,8 @@ export type WaitLineTicket = {
  * (the Board's lane name, a day only, since the job runs on its day); any other ticket is "Blocked until 5 Dec, 17:37".
  * The reason's own full stop is not doubled ("Runs every Saturday." never becomes "Runs every Saturday..").
  */
-export function blockedUntilWords(t: { recurring?: boolean | null; blockedUntil: string; blockedUntilReason?: string | null }, now: number = Date.now()): string {
+export function blockedUntilWords(t: { recurring?: boolean | null; blockedUntil?: string | null; blockedUntilReason?: string | null }, now: number = Date.now()): string {
+  if (!t.blockedUntil) return "";
   const parked = !!t.recurring && isParkedByDate(t, now);
   const reason = t.blockedUntilReason?.trim();
   return `${parked ? `Parked until ${dayWords(t.blockedUntil)}` : `Blocked until ${dayAndTimeWords(t.blockedUntil)}`}${reason ? `: ${reason}` : ""}${reason && /[.!?]$/.test(reason) ? "" : "."}`;
