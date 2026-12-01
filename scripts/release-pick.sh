@@ -12,7 +12,9 @@
 #   or, when green commits exist but none has a recorded docs check (BOS-2666; the run fails so the CEO hears of it)
 #     refuse=<one-line reason>
 # A commit also needs a recorded docs check: release-docs-gate.sh covered (every commit since the "Docs checked up to"
-# sha touches docs only). So the newest covered commit is released, not simply the newest green one.
+# sha touches docs only). So the newest covered commit is released, not simply the newest green one. A covered commit whose
+# .github/workflows/ differ from main's is passed over too (GitHub refuses that release; BOS-3203): after a workflow change
+# the refusal says the docs check must name a commit from after it.
 #
 # A commit qualifies when ALL hold: the CI workflow (ci.yml) passed on it as a push; every image in PUBLISH_IMAGES is in the
 # first registry under its sha tag for linux/amd64 and linux/arm64; and `publish-images.sh verify` accepts every image
@@ -79,7 +81,7 @@ cmd_pick() {
   fi
   version="$core-beta.$((n + 1))"
 
-  local uncovered="" why
+  local uncovered="" wf_old="" why
   while read -r sha; do
     [ -n "$sha" ] || continue
     ci_passed "$sha" || { say "${sha:0:12}: main CI has not passed on it"; continue; }
@@ -90,6 +92,15 @@ cmd_pick() {
       [ -n "$uncovered" ] || uncovered="$sha"
       continue
     fi
+    # BOS-3203 (RCA-012 G1): a commit whose workflow files differ from main's can't be released by this workflow (GitHub
+    # answers 403, BOS-2602; resolve's workflows-match refuses it), so it is never picked, the same rule as
+    # `release-docs-gate.sh newest-covered`. After a workflow change the docs check must name a commit from after it.
+    if ! git diff --quiet "$sha" origin/main -- .github/workflows/; then
+      say "${sha:0:12}: its docs were checked, but main's workflow files changed after it, and GitHub refuses a release there"
+      [ -n "$uncovered" ] || uncovered="$sha"
+      [ -n "$wf_old" ] || wf_old="$sha"
+      continue
+    fi
     images_ready "$sha" || continue
     chosen="$sha"
     break
@@ -98,6 +109,10 @@ cmd_pick() {
   if [ -z "$chosen" ]; then
     # Green commits exist but none has a docs check: that is a refusal (the run fails, the CEO hears of it), not a quiet skip.
     if [ -n "$uncovered" ] && ! { [ -n "$prev" ] && { [ "$uncovered" = "$prev" ] || git merge-base --is-ancestor "$uncovered" "$prev" 2>/dev/null; }; }; then
+      if [ -n "$wf_old" ]; then
+        echo "refuse=Weekly release refused: docs were last checked up to ${wf_old:0:12}, but main's workflow files changed after it, and GitHub refuses a release from a commit whose workflow files differ. The Release Manager must record a docs check (the \"Docs checked up to\" line in CHANGELOG.md) for a main commit from after the workflow change."
+        return 0
+      fi
       echo "refuse=Weekly release refused: no commit since ${tag:-the start} has a recorded docs check (the Release Manager's \"Docs checked up to\" line in CHANGELOG.md is missing or older than a code change). Newest green commit: ${uncovered:0:12}."
       return 0
     fi
@@ -116,5 +131,5 @@ cmd_pick() {
 
 case "${1:-}" in
   pick) shift; cmd_pick "$@" ;;
-  *) sed -n '2,18p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,20p' "$0" >&2; exit 2 ;;
 esac

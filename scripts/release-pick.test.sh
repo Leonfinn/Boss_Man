@@ -187,6 +187,25 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 [ "$(field "$out" sha)" = "$X9" ] || fail "release #8's shape: the weekly pick should release the checked commit X, got: $out ($(cat "$S/err"))"
 
+# 10. BOS-3203 (RCA-012 G1): a workflow change merges after the checked commit X. GitHub refuses a release from a commit
+# whose workflow files differ from main's, so X is no longer picked: a refusal saying the docs check must name a commit from
+# after the workflow change (before, X was picked and resolve's workflows-match failed the run later).
+mkdir -p "$G9/.github/workflows"; echo "on: push" >"$G9/.github/workflows/release.yml"; W10="$(c9 "workflow change")"
+git -C "$G9" update-ref refs/remotes/origin/main "$W10"
+good "$W10"
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+case "$out" in refuse=*"workflow files changed"*"after the workflow change"*) ;; *) fail "a checked commit older than a workflow change must be refused, got: $out" ;; esac
+[ -z "$(field "$out" sha)" ] || fail "a commit older than a workflow change must never be picked"
+# The Release Manager records a check of the workflow-change commit: it is picked.
+printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$W10" >"$G9/CHANGELOG.md"
+L10="$(c9 "docs checked up to the workflow change")"
+git -C "$G9" update-ref refs/remotes/origin/main "$L10"
+good "$L10"
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+[ "$(field "$out" sha)" = "$L10" ] || fail "with a check recorded after the workflow change, the newest covered commit is picked, got: $out ($(cat "$S/err"))"
+
 # BOS-3203: a pressed run with a blank commit box takes the newest checked commit (release-docs-gate.sh newest-covered), and
 # it does so before resolve-commit checks the commit, so main's newest commit is never released unchecked.
 awk '/release-docs-gate.sh newest-covered/{if(!n)n=NR} /publish-images.sh resolve-commit/{if(!r)r=NR} END{exit !(n && r && n < r)}' "$REPO_ROOT/.github/workflows/release.yml" \
