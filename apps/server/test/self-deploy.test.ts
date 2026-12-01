@@ -1910,9 +1910,42 @@ describe("no second Deploy card while an approved server update is on its way (B
     await c.selfDeploy.sync();
     const [d] = await c.open();
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    // The state that was missed: a deploy_wait row, no inbox file, no host status. Both the button and the poll read it.
     expect(await readdir(path.join(c.dir, "inbox"))).toEqual([]);
+    expect((await c.db.select().from(settings).where(eq(settings.key, "deploy_wait")))[0]?.value).toMatchObject({ phase: "waiting", origin: "approve", decisionId: d!.id });
     expect(await c.selfDeploy.deployLatest()).toMatchObject({ error: expect.stringContaining("already approved and waiting") });
     expect(await c.open()).toHaveLength(0);
+  });
+
+  it("holds the card through the standby window and the handover too, where a second approval is refused, and raises it when they end", async () => {
+    const c = (ctx = await setup());
+    await headroom(c, 8192);
+    await c.available();
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
+    await rm(path.join(c.dir, "inbox", "request.json"));
+    // The host just deployed B (ended now), so the update is live and in its standby window.
+    await c.status({ id: d!.id, result: "deployed", from_commit: A, to_commit: B, started: new Date(Date.now() - 60_000).toISOString(), ended: new Date().toISOString() });
+    await c.deployWait.step();
+    const row = async () => (await c.db.select().from(settings).where(eq(settings.key, "deploy_wait")))[0]?.value as { phase: string } | undefined;
+    expect((await row())?.phase).toBe("window");
+    const fresh = () => new Date(Date.now() + 60_000).toISOString();
+    await c.available({ deployed: B, tip: C, commits: [NEWER], checkedAt: fresh() });
+    await c.selfDeploy.sync();
+    expect(await c.open()).toHaveLength(0);
+    expect(await c.selfDeploy.deployLatest()).toMatchObject({ error: expect.stringContaining("already approved and in its standby window") });
+    // Handover to the runner update: the same.
+    await c.db.update(settings).set({ value: { ...(await row()), phase: "handover", handoverSince: new Date().toISOString() } }).where(eq(settings.key, "deploy_wait"));
+    await c.available({ deployed: B, tip: C, commits: [NEWER], checkedAt: fresh() });
+    await c.selfDeploy.sync();
+    expect(await c.open()).toHaveLength(0);
+    expect(await c.selfDeploy.deployLatest()).toMatchObject({ error: expect.stringContaining("already approved and handing over to the runner update") });
+    // Both are over: the card for what is newer than the live version comes.
+    await c.db.delete(settings).where(eq(settings.key, "deploy_wait"));
+    await c.available({ deployed: B, tip: C, commits: [NEWER], checkedAt: fresh() });
+    await c.selfDeploy.sync();
+    expect((await c.open()).map((x) => x.context)).toMatchObject([{ commit: C, fromCommit: B }]);
   });
 
   it("raises nothing from an offer written before the host's last server deploy ended, whatever version that deploy took", async () => {
@@ -2725,14 +2758,17 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
     expect(await c.selfDeploy.deployLatest()).toMatchObject({ decisionId: expect.any(String) });
   });
 
-  it("deployLatest still raises a card when the waiting approved update is for an older commit than the offered tip", async () => {
+  // BOS-3238: this test used to say the opposite ("still raises a card"), which is the 1 Dec duplicate: the host takes the newest
+  // checked commit from the approved one, so a card for the newer tip asks the owner about work the approval already carries.
+  it("deployLatest refuses, and raises no card, when the waiting approved update is for an older commit than the offered tip", async () => {
     const c = (ctx = await setup());
     await c.available();
     await c.selfDeploy.sync();
     const [d] = await c.open();
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy" });
     await c.available({ tip: C, commits: [{ sha: B, subject: "Add rate limiting" }, { sha: C, subject: "Newer work" }] });
-    expect(await c.selfDeploy.deployLatest()).toMatchObject({ decisionId: expect.any(String) });
+    expect(await c.selfDeploy.deployLatest()).toMatchObject({ error: expect.stringContaining(`already approved and waiting. The newest version that has passed its checks (${C.slice(0, 8)}) goes out with it`) });
+    expect(await c.open()).toHaveLength(0);
   });
 
   describe("the host deployer's report line", () => {

@@ -1180,17 +1180,30 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return { pressedAt: due.pressed, startsAt: trial?.endsAt ?? null, why };
   }
   /**
-   * BOS-3238: the approved server update that is not in the host's hands yet, so neither the inbox file nor the host's
-   * "running" report shows it: waiting for a quiet machine (deploy-wait.ts; a hand-applied wait sends nothing and is left
-   * out), or held behind a runner update. Null when none. (A request sent to the host is the inbox file, then the running
-   * report, which the callers already read; the wait's own "sent" row can outlive the host's answer, so it is not used.)
-   * While it exists it takes the newest passed version, so Boss Man raises no further Deploy card for a commit that merges meanwhile.
+   * BOS-3238: THE one answer to "is an approved server update on its way?", read by the poll (no new card) and by the
+   * "Deploy latest" button (no second card), so the two can't disagree again. Null when none. It is, in the order an
+   * update moves: waiting in the host's inbox; waiting for a quiet machine (deploy-wait.ts, "waiting", not a hand-applied
+   * one, which sends nothing and whose to-do is the owner's); held behind a runner update; running on the host; then the
+   * live update's standby window and its handover to the runner update (the wait refuses a second approval in both, "the
+   * host takes no other update", so a card raised then could not be answered; a newer card comes when they end).
+   * The wait's own "sent" row is not read: it can outlive the host's answer, and its two real states are the inbox and
+   * the running report. While one exists (before the window) it takes the newest passed version, so a commit that merges
+   * meanwhile needs no card of its own (`takesNewest`).
    */
-  async function approvedServerUpdate(): Promise<{ commit: string; phase: string } | null> {
+  async function serverUpdateUnderway(): Promise<{ commit: string; phase: string; takesNewest: boolean } | null> {
+    if (inboxFile && (await pending())) {
+      const req = await readJson(inboxFile, z.object({ target: z.string().optional(), commit: z.string().optional() }));
+      if (req && (req.target === "server" || req.target === undefined)) return { commit: req.commit ?? "", phase: "waiting", takesNewest: true };
+    }
     const wait = await getSetting<{ commit?: string; phase?: string; origin?: string }>(DEPLOY_WAIT_KEY);
-    if (wait && wait.origin !== "hand" && wait.phase === "waiting") return { commit: wait.commit ?? "", phase: "waiting for a quiet machine" };
+    if (wait && wait.origin !== "hand" && wait.phase === "waiting") return { commit: wait.commit ?? "", phase: "waiting", takesNewest: true };
     const held = await getSetting<HeldServer>(HELD_SERVER);
-    return held ? { commit: held.commit, phase: "waiting behind the runner update" } : null;
+    if (held) return { commit: held.commit, phase: "waiting", takesNewest: true };
+    const s = await status();
+    if (s?.result === "running" && s.target === "server") return { commit: s.to_commit, phase: "running", takesNewest: true };
+    if (wait?.phase === "window") return { commit: wait.commit ?? "", phase: "in its standby window", takesNewest: false };
+    if (wait?.phase === "handover") return { commit: wait.commit ?? "", phase: "handing over to the runner update", takesNewest: false };
+    return null;
   }
   /**
    * BOS-3238: closes each open one-click server card whose range starts at a version other than the one that runs now: an
@@ -2317,9 +2330,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // commit changes nothing the owner must decide: no second card (BOS-2561 only covered the host's inbox and running
       // report, and the button). When it ends, the offer is compared with what really went live (the check just above and
       // the stale-card sweep below), so the next card, if any, lists only what is newer than that.
-      const inFlight = await approvedServerUpdate();
+      const inFlight = await serverUpdateUnderway();
       if (inFlight) {
-        deps.log?.(`self-deploy: no new server card for ${short(a.tip)}; the approved update to ${short(inFlight.commit)} is ${inFlight.phase} and takes the newest passed version`);
+        deps.log?.(`self-deploy: no new server card for ${short(a.tip)}; the approved update to ${short(inFlight.commit)} is ${inFlight.phase}`);
         return woken;
       }
       // BOS-3238: an open one-click card whose range starts at a version that no longer runs (an update went in since it was
@@ -2401,26 +2414,14 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         const asked = await askHostToLook();
         return { error: `Already up to date (${short(a.deployed)}), checked ${a.checkedAt}.${asked ? " Looking at main again now: if something has just merged, the deploy question appears in Decisions within a minute or two." : ""}` } as const;
       }
-      // BOS-2561: an approved server update for this commit (or a newer one) that is waiting for the host or running has no open
-      // card, so "Try again" would raise a second Deploy card for it. Say so plainly instead. A request for a commit inside the
-      // offered range (older than the tip) does not count: the tip is a newer update.
-      let approved = "";
-      let phase = "";
-      if (inboxFile && (await pending())) {
-        const req = await readJson(inboxFile, z.object({ target: z.string().optional(), commit: z.string().optional() }));
-        if (req && (req.target === "server" || req.target === undefined)) [approved, phase] = [req.commit ?? a.tip, "waiting"];
-      }
-      if (!approved) {
-        const s = await status();
-        if (s?.result === "running" && s.target === "server") [approved, phase] = [s.to_commit || a.tip, "running"];
-      }
-      // BOS-3238: also while it waits for a quiet machine or behind a runner update (nothing is in the inbox yet).
-      if (!approved) {
-        const waiting = await approvedServerUpdate();
-        if (waiting?.commit) [approved, phase] = [waiting.commit, "waiting"];
-      }
-      if (approved && (approved === a.tip || !a.commits.some((c) => c.sha === approved))) {
-        return { error: `An update to ${short(approved)} is already approved and ${phase}. You don't need to press again.` } as const;
+      // BOS-2561 / BOS-3238: an approved server update that is on its way (see serverUpdateUnderway) has no open card, so "Try
+      // again" would raise a second Deploy card for it. Say so plainly instead. It makes no difference whether the approved
+      // commit is the tip or older: the host takes the newest version that has passed its checks, so the tip goes out with it
+      // (BOS-2561's test pinned "an older approved commit still gets a card", which is the 1 Dec duplicate). The poll uses the same rule.
+      const underway = await serverUpdateUnderway();
+      if (underway) {
+        const approved = underway.commit || a.tip;
+        return { error: `An update to ${short(approved)} is already approved and ${underway.phase}.${underway.takesNewest && approved !== a.tip ? ` The newest version that has passed its checks (${short(a.tip)}) goes out with it.` : ""} You don't need to press again.` } as const;
       }
       const open = (await openFor("server")).find((d) => (d.context as SelfDeployContext).commit === a.tip);
       const d = open ?? (await raise("server", a.tip, a.deployed, a, true));
