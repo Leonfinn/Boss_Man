@@ -191,6 +191,14 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_
 # it does so before resolve-commit checks the commit, so main's newest commit is never released unchecked.
 awk '/release-docs-gate.sh newest-covered/{if(!n)n=NR} /publish-images.sh resolve-commit/{if(!r)r=NR} END{exit !(n && r && n < r)}' "$REPO_ROOT/.github/workflows/release.yml" \
   || fail "release.yml's pressed path must take a blank commit box from newest-covered, before resolve-commit"
+# RCA-012 L2: the release job checks the workflow files again (the add-ons build can take an hour), before any version tag.
+awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /workflows-match "\$SHA"/{if(!w)w=NR} job=="release:" && /imagetools create -t/{if(!c)c=NR} END{exit !(w && c && w < c)}' "$REPO_ROOT/.github/workflows/release.yml" \
+  || fail "release.yml's release job must check workflows-match again before it tags anything"
+# RCA-012 L3: every run (not only the weekly one) signs the compose files of the commit it releases, which a blank box now
+# often makes older than main's head.
+# shellcheck disable=SC2016 # the workflow's own literal $RELEASE_SHA is matched, not expanded
+grep -qE '^          git checkout "\$RELEASE_SHA" -- docker-compose.images.yml ' "$REPO_ROOT/.github/workflows/release.yml" \
+  || fail "release.yml must take the signed compose files from the released commit on every run"
 
 # --- notes -------------------------------------------------------------------------------------------------------------
 N="$REPO_ROOT/scripts/release-notes.sh"

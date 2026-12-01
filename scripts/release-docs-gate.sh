@@ -122,14 +122,20 @@ RECORD_HINT="Nothing to press yet: the Release Manager must compare the docs wit
 # commit box releases this, as the weekly run does (release-pick.sh), not main's newest commit, which is almost never
 # covered while main moves. Fails with one plain line saying why and what to do.
 cmd_newest_covered() {
-  local depth="${1:-${RELEASE_PICK_DEPTH:-30}}" ref sha why first_why=""
+  local depth="${1:-${RELEASE_PICK_DEPTH:-30}}" ref sha why first_why="" wf_why=""
   ref="$(record_ref HEAD)"
   while read -r sha; do
     [ -n "$sha" ] || continue
-    if why="$(cmd_covered "$sha" 2>&1)"; then echo "$sha"; return 0; fi
+    if why="$(cmd_covered "$sha" 2>&1)"; then
+      # A commit whose workflow files differ from main's can't be released by this workflow (GitHub answers 403, BOS-2602),
+      # so it is never offered: after a workflow change, the docs check must name a commit from after it.
+      if git diff --quiet "$sha" "$ref" -- .github/workflows/; then echo "$sha"; return 0; fi
+      wf_why="docs were checked up to ${sha:0:12}, but main's workflow files changed after it, and GitHub refuses a release there"
+      continue
+    fi
     [ -n "$first_why" ] || first_why="$why"
   done < <(git rev-list --first-parent -n "$depth" "$ref")
-  echo "No commit among main's newest $depth has its docs checked (${first_why:-no commits}). $RECORD_HINT" >&2
+  echo "No commit among main's newest $depth has its docs checked (${wf_why:-${first_why:-no commits}}). $RECORD_HINT" >&2
   return 1
 }
 

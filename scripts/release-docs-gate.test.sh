@@ -202,6 +202,12 @@ echo "$out" | grep -q "a later commit changed apps/server/src/a.ts" || fail "L2'
 # A commit older than the checked one: refused, with a reason that says so.
 out="$(cd "$G" && "$GATE" covered "$PREV" 2>&1)" && fail "a commit before the checked one is not covered"
 echo "$out" | grep -q "newer than ${PREV:0:12}" || fail "should say the check is newer than the commit: $out"
+# A workflow file changes on main after X2: X2 can no longer be released (GitHub's 403, BOS-2602), so a blank box must not
+# take it (RCA-012 H3); the reason says so.
+mkdir -p "$G/.github/workflows"; echo "on: push" >"$G/.github/workflows/release.yml"; WF="$(commit "a workflow change")"
+git -C "$G" update-ref refs/remotes/origin/main "$WF"
+out="$(cd "$G" && "$GATE" newest-covered 2>&1)" && fail "a checked commit older than a workflow change must not be offered: $out"
+echo "$out" | grep -q "main's workflow files changed after it" || fail "should say the workflow files changed: $out"
 # No covered commit at all (the line on main names a commit after which only code came): plain words, what to do.
 echo "code 5" >"$G/apps/server/src/a.ts"; C5="$(commit "code")"
 changelog "$C5" "- A new thing you will notice."; commit "docs checked up to C5" >/dev/null

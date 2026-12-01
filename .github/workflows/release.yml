@@ -356,6 +356,16 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: The workflow files still match main's (checked again after the add-ons build, before any version tag)
+        env:
+          SHA: ${{ env.RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          # BOS-3203 (RCA-012 L2): `resolve` checked this, but the add-ons build can take an hour, and a workflow change that
+          # merges meanwhile makes GitHub refuse the release (HTTP 403) after the version tags are on the images (BOS-2602).
+          if ! scripts/publish-images.sh workflows-match "$SHA" 2> "$RUNNER_TEMP/err"; then
+            echo "::error title=Main's workflow files changed during this run::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged. The release must be of a commit from after that change: once the Release Manager has recorded its docs check, run Release again with the same version and the commit box blank."; exit 1
+          fi
       - name: Say plainly when the release has no add-ons runner image
         if: ${{ needs.addons.result != 'success' }}
         run: echo "::warning title=No add-ons runner image in this release::The add-ons runner image build ended '${{ needs.addons.result }}', so release.json does not list it. Installs with runner add-ons on keep the plain runner and are told so."
@@ -409,9 +419,10 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # A scheduled run may release a commit older than main's head, which is what is checked out: take the compose
-          # file as it was at the released commit, so it matches that release's images. (A pressed run is unchanged.)
-          if [ "$GITHUB_EVENT_NAME" = schedule ]; then git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml deploy/penpot.yml; fi
+          # Any run may release a commit older than main's head, which is what is checked out: take the compose files as
+          # they were at the released commit, so they match that release's images. BOS-3203: a pressed run with a blank box
+          # now takes the newest checked commit, often older than the head, so this is no longer for the weekly run only.
+          git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml deploy/penpot.yml
           # The image install needs all four images. Until the runner image is published (BOS-972) a release has no images.env;
           # say so and carry on, so the existing beta release is not held up.
           # BOS-1227: the updater is in the default stack, so the install files need it too.
