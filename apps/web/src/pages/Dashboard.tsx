@@ -17,6 +17,7 @@ import { NeedsYou, RightNow, healthLines, type HealthData } from "../components/
 import { MergesStuckBanner, brakeOffSummary, pausedSummary, slowSummary, stuckSummary, type MergeHealthView } from "../components/MergesStuckBanner";
 import { RunLabelLink } from "./Runs";
 import { StartBlockBar, useStartBlock } from "../components/StartBlock";
+import { ImportChecklist } from "../components/ImportChecklist";
 
 type Result = "running" | "succeeded" | "failed" | "other";
 type AgentCard = {
@@ -215,6 +216,8 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
       </header>
 
       <StartBlockBar block={startBlock} />
+
+      <ImportChecklist companyId={company.id} />
 
       {hasCode && <MergesStuckBanner stuck={stuck} slow={slow} paused={paused} brakeOff={merges.data && !company.paused ? brakeOffSummary(merges.data) : null} companyId={company.id} />}
 

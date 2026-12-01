@@ -21,6 +21,7 @@ import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js"
 import type { runnersService } from "../services/runners.js";
 import type { secretsService } from "../services/secrets.js";
 import type { setupService } from "../services/setup.js";
+import { importChecklist } from "../services/import-checklist.js";
 import { WorkError, type workService } from "../services/work.js";
 
 const Uuid = z.string().uuid();
@@ -288,6 +289,10 @@ export function projectRoutes(
   owner.get("/api/setup-progress", async () => setup.progress());
   owner.put("/api/setup-progress", async (req) => setup.save(z.object({ dismissed: z.boolean(), left: z.boolean(), step: z.number().int().min(0).max(10), companyId: Uuid.nullable(), work: z.enum(["docs", "code"]) }).partial().parse(req.body)));
   owner.get("/api/companies/:id/setup-checklist", async (req, reply) => (await setup.checklist(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
+
+  // BOS-3269: "Finish moving in", the one ordered list an import leaves the owner, each step ticked from live facts.
+  // Null (404) for a company that wasn't imported after this change, so an older company never grows a new list.
+  owner.get("/api/companies/:id/import-checklist", async (req, reply) => (await importChecklist(db, IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
 
   // BOS-2814: what keeps this company's agents from starting (a Claude account, who pays for the CEO, a running workspace).
   owner.get("/api/companies/:id/start-block", async (req, reply) => (await setup.startBlock(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));

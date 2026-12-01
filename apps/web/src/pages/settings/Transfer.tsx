@@ -261,7 +261,7 @@ export function ImportCompany({ go, onChanged }: { go: (to: string) => void; onC
       )}
       {done && (
         <div role="status" style={{ marginTop: 12 }}>
-          <p>{done.name} was imported. What's left (also on the Decisions page):</p>
+          <p>{done.name} was imported. Pick {done.name} at the top and open its dashboard: the "Finish moving in" list there has the steps in order, and each ticks itself as you go.</p>
           <ul>
             {done.checklist.map((x) => (
               <li key={x} style={{ whiteSpace: "pre-wrap" }}>

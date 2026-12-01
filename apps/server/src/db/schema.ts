@@ -27,6 +27,24 @@ const id = () => uuid("id").primaryKey().defaultRandom();
 const createdAt = () => timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
 const micros = (name: string) => bigint(name, { mode: "number" });
 
+/**
+ * BOS-3269: what an import left the owner to finish, stored on the company, so the "Finish moving in" list can tick
+ * each step from live facts instead of the import raising a separate card. Secrets carry their name and env name only,
+ * never a value. Empty lists mean that step had nothing to do (already ticked).
+ */
+export type ImportWishes = {
+  /** Secrets the owner must type in again: a global secret by this name, granted as envName to this company. */
+  secrets: Array<{ name: string; envName: string; agents: string[] }>;
+  /** Why this step is here for the owner to read; empty for a step with nothing to do. */
+  funding: { agents: string[] };
+  /** Imported agents to unpause once their model and instructions are checked. */
+  unpause: { agents: string[] };
+  /** Private or stack network addresses the company's services need, by the service's name; done when its row is trusted. */
+  network: Array<{ name: string; address: string }>;
+  /** Tickets the import parked in Backlog; done when each has left Backlog. */
+  parkedTickets: Array<{ id: string; title: string; ref: string | null }>;
+};
+
 // ---------- Owner and sessions ----------
 
 export const owners = pgTable("owners", {
@@ -118,6 +136,16 @@ export const companies = pgTable("companies", {
   /** Tickets are referred to as PREFIX-number (e.g. HOL-12); one sequence per company, handed out by a database trigger. */
   ticketPrefix: text("ticket_prefix"),
   nextTicketNumber: integer("next_ticket_number").notNull().default(1),
+  /**
+   * BOS-3269: set when the company came in through an import after this change. Null for every company made
+   * another way and for every import from before it, so those companies get no "Finish moving in" list.
+   */
+  importedAt: timestamp("imported_at", { withTimezone: true }),
+  /**
+   * BOS-3269: what the import left the owner to finish, for the "Finish moving in" list (services/import-checklist.ts).
+   * Secrets are listed by name and env name only, never a value.
+   */
+  importWishes: jsonb("import_wishes").$type<ImportWishes>(),
   createdAt: createdAt(),
 });
 

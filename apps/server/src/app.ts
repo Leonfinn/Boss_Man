@@ -133,6 +133,7 @@ import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, scheduler
 import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
 import { applyPackage, ImportError, previewPackage, readPackage } from "./services/company-import.js";
+import { importChecklist } from "./services/import-checklist.js";
 import { mcpRoutes } from "./mcp.js";
 import { PrivateDetailsRejected, privateDetailsService } from "./services/private-details.js";
 import { scanListReader, type ScanListWarning } from "./services/scan-list.js";
@@ -2549,12 +2550,9 @@ export async function buildApp(opts: AppOptions) {
         return importErrors(reply)(err);
       }
       for (const pageId of done.wikiPageIds) semantic.enqueue(done.companyId, pageId);
-      // The company is already saved and its id is what the caller needs. A failure while raising the
-      // checklist card must not turn a successful import into an error reply with no company id (BOS-927):
-      // log it and still return the import's result.
-      await decisionsSvc
-        .raise({ companyId: done.companyId, agentId: null, question: `${done.name} was imported. Left to do:\n${done.checklist.map((x) => `- ${x}`).join("\n")}`, options: ["Done"], recommended: "Done" })
-        .catch((err) => app.log.error({ err, companyId: done.companyId }, "import checklist card failed"));
+      // BOS-3269: the import no longer raises a separate "Left to do" card. The one ordered "Finish moving in" list on
+      // the company page replaces it: it ticks each step from live facts (services/import-checklist.ts). Nothing here
+      // can fail the import, and the company id is what the caller needs.
       if (launch.enabled)
         void launch.start(done.companyId).catch((err) =>
           notes.notify({ companyId: done.companyId, agentId: null, level: "flag", title: `${done.name}'s runner didn't start`, body: (err as Error).message, link: "#/settings" }).catch(() => {}),
