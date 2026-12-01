@@ -49,6 +49,28 @@ describe("run transcripts (R43)", () => {
     expect((await c.get(`/api/runs/${randomUUID()}/transcript`)).statusCode).toBe(404);
   });
 
+  it("reads one run's cost records (run.cost deltas and run.ended usage), leaving out other runs (BOS-3290)", async () => {
+    const c = await setup();
+    const fs = (await c.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: c.cookie }, payload: { name: "API", kind: "api_payg", provider: "anthropic" } })).json();
+    const runId = randomUUID();
+    const other = randomUUID();
+    await c.emit({ type: "run.started", runId, agentId: c.ceo.id, acpSessionId: "s1", model: "claude-opus-4-5" });
+    await c.emit({ type: "run.cost", runId, fundingSourceId: fs.id, costMicrosDelta: 120_000, model: "claude-opus-4-5" });
+    await c.emit({ type: "run.update", runId, update: { kind: "agent_message", text: "working" } });
+    await c.emit({ type: "run.cost", runId, fundingSourceId: fs.id, costMicrosDelta: 80_000, model: "claude-opus-4-5" });
+    // Another run's cost, which must not appear.
+    await c.emit({ type: "run.started", runId: other, agentId: c.ceo.id, acpSessionId: "s2", model: null });
+    await c.emit({ type: "run.cost", runId: other, fundingSourceId: fs.id, costMicrosDelta: 999_000, model: "opus" });
+    await c.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage: { inputTokens: 41_000, outputTokens: 3_000, cachedReadTokens: 1_200_000, cachedWriteTokens: 80_000 } });
+
+    const got = (await c.get(`/api/runs/${runId}/cost-events`)).json();
+    expect(got.run).toMatchObject({ id: runId, model: "claude-opus-4-5", inputTokens: 41_000, outputTokens: 3_000, cachedReadTokens: 1_200_000, cachedWriteTokens: 80_000 });
+    expect(got.items.map((i: { type: string }) => i.type)).toEqual(["run.cost", "run.cost", "run.ended"]);
+    expect(got.items.map((i: { event: { costMicrosDelta?: number } }) => i.event.costMicrosDelta ?? null)).toEqual([120_000, 80_000, null]);
+    expect(got.items.at(-1).event.usage).toMatchObject({ inputTokens: 41_000, outputTokens: 3_000 });
+    expect((await c.get(`/api/runs/${randomUUID()}/cost-events`)).statusCode).toBe(404);
+  });
+
   it("lists finished runs newest first with their cost", async () => {
     const c = await setup();
     const fs = (await c.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: c.cookie }, payload: { name: "API", kind: "api_payg", provider: "anthropic" } })).json();
