@@ -1072,15 +1072,18 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const progressCol = cols.find((c) => c.systemState === "in_progress");
   const readyCol = cols.find((c) => c.systemState === "ready");
   const blockedCol = cols.find((c) => c.systemState === "blocked");
+  const ownerWaitingIn = (state: string) => cols.filter((c) => c.systemState === state).flatMap((c) => c.tickets.filter((t) => t.waitingOnOwner && passes(t)));
   const standing = {
     inProgress: (progressCol?.tickets ?? []).filter((t) => !t.waitingOnOwner && !t.wipExempt && !t.recurring && !t.ownCheck && passes(t)).length,
     nextUp: (readyCol?.tickets ?? []).filter((t) => t.nextUp && passes(t)).length,
     beingChecked: (lanes.find((l) => l.checking)?.tickets.filter(passes).length ?? 0) + (progressCol?.tickets ?? []).filter((t) => !t.waitingOnOwner && !t.wipExempt && !t.recurring && t.ownCheck && passes(t)).length,
     // BOS-2934: the lane in two counts, each watch once (a check ticket counts with its build while that is in the lane too).
-    waitingGoLive: lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "go-live").length ?? 0,
-    watching: lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "watching").length ?? 0,
+    // BOS-3156: a Blocked or Watching task that waits on the owner sits in "Your review", not in its lane, but the Dashboard
+    // counts it (the server counts by state), so the strip adds those too: both screens give the same numbers.
+    waitingGoLive: (lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "go-live").length ?? 0) + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "go-live").length,
+    watching: (lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "watching").length ?? 0) + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "watching").length,
     // BOS-3106: really blocked (the heading's number) and recurring jobs parked until a date, each ticket once; merged work is neither.
-    blocked: lanes.filter((l) => l.col.systemState === "blocked" && !l.liveCheck && !l.parkedUntil).reduce((n, l) => n + l.tickets.filter(passes).length, 0),
+    blocked: lanes.filter((l) => l.col.systemState === "blocked" && !l.liveCheck && !l.parkedUntil).reduce((n, l) => n + l.tickets.filter(passes).length, 0) + ownerWaitingIn("blocked").filter((t) => blockBucket(t, nowMs) === "waiting").length,
     parkedUntil: lanes.find((l) => l.parkedUntil)?.tickets.filter(passes).length ?? 0,
   };
   // BOS-1910: every shown card the watchdog has handed on, in lane order; the strip links to the first.
@@ -1535,7 +1538,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                         {shown.filter((t) => t.wipExempt).length} left out of "in progress" above
                       </span>
                     )}
-                    {blockGroups && <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(shown.length, blockGroups)}</span>}
+                    {blockGroups && blockedHeading(blockGroups) && <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(blockGroups)}</span>}
                     {oldestAge(shown) && <span className="lane-hint mono lane-oldest" title="The longest any card here has sat in its state">{oldestAge(shown)}</span>}
                     {col.name !== DEFAULT_LABEL[col.systemState] && (
                       <span className="lane-hint">

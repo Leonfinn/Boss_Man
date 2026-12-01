@@ -32,17 +32,21 @@ describe("groupBlocked", () => {
     const ev = [1, 2, 3].map(() => blocked({ watchTrigger: "runner_update" }));
     const g = groupBlocked([...ev, blocked({ watchTrigger: "runner_update", blockedBy: [on(7)] })], NOW, ref);
     expect(g.map((x) => x.line)).toEqual(["3 wait for the next runner update", "1 waits on BOS-7 (in review)"]);
-    expect(blockedHeading(4, g)).toBe("Blocked: 4, waiting on 2 things");
+    expect(blockedHeading(g)).toBe("waiting on 2 things");
   });
-  it("shows 'waits on nothing named' first, then the biggest group", () => {
-    expect(groups.map((g: { line: string }) => g.line)).toEqual(["1 waits on nothing named", "2 wait on BOS-2890 (in review)", "1 until 1 Dec", "1 waits on an answer on a card", "1 waits on BOS-2000 (in progress)"]);
+  it("BOS-3161: a Watching blocker shows '(merged, watching)'", () => {
+    const g = groupBlocked([blocked({ blockedBy: [on(10, "watching")] })], NOW, ref);
+    expect(g[0]!.line).toBe("1 waits on BOS-10 (merged, watching)");
+  });
+  it("BOS-3161: the 'no blocker recorded' group comes first and reads in plain words", () => {
+    expect(groups.map((g: { line: string }) => g.line)).toEqual(["1 has no blocker recorded. Boss Man frees these by itself within a few minutes; if they stay, tell the CEO.", "2 wait on BOS-2890 (in review)", "1 until 1 Dec", "1 waits on an answer on a card", "1 waits on BOS-2000 (in progress)"]);
   });
   it("puts every ticket in exactly one group", () => {
     expect(groups.reduce((n: number, g: { tickets: unknown[] }) => n + g.tickets.length, 0)).toBe(tickets.length);
   });
-  it("the heading counts things waited on, not the fault group", () => {
-    expect(blockedHeading(6, groups)).toBe("Blocked: 6, waiting on 4 things");
-    expect(blockedHeading(1, groupBlocked([blocked({ blockedBy: [on(5)] })], NOW, ref))).toBe("Blocked: 1, waiting on 1 thing");
-    expect(blockedHeading(1, groupBlocked([blocked()], NOW, ref))).toBe("Blocked: 1");
+  it("BOS-3161: the heading says the count once (no number) and counts things waited on, not the fault group", () => {
+    expect(blockedHeading(groups)).toBe("waiting on 4 things");
+    expect(blockedHeading(groupBlocked([blocked({ blockedBy: [on(5)] })], NOW, ref))).toBe("waiting on 1 thing");
+    expect(blockedHeading(groupBlocked([blocked()], NOW, ref))).toBe("");
   });
 });

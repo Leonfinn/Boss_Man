@@ -215,11 +215,13 @@ function SectionHead({ title, fact }: { title: string; fact: string }) {
   );
 }
 
-export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait }: { rows: RunningNow[]; slots: number; paused?: PausedSummary | null; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; updateWait?: UpdateWait }) {
+export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait, ciWaiting }: { rows: RunningNow[]; slots: number; paused?: PausedSummary | null; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; updateWait?: UpdateWait; ciWaiting?: number }) {
   const split = slotSplitText(slotSplit, serverHost);
+  // BOS-3116: merges waiting on GitHub CI use no slot, so they are named beside the running checks rather than left looking idle.
+  const ciPart = ciWaiting ? ` · ${ciWaiting} waiting for GitHub CI` : "";
   return (
     <section>
-      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
+      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running${ciPart} · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
       {!rows.length ? (
         <p className="muted">Nothing is checking or merging right now.</p>
       ) : (
@@ -647,7 +649,7 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
               {(data.landingTurns ?? []).map((t) => (
                 <p key={t.projectId} className="mq-held-fix" role="status" data-landing-turn="true">{landingTurnText(t)}</p>
               ))}
-              <Running rows={data.running} slots={data.slots} paused={pausedLine} serverHost={data.serverHost} slotSplit={data.slotSplit} updateWait={data.updateWait} />
+              <Running rows={data.running} slots={data.slots} paused={pausedLine} serverHost={data.serverHost} slotSplit={data.slotSplit} updateWait={data.updateWait} ciWaiting={data.waiting.filter((w) => w.state === "waiting_for_ci").length} />
               <Waiting serverHost={data.serverHost} firstNumber={data.running.length + 1} rows={data.waiting} companyId={companyId} onMoved={() => { mq.reload(); cqPoll.reload(); }} />
               <Recent rows={data.recent} />
             </>

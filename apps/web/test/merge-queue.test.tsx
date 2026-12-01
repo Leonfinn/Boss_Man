@@ -163,6 +163,24 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     expect(screen.getByText(/Waiting for a check slot \(2 ahead\)\. Boss Man starts it as soon as a slot frees/)).toBeTruthy();
     expect(screen.getByText("0 merge checks running · 1 check slot in all, shared with quick checks · flagged after an hour")).toBeTruthy();
   });
+
+  // BOS-3116: with every merge waiting on GitHub CI the running figure is 0, so the waits are named beside it.
+  it("names merges waiting on GitHub CI beside the running checks, so the line does not look idle (BOS-3116)", async () => {
+    const ciRow = (i: number) => ({ ticketId: `c${i}`, ref: `APP-${40 + i}`, title: `Waiting on GitHub ${i}`, minutes: 6, state: "waiting_for_ci", label: "waiting for GitHub CI since 14:05 UTC", stuck: false, next: "It merges by itself once GitHub CI passes.", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false });
+    const server = {
+      ...data,
+      mode: "server",
+      slots: 1,
+      running: [],
+      waitingCount: 2,
+      waiting: [ciRow(1), ciRow(2)],
+      recent: [],
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => json(server)));
+    render(<MergeQueue companies={[company]} companyId="c1" />);
+    expect(await screen.findByText("Waiting on GitHub 1")).toBeTruthy();
+    expect(screen.getByText("0 merge checks running · 2 waiting for GitHub CI · 1 check slot in all, shared with quick checks · flagged after an hour")).toBeTruthy();
+  });
 });
 
 // BOS-1517: one status line per ticket: step, since when, next, and what is in the way.

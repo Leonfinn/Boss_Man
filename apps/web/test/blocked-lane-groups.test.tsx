@@ -22,7 +22,7 @@ const card = (over: Record<string, unknown>) => ({ systemState: "blocked", outco
 const on = (n: number, state: string) => ({ ticketId: `b${n}`, ticketNumber: n, ticketState: state, engagementId: null, decisionId: null });
 const future = new Date(Date.now() + 5 * 86_400_000).toISOString();
 
-// Really blocked: 3 on BOS-2890, 1 on a date, 1 on nothing = 5. Not blocked: 2 merged watches, 2 parked recurring jobs.
+// Really blocked: 3 on BOS-2890, 1 on a Watching task, 1 on a date, 1 on nothing = 6. Not blocked: 2 merged watches, 2 parked recurring jobs.
 const board = {
   project: { id: "p1", companyId: "c1", name: "App" },
   columns: [
@@ -35,6 +35,7 @@ const board = {
         card({ id: "a1", title: "Wait A1", blockedBy: [on(2890, "review")] }),
         card({ id: "a2", title: "Wait A2", blockedBy: [on(2890, "review")] }),
         card({ id: "a3", title: "Wait A3", blockedBy: [on(2890, "review")] }),
+        card({ id: "w1", title: "Wait watching", blockedBy: [on(2891, "watching")] }),
         card({ id: "d1", title: "Wait date", blockedUntil: future }),
         card({ id: "n1", title: "Wait nothing" }),
         card({ id: "r1", title: "Weekly job one", recurring: true, blockedUntil: future }),
@@ -67,16 +68,16 @@ describe("Blocked lane groups (BOS-3106)", () => {
     });
     render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
     const heading = await screen.findByTestId("lane-blocked-heading");
-    expect(heading.textContent).toBe("Blocked: 5, waiting on 2 things");
+    expect(heading.textContent).toBe("waiting on 3 things");
     const lane = screen.getByRole("region", { name: "Blocked" });
     const groups = within(lane).getAllByTestId("block-group").map((g) => g.getAttribute("aria-label"));
-    // The fault group is first; the rest by size.
-    expect(groups).toEqual(["1 waits on nothing named", "3 wait on BOS-2890 (in review)", "1 until " + new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(future))]);
+    // The fault group is first, in plain words; the rest by size, and a Watching blocker says so.
+    expect(groups).toEqual(["1 has no blocker recorded. Boss Man frees these by itself within a few minutes; if they stay, tell the CEO.", "3 wait on BOS-2890 (in review)", "1 until " + new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(future)), "1 waits on BOS-2891 (merged, watching)"]);
     // Merged and parked cards are not in the Blocked lane's groups.
     expect(within(lane).queryByText("Merged one")).toBeNull();
     expect(within(lane).queryByText("Weekly job one")).toBeNull();
-    // The strip: the same 5, and the parked jobs with their own count.
-    expect(screen.getByTestId("standing-blocked").textContent).toContain("5 blocked");
+    // The strip: the same 6, and the parked jobs with their own count.
+    expect(screen.getByTestId("standing-blocked").textContent).toContain("6 blocked");
     expect(screen.getByTestId("standing-parkedUntil").textContent).toContain("2 parked until a date");
     expect(screen.getByTestId("lane-parked-total").textContent).toBe("2");
     expect(screen.getByTestId("lane-merged-total").textContent).toBe("2");
