@@ -60,7 +60,7 @@ Release step: adding to this file is part of every release (Release Manager, on 
    the closing arrows. Replace the sha each time; never add a second line. The Release workflow (the weekly one and the
    button) refuses any commit that is after that sha and touched anything but docs (scripts/release-docs-paths.txt), has
    an older stage word in the docs, or has no new "What's new" entry, and it stops with a one-line reason.
-   The weekly run is Tuesday 10:00 UTC: record the check before then, or that week's release is refused.
+   The weekly run is Tuesday 10:23 UTC: record the check before then, or that week's release is refused.
 
 8. Label the week's entries, so the What's new page says which weekly version has each group of entries (BOS-2840, with the
    label format from 2/3 and the gate from BOS-2841). On every Monday docs-vs-code check (BOS-2667), work out the next

@@ -16,9 +16,11 @@ name: Release
 # run is picked up by Boss Man's main-CI watcher, which tells the CEO. A pressed (manual) run works exactly as before.
 on:
   schedule:
-    # THE WEEKLY TIME: minute hour day-of-month month day-of-week, in UTC. "0 10 * * 2" is Tuesday 10:00 UTC. Change this one
-    # line to move it (or delete the two lines of this schedule to switch the weekly release off).
-    - cron: "0 10 * * 2"
+    # THE WEEKLY TIME: minute hour day-of-month month day-of-week, in UTC. "23 10 * * 2" is Tuesday 10:23 UTC. The minute is
+    # not 0 on purpose (BOS-3198): GitHub delays or drops scheduled runs at the top of the hour, when its queue is busiest,
+    # and the first "0 10 * * 2" run (1 Dec 2026, 10:00 UTC) never started. Keep it off :00 and :30 if you move it. Change this
+    # one line to move it (or delete the two lines of this schedule to switch the weekly release off).
+    - cron: "23 10 * * 2"
   workflow_dispatch:
     inputs:
       version:
