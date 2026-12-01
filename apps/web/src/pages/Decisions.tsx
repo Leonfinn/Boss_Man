@@ -56,23 +56,23 @@ async function uploadText(companyId: string, ticketId: string | undefined, text:
   return r.markdown;
 }
 
-const KIND: Record<string, { label: string; tone: string }> = {
-  permission: { label: "Permission", tone: "" },
-  budget: { label: "Budget", tone: "blue" },
-  engagement: { label: "Engagement", tone: "green" },
-  approval: { label: "Approval", tone: "blue" },
-  signoff: { label: "Sign-off", tone: "blue" },
-  plan: { label: "Plan", tone: "blue" },
-  stale_blocker: { label: "Stale blocker", tone: "amber" },
-  stalled_run: { label: "Stalled run", tone: "amber" },
-  review_stall: { label: "Stalled review", tone: "amber" },
-  question: { label: "Question", tone: "" },
-  deploy: { label: "Production deploy", tone: "red" },
-  self_deploy: { label: "Boss Man update", tone: "blue" },
-  owner_todo: { label: "Waiting for you", tone: "amber" },
-  owner_setup: { label: "Ready to use", tone: "green" },
-  rule_proposal: { label: "Proposed rule", tone: "blue" },
-  skill: { label: "Skill", tone: "blue" },
+const KIND: Record<string, { label: string; many: string; tone: string }> = {
+  permission: { label: "Permission", many: "Permissions", tone: "" },
+  budget: { label: "Budget", many: "Budgets", tone: "blue" },
+  engagement: { label: "Engagement", many: "Engagements", tone: "green" },
+  approval: { label: "Approval", many: "Approvals", tone: "blue" },
+  signoff: { label: "Sign-off", many: "Sign-offs", tone: "blue" },
+  plan: { label: "Plan", many: "Plans", tone: "blue" },
+  stale_blocker: { label: "Stale blocker", many: "Stale blockers", tone: "amber" },
+  stalled_run: { label: "Stalled run", many: "Stalled runs", tone: "amber" },
+  review_stall: { label: "Stalled review", many: "Stalled reviews", tone: "amber" },
+  question: { label: "Question", many: "Questions", tone: "" },
+  deploy: { label: "Production deploy", many: "Production deploys", tone: "red" },
+  self_deploy: { label: "Boss Man update", many: "Boss Man updates", tone: "blue" },
+  owner_todo: { label: "Waiting for you", many: "Waiting for you", tone: "amber" },
+  owner_setup: { label: "Ready to use", many: "Ready to use", tone: "green" },
+  rule_proposal: { label: "Proposed rule", many: "Proposed rules", tone: "blue" },
+  skill: { label: "Skill", many: "Skills", tone: "blue" },
 };
 
 const EFFECT = {
@@ -450,10 +450,14 @@ function oldestTitle(d: Decision): string {
 }
 
 /** (BOS-2434) The "Waiting for you" summary: how many cards by kind (biggest group first), and the oldest card. */
-export function waitingSummary(cards: Decision[], now = Date.now()): { total: number; kinds: Array<{ key: string; label: string; count: number }>; oldest: { id: string; title: string; waited: string } | null } {
+export function waitingSummary(cards: Decision[], now = Date.now()): { total: number; kinds: Array<{ key: string; label: string; many: string; count: number }>; oldest: { id: string; title: string; waited: string } | null } {
   const counts = new Map<string, number>();
   for (const d of cards) counts.set(kindKeyOf(d), (counts.get(kindKeyOf(d)) ?? 0) + 1);
-  const kinds = [...counts].map(([key, count]) => ({ key, label: KIND[key]?.label ?? key.replace(/_/g, " "), count })).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  const kinds = [...counts].map(([key, count]) => {
+    const kind = KIND[key];
+    const label = kind?.label ?? key.replace(/_/g, " ");
+    return { key, label, many: kind?.many ?? `${label}s`, count };
+  }).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
   let oldest: Decision | null = null;
   for (const d of cards) if (!oldest || new Date(d.createdAt).getTime() < new Date(oldest.createdAt).getTime()) oldest = d;
   return { total: cards.length, kinds, oldest: oldest ? { id: oldest.id, title: oldestTitle(oldest), waited: ageLabel(now - new Date(oldest.createdAt).getTime()).replace(/ ago$/, "") } : null };
@@ -956,12 +960,26 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       {/* (BOS-3136) An alarm that needs the owner ("Merges are stuck") leads the page, above the cards and the setup
           checklist; only the plain setup banner waits below when a card needs an answer. */}
       {typeof banner === "function" ? banner(queueCards.length > 0 ? "alarm" : false) : banner}
-      {withTeam.length > 0 && (
+      {withTeam.some(teamAlertNeedsOwner) && (
+        // (BOS-3167) A team alert whose line tells the owner to act is not folded away under "Being handled by the team".
+        <section data-testid="team-alerts-for-owner">
+          <h3>Needs you, and the team has it too</h3>
+          <ul>
+            {withTeam.filter(teamAlertNeedsOwner).map((a) => (
+              <li key={a.id} data-testid="with-team-row-owner">
+                {teamAlertLine(a)}{" "}
+                <span className="muted">· with {a.holder} since {when(a.since)}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {withTeam.some((a) => !teamAlertNeedsOwner(a)) && (
         // Alerts the Scrum Master or CEO still hold: listed so nothing is hidden, but not the owner's to answer yet.
         <details className="sub">
-          <summary>Being handled by the team ({withTeam.length})</summary>
+          <summary>Being handled by the team ({withTeam.filter((a) => !teamAlertNeedsOwner(a)).length})</summary>
           <ul>
-            {withTeam.map((a) => (
+            {withTeam.filter((a) => !teamAlertNeedsOwner(a)).map((a) => (
               <li key={a.id} data-testid="with-team-row">
                 {teamAlertLine(a)}{" "}
                 <span className="muted">· with {a.holder} since {when(a.since)}</span>
@@ -1005,7 +1023,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                 {summary.kinds.map((k, i) => (
                   <span key={k.key}>
                     {i > 0 && ", "}
-                    <a href={queueViewHref({ kind: k.key, oldestFirst: queueView.oldestFirst })} aria-current={kindChoice === k.key ? "true" : undefined} style={kindChoice === k.key ? { fontWeight: 600 } : undefined}>{k.count} {k.label.toLowerCase()}</a>
+                    <a href={queueViewHref({ kind: k.key, oldestFirst: queueView.oldestFirst })} aria-current={kindChoice === k.key ? "true" : undefined} style={kindChoice === k.key ? { fontWeight: 600 } : undefined}>{k.count} {(k.count === 1 ? k.label : k.many).toLowerCase()}</a>
                   </span>
                 ))}
               </span>
@@ -2078,6 +2096,13 @@ function RolledTitle({ text }: { text: string }) {
  * sentence end) and that the owner need not act. A first sentence that itself speaks of the owner is not shown.
  * Who holds it and since when is the muted text after it.
  */
+export function teamAlertNeedsOwner(a: Pick<TeamAlert, "ownerLine">): boolean {
+  const line = a.ownerLine?.replace(/\s+/g, " ").trim();
+  if (!line) return false;
+  if (/nothing (for|to do for) you|you (need|have) (not|nothing)|no action/i.test(line)) return false;
+  return /\buntil you\b|\byou (should|must|need to|can|open|click|press)\b|\bplease\b/i.test(line);
+}
+
 export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): string {
   if (a.ownerLine?.trim()) return a.ownerLine.trim();
   const first = a.question.replace(/\s+/g, " ").trim();

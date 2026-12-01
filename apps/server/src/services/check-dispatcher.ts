@@ -186,13 +186,19 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     // BOS-1043: only the merge gate's job carries the list. An agent-requested check reports its scan result back to the
     // agent, so a listed value named by file and line would let it test guesses against the owner's list.
     const sendList = !!list && job.kind === "merge";
+    const command = job.command ?? deps.defaultCommand?.(job) ?? (job.scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh");
     return {
       type: "check.run" as const,
       jobId: job.id,
       projectId: job.projectId,
       ticketId: job.ticketId,
       commit: job.commit,
-      command: job.command ?? deps.defaultCommand?.(job) ?? (job.scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh"),
+      // BOS-3145: the pre-review mark also goes in the command itself. The runner sets it from `kind` (kindEnv, BOS-2977),
+      // but only a runner or worker built after BOS-2977 does, and a check worker is never updated by a runner update (its
+      // code isn't compared, docs/34-check-workers.md): the Truenas worker kept running pre-review checks without it and
+      // five ran out of their 30 minutes in a day. The command runs under `sh -c`, so the export reaches the script on any
+      // runner or worker version. Sent only, never stored: the queue still compares the job's own command.
+      command: job.kind === "pre_review" ? `export BOSSMAN_PRE_REVIEW_CHECK=1; ${command}` : command,
       timeoutMs: deps.timeoutMs ?? (job.scope === "full" ? FULL_TIMEOUT : DEFAULT_TIMEOUT),
       ...(sendList ? { scanList: list } : {}),
       ...(limits ? { limits } : {}),
