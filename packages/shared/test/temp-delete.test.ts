@@ -22,6 +22,7 @@ describe("TEMP_DELETE accepts a plain delete of entries directly in /tmp", () =>
   });
 
   it.each([
+    // test-lines-ok: this is the command string under test, not a shell step the test runs
     "rm -rf /tmp/x 2>/dev/null",
     "rm -f /tmp/x > /dev/null",
     "rm -f /tmp/x 2>&1",
