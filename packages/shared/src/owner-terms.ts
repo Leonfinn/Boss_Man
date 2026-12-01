@@ -63,6 +63,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "Merged and live, and its after-merge check is still being made. It moves on by itself.",
     pattern: /\bchecking live\b/i,
   },
+  {
+    // BOS-3211: the Merges tab's line and a held row's label while workflow-file changes wait for the next Release.
+    id: "release-window",
+    term: "Release window",
+    meaning: "The time from the docs check reaching main until the next Release run ends (36 hours at most). Changes to the workflow files wait in it, so the Release can use that docs check. They merge by themselves when it closes.",
+    pattern: /\brelease window\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
