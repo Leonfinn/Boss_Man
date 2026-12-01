@@ -97,6 +97,7 @@ function finishAgent(g: Group): ReconcileAgent {
  */
 export async function reconcileMonths(db: Db, companyId: string, opts: { since: Date; until?: Date }): Promise<ReconcileMonth[]> {
   const until = opts.until ?? new Date();
+  // not state: a local built per call and thrown away; nothing is kept between runs.
   const byMonth = new Map<string, Map<string, Group>>();
   const monthOf = (d: Date) => d.toISOString().slice(0, 7);
   const group = (month: string, run: { agentId: string | null; agent: string | null }) => {
@@ -121,6 +122,7 @@ export async function reconcileMonths(db: Db, companyId: string, opts: { since: 
     .leftJoin(agents, eq(agents.id, costEvents.agentId))
     .where(and(eq(costEvents.companyId, companyId), gte(costEvents.occurredAt, opts.since), lt(costEvents.occurredAt, until)))
     .groupBy(costEvents.runId, costEvents.agentId, agents.name, costEvents.occurredAt);
+  // not state: a local tally built per call and thrown away.
   const recordedByRun = new Map<string, number>();
   for (const c of costs) {
     const month = monthOf(new Date(c.at));
@@ -184,6 +186,7 @@ export const RECONCILE_CLOSE_AFTER_MS = 30 * 86_400_000;
  * nudge the ratio at the edge by a run's worth, not a month's.
  */
 export async function reconcilePeriod(db: Db, companyId: string, opts: { since: Date; until: Date }): Promise<PeriodReconcile> {
+  // not state: a local built per call and thrown away; nothing is kept between runs.
   const groups = new Map<string, Group>();
   const group = (run: { agentId: string | null; agent: string | null }) => {
     const k = run.agentId ?? "";
@@ -202,6 +205,7 @@ export async function reconcilePeriod(db: Db, companyId: string, opts: { since: 
     .leftJoin(agents, eq(agents.id, costEvents.agentId))
     .where(and(eq(costEvents.companyId, companyId), eq(fundingSources.kind, "subscription"), gte(costEvents.occurredAt, opts.since), lt(costEvents.occurredAt, opts.until)))
     .groupBy(costEvents.runId, costEvents.agentId, agents.name, costEvents.occurredAt);
+  // not state: a local tally built per call and thrown away.
   const recordedByRun = new Map<string, number>();
   for (const c of costs) {
     // Held apart like reconcileMonths: a run-less row has no tokens to price, so it is not part of the ratio (BOS-3207).
