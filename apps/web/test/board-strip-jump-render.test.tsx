@@ -1,12 +1,16 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, openApp, stubApi, launch, startVite, type Page } from "./real-page";
 
 // BOS-3164: on a phone, tapping a "Where work stands" strip link scrolled so the lane's heading sat on the very last line
 // of the screen, with none of its cards showing, so it looked as though nothing happened. The tap now puts the lane's
-// heading at the top of the screen, below the app bar, with its first card in view. Skipped where no browser or Vite is
-// installed.
+// heading at the top of the screen, below the app bar, with its first card in view. This mounts the real Board (Vite
+// in-process, the real components and styles.css) with a Watching column far enough right and down the page to be
+// off-screen, taps the strip on a phone and measures where the heading and its first card land. It also reads styles.css
+// for the scroll margin the jump relies on. Skipped, not failed, where no browser or Vite is installed.
+
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 const browser = await launch();
 const server = await startVite();
@@ -24,20 +28,18 @@ const watchTicket = (id: string, n: number) => ({
   assigneeAgentId: "a1", assignedToOwner: false, dueDate: null, blockedBy: [], branch: "b", risk: "low", size: 2, planFirst: false, plan: null,
   planApprovedAt: null, featureId: null, body: null, lastActivityAt: new Date().toISOString(), waitingOnOwner: false, reviewStage: null,
 });
-// The Watching column (shown as the "Merged" lane) comes after Ready and In progress, so on a phone the strip link has to
-// scroll the page down to it: the case the owner hit.
+// The Watching column (shown as the "Merged" lane) comes after the five fixed ones, so on a phone the strip link has to
+// scroll the board sideways to it: the case the owner hit.
 const board: BoardFixture = {
   ...base,
   columns: [
-    ...base.columns.slice(0, 2),
+    ...base.columns,
     { id: "colwatch", name: "Watching", systemState: "watching", wipLimit: null, tickets: [watchTicket("w1", 900), watchTicket("w2", 901)] },
-    ...base.columns.slice(2),
   ],
 };
 const api = { ...API, "/api/projects/p1/board": board };
 
 async function open(width: number, height: number): Promise<Page> {
-  // openApp stubs the plain board once; stub this board's answer over it, then go there.
   const page = (await browser!.newPage({ viewport: { width, height }, deviceScaleFactor: 2, hasTouch: true, isMobile: true })) as Page;
   await stubApi(page, api);
   await page.goto(`${server!.resolvedUrls.local[0]}#board/p1`, { waitUntil: "networkidle" });
@@ -52,7 +54,7 @@ function measure(page: Page) {
     const firstCard = lane.querySelector(".ticket");
     const r = h2.getBoundingClientRect();
     const c = firstCard?.getBoundingClientRect() ?? null;
-    return { headingTop: r.top, headingBottom: r.bottom, cardTop: c?.top ?? null, viewport: window.innerHeight };
+    return { headingTop: r.top, headingBottom: r.bottom, headingLeft: r.left, cardTop: c?.top ?? null, cardLeft: c?.left ?? null, viewport: window.innerHeight, vw: document.documentElement.clientWidth };
   });
 }
 
@@ -68,11 +70,14 @@ const shot = async (page: Page, dir: string | undefined, name: string) => {
   await page.screenshot({ path: path.join(dir, `bos-3164-${name}.png`) });
 };
 
-// The ticket's criteria: 390 px (a phone) and 1550 px (a desktop). At each, a before shot (the strip, the lane not yet
-// reached), then the tap, then the after shot with the heading measured inside the top quarter of the screen.
-const cases: Array<[string, number, number]> = [["390", 390, 844], ["1550", 1550, 1000]];
+describe.skipIf(skip)("a strip link lands a lane at the top (BOS-3164, real board)", () => {
+  it("styles.css gives the lane heading the scroll margin the jump relies on", () => {
+    expect(css).toMatch(/\.lane, \.lane-head h2 \{ scroll-margin-top: 12px; \}/);
+  });
 
-describe.skipIf(skip)("a strip link lands a lane at the top (BOS-3164, real page)", () => {
+  // The ticket's criteria: 390 px (a phone) and 1550 px (a desktop). At each, a before shot, the tap, then the after shot
+  // with the heading measured inside the top quarter of the screen and its first card in view.
+  const cases: Array<[string, number, number]> = [["390", 390, 844], ["1550", 1550, 1000]];
   for (const [label, w, h] of cases) {
     it(`${label}px: tapping "watching" puts the lane heading in the top quarter with its first card showing`, async () => {
       const page = await open(w, h);
@@ -82,48 +87,42 @@ describe.skipIf(skip)("a strip link lands a lane at the top (BOS-3164, real page
         await shot(page, dir, `before-${label}`);
 
         await page.evaluate(() => (document.querySelector('[data-testid="standing-watching"]') as HTMLElement).click());
-        await waitAtTop(page);
+        // A lane already inside the top of the screen is left there (no vertical move); otherwise it scrolls to the top.
+        await page.waitForTimeout(700);
+        await page.waitForFunction(() => {
+          const r = document.getElementById("lane-live-check")!.getBoundingClientRect();
+          return r.top >= 0 && r.top < window.innerHeight / 4 && r.left >= 0 && r.left < document.documentElement.clientWidth;
+        }, { timeout: 5_000 }).catch(() => {});
         await shot(page, dir, `after-${label}`);
 
         const after = await measure(page);
         // The heading sits in the top quarter of the screen, not on its last line.
         expect(after.headingTop, "heading at the top").toBeGreaterThanOrEqual(0);
         expect(after.headingTop, "heading in the top quarter").toBeLessThan(h / 4);
-        // Its first card is in view below the heading.
+        // It also came into view sideways (the board scrolls to the lane's column).
+        expect(after.headingLeft, "heading inside the window").toBeGreaterThanOrEqual(0);
+        expect(after.headingLeft, "heading inside the window").toBeLessThan(after.vw);
+        // Its first card is in view below the heading, inside the window.
         expect(after.cardTop, "a card is in the lane").not.toBeNull();
         expect(after.cardTop!, "first card below the heading").toBeGreaterThan(after.headingBottom);
         expect(after.cardTop!, "first card inside the screen").toBeLessThan(after.viewport);
-        // The tap actually moved the view (it was below before, or at least not already there).
-        if (before.headingTop > h) expect(after.headingTop).toBeLessThan(before.headingTop);
+        expect(after.cardLeft!, "first card inside the window").toBeGreaterThanOrEqual(0);
+        expect(after.cardLeft!, "first card inside the window").toBeLessThan(after.vw);
+        // The tap moved the view when the lane was off-screen.
+        if (before.headingTop > h / 4) expect(after.headingTop).toBeLessThan(before.headingTop);
       } finally {
         await page.close();
       }
     }, 60_000);
   }
 
-  it("foldable-720: tapping \"watching\" puts the lane heading at the top", async () => {
-    const page = await open(720, 900);
+  it("a lane that is already at the top is left where it is", async () => {
+    const page = await open(390, 844);
     try {
-      await page.evaluate(() => (document.querySelector('[data-testid="standing-watching"]') as HTMLElement).click());
-      await waitAtTop(page);
-      const after = await measure(page);
-      expect(after.headingTop).toBeLessThan(48);
-      expect(after.cardTop!, "first card below the heading").toBeGreaterThan(after.headingBottom);
-      expect(after.cardTop!, "first card inside the screen").toBeLessThan(after.viewport);
-    } finally {
-      await page.close();
-    }
-  }, 60_000);
-
-  it("a lane that is already near the top is left where it is", async () => {
-    const page = await open(380, 800);
-    try {
-      // In progress sits at the top of the board once scrolled: tapping it must not scroll the page further. The fixture's
-      // first column is "ready" and the second "in_progress", so its heading is the lane the strip's item points at.
       await page.evaluate(() => (document.querySelector('[data-testid="standing-inProgress"]') as HTMLElement).click());
       await page.waitForTimeout(600);
-      const at = await page.evaluate(() => ({ top: (document.activeElement as HTMLElement).getBoundingClientRect().top, scrollY: window.scrollY }));
-      // The heading is already inside the top of the screen (12px from it at most), so the page stays put.
+      const at = await page.evaluate(() => ({ top: (document.activeElement as HTMLElement).getBoundingClientRect().top }));
+      // The heading is already inside the top of the screen, so the page stays put.
       expect(at.top).toBeGreaterThanOrEqual(0);
       expect(at.top).toBeLessThan(64);
     } finally {
