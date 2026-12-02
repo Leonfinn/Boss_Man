@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, ownerTerm, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -180,7 +180,10 @@ export function StarterRolesPanel({ roles, unticked, onToggle, busy, onHire, not
     <div className="card starter-team-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <h3 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>Your starter team</h3>
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
-        These are the roles Boss Man works best with. All run on the account you set up for the CEO. Untick any you do not want, then hire them all at once.
+        {ownerTerm("starter-team")?.meaning}
+      </p>
+      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+        Untick any you do not want, then hire them all at once. They all run on the account you set up for the CEO.
       </p>
       <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
         {roles.map((r) => (
@@ -190,7 +193,7 @@ export function StarterRolesPanel({ roles, unticked, onToggle, busy, onHire, not
               <span style={{ minWidth: 0 }}>
                 <strong>{r.name}</strong>
                 <br />
-                <small className="muted">{r.why}</small>
+                <small className="muted">{r.why}{r.secondReader && r.id === "second-reader" ? ` ${ownerTerm("second-reviewer")?.meaning ?? ""}` : ""}</small>
               </span>
             </label>
           </li>

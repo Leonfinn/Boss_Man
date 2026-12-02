@@ -96,6 +96,19 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "A set of starting values a choice fills in for you, such as the toggles a purpose sets. A preset is never final: you can change any value it set, and your change stays.",
     pattern: /\bpresets?\b/i,
   },
+  {
+    // BOS-3258: the setup guide's one-card offer of the team a new company needs.
+    id: "starter-team",
+    term: "Starter team",
+    meaning: "The people a new company is offered in one go right after you pick what it is for: a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer, plus the roles your purpose adds. They are all ticked, and you can untick anyone before hiring them together.",
+    pattern: /\bstarter team\b/i,
+  },
+  {
+    id: "second-reviewer",
+    term: "Second reviewer",
+    meaning: "The person who reads medium-sized work before it goes in, so it no longer waits for you. For a company that works on code it is the Senior Developer; for the others it is a plain reviewer who follows the purpose's own review.",
+    pattern: /\bsecond review(er)?\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
