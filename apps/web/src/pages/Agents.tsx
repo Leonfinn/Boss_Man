@@ -192,7 +192,7 @@ function fundingFits(sources: FundingSource[], lists: ModelLists | null): Fundin
  * list of only those that fit, and none says so and blocks saving. Also says what changed when the model
  * re-picks the source. The owner can override from the list.
  */
-function FundingField({ id, model, agentKind, value, onChange, sources, lists, before }: { id: string; model: string; agentKind: string; value: string; onChange: (id: string) => void; sources: FundingSource[]; lists: ModelLists | null; before?: string | null }) {
+export function FundingField({ id, model, agentKind, value, onChange, sources, lists, before }: { id: string; model: string; agentKind: string; value: string; onChange: (id: string) => void; sources: FundingSource[]; lists: ModelLists | null; before?: string | null }) {
   const fits = fundingFits(sources, lists);
   const fitting = fitsFundingSources(agentKind, model, fits, value || before);
   const picked = fitting.find((f) => f.id === value) ?? fitting[0] ?? null;
