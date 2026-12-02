@@ -172,6 +172,43 @@ export function PurposeChoice({ purpose, onPick, busy }: { purpose: Purpose | nu
 type StarterTeamData = { purpose: Purpose | null; roles: StarterRole[]; hired: boolean };
 
 /**
+ * The starter team card's body, without the fetch or the click: the roles with a tick each and the one hire button. Split
+ * out so a render test can measure it (BOS-3258) with long role names and many roles, without a running server.
+ */
+export function StarterRolesPanel({ roles, unticked, onToggle, busy, onHire, note }: { roles: StarterRole[]; unticked: Set<string>; onToggle: (id: string, checked: boolean) => void; busy: boolean; onHire: () => void; note: { ok: boolean; text: string } | null }) {
+  return (
+    <div className="card starter-team-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <h3 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>Your starter team</h3>
+      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+        These are the roles Boss Man works best with. All run on the account you set up for the CEO. Untick any you do not want, then hire them all at once.
+      </p>
+      <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+        {roles.map((r) => (
+          <li key={r.id} data-role={r.id}>
+            <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
+              <input type="checkbox" checked={!unticked.has(r.id)} onChange={(e) => onToggle(r.id, e.target.checked)} />
+              <span style={{ minWidth: 0 }}>
+                <strong>{r.name}</strong>
+                <br />
+                <small className="muted">{r.why}</small>
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || unticked.size === roles.length} onClick={onHire}>
+        {busy ? "Hiring…" : "Hire the starter team"}
+      </button>
+      {note && (
+        <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"} style={{ margin: 0 }}>
+          {note.text}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
  * The starter team (BOS-3258): one card, right after the purpose is picked, listing the roles Boss Man works best with
  * plus the purpose's extra roles. Every role is ticked by default; untick any and hire the rest in one press. When the
  * company already has the whole team the card says so and stops asking. Hidden until a purpose is set, so an existing
@@ -208,45 +245,21 @@ export function StarterTeamCard({ company, purpose, onHired }: { company: Compan
     }
   };
   return (
-    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <h3 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>Your starter team</h3>
-      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
-        These are the roles Boss Man works best with. All run on the account you set up for the CEO. Untick any you do not want, then hire them all at once.
-      </p>
-      <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
-        {roles.map((r) => (
-          <li key={r.id}>
-            <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
-              <input
-                type="checkbox"
-                checked={!unticked.has(r.id)}
-                onChange={(e) =>
-                  setUnticked((s) => {
-                    const n = new Set(s);
-                    if (e.target.checked) n.delete(r.id);
-                    else n.add(r.id);
-                    return n;
-                  })
-                }
-              />
-              <span>
-                <strong>{r.name}</strong>
-                <br />
-                <small className="muted">{r.why}</small>
-              </span>
-            </label>
-          </li>
-        ))}
-      </ul>
-      <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || unticked.size === roles.length} onClick={hire}>
-        {busy ? "Hiring…" : "Hire the starter team"}
-      </button>
-      {note && (
-        <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"} style={{ margin: 0 }}>
-          {note.text}
-        </p>
-      )}
-    </div>
+    <StarterRolesPanel
+      roles={roles}
+      unticked={unticked}
+      onToggle={(id, checked) =>
+        setUnticked((s) => {
+          const n = new Set(s);
+          if (checked) n.delete(id);
+          else n.add(id);
+          return n;
+        })
+      }
+      busy={busy}
+      onHire={hire}
+      note={note}
+    />
   );
 }
 
