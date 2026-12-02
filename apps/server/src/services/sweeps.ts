@@ -45,6 +45,7 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOT
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
+import { startForRegularJobs } from "./stuck-ledger.js";
 
 export type SweepLimits = {
   staleAfterMs: number;
@@ -1061,6 +1062,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           continue;
         }
         reopened++;
+        // BOS-3271: the stuck-work ledger's deadline for a run to start on it. The ledger's own pass writes the same row from
+        // the history line (a no-op twice), so a failure here only delays it by a minute.
+        await startForRegularJobs(db, { ticketId: r.id, since: t }).catch((err) => opts.log?.(`regular job deadline failed for ${r.id}: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
         await opts.wake({
           agentId: who,
           ticketId: r.id,

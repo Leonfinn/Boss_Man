@@ -16,7 +16,7 @@
 import { and, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { parkedOnPurpose } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { activity, agents, companies, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { activeWaits, type ActiveWait } from "./update-waits.js";
@@ -24,8 +24,11 @@ import { NOT_A_FAULT } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
 
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue";
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue"];
+export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started";
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started"];
+
+/** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
+export const REGULAR_JOB_START_MIN = 60;
 
 /** One deadline as a rule sees it: a stored `expectations` row, or one an adapter builds from another table's rows. */
 export type ExpectRow = { id: string | null; companyId: string; kind: ExpectKind; subject: string; subjectRef: unknown; startedAt: Date; dueAt: Date };
@@ -141,6 +144,48 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     },
     clearWhen: (row) => ({ kind: "updateWaitGone", waitKind: (row.subjectRef as WaitRef).waitKind, since: (row.subjectRef as WaitRef).since }),
   },
+  // BOS-3271 (from BOS-3263): a regular job the schedule reopened (sweeps.ts reopenDueRegularJobs: Ready, a "regular job due
+  // again" history line, a "regular job due" wake) and nobody has started a run on by REGULAR_JOB_START_MIN. The reopen time
+  // is read from that history line, so the job's own columns stay as they are and no column is added.
+  "regular-job-not-started": {
+    dueAfterMin: REGULAR_JOB_START_MIN,
+    actByMin: 30,
+    source: "table",
+    async met(db, row, { now }) {
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
+      if (!t) return "the ticket is gone";
+      if (!t.recurring || !t.recurSchedule) return "it is no longer a regular job";
+      if (t.recurPaused) return "its schedule is paused";
+      // Boss Man reopens it into Ready and starts it from there; any other state means someone moved it on purpose.
+      if (t.systemState !== "ready" && t.systemState !== "in_progress") return `the ticket is in ${t.systemState}`;
+      const [c] = await db.select({ paused: companies.paused }).from(companies).where(eq(companies.id, t.companyId));
+      if (c?.paused) return "the company is paused";
+      // A run on the ticket since the reopen, or one already going then. Boss Man's own move to Ready is not a run.
+      const [r] = await db
+        .select({ id: runs.id })
+        .from(runs)
+        .where(and(eq(runs.ticketId, t.id), or(gte(runs.startedAt, row.startedAt), isNull(runs.endedAt), gte(runs.endedAt, row.startedAt))))
+        .limit(1);
+      return r ? "a run started on the ticket" : null;
+    },
+    // The assignee, as the sweep woke them. Nobody active (none, paused or retired): the CEO, who the sweep woke instead.
+    async fixer(db, row) {
+      const [t] = await db.select({ a: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, row.subject));
+      if (!t?.a) return null;
+      const [a] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, t.a), eq(agents.paused, false), isNull(agents.retiredAt)));
+      return a?.id ?? null;
+    },
+    async blocksOwner(db, row) {
+      const [t] = await db.select({ urgent: tickets.urgent }).from(tickets).where(eq(tickets.id, row.subject));
+      return !!t?.urgent;
+    },
+    faultKey: (row) => `regular-job-not-started:${row.subject}`,
+    async words(db, row) {
+      const title = await ticketTitle(db, row.subject);
+      return `The regular job ${title} came due and was reopened at ${hhmm(row.startedAt)}; no run has started on it by ${hhmm(row.dueAt)}.`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+  },
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
@@ -191,7 +236,32 @@ export async function startForBlockers(db: Db, opts: { blockerIds?: string[]; fi
   return started;
 }
 
-const FAULT_KINDS_SQL = sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`;
+/**
+ * BOS-3271: starts "regular-job-not-started" for regular jobs the schedule reopened. The reopen time is the one the move wrote
+ * to the history (`activity.at`, the sweep's own clock), found by its "regular job due again" line, so the sweep's write
+ * after the move and every ledger pass's reconcile give the same row (a no-op the second time) and a crash between the move
+ * and the write is covered on the next pass. Only jobs still recurring and not yet done again are started.
+ */
+export async function startForRegularJobs(db: Db, opts: { ticketId?: string; since?: Date }): Promise<number> {
+  const conds = [eq(activity.kind, "state"), sql`${activity.summary} like '% -> ready: Boss Man: regular job due again%'`, eq(tickets.recurring, true)];
+  if (opts.ticketId) conds.push(eq(activity.ticketId, opts.ticketId));
+  if (opts.since) conds.push(gte(activity.at, opts.since));
+  const rows = await db
+    .select({ ticketId: activity.ticketId, at: activity.at, companyId: tickets.companyId })
+    .from(activity)
+    .innerJoin(tickets, eq(tickets.id, activity.ticketId))
+    .where(and(...conds))
+    .limit(500);
+  let started = 0;
+  for (const r of rows) {
+    if (!r.ticketId) continue;
+    await startExpectation(db, { companyId: r.companyId, kind: "regular-job-not-started", subject: r.ticketId, ref: { reopenedAt: r.at.toISOString() }, startedAt: r.at });
+    started++;
+  }
+  return started;
+}
+
+const FAULT_KINDS_SQL =sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`;
 const MAX_NEW_FAULTS_PER_HOUR = 20;
 /** How long a fault wake may sit queued before the receipt counts it as not started. */
 const QUEUED_RECEIPT_MIN = 10;
@@ -312,7 +382,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
       // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
       if (await capped(row.companyId, t)) continue;
-      const card = await raiseFault({ companyId: row.companyId, kind, key: rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : null, evidence: await rule.words(db, r), fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r), clearWhen: rule.clearWhen(r), expectationId: row.id });
+      const card = await raiseFault({ companyId: row.companyId, kind, key: rule.faultKey(r), ticketId: kind === "update-wait-overdue" ? null : row.subject, evidence: await rule.words(db, r), fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });
       if (card) raised++;
@@ -396,7 +466,9 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
      */
     async pass(): Promise<{ started: number; checked: number; raised: number; climbed: number }> {
       const t = now();
-      const started = await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) });
+      const started =
+        (await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) })) +
+        (await startForRegularJobs(db, { since: new Date(t.getTime() - 24 * 3_600_000) }));
       const due = await dueRows(t);
       const waitFaults = await overdueWaits(t);
       const climbed = await receipts(t);
