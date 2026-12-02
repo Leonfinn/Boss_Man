@@ -24,7 +24,7 @@ Without it, the import brings no tickets, no conversations and no wiki pages, an
 |---|---|
 | Company, agents, their instructions, models and who they report to | the same, with every agent paused |
 | Skills | the company's skill library. Paperclip's own API skills are left out |
-| Secret inputs (`kind: secret`) | **names only**: the checklist says which secret to add and who gets it |
+| Secret inputs (`kind: secret`) | **names only**: the "Finish moving in" list says which secret to add and who gets it |
 | Projects | projects, with the repo from the primary workspace |
 | Issues | tickets, keeping their state, parent and creation time. The body ends with `Imported from HOL-123`, so the old ID still finds it |
 | Comments | the ticket's conversation. An agent's comment stays theirs, the rest show as yours or as system notes |
@@ -256,14 +256,23 @@ The company export folder lists `COMPANY.md`, `.paperclip.yaml`, `agents/`, `pro
 The preview gives the number of agents, skills, projects, wiki pages and tickets it will bring in. If it says 0 tickets, `paperclip-issues.json` was missing from the zip or was not next to `COMPANY.md`: go back to step 4.
 :::
 
-## 6. Work through the checklist
+## 6. Work through the "Finish moving in" list
 
-After the import, Boss Man gives you a checklist decision. Work through it in this order:
+After the import, pick the new company at the top and open its dashboard. A list headed **Finish moving in** shows what is left to do, in order. Each step says where to go in Boss Man and lists what it covers by name:
 
-1. Add each secret and grant it to the agents that need it.
-2. Give agents a funding source.
-3. Read any skill scripts it lists.
-4. Unpause agents one at a time.
+1. **Type in your secrets again** (Settings → Secrets). Each secret is listed by name, with the name the agents read it as and who gets it. Add each one and grant it under that name.
+2. **Choose what pays for each agent** (Agents). Give each agent you want working a funding source.
+3. **Unpause the agents you want working** (Agents). Every imported agent starts paused. Check its model and instructions first, and unpause them one at a time.
+4. **Let the network reach its services** (Settings → This server → This host → Network guard). This lists the private addresses the company's tool servers and git repositories need.
+5. **Release the parked tickets** (Board). Tickets that were In review in Paperclip, or Blocked by something that did not come across, come in parked in Backlog, each with a note. Move each one on when you are ready.
+
+You do not need to tick anything. Each step ticks itself once Boss Man can see it is done, and the top line counts how many are done. To leave out a step you do not want, choose **Skip** beside it. When you have done what you want, choose **Hide this list**. The list leaves the dashboard by itself once every step is done.
+
+:::worked
+The "Finish moving in" list is gone from the dashboard (every step is done, skipped or you hid it), and the agents you unpaused start picking up work.
+:::
+
+The import page also shows a summary of the import when it finishes. Read it once: it names things the list does not cover, such as skill scripts to read before agents use them, and the standing rules that came across.
 
 :::note Rotate leaked secrets first
 Rotate any secret that ever appeared in a Paperclip run log or issue before you add it to Boss Man. The issues export carries comments word for word, so a key pasted into a comment comes across too.
