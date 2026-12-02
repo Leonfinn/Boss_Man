@@ -20,6 +20,7 @@ import { lastRestart } from "./runner-restarts.js";
 import { dryRunEventWatches } from "./event-subscriptions.js";
 import { ownerSetupFacts } from "./owner-record.js";
 import { companyReleaseWindows } from "./release-window.js";
+import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
 
 export type ServerStatusDeps = {
@@ -283,6 +284,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         holdRecords: deps.holdRecords ? await deps.holdRecords().catch(() => null) : null,
         // BOS-2058: every update wait that is on (what it waits on, since when, when it ends): the owner's screens read the same list.
         updateWaits: deps.updateWaits ? await deps.updateWaits().catch(() => null) : null,
+        // DR-085 (BOS-3245): the stuck-work ledger's open faults (key, fixer, since, next climb) and 7 days of tallies per kind.
+        faults: await ledgerStatus(db, companyId, at).catch(() => null),
         // The check queue (DR-003): what runs, who waits and at which place, the last results, and whether main is red.
         checks: { ...(await checkQueue(db).status(companyId, at)), idleSlots: (await deps.idleCheckSlots?.(companyId)) ?? [] },
         migration: await latestMigration(db),

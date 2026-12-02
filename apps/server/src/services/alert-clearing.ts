@@ -20,6 +20,8 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { expectationMetReason, updateWaitGoneReason } from "./stuck-ledger.js";
+import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
 export type ClearWhen =
@@ -93,7 +95,11 @@ export type ClearWhen =
   /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
-  | { kind: "holdClosed"; holdId: string };
+  | { kind: "holdClosed"; holdId: string }
+  /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
+  | { kind: "expectationMet"; expectationId: string }
+  /** DR-085 (BOS-3245): an overdue update wait's fault: that wait (kind and start) is no longer on. */
+  | { kind: "updateWaitGone"; waitKind: string; since: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -187,6 +193,12 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "holdClosed":
         if (typeof c.holdId === "string") out.push({ kind: "holdClosed", holdId: c.holdId });
         break;
+      case "expectationMet":
+        if (typeof c.expectationId === "string") out.push({ kind: "expectationMet", expectationId: c.expectationId });
+        break;
+      case "updateWaitGone":
+        if (typeof c.waitKind === "string" && typeof c.since === "string") out.push({ kind: "updateWaitGone", waitKind: c.waitKind, since: c.since });
+        break;
       default:
         break;
     }
@@ -238,6 +250,8 @@ export type AlertClearingDeps = {
   landingTurnHeld?: (companyId: string, ticketId: string) => Promise<boolean>;
   /** The commit this server was built from (BOSSMAN_COMMIT); without it a "server has commit" condition never clears. */
   liveCommit?: () => string | null;
+  /** DR-085: the live update waits with the landing facts (app.ts currentUpdateWaits); absent: activeWaits(db) alone. */
+  updateWaits?: () => Promise<ActiveWait[]>;
   now?: () => Date;
 };
 
@@ -376,6 +390,10 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!h) return "the hold is no longer on record";
         return h.status === "open" ? null : `the hold was ${h.status}${h.closedBy ? ` by ${h.closedBy}` : ""}`;
       }
+      case "expectationMet":
+        return expectationMetReason(db, c.expectationId, now(), deps.updateWaits);
+      case "updateWaitGone":
+        return updateWaitGoneReason(db, c.waitKind, c.since, deps.updateWaits);
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
         return (await deps.landingTurnHeld(c.companyId, c.ticketId)) ? null : "that ticket no longer holds the landing turn";

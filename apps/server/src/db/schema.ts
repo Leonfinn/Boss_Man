@@ -2640,3 +2640,46 @@ export const runnerConnections = pgTable(
   },
   (t) => [index("runner_connections_runner_connected").on(t.runnerId, t.connectedAt)],
 );
+
+/**
+ * DR-085 (BOS-3245): the stuck-work ledger's deadlines. One row per wait Boss Man expects to end: the kind
+ * (stuck-ledger.ts EXPECT_RULES), what it is about (`subject`, e.g. the waiting ticket's id), when it started (a
+ * stored event time, never the server's start) and when it is due. At the due time the rule's `met` is checked:
+ * met stamps `metAt`, not met raises one fault card and stamps `faultId`. Writing the same start twice is a no-op
+ * (the unique index), so the event-time write and the ledger's own reconcile can both write it.
+ */
+export const expectations = pgTable(
+  "expectations",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    subject: text("subject").notNull(),
+    /** What started the wait, e.g. { blockerTicketId, event: "merged" }. */
+    subjectRef: jsonb("subject_ref").notNull().default({}),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+    dueAt: timestamp("due_at", { withTimezone: true }).notNull(),
+    metAt: timestamp("met_at", { withTimezone: true }),
+    faultId: uuid("fault_id").references(() => decisions.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("expectations_one_start").on(t.companyId, t.kind, t.subject, t.startedAt),
+    index("expectations_open_due").on(t.dueAt).where(sql`${t.metAt} is null and ${t.faultId} is null`),
+  ],
+);
+
+/** DR-085 (BOS-3245): per kind and UTC day, what the ledger checked, found, raised, and what the CEO closed as not a fault. */
+export const detectorTallies = pgTable(
+  "detector_tallies",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    day: date("day").notNull(),
+    checked: integer("checked").notNull().default(0),
+    found: integer("found").notNull().default(0),
+    raised: integer("raised").notNull().default(0),
+    closedNotFault: integer("closed_not_fault").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
+);
