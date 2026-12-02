@@ -52,7 +52,7 @@ export type DataHealth = {
   warnings: string[];
 };
 
-const DOCKER_NAMES: Record<DockerCategory["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Docker volumes", containers: "Docker containers" };
+const DOCKER_NAMES: Record<DockerCategory["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Volumes", containers: "Containers" };
 const DOCKER_COLUMNS: Record<DockerCategory["key"], { size: keyof typeof serverSizeReadings.$inferInsert; reclaimable: keyof typeof serverSizeReadings.$inferInsert; weekAgo: keyof typeof serverSizeReadings.$inferSelect }> = {
   images: { size: "dockerImagesBytes", reclaimable: "dockerImagesReclaimableBytes", weekAgo: "dockerImagesBytes" },
   buildCache: { size: "dockerBuildCacheBytes", reclaimable: "dockerBuildCacheReclaimableBytes", weekAgo: "dockerBuildCacheBytes" },
@@ -204,7 +204,7 @@ export function dataHealthService(
 
   /** BOS-2919 criterion 3: the biggest 7-day grower among Docker's categories AND Boss Man's workspaces, with its
    * reclaimable bytes where it has them, or null when none grew. The example the ticket wants: "Rebuild leftovers
-   * +40 GB this week, 38 GB reclaimable"; when the workspaces grew most: "ticket workspaces +9 GB this week". */
+   * +40 GB this week, 38 GB in all can be freed"; when the workspaces grew most: "ticket workspaces +9 GB this week". */
   function biggestGrower(docker: DockerCategory[], workspaces: DataHealth["workspaces"]): string | null {
     let best: { name: string; grew: number; reclaimable: number } | null = null;
     for (const c of docker) {
@@ -219,7 +219,7 @@ export function dataHealthService(
       if (grew > 0 && (!best || grew > best.grew)) best = { name: "ticket workspaces", grew, reclaimable: -1 };
     }
     if (!best) return null;
-    return best.reclaimable < 0 ? `${best.name} +${gb(best.grew)} this week` : `${best.name} +${gb(best.grew)} this week, ${gb(best.reclaimable)} of it reclaimable`;
+    return best.reclaimable < 0 ? `${best.name} +${gb(best.grew)} this week` : `${best.name} +${gb(best.grew)} this week; ${gb(best.reclaimable)} in all can be freed`;
   }
 
   function warningsFor(d: ReturnType<typeof disk>, bytes: number | null, weekAgo: number | null, diskWeekAgoUsed: number | null = null, docker: DockerCategory[] = [], workspaces: DataHealth["workspaces"] = null): string[] {
