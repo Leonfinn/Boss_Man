@@ -23,7 +23,7 @@ import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
-import { startForBlockers } from "./stuck-ledger.js";
+import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
 import { effectivePolicy } from "./review-policy.js";
@@ -2533,7 +2533,9 @@ export function schedulerService(
       // BOS-1161: a merge settles questions about the ticket (and what waits on it) as much as finishing does, and only the
       // merge happens for a ticket with an after-merge check left. Cards that named the merge in clearsWhen are closed by the
       // closer; the rest are flagged and their authors woken.
-      const [merged] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+      const [merged] = await db.select({ companyId: tickets.companyId, featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
+      // BOS-3249 (design 4G): a merged ticket may be the last of its feature; the ledger books its "not released" deadline.
+      if (merged?.featureId) await startForFeatures(db, { featureIds: [merged.featureId] }).catch(() => 0);
       if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", now: now(), wake: (input) => this.notify(input.agentId, input) });
     },
 
@@ -2569,6 +2571,9 @@ export function schedulerService(
       for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
       // DR-085 (BOS-3245): as in onTicketMerged, from the stored done time.
       if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
+      // BOS-3249 (design 4G): a done ticket may be the last of its feature; the ledger books its "not released" deadline.
+      const [doneFeature] = await db.select({ featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
+      if (doneFeature?.featureId) await startForFeatures(db, { featureIds: [doneFeature.featureId] }).catch(() => 0);
       // The wiki maintainer files what finished work produced (R73). One waiting run covers
       // every ticket finished before it starts, and a paused maintainer's run waits.
       const [done] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));

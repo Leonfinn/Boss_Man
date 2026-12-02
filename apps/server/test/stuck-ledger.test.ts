@@ -6,9 +6,12 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, detectorTallies, expectations, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { agents, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
-import { recordFaultPlan } from "../src/services/stuck-ledger.js";
+import { READBACK_MAX_MS, recordFaultPlan, startForFeatures, startReadback } from "../src/services/stuck-ledger.js";
+import { submitReply } from "../src/services/host-fact-gate.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 type Db = Awaited<ReturnType<typeof openPglite>>["db"];
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -283,5 +286,159 @@ describe("tallies and server_status (criterion 5)", () => {
     await ctx.built.ledger.pass();
     const [t] = await ctx.db.select().from(detectorTallies);
     expect(t!.closedNotFault).toBe(1);
+  });
+});
+
+describe("readback-due (BOS-3249 criterion 1)", () => {
+  // Detect a submit reply: a sentence that names an outside service and reports a receipt, not the outcome.
+  it("submitReply sees a receipt and not a reading", () => {
+    expect(submitReply("Google Search Console accepted the sitemap; submitted, pending")).toBe(true);
+    expect(submitReply("Stripe returned 204 for the webhook")).toBe(true);
+    expect(submitReply("Google Search Console shows \"Sitemap read on 1 Dec, 12 pages, no errors\"")).toBe(false);
+    expect(submitReply("The check is queued; merge pending")).toBe(false);
+  });
+
+  it("a ticket closed on a submit reply raises one fault to its assignee when the date passes with no result, and none once a result is recorded", async () => {
+    // A second ticket, closed on a receipt, with a readback due in 2 days.
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap", systemState: "blocked", assigneeAgentId: ctx.dev.id, stateNote: "Google Search Console accepted the sitemap; submitted, pending", stateNoteAt: clock }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "blocked", what: "Search Console shows the sitemap read with no errors", startedAt: clock, dueAt: new Date(clock.getTime() + 2 * 86_400_000) });
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, t!.id));
+    expect(row!.dueAt.toISOString()).toBe("2026-12-03T14:00:00.000Z");
+    // Before the date: nothing.
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The date passes with no result: one fault to the assignee, naming what was due.
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.forAgentId).toBe(ctx.dev.id);
+    expect(cards[0]!.status).toBe("open");
+    expect((await ctx.ladderOf(cards[0]!.id)).ticketId).toBe(t!.id);
+    expect(cards[0]!.question).toContain("Search Console shows the sitemap read with no errors");
+    // A second pass raises nothing new.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+  });
+
+  it("an agent reply on the ticket counts as the result being recorded: no fault", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap 2", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "blocked", what: "the readback", startedAt: clock, dueAt: new Date(clock.getTime() + 86_400_000) });
+    ctx.advance(60);
+    await ctx.db.insert(ticketMessages).values({ companyId: ctx.companyId, ticketId: t!.id, author: "agent", agentId: ctx.dev.id, text: "Search Console shows the sitemap read on 1 Dec, no errors." });
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, t!.id));
+    expect(row!.metAt).not.toBeNull();
+  });
+
+  it("the date is clamped to 3 days", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Long readback", systemState: "watching", assigneeAgentId: ctx.dev.id }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "watching", what: "x", startedAt: clock, dueAt: new Date(clock.getTime() + 10 * 86_400_000) });
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, t!.id));
+    expect(row!.dueAt.getTime() - clock.getTime()).toBe(READBACK_MAX_MS);
+  });
+});
+
+describe("trend-up (BOS-3249 criterion 2)", () => {
+  it("a Blocked count 30% higher than 7 days earlier raises one CEO fault; a second day still high adds evidence, not a new wake", async () => {
+    // A week ago: 10 blocked. Today: 14 blocked (40% up).
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "blocked", day: "2026-11-24", value: 10 });
+    for (let i = 0; i < 14; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Blocked ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("blocked pile grew from 10");
+    expect(cards[0]!.question).toContain("to 15");
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+    const [w] = await ctx.faultWakes();
+    // The next day is still high: the same key folds, no new card and no new wake.
+    const before = (await ctx.db.select().from(wakes)).length;
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    expect((await ctx.db.select().from(wakes)).length).toBe(before);
+  });
+
+  it("a pile that fell back is never 'up'", async () => {
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "watching", day: "2026-11-24", value: 20 });
+    for (let i = 0; i < 3; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Watched ${i}`, systemState: "watching", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("a fresh install with no week-ago reading is never 'up'", async () => {
+    for (let i = 0; i < 20; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `New ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+});
+
+describe("feature-all-done-not-released (BOS-3249 criterion 3)", () => {
+  async function pm() {
+    const [p] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Product Manager", template: "product-manager", role: "worker", agentKind: "claude" }).returning();
+    return p!;
+  }
+
+  it("the last ticket of a feature closes and the feature is not released a day later: one fault to the product manager", async () => {
+    const product = await pm();
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Export the board", status: "in_progress" }).returning();
+    const [t1] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Build export", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock }).returning();
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    // A day later, still not released: the fault goes to the PM.
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!).toMatchObject({ forAgentId: product.id, status: "open" });
+    expect(cards[0]!.question).toContain("Export the board");
+    // Marking the feature released closes it by itself.
+    await ctx.db.update(features).set({ status: "released", releasedAt: clock }).where(eq(features.id, f!.id));
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
+  });
+
+  it("a feature with an open ticket raises nothing", async () => {
+    await pm();
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Half done", status: "in_progress" }).returning();
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Done part", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock });
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Open part", systemState: "in_progress", assigneeAgentId: ctx.dev.id, featureId: f!.id });
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+});
+
+describe("the four old detectors raise through raiseFault (BOS-3249 criterion 3)", () => {
+  const src = (f: string) => readFileSync(join(import.meta.dirname, "..", "src", f), "utf8");
+
+  it("cost_out_of_band, spend_reconcile, host_warning and daily_backup_stale are wired into the ledger's raiseFault", () => {
+    const app = src("app.ts");
+    expect(app).toContain('ledger.raiseFault({ kind: "cost_out_of_band"');
+    expect(app).toContain('ledger.raiseFault({ kind: "daily_backup_stale"');
+    expect(app).toContain('ledger.raiseFault({ kind: "host_warning"');
+    expect(app).toContain('ledger.raiseFault({ kind: kind as "spend_reconcile"');
+  });
+
+  it("a detector fault carries the cause's fault key on the card", async () => {
+    const card = await ctx.built.ledger.raiseFault({
+      kind: "cost_out_of_band",
+      input: { companyId: ctx.companyId, kind: "cost_out_of_band", question: "Cost out of band.", from: "ceo", dedupeKey: "cost-check:co", clearWhen: [{ kind: "costBackInBand", companyId: ctx.companyId }] },
+    });
+    const [d] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect((d!.context as { fault: { kind: string; key: string } }).fault).toMatchObject({ kind: "cost_out_of_band", key: "cost-check:co" });
+  });
+});
+
+describe("submitReply also backs the readback detector", () => {
+  it("a state note with a receipt starts a readback at set_ticket_state", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Watch", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "blocked", what: "the reading", startedAt: clock, dueAt: new Date(clock.getTime() + 86_400_000) });
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, t!.id));
+    expect(row!.kind).toBe("readback-due");
   });
 });

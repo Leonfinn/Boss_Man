@@ -20,7 +20,7 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
-import { expectationMetReason, updateWaitGoneReason } from "./stuck-ledger.js";
+import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -99,7 +99,11 @@ export type ClearWhen =
   /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
   | { kind: "expectationMet"; expectationId: string }
   /** DR-085 (BOS-3245): an overdue update wait's fault: that wait (kind and start) is no longer on. */
-  | { kind: "updateWaitGone"; waitKind: string; since: string };
+  | { kind: "updateWaitGone"; waitKind: string; since: string }
+  /** DR-085 (BOS-3249): a feature whose tickets were all done is now marked Released. */
+  | { kind: "featureReleased"; featureId: string }
+  /** DR-085 (BOS-3249): a pile that was up more than 30% week on week is no longer up (trend-up's fault). */
+  | { kind: "stuckTrendCalm"; pile: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -198,6 +202,12 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "updateWaitGone":
         if (typeof c.waitKind === "string" && typeof c.since === "string") out.push({ kind: "updateWaitGone", waitKind: c.waitKind, since: c.since });
+        break;
+      case "featureReleased":
+        if (typeof c.featureId === "string") out.push({ kind: "featureReleased", featureId: c.featureId });
+        break;
+      case "stuckTrendCalm":
+        if (typeof c.pile === "string") out.push({ kind: "stuckTrendCalm", pile: c.pile });
         break;
       default:
         break;
@@ -402,6 +412,15 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         const since = new Date(now().getTime() - FAILURE_WINDOW_MS);
         if (card.createdAt > since) return null;
         return (await failedSince(db, c.companyId, c.reason, since)) ? null : "no merge has failed for that reason in the last 30 minutes";
+      }
+      case "featureReleased": {
+        const [f] = await db.select({ status: features.status }).from(features).where(eq(features.id, c.featureId));
+        if (!f) return "the feature is no longer on record";
+        return f.status === "released" ? "the feature is released" : null;
+      }
+      case "stuckTrendCalm": {
+        const up = await trendUpReason(db, card.companyId, c.pile, now());
+        return up ? null : "the pile is no longer up on a week ago";
       }
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
