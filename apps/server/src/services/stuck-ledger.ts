@@ -23,14 +23,21 @@ import { activeWaits, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
+import { infraEngineer } from "./stuck-fixers.js";
+import { LINE_KINDS, LINE_RULES, type LineKind } from "./stuck-line-rules.js";
+import { lineReconcile, type LineDeps } from "./stuck-line-reconcile.js";
 
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue";
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue"];
+export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | LineKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", ...LINE_KINDS];
 
 /** One deadline as a rule sees it: a stored `expectations` row, or one an adapter builds from another table's rows. */
 export type ExpectRow = { id: string | null; companyId: string; kind: ExpectKind; subject: string; subjectRef: unknown; startedAt: Date; dueAt: Date };
-/** What a rule may read besides the database: the clock and the live update waits (with the landing facts app.ts adds). */
-export type RuleCtx = { now: Date; waits: () => Promise<ActiveWait[]> };
+/**
+ * What a rule may read besides the database: the clock, the live update waits (with the landing facts app.ts adds) and, for
+ * the merge line's kinds (BOS-3247), whether owner-signed-off work has been held over 2 hours (app.ts reads the sign-off facts;
+ * absent, as in a test that does not set it, it is false).
+ */
+export type RuleCtx = { now: Date; waits: () => Promise<ActiveWait[]>; ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> };
 
 export type ExpectRule = {
   /** Minutes from the start to the deadline. */
@@ -42,7 +49,9 @@ export type ExpectRule = {
   /** The agent who fixes it, or null for "the CEO". */
   fixer: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** Whether the fault may reach the owner (through the CEO). */
-  blocksOwner: (db: Db, row: ExpectRow) => Promise<boolean>;
+  blocksOwner: (db: Db, row: ExpectRow, ctx?: RuleCtx) => Promise<boolean>;
+  /** The ticket the fault card is about (its wake is ticketed on it), or null/absent for none. */
+  ticketOf?: (row: ExpectRow) => string | null;
   /** One card per key: a second find with the same key adds evidence to the open card. */
   faultKey: (row: ExpectRow) => string;
   /** The evidence line, in plain words. */
@@ -57,19 +66,8 @@ type BlockerRef = { blockerTicketId: string; event: "merged" | "done" };
 type WaitRef = { waitKind: string; since: string; forUpdate: string; waitingOn: string };
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 
-/**
- * BOS-2609: the company's infrastructure engineer (the agent hired from the senior-infra template, not retired or paused),
- * or null. self-deploy.ts diagnoser() falls back to the CEO from here; the update-wait rule leaves null to the ladder.
- */
-export async function infraEngineer(db: Db, companyId: string): Promise<{ id: string; name: string } | null> {
-  const [infra] = await db
-    .select({ id: agents.id, name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), eq(agents.template, "senior-infra"), isNull(agents.retiredAt), eq(agents.paused, false)))
-    .orderBy(agents.createdAt)
-    .limit(1);
-  return infra ?? null;
-}
+// BOS-2609: the company's infrastructure engineer (moved to stuck-fixers.ts in BOS-3247 so the rule files can name a fixer).
+export { infraEngineer };
 
 async function ticketTitle(db: Db, id: string): Promise<string> {
   const [t] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, id));
@@ -77,6 +75,8 @@ async function ticketTitle(db: Db, id: string): Promise<string> {
 }
 
 export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
+  // The merge and check line's kinds (BOS-3247) live in stuck-line-rules.ts.
+  ...LINE_RULES,
   // Design 6: a ticket's blocker merged or finished, Boss Man released it, and 30 minutes on nobody has started on it.
   "blocker-done-not-moved": {
     dueAfterMin: 30,
@@ -113,6 +113,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       const [t] = await db.select({ urgent: tickets.urgent }).from(tickets).where(eq(tickets.id, row.subject));
       return !!t?.urgent;
     },
+    ticketOf: (row) => row.subject,
     faultKey: (row) => `blocker-done-not-moved:${row.subject}`,
     async words(db, row) {
       const ref = row.subjectRef as BlockerRef;
@@ -144,11 +145,11 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
-export async function startExpectation(db: Db, e: { companyId: string; kind: ExpectKind; subject: string; ref: unknown; startedAt: Date }): Promise<void> {
+export async function startExpectation(db: Db, e: { companyId: string; kind: ExpectKind; subject: string; ref: unknown; startedAt: Date; /** When the deadline is not the rule's fixed length from the start (a check's limit depends on its scope). */ dueAt?: Date }): Promise<void> {
   const rule = EXPECT_RULES[e.kind];
   await db
     .insert(expectations)
-    .values({ companyId: e.companyId, kind: e.kind, subject: e.subject, subjectRef: e.ref, startedAt: e.startedAt, dueAt: new Date(e.startedAt.getTime() + rule.dueAfterMin * 60_000) })
+    .values({ companyId: e.companyId, kind: e.kind, subject: e.subject, subjectRef: e.ref, startedAt: e.startedAt, dueAt: e.dueAt ?? new Date(e.startedAt.getTime() + rule.dueAfterMin * 60_000) })
     .onConflictDoNothing();
 }
 
@@ -239,12 +240,15 @@ export type LedgerDeps = {
   updateWaits?: () => Promise<ActiveWait[]>;
   /** The company that runs Boss Man itself: its CEO and infra engineer own update faults. */
   homeCompany: () => Promise<string | null>;
+  /** BOS-3247: whether owner-signed-off work has been held in the merge line over 2 hours (app.ts reads the sign-off facts); absent: never. */
+  ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean>;
   now?: () => Date;
-};
+} & LineDeps;
 
 export function stuckLedger(db: Db, deps: LedgerDeps) {
   const now = deps.now ?? (() => new Date());
   const waits = deps.updateWaits ?? (() => activeWaits(db));
+  const ctxAt = (t: Date): RuleCtx => ({ now: t, waits, ownerHeld: deps.ownerHeld });
 
   async function newFaultsLastHour(companyId: string, t: Date): Promise<number> {
     const [r] = await db
@@ -302,7 +306,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const rule = EXPECT_RULES[kind];
       if (!rule || rule.source !== "table") continue;
       const r: ExpectRow = { ...row, kind };
-      const why = await rule.met(db, r, { now: t, waits });
+      const why = await rule.met(db, r, ctxAt(t));
       checked++;
       if (why) {
         await db.update(expectations).set({ metAt: t }).where(eq(expectations.id, row.id));
@@ -312,7 +316,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
       // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
       if (await capped(row.companyId, t)) continue;
-      const card = await raiseFault({ companyId: row.companyId, kind, key: rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : null, evidence: await rule.words(db, r), fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r), clearWhen: rule.clearWhen(r), expectationId: row.id });
+      const card = await raiseFault({ companyId: row.companyId, kind, key: rule.faultKey(r), ticketId: rule.ticketOf?.(r) ?? null, evidence: await rule.words(db, r), fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, ctxAt(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });
       if (card) raised++;
@@ -387,21 +391,72 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
     }
   }
 
+  /** The open fault card holding this key, if any (the ladder's dedupe key is `fault:<company>:<key>` while it is open). */
+  async function openFault(companyId: string, key: string): Promise<{ id: string } | null> {
+    const [d] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, `fault:${companyId}:${key}`), eq(decisions.status, "open"))).limit(1);
+    return d ?? null;
+  }
+
+  /**
+   * BOS-3247: raises an event kind (the merge line's, which have no deadline row) with the rule's fixer, owner test, key and
+   * closer. One card per key: a second find adds evidence and a count, wakes nobody, and does not count toward the hourly cap.
+   * `once` is for a condition that stands (a stall, an idle slot, a growing queue): while its card is open nothing is added,
+   * so a pass every minute does not pile up "found 60 times". Tallied the same way as a deadline kind.
+   */
+  async function found(kind: LineKind, f: { companyId: string; subject: string; ref: Record<string, unknown>; ticketId?: string | null; once?: boolean }): Promise<{ id: string } | null> {
+    const t = now();
+    const rule = EXPECT_RULES[kind];
+    const row: ExpectRow = { id: null, companyId: f.companyId, kind, subject: f.subject, subjectRef: f.ref, startedAt: t, dueAt: t };
+    const key = rule.faultKey(row);
+    const open = await openFault(f.companyId, key);
+    if (open && f.once) return open;
+    if (!open && (await capped(f.companyId, t))) {
+      await tally(db, f.companyId, kind, t, { checked: 1, found: 1 });
+      return null;
+    }
+    const card = await raiseFault({ companyId: f.companyId, kind, key, ticketId: f.ticketId ?? rule.ticketOf?.(row) ?? null, evidence: await rule.words(db, row), fixerAgentId: await rule.fixer(db, row), blocksOwner: await rule.blocksOwner(db, row, ctxAt(t)), clearWhen: rule.clearWhen(row) });
+    await tally(db, f.companyId, kind, t, { checked: 1, found: 1, raised: !open && card ? 1 : 0 });
+    return card ?? open;
+  }
+
   return {
     raiseFault,
+    found,
+    /** The open fault card for a key, for the code that holds a ticket on it (check-failure-key.ts). */
+    openFault,
 
     /**
      * One pass, every minute on the leader (main.ts). Stored rows only, so a restart or a takeover picks up exactly where
-     * the last pass was. Order: reconcile the starts, check what is due, the update waits, then the receipts.
+     * the last pass was. Order: reconcile the starts (blockers, then the merge line's), check what is due, the update waits,
+     * then the receipts.
      */
     async pass(): Promise<{ started: number; checked: number; raised: number; climbed: number }> {
       const t = now();
-      const started = await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) });
+      let started = await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) });
+      let lineRaised = 0;
+      try {
+        const line = await lineReconcile(
+          db,
+          t,
+          {
+            start: (e) => startExpectation(db, e),
+            found: (kind, f) => found(kind, { ...f, once: true }),
+            tally: (companyId, kind, add) => tally(db, companyId, kind, t, add),
+            waits,
+          },
+          deps,
+        );
+        started += line.started;
+        lineRaised = line.raised;
+      } catch (err) {
+        // One failing reader must not stop the deadlines already due (the blocker kind's included); the sweep guard counts it.
+        console.warn(`stuck ledger: merge line reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       const due = await dueRows(t);
       const waitFaults = await overdueWaits(t);
       const climbed = await receipts(t);
       await notFaults();
-      return { started, checked: due.checked, raised: due.raised + waitFaults, climbed };
+      return { started, checked: due.checked, raised: due.raised + waitFaults + lineRaised, climbed };
     },
   };
 }

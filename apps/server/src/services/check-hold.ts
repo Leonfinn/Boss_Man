@@ -38,6 +38,8 @@ export type CheckHoldDeps = {
   releaseHolds?: (ticketId: string) => Promise<unknown>;
   /** BOS-2880: where GitHub's CI before review stands for the checked commit (ci-preflight holdState). Without it the hold waits on the quick check alone. */
   ci?: (ticketId: string, head: string) => Promise<PreflightHoldState>;
+  /** BOS-3247: a quick check of a held ticket failed (records its failure key for the stuck-work ledger; may raise the shared fault). Without it nothing is recorded. */
+  checkFailed?: (ticketId: string, job: CheckJob) => Promise<unknown>;
 };
 
 export function checkHoldService(db: Db, deps: CheckHoldDeps) {
@@ -57,6 +59,10 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     const why = !job ? "Its quick check is gone (cancelled or never ran)." : job.state === "failed" ? `The quick check of ${job.commit.slice(0, 8)} failed: ${job.reason ?? ""}` : `The quick check of ${job.commit.slice(0, 8)} did not finish (${job.state}): ${job.reason ?? "no reason recorded"}`;
     const moved = await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, now: now(), stateNote: `The quick check did not pass, so it went back to In progress: ${why}`.slice(0, 480) });
     if (!moved) return false;
+    // BOS-3247: a failed quick check is one more finding of its line for the stuck-work ledger (the same failure on several
+    // tickets raises one fault). It is recorded and may raise the fault; the ticket still goes back as before (only the merge
+    // gate holds a ticket on a fault).
+    if (job?.state === "failed" && deps.checkFailed) await Promise.resolve(deps.checkFailed(ticketId, job)).catch((err: Error) => deps.log?.(`check hold: recording the failure of ${ticketId} failed: ${err.message}`));
     if (moved.assigneeAgentId) {
       const kept = job?.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
       const tail = (job?.logTail ? `\n\nEnd of the log:\n${job.logTail.slice(-1500)}` : "") + (kept && job ? `\n\n${fullLogPointer(job.id, ticketId, kept)}` : "");

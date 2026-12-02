@@ -20,6 +20,7 @@ import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, checkWaitedForLock
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
+import { ciFailureKey } from "./check-failure-key.js";
 
 export type Early = { status: "early"; result: LandOnceResult };
 
@@ -27,7 +28,7 @@ export type Early = { status: "early"; result: LandOnceResult };
 export const COVERED_WHY = "is covered by";
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
-  const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits } = ctx;
+  const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
@@ -441,6 +442,27 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         // way checkFailed's does: ciVerdict is awaited inside alongsideCi, so it reaches the landing.
         const waiting = await holdForWaits(ticketId);
         if (waiting) throw waiting;
+        // BOS-3247: the same GitHub job and step failing on other tickets (and not changed by this branch) is one fault for the
+        // infra engineer; this ticket is held on it instead of going back. The first failed job names it; a main-CI failure with
+        // the same workflow, job and step joins the fault (main-ci.ts).
+        const firstFailed = listed[0];
+        if (firstFailed) {
+          const shared = await holdForSharedFailure(
+            ticketId,
+            {
+              ...ciFailureKey({
+                workflow: firstFailed.run.workflow,
+                job: firstFailed.run.name,
+                step: firstFailed.run.step,
+                test: firstFailed.lines.find((l) => !/^failed at step/i.test(l)) ?? null,
+                paths: "paths" in firstFailed ? (firstFailed.paths as string[] | null) : null,
+                lines: [...firstFailed.lines, ...(logs.get(firstFailed.run.id) ?? [])],
+              }),
+              source: "github_ci",
+            },
+          );
+          if (shared) throw shared;
+        }
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: prep.commit, kind: "ci", passed: false, detail: (jobs.join(", ") || "workflow failed").slice(0, 500) });
         await keepBounce(ciBounceRecord({ commit: prep.commit, target: defaultBranch, body }));
         const loop = await deps.loops.failure({ companyId: t.companyId, ticketId, agentId: t.assigneeAgentId, text: body, what: "GitHub CI" });

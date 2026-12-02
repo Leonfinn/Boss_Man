@@ -21,6 +21,7 @@ import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
 import { expectationMetReason, updateWaitGoneReason } from "./stuck-ledger.js";
+import { lineClearReason } from "./stuck-line-rules.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -99,7 +100,18 @@ export type ClearWhen =
   /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
   | { kind: "expectationMet"; expectationId: string }
   /** DR-085 (BOS-3245): an overdue update wait's fault: that wait (kind and start) is no longer on. */
-  | { kind: "updateWaitGone"; waitKind: string; since: string };
+  | { kind: "updateWaitGone"; waitKind: string; since: string }
+  /** DR-085 (BOS-3247), the merge and check line's faults (stuck-line-rules.ts lineClearReason): */
+  /** no check has failed with that key for 30 minutes (shared-check-failure). */
+  | { kind: "checkFailureQuiet"; companyId: string; key: string }
+  /** the stall (empty seat or thrash) no longer stands on that project's merge train (merge-line-stalled). */
+  | { kind: "mergeStallGone"; projectId: string; cause: string }
+  /** the queued check that sat behind a free slot is running or finished (idle-check-slot). */
+  | { kind: "checkJobTaken"; jobId: string }
+  /** the project's main is no longer red (main-red). */
+  | { kind: "mainGreen"; projectId: string }
+  /** the check queue is no longer growing (queue-growing). */
+  | { kind: "queueGrowthOver"; companyId: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -199,6 +211,21 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "updateWaitGone":
         if (typeof c.waitKind === "string" && typeof c.since === "string") out.push({ kind: "updateWaitGone", waitKind: c.waitKind, since: c.since });
         break;
+      case "checkFailureQuiet":
+        if (typeof c.companyId === "string" && typeof c.key === "string") out.push({ kind: "checkFailureQuiet", companyId: c.companyId, key: c.key });
+        break;
+      case "mergeStallGone":
+        if (typeof c.projectId === "string" && typeof c.cause === "string") out.push({ kind: "mergeStallGone", projectId: c.projectId, cause: c.cause });
+        break;
+      case "checkJobTaken":
+        if (typeof c.jobId === "string") out.push({ kind: "checkJobTaken", jobId: c.jobId });
+        break;
+      case "mainGreen":
+        if (typeof c.projectId === "string") out.push({ kind: "mainGreen", projectId: c.projectId });
+        break;
+      case "queueGrowthOver":
+        if (typeof c.companyId === "string") out.push({ kind: "queueGrowthOver", companyId: c.companyId });
+        break;
       default:
         break;
     }
@@ -252,6 +279,8 @@ export type AlertClearingDeps = {
   liveCommit?: () => string | null;
   /** DR-085: the live update waits with the landing facts (app.ts currentUpdateWaits); absent: activeWaits(db) alone. */
   updateWaits?: () => Promise<ActiveWait[]>;
+  /** BOS-3247: whether the merge train still has that stall standing (merge-stall.ts); without it a merge-line-stalled fault stays open. */
+  mergeStallStanding?: (projectId: string, cause: string) => boolean;
   now?: () => Date;
 };
 
@@ -394,6 +423,12 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return expectationMetReason(db, c.expectationId, now(), deps.updateWaits);
       case "updateWaitGone":
         return updateWaitGoneReason(db, c.waitKind, c.since, deps.updateWaits);
+      case "checkFailureQuiet":
+      case "mergeStallGone":
+      case "checkJobTaken":
+      case "mainGreen":
+      case "queueGrowthOver":
+        return lineClearReason(db, c, now(), deps);
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
         return (await deps.landingTurnHeld(c.companyId, c.ticketId)) ? null : "that ticket no longer holds the landing turn";

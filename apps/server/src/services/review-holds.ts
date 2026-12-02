@@ -332,6 +332,22 @@ export async function ensureSystemHold(db: Db, ticketId: string, blockerIds: str
 }
 
 /**
+ * BOS-3247: puts an approved ticket in "Passed, held" on a stuck-work fault's card instead of sending it back. Boss Man's own
+ * hold, with no reviewer: it ends when the card is no longer open (closed by its cause going, answered, or "Not a fault"), and
+ * releaseReadyHolds then starts the merge again on the unchanged head. A reviewer's open hold already holds every merge path and
+ * is left alone. Returns whether the wait was new.
+ */
+export async function ensureFaultHold(db: Db, ticketId: string, decisionId: string, reason: string): Promise<{ hold: ReviewHold; added: boolean }> {
+  const open = await openHold(db, ticketId);
+  if (!open) return { hold: await createHold(db, { ticketId, reviewRequestId: null, reviewerAgentId: null, reason, releaseAt: null, waits: [{ decisionId }] }), added: true };
+  if (open.reviewerAgentId || open.reviewRequestId) return { hold: open, added: false };
+  const [have] = await db.select({ id: reviewHoldWaits.id }).from(reviewHoldWaits).where(and(eq(reviewHoldWaits.holdId, open.id), eq(reviewHoldWaits.blockerDecisionId, decisionId))).limit(1);
+  if (have) return { hold: open, added: false };
+  await db.insert(reviewHoldWaits).values({ holdId: open.id, blockerDecisionId: decisionId });
+  return { hold: open, added: true };
+}
+
+/**
  * Adds the waits a system hold lacks; with `prune`, also drops the stored ones not named (BOS-1694), so the board's
  * "waits on" names only what the merge still waits for. Only the release prunes: it alone works out the full list
  * (systemHoldWaits). Returns whether a wait was added.

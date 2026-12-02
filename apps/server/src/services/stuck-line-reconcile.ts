@@ -1,0 +1,129 @@
+/**
+ * Starts the merge and check line's deadline rows from stored facts, once per ledger pass (BOS-3247, DR-085), and reads the
+ * queue for `queue-growing`. The write is idempotent (the unique index on kind, subject and start), so a crash between an
+ * event and the next pass loses nothing, and a restart or a takeover keeps every clock: the row, not this function, holds it.
+ */
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import type { Db } from "../db/client.js";
+import { checkJobs, companies, decisions, expectations, projects, settings } from "../db/schema.js";
+import { trainFacts, trainProjects } from "./merge-train.js";
+import { checkLimitMs } from "./check-dispatcher.js";
+import { lastLandingAt } from "./merge-line.js";
+import { blocksClass, WAIT_RULES, type ActiveWait } from "./update-waits.js";
+import { OVER_LIMIT_GRACE_MIN, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
+import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
+
+export type LineApi = {
+  start: (e: { companyId: string; kind: LineKind; subject: string; ref: unknown; startedAt: Date; dueAt?: Date }) => Promise<void>;
+  found: (kind: LineKind, f: { companyId: string; subject: string; ref: Record<string, unknown>; ticketId?: string | null }) => Promise<{ id: string } | null>;
+  tally: (companyId: string, kind: LineKind, add: Partial<{ checked: number; found: number; raised: number }>) => Promise<void>;
+  waits: () => Promise<ActiveWait[]>;
+};
+/** The merge train's seated tickets, read on the leader (the train lives in memory there); nothing else here reads it. */
+export type LineDeps = { trainSeats?: () => Promise<Array<{ companyId: string; projectId: string; ticketId: string }>> };
+
+/** app.ts passes this as `trainSeats`: the seated tickets of every project that has a merge train on this server. */
+export async function trainSeatList(db: Db): Promise<Array<{ companyId: string; projectId: string; ticketId: string }>> {
+  const out: Array<{ companyId: string; projectId: string; ticketId: string }> = [];
+  for (const projectId of trainProjects()) {
+    const seated = trainFacts(projectId)?.seated ?? [];
+    if (!seated.length) continue;
+    const [p] = await db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, projectId));
+    if (p) for (const ticketId of seated) out.push({ companyId: p.companyId, projectId, ticketId });
+  }
+  return out;
+}
+
+/** Stored floor: the last moment a pause (an update hold, a red main) was on for a project. A pause never counts toward no-landing. */
+export const PAUSE_FLOOR_KEY = (projectId: string) => `line_pause_floor:${projectId}`;
+
+/** An episode of this kind and subject is already open: a row not yet checked, or one whose fault card is still open. */
+async function openEpisode(db: Db, companyId: string, kind: LineKind, subject: string): Promise<boolean> {
+  const rows = await db
+    .select({ faultId: expectations.faultId })
+    .from(expectations)
+    .where(and(eq(expectations.companyId, companyId), eq(expectations.kind, kind), eq(expectations.subject, subject), isNull(expectations.metAt)));
+  for (const r of rows) {
+    if (!r.faultId) return true;
+    const [d] = await db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, r.faultId));
+    if (d?.status === "open") return true;
+  }
+  return false;
+}
+
+export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDeps): Promise<{ started: number; raised: number }> {
+  let started = 0;
+  let raised = 0;
+
+  // seat-no-check: a seated train member with no merge check running. One open row per ticket, so a seat that sits a long
+  // time gives one fault and not one row every few minutes.
+  for (const s of (await deps.trainSeats?.()) ?? []) {
+    const [running] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running"))).limit(1);
+    if (running || (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId))) continue;
+    await api.start({ companyId: s.companyId, kind: "seat-no-check", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: t });
+    started++;
+  }
+
+  // check-over-limit: every running check, due at its start plus its limit plus the grace. The start is the job's own stored
+  // `startedAt`, so the same job is the same row on every pass.
+  const running = await db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
+  for (const j of running) {
+    if (!j.startedAt) continue;
+    const limitMin = Math.round(checkLimitMs(j) / 60_000);
+    await api.start({
+      companyId: j.companyId,
+      kind: "check-over-limit",
+      subject: j.id,
+      ref: { jobId: j.id, ticketId: j.ticketId, scope: j.scope, kind: j.kind, limitMin },
+      startedAt: j.startedAt,
+      dueAt: new Date(j.startedAt.getTime() + (limitMin + OVER_LIMIT_GRACE_MIN) * 60_000),
+    });
+    started++;
+  }
+
+  // no-landing: per project with merge checks queued or running. The clock starts at the newest of the last landing, the moment
+  // the line became busy (its oldest live merge job) and the last paused moment; while a pause is on, only the floor moves.
+  const busy = await db
+    .select({ projectId: checkJobs.projectId, companyId: checkJobs.companyId, since: sql<Date | string>`min(${checkJobs.queuedAt})`, n: sql<number>`count(*)::int` })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
+    .groupBy(checkJobs.projectId, checkJobs.companyId);
+  for (const p of busy) {
+    if (await lineIsPaused(db, p.projectId, t)) {
+      await db.insert(settings).values({ key: PAUSE_FLOOR_KEY(p.projectId), value: { at: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { at: t.toISOString() } } });
+      continue;
+    }
+    const [f] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, PAUSE_FLOOR_KEY(p.projectId)));
+    const floor = Date.parse((f?.value as { at?: string } | undefined)?.at ?? "");
+    const landed = await lastLandingAt(db, p.companyId, p.projectId, t);
+    const startedAt = new Date(Math.max(new Date(p.since).getTime(), landed?.getTime() ?? 0, Number.isFinite(floor) ? floor : 0));
+    await api.start({ companyId: p.companyId, kind: "no-landing", subject: p.projectId, ref: { projectId: p.projectId, waiting: Number(p.n) }, startedAt });
+    started++;
+  }
+
+  // queue-growing: one reading per pass per company; the fault when the condition holds. Folded into the update wait that is
+  // holding new checks when there is one (same key, so one cause is one card).
+  for (const c of await db.select({ id: companies.id }).from(companies)) {
+    const rec = await recordQueueReading(db, c.id, t);
+    await api.tally(c.id, "queue-growing", { checked: 1 });
+    if (!lengthGrowing(rec.readings) || rec.oldestMin <= OLDEST_WAIT_MIN) continue;
+    const wait = (await api.waits()).find((w) => blocksClass(w.kind, "merge-check") || blocksClass(w.kind, "quick-check-runner") || blocksClass(w.kind, "full-check"));
+    const before = rec.readings[rec.readings.length - 1 - QUEUE_PASSES]!.len;
+    const cause = wait ? `; an update is holding new checks (${WAIT_RULES[wait.kind].words}, since ${wait.since.slice(11, 16)} UTC)` : "";
+    const card = await api.found("queue-growing", {
+      companyId: c.id,
+      subject: c.id,
+      ref: { words: `The check queue has grown on ${QUEUE_PASSES} passes in a row (${rec.len} waiting, ${before} ${QUEUE_PASSES} passes ago) and the oldest waiting check has waited ${rec.oldestMin} minutes${cause}.`, len: rec.len, before, oldestMin: rec.oldestMin, ...(wait ? { updateWait: { waitKind: wait.kind, since: wait.since } } : {}) },
+    });
+    if (card) raised++;
+  }
+  // main-red: a project whose main is red (set only by a failed check of main's own tip, check-queue.ts mainTipResult) is one
+  // fault for the infra engineer. Read from the stored state, so it also covers a red set any other way.
+  for (const p of await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name, commit: projects.mainStateCommit, since: projects.mainStateSince }).from(projects).where(eq(projects.mainState, "red"))) {
+    const at = p.since ? ` since ${p.since.toISOString().slice(11, 16)} UTC` : "";
+    const card = await api.found("main-red", { companyId: p.companyId, subject: p.id, ref: { words: `Main of "${p.name}" failed its own check${p.commit ? ` at ${p.commit.slice(0, 12)}` : ""}${at}, so merges wait for its fix. Look at the failing check on main's own commit first (server_status mergeLine and the ticket that fixes it); a failure on a branch never causes this.` } });
+    await api.tally(p.companyId, "main-red", { checked: 1 });
+    if (card) raised++;
+  }
+  return { started, raised };
+}

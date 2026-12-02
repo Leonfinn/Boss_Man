@@ -1,0 +1,297 @@
+/**
+ * The merge and check line's kinds for the stuck-work ledger (DR-085, BOS-3247; design: engineering/stuck-work-caught-from-deadlines-and-failure-events-not-timers-bos-3232,
+ * class A and section 10 rows 1 and 2). Kept apart from stuck-ledger.ts so the other builders' kinds (BOS-3246, 3248, 3249) add
+ * theirs without touching this file. Types only come from the ledger (a type import is erased, so there is no import cycle).
+ *
+ * Two shapes of kind:
+ *  - deadline kinds (seat-no-check, check-over-limit, no-landing): a row in `expectations` written from stored facts
+ *    (stuck-line-reconcile.ts), checked at its due time by `met`;
+ *  - event kinds (queue-growing, shared-check-failure, main-red and the five folded alarms): raised at once through the
+ *    ledger's `found`, which keeps one card per key. Their `met` is only a stub for the closer: the card closes by its own
+ *    `clearWhen`, so nothing reads `met` for them except the guard test, which expects a truthy answer on a stray row.
+ */
+import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
+import type { Db } from "../db/client.js";
+import { activity, checkJobs, projects, tickets } from "../db/schema.js";
+import type { ClearWhen } from "./alert-clearing.js";
+import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
+import { infraEngineer } from "./stuck-fixers.js";
+import { softHold } from "./deploy-wait-hold.js";
+import { MERGE_LINE_KIND, lastLandingAt } from "./merge-line.js";
+import { queueGrowthOverReason } from "./queue-growth.js";
+
+export const LINE_KINDS = [
+  "seat-no-check",
+  "check-over-limit",
+  "no-landing",
+  "queue-growing",
+  "shared-check-failure",
+  "main-red",
+  "merge-failures",
+  "merge-line-stalled",
+  "landing-turn-late",
+  "idle-check-slot",
+  "line-holder-sent-back",
+] as const;
+export type LineKind = (typeof LINE_KINDS)[number];
+
+/** The ledger's `found` as the merge line's detectors take it (app.ts passes `ledger.found`): one fault card per key. */
+export type LineFound = (kind: LineKind, f: { companyId: string; subject: string; ref: Record<string, unknown>; ticketId?: string | null; once?: boolean }) => Promise<{ id: string } | null>;
+
+/** The figures the design gives (section 4 and 10), in one place so a test names them. */
+export const SEAT_NO_CHECK_MIN = 3;
+export const OVER_LIMIT_GRACE_MIN = 10;
+export const NO_LANDING_MIN = 45;
+export const SIGNED_OFF_HELD_MIN = 120;
+
+const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
+const stray = "this kind of fault closes by its own condition, not by a deadline";
+
+type Ref = Record<string, unknown>;
+const refOf = (row: ExpectRow): Ref => (row.subjectRef && typeof row.subjectRef === "object" ? (row.subjectRef as Ref) : {});
+const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+
+async function ticketTitle(db: Db, id: string): Promise<string> {
+  const [t] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, id));
+  return t ? `"${t.title}"` : "a ticket";
+}
+
+/** Why new checks are paused on purpose now (a server update's hold, or the project's main red), or null. Read from stored rows only. */
+export async function lineIsPaused(db: Db, projectId: string | null, now: Date): Promise<string | null> {
+  if ((await softHold(db, now)).on) return "new checks are paused for a server update";
+  if (projectId) {
+    const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, projectId));
+    if (p?.s === "red") return "main is red, so merges wait for its fix";
+  }
+  return null;
+}
+
+/** An event kind: raised through `found`, closed by its own `clearWhen`. `ref.key` (or the builder) names the one card; `ref.words` is its evidence. */
+function eventRule(o: { actByMin: number; fixer: "infra" | "ceo"; key: (row: ExpectRow, ref: Ref) => string; clearWhen: (row: ExpectRow, ref: Ref) => ClearWhen; owner?: (row: ExpectRow, ref: Ref, ctx?: { ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> }) => Promise<boolean>; fallback: string }): ExpectRule {
+  return {
+    dueAfterMin: 0,
+    actByMin: o.actByMin,
+    source: "adapter",
+    met: async () => stray,
+    fixer: async (db, row) => (o.fixer === "infra" ? ((await infraEngineer(db, row.companyId))?.id ?? null) : null),
+    blocksOwner: async (_db, row, ctx) => (o.owner ? o.owner(row, refOf(row), ctx) : false),
+    faultKey: (row) => o.key(row, refOf(row)),
+    words: async (_db, row) => str(refOf(row).words) ?? o.fallback,
+    clearWhen: (row) => o.clearWhen(row, refOf(row)),
+  };
+}
+
+/** Whether the line's open faults of the ledger's own line kinds include this kind (used by the banner). */
+export const LINE_FAULT_KINDS: ReadonlySet<string> = new Set<string>(LINE_KINDS);
+
+export const LINE_RULES: Record<LineKind, ExpectRule> = {
+  // Design A: a train seat is taken and no merge check has started for it 3 minutes on. Started from the train's seated list
+  // (stuck-line-reconcile.ts); `met` reads stored rows only, so a restart keeps the clock and the train's memory is not needed.
+  "seat-no-check": {
+    dueAfterMin: SEAT_NO_CHECK_MIN,
+    actByMin: 30,
+    source: "table",
+    async met(db, row, { now }) {
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
+      if (!t) return "the ticket is gone";
+      if (t.systemState !== "review") return `the ticket left review (${t.systemState})`;
+      if (t.mergedAt || t.mergeCommit) return "the ticket has merged";
+      const paused = await lineIsPaused(db, t.projectId, now);
+      if (paused) return paused;
+      const [job] = await db
+        .select({ id: checkJobs.id })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.ticketId, t.id), eq(checkJobs.kind, "merge"), or(eq(checkJobs.state, "running"), gte(checkJobs.startedAt, row.startedAt), gte(checkJobs.endedAt, row.startedAt))))
+        .limit(1);
+      if (job) return "a merge check ran for it";
+      // Between checks (prepare, a restack, the wait for GitHub's CI) the merge line writes its own rows: a seated member that
+      // moved since the seat was seen is not stuck.
+      const [moved] = await db
+        .select({ id: activity.id })
+        .from(activity)
+        .where(and(eq(activity.ticketId, t.id), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, row.startedAt)))
+        .limit(1);
+      return moved ? "the ticket moved in the merge line since" : null;
+    },
+    fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
+    blocksOwner: async () => false,
+    faultKey: (row) => `seat-no-check:${row.subject}`,
+    async words(db, row) {
+      return `${await ticketTitle(db, row.subject)} has held a merge-train seat since ${hhmm(row.startedAt)} and no merge check has started for it (a seat should have a check within ${SEAT_NO_CHECK_MIN} minutes).`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+    ticketOf: (row) => row.subject,
+  },
+
+  // Design A: a running check past its scope's limit plus 10 minutes. The runner stops a check at its limit, restarting the clock
+  // at each PASS/FAIL/SKIP step line and giving up at twice the limit (BOS-2877), so this fires on a runner that did not stop it.
+  "check-over-limit": {
+    dueAfterMin: 0,
+    actByMin: 30,
+    source: "table",
+    async met(db, row) {
+      const [j] = await db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, row.subject));
+      if (!j) return "the check is gone";
+      return j.state === "running" ? null : `the check ended (${j.state})`;
+    },
+    fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
+    blocksOwner: async () => false,
+    faultKey: (row) => `check-over-limit:${row.subject}`,
+    async words(db, row) {
+      const ref = refOf(row);
+      const limit = typeof ref.limitMin === "number" ? ref.limitMin : null;
+      const who = typeof ref.ticketId === "string" ? await ticketTitle(db, ref.ticketId) : "a ticket";
+      return `The ${str(ref.scope) ?? "full"} ${str(ref.kind) === "merge" ? "merge " : ""}check for ${who} has been running since ${hhmm(row.startedAt)}${limit ? `, past its ${limit}-minute limit by more than ${OVER_LIMIT_GRACE_MIN} minutes (the runner stops a check at twice the limit at most)` : ""}.`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+    ticketOf: (row) => (str(refOf(row).ticketId) ?? null),
+  },
+
+  // Design A: tickets wait in a project's merge line and nothing has landed for 45 minutes. The clock is a stored row (A2: the old
+  // alarm's lived in memory and a takeover reset it). Pauses (an update hold, a red main) never count: the reconcile moves a stored
+  // floor forward while they last, and `met` also stands down when one is on at the due time.
+  "no-landing": {
+    dueAfterMin: NO_LANDING_MIN,
+    actByMin: 60,
+    source: "table",
+    async met(db, row, { now }) {
+      const [p] = await db.select({ id: projects.id }).from(projects).where(and(eq(projects.id, row.subject), eq(projects.companyId, row.companyId)));
+      if (!p) return "the project is gone";
+      const paused = await lineIsPaused(db, p.id, now);
+      if (paused) return paused;
+      const [live] = await db
+        .select({ id: checkJobs.id })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.projectId, p.id), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
+        .limit(1);
+      if (!live) return "no ticket waits in the merge line";
+      const landed = await lastLandingAt(db, row.companyId, p.id, now);
+      if (landed && landed.getTime() > row.startedAt.getTime()) return `a ticket landed at ${hhmm(landed)}`;
+      const [merged] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.projectId, p.id), gte(tickets.mergedAt, new Date(row.startedAt.getTime() + 1)))).limit(1);
+      return merged ? "a ticket merged" : null;
+    },
+    fixer: async () => null,
+    blocksOwner: async (_db, row, ctx) => (ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, row.subject) : false),
+    faultKey: (row) => `no-landing:${row.subject}`,
+    async words(db, row) {
+      const [p] = await db.select({ name: projects.name }).from(projects).where(eq(projects.id, row.subject));
+      const ref = refOf(row);
+      const waiting = typeof ref.waiting === "number" ? ref.waiting : null;
+      return `Nothing has merged in ${p ? `"${p.name}"` : "a project"} since ${hhmm(row.startedAt)} while ${waiting ? `${waiting} merge check${waiting === 1 ? "" : "s"} wait or run in its line` : "tickets wait in its line"} (${NO_LANDING_MIN} minutes). Look at server_status mergeTrain and the merge line before anything is moved.`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+  },
+
+  // Section 10 row 1: the stored queue length has been higher than 3 passes before on 3 passes in a row and the oldest waiting
+  // check has waited over 60 minutes, whatever the slots are doing. While an update wait is the stated cause it folds into that
+  // wait's fault (same key, never the owner), so one cause is one card.
+  "queue-growing": {
+    dueAfterMin: 0,
+    actByMin: 30,
+    source: "adapter",
+    async met(db, row, { now }) {
+      return queueGrowthOverReason(db, row.companyId, now);
+    },
+    fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
+    blocksOwner: async (_db, row, ctx) => (refOf(row).updateWait ? false : ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, null) : false),
+    faultKey: (row) => {
+      const w = refOf(row).updateWait as { waitKind?: string; since?: string } | undefined;
+      return w?.waitKind && w.since ? `update-wait:${w.waitKind}:${w.since}` : `queue-growing:${row.companyId}`;
+    },
+    words: async (_db, row) => str(refOf(row).words) ?? "The check queue keeps growing.",
+    clearWhen: (row) => {
+      const w = refOf(row).updateWait as { waitKind?: string; since?: string } | undefined;
+      return w?.waitKind && w.since ? { kind: "updateWaitGone", waitKind: w.waitKind, since: w.since } : { kind: "queueGrowthOver", companyId: row.companyId };
+    },
+  },
+
+  // Section 4 A and section 10 row 2: the same failing check line on 2 or more tickets in 2 hours, none of whose branches
+  // changed the failing file (check-failure-key.ts decides). One fault to the infra engineer; the tickets are held on it.
+  "shared-check-failure": eventRule({
+    actByMin: 60,
+    fixer: "infra",
+    key: (row, ref) => str(ref.key) ?? `shared-check-failure:${row.subject}`,
+    clearWhen: (row, ref) => ({ kind: "checkFailureQuiet", companyId: row.companyId, key: str(ref.key) ?? row.subject }),
+    owner: async (row, ref, ctx) => (ref.signedOffHeld === true && ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, null) : false),
+    fallback: "The same check failure is on several tickets.",
+  }),
+
+  // Item 7: the project's main failed its own check. Never raised from a branch's failure.
+  "main-red": eventRule({
+    actByMin: 30,
+    fixer: "infra",
+    key: (row) => `main-red:${row.subject}`,
+    clearWhen: (row) => ({ kind: "mainGreen", projectId: row.subject }),
+    fallback: "Main failed its own check.",
+  }),
+
+  // The five existing alarms, folded in (detection code kept; each raises here instead of waking or paging by itself).
+  "merge-failures": eventRule({
+    actByMin: 60,
+    fixer: "ceo",
+    key: (row) => `merge:${row.subject}`,
+    clearWhen: (row) => ({ kind: "mergeFailuresCalm", companyId: row.companyId, reason: row.subject }),
+    fallback: "Merges keep failing for the same reason.",
+  }),
+  "merge-line-stalled": eventRule({
+    actByMin: 60,
+    fixer: "ceo",
+    key: (row) => `merge-stall:${row.subject}`,
+    clearWhen: (row, ref) => ({ kind: "mergeStallGone", projectId: str(ref.projectId) ?? row.subject, cause: str(ref.cause) ?? "" }),
+    fallback: "The merge line has stalled.",
+  }),
+  "landing-turn-late": eventRule({
+    actByMin: 60,
+    fixer: "ceo",
+    key: (row) => `landing-turn:${row.subject}`,
+    clearWhen: (row) => ({ kind: "landingTurnEnded", companyId: row.companyId, ticketId: row.subject }),
+    fallback: "A landing turn is taking much longer than usual.",
+  }),
+  "idle-check-slot": eventRule({
+    actByMin: 30,
+    fixer: "infra",
+    key: (row, ref) => `idle-slot:${str(ref.machine) ?? "machine"}:${row.subject}`,
+    clearWhen: (row) => ({ kind: "checkJobTaken", jobId: row.subject }),
+    fallback: "A check slot is free and not taking a queued check.",
+  }),
+  "line-holder-sent-back": eventRule({
+    actByMin: 60,
+    fixer: "ceo",
+    key: (row) => `line-holder:${row.subject}`,
+    clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
+    fallback: "The ticket that holds the merge line was sent back.",
+  }),
+};
+
+/** The checks a ClearWhen of the line kinds makes (alert-clearing.ts calls this for each of its new shapes). */
+export async function lineClearReason(
+  db: Db,
+  c: Extract<ClearWhen, { kind: "checkFailureQuiet" | "mergeStallGone" | "checkJobTaken" | "mainGreen" | "queueGrowthOver" }>,
+  now: Date,
+  deps: { mergeStallStanding?: (projectId: string, cause: string) => boolean },
+): Promise<string | null> {
+  switch (c.kind) {
+    case "checkFailureQuiet": {
+      const [r] = await db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(activity)
+        .where(and(eq(activity.companyId, c.companyId), eq(activity.kind, "check_failure_key"), gte(activity.at, new Date(now.getTime() - 30 * 60_000)), sql`${activity.detail}->>'key' = ${c.key}`));
+      return Number(r?.n ?? 0) === 0 ? "no check has failed with that line for 30 minutes" : null;
+    }
+    case "mergeStallGone":
+      if (!deps.mergeStallStanding) return null;
+      return deps.mergeStallStanding(c.projectId, c.cause) ? null : "the stall is over";
+    case "checkJobTaken": {
+      const [j] = await db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, c.jobId));
+      if (!j) return "the queued check is gone";
+      return j.state === "queued" ? null : `the queued check is ${j.state === "running" ? "running now" : j.state}`;
+    }
+    case "mainGreen": {
+      const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, c.projectId));
+      if (!p) return "the project is gone";
+      return p.s === "red" ? null : `main is ${p.s} again`;
+    }
+    case "queueGrowthOver":
+      return queueGrowthOverReason(db, c.companyId, now);
+  }
+}
