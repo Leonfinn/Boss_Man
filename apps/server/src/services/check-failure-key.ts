@@ -81,6 +81,7 @@ async function recentFailures(db: Db, companyId: string, key: string, at: Date):
     .from(activity)
     .where(and(eq(activity.companyId, companyId), eq(activity.kind, CHECK_FAILURE_KIND), gte(activity.at, new Date(at.getTime() - SHARED_WINDOW_MS)), isNotNull(activity.ticketId), sql`${activity.detail}->>'key' = ${key}`))
     .orderBy(activity.at);
+  // not state: a per-call local that keeps the newest row of each ticket.
   const newest = new Map<string, Row>();
   for (const r of rows) {
     const d = (r.detail ?? {}) as { files?: string[]; jobId?: string; source?: string };
