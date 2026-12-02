@@ -740,7 +740,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
             {t.urgentByOwner ? "Priority 1" : "Urgent"}
           </span>
         )}
-        {t.recurring && <RecurringTag />}
+        {t.recurring && <RecurringTag schedule={t.recurSchedule} nextAt={t.recurNextAt} paused={t.recurPaused} />}
         {t.number && <span className="mono muted ref">{ticketRef(prefix, t.number)}</span>}
       </div>
       <h3>

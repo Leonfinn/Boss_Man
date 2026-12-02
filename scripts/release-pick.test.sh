@@ -59,6 +59,7 @@ chmod +x "$S/bin/gh" "$S/bin/docker" "$S/bin/cosign"
 mkdir -p "$S/fake/uncovered"
 cat >"$S/bin/fake-gate" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1" = candidates ]; then git rev-list --first-parent -n "${2:-30}" origin/main; exit; fi
 [ "$1" = covered ] || exit 99
 if [ -e "$FAKE/uncovered/$2" ]; then echo "docs were last checked up to 0123456789ab, and a later commit changed x" >&2; exit 1; fi
 EOF
@@ -143,7 +144,8 @@ out="$(pick)"
 [ "$(field "$out" version)" = "0.1.0-beta.1" ] || fail "first beta should be 0.1.0-beta.1, got: $out"
 [ -z "$(field "$out" prev_sha)" ] || fail "no previous commit"
 
-# 7. The depth limit: only the newest RELEASE_PICK_DEPTH commits are looked at.
+# 7. The depth limit: only the newest RELEASE_PICK_DEPTH commits are looked at (the walk the gate's `candidates` gives
+# when there is no usable docs record; with one, case 11 shows the walk reaching back to it).
 reset; good "$C2"
 out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" RELEASE_PICK_DEPTH=1 "$REPO_ROOT/scripts/release-pick.sh" pick 2>/dev/null) )"
@@ -164,6 +166,69 @@ case "$out" in refuse=*"docs check"*) ;; *) fail "uncovered green commits must b
 reset; good "$C1"; touch "$S/fake/uncovered/$C1" "$S/fake/ci/$C1"
 out="$(pick)"
 case "$out" in skip=*) ;; *) fail "nothing new since the release is a skip, got: $out" ;; esac
+
+# 9. BOS-3203, release #8's shape with the real docs gate. The Release Manager checked the docs at X (which holds the What's
+# new lines); code merged while his "Docs checked up to X" line waited in the merge line; the line landed (L); a test-only
+# commit is main's head. Before BOS-3203 the gate read the line from the commit being released, so no commit was covered
+# and the weekly run refused. Now the line is read from main: X is covered and picked.
+G9="$S/repo9"; mkdir -p "$G9/apps/server/src" "$G9/packages/shared/test"
+git -C "$G9" init -q -b main
+git -C "$G9" config user.email t@example.com; git -C "$G9" config user.name t
+c9() { git -C "$G9" add -A; git -C "$G9" commit -qm "$1"; git -C "$G9" rev-parse HEAD; }
+echo one >"$G9/apps/server/src/a.ts"; printf "# What's new\n\n## 1 January 2026\n\n- Old line.\n" >"$G9/CHANGELOG.md"
+R9="$(c9 "the last release")"
+printf "# What's new\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" >"$G9/CHANGELOG.md"
+X9="$(c9 "what's new for the release")"
+echo two >"$G9/apps/server/src/a.ts"; c9 "code merged meanwhile" >/dev/null
+printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$X9" >"$G9/CHANGELOG.md"
+L9="$(c9 "docs checked up to X")"
+echo t >"$G9/packages/shared/test/w.test.ts"; H9="$(c9 "test-only head")"
+git -C "$G9" update-ref refs/remotes/origin/main "$H9"
+reset; echo "$R9" >"$S/fake/target"; for c in "$X9" "$L9" "$H9"; do good "$c"; done
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+[ "$(field "$out" sha)" = "$X9" ] || fail "release #8's shape: the weekly pick should release the checked commit X, got: $out ($(cat "$S/err"))"
+
+# 10. BOS-3203 (RCA-012 G1): a workflow change merges after the checked commit X. GitHub refuses a release from a commit
+# whose workflow files differ from main's, so X is no longer picked: a refusal saying the docs check must name a commit from
+# after the workflow change (before, X was picked and resolve's workflows-match failed the run later).
+mkdir -p "$G9/.github/workflows"; echo "on: push" >"$G9/.github/workflows/release.yml"; W10="$(c9 "workflow change")"
+git -C "$G9" update-ref refs/remotes/origin/main "$W10"
+good "$W10"
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+case "$out" in refuse=*"workflow files changed"*"after the workflow change"*) ;; *) fail "a checked commit older than a workflow change must be refused, got: $out" ;; esac
+[ -z "$(field "$out" sha)" ] || fail "a commit older than a workflow change must never be picked"
+# The Release Manager records a check of the workflow-change commit: it is picked.
+printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$W10" >"$G9/CHANGELOG.md"
+L10="$(c9 "docs checked up to the workflow change")"
+git -C "$G9" update-ref refs/remotes/origin/main "$L10"
+good "$L10"
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+[ "$(field "$out" sha)" = "$L10" ] || fail "with a check recorded after the workflow change, the newest covered commit is picked, got: $out ($(cat "$S/err"))"
+
+# 11. BOS-3203 (RCA-012 G3): 35 green code merges land after the check (main merges 30 in about 9 hours; the 30 Nov check
+# was 58 merges back at the 1 Dec weekly run). The pick still reaches back to the checked commits and releases L10; before,
+# it looked only at the newest 30 and refused.
+for i in $(seq 1 35); do echo "code $i" >"$G9/apps/server/src/a.ts"; good "$(c9 "code merge $i after the check")"; done
+git -C "$G9" update-ref refs/remotes/origin/main "$(git -C "$G9" rev-parse HEAD)"
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+[ "$(field "$out" sha)" = "$L10" ] || fail "a check 36 merges back must still be picked, got: $out ($(tail -n 3 "$S/err"))"
+
+# BOS-3203: a pressed run with a blank commit box takes the newest checked commit (release-docs-gate.sh newest-covered), and
+# it does so before resolve-commit checks the commit, so main's newest commit is never released unchecked.
+awk '/release-docs-gate.sh newest-covered/{if(!n)n=NR} /publish-images.sh resolve-commit/{if(!r)r=NR} END{exit !(n && r && n < r)}' "$REPO_ROOT/.github/workflows/release.yml" \
+  || fail "release.yml's pressed path must take a blank commit box from newest-covered, before resolve-commit"
+# RCA-012 L2: the release job checks the workflow files again (the add-ons build can take an hour), before any version tag.
+awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /workflows-match "\$SHA"/{if(!w)w=NR} job=="release:" && /imagetools create -t/{if(!c)c=NR} END{exit !(w && c && w < c)}' "$REPO_ROOT/.github/workflows/release.yml" \
+  || fail "release.yml's release job must check workflows-match again before it tags anything"
+# RCA-012 L3: every run (not only the weekly one) signs the compose files of the commit it releases, which a blank box now
+# often makes older than main's head.
+# shellcheck disable=SC2016 # the workflow's own literal $RELEASE_SHA is matched, not expanded
+grep -qE '^          git checkout "\$RELEASE_SHA" -- docker-compose.images.yml ' "$REPO_ROOT/.github/workflows/release.yml" \
+  || fail "release.yml must take the signed compose files from the released commit on every run"
 
 # --- notes -------------------------------------------------------------------------------------------------------------
 N="$REPO_ROOT/scripts/release-notes.sh"

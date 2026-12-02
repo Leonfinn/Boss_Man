@@ -143,7 +143,11 @@ RUNNER_PATHS='^(apps/runner/Dockerfile$|apps/runner/package\.json$|apps/runner/s
 # Git as root must not run hooks from a checkout that agents' commits land in; deploy.sh inherits this.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_TERMINAL_PROMPT=0
 # Every git command that can write the checkout runs under umask 022: from a root shell or cron with umask 077 it would leave files the server (user node) cannot read (BOS-562).
-g() { (umask 022; git -C "$REPO" "$@"); }
+# BOS-3194: git starts the ssh the checkout names (core.sshCommand, ProxyCommand), and anything that ssh leaves running in the
+# background would inherit the deploy lock (fd 9) and keep it after git is killed: every later tick would then stop at
+# `flock -n 9`. So every inherited fd above 2 is closed on the git command, as git_owner (the repo probe) and the reporter do.
+# close_inherited_fds is defined further down; g is only called after it exists.
+g() { (umask 022; close_inherited_fds; git -C "$REPO" "$@"); }
 # BEGIN readable-check (the same text is in rebuild-live.sh, host-deployer.sh and deploy.sh; deploy.test.sh keeps them equal)
 # BOS-562: the server image copies file modes as they are on disk and the server runs as user node, so a git-tracked
 # file that others can't read (or a folder they can't read and search) makes it crash at start. Reads modes only and
@@ -209,7 +213,14 @@ jfield() { # field
 
 [[ -d $INBOX && -d $OUTBOX ]] || { echo "ERROR: $INBOX and $OUTBOX must exist (docs/06-install-truenas.md, Install the host deployer)." >&2; exit 1; }
 mkdir -p "$STATE"
+# BOS-3064: the lock file is mode 600. flock(2) works on a read-only descriptor, so with the file readable by others any
+# local user could hold the lock (`flock "$D/lock" sleep infinity`) and stop every tick and --rollback. Created under umask
+# 077; the chmod fixes a file an older copy made at 644 (it also runs when we then fail to get the lock, so a host whose
+# lock is held still ends up closed). Nothing but the deployer's own user and the by-hand scripts (root) open it.
+_umask="$(umask)"; umask 077
 exec 9>"$D/lock"
+umask "$_umask"; unset _umask
+chmod 600 "$D/lock" 2>/dev/null || true
 if ((ROLLBACK)); then flock -w 120 9 || { echo "ERROR: another deployer run holds the lock; try again in a minute." >&2; exit 1; }
 else flock -n 9 || exit 0; fi # a run is already going; the next minute tries again
 # BOS-2884: the heartbeat. A tick that got the lock and ended without an error touches state/tick on its way out. Only the
@@ -224,6 +235,39 @@ on_exit() {
   return 0
 }
 trap on_exit EXIT
+
+# BOS-2989: a tick that was killed (SIGKILL, power loss) in the middle of a host report leaves its report folder behind
+# (BOS-2890: $D/.report-run.XXXXXX, a copy of the reporter plus the docker facts, tens of KB), and nothing else removes
+# it. This runs once per tick, right after the lock is taken, so the report that made a folder is never still running:
+# only one tick holds the lock at a time (a tick that did not get it exited above and never reaches this line), and a tick
+# removes its own folder before it ends. What is left is old. It removes only what is all of these: directly inside $D,
+# named exactly as the report names its folder (.report-run. and six letters or digits), a folder or a link (a link is
+# unlinked by name, never followed), and last changed more than 10 minutes ago. rm gets the one path, never a glob, and stays on one filesystem. A folder
+# that cannot be removed is logged and left: the sweep never fails the tick, so it cannot touch the heartbeat.
+sweep_stale_report_runs() {
+  local p name now_s mt
+  [[ -n ${D:-} && $D != / && -d $D ]] || return 0
+  now_s="$(date +%s)"
+  while IFS= read -r -d '' p; do
+    name="${p##*/}"
+    [[ $p == "$D/$name" && $name =~ ^\.report-run\.[A-Za-z0-9]{6}$ ]] || continue
+    mt="$(stat -c %Y "$p" 2>/dev/null)" || mt="" # stat without -L: a link's own time, never its target's
+    [[ $mt =~ ^[0-9]+$ ]] || mt="$now_s"
+    if ((DRY)); then
+      log "[dry-run] would remove the old report folder $name ($(((now_s - mt) / 60)) minutes old)"
+    elif [[ -L $p ]]; then
+      # A link with that name is removed by name (rm -f unlinks it and never follows it); what it points to is untouched.
+      if rm -f -- "$p" 2>/dev/null && [[ ! -L $p ]]; then log "Removed the old link $name ($(((now_s - mt) / 60)) minutes old); what it pointed to was not touched."
+      else log "Could not remove the old link $name; the next tick tries again."; fi
+    elif [[ -d $p ]] && rm -rf --one-file-system -- "$p" 2>/dev/null && [[ ! -e $p ]]; then
+      log "Removed the old report folder $name ($(((now_s - mt) / 60)) minutes old): a tick that was stopped partway left it."
+    else
+      log "Could not remove the old report folder $name; the next tick tries again."
+    fi
+  done < <(find "$D" -mindepth 1 -maxdepth 1 \( -type d -o -type l \) -name '.report-run.*' -mmin +10 -print0 2>/dev/null)
+  return 0
+}
+sweep_stale_report_runs || true
 
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
@@ -620,6 +664,28 @@ service_container() { # service: its container id (the first line), empty if non
   printf '%s\n' "${o%%$'\n'*}"
 }
 
+# BOS-3038: the commit the live server really runs, from its own container: the server image bakes BOSSMAN_COMMIT in as an
+# environment variable (the Dockerfile's ARG -> ENV), the value /api/health answers. The checkout's HEAD is not that: a
+# by-hand card pins the checkout first and rebuilds later, so for a while the checkout is ahead of what runs. Blue/green
+# reads the colour the proxy sends traffic to (never the standby); a single server reads the `server` service.
+# Read-only. Prints one 40-character lowercase commit, or nothing for any failure (no docker, no container, a `dev`
+# build, a value that is not a full commit); it never fails, so the caller falls back to the checkout.
+running_commit() {
+  local cid="" c line sha=""
+  if bluegreen_enabled; then
+    c="$(live_colour 2>/dev/null)" || return 0
+    cid="$(service_container "server-$c")"
+  else
+    cid="$(service_container server)"
+  fi
+  [[ -n $cid ]] || return 0
+  while IFS= read -r line; do
+    if [[ $line == BOSSMAN_COMMIT=* ]]; then sha="${line#BOSSMAN_COMMIT=}"; fi
+  done < <(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null || true)
+  if [[ $sha =~ ^[0-9a-f]{40}$ ]]; then printf '%s\n' "$sha"; fi
+  return 0
+}
+
 # A service is "pending" when the live checkout's settings for it differ from what it last ran with and it has not been
 # recreated since: the container id is the proof (a recreate gives a new one, a plain restart or reboot keeps it). The
 # first look records the present state as applied. Reads state; writes only $STATE/applied-services.
@@ -641,21 +707,29 @@ pending_services() { # live-hashes-file: prints the pending service names
 }
 
 # Sets SVC_CHANGED (space-separated names), SVC_CHECKED (true/false), SVC_PENDING, DB_STARTED and DB_CID for available.json.
-service_report() { # live-commit tip-commit (tip empty or equal to live: nothing to compare)
+service_report() { # live-commit tip-commit [from-commit] (tip empty or equal to live: nothing to compare)
+  # BOS-3038: "changed services" count from what runs (the optional third argument, the running server's commit) when it
+  # is given; "pending" always reads the checkout's settings (the first argument), because it asks whether the live
+  # checkout's db/proxy settings were applied, and a checkout that is ahead of the running server is exactly the case.
   SVC_CHANGED="" SVC_CHECKED=false SVC_PENDING="" DB_STARTED="" DB_CID=""
   [[ $SERVICE_COMPARE == 1 ]] || { log "Service compare is off (SERVICE_COMPARE in host.conf)."; return 0; }
-  local project live="$STATE/svc.live" next="$STATE/svc.tip"
+  local project live="$STATE/svc.live" next="$STATE/svc.tip" from="${3:-$1}" base="$STATE/svc.base"
   project="$(compose_project)"
   render_hashes "$1" "$project" >"$live" || { rm -f "$live"; return 0; }
-  if [[ -n $2 && $2 != "$1" ]]; then
+  if [[ -n $2 && $2 != "$from" ]]; then
     render_hashes "$2" "$project" >"$next" || { rm -f "$live" "$next"; return 0; }
-    SVC_CHANGED="$(changed_between "$live" "$next" | tr '\n' ' ')"
+    if [[ $from != "$1" ]]; then
+      render_hashes "$from" "$project" >"$base" || { rm -f "$live" "$next" "$base"; return 0; }
+      SVC_CHANGED="$(changed_between "$base" "$next" | tr '\n' ' ')"
+    else
+      SVC_CHANGED="$(changed_between "$live" "$next" | tr '\n' ' ')"
+    fi
   fi
   SVC_CHECKED=true
   SVC_PENDING="$(pending_services "$live" | tr '\n' ' ')"
   DB_CID="$(service_container db)"
   if [[ -n $DB_CID ]]; then DB_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$DB_CID" 2>/dev/null || true)"; fi
-  rm -f "$live" "$next"
+  rm -f "$live" "$next" "$base"
 }
 json_names() { # space-separated names: a JSON array of strings
   local n out="" sep=""
@@ -670,20 +744,40 @@ refresh_available() {
   if [[ -e $INBOX/check || -L $INBOX/check ]]; then asked=1; ((DRY)) || rm -f "$INBOX/check"; fi
   if ((!asked)) && [[ -e $f && -z $(find "$f" -mmin +$((AVAILABLE_REFRESH_SECONDS / 60)) 2>/dev/null) ]]; then return 0; fi
   ((DRY)) && { log "[dry-run] would refresh $f"; return 0; }
-  local head tip commits="$STATE/avail.commits" paths="$STATE/avail.paths"
+  local head tip running base note commits="$STATE/avail.commits" paths="$STATE/avail.paths"
   head="$(g rev-parse HEAD)"; tip="$(remote_tip)"
   [[ -n $tip ]] || { log "Could not read main from origin; will try again."; return 0; }
   local heldtip=""; if [[ -r $STATE/hold ]]; then heldtip="$(<"$STATE/hold")" || heldtip=""; fi
   [[ $tip != "$heldtip" ]] || tip="$head" # held after a manual rollback until main moves on
+  # BOS-3038: the range of what is waiting starts at the commit the live server runs, not at the checkout. A by-hand card's
+  # first step pins the checkout ahead of what runs; counting from the checkout then hid every file in between (28 Nov:
+  # docker-compose.yml, this script, launcher and runner files), so a card could offer a phone Approve that needed hands.
+  # `running` is published as it is read; it becomes the range start (`base`) only when it is a commit this checkout has,
+  # is an ancestor of the tip, and is not the tip itself. Anything else keeps the checkout: today's behaviour. When the
+  # checkout is already at the tip nothing is offered, as before (the server's own hand-card logic covers that case).
+  running="$(running_commit)"; base="$head"
   : >"$commits"; : >"$paths"
   if [[ $tip != "$head" ]]; then
     g fetch --quiet origin main || { log "git fetch failed; will try again."; return 0; }
+    if [[ -n $running && $running != "$head" && $running != "$tip" ]] \
+      && g cat-file -e "$running^{commit}" 2>/dev/null && g merge-base --is-ancestor "$running" "$tip" 2>/dev/null; then
+      base="$running"
+      rm -f "$STATE/avail.running.note"
+    elif [[ $running != "$head" && $running != "$tip" ]]; then
+      # One line, once per reason (this refresh runs often): why the card counts from the checkout.
+      note="the running server's commit could not be read"
+      [[ -z $running ]] || note="the running server's commit ${running:0:12} is not an ancestor of main in this checkout"
+      if [[ $(cat "$STATE/avail.running.note" 2>/dev/null) != "$note" ]]; then
+        printf '%s\n' "$note" >"$STATE/avail.running.note"
+        log "Counting the next update from the checkout: $note."
+      fi
+    fi
     if g merge-base --is-ancestor "$head" "$tip"; then
       # The whole range, never a page of it: the card's change count, its ticket list and the "urgent fix" heading are all
       # read from this list. Until BOS-1826 it stopped at the newest 30 (-n 30), so a long gap between deploys showed
       # "30 changes" and dropped older merges, live fixes among them. A line is ~120 bytes, so even 1,000 commits is small.
-      g log --format='%H %s' "$head..$tip" >"$commits"
-      g diff --name-only "$head" "$tip" >"$paths"
+      g log --format='%H %s' "$base..$tip" >"$commits"
+      g diff --name-only "$base" "$tip" >"$paths"
     else
       tip="" # main is not a fast-forward of what runs: nothing can be offered
     fi
@@ -705,7 +799,7 @@ refresh_available() {
   done <"$paths"
   # Only what really sends the update to the hand path (BOS-2885): the same verdict as the refusal and pick_newest_checked.
   local hreason="" phone="" phonepaths="" pplist=""
-  if [[ $tip != "$head" ]] && needs_hand "$head" "$tip"; then
+  if [[ $tip != "$head" ]] && needs_hand "$base" "$tip"; then
     while IFS= read -r p; do
       [[ -n $p ]] || continue
       jstrv "$p"; ilist+="${ilist:+, }$JV"
@@ -719,12 +813,12 @@ refresh_available() {
     while IFS= read -r c; do
       [[ -n $c && $c != "$tip" ]] || continue
       grep -q "^$c " "$commits" || continue # only commits the card lists
-      if needs_hand "$head" "$c"; then continue; fi
+      if needs_hand "$base" "$c"; then continue; fi
       phone="$c"; break
-    done < <(g rev-list --first-parent "$tip" "^$head" 2>/dev/null || true)
+    done < <(g rev-list --first-parent "$tip" "^$base" 2>/dev/null || true)
     HAND_FILES="$keep_files" HAND_REASON="$keep_reason"
     if [[ -n $phone ]]; then
-      phonepaths="$(g diff --name-only "$head" "$phone" 2>/dev/null | while IFS= read -r p; do [[ -n $p ]] && printf '%s\n' "$p"; done || true)"
+      phonepaths="$(g diff --name-only "$base" "$phone" 2>/dev/null | while IFS= read -r p; do [[ -n $p ]] && printf '%s\n' "$p"; done || true)"
       local pr=false prlist=""
       while IFS= read -r p; do
         [[ -n $p ]] || continue
@@ -747,11 +841,13 @@ refresh_available() {
     if [[ $SOAK_SECONDS =~ ^[0-9]{1,6}$ ]]; then soak=", \"soakSeconds\": $SOAK_SECONDS"; else log "SOAK_SECONDS is not a whole number of seconds; not reporting the trial length."; fi
   fi
   # Which services the update changes, and which of db/proxy still run with older settings than the live checkout (BOS-487).
-  service_report "$head" "$tip"
+  service_report "$head" "$tip" "$base"
   local svc
   svc=", \"changedServices\": $(json_names "$SVC_CHANGED"), \"servicesChecked\": $SVC_CHECKED, \"pendingServices\": $(json_names "$SVC_PENDING")"
   if [[ -n $DB_CID ]]; then svc+=", \"dbContainerId\": $(jstr "$DB_CID"), \"dbStartedAt\": $(jstr "$DB_STARTED")"; fi
   svc+="$hreason"
+  # BOS-3038: the live server's own commit (empty when it could not be read); `deployed` stays the checkout's HEAD.
+  svc+=", \"running\": $(jstr "$running")"
   printf '{"version": 1, "checkedAt": %s, "deployed": %s, "tip": %s, "commits": %s, "paths": [%s], "infraPaths": [%s], "rootScripts": %s, "rootReason": %s, "rootPaths": [%s], "runnerChanged": %s, "srcDir": %s, "deployerDir": %s, "bluegreen": %s, "liveColour": %s%s%s}' \
     "$(jstr "$(now)")" "$(jstr "$head")" "$(jstr "$tip")" "$clist" "$plist" "$ilist" "$(jstr "$ROOT_SCRIPTS")" "$(jstr "$ROOT_REASON")" "$rlist" "$runner" "$(jstr "$srcdir")" "$(jstr "$deployerdir")" "$bg" "$(jstr "$colour")" "$soak" "$svc" >"$f.tmp"
   chmod 644 "$f.tmp"; mv "$f.tmp" "$f"
@@ -793,6 +889,22 @@ refresh_available() {
 # script's log. Exit 0 when a report was published; 1 with one line on stderr when there was none (the caller logs it
 # and goes on).
 report_script() { printf '%s/scripts/host-report.sh' "$REPO"; }
+# BOS-3064 (Freddy): close every inherited file descriptor above 2 in THIS shell, for a subshell that is about to exec
+# code the checkout's owner controls. A fixed list (3 to 9) leaves a descriptor such as fd 10, which a launcher or service
+# wrapper may have opened, readable and writable by that code. The list comes from /proc/self/fd (the shell's own, read
+# into a glob first so the directory handle is already closed); with no /proc it falls back to 3 to 255.
+close_inherited_fds() {
+  local f fd
+  if [[ -d /proc/self/fd ]]; then
+    for f in /proc/self/fd/*; do
+      fd=${f##*/}
+      [[ $fd =~ ^[0-9]+$ ]] && ((fd > 2)) && { eval "exec $fd>&-" 2>/dev/null || true; }
+    done
+  else
+    for ((fd = 3; fd <= 255; fd++)); do eval "exec $fd>&-" 2>/dev/null || true; done
+  fi
+  return 0
+}
 # BOS-2890: the facts the reporter cannot read for itself. The probe cache (`state/`) and the docker socket are root's,
 # so root does the one `git ls-remote` and the docker reads the reporter used to do, into files the reporter reads.
 report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPORT_PROBE_AT and REPORT_PROBE_ENC (the
@@ -807,13 +919,29 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
     home_dir="$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)"
     [[ -n $home_dir && -d $home_dir ]] || home_dir=/nonexistent
   fi
+  # BOS-3064: what git runs here can be the owner's own code (core.sshCommand is the checkout's setting), so as root it gets
+  # what the reporter's run gets: every fd above 2 closed (fd 9 is the deploy lock: a child that outlived the tick would keep it
+  # and stop every later tick and --rollback), stdin from /dev/null, a session of its own that `timeout` stops at the limit,
+  # and `env -i` with only PATH, HOME and the one GIT_SSH_COMMAND the probe sets (root's cron may have filled the rest with
+  # secrets). Unprivileged, it is the same user as the deployer: the fds are closed and the lock cannot be held by a child.
   git_owner() { # timeout_secs git-args: run git as the owner when uid is set (root), else as the current user; $REPO is the checkout
     local tmo=$1
     shift
+    # BOS-3084: git starts the ssh the checkout names (core.sshCommand, or the owner's ProxyCommand), and that ssh and
+    # anything it starts in the background would inherit the deploy lock (fd 9) and keep it after `timeout` kills git:
+    # every later tick then stops at `flock -n 9`. So the inherited fds are closed on the git command, as the
+    # reporter run closes them. As root the owner's git also gets a short environment (root's cron environment may hold
+    # secrets): HOME, a fixed PATH, and the ssh command the caller set for this one call.
     if [[ -n $uid && $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]]; then
-      (umask 022; env HOME="$home_dir" timeout "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@")
+      # BOS-3064 on top of BOS-3084: every fd above 2 closed (not a fixed 3 to 9), stdin from /dev/null, a session of its own
+      # that `timeout -k` stops at the limit, and BOS-3084's short environment with its fixed PATH.
+      local -a genv=()
+      [[ -z ${GIT_SSH_COMMAND:-} ]] || genv=(GIT_SSH_COMMAND="$GIT_SSH_COMMAND")
+      (umask 022; close_inherited_fds; env -i HOME="$home_dir" PATH=/usr/local/bin:/usr/bin:/bin ${genv[@]+"${genv[@]}"} \
+        setsid timeout -k 5 "$tmo" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- git -C "$REPO" "$@" \
+        </dev/null)
     else
-      (umask 022; timeout "$tmo" git -C "$REPO" "$@")
+      (umask 022; close_inherited_fds; setsid timeout -k 5 "$tmo" git -C "$REPO" "$@" </dev/null)
     fi
   }
   url="$(git_owner 20 remote get-url origin 2>/dev/null)" || url=""
@@ -908,7 +1036,9 @@ report_docker_facts() { # dir
   # every id (a running container can be unhealthy); the rest only for the stopped ones.
   # shellcheck disable=SC2016 # the braces are a Go template for docker, not shell expansion
   local allids
-  allids="$(awk -F'\t' '$1 ~ /^[0-9a-f]{6,64}$/ { print $1 }' <<<"$listing" | sort -u)"
+  # BOS-3230: no {6,64} in the awk regex. mawk 1.3.4 (Debian bookworm's default awk) has no interval braces, so it
+  # matched nothing and root recorded no per-container read; the length test means the same under every awk.
+  allids="$(awk -F'\t' '$1 ~ /^[0-9a-f]+$/ && length($1) >= 6 && length($1) <= 64 { print $1 }' <<<"$listing" | sort -u)"
   for cid in $allids; do
     dkr inspect -f '{{.State.StartedAt}}|{{if .Config.Healthcheck}}{{.Config.Healthcheck.StartPeriod}}{{end}}' "$cid"
     dkr inspect -f '{{.State.Health.FailingStreak}}{{range .State.Health.Log}}{{"\n"}}{{.ExitCode}} {{json .Output}}{{end}}' "$cid"
@@ -960,6 +1090,36 @@ report_docker_facts() { # dir
     fi
   done
   # The ntfy reach check compares the networks above; nothing more to read there.
+  # BOS-2919: Docker's disk use from `docker system df`, for the disk-trend warning. It is a heavy read on a big host,
+  # so it is made at most once a day: the result is kept in state/ (root 700) with the day it was taken, and every tick
+  # copies that day's text under the same dk_key the reporter looks up. The format is fixed and explicit (Jane's
+  # BOS-2890 condition), so the text is the same across Docker versions and the reporter can parse it.
+  # Dougal's infra review: a failure is stamped too, so it does not retry every tick (an attempt at most hourly); the
+  # cache is copied only when it is today's, so yesterday's figures are never published as today's (with no read this
+  # day, the reporter finds no key and writes docker.probeWhy, which is what "records why" asks for). The timeout is
+  # longer than the other reads because on a big host `system df` is slow.
+  local dfday dfcache dfstamp dfattempt dfnow dfcache_key dfout
+  dfcache="${STATE:-$dir}/report-docker-df.txt" dfstamp="${STATE:-$dir}/report-docker-df.day" dfattempt="${STATE:-$dir}/report-docker-df.attempt"
+  dfnow="$(date -u +%Y-%m-%d)"
+  dfday="$(cat "$dfstamp" 2>/dev/null)" || dfday=""
+  # No read yet today, and the last attempt is at least an hour old (or there is none): try once.
+  local dfnow_s dfattempt_s
+  dfnow_s="$(date -u +%s)"
+  dfattempt_s="$(cat "$dfattempt" 2>/dev/null)" || dfattempt_s=""
+  [[ $dfattempt_s =~ ^[0-9]+$ ]] || dfattempt_s=0
+  if [[ $dfday != "$dfnow" ]] && ((dfnow_s - dfattempt_s >= 3600)); then
+    printf '%s' "$dfnow_s" >"$dfattempt" 2>/dev/null || true
+    if dfout="$(timeout 45 docker system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' 2>/dev/null)" && [[ -n $dfout ]]; then
+      printf '%s' "$dfout" >"$dfcache" 2>/dev/null || true
+      printf '%s' "$dfnow" >"$dfstamp" 2>/dev/null || true
+      dfday="$dfnow"
+    fi
+  fi
+  # Only today's read is published; a cache from another day is left alone and the reporter reports nothing for Docker.
+  if [[ $dfday == "$dfnow" ]] && [[ -s $dfcache ]]; then
+    dfcache_key="$(dk_key system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}')"
+    cp -f "$dfcache" "$dir/$dfcache_key.txt" 2>/dev/null || true
+  fi
   return 0
 }
 # The reporter's environment as one base64 block of NUL-separated KEY=value (base64 because a command substitution
@@ -1116,7 +1276,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # CEO/Jane (round 6): root never opens a path inside the checkout as root. The reporter is read as the checkout's
   # owner (report_make_copy), and the repo probe's git runs as that owner too (report_probe), so the checkout's .git and
   # its deploy key are only ever read with the owner's own rights, exactly as that user's `git fetch` would. Read the
-  # owner by number first, and refuse uid 0 and any docker-group uid before anything runs (below).
+  # owner by number first, and refuse uid 0 and any root or docker PRIMARY group before anything runs (below).
   if ((EUID == 0)); then
     uid="$(stat -c %u "$REPO" 2>/dev/null)" || uid=""
     gid="$(stat -c %g "$REPO" 2>/dev/null)" || gid=""
@@ -1124,6 +1284,33 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     if ((uid == 0)); then
       printf 'host reporting skipped: the checkout %s is owned by root (uid 0), and a report run as root would be code a merged change controls run as root.\n' "$REPO" >&2
       report_stale "the checkout is owned by root; the report is not run as root"; return 1
+    fi
+    # BOS-2987 (Jane's round 6): the run drops to the checkout's owner by uid AND gid, and `--clear-groups` only sheds
+    # SUPPLEMENTARY groups. The primary group (`--regid`) survives, so a checkout whose group is root or the docker group
+    # would start the reporter with that group: read/write on group-root files, or read on the Docker socket (root on the
+    # host). Refuse both here, as the root owner above is refused, so nothing runs and the panel says "Not updating".
+    if ((gid == 0)); then
+      printf 'host reporting skipped: the checkout %s has group root (gid 0) as its group, and a report run with that as its primary group could touch root-only files.\n' "$REPO" >&2
+      report_stale "the checkout's group is root; the report is not run with group root"; return 1
+    fi
+    # The docker group's gid is looked up by NAME, never a fixed number: TrueNAS, a Proxmox VM or LXC and plain Linux
+    # put it at whatever gid that host chose. Only a CONFIRMED absence of the group ("no such group", getent exit 2)
+    # lets an ordinary checkout report; any other outcome fails closed (Freddy's round 1). A lookup that errors
+    # (NSS/LDAP down, exit 1) or prints something that is not `<name>:...:<gid>:` must refuse, because its empty
+    # result is otherwise indistinguishable from "no docker group" and would let a docker-gid checkout through.
+    local dgid="" dgrc=0
+    if dgout="$(getent group docker 2>/dev/null)"; then dgrc=0; else dgrc=$?; fi
+    if ((dgrc == 2)); then
+      : # no such group: the host has no docker group, so there is no docker gid to refuse
+    elif ((dgrc == 0)) && [[ $dgout =~ ^docker:[^:]*:([0-9]{1,10}): ]]; then
+      dgid="${BASH_REMATCH[1]}"
+    else
+      printf 'host reporting skipped: could not find the docker group to check the checkout %s (exit %s), so it cannot be shown safe to start with that group.\n' "$REPO" "$dgrc" >&2
+      report_stale "the docker group could not be looked at; the host facts are skipped"; return 1
+    fi
+    if [[ -n $dgid ]] && ((gid == dgid)); then
+      printf 'host reporting skipped: the checkout %s has the docker group (gid %s) as its group, and a report started with it as its primary group could reach the Docker socket.\n' "$REPO" "$dgid" >&2
+      report_stale "the checkout's group is the docker group; the report is not started with access to Docker"; return 1
     fi
   fi
   # The facts root reads for it: the repo probe (the same hour-long cache, in state/) and the docker chain (under the
@@ -1143,9 +1330,11 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then
     # As root: run it as the checkout's owner, by NUMBER. A root-owned checkout is refused above (uid 0), because that
-    # would run merged code as root. A docker-group owner is NOT refused: the reporter is started with `--clear-groups`,
-    # so it never carries the owner's supplementary docker group and cannot reach the docker socket (BOS-2890, Dougal
-    # and Freddy round 5). Refusing it broke the documented install, where the checkout's owner is in the docker group.
+    # would run merged code as root, and so is a checkout whose PRIMARY group is root or the docker group (BOS-2987).
+    # A docker-group OWNER is still NOT refused: the reporter is started with `--clear-groups`, so it never carries the
+    # owner's supplementary docker group and cannot reach the docker socket (BOS-2890, Dougal and Freddy round 5).
+    # Refusing that owner broke the documented install, where the checkout's owner is in the docker group; the primary
+    # group is the case `--clear-groups` cannot touch.
     # One folder for this run under the deployer folder (root:root 755 on every host), mode 711 so the checkout's owner
     # can reach in but not list it. It cannot sit under state/: that is root:root 700 by docs/09, so a run dropped to the
     # owner could not even open its own copy of the reporter. Removed after the run.
@@ -1182,17 +1371,21 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     # the drop (Jane's blocking 1). HOME and GIT_SSH_COMMAND are not passed (Jane's condition 4): the facts root read.
     rc=0
     # Build the command here with NO `bash -c` wrapper and no shell function passed through it: the parent's own
-    # redirects (stdout/stderr to the root-opened files, stdin from /dev/null, and fds 9 and 3-8 closed) apply to the
+    # redirects (stdout/stderr to the root-opened files, stdin from /dev/null, and every fd above 2 closed) apply to the
     # child before it execs (Jane's blocking 1 and Freddy's blocker). Passing a function name or the file paths as
     # words to `bash -c` puts them in the wrong place, so the reporter never ran. `env -i` keeps root's own
     # environment (and secrets) out of the run, as report_env did: only the fixed settings and the facts' block reach it.
-    /usr/bin/env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
-      BOSSMAN_REPORT_OUTBOX="$OUTBOX" BOSSMAN_REPORT_DEPLOYER_SHA="$(deployer_sha)" \
-      BOSSMAN_REPORT_ENV="$(report_env_block)" \
-      /usr/bin/setsid /usr/bin/timeout -k 5 300 /usr/bin/prlimit --fsize=2097152 -- \
-      /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- /usr/bin/env -u HOME -u GIT_SSH_COMMAND \
-      BOSSMAN_REPORT_OUT=- /usr/bin/env bash "$s" \
-      1>"$so_file" 2>"$se_file" </dev/null 9>&- 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- &
+    # BOS-3064 (Freddy): every inherited fd above 2 is closed by `close_inherited_fds` in a subshell that then execs the
+    # command, so the exec'd process keeps the same pid (`$!`, the session leader the kill below needs).
+    (
+      close_inherited_fds
+      exec /usr/bin/env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
+        BOSSMAN_REPORT_OUTBOX="$OUTBOX" BOSSMAN_REPORT_DEPLOYER_SHA="$(deployer_sha)" \
+        BOSSMAN_REPORT_ENV="$(report_env_block)" \
+        /usr/bin/setsid /usr/bin/timeout -k 5 300 /usr/bin/prlimit --fsize=2097152 -- \
+        /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- /usr/bin/env -u HOME -u GIT_SSH_COMMAND \
+        BOSSMAN_REPORT_OUT=- /usr/bin/env bash "$s"
+    ) 1>"$so_file" 2>"$se_file" </dev/null &
     pgid=$!
     wait "$pgid" || rc=$?
     # Whatever the reporter left behind in its session is stopped now, so nothing of it outlives the tick.

@@ -21,7 +21,7 @@ import type { Db } from "./db/client.js";
 import { agents, companies, costEvents, decisions as decisionsTable, engagements as engagementsTable, features, keyResults, milestones, objectives, projects, runs as runsTable, runTokens, ticketDependencies, ticketImages, tickets, wakes, workflowColumns } from "./db/schema.js";
 import { record } from "./services/activity.js";
 import { wipQueuedNote } from "./services/agent-wip.js";
-import { goLiveLine, goLiveWaitOf, liveClaimWarning } from "./services/go-live-wait.js";
+import { goLiveLine, goLiveWaitOf, liveClaimWarning, otherProducts } from "./services/go-live-wait.js";
 import { buildBrief } from "./services/brief.js";
 import { GO_LIVE_UNMARKED, goLiveProofRefusal, releasedCommitOf, rollbackLine, rollbackRefusal, sayGoLive } from "./services/go-live-card.js";
 import { imageMarkdown, seenImageDates, TicketImageError, type ticketImagesService } from "./services/ticket-images.js";
@@ -29,7 +29,7 @@ import { screenMismatchSites } from "./services/outside-site-mismatch.js";
 import { readZip, ZipReadError } from "./services/attachment-zip.js";
 import { ceoPlanText } from "./services/ceo-plan.js";
 import { AnswerError, APPROVE_PLAN, CEO_QUESTION_HANDOVER_MINUTES, KEEP_PLANNING, OPENING_WHY_MAX, OWNER_HANDS_HINT, OWNER_ONLY_KINDS, REPLACES_MAX, checkAsk, fillCardText, FIXES_LIVE_MAX, fixesLiveProblem, type DroppedOrderLink, type decisionsService } from "./services/decisions.js";
-import { openQuestionCardsOnTicket, secondOpenCardRefusal } from "./services/second-open-card.js";
+import { myOpenCards, myOpenCardsText, openQuestionCardsOnTicket, secondOpenCardRefusal } from "./services/second-open-card.js";
 import { LINT_OVERRIDE_HELP, lintOverrideSchema } from "./services/lint-override.js";
 import type { SelfDeployFacts } from "./services/steps.js";
 import type { hostFactsService } from "./services/host-facts.js";
@@ -551,7 +551,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       const summary = approveSummary === undefined ? undefined : cleanSummary(approveSummary);
       if (summary === null) return fail("approveSummary is empty once line breaks and control characters are taken out. Write one plain line saying what your recommended option does, or leave it out.");
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId))) : [];
-      const ask = checkAsk({ ...(steps?.length && usesOwnerSetupToken(steps) ? { ownerSetup: await ownerSetupFacts(db, scope.companyId) } : {}), triedFirst, question, why, minutes, ownerMustDo, steps, options, lintOverride, byCeo: me?.role === "ceo", hosts: await hostFacts.hosts(), serverHost: await hostFacts.serverHost(), ...(newHost ? { newHost } : {}), hostValues: await hostFacts.valuesFor(steps, question, options, triedFirst), addons: steps?.length ? await addons?.() : undefined, setsUp, proof, ...(steps?.length && selfDeployCards ? { selfDeploy: await selfDeployCards() } : {}), company: steps?.length ? await loadCompanyFacts(db, scope.companyId, steps) : undefined, ...(await seenImageDates(db, scope.companyId, steps).then((images) => (images ? { images } : {}))), ...(await screenMismatchSites(db, scope.companyId, steps, await hostFacts.serverHost()).then((mismatchedSites) => (mismatchedSites ? { mismatchedSites } : {}))) });
+      const ask = checkAsk({ ...(steps?.length && usesOwnerSetupToken(steps) ? { ownerSetup: await ownerSetupFacts(db, scope.companyId) } : {}), triedFirst, question, why, minutes, ownerMustDo, steps, options, lintOverride, byCeo: me?.role === "ceo", hosts: await hostFacts.hosts(), serverHost: await hostFacts.serverHost(), ...(newHost ? { newHost } : {}), hostValues: await hostFacts.valuesFor(steps, question, options, triedFirst), addons: steps?.length ? await addons?.() : undefined, setsUp, proof, ...(steps?.length && selfDeployCards ? { selfDeploy: await selfDeployCards() } : {}), company: steps?.length ? await loadCompanyFacts(db, scope.companyId, steps) : undefined, ...(steps?.length ? { products: await otherProducts(db, scope.companyId) } : {}), ...(await seenImageDates(db, scope.companyId, steps).then((images) => (images ? { images } : {}))), ...(await screenMismatchSites(db, scope.companyId, steps, await hostFacts.serverHost()).then((mismatchedSites) => (mismatchedSites ? { mismatchedSites } : {}))) });
       if (ask.error) return fail(ask.error);
       steps = ask.steps ?? steps; // {{host.…}} filled in, checker tags taken out (BOS-1665)
       const stepSources = ask.stepSources;
@@ -695,11 +695,14 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "withdraw_decision",
     {
-      description: "Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn. When a card is being re-checked (you were woken to confirm or withdraw it), use action confirm with checked, one line on what you checked against the live state, if it still holds: the flag clears and nothing is written on the card. Boss Man refuses a confirm for a card it can see is dead.",
-      inputSchema: { decisionId: cardIdInput(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "confirm"]).optional(), checked: z.string().max(300).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
+      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn. When a card is being re-checked (you were woken to confirm or withdraw it), use action confirm with checked, one line on what you checked against the live state, if it still holds: the flag clears and nothing is written on the card. Boss Man refuses a confirm for a card it can see is dead.",
+      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "confirm", "list"]).optional(), checked: z.string().max(300).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
     },
     async ({ decisionId: givenId, reason, action, checked, replacedBy: givenReplacedBy, when }) => {
       if (!scope.agentId) return fail("Only an agent's run can withdraw a decision.");
+      // BOS-3182: action list reads the caller's own open cards (id, ticket, first line, age, where it sits); no id needed.
+      if (action === "list") return text(myOpenCardsText(await myOpenCards(db, scope.companyId, scope.agentId), new Date()));
+      if (!givenId) return fail("Give decisionId (the card's id), or action list to see your own open cards.");
       // BOS-1695: the short id agents are shown (a unique prefix in this company) works as well as the full one.
       const resolved = await resolveCardId(db, scope.companyId, givenId);
       if (!resolved.ok) return fail(resolved.error);
@@ -922,12 +925,13 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "runs",
     {
       description:
-        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write) and costMicros (millionths of a dollar, summed from the run's cost records; 0 when none); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500).",
+        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price.",
       inputSchema: {
         action: z.enum(["list", "message", "stop", "history"]),
         from: z.string().max(40).optional(),
         to: z.string().max(40).optional(),
         limit: z.number().int().min(1).max(500).optional(),
+        costCheck: z.enum(["out_of_band"]).optional(),
         runId: z.string().uuid().optional(),
         message: z.string().max(20_000).optional(),
         interrupt: z.boolean().optional(),
@@ -943,11 +947,11 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         if (from >= to) return fail("from must be before to.");
         if (to.getTime() - from.getTime() > 14 * 86_400_000) return fail("Ask for at most 14 days at a time.");
         const rows = await db
-          .select({ id: runsTable.id, agent: agents.name, number: tickets.number, origin: runsTable.origin, model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens })
+          .select({ id: runsTable.id, agent: agents.name, number: tickets.number, origin: runsTable.origin, model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, costCheck: runsTable.costCheck })
           .from(runsTable)
           .leftJoin(agents, eq(agents.id, runsTable.agentId))
           .leftJoin(tickets, eq(tickets.id, runsTable.ticketId))
-          .where(and(eq(runsTable.companyId, scope.companyId), sql`${runsTable.endedAt} is not null`, sql`${runsTable.startedAt} >= ${from}`, sql`${runsTable.startedAt} < ${to}`))
+          .where(and(eq(runsTable.companyId, scope.companyId), sql`${runsTable.endedAt} is not null`, sql`${runsTable.startedAt} >= ${from}`, sql`${runsTable.startedAt} < ${to}`, input.costCheck === "out_of_band" ? eq(runsTable.costCheck, "out_of_band") : undefined))
           .orderBy(desc(runsTable.startedAt))
           .limit(input.limit ?? 100);
         const ref = await refsOf(db, scope.companyId);

@@ -15,6 +15,7 @@ import { runnerImageCommit } from "./runner-image.js";
 import { ADDON_LABELS, ADDONS, type Addon, type AddonFacts } from "./addons.js";
 import { FAILURE_WINDOW_MS, failedSince } from "./merge-failures.js";
 import { backInBandReason } from "./cost-check.js";
+import { reconcileClosedReason } from "./spend-reconcile.js";
 import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
@@ -78,6 +79,8 @@ export type ClearWhen =
   | { kind: "mergeFailuresCalm"; companyId: string; reason: string }
   /** The cost sanity check's card (BOS-1866): the company's latest checked runs are all in band. */
   | { kind: "costBackInBand"; companyId: string }
+  /** The monthly spend reconciliation's card (BOS-3207): the month is back in band, or it is over (a month after it). */
+  | { kind: "spendReconcileClosed"; companyId: string; month: string }
   /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
   | { kind: "idleSlotsGone"; companyId: string }
   /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
@@ -159,6 +162,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "costBackInBand":
         if (typeof c.companyId === "string") out.push({ kind: "costBackInBand", companyId: c.companyId });
+        break;
+      case "spendReconcileClosed":
+        if (typeof c.companyId === "string" && typeof c.month === "string") out.push({ kind: "spendReconcileClosed", companyId: c.companyId, month: c.month });
         break;
       case "idleSlotsGone":
         if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
@@ -352,6 +358,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
+      case "spendReconcileClosed":
+        return reconcileClosedReason(db, c.companyId, c.month, now());
       case "idleSlotsGone":
         return idleSlotsGoneReason(db, c.companyId, (deps.now ?? (() => new Date()))());
       case "sweepStepOk":

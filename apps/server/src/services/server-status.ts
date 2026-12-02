@@ -19,6 +19,7 @@ import type { NetguardAllowReport } from "./netguard-allow.js";
 import { lastRestart } from "./runner-restarts.js";
 import { dryRunEventWatches } from "./event-subscriptions.js";
 import { ownerSetupFacts } from "./owner-record.js";
+import { companyReleaseWindows } from "./release-window.js";
 import type { StallSummary } from "./stall-monitor.js";
 
 export type ServerStatusDeps = {
@@ -275,6 +276,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // BOS-2360: the owner's merge train switch (Settings → Checks), so "is the train on?" is read, not inferred from the records.
         mergeTrainOn: await checkQueue(db).train().catch(() => null),
         landingTurns: deps.landingTurns ? await deps.landingTurns(companyId).catch(() => null) : null,
+        // BOS-3211: each project's open release window (why, and when it closes at the latest): workflow-file merges wait in it.
+        releaseWindows: await companyReleaseWindows(db, companyId, at).catch(() => null),
         maintenance: await deps.hold(),
         // BOS-2811: past holds, so "what did the banner say" is read, not worked out. Server-wide update facts, no error text.
         holdRecords: deps.holdRecords ? await deps.holdRecords().catch(() => null) : null,

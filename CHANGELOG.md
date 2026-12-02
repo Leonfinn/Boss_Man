@@ -32,13 +32,14 @@ Release step: adding to this file is part of every release (Release Manager, on 
 6. The install guide's "Last tested on ..." line comes from the release's Install test, which starts when the Release
    workflow ends and takes 10 minutes or more, so the publish in step 5 shows the previous result. Before you finish the
    wake, check the new release (`gh release view v<version>`, or the releases page): it has an `install-result.json` file
-   once the test is done. Wait for it (schedule_check, do not poll). Since BOS-2787 the Install test's "site" job then
-   republishes the site by itself (scripts/republish-site-after-install.sh); check the live guide shows the new date,
-   version and minutes. Also read the release notes (`gh release view v<version>`) and the job (`gh run list
-   --workflow install-test.yml --limit 3`, then `gh run view <id>`): a failed or skipped republish shows there, as a
-   "Website republish FAILED" or "Website NOT republished" line and a red `site` job (a workflow cannot message Boss Man).
-   On either line, run `scripts/publish-site.sh` a second time yourself and, for "NOT republished", raise a ticket for
-   the Infrastructure Engineer to set up the "site" environment (docs/18-website.md). If the release title ends "(install test FAILED)", also raise a ticket for the CEO with
+   once the test is done. Wait for it (schedule_check, do not poll). Then republish the site yourself from the release's
+   commit with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:
+   publishes from this release's commit once its install test finishes (Boss Man), not from GitHub", and GitHub's own
+   "site" job runs only where the repository variable SITE_PUBLISH_IN_GITHUB is true); check the live guide shows the
+   new date, version and minutes. Where that variable is true, also read the release notes (`gh release view
+   v<version>`) and the job (`gh run list --workflow install-test.yml --limit 3`, then `gh run view <id>`): a failed
+   republish shows there as a "Website republish FAILED" line and a red `site` job (a workflow cannot message Boss Man);
+   run `scripts/publish-site.sh` a second time yourself. If the release title ends "(install test FAILED)", also raise a ticket for the CEO with
    `create_ticket` (project Development, risk high, size 1), saying which release failed. In the log entry say what the
    test gave (pass or fail, minutes) and whether the site was republished.
 7. Record the docs check, on every Monday docs-vs-code check (BOS-2667) as well as on a release wake: the Release
@@ -60,7 +61,21 @@ Release step: adding to this file is part of every release (Release Manager, on 
    the closing arrows. Replace the sha each time; never add a second line. The Release workflow (the weekly one and the
    button) refuses any commit that is after that sha and touched anything but docs (scripts/release-docs-paths.txt), has
    an older stage word in the docs, or has no new "What's new" entry, and it stops with a one-line reason.
-   The weekly run is Tuesday 10:00 UTC: record the check before then, or that week's release is refused.
+   The weekly run is Tuesday 10:23 UTC: record the check before then, or that week's release is refused.
+   Since BOS-3203 the line is read from main's newest commit, not from the commit being released, so it does not matter
+   what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
+   one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
+   that already holds them, and record that commit's sha. A sha from before the labels landed releases a commit with no
+   labels, and the label gate refuses it. Record only a commit whose GitHub CI passed and whose images are published
+   (the release ships that commit's images; a commit with none yet stops at the publish step). A pressed Release with
+   the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
+   when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
+   One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
+   commit whose workflow files differ from main's, so the run then stops and asks for a newer check. So on the evening
+   before the weekly run, and again just before anyone is told to press Release, run
+   scripts/release-docs-gate.sh newest-covered on an up-to-date main. A sha means the release will take it; a refusal
+   means record the check again on a newer commit (it names the reason). The check is good however many other merges
+   come after it.
 
 8. Label the week's entries, so the What's new page says which weekly version has each group of entries (BOS-2840, with the
    label format from 2/3 and the gate from BOS-2841). On every Monday docs-vs-code check (BOS-2667), work out the next
@@ -85,7 +100,7 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 7f5e287a39c39eb40611a0fec54ffce8aac795ac -->
+<!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
 
 ## 1 December 2026
 

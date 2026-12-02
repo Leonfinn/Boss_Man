@@ -188,6 +188,29 @@ docker_read() { # docker args...
   timeout 10 docker "$@" 2>/dev/null || true
 }
 dk_key() { printf 'docker.%s' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"; }
+# BOS-2919: docker reports sizes as text ("40.5GB", "512MB", "1.2kB", "12B"; reclaimable also carries "(38%)").
+# Turn one such figure into whole bytes (each unit is 1024 of the one below, docker's own decimal-ish steps), or empty
+# when it isn't a figure. Trailing " (38%)" is dropped. Used for `docker system df`'s Size and Reclaimable columns.
+docker_size_bytes() { # "40.5GB (38%)" -> bytes
+  local s=$1 unit num mult
+  s="${s%% (*}"                                   # drop a trailing " (38%)"
+  s="${s//[[:space:]]/}"
+  [[ $s =~ ^([0-9]+([.][0-9]+)?)([A-Za-z]*)$ ]] || return 0
+  num="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[3]}"
+  case $unit in
+    "" | B) mult=1 ;;
+    kB | KB | K) mult=1000 ;;
+    KiB) mult=1024 ;;
+    MB | M) mult=1000000 ;;
+    MiB) mult=1048576 ;;
+    GB | G) mult=1000000000 ;;
+    GiB) mult=1073741824 ;;
+    TB | T) mult=1000000000000 ;;
+    TiB) mult=1099511627776 ;;
+    *) return 0 ;;
+  esac
+  awk -v n="$num" -v m="$mult" 'BEGIN { printf "%.0f", n * m }'
+}
 env_value() { # key: the value of KEY in the checkout's .env (environment first); only called for keys on PORT_KEYS
   local v="${!1:-}"
   [[ -n $v ]] || v="$(grep -s "^$1=" "$REPO/.env" | tail -1 | cut -d= -f2- || true)"
@@ -407,6 +430,41 @@ host_extra_facts() {
     adds+="$adsep$(jstr "$name"): $(jstr "$state")"; adsep=", "
   done
   out+="$sep\"addons\": {$adds}"
+  # --- BOS-2919: Docker's disk use from `docker system df`, so the disk-trend warning can name what grew (images,
+  # build cache, local volumes, containers), not just Boss Man's workspaces. One read with an explicit --format (Jane's
+  # BOS-2890 condition): one row per type, three tab-separated columns, so the text is the same on every Docker version.
+  # Each figure is turned into bytes here. A failed or unreadable read leaves the section out and records why, like
+  # repo.probeWhy; the rest of the report is untouched. Docker CLI only: no host paths, addresses or app names.
+  local df dfwhy="" dftype dfsize dfrecl img_s="" img_r="" bc_s="" bc_r="" vol_s="" vol_r="" con_s="" con_r=""
+  if [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]] || have_docker; then
+    df="$(docker_read system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}')" || df=""
+    while IFS=$'\t' read -r dftype dfsize dfrecl; do
+      [[ -n $dftype ]] || continue
+      local sb rb
+      sb="$(docker_size_bytes "${dfsize:-0}")" rb="$(docker_size_bytes "${dfrecl:-0}")"
+      [[ $sb =~ ^[0-9]+$ ]] || sb="" ; [[ $rb =~ ^[0-9]+$ ]] || rb=""
+      [[ -n $sb ]] || continue
+      case $dftype in
+        Images) img_s=$sb img_r="${rb:-0}" ;;
+        "Build Cache" | Build*) bc_s=$sb bc_r="${rb:-0}" ;;
+        "Local Volumes" | Local*) vol_s=$sb vol_r="${rb:-0}" ;;
+        Containers) con_s=$sb con_r="${rb:-0}" ;;
+      esac
+    done < <(printf '%s\n' "$df")
+    [[ -n $img_s || -n $bc_s || -n $vol_s || -n $con_s ]] || dfwhy="docker system df reported nothing this report can read"
+  else
+    dfwhy="docker is not installed, so its disk use is not known"
+  fi
+  if [[ -n $dfwhy ]]; then
+    out+="$sep\"docker\": {\"probeWhy\": $(jstr "$dfwhy")}"
+  else
+    local dparts=""
+    [[ -n $img_s ]] && dparts+="\"images\": {\"size\": $img_s, \"reclaimable\": ${img_r:-0}}"
+    [[ -n $bc_s ]] && dparts+="${dparts:+, }\"buildCache\": {\"size\": $bc_s, \"reclaimable\": ${bc_r:-0}}"
+    [[ -n $vol_s ]] && dparts+="${dparts:+, }\"volumes\": {\"size\": $vol_s, \"reclaimable\": ${vol_r:-0}}"
+    [[ -n $con_s ]] && dparts+="${dparts:+, }\"containers\": {\"size\": $con_s, \"reclaimable\": ${con_r:-0}}"
+    out+="$sep\"docker\": {$dparts}"
+  fi
   # --- read-only checks (DR-024), chosen by name from this fixed list
   # BOS-986: container_status counts only containers that are not running AND are meant to be. A one-shot setup or
   # init container that finished (exit 0, restart policy "no") is not a fault, and neither is the blue/green standby

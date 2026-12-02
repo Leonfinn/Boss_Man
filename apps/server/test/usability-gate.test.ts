@@ -38,11 +38,14 @@ async function setup() {
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example/site.git" });
   // The runner answers diffs with whatever files the test sets, and merges anything.
-  const state = { files: ["src/a.ts"], patch: "diff --git a/src/a.ts b/src/a.ts\n+++ b/src/a.ts\n@@ -1,0 +1,1 @@\n+x" };
+  // termsText: the branch's copy of owner-terms.ts (BOS-3283); null means the runner can't read it.
+  const state = { files: ["src/a.ts"], patch: "diff --git a/src/a.ts b/src/a.ts\n+++ b/src/a.ts\n@@ -1,0 +1,1 @@\n+x", termsText: null as string | null };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   built.runners.connect(reg.runnerId, (c: RunnerCommand) => {
     const diff: WorkspaceDiff = { baseCommit: "a".repeat(40), head: "b".repeat(40), commits: [{ sha: "b".repeat(40), subject: "Add it" }], files: state.files.map((path) => ({ path, added: 1, removed: 0 })), diff: state.patch, truncated: false };
     if (c.type === "workspace.diff") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: diff }));
+    if (c.type === "workspace.file")
+      queueMicrotask(() => built.runners.resolveReply(state.termsText === null ? { requestId: c.requestId, ok: false, error: "no such file" } : { requestId: c.requestId, ok: true, data: { text: state.termsText, truncated: false, from: "branch" } }));
     if (c.type === "workspace.merge") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "merged", commit: "c".repeat(40) } }));
     if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "none" } }));
     return true;
@@ -289,6 +292,30 @@ describe("a reviewer can't approve a change to an owner screen without a New wor
     const u = await c.raw({ systemState: "review" });
     await c.slot(u.id);
     await expect(submit(c, u.id, "Looks right.\nNew words: none")).resolves.toBeTruthy();
+  });
+
+  // BOS-3283: the live list can't hold a term the branch adds; the branch's own copy of owner-terms.ts is read.
+  const ADDED = 'export const OWNER_TERMS = [\n  {\n    id: "velocity",\n    term: "Velocity",\n    meaning: "How many points a team finishes in a week.",\n    pattern: /\\bvelocity\\b/i,\n  },\n];';
+  it("BOS-3283: takes a word the branch adds to owner-terms.ts with a plain meaning, and still refuses one in neither list", async () => {
+    const c = (ctx = await setup());
+    c.state.files = ["apps/web/src/pages/Roadmap.tsx", "packages/shared/src/owner-terms.ts"];
+    c.state.termsText = ADDED;
+    const t = await c.raw({ systemState: "review" });
+    await c.slot(t.id);
+    await expect(submit(c, t.id, "Looks right.\nNew words: gizmo")).rejects.toThrow(/"gizmo".*not in the owner terms list/);
+    await expect(submit(c, t.id, "Looks right.\nNew words: velocity")).resolves.toBeTruthy();
+  });
+
+  it("BOS-3283: refuses the word when the branch doesn't change owner-terms.ts, or its copy can't be read", async () => {
+    const c = (ctx = await setup());
+    c.state.files = ["apps/web/src/pages/Roadmap.tsx"];
+    c.state.termsText = ADDED;
+    const t = await c.raw({ systemState: "review" });
+    await c.slot(t.id);
+    await expect(submit(c, t.id, "Looks right.\nNew words: velocity")).rejects.toThrow(/not in the owner terms list/);
+    c.state.files = ["apps/web/src/pages/Roadmap.tsx", "packages/shared/src/owner-terms.ts"];
+    c.state.termsText = null;
+    await expect(submit(c, t.id, "Looks right.\nNew words: velocity")).rejects.toThrow(/not in the owner terms list/);
   });
 
   it("leaves a change that touches no owner screen alone", async () => {

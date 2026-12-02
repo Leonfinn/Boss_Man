@@ -107,6 +107,8 @@ export class MergeTrain {
   private emptySince: number | null = null;
   private busySince: number | null = null;
   private lastLanding: number | null = null;
+  /** BOS-3192: seedClocks' busy time, for the busy spell the next join starts. */
+  private busySeed: number | null = null;
   private seq = 0;
   /** Prepared commits of members that left without landing (or re-prepared): a head based on one is stale. */
   private lost = new Set<string>();
@@ -139,6 +141,19 @@ export class MergeTrain {
   seedOrder(order: string[], waitMs = TRAIN_SEED_WAIT_MS) {
     this.seed = order.length ? { order: [...order], until: this.now() + waitMs } : null;
     this.seenSince = new Set();
+  }
+
+  /**
+   * BOS-3192: a train rebuilt after a server start (a takeover on every update) took its stall clocks from that moment, so a
+   * line stalled across an update never reached the 45-minute no-landing alarm. Seeds them from the database instead: the
+   * last landing (the newest merged merge-line row) and when the line became busy (the oldest live merge job's queue time).
+   * The busy seed is used only by the busy spell the next join starts (an empty line has no stall); a later spell starts fresh.
+   */
+  seedClocks(seed: { busySince: number | null; lastLandingAt: number | null }) {
+    if (seed.lastLandingAt !== null && seed.lastLandingAt > (this.lastLanding ?? -Infinity)) this.lastLanding = seed.lastLandingAt;
+    if (seed.busySince === null) return;
+    if (this.busySince !== null) this.busySince = Math.min(this.busySince, seed.busySince);
+    else this.busySeed = seed.busySince;
   }
 
   /**
@@ -190,7 +205,10 @@ export class MergeTrain {
     if (!empty) this.emptySince = null;
     else this.emptySince ??= t;
     if (!this.size) this.busySince = this.thrashSince = null;
-    else this.busySince ??= t;
+    else if (this.busySince === null) {
+      this.busySince = Math.min(t, this.busySeed ?? t);
+      this.busySeed = null;
+    }
   }
 
   /** BOS-1515: waiting head-only tickets, in line order, with their clash and whether they hold the line now. */

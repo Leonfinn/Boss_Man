@@ -24,7 +24,6 @@
     "apps/server/test/funding.test.ts": 1,
     "apps/server/test/hot-path-budget.test.ts": 2,
     "apps/server/test/idle-slots.test.ts": 1,
-    "apps/server/test/infinite-mode.test.ts": 2,
     "apps/server/test/leader-freeze.test.ts": 4,
     "apps/server/test/leader.test.ts": 1,
     "apps/server/test/loop-guards.test.ts": 1,

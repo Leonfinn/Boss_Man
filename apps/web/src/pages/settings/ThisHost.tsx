@@ -82,7 +82,7 @@ export function deployerScriptLine(s: { state: string; since?: string }): string
 
 /** A report that has gone quiet, in plain words (BOS-2890): the owner should know the panel is no longer changing. */
 export function reportStaleLine(r: { ageMs: number; reportedAt: string }): string {
-  const mins = Math.floor(r.ageMs / 60_000);
+  const mins = Math.max(0, Math.floor(r.ageMs / 60_000));
   const age = mins < 120 ? `${mins} minutes` : `${Math.floor(mins / 60)} hours`;
   return `The host stopped updating this report ${age} ago (last at ${when(r.reportedAt)}). It should update every minute, so the panel may be out of date. A server update that is running pauses it until it finishes; if none is running, Check for updates now usually wakes it, and otherwise the update service on the host needs looking at.`;
 }

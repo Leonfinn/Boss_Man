@@ -103,12 +103,23 @@ describe.skipIf(skip)("a strip link lands a lane at the top (BOS-3164, real boar
         await shot(page, dir, `before-${label}`);
 
         await page.evaluate(() => (document.querySelector('[data-testid="standing-watching"]') as HTMLElement).click());
-        // A lane already inside the top of the screen is left there (no vertical move); otherwise it scrolls to the top.
-        await page.waitForTimeout(700);
-        await page.waitForFunction(() => {
-          const r = document.getElementById("lane-live-check")!.getBoundingClientRect();
-          return r.top >= 0 && r.top < window.innerHeight / 4 && r.left >= 0 && r.left < document.documentElement.clientWidth;
-        }, { timeout: 5_000 }).catch(() => {});
+        // The tap scrolls with behavior:"smooth", so the heading glides to the top over several frames. Wait for it to
+        // SETTLE (its top unchanged across consecutive frames, inside the top quarter and in view sideways) before
+        // measuring; measuring mid-animation read a negative top (-35 px) under a loaded machine and failed the suite.
+        await page.waitForFunction(() => new Promise<boolean>((resolve) => {
+          let last = NaN;
+          let stable = 0;
+          const check = () => {
+            const r = document.getElementById("lane-live-check")!.getBoundingClientRect();
+            const settled = r.top === last;
+            last = r.top;
+            stable = settled ? stable + 1 : 0;
+            const inPlace = r.top >= 0 && r.top < window.innerHeight / 4 && r.left >= 0 && r.left < document.documentElement.clientWidth;
+            if (inPlace && stable >= 3) resolve(true);
+            else requestAnimationFrame(check);
+          };
+          requestAnimationFrame(check);
+        }), { timeout: 15_000 });
         await shot(page, dir, `after-${label}`);
 
         const after = await measure(page);

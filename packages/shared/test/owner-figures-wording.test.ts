@@ -1,7 +1,7 @@
-import { readFileSync, readdirSync } from "node:fs";
-import { join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { settledFact } from "../src/settled-facts.js";
+import { type Allowed, APPS, SCAN_TEST_MS, SHARED, describeHit, scanSource as scanWith, sourcesUnder, unaccountedHits as unaccountedWith, webSources } from "./owner-text-scan.js";
 
 // BOS-2583: R43 (packages/shared/src/owner-figures.ts) is the one place an owner-visible count is named and worded.
 // But nothing stopped a screen building "N tasks are waiting on you" inline: on 25 Nov the board counted tasks while
@@ -15,11 +15,11 @@ import { describe, expect, it } from "vitest";
 // is not a figure, so the next inline figure fails the check. A listed text that no longer matches also fails, so
 // the list can't rot: fix the wording or drop the line.
 
-/** The wording that reads as an owner-led count: one word "you" doing the asking. */
-export const PHRASES = [/waiting on you/i, /waiting for you/i, /you owe/i, /answers owed/i];
-
-/** One place a phrase is allowed to appear in a screen, because it is not a count. */
-type Allowed = { file: string; text: string; why: string };
+/**
+ * The wording that reads as an owner-led count: one word "you" doing the asking. Kept in the settled owner facts
+ * register (BOS-3243, entry owner-led-counts), which names this test as its guard.
+ */
+export const PHRASES = settledFact("owner-led-counts").banned;
 
 // Current uses on main (after BOS-2578). The prose and fixed-state ones are not counts. The last three are real
 // counts the board already showed before R43 reached them: BOS-2578 kept the board's two-variable sentence (cards and
@@ -55,104 +55,10 @@ export const ALLOWED: Allowed[] = [
   },
 ];
 
-/** One phrase occurrence: its 1-based line, the enclosing quoted/JSX text run, and the raw line for the report. */
-export type Hit = { file: string; line: number; region: string; text: string };
-
-/** Blank out comments so a phrase in a comment is not a hit: block comments outright, `//` and JSX `{/* … *\/}` to the line end. */
-function codeOf(line: string): string {
-  // A line inside a multi-line block comment (" * …", or one opening "/**" or "/*") is all comment (BOS-2737).
-  if (/^\s*(\*(?!\/)|\/\*)/.test(line) && !/\*\/./.test(line)) return " ".repeat(line.length);
-  return line
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => " ".repeat(m.length))
-    .replace(/(^|[^:"'`])\/\/.*$/, "$1");
-}
-
-const wordBoundary = (s: string, at: number, len: number) => {
-  const before = at > 0 ? s[at - 1]! : "";
-  const after = s[at + len] ?? "";
-  return !/[A-Za-z]/.test(before) && !/[A-Za-z]/.test(after);
-};
-
-const unescaped = (s: string, i: number) => {
-  let bs = 0;
-  for (let k = i - 1; k >= 0 && s[k] === "\\"; k--) bs++;
-  return bs % 2 === 0;
-};
-
-/**
- * The text run a phrase sits in. If it is inside a quoted literal, that literal's text (`"…"`, `'…'`, or a backtick
- * template scanned across the whole line). Otherwise the JSX text between the tags around it.
- */
-function regionOf(code: string, at: number): string {
-  // The innermost literal around the phrase: its opener is the nearest unescaped quote of one kind to the left whose
-  // matching close is to the right of the phrase.
-  let best: { start: number; end: number } | null = null;
-  for (const q of ['"', "'", "`"]) {
-    for (let i = 0; i < at; i++) {
-      if (code[i] !== q || !unescaped(code, i)) continue;
-      const end = code.indexOf(q, i + 1);
-      if (end === -1 || at >= end) continue;
-      if (!best || i > best.start) best = { start: i, end };
-    }
-  }
-  if (best) return code.slice(best.start + 1, best.end);
-  // JSX text: from the nearest tag/element boundary before to the nearest after.
-  const before = Math.max(code.lastIndexOf(">", at), code.lastIndexOf("{", at), -1);
-  const afterMatches = [code.indexOf("<", at), code.indexOf("{", at)].filter((i) => i !== -1);
-  const after = afterMatches.length ? Math.min(...afterMatches) : code.length;
-  return code.slice(before + 1, after).trim();
-}
-
-/** Every phrase occurrence in one file's source, outside comments, deduped by line and run. */
-export function scanSource(file: string, source: string, phrases: RegExp[] = PHRASES): Hit[] {
-  const hits: Hit[] = [];
-  const seen = new Set<string>();
-  source.split("\n").forEach((raw, i) => {
-    const code = codeOf(raw);
-    for (const phrase of phrases) {
-      for (const m of code.matchAll(new RegExp(phrase.source, "gi"))) {
-        const at = m.index ?? 0;
-        if (!wordBoundary(code, at, m[0].length)) continue;
-        const region = regionOf(code, at);
-        const key = `${i + 1}\u0000${region}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        hits.push({ file, line: i + 1, region, text: raw.trim() });
-      }
-    }
-  });
-  return hits;
-}
-
-const isAllowed = (hit: Hit, allowed: Allowed[]) => allowed.find((a) => a.file === hit.file && hit.region.includes(a.text));
-
-/** The hits that are neither allowed nor produced through the registry. Kept pure so a fixture can exercise it. */
-export function unaccountedHits(files: Array<{ file: string; source: string }>, phrases: RegExp[] = PHRASES, allowed: Allowed[] = ALLOWED): Hit[] {
-  return files.flatMap((f) => scanSource(f.file, f.source, phrases)).filter((h) => !isAllowed(h, allowed));
-}
-
-const WEB = fileURLToPath(new URL("../../../apps/web/src/", import.meta.url));
-const APPS = fileURLToPath(new URL("../../../apps/", import.meta.url));
-const SHARED = fileURLToPath(new URL("../src/", import.meta.url));
-
-/** Every .ts/.tsx file under `dir`, named relative to `base` (apps/web/src by default, as the R43 list names them). */
-function webSources(dir: string = WEB, base: string = WEB): Array<{ file: string; source: string }> {
-  return readdirSync(dir, { withFileTypes: true })
-    .flatMap((e) => {
-      const p = join(dir, e.name);
-      if (e.isDirectory()) return webSources(p, base);
-      return /\.tsx?$/.test(e.name) ? [{ file: relative(base, p).replace(/\\/g, "/"), source: readFileSync(p, "utf8") }] : [];
-    })
-    .sort((a, b) => a.file.localeCompare(b.file));
-}
-
-const describeHit = (h: Hit) => `${h.file}:${h.line}: "${h.text}"`;
-
-// BOS-3122: the two whole-repo scans read every file under apps/web/src, apps/server/src and packages/shared/src (about
-// 1.5 s on our machine). GitHub's runners are 2.5 to 5 times slower and share a CPU, so they outran vitest's 5 s default
-// and failed there alone. The deadline below is GitHub's own: it still catches a scan that has become pathologically
-// slow (say a file read per line, or a directory walked twice), while a normal scan takes a fifth of it.
-const SCAN_TEST_MS = 60_000;
+// The scanner (comments skipped, the quoted or JSX text run around each phrase) lives in ./owner-text-scan.ts, shared
+// with the settled owner facts guard (BOS-3243). These two wrappers keep R43's defaults.
+const scanSource = (file: string, source: string, phrases: RegExp[] = PHRASES) => scanWith(file, source, phrases);
+const unaccountedHits = (files: Array<{ file: string; source: string }>, phrases: RegExp[] = PHRASES, allowed: Allowed[] = ALLOWED) => unaccountedWith(files, phrases, allowed);
 
 describe("no owner-led 'waiting on you' figure is built inline in apps/web/src (R43, BOS-2583)", () => {
   it("fails on an inline '3 tasks are waiting on you' template and names its file and line", () => {
@@ -199,8 +105,12 @@ describe("no owner-led 'waiting on you' figure is built inline in apps/web/src (
 // comments. The uses listed below are agent-facing text or say something that was done in the same step (a card or
 // wake sent there and then), each with why; a new fixed claim fails.
 
-/** The fixed claim phrases. "on it" only as "is/are/'s on it", since "act on it" or "work on it" claim nothing. */
-export const CLAIM_PHRASES = [/being looked into/i, /looking into/i, /looked into/i, /has been told/i, /have been told/i, /is handling/i, /(?:is|are|'s) on it/i];
+/**
+ * The fixed claim phrases. "on it" only as "is/are/'s on it", since "act on it" or "work on it" claim nothing. Kept in the
+ * settled owner facts register (BOS-3243, entry who-is-acting), which added "<who> looks at" after the 1 Dec banner
+ * "the CEO looks at BOS-3230".
+ */
+export const CLAIM_PHRASES = settledFact("who-is-acting").banned;
 
 export const CLAIM_ALLOWED: Allowed[] = [
   { file: "web/src/pages/Ticket.tsx", text: "the reviewer has been told that", why: "the review request carries the missing criteria in the same step that shows this; it names no one as acting" },
@@ -213,9 +123,10 @@ export const CLAIM_ALLOWED: Allowed[] = [
   { file: "server/src/services/no-progress.ts", text: "own CEO has been told too", why: "the home company's card is raised in the same step (raise, homeKey); it says the alert went out" },
   { file: "server/src/services/host-warnings.ts", text: "nobody is handling it yet", why: "the card's why: a negative, saying nobody acts yet" },
   { file: "server/src/services/line-holder.ts", text: "", why: "a note to the agent that holds the merge line, not an owner screen" },
+  { file: "shared/src/settled-facts.ts", text: "", why: "the settled owner facts register (BOS-3243): it holds these banned phrases and the owner's ruling, never shown on a screen" },
 ];
 
-const claimSources = () => [...webSources(join(APPS, "web/src"), APPS), ...webSources(join(APPS, "server/src"), APPS), ...webSources(SHARED, join(SHARED, "../.."))];
+const claimSources = () => [...sourcesUnder(join(APPS, "web/src"), APPS), ...sourcesUnder(join(APPS, "server/src"), APPS), ...sourcesUnder(SHARED, join(SHARED, "../.."))];
 
 describe("no fixed 'someone is on it' claim outside actionClaim (R60, BOS-2737)", () => {
   const unaccounted = (file: string, source: string) => unaccountedHits([{ file, source }], CLAIM_PHRASES, CLAIM_ALLOWED).map(describeHit);
@@ -231,6 +142,14 @@ describe("no fixed 'someone is on it' claim outside actionClaim (R60, BOS-2737)"
       'server/src/services/ceo-plan.ts:1: "const s = `${who} is handling it.`;"',
       `server/src/services/ceo-plan.ts:2: "const t = 'Dougal is on it';"`,
     ]);
+  });
+
+  it("fails on the 1 Dec banner's 'The CEO looks at …' (BOS-3243), and lets 'what to look at' through", () => {
+    expect(unaccounted("server/src/services/merge-line-health.ts", "        fix: `The CEO looks at ${fixName(stalled)}.`,")).toEqual([
+      'server/src/services/merge-line-health.ts:1: "fix: `The CEO looks at ${fixName(stalled)}.`,"',
+    ]);
+    expect(unaccounted("server/src/services/x.ts", "const a = `${who} is looking at the line`;")).toHaveLength(1);
+    expect(unaccounted("web/src/pages/X.tsx", "<p>Open the line and look at its seats.</p>")).toEqual([]);
   });
 
   it("lets through a comment and wording that claims nobody ('act on it', 'work on it')", () => {

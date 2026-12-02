@@ -23,11 +23,11 @@ function newManager(events: RunnerEvent[], waiting: Map<string, () => void>) {
   });
 }
 
-async function run(manager: SessionManager, waiting: Map<string, () => void>, runId: string, costs: string, resume: boolean) {
+async function run(manager: SessionManager, waiting: Map<string, () => void>, runId: string, costs: string, resume: boolean, model: string | null = null) {
   process.env[`COSTS_${runId}`] = costs;
   const ended = new Promise<void>((r) => waiting.set(runId, r));
   manager.handle({
-    type: "run.start", runId, agentId: "a1", agentKind: "opencode", model: null, fundingSourceId: "fs-1",
+    type: "run.start", runId, agentId: "a1", agentKind: "opencode", model, fundingSourceId: "fs-1",
     cwd: mkdtempSync(path.join(tmpdir(), "bm-resumed-cost-")), prompt: "hi", mcpToken: "t",
     ...(resume ? { resumeSessionId: "s1" } : {}),
   } as never);
@@ -70,4 +70,19 @@ describe("cost of a resumed session (BOS-1865)", () => {
     // The first figure is only a baseline.
     expect(deltas(events, "r1")).toEqual([]);
   }, 60_000);
+
+  // BOS-3208: the adapter's figure for a model with no first-party list price (Kimi, DeepSeek) is a guess, so it is not
+  // sent at all and cannot be counted as plan use.
+  it("sends no cost for a model with no list price, but still sends it for a Claude model", async () => {
+    const events: RunnerEvent[] = [];
+    const waiting = new Map<string, () => void>();
+    const manager = newManager(events, waiting);
+    await run(manager, waiting, "kimi", "0.32", false, "ollama/moonshotai/Kimi-K2");
+    await run(manager, waiting, "deepseek", "0.03", false, "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    await run(manager, waiting, "claude", "1.5", false, "claude-sonnet-5-5");
+    manager.shutdown();
+    expect(deltas(events, "kimi")).toEqual([]);
+    expect(deltas(events, "deepseek")).toEqual([]);
+    expect(deltas(events, "claude")).toEqual([1_500_000]);
+  }, 90_000);
 });

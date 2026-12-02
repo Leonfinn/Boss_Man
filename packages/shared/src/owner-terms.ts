@@ -57,11 +57,44 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bwatching\b/i,
   },
   {
+    // BOS-2919: the Docker build cache on the Server health panel (the deployer's `docker system df` reading).
+    id: "rebuild-leftovers",
+    term: "Rebuild leftovers",
+    meaning: "Pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.",
+    pattern: /\brebuild leftovers\b/i,
+  },
+  {
     // BOS-2965, BOS-3160: the live half of the Watching lane, never the lane's total.
     id: "checking-live",
     term: "Checking live",
     meaning: "Merged and live, and its after-merge check is still being made. It moves on by itself.",
     pattern: /\bchecking live\b/i,
+  },
+  {
+    // BOS-3211: the Merges tab's line and a held row's label while workflow-file changes wait for the next Release.
+    id: "release-window",
+    term: "Release window",
+    meaning: "The time from the docs check reaching main until the next Release run ends (36 hours at most). Changes to the workflow files wait in it, so the Release can use that docs check. They merge by themselves when it closes.",
+    pattern: /\brelease window\b/i,
+  },
+  {
+    // BOS-3256: the Company settings page. A purpose is only a starting point the owner can change.
+    id: "purpose",
+    term: "Purpose",
+    meaning: "What a company mostly works on: code in a git repository, documents and the wiki, the machines and services you run, or media. It is only a starting point: picking one fills in the toggles below it, and you can change any of them.",
+    pattern: /\bpurpose\b/i,
+  },
+  {
+    id: "toggle",
+    term: "Toggle",
+    meaning: "One setting on a screen that turns a feature of the company on or off. A purpose sets some toggles for you, and each one can then be changed on its own and stays as you left it.",
+    pattern: /\btoggles?\b/i,
+  },
+  {
+    id: "preset",
+    term: "Preset",
+    meaning: "A set of starting values a choice fills in for you, such as the toggles a purpose sets. A preset is never final: you can change any value it set, and your change stays.",
+    pattern: /\bpresets?\b/i,
   },
 ];
 
@@ -89,6 +122,45 @@ const norm = (s: string): string => s.trim().toLowerCase().replace(/[\s_]+/g, "-
 export const ownerTerm = (idOrName: string): OwnerTerm | undefined => {
   const k = norm(idOrName);
   return OWNER_TERMS.find((t) => t.id === k || norm(t.term) === k);
+};
+
+/** BOS-3283: where the list lives in the repo, so a move or an approval can read a branch's own copy of it. */
+export const OWNER_TERMS_PATH = "packages/shared/src/owner-terms.ts";
+
+/** A term as a branch's own copy of the list defines it (the id, the words and the meaning; the pattern is not read). */
+export interface BranchOwnerTerm {
+  id: string;
+  term: string;
+  meaning: string;
+}
+
+/**
+ * BOS-3283: the terms a branch's copy of this file defines, read from its text. The running server's OWNER_TERMS can't
+ * hold a term the branch adds, so the "New words:" check also reads this. Only an entry written as plain string literals
+ * for `id`, `term` and `meaning` is read, and its meaning must be at least OWNER_TERM_MIN_CHARS long; anything else
+ * (a meaning built from a variable, a too-short one) is left out, so the word is refused as before.
+ */
+export function branchOwnerTerms(fileText: string | null | undefined): BranchOwnerTerm[] {
+  const str = String.raw`"((?:[^"\\\n]|\\.)*)"`;
+  const gap = String.raw`,\s*(?:\/\/[^\n]*\n\s*)*`;
+  const re = new RegExp(String.raw`\bid:\s*${str}${gap}term:\s*${str}${gap}meaning:\s*${str}`, "g");
+  const out: BranchOwnerTerm[] = [];
+  for (const m of (fileText ?? "").matchAll(re)) {
+    try {
+      const [id, term, meaning] = [m[1]!, m[2]!, m[3]!].map((s) => JSON.parse(`"${s}"`) as string) as [string, string, string];
+      if (id.trim() && term.trim() && meaning.trim().length >= OWNER_TERM_MIN_CHARS) out.push({ id, term, meaning });
+    } catch {
+      // an escape JSON can't read: leave the entry out
+    }
+  }
+  return out;
+}
+
+/** True when the word is in the live list or in the terms a branch defines (BOS-3283). */
+const knownWord = (w: string, branch: readonly BranchOwnerTerm[]): boolean => {
+  if (ownerTerm(w)) return true;
+  const k = norm(w);
+  return branch.some((t) => t.id === k || norm(t.term) === k);
 };
 
 /** The terms whose word appears in a screen's text. */
@@ -123,10 +195,10 @@ export function newWordsLine(text: string | null | undefined): { none: boolean; 
 }
 
 /** Why a "New words:" line is refused, or null when it is fine. Named words must each be in OWNER_TERMS. */
-export function newWordsProblem(text: string | null | undefined): string | null {
+export function newWordsProblem(text: string | null | undefined, branch: readonly BranchOwnerTerm[] = []): string | null {
   const l = newWordsLine(text);
   if (!l) return NEW_WORDS_REFUSAL;
-  const unknown = l.words.filter((w) => !ownerTerm(w));
+  const unknown = l.words.filter((w) => !knownWord(w, branch));
   if (unknown.length) return `Your "${NEW_WORDS_LABEL}" line names ${unknown.map((w) => `"${w}"`).join(", ")}, which ${unknown.length === 1 ? "is" : "are"} not in the owner terms list (packages/shared/src/owner-terms.ts). Add each word there with its plain meaning, show the meaning on the screen, and approve again.`;
   return null;
 }
@@ -136,11 +208,11 @@ export function newWordsProblem(text: string | null | undefined): string | null 
  * screen needs a "New words:" line in the move's summary; a named word that is not in OWNER_TERMS is refused by name.
  * Null when the change touches no owner screen or the line is fine.
  */
-export function authorNewWordsRefusal(paths: readonly string[], summary: string | null | undefined): string | null {
+export function authorNewWordsRefusal(paths: readonly string[], summary: string | null | undefined, branch: readonly BranchOwnerTerm[] = []): string | null {
   if (!touchesOwnerScreen(paths)) return null;
   const l = newWordsLine(summary);
   if (!l) return `${NEW_WORDS_REFUSAL.replace("the approval needs a", "your move to review needs a").replace("in your summary", "in the summary you give with it")}`;
-  const unknown = l.words.filter((w) => !ownerTerm(w));
+  const unknown = l.words.filter((w) => !knownWord(w, branch));
   if (!unknown.length) return null;
   return `Your "${NEW_WORDS_LABEL}" line names ${unknown.map((w) => `"${w}"`).join(", ")}, which ${unknown.length === 1 ? "is" : "are"} not in the owner terms list (packages/shared/src/owner-terms.ts). Add each word there with its plain meaning, show the meaning on the screen, and move to review again.`;
 }

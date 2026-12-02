@@ -32,7 +32,7 @@ describe("mergeLineHealth: held behind a main fix (R28)", () => {
 
   it("a stalled fix is stuck (fix_stalled), not calm", () => {
     const line = mergeLineHealth(held(), { now: NOW, heldBehindFix: { held: 3, fixes: [fix({ stalled: { reason: "it has been landing for 75 minutes with no result" } })], since: null } });
-    expect(line).toMatchObject({ state: "stuck", cause: "fix_stalled", others: 3, fix: "The CEO looks at X-9." });
+    expect(line).toMatchObject({ state: "stuck", cause: "fix_stalled", others: 3, fix: "Get X-9 moving again; the work held behind it merges once it lands." });
   });
 });
 
@@ -106,7 +106,8 @@ describe("mergeLineHealth", () => {
   it("nothing landed for 45+ minutes while work waits: stuck, with the step that fixes it", () => {
     const line = mergeLineHealth(input({ waiting: queue(3), recent: [merged(100, 1)] }), { now: NOW });
     expect(line).toMatchObject({ state: "stuck", cause: "no_landing", title: "Nothing has merged for 1 h 40 min", others: 2 });
-    expect((line as { fix: string }).fix).toContain("CEO");
+    // BOS-3243 (settled fact who-is-acting): it says what fixes it, and never claims "the CEO looks at" with no run behind it.
+    expect((line as { fix: string }).fix).toBe("Get the line moving again: check its seats, running checks, runner and the landing turn's holder.");
   });
 
   it("a ticket approved just now after a quiet night is healthy, not stuck", () => {
@@ -177,11 +178,11 @@ describe("the jam alert reads the same verdict", () => {
   });
 
   it("stuck flags the owner with the cause and the fix", async () => {
-    const stuck = { state: "stuck", cause: "no_landing", title: "Nothing has merged for 1 h 40 min", reason: "3 tickets are waiting and none has landed in that time", fix: "The CEO looks at the line and gets it moving.", others: 2 };
+    const stuck = { state: "stuck", cause: "no_landing", title: "Nothing has merged for 1 h 40 min", reason: "3 tickets are waiting and none has landed in that time", fix: "Get the line moving again.", others: 2 };
     const c = await setup({ line: stuck });
     expect(await c.service.run()).toMatchObject({ alerted: 1 });
     expect(c.sent[0]).toMatchObject({ level: "flag", title: "Merges are stuck: Nothing has merged for 1 h 40 min" });
-    expect(c.sent[0]!.body).toContain("Fix: The CEO looks at the line and gets it moving.");
+    expect(c.sent[0]!.body).toContain("Fix: Get the line moving again.");
     // R43: the banner's words for the same figure (mergeQueue.behindIt).
     expect(c.sent[0]!.body).toContain("2 more behind it.");
   });

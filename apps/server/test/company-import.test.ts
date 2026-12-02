@@ -666,3 +666,37 @@ describe("screenExtras, the pure rule behind the preview and the import (BOS-246
     ]);
   });
 });
+
+// BOS-3254: imported tickets arrive parked, not started. Cause: a Blocked ticket whose blockers did not come over held
+// nothing, so the "nothing holds it any more" sweep (releaseStrandedBlocked) moved it to Ready ten minutes after the import.
+describe("imported Blocked and Review tickets are parked (BOS-3254)", () => {
+  it("parks a Blocked ticket whose blocker is not in the package, and a Review ticket; keeps a Blocked ticket whose blocker came over", async () => {
+    const { req } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Park Co" })).json() as { company: { id: string } };
+    const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Ops" })).json() as { id: string };
+    for (const title of ["Orphan blocked", "Linked blocked", "The blocker", "In review"]) await req("POST", `/api/projects/${project.id}/tickets`, { title });
+    const files = unzipSync(new Uint8Array((await req("GET", `/api/companies/${company.id}/export?tickets=all`)).rawPayload));
+    const rows = strFromU8(files["tickets.jsonl"]!).trim().split("\n").map((l) => JSON.parse(l) as { ref: string; title: string; state: string; waitsOn: string[] });
+    const by = (title: string) => rows.find((r) => r.title === title)!;
+    by("Orphan blocked").state = "blocked";
+    by("Orphan blocked").waitsOn = ["GONE-1"]; // a blocker that is not in the package
+    by("Linked blocked").state = "blocked";
+    by("Linked blocked").waitsOn = [by("The blocker").ref];
+    by("In review").state = "review";
+    const zip = Buffer.from(zipSync({ ...files, "tickets.jsonl": strToU8(rows.map((r) => JSON.stringify(r)).join("\n") + "\n") })).toString("base64");
+
+    const res = await req("POST", "/api/companies/import", { zip, name: "Park Co Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
+    expect(checklist.join(" ")).toContain("2 imported tickets were parked in Backlog");
+
+    const out = unzipSync(new Uint8Array((await req("GET", `/api/companies/${companyId}/export?tickets=all`)).rawPayload));
+    const state = Object.fromEntries(strFromU8(out["tickets.jsonl"]!).trim().split("\n").map((l) => JSON.parse(l) as { title: string; state: string }).map((r) => [r.title, r.state]));
+    expect(state).toMatchObject({ "Orphan blocked": "backlog", "Linked blocked": "blocked", "The blocker": "backlog", "In review": "backlog" });
+
+    // No review opens and no owner sign-off card ("Approve and merge") is raised for the parked Review ticket.
+    const cards = JSON.stringify((await req("GET", "/api/decisions")).json());
+    expect(cards).not.toContain("Approve and merge");
+    expect(cards).not.toContain("sign-off");
+  });
+});

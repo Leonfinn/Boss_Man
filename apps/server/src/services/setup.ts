@@ -1,7 +1,7 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { CONNECT_ENV_NAMES } from "@boss-man/shared";
+import { CONNECT_ENV_NAMES, DEFAULT_TOGGLES } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
 
@@ -84,6 +84,16 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       return { items, noFunding: team.filter((a) => !a.fundingSourceId).map((a) => a.id) };
     },
 
+    /**
+     * The purpose's setup toggle (BOS-3256): whether the guide shows the git, repo and checks steps. A company with no
+     * purpose keeps BOS-2813's own answer, so nothing changes for an existing company.
+     */
+    async showsCodeSteps(companyId: string): Promise<boolean | null> {
+      const [c] = await db.select({ purpose: companies.purpose, toggles: companies.purposeToggles }).from(companies).where(eq(companies.id, companyId));
+      if (!c?.purpose) return null;
+      return { ...DEFAULT_TOGGLES, ...(c.toggles ?? {}) }.setupCodeSteps;
+    },
+
     /** The eight steps, each done or not, for the "Finish setting up" list. */
     async checklist(companyId: string) {
       const [c] = await db.select().from(companies).where(eq(companies.id, companyId));
@@ -103,9 +113,12 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         { id: "ticket", label: "Write a first ticket", done: (ticketCount?.n ?? 0) > 0 },
       ];
       const at = (id: string) => base.findIndex((i) => i.id === id);
-      // A company with a repo (or one that chose "Code") keeps the code items. Otherwise it gets a path that can finish:
-      // whether a no-repo task sets mergedAt doesn't matter, "First task finished" counts tasks in the done state.
-      if (withRepo.length > 0 || work === "code") {
+      // A company with a repo keeps the code items. A company with a purpose takes its setup-code-steps toggle
+      // (BOS-3256); one with no purpose keeps BOS-2813's answer. Otherwise it gets a path that can finish: whether a
+      // no-repo task sets mergedAt doesn't matter, "First task finished" counts tasks in the done state.
+      const purposeCodeSteps = c.purpose ? { ...DEFAULT_TOGGLES, ...(c.purposeToggles ?? {}) }.setupCodeSteps : null;
+      const codeSteps = purposeCodeSteps ?? (withRepo.length > 0 || work === "code");
+      if (codeSteps) {
         return [
           base[at("company")]!,
           { id: "project", label: "Add a project with its repo", done: withRepo.length > 0 },

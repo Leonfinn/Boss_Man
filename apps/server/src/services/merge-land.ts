@@ -162,7 +162,10 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
     await recordFailedAttempt(db, reason === "git_transport_retried" ? {} : { alert: deps.alert }, lineRow, reason, typeof jobId === "string" ? jobId : undefined, note);
   };
   // BOS-1860: one retry by itself when a push or fetch to the git host failed on the network. gitTwice: it failed again.
-  let gitRetried = false;
+  // BOS-3192: the one retry is per landing, shared with the merge train's in-place retry (ctx.gitRetried), which keeps
+  // the seat; a fault the train already retried counts here as the second one.
+  const { gitRetried } = ctx;
+  gitRetried.delete(ticketId);
   let gitTwice = false;
   // An earlier attempt's "retrying" or "card is with the CEO" flag on the note no longer says what is happening.
   await setGitNote(ticketId, null, [GIT_RETRY_NOTE, GIT_RETRY_CARD_NOTE]).catch(() => undefined);
@@ -180,28 +183,17 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
           const message = err instanceof Error ? err.message : String(err);
           const transport = !isSignoffPending(err) && !(err instanceof ReviewHeldError) && isGitTransportFault(message);
           // A copy no longer in charge retries nothing: the outer catch hands it to the server now in charge (DR-026).
-          if (transport && !gitRetried && (!deps.isLeader || deps.isLeader())) {
-            gitRetried = true;
+          if (transport && !gitRetried.has(ticketId) && (!deps.isLeader || deps.isLeader())) {
+            gitRetried.add(ticketId);
             const { t } = await ticketWithRepo(ticketId);
-            await failed("git_transport_retried", undefined, message);
-            const pause = INFRA_RETRY_BASE_MS;
-            await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Retrying after a push/fetch failure to the git host (${message.slice(0, 200)}); trying once more in ${Math.max(1, Math.round(pause / 1000))}s. The work is unchanged; nothing to do.` });
-            await setGitNote(ticketId, GIT_RETRY_NOTE).catch(() => undefined);
-            phases.set(ticketId, "retrying_git");
-            const beat = setInterval(() => void beatNow(ticketId).catch(() => undefined), MERGE_ACTIVITY_MS);
-            beat.unref?.();
-            try {
-              await new Promise((resolve) => setTimeout(resolve, pause));
-            } finally {
-              clearInterval(beat);
-            }
+            await gitRetryWait(ctx, t, message);
             const [now] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
             if (now?.state !== "review" || (await leftLineSince(db, ticketId, begun))) return { outcome: "check_stuck", delivered: null, detail: { note: "The ticket left review while the merge waited to retry after a push/fetch failure, so it was not retried." } };
             if (deps.isLeader && !deps.isLeader()) return { outcome: "check_stuck", delivered: null, detail: { note: "Handed over while the merge waited to retry; the server now in charge restarts it." } };
             attempt--;
             continue;
           }
-          if (transport && gitRetried) gitTwice = true;
+          if (transport && gitRetried.has(ticketId)) gitTwice = true;
           throw err;
         }
         r = { outcome: "runner_gone", delivered: null, detail: { message: err.message } };
@@ -322,7 +314,29 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
     // BOS-2479: the landing is over (merged and recorded, or not): its push no longer holds a runner swap.
     ctx.pushing.delete(ticketId);
     // BOS-1860: the retry is over, whichever way it ended: the note no longer says "retrying". A card's own flag stays.
-    if (gitRetried) await setGitNote(ticketId, null, [GIT_RETRY_NOTE]).catch(() => undefined);
+    if (gitRetried.delete(ticketId)) await setGitNote(ticketId, null, [GIT_RETRY_NOTE]).catch(() => undefined);
+  }
+}
+
+/**
+ * BOS-1860's one retry after a push/fetch failure to the git host, the wait before it: an attempt_failed row that raises no
+ * alert, a line on the ticket, the "retrying" note and phase, and INFRA_RETRY_BASE_MS with the landing's heartbeat. land()
+ * then runs the whole landing again; the merge train (BOS-3192, merge-rounds.ts gitOnce) repeats only the call that failed,
+ * keeping its seat. The caller marks the retry used (ctx.gitRetried) and checks, after it, that the ticket is still in review.
+ */
+export async function gitRetryWait(ctx: Pick<ReviewCtx, "db" | "phases" | "beatNow" | "setGitNote">, t: { id: string; companyId: string }, message: string): Promise<void> {
+  const { db, phases, beatNow, setGitNote } = ctx;
+  await recordFailedAttempt(db, {}, t, "git_transport_retried", undefined, message);
+  const pause = INFRA_RETRY_BASE_MS;
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "merge_check_lock_wait", summary: `Retrying after a push/fetch failure to the git host (${message.slice(0, 200)}); trying once more in ${Math.max(1, Math.round(pause / 1000))}s. The work is unchanged; nothing to do.` });
+  await setGitNote(t.id, GIT_RETRY_NOTE).catch(() => undefined);
+  phases.set(t.id, "retrying_git");
+  const beat = setInterval(() => void beatNow(t.id).catch(() => undefined), MERGE_ACTIVITY_MS);
+  beat.unref?.();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, pause));
+  } finally {
+    clearInterval(beat);
   }
 }
 

@@ -6,7 +6,8 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, parkedOnPurpose, ticketRef } from "@boss-man/shared";
+import { ageWords, describeRecurSchedule, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, ticketRef } from "@boss-man/shared";
+import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds } from "./overlap-hold.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -20,7 +21,7 @@ import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
 import { agentWipHold, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, cantMoveSql, nothingToDoFor, readWipLimits, ticketIsBlocked, WIP_REFUSED_REASON } from "./agent-wip.js";
-import { blockedHolds, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql } from "./ticket-links.js";
+import { blockedHolds, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
 import { sweepPhoneApprove } from "./approve-tokens.js";
@@ -37,6 +38,7 @@ import { noProgressSweep } from "./no-progress.js";
 import { runTimeLimitSweep } from "./run-time-limit.js";
 import { stepAlone, sweepStepGuard } from "./sweep-step-guard.js";
 import { spendRateSweep } from "./spend-rate.js";
+import { reconcileSweep } from "./spend-reconcile.js";
 import { fenceDefaultSweep, guardHoldSweep } from "./fence-default.js";
 import { HELD_AGENT } from "./fair-share.js";
 import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOTHING_STARTABLE_REASON, REVIEW_REASON, URGENT_IDLE_REASON, type WakeInput } from "./scheduler.js";
@@ -1011,6 +1013,71 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   }
 
   /**
+   * BOS-3263: regular jobs. A recurring ticket with a schedule that is not paused and whose next time has come is reopened
+   * (Done, Blocked, Backlog or Watching -> Ready) and its assignee (the CEO when it has none, or it is paused or gone) is
+   * woken. The next time is written first, in the claiming write, from the old time and the clock now: so a server that was
+   * down across three slots reopens it once, two passes at once reopen it once, and a restart loses nothing (the time is a
+   * column, not a timer). A job still being worked (Ready, In progress, Review) is not stacked: that slot passes, and the
+   * next one is counted as usual. Nothing is booked by an agent.
+   */
+  async function reopenDueRegularJobs(t: Date) {
+    const rows = await db
+      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, number: tickets.number, prefix: companies.ticketPrefix, assigneeAgentId: tickets.assigneeAgentId, schedule: tickets.recurSchedule, dueAt: tickets.recurNextAt, state: tickets.systemState })
+      .from(tickets)
+      .innerJoin(companies, eq(companies.id, tickets.companyId))
+      .where(and(eq(tickets.recurring, true), eq(tickets.recurPaused, false), isNotNull(tickets.recurSchedule), isNotNull(tickets.recurNextAt), lte(tickets.recurNextAt, t), eq(companies.paused, false)));
+    let reopened = 0;
+    let skipped = 0;
+    let firstError: unknown;
+    for (const r of rows) {
+      try {
+        const parsed = parseRecurSchedule(r.schedule);
+        if (!parsed.ok || !r.dueAt) continue; // a bad row is left alone: the page shows its schedule as it is
+        const [owner] = r.assigneeAgentId ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, r.assigneeAgentId), eq(agents.paused, false), isNull(agents.retiredAt))) : [];
+        const [ceo] = owner ? [] : await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, r.companyId), eq(agents.role, "ceo"), eq(agents.paused, false), isNull(agents.retiredAt)));
+        const who = owner?.id ?? ceo?.id;
+        if (!who) continue; // nobody to wake: keep the due time, the next pass tries again
+        const nextAt = nextRecurDue(parsed.schedule, t, r.dueAt);
+        const [claimed] = await db.update(tickets).set({ recurNextAt: nextAt }).where(and(eq(tickets.id, r.id), eq(tickets.recurNextAt, r.dueAt), eq(tickets.recurPaused, false))).returning({ id: tickets.id });
+        if (!claimed) continue;
+        const ref = ticketRef(r.prefix, r.number) ?? r.id;
+        const when = describeRecurSchedule(parsed.schedule);
+        let moved: typeof tickets.$inferSelect | null = null;
+        try {
+          ({ ticket: moved } = await moveTicket(db, r.id, "ready", {
+            from: ["done", "blocked", "backlog", "watching"],
+            note: `Boss Man: regular job due again (${when})`,
+            overLimit: true,
+            internal: true,
+            now: t,
+            fields: { stateNote: `Regular job, due again (${when}). Starts when ${owner ? "its assignee has" : "an agent has"} a free slot. The next one is ${nextAt.toISOString().slice(0, 16).replace("T", " ")} UTC.`, stateNoteAt: t, blockedUntil: null, blockedUntilReason: null },
+          }));
+        } catch (e) {
+          if (!(e instanceof WorkError && (e.status === 409 || e.status === 404))) throw e;
+        }
+        if (!moved) {
+          skipped++; // still being worked (or it moved meanwhile): this slot passes, and the history says so
+          await record(db, { companyId: r.companyId, ticketId: r.id, kind: "regular job skipped", summary: `Regular job (${when}) was due but it is still being worked, so it was not reopened. The next time is ${nextAt.toISOString().slice(0, 16).replace("T", " ")} UTC.`, at: t });
+          continue;
+        }
+        reopened++;
+        await opts.wake({
+          agentId: who,
+          ticketId: r.id,
+          reason: "regular job due",
+          note: `${ref} "${r.title}" is a regular job (${when}) and it is due again, so Boss Man moved it to Ready. Read its note and description for what to do this time, do it, and move it to done (or park it) when finished. It reopens by itself at the next time; you book nothing.${owner ? "" : " It has no active assignee, so you are asked."}`,
+        }).catch((err) => opts.log?.(`regular job wake failed for ${r.id}: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
+      } catch (err) {
+        opts.log?.(`regular job ${r.id} failed: ${String((err as Error)?.message ?? err).slice(0, 200)}`);
+        firstError ??= err;
+      }
+    }
+    // Re-throw after the loop so the step guard still names the failed step; the other jobs were handled first.
+    if (firstError) throw firstError;
+    return { reopened, skipped };
+  }
+
+  /**
    * BOS-2997: a Backlog ticket's re-check date has passed. Its assignee is woken (the CEO when it has none, or its assignee
    * is paused or gone) with the reason it was parked. Nothing is moved: the ticket stays in Backlog, and the one who wakes
    * decides. The date is cleared in the same write that claims the ticket, so each date wakes once, even with two passes at once.
@@ -1850,6 +1917,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     now,
   });
   const spendRate = spendRateSweep(db, { alert: opts.alert, now });
+  // BOS-3207: each month's recorded cost against its runs' tokens at list price, so an over-recorded figure can't drift
+  // unseen the way November's plan use did.
+  const spendReconcile = reconcileSweep(db, { alert: opts.alert as (input: Record<string, unknown>) => Promise<unknown>, now });
   // `run` is a property so a test can stand in for one sweep step and watch the pass around it (BOS-611).
   type Pass = { holdWakes: number; goalChecks: { raised: number }; portalHolds: { raised: number }; closedCards: number | undefined; featuresWithoutTickets: number; staleBlockers: Awaited<ReturnType<typeof staleBlockers>>; stalledRuns: Awaited<ReturnType<typeof stalledRuns>>; urgentIdle: { woken: number }; missedWork: { woken: number; gaveUp: number }; releasedUnblocked: { released: number; parked: number }; idleSlots: { woken: number }; stalledReviews: { woken: number; gaveUp: number }; neverStartedRuns: number; lostRuns: number; unmergedApprovals: number; signoffCards: Awaited<ReturnType<typeof sweepMissingSignoffs>>; longTicketlessRuns: { raised: number }; ownerReplies: { rewoken: number; standIns: number }; noProgress: { raised: number }; progress: { steered: number; flagged: number; reviewsMoved: number; unproven: number }; mergeJam: { alerted: number; reminded: number; cleared: number }; phoneApprove: Awaited<ReturnType<typeof sweepPhoneApprove>>; /** BOS-2555: information cards whose result never reached the owner, and the CEO woken for them. */ infoResults: { woken: number }; /** Background steps that threw in this pass (BOS-2160). */ failedSteps: string[] };
 
@@ -1901,10 +1971,14 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // has reset, an agent that has run cleanly since, a ticket that has finished.
       const closedCards = opts.clearAlerts ? await step("close cards", () => opts.clearAlerts!(), undefined) : undefined;
       const urgentIdleResult = held ? { woken: 0 } : await step("urgent idle", () => urgentIdle(t), { woken: 0 });
+      // BOS-3263: regular jobs whose next time has come are reopened and their assignee woken; no agent books it.
+      // Before the release passes below, so a parked job whose own date has also passed is reopened by its schedule, with its reason.
+      if (!held) await step("regular jobs", () => reopenDueRegularJobs(t), { reopened: 0, skipped: 0 });
       const releasedResult = held ? { released: 0, parked: 0 } : await step("release unblocked", () => releaseUnblocked(), { released: 0, parked: 0 });
       if (!held) releasedResult.released += await step("release stranded blocked", () => releaseStrandedBlocked(t), 0);
       // BOS-2997: a Backlog ticket's re-check date has passed: its assignee (or the CEO) is woken; nothing is moved.
       if (!held) await step("backlog re-check", () => wakeDueBacklog(t), 0);
+
       // BOS-2968: a ticket held before review behind approved work that then left the merge line without merging is let go.
       if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });
@@ -1914,6 +1988,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       await step("idle slots alert", () => idleSlots30.run(), undefined);
       // BOS-2173: a day's spend over 3 times the usual rate tells the owner once a day.
       await step("spend rate alert", () => spendRate.run(), undefined);
+      // BOS-3207: a month's recorded cost outside 0.4 to 1.5 of its tokens at list price tells the CEO once per month.
+      await step("spend reconcile", () => spendReconcile.run(), undefined);
       // Silent runs, reviews that end without a verdict, and causes left unproven (BOS-314): these run whether or not the watchdog is on.
       const noProgressYet = { steered: 0, flagged: 0, reviewsMoved: 0, unproven: 0 };
       const progress = held ? noProgressYet : await step("progress", () => progressSweep(db, t, { wake: (input) => opts.wake(input as WakeInput), alert: opts.alert, inCheckQueue: async (runId, silentMs) => silentMs < limits.checkQueueAfterMs && !!(await busyInCommand(runId))?.checkScript }), noProgressYet);

@@ -16,7 +16,7 @@ import { GuideLink } from "../../guide-links";
 import { CheckWorkers, type CheckWorkerView } from "./CheckWorkers";
 import { ReleaseNotice, type ReleaseWatchView } from "./ReleaseNotice";
 import { DEFAULT_POLICY, policyLine, policyValid, SlotSplitFields, type SlotPolicy } from "./SlotSplit";
-import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyTag, historyWaitingOn, historyWhat, holdWordsLocal, inAbout, runnerProgress, updateStatus, type RunnerProgress, type DeployWaitView, type HistoryRow, type MaintenanceView, type Report, type SelfDeployView, type UpdateStatus, type WrapUpRun, type WrapUpStatus } from "./updates";
+import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyTag, historyWaitingOn, historyWhat, holdWordsLocal, inAbout, runnerProgress, trialRunnerLine, updateStatus, type RunnerProgress, type DeployWaitView, type HistoryRow, type MaintenanceView, type Report, type SelfDeployView, type UpdateStatus, type WrapUpRun, type WrapUpStatus } from "./updates";
 
 /**
  * BOS-2701: why "Build and update runners" can't take a press now, or null when it can. The server queues a press at
@@ -80,6 +80,8 @@ type ServerHealthView = {
   history?: { day: string; bytes: number }[];
   diskHistory?: { day: string; usedBytes: number; totalBytes: number }[];
   diskTrend?: { perDayBytes: number; growthPercent7d: number; daysToFull: number | null } | null;
+  /** BOS-2919: Docker's disk use by category, with the size 7 days ago when a week-old reading exists. */
+  docker?: { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null }[];
   limits: { statementTimeouts: number; poolFull: number };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -154,6 +156,41 @@ export function DiskHistory({ history, trend }: { history: { day: string; usedBy
   );
 }
 
+/** BOS-2919: Docker's disk use by category, with the 7-day change and how much can be freed, or null when not measured. */
+export function DockerLine({ docker }: { docker: ServerHealthView["docker"] }) {
+  const rows = (docker ?? []).filter((d) => d.sizeBytes > 0 || d.reclaimableBytes > 0);
+  if (!rows.length) return null;
+  const NAME: Record<string, string> = { images: "Images", buildCache: "Rebuild leftovers", volumes: "Volumes", containers: "Containers" };
+  return (
+    <li data-testid="health-docker">
+      Docker:{" "}
+      <details style={{ display: "inline-block", fontSize: 14, verticalAlign: "top" }}>
+        <summary>{rows.map((r) => `${NAME[r.key]} ${healthGb(r.sizeBytes)}`).join(" · ")}</summary>
+        <p className="muted" style={{ margin: "4px 0" }}>
+          What Docker keeps on the disk. <strong>Rebuild leftovers</strong>: pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.
+        </p>
+        <div style={{ overflowX: "auto", marginTop: 4 }}>
+          <table style={{ borderCollapse: "collapse" }}>
+            <tbody>
+              {rows.map((r) => {
+                const diff = r.weekAgoBytes === null ? null : r.sizeBytes - r.weekAgoBytes;
+                return (
+                  <tr key={r.key}>
+                    <td style={{ paddingRight: 16 }}>{NAME[r.key]}</td>
+                    <td style={{ paddingRight: 16 }}>{healthGb(r.sizeBytes)}</td>
+                    <td className="muted" style={{ paddingRight: 16 }}>{diff === null ? "" : `${healthChange(diff)} in 7 days`}</td>
+                    <td className="muted">{r.reclaimableBytes > 0 ? `${healthGb(r.reclaimableBytes)} that can be freed` : ""}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </li>
+  );
+}
+
 /** BOS-2380: the server's own disk, database size and query limits, read when the page loads. Read-only: no buttons. */
 export function ServerHealth() {
   const view = usePoll((signal) => api<ServerHealthView>("/api/data-health", { signal }), 60_000, "data-health");
@@ -162,7 +199,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days). Nothing is stopped by it.
+        Free space on the disk holding the server's data, how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
@@ -171,6 +208,7 @@ export function ServerHealth() {
           ))}
           <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
+            <DockerLine docker={v.docker} />
             <li data-testid="health-db">
               Database: {healthGb(v.database.bytes)}. 1 day ago {healthGb(v.database.dayAgoBytes)}, 7 days ago {healthGb(v.database.weekAgoBytes)}
               {v.database.growthPercent7d !== null ? ` (growth: ${v.database.growthPercent7d > 0 ? "+" : ""}${v.database.growthPercent7d}% in 7 days)` : " (growth: not enough history yet)"}. Earlier days fill in as the server keeps one reading a day.
@@ -243,13 +281,19 @@ function WaitingChanges({ commits }: { commits: { subject?: string }[] | undefin
  * host's frozen text and never disagree with the BLUE/GREEN rows (the trial comes from the same colour probe).
  * Pure, so a layout test can render it on its own.
  */
-export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHolds, wrapNamesRunner, pressBlocked }: { trial?: { endsAt: string } | null; wait?: { until: string; target?: string } | null; now: number; queue?: { startsAt: string | null; why: string } | null; cancelled?: { why: string } | null; held?: { commit: string } | null; failureHolds?: { subject: string; words: string; notNow?: boolean }[]; /** BOS-2672: the wrap-up line above already names the runner update and its time, so it isn't said twice. */ wrapNamesRunner?: boolean; /** BOS-2701: the button can't take a press now, so the trial line doesn't invite one. */ pressBlocked?: boolean }) {
+export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHolds, wrapNamesRunner, pressBlocked, runnerUpdate }: { /** BOS-3240: the server's answer to "is a runner update needed?" (null: no runner, so nothing to say about one). */ runnerUpdate?: SelfDeployView["runnerUpdate"]; trial?: { endsAt: string } | null; wait?: { until: string; target?: string } | null; now: number; queue?: { startsAt: string | null; why: string } | null; cancelled?: { why: string } | null; held?: { commit: string } | null; failureHolds?: { subject: string; words: string; notNow?: boolean }[]; /** BOS-2672: the wrap-up line above already names the runner update and its time, so it isn't said twice. */ wrapNamesRunner?: boolean; /** BOS-2701: the button can't take a press now, so the trial line doesn't invite one. */ pressBlocked?: boolean }) {
   const trialOver = wrapNamesRunner || (trial ? Date.parse(trial.endsAt) <= now : false);
   if (wrapNamesRunner) queue = null;
   const waitOver = wait ? Date.parse(wait.until) <= now : false;
   // BOS-3079: with a server hold and a runner hold both saying to wait, the advice is said once, not twice.
   const holds = failureHolds ?? [];
   const bothWait = holds.filter((h) => h.notNow !== false).length > 1;
+  const answer = trialRunnerLine(runnerUpdate ?? null, !!pressBlocked);
+  const trialLine = queue
+    ? "The runner update is queued; it starts by itself when the trial ends."
+    : pressBlocked
+      ? [answer, "Nothing new starts meanwhile; fewer merge checks run and fewer runs start."].filter(Boolean).join(" ")
+      : answer;
   return (
     <>
       {/* BOS-2562: a failed update is held during diagnosis, so no Deploy card is on the queue. The server's words, one line per hold. BOS-3090: the failure time shows in the browser's own zone, the box's form. */}
@@ -266,16 +310,12 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
           Wait until we tell you a retry is safe.
         </p>
       )}
-      {trial && !trialOver && (
-        <p className="muted" role="status" data-testid="runner-trial" style={{ fontSize: 14 }}>
-          {/* BOS-3079: the trial's end is named once (the status box's sentence says it); this line never tells the owner to
-              press anything, so it can't sit beside "you don't need to do anything". The runner step is offered as optional.
-              BOS-3090: "Boss Man watches…" is in the box's own sentence, so this line never repeats it. */}
-          {queue
-            ? "The runner update is queued; it starts by itself when the trial ends."
-            : pressBlocked
-              ? "Nothing new starts meanwhile; fewer merge checks run and fewer runs start."
-              : "If its build changed how the runners work, you can also press Build and update runners now; it is optional and queues the runner update to start when the trial ends."}
+      {trial && !trialOver && trialLine && (
+        <p className="muted" role="status" data-testid="runner-trial" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
+          {/* BOS-3079: the trial's end is named once (the status box's sentence says it). BOS-3090: "Boss Man watches…" is
+              in the box's own sentence, so this line never repeats it. BOS-3240: whether the runners need an update is the
+              server's one answer (needed, not needed, or can't tell with its reason), never "if its build changed…". */}
+          {trialLine}
         </p>
       )}
       {queue && !(trial && !trialOver) && (
@@ -464,7 +504,7 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
           )}
           {st.more && <p className="muted" style={{ fontSize: 14 }}>{st.more}</p>}
           {st.next && <p style={{ fontSize: 14 }} data-testid="update-next">{st.next}</p>}
-          {v && <TrialLines trial={v.trial ?? null} wait={v.deployWait ?? null} now={now} queue={v.runnerQueue ?? null} cancelled={v.queueCancelled ?? null} held={v.heldDeploy ?? null} failureHolds={v.failureHolds ?? []} wrapNamesRunner={!!wrap?.wrapTie?.runner} pressBlocked={!!runnersBlocked} />}
+          {v && <TrialLines trial={v.trial ?? null} wait={v.deployWait ?? null} now={now} queue={v.runnerQueue ?? null} cancelled={v.queueCancelled ?? null} held={v.heldDeploy ?? null} failureHolds={v.failureHolds ?? []} wrapNamesRunner={!!wrap?.wrapTie?.runner} pressBlocked={!!runnersBlocked} runnerUpdate={v.runnerUpdate ?? null} />}
           {st.raw && (
             <details>
               <summary className="muted" style={{ fontSize: 13 }}>What the host said</summary>
