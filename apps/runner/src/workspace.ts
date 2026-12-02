@@ -7,17 +7,18 @@
 //   patches/<ticketId>.patch  uncommitted work saved when a copy is released
 //   scratch/<ticketId>        a ticket's kept proofs and check logs (BOSSMAN_SCRATCH), unlike /tmp
 //
-// A copy is either a worktree of the shared repo (a .git file) or, since BOS-323, the ticket's
-// own clone that borrows the shared repo's objects read-only (a .git folder). A clone keeps its
-// branches, config and hooks to itself, so one ticket can't plant code the runner later runs for
-// another, or delete another ticket's branch. Its branch is fetched back into the shared repo
-// (syncBranch), where merges, pushes and other tickets read it. Every operation handles both
-// kinds; a new copy is a clone by default (BOS-343), turning a ticket's existing worktree into one
-// in place at its next run. An image at or after BOS-323 keeps clones; rolling back to one older than
-// BOS-323 deletes them (and their uncommitted work) at housekeeping, so roll back no further than that.
-// BOSSMAN_TICKET_COPIES=worktree keeps the old kind for that rollback; =clone says it outright.
+// A copy is the ticket's own clone that borrows the shared repo's objects read-only (a .git
+// folder, BOS-323). A clone keeps its branches, config and hooks to itself, so one ticket can't
+// plant code the runner later runs for another, or delete another ticket's branch. Its branch is
+// fetched back into the shared repo (syncBranch), where merges, pushes and other tickets read it.
+// The older kind, a git worktree of the shared repo (a .git file), is gone (BOS-344): every runner
+// was checked to hold none before its code was removed. A folder whose .git is a file is refused
+// with a message naming it, never converted or deleted here. The short-lived checkouts of a
+// commit (a check job, the merge gate's check, the secrets scan before a push) are detached
+// clones too. An image older than BOS-323 deletes clones (and their uncommitted work) at
+// housekeeping, so never roll a runner back past it.
 //
-// Lessons from cline/kanban: creation is serialised per repo, an existing worktree is never
+// Lessons from cline/kanban: creation is serialised per repo, an existing copy is never
 // recreated because the base moved, uncommitted work survives clean-up as a patch, and only
 // the clone itself is provisioned, so ignored local files like .env never leak in.
 import { execFile, spawn } from "node:child_process";
@@ -39,22 +40,6 @@ import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
 
 const run = promisify(execFile);
 
-/**
- * The worktree admin folder a .git pointer names, but only if it sits directly in <repo>/worktrees
- * and its own gitdir file points back at <dir>/.git. A pointer the agent wrote at another ticket's
- * admin folder fails the second test (BOS-323, Jane's finding).
- */
-function ownAdminDir(repo: string, dir: string, pointer: string | undefined): string | null {
-  if (!pointer) return null;
-  const admin = path.resolve(dir, pointer);
-  if (path.dirname(admin) !== path.join(repo, "worktrees")) return null;
-  try {
-    const back = readFileSync(path.join(admin, "gitdir"), "utf8").trim();
-    return path.resolve(back) === path.join(path.resolve(dir), ".git") ? admin : null;
-  } catch {
-    return null;
-  }
-}
 const VERIFY_KILL_GRACE_MS = 2000;
 /** A review copy's install (BOS-693): seconds from a warm store; a cold one on a slow link can take a few minutes. */
 export const REVIEW_INSTALL_TIMEOUT_MS = 5 * 60_000;
@@ -179,31 +164,25 @@ async function fileDigest(file: string): Promise<{ bytes: number; sha256: string
   return { bytes, sha256: hash.digest("hex") };
 }
 
-/** A ticket's copy that is its own clone (a .git folder), not a worktree of the shared repo (a .git file). */
+/** A ticket's copy that is its own clone (a .git folder). */
 export const isClone = (dir: string) => statSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isDirectory() ?? false;
 
-/**
- * What a new copy is made as (BOS-343): clones by default. An image at or after BOS-323 keeps clones;
- * rolling back past it deletes them and their uncommitted work, so `BOSSMAN_TICKET_COPIES=worktree`
- * keeps the old kind only for that rollback (never to an older image); `=clone` says it outright.
- * Anything else, or unset, is a clone. The value is trimmed and lowercased so `Worktree` or a stray
- * space still rolls back as intended instead of silently giving clones.
- */
-export const copiesAreClones = (env: NodeJS.ProcessEnv = process.env) => env.BOSSMAN_TICKET_COPIES?.trim().toLowerCase() !== "worktree";
+/** An old-style copy: a git worktree of the shared repo, whose .git is a file (BOS-344: nothing here works on one any more). */
+const isOldStyleCopy = (dir: string) => lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isFile() ?? false;
+const oldStyleCopyMessage = (dir: string) =>
+  `${dir} is an old-style worktree copy, which this runner no longer works on (BOS-344). Its branch is safe in the shared repo; remove the folder and the ticket's next run makes a clone.`;
 
-/** The project a copy belongs to, if its link to the shared repo still holds: a worktree's admin folder, or a clone's borrowed objects. */
+/** The project a clone belongs to, if its link to the shared repo still holds: its borrowed objects. */
 function copyProject(dir: string): string | null {
-  const gitPath = path.join(dir, ".git");
-  const read = (f: string) => {
-    try {
-      return readFileSync(f, "utf8");
-    } catch {
-      return "";
-    }
-  };
-  const target = isClone(dir) ? read(path.join(gitPath, "objects", "info", "alternates")).split("\n")[0]?.trim() : (read(gitPath) || read(path.join(dir, ".git.bossman-converting"))).match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+  if (!isClone(dir)) return null;
+  let target: string | undefined;
+  try {
+    target = readFileSync(path.join(dir, ".git", "objects", "info", "alternates"), "utf8").split("\n")[0]?.trim();
+  } catch {
+    return null;
+  }
   if (!target || !existsSync(target)) return null;
-  return target.match(/repos\/([^/]+)\.git\/(?:worktrees\/|objects$)/)?.[1] ?? null;
+  return target.match(/repos\/([^/]+)\.git\/objects$/)?.[1] ?? null;
 }
 
 /** Bytes on disk under a path, without following symlinks. */
@@ -307,8 +286,7 @@ export function safeGitEnv(extra: Record<string, string> = {}): Record<string, s
 
 /**
  * The git author and committer for a name. An agent's session gets this in its environment (BOS-255):
- * the worktrees share the repo's own config, where an agent's `git config user.name` lands for every
- * later run, and environment variables beat any config file.
+ * environment variables beat any config file an agent's `git config user.name` could write to.
  */
 export function gitAuthorEnv(by?: string) {
   const name = by?.trim().slice(0, 200) || "Boss Man";
@@ -385,30 +363,24 @@ export class Workspaces {
    * The runner's own git (BOS-332: never discovered from a folder, always told where the repo is, and
    * the config it reads is kept to the allowlist first). Three kinds of call:
    * - `cwd` alone: a bare repo of ours (repos/<id>.git), named with GIT_DIR.
-   * - `cwd` + `repo`: inside one of repo's copies. A worktree (a .git file) gets its admin folder found
-   *   from the repo's side (wtEnv); a clone (a real .git folder) gets GIT_DIR and GIT_COMMON_DIR both set
-   *   to that folder, so a planted .git/commondir can't send git elsewhere, and its own config is checked.
+   * - `cwd` + `repo`: inside one of repo's copies, always a clone (a real .git folder): GIT_DIR and GIT_COMMON_DIR are
+   *   both set to that folder, so a planted .git/commondir can't send git elsewhere, and its own config is checked.
+   *   A folder whose .git is a file (an old worktree copy) or is missing is refused (BOS-344).
    * - neither: only `init`/`clone`, which make a repo; run from the repos folder, which is no repo at all.
    */
   private async git(args: string[], opts: { cwd?: string; env?: Record<string, string>; repo?: string; reads?: string[]; timeoutMs?: number } = {}) {
     const repo = opts.repo ?? opts.cwd;
     if (repo && !this.isRepoDir(repo)) throw new Error(`The runner's git only runs in one of its own repos, not ${repo} (BOS-332).`);
     let place: Record<string, string>;
-    let clone = false;
     if (opts.cwd && opts.repo) {
       const kind = lstatSync(path.join(opts.cwd, ".git"), { throwIfNoEntry: false });
-      clone = kind?.isDirectory() ?? false;
-      if (clone) {
-        const gitDir = path.join(path.resolve(opts.cwd), ".git");
-        // As in worktreeAdminFor: git 2.39's ref store reads a commondir file even with GIT_COMMON_DIR set,
-        // so one planted in a clone (which never has one) would move HEAD and the refs to the agent's repo. Refused, not removed.
-        if (lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) throw new Error(`${opts.cwd} isn't a clone the runner can confirm: its .git has a commondir that points elsewhere (BOS-332).`);
-        await this.configGuard.check(path.join(gitDir, "config"));
-        place = { GIT_DIR: gitDir, GIT_COMMON_DIR: gitDir, GIT_WORK_TREE: path.resolve(opts.cwd) };
-      } else {
-        await this.configGuard.check(path.join(opts.repo, "config"));
-        place = this.wtEnv(opts.repo, opts.cwd);
-      }
+      if (!kind?.isDirectory()) throw new Error(kind?.isFile() ? oldStyleCopyMessage(opts.cwd) : `${opts.cwd} has no .git folder, so it isn't a clone the runner can confirm (BOS-332).`);
+      const gitDir = path.join(path.resolve(opts.cwd), ".git");
+      // Git 2.39's ref store reads a commondir file even with GIT_COMMON_DIR set, so one planted in a clone (which never
+      // has one) would move HEAD and the refs to the agent's repo. Refused, not removed.
+      if (lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) throw new Error(`${opts.cwd} isn't a clone the runner can confirm: its .git has a commondir that points elsewhere (BOS-332).`);
+      await this.configGuard.check(path.join(gitDir, "config"));
+      place = { GIT_DIR: gitDir, GIT_COMMON_DIR: gitDir, GIT_WORK_TREE: path.resolve(opts.cwd) };
     } else if (opts.cwd) {
       await this.configGuard.check(path.join(opts.cwd, "config"));
       place = { GIT_DIR: opts.cwd };
@@ -428,8 +400,8 @@ export class Workspaces {
       }
       extra.GIT_CONFIG_COUNT = String(n);
     }
-    // A clone is always fenced. So is any ticket folder of a runner that makes clones, whatever its .git now is: an agent that swaps the clone's .git for a pointer at a git dir it controls would otherwise move the runner's git out of the fence.
-    if (this.fenceCloneGit && opts.cwd && opts.repo && (clone || this.newCopiesAreClones())) return this.fencedGit(args, opts.cwd, opts.repo, extra, opts.reads);
+    // A clone is always fenced (when the runner can fence): its config, hooks and attributes are the agent's to write.
+    if (this.fenceCloneGit && opts.cwd && opts.repo) return this.fencedGit(args, opts.cwd, opts.repo, extra, opts.reads);
     const env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, HTTPS_PROXY: this.baseEnv.HTTPS_PROXY, NO_PROXY: this.baseEnv.NO_PROXY, ...safeGitEnv(extra) };
     if (opts.timeoutMs !== undefined) {
       // Its own process group, so a timeout also ends git's transport helper (git-remote-https, ssh), not just git.
@@ -444,50 +416,6 @@ export class Workspaces {
 
   private reposRoot = () => path.join(this.root, "repos");
   private isRepoDir = (p: string) => path.dirname(path.resolve(p)) === path.resolve(this.reposRoot()) && p.endsWith(".git");
-
-  /**
-   * git inside one of a repo's worktrees (a ticket folder, a review copy, a merge-check folder), told
-   * exactly where everything is (BOS-332): GIT_DIR is the worktree's admin folder in our repo, found
-   * from the repo's side; GIT_COMMON_DIR is the repo; GIT_WORK_TREE the folder. So the folder's .git
-   * file and the admin folder's commondir, which an agent can rewrite to point at a repo it made
-   * (with any config it likes), are never read, and the config is always the checked one.
-   */
-  private wtEnv(repo: string, dir: string): Record<string, string> {
-    return { GIT_DIR: this.worktreeAdminFor(repo, dir), GIT_COMMON_DIR: repo, GIT_WORK_TREE: path.resolve(dir) };
-  }
-
-  /**
-   * The admin folder of the worktree at `dir`: the one folder under <repo>/worktrees whose gitdir file names
-   * <dir>/.git. Unlike fence.ts's worktreeAdmin, the folder's own .git file isn't trusted: the agent working
-   * there can rewrite it. The admin folder is the daemon's choice of path; an agent can only break its own
-   * link (its git and ours then stop working there, with this error), never point us at another repo.
-   */
-  private worktreeAdminFor(repo: string, dir: string): string {
-    const dotGit = path.join(path.resolve(dir), ".git");
-    const root = path.join(repo, "worktrees");
-    const names = existsSync(root) ? readdirSync(root) : [];
-    const found = names.filter((n) => {
-      const admin = path.join(root, n);
-      try {
-        return lstatSync(admin).isDirectory() && path.resolve(admin, readFileSync(path.join(admin, "gitdir"), "utf8").trim()) === dotGit;
-      } catch {
-        return false;
-      }
-    });
-    if (found.length !== 1) throw new Error(`${dir} isn't a worktree of ${repo} that the runner can confirm (BOS-332).`);
-    const admin = path.join(root, found[0]!);
-    // GIT_COMMON_DIR covers the config and objects, but git 2.39's ref store still reads the admin folder's
-    // commondir file, so a rewritten one would make refs (HEAD's branch) resolve in the agent's own repo.
-    // A plain file leading back to this repo, or the call is refused; it is never repaired (it could be a symlink).
-    let common: string | null = null;
-    try {
-      if (lstatSync(path.join(admin, "commondir")).isFile()) common = path.resolve(admin, readFileSync(path.join(admin, "commondir"), "utf8").trim());
-    } catch {
-      common = null;
-    }
-    if (common !== path.resolve(repo)) throw new Error(`${dir} isn't a worktree of ${repo} that the runner can confirm: its admin folder points elsewhere (BOS-332).`);
-    return admin;
-  }
 
   /** Where a repo's fetches and pushes go: the address the runner recorded, outside the repo, so no config can move it (BOS-332). */
   private urlFile = (repo: string) => repo.replace(/\.git$/, ".url");
@@ -573,7 +501,7 @@ export class Workspaces {
    * Git config for a session working in one of the project's copies (BOS-853), as GIT_CONFIG_* pairs: the upstream
    * address is read from the origin view instead, so `git fetch` needs no login, and a push to it goes nowhere. Only
    * the session's own git reads these, never the runner's, and the copy's and shared repo's config files are untouched,
-   * so this covers clones, worktrees, review copies and copies made before the change alike. Nothing when the
+   * so this covers ticket copies, review copies and copies made before the change alike. Nothing when the
    * project has no recorded address yet, or the address carries a credential (which must never reach a session).
    */
   copyGitConfig(projectId: string): Array<[string, string]> {
@@ -590,8 +518,8 @@ export class Workspaces {
 
   /**
    * At the start of a run in an existing copy (BOS-853): the shared repo is fetched from upstream (best effort: a
-   * failure is logged once and the copy keeps what it has), then a clone gets origin's branches and the tags from it.
-   * A worktree shares the shared repo's refs, so it is current already. The copy's own branch, HEAD, files and
+   * failure is logged once and the copy keeps what it has), then the clone gets origin's branches and the tags from it.
+   * The copy's own branch, HEAD, files and
    * shared/* refs are never touched. Callers hold the repo lock, so the upstream fetch is cut off at
    * runStartFetchTimeoutMs: a hung one would otherwise hold up every run start and merge in the project.
    */
@@ -603,7 +531,6 @@ export class Workspaces {
       // The view may not exist yet (a copy made before BOS-853): it's made from what the shared repo has.
       await this.writeOriginView(repo).catch(() => undefined);
     }
-    if (!isClone(dir)) return;
     const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", repo, "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], { cwd: dir, repo }).then(
       () => null,
       (err: unknown) => err,
@@ -709,9 +636,6 @@ export class Workspaces {
     return next as Promise<T>;
   }
 
-  /** What a new copy is made as (see the top of this file). */
-  private newCopiesAreClones = () => copiesAreClones(this.baseEnv);
-
   /**
    * An empty clone of the shared repo at tmp, with nothing checked out: it borrows the shared
    * repo's objects (no copy of history) and gets origin's branches and tags as they were last
@@ -753,50 +677,12 @@ export class Workspaces {
   }
 
   /**
-   * Turns a ticket's worktree into its own clone in place, keeping every file: committed,
-   * uncommitted, untracked and ignored (installed packages too). Only the .git file is swapped for
-   * a clone's .git folder and the index rebuilt from HEAD, so staged changes become unstaged. The
-   * old .git file is kept aside until the end; a conversion cut short is finished (or undone, if
-   * the new .git never arrived) next time. Callers hold the repo lock.
+   * A new copy for a ticket: a clone at commit, on branch (or detached). A half-made folder (no .git) in
+   * the way is cleared first (BOS-634).
    */
-  private async convertToClone(repo: string, dir: string) {
-    const gitPath = path.join(dir, ".git");
-    const aside = path.join(dir, ".git.bossman-converting");
-    if (existsSync(aside) && !existsSync(gitPath)) renameSync(aside, gitPath);
-    if (!isClone(dir)) {
-      const admin = readFileSync(gitPath, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
-      if (!ownAdminDir(repo, dir, admin)) throw new Error(`${dir} isn't a worktree of ${repo}.`);
-      const head = await this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
-      const branch = await this.git(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: dir, repo }).catch(() => null);
-      const tmp = this.buildDir(dir);
-      await this.initClone(repo, tmp);
-      await this.setHead(repo, tmp, head, branch);
-      // Locked, so a worktree prune can't drop its admin folder while the .git file is aside.
-      await this.gitCode(["worktree", "lock", "--reason", "turning into a clone (BOS-323)", dir], { cwd: repo });
-      renameSync(gitPath, aside);
-      renameSync(path.join(tmp, ".git"), gitPath);
-      rmSync(tmp, { recursive: true, force: true });
-    }
-    if (!existsSync(aside)) return;
-    await this.git(["reset", "--quiet"], { cwd: dir, repo });
-    const admin = readFileSync(aside, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
-    // The aside file is agent-writable: only an admin folder that points back at this very folder is ours to delete.
-    const own = ownAdminDir(repo, dir, admin);
-    if (own) rmSync(own, { recursive: true, force: true });
-    rmSync(aside);
-  }
-
-  /**
-   * A new copy for a ticket: a clone or a worktree, as configured. A half-made folder (no .git) in
-   * the way is cleared first (BOS-634), unless it holds a clone conversion cut short (its old .git
-   * set aside), which ensure finishes or undoes and nothing here may delete.
-   */
-  private async addCopy(repo: string, dir: string, commit: string, branch: string | null, newBranch = false) {
-    if (existsSync(dir) && !existsSync(path.join(dir, ".git")) && !existsSync(path.join(dir, ".git.bossman-converting"))) rmSync(dir, { recursive: true, force: true });
-    if (this.newCopiesAreClones()) return this.makeClone(repo, dir, commit, branch);
-    if (!branch) return void (await this.git(["worktree", "add", "--quiet", "--detach", dir, commit], { cwd: repo }));
-    if (!newBranch) return this.addBranchWorktree(repo, dir, branch);
-    await this.git(["worktree", "add", "--quiet", "-b", branch, dir, commit], { cwd: repo });
+  private async addCopy(repo: string, dir: string, commit: string, branch: string | null) {
+    if (existsSync(dir) && !existsSync(path.join(dir, ".git"))) rmSync(dir, { recursive: true, force: true });
+    return this.makeClone(repo, dir, commit, branch);
   }
 
   /**
@@ -830,32 +716,6 @@ export class Workspaces {
   /** In a clone, the review snapshot's ref, so it can be fetched into the shared repo. */
   private reviewRef = (ticketId: string) => `refs/bossman/review-copy/${ticketId}`;
 
-  /**
-   * Check out an existing ticket branch into the ticket's own folder as a worktree, recovering by
-   * itself from the branch still being checked out in some other worktree of ours (BOS-634: an
-   * agent switched branches inside another ticket's folder). The other worktree is moved to a
-   * detached HEAD at the same commit: its files and uncommitted changes stay, only the branch is
-   * released. A worktree outside our workspace root is never touched; that case fails with a clear
-   * message. addCopy has already cleared a half-made folder in the way.
-   */
-  private async addBranchWorktree(repo: string, dir: string, branch: string): Promise<void> {
-    await this.git(["worktree", "prune"], { cwd: repo });
-    const listing = await this.git(["worktree", "list", "--porcelain"], { cwd: repo });
-    const mine = path.resolve(dir);
-    const tickets = path.resolve(this.root, "tickets") + path.sep;
-    let current = "";
-    for (const line of listing.split("\n")) {
-      if (line.startsWith("worktree ")) current = line.slice("worktree ".length);
-      else if (line === `branch refs/heads/${branch}` && path.resolve(current) !== mine) {
-        if (!path.resolve(current).startsWith(tickets)) {
-          throw new Error(`Branch ${branch} is checked out in ${current}, outside this runner's workspaces; release it there first.`);
-        }
-        await this.git(["switch", "--detach", "--quiet"], { cwd: current, repo });
-      }
-    }
-    await this.git(["worktree", "add", "--quiet", dir, branch], { cwd: repo });
-  }
-
   /** The ticket's copy, created on first use and reused (never recreated) after that. */
   async ensure(spec: WorkspaceSpec, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceInfo> {
     const auth = gitAuthEnv(secrets);
@@ -867,20 +727,15 @@ export class Workspaces {
 
       await this.cloneIfMissing(spec, auth);
 
-      // A conversion cut short leaves the old .git aside; it's finished or undone below.
-      if (existsSync(path.join(dir, ".git")) || existsSync(path.join(dir, ".git.bossman-converting"))) {
-        if (!this.newCopiesAreClones() && !existsSync(path.join(dir, ".git"))) {
-          renameSync(path.join(dir, ".git.bossman-converting"), path.join(dir, ".git"));
-          await this.gitCode(["worktree", "unlock", dir], { cwd: repo });
-        }
-        if (this.newCopiesAreClones() || isClone(dir)) await this.convertToClone(repo, dir);
+      if (existsSync(path.join(dir, ".git"))) {
+        // An old-style worktree copy is refused with its reason (BOS-344), not turned into a clone or reused.
+        if (isOldStyleCopy(dir)) throw new Error(oldStyleCopyMessage(dir));
         await this.refreshCopy(spec.projectId, repo, dir, auth);
         const baseCommit = await this.git(["config", "--get", baseKey], { cwd: repo }).catch(() => "");
         return { path: dir, branch, baseCommit, created: false, restoredPatch: false };
       }
 
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
-      await this.git(["worktree", "prune"], { cwd: repo });
       // Branch reflogs are how the real start point of a branch moved onto another ticket's work is found later (BOS-687).
       await this.git(["config", "core.logAllRefUpdates", "true"], { cwd: repo });
       const branchExists = await this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: repo }).then(
@@ -894,9 +749,9 @@ export class Workspaces {
         await this.addCopy(repo, dir, await this.git(["rev-parse", `refs/heads/${branch}`], { cwd: repo }), branch);
       } else {
         baseCommit = await this.git(["rev-parse", "--verify", `${spec.baseRef.match(/^[0-9a-f]{7,40}$/) ? spec.baseRef : `refs/remotes/origin/${spec.baseRef}`}^{commit}`], { cwd: repo });
-        // The shared repo has the branch from the start, whichever kind of copy works on it.
-        if (this.newCopiesAreClones()) await this.git(["update-ref", `refs/heads/${branch}`, baseCommit], { cwd: repo });
-        await this.addCopy(repo, dir, baseCommit, branch, true);
+        // The shared repo has the branch from the start.
+        await this.git(["update-ref", `refs/heads/${branch}`, baseCommit], { cwd: repo });
+        await this.addCopy(repo, dir, baseCommit, branch);
         await this.git(["config", baseKey, baseCommit], { cwd: repo });
       }
 
@@ -912,7 +767,7 @@ export class Workspaces {
   }
 
   /**
-   * A ticket's worktree for its check or diff. One released or cleaned up since (the branch is
+   * A ticket's copy for its check or diff. One released or cleaned up since (the branch is
    * kept) is put back from the branch, with any work saved at release; with no branch either,
    * there is nothing to check.
    */
@@ -925,7 +780,6 @@ export class Workspaces {
       const branch = branchFor(spec.ticketId);
       const has = existsSync(repo) && (await this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: repo }).then(() => true, () => false));
       if (!has) throw new Error("That ticket has no workspace or branch on this runner.");
-      await this.git(["worktree", "prune"], { cwd: repo });
       await this.addCopy(repo, dir, await this.git(["rev-parse", `refs/heads/${branch}`], { cwd: repo }), branch);
       const patch = this.patchFile(spec.ticketId);
       if (existsSync(patch)) {
@@ -963,8 +817,8 @@ export class Workspaces {
   }
 
   /**
-   * A reviewer's own copy of a ticket's latest work: the developer's worktree as it is now,
-   * uncommitted and untracked files included, or the ticket's branch when the worktree isn't
+   * A reviewer's own copy of a ticket's latest work: the developer's copy as it is now,
+   * uncommitted and untracked files included, or the ticket's branch when the copy isn't
    * here. Detached and in its own folder, so whatever the reviewer does there never reaches the
    * ticket. Each review run resets it to the latest work; ignored files (installed packages) stay.
    */
@@ -978,11 +832,9 @@ export class Workspaces {
       let commit: string;
       if (existsSync(path.join(dev, ".git"))) {
         commit = await this.snapshot(repo, dev);
-        // A clone's snapshot is only in its own objects: the shared repo, which the review copy reads, needs it too.
-        if (isClone(dev)) {
-          await this.git(["update-ref", this.reviewRef(spec.ticketId), commit], { cwd: dev, repo });
-          await this.syncBranch(repo, dev, spec.ticketId);
-        }
+        // The snapshot is only in the clone's own objects: the shared repo, which the review copy reads, needs it too.
+        await this.git(["update-ref", this.reviewRef(spec.ticketId), commit], { cwd: dev, repo });
+        await this.syncBranch(repo, dev, spec.ticketId);
       } else {
         await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
         const branch = branchFor(spec.ticketId);
@@ -992,19 +844,13 @@ export class Workspaces {
           }),
         );
       }
-      // BOS-1476: a review copy made as a worktree (an older runner, or BOSSMAN_TICKET_COPIES=worktree once) keeps its git admin
-      // folder inside the read-only shared repo, so the fenced checkout can't create index.lock there ("Permission denied", exit
-      // 128). A review copy is disposable: replace it with a clone, which the fence can write. Installed packages are reinstalled.
-      if (this.fenceCloneGit && this.newCopiesAreClones() && lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isFile()) {
-        await this.git(["worktree", "remove", "--force", dir], { cwd: repo }).catch(() => undefined);
-        rmSync(dir, { recursive: true, force: true });
-        await this.git(["worktree", "prune"], { cwd: repo });
-      }
+      // BOS-1476, BOS-344: an old-style review copy (a worktree, .git a file) is replaced by a clone. A review copy is
+      // disposable (installed packages are reinstalled), and nothing here works on a worktree any more.
+      if (isOldStyleCopy(dir)) rmSync(dir, { recursive: true, force: true });
       if (existsSync(path.join(dir, ".git"))) {
         await this.gitWaitingForLocks(["checkout", "--quiet", "--force", "--detach", commit], dir, repo);
         await this.gitWaitingForLocks(["clean", "-fdq"], dir, repo);
       } else {
-        await this.git(["worktree", "prune"], { cwd: repo });
         mkdirSync(path.dirname(dir), { recursive: true });
         await this.addCopy(repo, dir, commit, null);
       }
@@ -1182,7 +1028,7 @@ export class Workspaces {
   }
 
   /**
-   * Frees the worktree. Uncommitted work, tracked or not, is saved as a patch first and put
+   * Frees the ticket's copy. Uncommitted work, tracked or not, is saved as a patch first and put
    * back the next time the ticket's workspace is made. The branch and its commits stay.
    */
   async release(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<{ savedPatch: boolean }> {
@@ -1200,35 +1046,19 @@ export class Workspaces {
   /** Releases that failed and haven't worked since (BOS-3062). */
   private readonly releaseFailures = new Map<string, string>();
 
-  /**
-   * Removes a worktree-style copy: git first, with the lock a cut-short conversion or an old image leaves on it
-   * overridden (`-f -f`; a single --force refuses a locked worktree, which kept 100+ finished copies for good, BOS-3062).
-   * If git still refuses, only an admin folder that points back at this very folder is removed with it.
-   */
-  private async removeWorktreeCopy(repo: string, dir: string) {
-    try {
-      await this.git(["worktree", "remove", "--force", "--force", dir], { cwd: repo });
-    } catch (err) {
-      const admin = ownAdminDir(repo, dir, readFileSync(path.join(dir, ".git"), "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim());
-      if (!admin) throw err;
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(admin, { recursive: true, force: true });
-    }
-  }
-
   private async releaseCopy(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<{ savedPatch: boolean }> {
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       const dir = this.ticketDir(spec.ticketId);
       // The reviewer's copy goes with the ticket; nothing in it is kept.
       const review = this.reviewDir(spec.ticketId);
-      if (isClone(review)) rmSync(review, { recursive: true, force: true });
-      else if (existsSync(path.join(review, ".git"))) await this.removeWorktreeCopy(repo, review);
+      if (existsSync(path.join(review, ".git"))) rmSync(review, { recursive: true, force: true });
       await this.gitCode(["update-ref", "-d", this.reviewRef(spec.ticketId)], { cwd: repo });
       if (!existsSync(path.join(dir, ".git"))) return { savedPatch: false };
-      const clone = isClone(dir);
+      // An old-style copy is refused and reported (the next disk report names it), never deleted here (BOS-344).
+      if (isOldStyleCopy(dir)) throw new Error(oldStyleCopyMessage(dir));
       // The branch is all that's kept of a clone, so it must reach the shared repo before the clone goes.
-      if (clone) await this.syncBranch(repo, dir, spec.ticketId);
+      await this.syncBranch(repo, dir, spec.ticketId);
       await this.git(["add", "-A"], { cwd: dir, repo });
       const diff = await this.git(["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"], { cwd: dir, repo });
       let savedPatch = false;
@@ -1237,10 +1067,8 @@ export class Workspaces {
         writeFileSync(this.patchFile(spec.ticketId), `${diff}\n`);
         savedPatch = true;
       }
-      if (clone) rmSync(dir, { recursive: true, force: true });
-      else await this.removeWorktreeCopy(repo, dir);
-      await this.git(["worktree", "prune"], { cwd: repo });
-      // The ticket is done with its worktree: its kept scratch goes with it (BOS-592), like the worktree's own files.
+      rmSync(dir, { recursive: true, force: true });
+      // The ticket is done with its copy: its kept scratch goes with it (BOS-592), like the copy's own files.
       // The server confirms that by itself (a ticket done, or a week past), so a stray release can't remove it first.
       const scratch = this.scratchDir(spec.ticketId);
       const age = Date.now() - (statSync(scratch, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
@@ -1603,7 +1431,7 @@ export class Workspaces {
   }
 
   /**
-   * Runs a server-queued check job (DR-003, BOS-316): a detached worktree of exactly this commit, a process group the runner
+   * Runs a server-queued check job (DR-003, BOS-316): a detached clone of exactly this commit, a process group the runner
    * owns, no lock files (the server holds the slots). Nothing here depends on an agent session. `cancel` is for the server only.
    */
   async runCommitCheck(
@@ -1620,13 +1448,13 @@ export class Workspaces {
     try {
       rmSync(dir, { recursive: true, force: true });
       await this.withRepoLock(spec.projectId, async () => {
-        await this.git(["worktree", "prune"], { cwd: repo });
         mkdirSync(path.dirname(dir), { recursive: true });
         // BOS-1544: git's own "invalid reference" reads like a bad commit id; this says where it's missing and why.
         if ((await this.gitCode(["cat-file", "-e", `${spec.commit}^{commit}`], { cwd: repo })).code !== 0) {
           throw new Error(`commit ${spec.commit.slice(0, 12)} isn't in this runner's shared repo, so there is nothing to check out. The code isn't at fault: the ticket's copy wasn't synced there (the runner's log says why: "Couldn't bring ticket ... over"), or on a check worker the bundle didn't carry it.`);
         }
-        await this.git(["worktree", "add", "--quiet", "--detach", dir, spec.commit], { cwd: repo });
+        // A detached clone of exactly this commit (BOS-344), borrowing the shared repo's objects: the job writes only its own .git.
+        await this.makeClone(repo, dir, spec.commit, null);
       });
       try {
         // BOS-1435: the machine's per-check caps (BOSSMAN_CHECK_THREADS / _MEMORY_MB), already bounded by checkLimitsEnv. The
@@ -1635,11 +1463,7 @@ export class Workspaces {
         Object.assign(fence.env, hooks.limitsEnv ?? {});
         return await this.runCheck(dir, command, timeoutMs, VERIFY_QUEUE_MAX_MS, { onOutput: hooks.onOutput, onStart: hooks.onStart, fence }, null, { projectId: spec.projectId, list: hooks.scanList });
       } finally {
-        await this.withRepoLock(spec.projectId, async () => {
-          await this.git(["worktree", "remove", "--force", dir], { cwd: repo }).catch(() => undefined);
-          rmSync(dir, { recursive: true, force: true });
-          await this.git(["worktree", "prune"], { cwd: repo }).catch(() => undefined);
-        });
+        rmSync(dir, { recursive: true, force: true });
       }
     } finally {
       // The job's HOME/TMPDIR (whatever the tests left in it, and per-HOME caches) goes with the job.
@@ -1809,8 +1633,8 @@ export class Workspaces {
 
   /**
    * The environment, and fence where the runner can fence, for one job, like an agent session's: the job's folder, its own home
-   * and temp folder, the pnpm store, and the shared repo with only objects/refs/logs writable. The runner's token, data folder and
-   * other tickets' worktrees are outside the fence. On a runner that can't fence, the job still gets its own HOME/TMPDIR and the
+   * and temp folder, the pnpm store, and the shared repo, read-only. The runner's token, data folder and
+   * other tickets' copies are outside the fence. On a runner that can't fence, the job still gets its own HOME/TMPDIR and the
    * pnpm store on the workspaces volume (BOS-655), so its install doesn't fill the root disk under the runner's HOME; only the
    * file fence is missing (the same fallback sessions have).
    */
@@ -1867,7 +1691,7 @@ export class Workspaces {
       readWrite.push(grant.readWrite);
       readOnly.push(grant.readOnly);
     }
-    const rules = fenceProfile({ cwd: dir, home, tmp, repo: repoGrant(repo, dir), readOnly, readWrite });
+    const rules = fenceProfile({ cwd: dir, home, tmp, repo: repoGrant(repo), readOnly, readWrite });
     return { env, wrap: (bin, args) => fencedCommand(rules, bin, args) };
   }
 
@@ -2020,7 +1844,7 @@ export class Workspaces {
    * The merge check inside the fence (BOS-323), with what an agent's session gets for the same copy:
    * read-write on the ticket's copy, a fresh home and temp folder for this check, the pnpm
    * store and check-all's queue; read-only on the system, the runner's install, the global npm tools,
-   * the browsers, check-all's results and the shared repo (for a worktree, what a commit writes too).
+   * the browsers, check-all's results and the shared repo (the copy is a clone, so a commit writes only its own .git).
    * Nothing of the daemon's: not its HOME, its token or other tickets' copies.
    */
   private fenceCheck(projectId: string, dir: string, env: NodeJS.ProcessEnv, launch: { bin: string; args: string[] }) {
@@ -2049,9 +1873,9 @@ export class Workspaces {
       readWrite.push(grant.readWrite);
       readOnly.push(grant.readOnly);
     }
-    // A worktree's shared repo has a read-only root, where auto-gc would write.
+    // The check's copy is thrown away at the end: auto-gc there is wasted work.
     addGitConfig(out, "gc.auto", "0");
-    const rules = fenceProfile({ cwd: dir, home: checkHome, tmp, repo: repoGrant(this.repoDir(projectId), dir), readOnly, readWrite });
+    const rules = fenceProfile({ cwd: dir, home: checkHome, tmp, repo: repoGrant(this.repoDir(projectId)), readOnly, readWrite });
     return { env: out, launch: fencedCommand(rules, launch.bin, launch.args), tmp };
   }
 
@@ -2240,13 +2064,11 @@ export class Workspaces {
       // (BOS-979, the runner's own installed copy) must pass on exactly this commit first. A runner without it skips the scan.
       const scanDir = path.join(this.scratch("ci-scan"), "tree");
       try {
-        await this.git(["worktree", "add", "--quiet", "--detach", scanDir, commit], { cwd: repo });
+        await this.makeClone(repo, scanDir, commit, null);
         const blocked = await this.scanBeforeCheck(scanDir, spec.projectId, scanList);
         if (blocked) throw new Error(`Not pushed to GitHub: the secrets scan found something in the branch.\n${blocked.slice(0, 800)}`);
       } finally {
-        await this.git(["worktree", "remove", "--force", scanDir], { cwd: repo }).catch(() => undefined);
         rmSync(path.dirname(scanDir), { recursive: true, force: true });
-        await this.git(["worktree", "prune"], { cwd: repo }).catch(() => undefined);
       }
       const r = await this.gitCode(["push", "--quiet", "--force", url, `${commit}:refs/heads/${branch}`], { cwd: repo, env: auth });
       if (r.code !== 0) throw new Error(`Couldn't push the merge commit to ${branch} for the git host's CI: ${r.stderr.slice(0, 500)}`);
@@ -2279,7 +2101,7 @@ export class Workspaces {
   /**
    * Merges like merge(), but checks the merge commit itself before pushing it (BOS-313, F6).
    * Two branches that each pass alone can break the target together, so the check runs on a
-   * temporary detached worktree of the commit that will be pushed, and exactly that commit is
+   * temporary detached clone of the commit that will be pushed, and exactly that commit is
    * pushed. The repo lock is held only to build and to push, not during the check. If the target
    * moved meanwhile, the merge is built again: an unchanged merged tree keeps the earlier check,
    * a changed one is checked again (three checks at most, then main_moved so the caller retries).
@@ -2321,9 +2143,8 @@ export class Workspaces {
         const commit = await this.git(["commit-tree", tried.tree, "-p", tried.targetSha, "-p", tried.branchSha, "-m", message], { cwd: repo, env: this.authorEnv() });
         if (!checked || tried.tree !== checked.tree) {
           dir = path.join(base, `${round}-${Date.now().toString(36)}`);
-          await this.git(["worktree", "prune"], { cwd: repo });
           mkdirSync(base, { recursive: true });
-          await this.git(["worktree", "add", "--quiet", "--detach", dir, commit], { cwd: repo });
+          await this.makeClone(repo, dir, commit, null);
           return { status: "check", commit, tree: tried.tree, targetSha: tried.targetSha, branchSha: tried.branchSha };
         }
         // Same parents as the checked commit: push that very commit. Otherwise the same tree on new parents;
@@ -2340,7 +2161,7 @@ export class Workspaces {
       if (built.status !== "check") return built;
       if (!built.commit) continue;
       if (checks >= 3) {
-        await this.dropMergeCheck(spec.projectId, dir, base);
+        this.dropMergeCheck(dir, base);
         return { status: "main_moved" };
       }
       checks++;
@@ -2351,7 +2172,7 @@ export class Workspaces {
           if (!result.ok) return { status: "check_failed", command, result };
         }
       } finally {
-        await this.dropMergeCheck(spec.projectId, dir, base);
+        this.dropMergeCheck(dir, base);
       }
       checked = { commit: built.commit, tree: built.tree, targetSha: built.targetSha, branchSha: built.branchSha };
     }
@@ -2359,14 +2180,9 @@ export class Workspaces {
     return { status: "main_moved" };
   }
 
-  private async dropMergeCheck(projectId: string, dir: string, base: string) {
-    const repo = this.repoDir(projectId);
-    await this.withRepoLock(projectId, async () => {
-      await this.git(["worktree", "remove", "--force", dir], { cwd: repo }).catch(() => undefined);
-      rmSync(dir, { recursive: true, force: true });
-      try { rmdirSync(base); } catch { /* not empty or already gone */ }
-      await this.git(["worktree", "prune"], { cwd: repo }).catch(() => undefined);
-    });
+  private dropMergeCheck(dir: string, base: string) {
+    rmSync(dir, { recursive: true, force: true });
+    try { rmdirSync(base); } catch { /* not empty or already gone */ }
   }
 
   /**
@@ -2838,11 +2654,11 @@ export class Workspaces {
   }
 
   /**
-   * Clean-up and disk accounting (R54), run at start-up and hourly. Each repo's worktree
-   * list is pruned of entries whose folder has gone, ticket folders no longer linked to a
-   * shared repo are removed (only once they're 10 minutes old, so a copy being created isn't
-   * caught), and stray temp files go. Linked copies are left alone: the server decides which
-   * tickets are finished and releases those, keeping their branches.
+   * Clean-up and disk accounting (R54), run at start-up and hourly. Ticket folders no longer
+   * linked to a shared repo are removed (only once they're 10 minutes old, so a copy being
+   * created isn't caught), and stray temp files go. Linked copies are left alone: the server
+   * decides which tickets are finished and releases those, keeping their branches. An old-style
+   * worktree copy (its .git a file, BOS-344) is left alone too, with a warning: it is never deleted here.
    */
   async housekeeping(now = Date.now()): Promise<DiskReport> {
     const removed: string[] = [];
@@ -2850,16 +2666,13 @@ export class Workspaces {
     const ticketsDir = path.join(this.root, "tickets");
     const list = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
 
-    for (const name of list(reposDir).filter((n) => n.endsWith(".git"))) {
-      const projectId = name.slice(0, -4);
-      await this.withRepoLock(projectId, () => this.git(["worktree", "prune"], { cwd: this.repoDir(projectId) })).catch(() => undefined);
-    }
-
-    const worktreeCopies = await this.convertLeftoverWorktrees(now);
-
     const tickets: DiskReport["tickets"] = [];
     for (const ticketId of list(ticketsDir)) {
       const dir = path.join(ticketsDir, ticketId);
+      if (isOldStyleCopy(dir)) {
+        console.warn(`[runner] ${oldStyleCopyMessage(dir)}`);
+        continue;
+      }
       const projectId = copyProject(dir);
       if (!projectId) {
         const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
@@ -2905,7 +2718,8 @@ export class Workspaces {
     // start after this point are in activeJobs before they create anything, so the sweep never takes their folders.
     for (const sub of ["check-jobs", "check-jobs-home"]) {
       for (const jobId of list(path.join(this.root, sub))) {
-        if (this.activeJobs.has(jobId)) continue;
+        // A job's clone is built beside its folder as .<jobId>.new (makeClone): spared while its job is running.
+        if (this.activeJobs.has(jobId.replace(/^\.(.+)\.new$/, "$1"))) continue;
         rmSync(path.join(this.root, sub, jobId), { recursive: true, force: true });
         removed.push(`${sub}/${jobId}`);
       }
@@ -2917,11 +2731,6 @@ export class Workspaces {
       rmSync(path.join(this.root, "jt", name), { recursive: true, force: true });
       removed.push(`jt/${name}`);
     }
-    // Their worktree entries in the repos are stale now.
-    for (const name of list(reposDir).filter((n) => n.endsWith(".git"))) {
-      await this.withRepoLock(name.slice(0, -4), () => this.git(["worktree", "prune"], { cwd: this.repoDir(name.slice(0, -4)) })).catch(() => undefined);
-    }
-
     const tmp = path.join(this.root, "tmp");
     for (const f of list(tmp)) {
       const p = path.join(tmp, f);
@@ -2933,43 +2742,7 @@ export class Workspaces {
     const scratchBytes = scratch.reduce((a, s) => a + s.bytes, 0);
     const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes;
     const releaseFailures = [...this.releaseFailures].map(([ticketId, reason]) => ({ ticketId, reason }));
-    return { usedBytes, tickets, repos, scratch, worktreeCopies, releaseFailures, removed };
-  }
-
-  /**
-   * Turns every ticket copy and review copy whose .git is still a file (the old worktree style) into a clone in place
-   * (BOS-323), so the release a finished ticket gets works on it like on any clone and an open ticket's copy no longer
-   * waits for its next run to convert. A copy used in the last hour is left for a later pass (an agent may be working
-   * in it). One that can't be converted is named with its reason and left as it is: nothing here deletes.
-   */
-  private async convertLeftoverWorktrees(now: number): Promise<NonNullable<DiskReport["worktreeCopies"]>> {
-    const converted: string[] = [];
-    const stuck: NonNullable<DiskReport["worktreeCopies"]>["stuck"] = [];
-    const recent = (p: string) => now - (statSync(p, { throwIfNoEntry: false })?.mtimeMs ?? 0) < 3_600_000;
-    for (const [kind, parent] of [["ticket", path.join(this.root, "tickets")], ["review", path.join(this.root, "reviews")]] as const) {
-      for (const ticketId of existsSync(parent) ? readdirSync(parent) : []) {
-        const dir = path.join(parent, ticketId);
-        const gitFile = lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false });
-        if (!gitFile?.isFile()) continue;
-        const projectId = copyProject(dir);
-        if (!projectId) continue; // git no longer knows it: the clean-up below deals with it
-        if (recent(dir) || recent(path.join(dir, ".git"))) continue;
-        const repo = this.repoDir(projectId);
-        try {
-          await this.withRepoLock(projectId, async () => {
-            // A locked entry (left by a cut-short conversion) would only get in the way of the later prune and release.
-            await this.gitCode(["worktree", "unlock", dir], { cwd: repo });
-            await this.convertToClone(repo, dir);
-          });
-          converted.push(ticketId);
-        } catch (err) {
-          const reason = String((err as Error)?.message ?? err).slice(0, 300);
-          stuck.push({ ticketId, kind, reason });
-          console.warn(`[runner] Couldn't turn the ${kind} copy of ticket ${ticketId} into a clone: ${reason}`);
-        }
-      }
-    }
-    return { converted, stuck };
+    return { usedBytes, tickets, repos, scratch, releaseFailures, removed };
   }
 
   /**

@@ -72,7 +72,7 @@ export type SessionManagerOptions = {
   adapterBins?: Partial<Record<string, string>>;
   /** Where active runs are recorded, so a restart can report them as interrupted (R42). */
   stateFile?: string;
-  /** Git worktrees per ticket (R38). Without it, runs use the cwd they're given. */
+  /** Git copies per ticket (R38). Without it, runs use the cwd they're given. */
   workspaces?: Workspaces;
   /** BOS-1436: streams a check job's bundle to the server (PUT /api/check-bundles/<jobId>, runner token). */
   uploadCheckBundle?: (jobId: string, file: string, meta: { bytes: number; sha256: string }) => Promise<void>;
@@ -297,8 +297,8 @@ export const BASE_ENV_KEYS = ["PATH", "HOME", "LANG", "TZ", "HTTPS_PROXY", "HTTP
 
 /**
  * Claude Code keeps a project's auto-memory under its config folder, keyed by the git repo's
- * root. A worktree's root is the shared repo, so a project's tickets share one memory; a
- * ticket's own clone (BOS-323) is its own root, so its memory folder is linked to the shared one.
+ * root. A ticket's own clone (BOS-323) is its own root, so a project's tickets would each have one;
+ * each clone's memory folder is linked to the project's shared one.
  * A real folder already there is left alone.
  */
 export function linkSharedMemory(configDir: string, cwd: string, bare: string) {
@@ -935,8 +935,8 @@ export class SessionManager {
     // scripts/vitest-guard.mjs refuse a hand-run full check or whole-suite run when they see it. CLAUDECODE only
     // covers Claude Code. Set last so a granted secret can't override it.
     env.BOSSMAN_AGENT_SESSION = "1";
-    // Commits say who made them (BOS-255). The worktrees share the repo's config, where a user.name an earlier
-    // run set would otherwise be used; env beats config. Set last so a secret can't override it.
+    // Commits say who made them (BOS-255). A user.name an earlier run set in the copy's config would otherwise
+    // be used; env beats config. Set last so a secret can't override it.
     if (cmd.agentName) Object.assign(env, gitAuthorEnv(cmd.agentName));
     if (cmd.workspace && typeof this.opts.workspaces?.scratchDir === "function") {
       const dir = this.opts.workspaces.scratchDir(cmd.workspace.ticketId);
@@ -1003,14 +1003,14 @@ export class SessionManager {
     }
     let repo: ReturnType<typeof repoGrant> | undefined;
     if (cmd.workspace && this.opts.workspaces) {
-      repo = repoGrant(this.opts.workspaces.repoDir(cmd.workspace.projectId), cmd.cwd);
+      repo = repoGrant(this.opts.workspaces.repoDir(cmd.workspace.projectId));
       // Claude Code keeps a project's auto-memory under its config folder, keyed by the git root: the
-      // shared repo for a worktree, the clone itself for a clone. Agents share the project's, so the
+      // ticket's clone itself. Agents share the project's, so the
       // agent's own folder links that key to the shared one, granted alone.
       const shared = base.CLAUDE_CONFIG_DIR;
       if (shared && cmd.agentKind === "claude") {
         const memory = path.join(shared, "projects", claudeProjectSlug(repo.bare), "memory");
-        const link = path.join(dirs.CLAUDE_CONFIG_DIR, "projects", claudeProjectSlug(repo.clone ? cmd.cwd : repo.bare), "memory");
+        const link = path.join(dirs.CLAUDE_CONFIG_DIR, "projects", claudeProjectSlug(cmd.cwd), "memory");
         mkdirSync(memory, { recursive: true });
         // The agent owns its folder and could swap a parent for a link elsewhere, so the runner
         // makes folders and its link only through real folders. The grant is the shared folder either way.

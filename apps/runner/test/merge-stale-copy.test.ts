@@ -1,7 +1,9 @@
 // BOS-1231: a ticket's copy that fell behind its own branch. On 11 Nov Basil (BOS-1128) and Rosalie (BOS-1130) checked
 // their ticket's branch out in another ticket's folder, fast-forwarded it to main and committed there. Their own folders
 // still pointed at the branch but kept the old base's files, so `git status` there listed main's newer files (and their
-// own test file as deleted), and the merge told them to commit all of it. Real git, a bare origin, worktree copies.
+// own test file as deleted), and the merge told them to commit all of it. Real git, a bare origin, clone copies: a clone
+// can't check out another ticket's branch (BOS-344 removed the worktrees that could), so the same shape, a copy whose
+// branch moved ahead while its index and files stayed put, is made here by moving the branch with plumbing.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,11 +24,11 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
-const ids = { project: "11111111-1111-4111-8111-111111111111", mine: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", other: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
+const ids = { project: "11111111-1111-4111-8111-111111111111", mine: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
 
 /**
- * Today's shape: ticket "mine" and another ticket each have a copy; main then moves; the agent, in the other ticket's
- * folder, checks out mine's branch, merges main and commits its test there, then goes back to the other branch.
+ * The shape: ticket "mine" has a copy; main then moves; mine's branch is moved to main's tip plus a test commit while
+ * its folder keeps the old base's files and index (what committing from another ticket's folder did, BOS-1128).
  */
 async function staleCopy() {
   const bare = tmp("bm-origin-");
@@ -39,11 +41,9 @@ async function staleCopy() {
   git(seed, "commit", "-qm", "init");
   git(seed, "push", "-q", "origin", "HEAD:main");
 
-  // Pinned to worktrees: the bug is two folders sharing one repo (a clone cannot check out another ticket's branch).
-  const ws = new Workspaces(tmp("bm-ws-root-"), { ...process.env, BOSSMAN_TICKET_COPIES: "worktree" });
+  const ws = new Workspaces(tmp("bm-ws-root-"));
   const spec = { projectId: ids.project, ticketId: ids.mine, repoUrl: bare, baseRef: "main" };
   const mine = await ws.ensure(spec);
-  const other = await ws.ensure({ ...spec, ticketId: ids.other });
 
   // Other tickets merge into main: a changed file and a new one.
   writeFileSync(path.join(seed, "launcher.ts"), "launcher v2\n");
@@ -51,15 +51,16 @@ async function staleCopy() {
   git(seed, "add", ".");
   git(seed, "commit", "-qm", "other tickets' work");
   git(seed, "push", "-q", "origin", "HEAD:main");
-  await ws.ensure({ ...spec, ticketId: ids.other }); // run start: the shared repo fetches main
+  await ws.ensure(spec); // run start: the shared repo fetches main, and the copy gets origin/main
 
-  // The agent works on mine's branch from the other ticket's folder (BOS-1120: a run that started in the wrong place).
-  git(other.path, "checkout", "-q", "--ignore-other-worktrees", `bossman/${ids.mine}`);
-  git(other.path, "merge", "-q", "--ff-only", "origin/main");
-  writeFileSync(path.join(other.path, "plan.test.ts"), "test\n");
-  git(other.path, "add", "plan.test.ts");
-  git(other.path, "commit", "-qm", "Tests (BOS-1128)");
-  git(other.path, "checkout", "-q", `bossman/${ids.other}`);
+  // Mine's branch moves to main's tip plus a test commit, built in a scratch index so the folder's index and files stay.
+  const scratch = tmp("bm-index-");
+  const withIndex = (...args: string[]) => execFileSync("git", args, { cwd: mine.path, encoding: "utf8", env: { ...ENV, GIT_INDEX_FILE: path.join(scratch, "index") } }).trim();
+  writeFileSync(path.join(scratch, "plan.test.ts"), "test\n");
+  withIndex("read-tree", "origin/main");
+  withIndex("update-index", "--add", "--cacheinfo", `100644,${git(mine.path, "hash-object", "-w", path.join(scratch, "plan.test.ts"))},plan.test.ts`);
+  const commit = git(mine.path, "commit-tree", withIndex("write-tree"), "-p", "origin/main", "-m", "Tests (BOS-1128)");
+  git(mine.path, "update-ref", `refs/heads/bossman/${ids.mine}`, commit);
   return { bare, ws, spec, mine };
 }
 

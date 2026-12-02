@@ -1,12 +1,12 @@
 // R38 against a real local "remote" repo: worktree per ticket, pinned base, patch save and
 // restore, serialised creation, and credentials that never touch disk.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
-import { branchFor, copiesAreClones, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
+import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
 
@@ -25,7 +25,7 @@ function remote() {
 const ids = { project: "11111111-1111-4111-8111-111111111111", a: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", b: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
 
 describe("git workspaces (R38)", () => {
-  it("makes a worktree per ticket on its own branch from a pinned base, and never recreates it", async () => {
+  it("makes a clone per ticket on its own branch from a pinned base, and never recreates it", async () => {
     const r = remote();
     const base = git(r.dir, "rev-parse", "HEAD");
     const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
@@ -36,7 +36,7 @@ describe("git workspaces (R38)", () => {
     expect(git(first.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe(`bossman/${ids.a}`);
     expect(existsSync(path.join(first.path, ".env"))).toBe(false);
 
-    // The remote moves on; the existing worktree and its base stay put.
+    // The remote moves on; the existing copy and its base stay put.
     r.commit("v2");
     writeFileSync(path.join(first.path, "work.txt"), "in progress\n");
     const again = await ws.ensure(spec);
@@ -44,18 +44,63 @@ describe("git workspaces (R38)", () => {
     expect(readFileSync(path.join(again.path, "work.txt"), "utf8")).toBe("in progress\n");
   });
 
-  it("makes new copies clones by default, with a worktree escape hatch (BOS-343)", () => {
-    // Unset or an unknown value: clones, so a rolling image back can't lose one.
-    expect(copiesAreClones({})).toBe(true);
-    expect(copiesAreClones({ BOSSMAN_TICKET_COPIES: "" })).toBe(true);
-    expect(copiesAreClones({ BOSSMAN_TICKET_COPIES: "yes" })).toBe(true);
-    // Said outright.
-    expect(copiesAreClones({ BOSSMAN_TICKET_COPIES: "clone" })).toBe(true);
-    // The old kind, only for rolling an image back to one that predates clones.
-    expect(copiesAreClones({ BOSSMAN_TICKET_COPIES: "worktree" })).toBe(false);
-    // Trimmed and case-insensitive, so a stray space or capital letter still rolls back as intended.
-    expect(copiesAreClones({ BOSSMAN_TICKET_COPIES: " Worktree " })).toBe(false);
-    expect(copiesAreClones({ BOSSMAN_TICKET_COPIES: "WORKTREE" })).toBe(false);
+  // BOS-344: the worktree kind and its BOSSMAN_TICKET_COPIES=worktree switch are gone. On the old code the "worktree" value made a worktree here.
+  it("makes every copy a clone, whatever BOSSMAN_TICKET_COPIES says (the worktree switch is gone, BOS-344)", async () => {
+    for (const value of [undefined, "", "yes", "clone", "worktree", " Worktree ", "WORKTREE"]) {
+      const r = remote();
+      const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")), { ...process.env, ...(value === undefined ? {} : { BOSSMAN_TICKET_COPIES: value }) });
+      const w = await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" });
+      expect(isClone(w.path), `BOSSMAN_TICKET_COPIES=${JSON.stringify(value)}`).toBe(true);
+      expect(existsSync(path.join(ws.repoDir(ids.project), "worktrees"))).toBe(false);
+    }
+  });
+
+  it("refuses a ticket folder whose .git is a file (an old worktree copy), by name, and deletes nothing (BOS-344)", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    // What an old worktree copy looked like on disk: .git a one-line file pointing into the shared repo.
+    rmSync(path.join(w.path, ".git"), { recursive: true, force: true });
+    writeFileSync(path.join(w.path, ".git"), `gitdir: ${path.join(ws.repoDir(ids.project), "worktrees", "a")}\n`);
+    writeFileSync(path.join(w.path, "work.txt"), "uncommitted\n");
+    await expect(ws.ensure(spec)).rejects.toThrow(/old-style worktree copy/);
+    await expect(ws.release(spec)).rejects.toThrow(/old-style worktree copy/);
+    // Housekeeping, even long after, warns and keeps it (a copy "git no longer knows" used to be removed after ten minutes).
+    expect((await ws.housekeeping(Date.now() + 5 * 3_600_000)).removed).toEqual([]);
+    expect(readFileSync(path.join(w.path, "work.txt"), "utf8")).toBe("uncommitted\n");
+  });
+
+  // BOS-3062 (kept): a release that fails shows up in the disk report until it works, so it can't hide in a log line.
+  it("lists a release that failed in the disk report until it works", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const goodGit = path.join(w.path, ".git");
+    renameSync(goodGit, `${goodGit}-aside`);
+    writeFileSync(goodGit, `gitdir: ${path.join(ws.repoDir(ids.project), "worktrees", "a")}\n`);
+    await expect(ws.release(spec)).rejects.toThrow(/old-style worktree copy/);
+    expect((await ws.housekeeping()).releaseFailures).toEqual([{ ticketId: ids.a, reason: expect.stringContaining("old-style worktree copy") }]);
+    rmSync(goodGit);
+    renameSync(`${goodGit}-aside`, goodGit);
+    await ws.release(spec);
+    expect((await ws.housekeeping()).releaseFailures).toEqual([]);
+  });
+
+  it("rebuilds an old-style review copy (its .git a file) as a clone, since a review copy is disposable (BOS-344)", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    await ws.ensure(spec);
+    const first = await ws.ensureReview({ ...spec, review: true });
+    await ws.release(spec); // the review copy goes with the ticket's copy; put an old-style one in its place
+    mkdirSync(first.path, { recursive: true });
+    writeFileSync(path.join(first.path, "README.md"), "stale\n");
+    writeFileSync(path.join(first.path, ".git"), `gitdir: ${path.join(ws.repoDir(ids.project), "worktrees", "a")}\n`);
+    const again = await ws.ensureReview({ ...spec, review: true });
+    expect(isClone(again.path)).toBe(true);
+    expect(readFileSync(path.join(again.path, "README.md"), "utf8")).toBe("v1\n");
   });
 
   it("saves uncommitted work as a patch on release and puts it back next time", async () => {
@@ -84,23 +129,15 @@ describe("git workspaces (R38)", () => {
     expect(ws.savedPatch(ids.a)).toBeNull();
   });
 
-  it("recovers by itself when the ticket's branch is checked out in another ticket's folder, or a half-made folder is in the way (BOS-634)", async () => {
+  it("recovers by itself when a half-made folder is in the way (BOS-634)", async () => {
     const r = remote();
     const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
     const specA = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
-    const specB = { projectId: ids.project, ticketId: ids.b, repoUrl: r.dir, baseRef: "main" };
     const a = await ws.ensure(specA);
-    const b = await ws.ensure(specB);
     git(a.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "work on A");
     await ws.release(specA);
-    // An agent working on B switches B's folder onto A's branch, so A's branch is taken. A clone
-    // (BOS-323) has no other ticket's branch to switch to, so only the half-made folder applies.
-    const worktrees = !isClone(b.path);
-    if (worktrees) {
-      git(b.path, "switch", "-q", branchFor(ids.a));
-      writeFileSync(path.join(b.path, "b-note.txt"), "uncommitted\n");
-    }
-    // A half-made folder for A is in the way as well.
+    // A half-made folder for A is in the way. A clone has no other ticket's branch to be switched onto, so the
+    // "branch checked out in another ticket's folder" case (BOS-634) went with the worktrees (BOS-344).
     mkdirSync(ws.ticketDir(ids.a), { recursive: true });
     writeFileSync(path.join(ws.ticketDir(ids.a), "junk"), "x");
 
@@ -108,11 +145,6 @@ describe("git workspaces (R38)", () => {
     expect(back.created).toBe(true);
     expect(git(back.path, "log", "-1", "--format=%s")).toBe("work on A");
     expect(git(back.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe(branchFor(ids.a));
-    // B's folder keeps its files and uncommitted work, now on a detached HEAD.
-    if (worktrees) {
-      expect(git(b.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD");
-      expect(readFileSync(path.join(b.path, "b-note.txt"), "utf8")).toBe("uncommitted\n");
-    }
   });
 
   it("does not run hooks or a filesystem monitor named in the shared repo's config", async () => {
@@ -145,8 +177,7 @@ describe("git workspaces (R38)", () => {
       ws.ensure({ projectId: ids.project, ticketId: ids.b, repoUrl: r.dir, baseRef: "main" }),
     ]);
     expect(a.created && b.created).toBe(true);
-    if (isClone(a.path)) expect([a.path, b.path].map((p) => git(p, "rev-parse", "--abbrev-ref", "HEAD"))).toEqual([branchFor(ids.a), branchFor(ids.b)]);
-    else expect(git(ws.repoDir(ids.project), "worktree", "list").split("\n")).toHaveLength(3);
+    expect([a.path, b.path].map((p) => git(p, "rev-parse", "--abbrev-ref", "HEAD"))).toEqual([branchFor(ids.a), branchFor(ids.b)]);
   });
 
   it("lets seven runs start at once on one repo and all get a workspace", async () => {
@@ -155,8 +186,7 @@ describe("git workspaces (R38)", () => {
     const tickets = Array.from({ length: 7 }, (_, i) => `${i}0000000-0000-4000-8000-000000000000`);
     const made = await Promise.all(tickets.map((ticketId) => ws.ensure({ projectId: ids.project, ticketId, repoUrl: r.dir, baseRef: "main" })));
     expect(made.every((m) => m.created)).toBe(true);
-    if (isClone(made[0]!.path)) expect(made.every((m) => isClone(m.path))).toBe(true);
-    else expect(git(ws.repoDir(ids.project), "worktree", "list").split("\n")).toHaveLength(8);
+    expect(made.every((m) => isClone(m.path))).toBe(true);
   });
 
   it("passes a git token through the environment only", () => {
@@ -469,7 +499,7 @@ describe("reading another ticket's files (R77)", () => {
 });
 
 describe("workspace clean-up (R54)", () => {
-  it("prunes worktrees whose folder went, removes folders git doesn't know, and reports disk use", async () => {
+  it("removes folders git doesn't know, and reports disk use", async () => {
     const r = remote();
     const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
     const ws = new Workspaces(root);
@@ -484,7 +514,7 @@ describe("workspace clean-up (R54)", () => {
     mkdirSync(path.join(root, "tmp"), { recursive: true });
     writeFileSync(path.join(root, "tmp", "old.index"), "x");
 
-    // Fresh folders are left alone in case a worktree is being made right now.
+    // Fresh folders are left alone in case a copy is being made right now.
     expect((await ws.housekeeping()).removed).toEqual([]);
     expect(existsSync(stray)).toBe(true);
 
@@ -492,14 +522,13 @@ describe("workspace clean-up (R54)", () => {
     expect(later.removed).toEqual(["cccccccc-cccc-4ccc-8ccc-cccccccccccc"]);
     expect(existsSync(stray)).toBe(false);
     expect(existsSync(path.join(root, "tmp", "old.index"))).toBe(false);
-    expect(git(ws.repoDir(ids.project), "worktree", "list")).not.toContain(ids.b);
     expect(later.tickets).toEqual([{ ticketId: ids.a, projectId: ids.project, bytes: expect.any(Number) }]);
     // Allocated size, as the filesystem reports it: ZFS compresses and allocates late, so 256 KB
     // written can show as almost nothing for a while.
     expect(later.tickets[0]!.bytes).toBeGreaterThanOrEqual(statSync(path.join(a.path, "big.bin")).blocks * 512);
     expect(later.repos).toEqual([{ projectId: ids.project, bytes: expect.any(Number) }]);
     expect(later.usedBytes).toBe(later.tickets[0]!.bytes + later.repos[0]!.bytes);
-    // The ticket's branch survives its worktree.
+    // The ticket's branch survives its copy.
     expect(git(ws.repoDir(ids.project), "branch", "--list", branchFor(ids.b))).toContain(ids.b);
   });
 });

@@ -1,5 +1,5 @@
 // BOS-3150: workspace.head, the runner's cheap read of a ticket's branch head for the server's sweeps. It must give the same
-// commit as workspace.diff's `head` (the sweeps compare it with the checked commit), for a worktree copy and a clone copy,
+// commit as workspace.diff's `head` (the sweeps compare it with the checked commit), for a ticket's clone copy,
 // also once the copy is released, without rebuilding the copy, and say so when the ticket has no branch here at all.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -37,10 +37,10 @@ function origin() {
   return bare;
 }
 
-describe.each(["worktree", "clone"])("workspace.head on a %s copy (BOS-3150)", (copies) => {
+describe("workspace.head on a clone copy (BOS-3150)", () => {
   it("is the head workspace.diff reports, follows a new commit, and reads the branch once the copy is released", async () => {
     const bare = origin();
-    const ws = new Workspaces(tmp("bm-ws-root-"), { ...process.env, BOSSMAN_TICKET_COPIES: copies });
+    const ws = new Workspaces(tmp("bm-ws-root-"));
     const info = await ws.ensure({ projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" });
     expect(await ws.head({ projectId: project, ticketId: A })).toBe((await ws.diff({ projectId: project, ticketId: A })).head);
 
@@ -61,7 +61,7 @@ describe.each(["worktree", "clone"])("workspace.head on a %s copy (BOS-3150)", (
 
 it("says the ticket has no branch here when there is none", async () => {
   const bare = origin();
-  const ws = new Workspaces(tmp("bm-ws-root-"), { ...process.env, BOSSMAN_TICKET_COPIES: "worktree" });
+  const ws = new Workspaces(tmp("bm-ws-root-"));
   await expect(ws.head({ projectId: project, ticketId: B })).rejects.toThrow(/no workspace or branch/);
   await ws.ensure({ projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" });
   await expect(ws.head({ projectId: project, ticketId: B })).rejects.toThrow(/no workspace or branch/);
