@@ -283,4 +283,21 @@ describe("a run placed on a ranked Claude account (BOS-383)", () => {
     expect(await t.secrets.resolveCompanyEnv(c, "run", onSecond!.id)).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: second });
     expect(JSON.stringify(await t.db.select().from(secretAccessLog))).not.toContain(second);
   });
+
+  // BOS-3385: runs now record the agent's own account too. An account with no order keeps the company's default
+  // token, and so does an infinite-model run on a ranked one, as before.
+  it("keeps the company's default login for an unranked account and for an infinite-model run", async () => {
+    const c = await company("App Co");
+    const second = `${TOKEN.slice(0, -4)}8888`;
+    const defaultId = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude one", kind: "claude_oauth_token", value: TOKEN } })).json().secret.id;
+    await t.app.inject({ method: "POST", url: `/api/secrets/${defaultId}/grants`, headers: { cookie }, payload: { companyId: c, envName: "CLAUDE_CODE_OAUTH_TOKEN" } });
+    const secondId = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude two", kind: "claude_oauth_token", value: second } })).json().secret.id;
+    const unranked = (await t.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie }, payload: { name: "Own", kind: "subscription", provider: "anthropic", secretId: secondId } })).json();
+    const ranked = (await t.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie }, payload: { name: "Ranked", kind: "subscription", provider: "anthropic", secretId: secondId, fallbackRank: 2 } })).json();
+    const [a] = await t.db.insert(agents).values({ companyId: c, name: "A", role: "worker", agentKind: "claude" }).returning();
+    const [onOwn] = await t.db.insert(runs).values({ companyId: c, agentId: a!.id, fundingSourceId: unranked.id }).returning();
+    const [infinite] = await t.db.insert(runs).values({ companyId: c, agentId: a!.id, fundingSourceId: ranked.id, model: "infinite:some-model" }).returning();
+    expect(await t.secrets.resolveCompanyEnv(c, "run", onOwn!.id)).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: TOKEN });
+    expect(await t.secrets.resolveCompanyEnv(c, "run", infinite!.id)).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: TOKEN });
+  });
 });
