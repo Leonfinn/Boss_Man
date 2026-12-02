@@ -244,3 +244,17 @@ export const COST_SKIP_TEXT: Record<string, string> = {
   no_tokens: "no tokens recorded",
   too_small: "too small to compare",
 };
+
+/** Funding kinds measured in dollars: API credit, pay-as-you-go and credits bought on top of a plan. A subscription is measured in plan use. */
+const DOLLAR_KINDS: readonly string[] = ["api_credit", "api_payg", "usage_credits"];
+
+/**
+ * BOS-3384: the line shown before the owner approves (or saves) a model on a funding source measured in dollars when
+ * Boss Man has no list price for that model, so its cost would not be counted. Null when there is nothing to warn
+ * about: no model chosen (the agent's default), a subscription, no source, or a model the table prices.
+ */
+export function unpricedModelWarning(kind: string | null | undefined, model: string | null | undefined): string | null {
+  if (!kind || !DOLLAR_KINDS.includes(kind)) return null;
+  if (!model || !model.trim() || model.trim().toLowerCase() === "default") return null;
+  return hasListPrice(model) ? null : "Boss Man has no price for this model: its cost won't be counted.";
+}

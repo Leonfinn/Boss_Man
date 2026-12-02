@@ -1,5 +1,5 @@
-import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
-import { checkSecretFormat, normaliseSecret, parseEndsOn, secretHint, type SecretKind } from "@boss-man/shared";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { checkSecretFormat, isInfiniteModel, normaliseSecret, parseEndsOn, secretHint, type SecretKind } from "@boss-man/shared";
 import { decryptSecret, encryptSecret, type MasterKey } from "../crypto.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -312,15 +312,18 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
       const env: Record<string, string> = {};
       for (const r of visible) env[r.envName] = decryptSecret(master, r);
       // A run the scheduler placed on one of the owner's Claude subscriptions carries that account's login instead of the company's default (BOS-383). Never logged; sent only to the runner.
+      // BOS-3385: every new run now records the account it ran on, not only one the scheduler picked from the ranked
+      // list. Only a ranked account's login is swapped in, and not for an infinite-model run, which the scheduler never
+      // placed on an account; an agent's own unranked account keeps running on the company's default token as before.
       const [chosen] = runId
         ? await db
-            .select({ id: secrets.id, ciphertext: secrets.ciphertext, wrappedKey: secrets.wrappedKey })
+            .select({ id: secrets.id, ciphertext: secrets.ciphertext, wrappedKey: secrets.wrappedKey, model: runs.model })
             .from(runs)
             .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
             .innerJoin(secrets, eq(secrets.id, fundingSources.secretId))
-            .where(and(eq(runs.id, runId), eq(runs.companyId, companyId), eq(fundingSources.provider, "anthropic"), eq(fundingSources.kind, "subscription")))
+            .where(and(eq(runs.id, runId), eq(runs.companyId, companyId), eq(fundingSources.provider, "anthropic"), eq(fundingSources.kind, "subscription"), isNotNull(fundingSources.fallbackRank)))
         : [];
-      if (chosen) {
+      if (chosen && !isInfiniteModel(chosen.model)) {
         env.CLAUDE_CODE_OAUTH_TOKEN = decryptSecret(master, chosen);
         await db.insert(secretAccessLog).values({ grantId: null, secretId: chosen.id, companyId, runId: runId ?? null, purpose: "claude_account" });
       }
