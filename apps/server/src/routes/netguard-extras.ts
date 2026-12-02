@@ -8,7 +8,7 @@
 // packages carry no extras, so an import can never open an address. Every add and remove leaves an activity line with the
 // address and the company, never a secret.
 import { lookup as dnsLookup } from "node:dns/promises";
-import { count, eq } from "drizzle-orm";
+import { count, eq, inArray } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Db } from "../db/client.js";
@@ -27,6 +27,16 @@ const AddInput = z.object({
 
 /** How long the form waits for the launcher before saying the list will follow (the sync carries on in the background). */
 const SYNC_WAIT_MS = 10_000;
+
+/** Runs the jobs for one company one after another (a failed job doesn't stop the next). */
+const chains = new Map<string, Promise<unknown>>();
+function oneAtATime<T>(key: string, job: () => Promise<T>): Promise<T> {
+  const run = (chains.get(key) ?? Promise.resolve()).then(job, job);
+  const tail = run.catch(() => undefined);
+  chains.set(key, tail);
+  void tail.then(() => { if (chains.get(key) === tail) chains.delete(key); });
+  return run;
+}
 
 export function netguardExtrasRoutes(owner: FastifyInstance, deps: { db: Db; launch: ReturnType<typeof launcherService>; lookup?: HostLookup }) {
   const { db, launch } = deps;
@@ -52,18 +62,34 @@ export function netguardExtrasRoutes(owner: FastifyInstance, deps: { db: Db; lau
     if (!checked.ok) return reply.code(400).send({ error: "refused", message: checked.reason });
     if (checked.needsDockerTick && !b.confirmDockerRange)
       return reply.code(409).send({ error: "needs_confirm", message: "This address is in a range Docker also uses for Boss Man's own containers (172.16.0.0 to 172.31.255.255). Tick the box to confirm it is a real device on your network, not part of Boss Man." });
-    const [have] = await db.select({ n: count() }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, id));
-    if ((have?.n ?? 0) + checked.addresses.length > MAX_EXTRAS_PER_COMPANY)
-      return reply.code(409).send({ error: "too_many", message: `A company can have ${MAX_EXTRAS_PER_COMPANY} extra addresses at most. Remove one first.` });
-    // The launcher refuses a whole list over 100 entries, so never send one (the tool servers and git hosts count too).
-    if ((await launch.allowSize(id)) + checked.addresses.length > LAUNCHER_ALLOW_MAX)
-      return reply.code(409).send({ error: "too_many", message: `This company's whole network guard list can hold ${LAUNCHER_ALLOW_MAX} addresses, and adding this would pass that. Remove one first.` });
-    const rows = await db
-      .insert(companyNetworkExtras)
-      .values(checked.addresses.map((address) => ({ companyId: id, address, note: b.note, allowPrivate: checked.allowPrivate })))
-      .onConflictDoNothing()
-      .returning({ id: companyNetworkExtras.id, address: companyNetworkExtras.address });
-    if (rows.length === 0) return reply.code(409).send({ error: "already_added", message: "This company already has that address." });
+    const tooMany = (message: string) => reply.code(409).send({ error: "too_many", message });
+    const perCompanyMsg = `A company can have ${MAX_EXTRAS_PER_COMPANY} extra addresses at most. Remove one first.`;
+    const wholeListMsg = `This company's whole network guard list can hold ${LAUNCHER_ALLOW_MAX} addresses, and adding this would pass that. Remove one first.`;
+    const extrasNow = async () => (await db.select({ n: count() }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, id)))[0]?.n ?? 0;
+    // Count check and insert run one at a time per company (two owner tabs, a retry beside another add), so two adds that each
+    // fit alone can't both pass the same count. The check after the insert covers what this lock can't see: another server
+    // process during an update overlap, or a tool server added to the same company at the same moment.
+    const outcome = await oneAtATime(id, async () => {
+      if ((await extrasNow()) + checked.addresses.length > MAX_EXTRAS_PER_COMPANY) return { refused: perCompanyMsg } as const;
+      // The launcher refuses a whole list over 100 entries, so never send one (the tool servers and git hosts count too).
+      if ((await launch.allowSize(id)) + checked.addresses.length > LAUNCHER_ALLOW_MAX) return { refused: wholeListMsg } as const;
+      const inserted = await db
+        .insert(companyNetworkExtras)
+        .values(checked.addresses.map((address) => ({ companyId: id, address, note: b.note, allowPrivate: checked.allowPrivate })))
+        .onConflictDoNothing()
+        .returning({ id: companyNetworkExtras.id, address: companyNetworkExtras.address });
+      if (inserted.length === 0) return { duplicate: true } as const;
+      // Fails closed: when two adds from different processes both pass, the one that commits last sees both and takes its own back.
+      const tooBig = (await extrasNow()) > MAX_EXTRAS_PER_COMPANY ? perCompanyMsg : (await launch.allowSize(id)) > LAUNCHER_ALLOW_MAX ? wholeListMsg : null;
+      if (tooBig) {
+        await db.delete(companyNetworkExtras).where(inArray(companyNetworkExtras.id, inserted.map((r) => r.id)));
+        return { refused: tooBig } as const;
+      }
+      return { rows: inserted } as const;
+    });
+    if (outcome.refused !== undefined) return tooMany(outcome.refused);
+    if (!outcome.rows) return reply.code(409).send({ error: "already_added", message: "This company already has that address." });
+    const { rows } = outcome;
     await record(db, { companyId: id, kind: "settings", summary: `Owner opened ${rows.map((r) => r.address).join(", ")} for ${co.name} (network guard extra address)` });
     return reply.code(201).send({ added: rows.map((r) => r.address), sync: await syncSoon(id) });
   });

@@ -154,6 +154,38 @@ describe("extra addresses for a company (BOS-3267)", () => {
     expect(await c.db.select().from(companyNetworkExtras)).toHaveLength(MAX_EXTRAS_PER_COMPANY - 1);
   });
 
+  it("two adds at the same moment can't both fit into the last two places: one is refused and the list stays within the limit", async () => {
+    const c = (ctx = await setup());
+    const url = `/api/companies/${c.homelab}/netguard-extras`;
+    for (let i = 1; i <= MAX_EXTRAS_PER_COMPANY - 2; i++) expect((await c.req("POST", url, { address: `192.168.2.${i}:80` })).statusCode).toBe(201);
+    c.fake.calls.length = 0;
+    const [a, b] = await Promise.all([c.req("POST", url, { address: "192.168.5.1:80,81" }), c.req("POST", url, { address: "192.168.5.2:80,81" })]);
+    expect([a.statusCode, b.statusCode].sort()).toEqual([201, 409]);
+    expect(await c.db.select().from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, c.homelab))).toHaveLength(MAX_EXTRAS_PER_COMPANY);
+    // Whatever was sent to the launcher stayed within the extras limit.
+    for (const put of allowPuts(c, "home-lab-co")) expect(put.body?.allow?.length ?? 0).toBeLessThanOrEqual(MAX_EXTRAS_PER_COMPANY);
+  });
+
+  it("an add that another process slipped in beside is taken back when the list ends up over the limit", async () => {
+    const c = (ctx = await setup());
+    const url = `/api/companies/${c.homelab}/netguard-extras`;
+    for (let i = 1; i <= MAX_EXTRAS_PER_COMPANY - 2; i++) expect((await c.req("POST", url, { address: `192.168.2.${i}:80` })).statusCode).toBe(201);
+    // The first size check passes; then "another server process" saves two more rows before this request inserts its own.
+    const real = c.launcher.allowSize.bind(c.launcher);
+    const spy = vi.spyOn(c.launcher, "allowSize").mockImplementationOnce(async (id: string) => {
+      const n = await real(id);
+      await c.db.insert(companyNetworkExtras).values([{ companyId: id, address: "192.168.9.1:80", note: "", allowPrivate: true }, { companyId: id, address: "192.168.9.2:80", note: "", allowPrivate: true }]);
+      return n;
+    });
+    const r = await c.req("POST", url, { address: "192.168.5.1:80,81" });
+    spy.mockRestore();
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ error: "too_many" });
+    const rows = await c.db.select({ address: companyNetworkExtras.address }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, c.homelab));
+    expect(rows).toHaveLength(MAX_EXTRAS_PER_COMPANY);
+    expect(rows.some((x) => x.address.startsWith("192.168.5."))).toBe(false);
+  });
+
   it("saves it even when the launcher is down and says it goes out later; a server restart's sync sends it", async () => {
     const c = (ctx = await setup());
     c.fake.setDown(true);
