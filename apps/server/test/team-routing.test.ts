@@ -56,7 +56,7 @@ async function setup() {
   const plan = async (requestId = randomUUID()) => {
     const runId = await start();
     await db.update(runs).set({ ticketId: ticket.id }).where(eq(runs.id, runId));
-    await built.runners.ingest(runner!, { seq: ++seq, at: clock.toISOString(), event: { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: "1. Change the API." } });
+    await built.runners.ingest(runner!, { seq: ++seq, at: clock.toISOString(), event: { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: "For the owner: The app's answers stay the same, only faster. You will not need to do anything.\n\n1. Change the API." } });
     const [d] = await db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`));
     return { d: d!, runId };
   };

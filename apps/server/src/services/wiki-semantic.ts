@@ -3,8 +3,10 @@
 // hits. Embedding failures are logged as one short line and never block a write or a search.
 import { createHash } from "node:crypto";
 import { and, cosineDistance, countDistinct, eq, inArray } from "drizzle-orm";
+import { providerCostMicros, type BossCaller, type BossTokens } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { wikiPages, wikiSectionEmbeddings, wikiSemanticSettings } from "../db/schema.js";
+import type { BossCost } from "./boss-cost.js";
 import { liveWikiPage, splitSections } from "./wiki.js";
 
 export const BATCH = 64;
@@ -27,7 +29,7 @@ function unit(v: number[], dims: number) {
   return c.map((x) => x / n);
 }
 
-export function wikiSemanticService(db: Db, deps: { reveal: (secretId: string) => Promise<string | null>; fetch?: typeof fetch; log?: (msg: string) => void; debounceMs?: number }) {
+export function wikiSemanticService(db: Db, deps: { reveal: (secretId: string) => Promise<string | null>; fetch?: typeof fetch; log?: (msg: string) => void; debounceMs?: number; costs?: BossCost }) {
   const doFetch = deps.fetch ?? fetch;
   const log = deps.log ?? (() => {});
   // shortcut: in-process debounce, lost on restart; the next write or "re-embed all" catches up. Use a job table if that hurts.
@@ -52,7 +54,7 @@ export function wikiSemanticService(db: Db, deps: { reveal: (secretId: string) =
   }
 
   /** POST {baseUrl}/embeddings. Errors carry no request or response body, and never the key. */
-  async function embed(s: SemanticSettings, key: string, input: string[], timeoutMs = 30_000): Promise<number[][]> {
+  async function embed(s: SemanticSettings, key: string, input: string[], timeoutMs = 30_000, usage?: { companyId: string; caller: BossCaller }): Promise<number[][]> {
     const out: number[][] = [];
     for (let i = 0; i < input.length; i += BATCH) {
       const chunk = input.slice(i, i + BATCH);
@@ -68,12 +70,39 @@ export function wikiSemanticService(db: Db, deps: { reveal: (secretId: string) =
         throw new Error("the embeddings provider could not be reached");
       }
       if (!res.ok) throw new Error(`the embeddings provider answered ${res.status}`);
-      const data = ((await res.json().catch(() => null)) as { data?: Array<{ index?: number; embedding?: number[] }> } | null)?.data;
+      const body = (await res.json().catch(() => null)) as { data?: Array<{ index?: number; embedding?: number[] }>; usage?: unknown } | null;
+      const data = body?.data;
       if (!Array.isArray(data) || data.length !== chunk.length || data.some((d) => !Array.isArray(d.embedding))) throw new Error("the embeddings provider sent an unexpected reply");
       data.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
       out.push(...data.map((d) => unit(d.embedding!, s.dims)));
+      // Record what this call cost (BOS-3334): the provider's own figure where its reply gives one, else the
+      // embedding model's price list. A reply with neither leaves tokens unknown, so nothing is recorded.
+      if (usage) await recordEmbeddingUsage(s, body, chunk, usage);
     }
     return out;
+  }
+
+  /** Records an embedding request's cost against the funding source that holds the key (BOS-3334). */
+  async function recordEmbeddingUsage(s: SemanticSettings, body: unknown, chunk: string[], usage: { companyId: string; caller: BossCaller }) {
+    if (!deps.costs) return;
+    const got = providerCostMicros(body);
+    // Embedding replies usually name no tokens. OpenRouter and gateways send a usage block; when it is absent
+    // the input is counted as roughly four characters a token (the usual English rule of thumb), which is close
+    // enough for the reference figure, and the row says nothing when neither a figure nor a count is known.
+    const tokens: BossTokens | null = got?.tokens ?? { input: Math.ceil(chunk.reduce((n, t) => n + t.length, 0) / 4), output: 0 };
+    try {
+      await deps.costs.record({
+        companyId: usage.companyId,
+        caller: usage.caller,
+        model: s.model,
+        secretId: s.secretId,
+        kind: "embedding",
+        providerMicros: got?.micros ?? null,
+        tokens,
+      });
+    } catch {
+      // cost recording never fails a search
+    }
   }
 
   /** Brings one page's embeddings up to date: embeds new or changed sections, drops sections that are gone. */
@@ -94,7 +123,7 @@ export function wikiSemanticService(db: Db, deps: { reveal: (secretId: string) =
     if (stale.length) await db.delete(wikiSectionEmbeddings).where(and(eq(wikiSectionEmbeddings.pageId, pageId), inArray(wikiSectionEmbeddings.sectionPath, stale)));
     const todo = wanted.filter((w) => have.get(w.path) !== w.hash);
     if (!todo.length) return false;
-    const vectors = await embed(r.s, r.key, todo.map((t) => t.text));
+    const vectors = await embed(r.s, r.key, todo.map((t) => t.text), undefined, { companyId, caller: "wiki_embeddings" });
     for (const [i, t] of todo.entries()) {
       const row = { companyId, pageId, sectionPath: t.path, contentHash: t.hash, model: r.s.model, dims: r.s.dims, embedding: vectors[i]!, updatedAt: new Date() };
       await db.insert(wikiSectionEmbeddings).values(row).onConflictDoUpdate({ target: [wikiSectionEmbeddings.pageId, wikiSectionEmbeddings.sectionPath], set: row });
@@ -121,12 +150,13 @@ export function wikiSemanticService(db: Db, deps: { reveal: (secretId: string) =
     if (!s[box] || !s.secretId) return null;
     const key = await deps.reveal(s.secretId);
     if (!key) return null;
+    const caller: BossCaller = box === "ownerAnswers" ? "owner_answer_meaning" : "ticket_meaning";
     return {
       model: s.model,
       dims: s.dims,
       embed: async (input, timeoutMs) => {
         try {
-          return await embed(s, key, input, timeoutMs);
+          return await embed(s, key, input, timeoutMs, { companyId, caller });
         } catch (err) {
           failed(companyId, err as Error);
           throw err;
@@ -190,7 +220,7 @@ export function wikiSemanticService(db: Db, deps: { reveal: (secretId: string) =
       const key = await deps.reveal(s.secretId);
       if (!key) return { ok: false, message: "The chosen API key couldn't be read from the secret store." };
       try {
-        await embed(s, key, ["Boss Man connection test"]);
+        await embed(s, key, ["Boss Man connection test"], undefined, { companyId, caller: "wiki_embeddings" });
         lastError.delete(companyId);
         return { ok: true, message: `Working: ${s.model} returned a ${s.dims}-number embedding.` };
       } catch (err) {

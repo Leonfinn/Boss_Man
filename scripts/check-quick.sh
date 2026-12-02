@@ -161,12 +161,18 @@ fi
 # BOS-1732: the hand list that stood here (about 10 tests) is gone. At the merge gate every "whole-repo" test of each package
 # the branch touches runs, found by what the test contains, so a new test of either kind is picked up with nothing to add:
 #   - it reads repo files by path: a read call (readFileSync, readdirSync, ...) and a way to find the repo (import.meta.url,
-#     __dirname, process.cwd()) in the same file: ratchets, inventories, lints;
+#     __dirname, process.cwd(), or a read of a literal relative path, see below) in the same file: ratchets, inventories, lints;
 #   - it renders the built app in a browser (apps/web only): the file uses real-page, playwright or chromium.
 # Without that, main went red at our gate five times (BOS-1733) on tests that reach the code without importing it.
 # A hand run does not run them (up to about 100 files); CHECK_QUICK_WHOLE_REPO=1 runs them anyway.
 whole_repo_read='readFileSync|readdirSync|readFile\(|readdir\(|statSync|existsSync|git ls-files'
-whole_repo_locate='import\.meta\.(url|dirname)|__dirname|process\.cwd\(\)'
+# BOS-3360: vitest runs from the package folder, so a read of a literal relative path ("src", "./x", "../web/src") finds the repo
+# too. The server's phone-approve-writers.test.ts (the decision-card writers guard) reads "src" that way and was never picked, so
+# GitHub was the first to fail it, after approval (BOS-3245, BOS-3206). An absolute ("/proc/...") or built (`${p}.br`) path is
+# not a repo read and stays out.
+# shellcheck disable=SC2016  # the backtick is a literal quote character in the pattern
+whole_repo_relread='(readFileSync|readdirSync|readFile|readdir|statSync|existsSync)\([[:space:]]*["'"'"'`](\.\.?/|[A-Za-z_])'
+whole_repo_locate="import\\.meta\\.(url|dirname)|__dirname|process\\.cwd\\(\\)|$whole_repo_relread"
 whole_repo_browser='real-page|playwright|chromium'
 whole_repo_on() { [ -n "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${CHECK_QUICK_WHOLE_REPO:-}" ]; }
 # BOS-1789: a whole-repo test also reads files of another package (the server's owner-control-list.test.ts reads apps/web, the
