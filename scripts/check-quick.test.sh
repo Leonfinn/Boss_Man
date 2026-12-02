@@ -240,6 +240,10 @@ wr() { mkdir -p "$repo/$(dirname "$1")"; printf '%s\n' "$2" >"$repo/$1"; }
 wr apps/server/test/ratchet.test.ts 'import { readFileSync } from "node:fs"; const root = new URL(".", import.meta.url); readFileSync(root);'
 wr apps/server/test/plain.test.ts 'import { readFileSync } from "node:fs"; readFileSync("/tmp/fixture-made-by-the-test");'
 wr apps/server/test/locate-only.test.ts 'const here = __dirname; it("x", () => here);'
+# BOS-3360: vitest runs from the package folder, so a literal relative path is a repo read (the decision-card writers guard).
+wr apps/server/test/writers.test.ts 'import { readFileSync } from "node:fs"; readFileSync("src/services/decisions.ts", "utf8");'
+# shellcheck disable=SC2016  # the ${p} is TypeScript, written into the file as it stands
+wr apps/server/test/built-path.test.ts 'import { readFileSync } from "node:fs"; const p = "/tmp/x"; readFileSync(`${p}.br`);'
 wr apps/web/test/scan.ts 'import { readdirSync } from "node:fs"; export const SRC = new URL("..", import.meta.url); readdirSync(SRC);'
 wr apps/web/test/inventory.test.ts 'import { SRC } from "./scan"; it("x", () => SRC);'
 wr apps/web/test/shell-layout.test.ts 'import { launch } from "./real-page"; await launch();'
@@ -262,15 +266,16 @@ notlogged "ratchet.test.ts" "hand run whole-repo"
 # At the gate: the server's reading tests run, as one named-file run from the package; a test that reads only its own fixture
 # and a test that only finds its folder do not.
 run 0 "the gate runs the whole-repo tests of a touched package" env BOSSMAN_MERGE_CHECK=1
-logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate server"
+logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts" "gate server"
 notlogged "plain.test.ts" "gate server plain"
+notlogged "built-path.test.ts" "gate server built path"
 notlogged "locate-only.test.ts" "gate server locate-only"
 notlogged "@boss-man/web exec vitest run" "gate untouched web package"
 # BOS-1789 criterion 2: the test that imports a reading helper through an alias, two folders down and through a second helper is picked up.
 logged "test/aliased.test.ts" "aliased nested helper"
 # Criterion 1 (the other side): a server change does not run the runner test whose helper reads apps/web.
 notlogged "via-helper.test.ts" "gate server change, runner test reads web"
-wrt "PASS  whole-repo tests (apps/server, 3 files)" "gate PASS line"
+wrt "PASS  whole-repo tests (apps/server, 4 files)" "gate PASS line"
 # CHECK_QUICK_WHOLE_REPO=1 asks for them in a hand run.
 run 0 "a hand run can ask for them" env CHECK_QUICK_WHOLE_REPO=1
 logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "asked for"
