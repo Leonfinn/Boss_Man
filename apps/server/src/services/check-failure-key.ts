@@ -89,7 +89,8 @@ async function recentFailures(db: Db, companyId: string, key: string, at: Date):
   return [...newest.values()];
 }
 
-export type SharedOutcome = { cardId: string; words: string } | null;
+/** The fault card to hold the ticket on, and the earlier tickets that failed the same way (with when), so a ticket sent back before the fault was known can be held too. */
+export type SharedOutcome = { cardId: string; words: string; earlier: Array<{ ticketId: string; at: Date }> } | null;
 
 /**
  * Records one failed check and decides whether it is a shared fault. Returns the open fault card the ticket should be held on,
@@ -118,7 +119,7 @@ export async function noteCheckFailure(
   const words = `The same check failure is on ${others.length + 1} tickets within 2 hours, and none of their branches changed what it names: ${f.key}. Failed: ${[line(t.id, f.jobId ?? null), ...others.map((o) => line(o.ticketId, o.jobId))].join("; ")}. Look at the machine the checks ran on first. These tickets are held on this fault, not sent back; they are tried again when it closes.`;
   const signedOffHeld = deps.ownerHeld ? await deps.ownerHeld(t.companyId, t.projectId).catch(() => false) : false;
   const card = await deps.fault("shared-check-failure", { companyId: t.companyId, subject: f.key, ticketId: t.id, ref: { key: f.key, words, signedOffHeld } });
-  return card ? { cardId: card.id, words } : null;
+  return card ? { cardId: card.id, words, earlier: others.map((o) => ({ ticketId: o.ticketId, at: o.at })) } : null;
 }
 
 /**

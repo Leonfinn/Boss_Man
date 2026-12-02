@@ -2,10 +2,11 @@
 // held before, built once per service by reviewContext. review.ts destructures it, so its method bodies are unchanged; a part
 // moved to its own file takes it as `ctx`. The two values reassigned after building (the wake hook and the running
 // missed-merge sweep) live on `state`, because a destructured `let` can't be reassigned from another file.
-import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords, MERGE_MISSED_AFTER_MS, parseRepoUrl, readCriteria, riskOf, ruleFor, ticketRef, touchesRunnerCode, unreportedAfterMerge, type CarriedTicket, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, deployTargets, projects, runners, settings, tickets } from "../db/schema.js";
+import { agents, companies, decisions, deployTargets, projects, runners, runs, settings, tickets, wakes } from "../db/schema.js";
+import { moveTicket } from "./ticket-moves.js";
 import { addTicketDependency } from "./ticket-links.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { noteCheckFailure, type FailureKey, type FailureSource } from "./check-failure-key.js";
@@ -677,6 +678,25 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     return new ReviewHeldError(`This ticket's merge waits on ${refs}, so nothing was checked or merged. It stays approved in "Passed, held" and merges by itself once ${refs} is merged and live; leave it in review.`);
   }
 
+  /** BOS-3247: puts a ticket that an earlier shared failure sent back into "Passed, held" on the fault, when its author has not started on it. Never throws. */
+  async function holdEarlierFailure(e: { ticketId: string; at: Date }, cardId: string, key: string): Promise<void> {
+    try {
+      const [o] = await db.select().from(tickets).where(eq(tickets.id, e.ticketId));
+      if (!o || o.systemState !== "in_progress" || o.mergedAt) return;
+      const [ran] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, o.id), gte(runs.startedAt, e.at))).limit(1);
+      if (ran) return;
+      const now = new Date();
+      const moved = await moveTicket(db, o.id, "review", { from: ["in_progress"], internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same check failure is on other tickets and not from this branch, so it is held on that fault", now }).then((r) => r.changed, () => false);
+      if (!moved) return;
+      await ensureFaultHold(db, o.id, cardId, "The same check failure is on other tickets; this one is held on that fault and tried again when it closes.");
+      await db.update(wakes).set({ status: "dropped", statusReason: "the failure is a shared fault (the ticket is held on it), not this author's to fix" }).where(and(eq(wakes.ticketId, o.id), eq(wakes.status, "queued"), gte(wakes.createdAt, e.at)));
+      await lineEvent(db, o, { event: "hold_started", hold: "card", decisionId: cardId, note: "the same check failure is on other tickets" });
+      await record(db, { companyId: o.companyId, ticketId: o.id, kind: "review_hold_started", summary: `Back in review, held: the check failure that sent it back (${key.slice(0, 120)}) turned out to be on other tickets too and not from this branch. The infra engineer has the fault; this merge starts again by itself when it closes. Nothing to do.` });
+    } catch (err) {
+      console.warn(`holding an earlier failed ticket ${e.ticketId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   /**
    * BOS-3247: a failed check that is the same on several tickets and not caused by this branch (check-failure-key.ts) is one
    * stuck-work fault, and this ticket is held on its card instead of being sent back to its assignee. Returns the held error
@@ -694,6 +714,10 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         await lineEvent(db, t, { event: "hold_started", hold: "card", decisionId: outcome.cardId, note: "the same check failure is on other tickets".slice(0, 200) });
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: the check failure matches an open fault (${f.key.slice(0, 120)}) that is not from this branch, so nothing was sent back. The infra engineer has the fault; this merge starts again by itself when it closes. Nothing to do.` });
       }
+      // The tickets that failed the same way before the fault was known were sent back to their authors. One whose author has
+      // not started on it since (no run) and whose branch is unchanged is not theirs to fix either: put it back in review, held
+      // on the same fault, and drop the send-back wake that has not started a run.
+      for (const e of outcome.earlier) await holdEarlierFailure(e, outcome.cardId, f.key);
       return new ReviewHeldError(`This check failure is the same on other tickets and doesn't come from this branch, so it is one fault for the infra engineer to fix. The ticket stays approved in "Passed, held" and its merge starts again by itself when that fault closes; leave it in review and change nothing.`);
     } catch (err) {
       console.warn(`shared check failure for ${ticketId}: ${err instanceof Error ? err.message : String(err)}`);
