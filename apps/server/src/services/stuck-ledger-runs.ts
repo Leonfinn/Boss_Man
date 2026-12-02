@@ -306,6 +306,7 @@ async function answerStarts(db: Db, at: Date): Promise<RunStart[]> {
     .from(decisions)
     .innerJoin(wakes, and(eq(wakes.agentId, decisions.raisedByAgentId), eq(wakes.reason, "decision answered"), sql`${wakes.createdAt} >= ${decisions.answeredAt} - interval '1 minute'`, sql`${wakes.createdAt} <= ${decisions.answeredAt} + interval '10 minutes'`))
     .where(and(eq(decisions.status, "answered"), eq(decisions.tier, "owner"), isNotNull(decisions.answeredAt), isNotNull(decisions.raisedByAgentId), gte(decisions.answeredAt, new Date(at.getTime() - LOOKBACK_MS)), lte(decisions.answeredAt, at)));
+  // not state: a local of this one call, dropped when it returns; every row is rebuilt from the database on the next pass
   const seen = new Set<string>();
   const out: RunStart[] = [];
   for (const { d, wakeAgent } of rows) {
@@ -354,6 +355,7 @@ async function slotStarts(db: Db, at: Date, freeSlots: ((companyId: string) => P
     .innerJoin(agents, eq(agents.id, tickets.assigneeAgentId))
     .innerJoin(companies, eq(companies.id, tickets.companyId))
     .where(and(eq(tickets.systemState, "ready"), eq(agents.paused, false), isNull(agents.retiredAt), eq(companies.paused, false)));
+  // not state: a local of this one call, dropped when it returns; free slots are read afresh on the next pass
   const room = new Map<string, number>();
   const out: RunStart[] = [];
   for (const { ticket } of rows) {
