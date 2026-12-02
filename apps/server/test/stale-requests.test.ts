@@ -389,28 +389,62 @@ describe("stale requests (BOS-123)", () => {
   });
 });
 
+/** BOS-3339: every plan opens with the planner's plain words. */
+const SUMMARY_PARA = "For the owner: The new check notices a stuck job within a minute. You will see one plain card for it instead of finding it hours later.";
+
 describe("submit_plan (BOS-531)", () => {
   it("saves the plan on a plan-first ticket and approving the card sets planApprovedAt", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Plan me", c.worker.id);
     await c.db.update(tickets).set({ planFirst: true }).where(eq(tickets.id, t.id));
     const client = await c.mcp(c.worker.id);
-    const r = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: "Step 1: do the thing." } });
+    const plan1 = `${SUMMARY_PARA}\n\nStep 1: do the thing.`;
+    const r = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: plan1 } });
     expect(isError(r), textOf(r)).toBe(false);
     const [mid] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
-    expect(mid!.plan).toBe("Step 1: do the thing.");
+    expect(mid!.plan).toBe(plan1);
     expect(mid!.planApprovedAt).toBeNull();
     const [card] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
     expect(card!.question).toContain("Step 1: do the thing.");
     await c.decisions.answer(card!.id, "Keep planning");
     expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.planApprovedAt).toBeNull();
-    const again = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: "Step 1 revised." } });
+    const plan2 = `${SUMMARY_PARA}\n\nStep 1 revised.`;
+    const again = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: plan2 } });
     expect(isError(again), textOf(again)).toBe(false);
     const [card2] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
     await c.decisions.answer(card2!.id, "Approve plan");
     const [after] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
     expect(after!.planApprovedAt).not.toBeNull();
-    expect(after!.plan).toBe("Step 1 revised.");
+    expect(after!.plan).toBe(plan2);
+  });
+  it("refuses a plan with no plain-words summary, too long, or a copy of the title, and raises no card (BOS-3339)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Plan me", c.worker.id);
+    await c.db.update(tickets).set({ planFirst: true }).where(eq(tickets.id, t.id));
+    const client = await c.mcp(c.worker.id);
+    const bad: Array<[string, string, RegExp]> = [
+      ["no paragraph", "Step 1: do the thing.", /no "For the owner:" paragraph/],
+      ["a copy of the title", "For the owner: Plan me\n\nStep 1: do the thing.", /only repeats the ticket's title/],
+      ["four sentences", "For the owner: The check runs every minute. It reads each job. It raises a card for a stuck one. It closes the card when the job moves.\n\nStep 1.", /too long/],
+      ["a file name", "For the owner: The check reads decisions.ts every minute and tells you when a job is stuck.\n\nStep 1.", /engineer wording/],
+    ];
+    for (const [name, plan, why] of bad) {
+      const r = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan } });
+      expect(isError(r), name).toBe(true);
+      expect(textOf(r), name).toMatch(why);
+      expect(textOf(r), name).toContain("call submit_plan again");
+    }
+    expect(await c.db.select().from(decisions).where(eq(decisions.status, "open"))).toHaveLength(0);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.plan).toBeNull();
+  });
+  it("keeps the summary on the plan card for the web page to show first (BOS-3339)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Plan me", c.worker.id);
+    await c.db.update(tickets).set({ planFirst: true }).where(eq(tickets.id, t.id));
+    const r = await (await c.mcp(c.worker.id)).callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `${SUMMARY_PARA}\n\nStep 1: do the thing.` } });
+    expect(isError(r), textOf(r)).toBe(false);
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
+    expect((card!.context as { ownerSummary?: string }).ownerSummary).toBe(SUMMARY_PARA.replace("For the owner: ", ""));
   });
   it("refuses a ticket that is not plan-first", async () => {
     const c = (ctx = await setup());

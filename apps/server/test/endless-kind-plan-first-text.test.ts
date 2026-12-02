@@ -65,6 +65,15 @@ describe("planFirstText (BOS-531)", () => {
     }
   });
 
+  it("tells every harness to open the plan with a \"For the owner:\" paragraph, and that it is refused without one (BOS-3339)", () => {
+    for (const kind of ["claude", "opencode"]) {
+      const text = planFirstText(kind);
+      expect(text, kind).toContain('begins "For the owner:"');
+      expect(text, kind).toContain("1 to 3 plain sentences");
+      expect(text, kind).toContain("The plan is refused without it");
+    }
+  });
+
   it("includes the usability-gate walk-through line for every harness", () => {
     for (const kind of ["claude", "opencode"]) {
       const text = planFirstText(kind);
