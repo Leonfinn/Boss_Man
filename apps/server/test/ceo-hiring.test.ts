@@ -520,9 +520,49 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     const [hd] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "hire");
     expect((hd!.context as { proposal: { fundingSourceId: string } }).proposal.fundingSourceId).toBe(second.id);
 
-    // A Synthetic model with no Synthetic source: a plain refusal naming Settings → Funding, and no card raised.
+    // A model change with no source named picks the same account order, never the current one when it can't pay.
+    // The agent is on a Synthetic source; moving it to a Claude model means the source can't pay, so account order decides.
+    const synthetic = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    await c.db.update(agents).set({ agentKind: "opencode", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic.id }).where(eq(agents.id, c.worker.id));
+    expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", harness: "claude", model: "claude-opus-4-5", reason: "Move up to Opus." } }))).toMatch(/waiting/);
+    const [md] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change" && x.status === "open");
+    expect((md!.context as { proposed: { fundingSourceId: string } }).proposed.fundingSourceId).toBe(second.id);
+
+    // An OpenAI model with no OpenAI source: a plain refusal naming Settings → Funding, and no card raised.
     const before = (await c.db.select().from(decisions)).length;
-    const bad = await client.callTool({ name: "propose_hire", arguments: { name: "Syn", harness: "opencode", provider: "synthetic", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", reason: "Trying Synthetic." } });
+    const bad = await client.callTool({ name: "propose_hire", arguments: { name: "Gpt", harness: "opencode", provider: "openai", model: "gpt-5", reason: "Trying the API." } });
+    expect(bad).toMatchObject({ isError: true });
+    expect(textOf(bad)).toContain("Settings → Funding");
+    expect((await c.db.select().from(decisions)).length).toBe(before);
+    await client.close();
+  });
+
+  it("picks each hire's paid from from its model in a team plan, and refuses when no source fits (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const synthetic = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const client = await c.mcp(c.ceo.id);
+    const plan = await client.callTool({
+      name: "propose_team",
+      arguments: {
+        covered: "The CEO covers planning.",
+        hires: [
+          { name: "Ada", template: "qa", harness: "claude", provider: "anthropic", model: "claude-opus-4-5", reason: "Tests the releases." },
+          { name: "Syn", template: "engineer", harness: "opencode", provider: "synthetic", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", reason: "Cheap routine work." },
+        ],
+      },
+    });
+    expect(textOf(plan)).toMatch(/team plan is waiting for the owner/);
+    const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "team_plan");
+    const ctx2 = d!.context as { hires: Array<{ name: string; fundingSourceId: string; fundingSourceName: string; fundingSourceKind: string }>; costLine: string };
+    expect(ctx2.hires.map((h) => h.name)).toEqual(["Ada", "Syn"]);
+    expect(ctx2.hires[0]).toMatchObject({ fundingSourceId: c.funding.id, fundingSourceName: "Claude Max", fundingSourceKind: "subscription" });
+    expect(ctx2.hires[1]).toMatchObject({ fundingSourceId: synthetic.id, fundingSourceName: "Synthetic", fundingSourceKind: "subscription" });
+    expect(d!.question).toContain("On your Claude Max: no extra cost");
+    expect(ctx2.costLine).toContain("On your Claude Max: no extra cost");
+
+    // A hire whose model no source can pay for refuses plainly and names Settings → Funding; no plan is raised.
+    const before = (await c.db.select().from(decisions)).length;
+    const bad = await client.callTool({ name: "propose_team", arguments: { covered: "x", hires: [{ name: "Bad", harness: "opencode", provider: "openai", model: "gpt-5", reason: "r" }] } });
     expect(bad).toMatchObject({ isError: true });
     expect(textOf(bad)).toContain("Settings → Funding");
     expect((await c.db.select().from(decisions)).length).toBe(before);

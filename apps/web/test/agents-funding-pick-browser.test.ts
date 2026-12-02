@@ -120,7 +120,7 @@ describe.skipIf(!built || !browser)("BOS-3335 Paid from follows the model in a r
       const ctx = await browser!.newContext({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, deviceScaleFactor: 1 });
       try {
         const page = await ctx.newPage();
-        await page.goto(`${base}/#/agents/c1`, { waitUntil: "networkidle" });
+        await page.goto(`${base}/#/agents/c1`, { waitUntil: "domcontentloaded" });
         // Before: the agent list.
         await page.waitForSelector(".agent-card .agent-name", { timeout: 15_000 }).catch(async (e: Error) => {
           const err = await page.evaluate(() => (window as unknown as { __ERR__?: string }).__ERR__ ?? document.body.innerText);

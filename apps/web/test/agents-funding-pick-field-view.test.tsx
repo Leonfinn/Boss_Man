@@ -68,4 +68,44 @@ describe("paid from follows the model (BOS-3335)", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
     await waitFor(() => expect(screen.getByText("Paid from changed: Claude Max → Synthetic.")).toBeTruthy());
   });
+
+  it("saves an agent stored with no source by setting the one its model fits, on a routine save (BOS-3335)", async () => {
+    // The edit form's save sends the source the model fits, so an agent stored with none is not left without one.
+    stub([agent({ model: "claude-opus-4-5", fundingSourceId: null })], [source("plan", "Claude Max", "anthropic")]);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    // Change an unrelated field so the form is dirty, then save with no model change.
+    fireEvent.change(screen.getByLabelText("Job title"), { target: { value: "Lead Engineer" } });
+    const save = () => screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await waitFor(() => expect(save().disabled).toBe(false));
+    fireEvent.click(save());
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")!;
+    expect(JSON.parse(String((patch[1] as RequestInit).body))).toMatchObject({ fundingSourceId: "plan" });
+  });
+
+  it("makes a move from a plan to pay-as-you-go ask for a second Save, then sends the confirmation (BOS-3335)", async () => {
+    // The agent sits on the Claude Max subscription; picking the pay-as-you-go source is a plan-to-payg move.
+    stub([agent({ model: "claude-opus-4-5", fundingSourceId: "plan" })], [source("plan", "Claude Max", "anthropic"), { id: "payg", name: "Anthropic API", kind: "api_payg", provider: "anthropic", monthlyGrantMicros: null }]);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    const select = (await screen.findByRole("combobox", { name: "Paid from" })) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "payg" } });
+    const save = () => screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await waitFor(() => expect(save().disabled).toBe(false));
+
+    // The first press only warns and asks for another; nothing is sent yet.
+    fireEvent.click(save());
+    expect(await screen.findByText(/Press Save again to confirm/)).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(false);
+
+    // The second press saves, carrying the owner's confirmation.
+    await waitFor(() => expect(save().disabled).toBe(false));
+    fireEvent.click(save());
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")!;
+    expect(JSON.parse(String((patch[1] as RequestInit).body))).toMatchObject({ fundingSourceId: "payg", confirmFunding: true });
+  });
 });

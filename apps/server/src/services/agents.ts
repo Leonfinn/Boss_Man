@@ -147,9 +147,13 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
    * says which provider serves it (BOS-3335), naming Settings → Funding to add one.
    */
   async function pickFundingSource(companyId: string, harness: string, provider: string, model: string): Promise<string> {
-    const byProvider = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, provider as FundingRow["provider"]));
-    if (!byProvider.length && modelFitProblem(harness, provider, model)) throw noSourceForModel(model, harness);
-    return deriveFundingSource(companyId, harness, provider, model, null);
+    const all = await db.select().from(fundingSources);
+    const fits = await fittingSources(companyId, harness, model, null, all);
+    // Nothing can pay for the model: one plain refusal naming Settings → Funding, whichever provider was named.
+    if (!fits.length) throw noSourceForModel(model, harness);
+    // The provider's own source comes first when it fits, else the first that can pay (a gateway listing the model).
+    const fit = fits.find((f) => f.provider === provider) ?? fits[0]!;
+    return fit.id;
   }
 
   /**
@@ -911,7 +915,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         const col = FIELD_COLUMN[c.field];
         if (!col) throw new AgentError(409, `A "${c.field}" change can't be undone.`);
         if (JSON.stringify(a[col] ?? null) !== JSON.stringify(c.after ?? null)) throw new AgentError(409, `${a.name}'s ${c.field} has changed again since; edit it instead.`);
-        await this.update(a.id, { [col]: c.before ?? null } as AgentPatch);
+        // Undo is the owner's own act on a change they can see in history, so it carries its own confirmation of a
+        // move back onto pay-as-you-go; otherwise the update's confirm check turns it into a dead end (BOS-3335).
+        await this.update(a.id, { [col]: c.before ?? null } as AgentPatch, null, { confirmFunding: true });
       }
       await db.update(agentChanges).set({ undoneAt: now() }).where(eq(agentChanges.id, c.id));
       return agent(a.id);

@@ -669,8 +669,9 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   };
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    // The model's own source is sent, so changing the model re-picks "paid from" on the same rule (BOS-3335). An
-    // untouched source (an agent stored with none still has none) is left out, so a routine save never sets one.
+    // The model's fitting source is sent, so changing the model re-picks "paid from" on the same rule (BOS-3335).
+    // A routine save on an agent stored with none still sets the one the model fits, so "paid from" follows the
+    // model without a second step; an agent whose source still fits keeps the one it has.
     const nextSource = picked?.id ?? (form.fundingSourceId || null);
     const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, ...(nextSource !== (a.fundingSourceId ?? null) ? { fundingSourceId: nextSource } : {}), agentKind: form.agentKind, workingHours: form.hours.on ? { days: [...form.hours.days].sort(), start: form.hours.start, end: form.hours.end, timeZone: form.hours.timeZone.trim() } : null };
     if (form.hours.on && !form.hours.days.length) {
