@@ -171,8 +171,20 @@ readable_problem() { # checkout folder: prints nothing when all is readable, els
 }
 # END readable-check
 
-now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+# BOS-3200: bash's own clock (the same UTC text `date -u` printed), so no program is started per call.
+now() { TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T\n' -1; }
 log() { ((DRY)) || printf '%s %s\n' "$(now)" "$*" >>"$LOG"; printf '%s\n' "$*"; }
+# BOS-3200: the value of KEY in the checkout's .env, as `grep -s '^KEY=' | tail -n 1 | cut -d= -f2-` gave it (the last
+# such line, everything after its first "="), read in bash so a tick starts no program for it. Empty when absent.
+env_file_value() { # key
+  local line v=""
+  if [[ -r $REPO/.env ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line == "$1="* ]]; then v=${line#*=}; fi
+    done <"$REPO/.env" 2>/dev/null || true
+  fi
+  printf '%s' "$v"
+}
 # JSON string literal for a value: escapes \ and ", writes newline/CR/tab as escapes and drops other control characters.
 jstr() {
   local s=$1
@@ -339,10 +351,10 @@ split_hash() {
 # checkout folder's name the way Compose normalises it. Empty if nothing can be told (the render then fails).
 compose_project() {
   local cid p=""
-  cid="$(compose ps -q db 2>/dev/null | head -n 1)" || cid=""
+  cid="$(service_container db)" || cid=""
   if [[ -n $cid ]]; then p="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$cid" 2>/dev/null)" || p=""; fi
   [[ -n $p ]] || p="${COMPOSE_PROJECT_NAME:-}"
-  [[ -n $p ]] || p="$(grep -s '^COMPOSE_PROJECT_NAME=' "$REPO/.env" | tail -1 | cut -d= -f2- | tr -d "'\"" || true)"
+  if [[ -z $p ]]; then p="$(env_file_value COMPOSE_PROJECT_NAME)"; p="${p//[\'\"]/}"; fi
   [[ -n $p ]] || p="$(basename "$(cd "$REPO" 2>/dev/null && pwd)" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
   printf '%s' "$p"
 }
@@ -373,14 +385,23 @@ render_hashes() { # commit project
   local commit=$1 project=$2 out="" rc=0
   prepare_render "$commit" "$project" || return 1
   out="$(cd "$RENDER_DIR" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT=compare timeout 120 docker compose --project-name "$project" config --hash '*' 2>>"$LOG")" || rc=$?
-  if ((rc != 0)) || ! grep -qE '^[A-Za-z0-9_.-]+ [0-9a-f]{8,}$' <<<"$out"; then
+  if ((rc != 0)) || ! hash_lines "$out"; then
     # An older Compose has no --hash: hash each service's block of the rendered file instead.
     out="$(cd "$RENDER_DIR" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT=compare timeout 120 docker compose --project-name "$project" config 2>>"$LOG" | split_hash)" || out=""
   fi
   rm -rf "$RENDER_DIR"
-  out="$(grep -E '^[A-Za-z0-9_.-]+ [0-9a-f]{8,}$' <<<"$out" || true)"
-  [[ -n $out ]] || { log "Service compare: the compose settings of ${commit:0:8} could not be rendered (see above); not comparing."; return 1; }
-  printf '%s\n' "$out"
+  hash_lines "$out" || { log "Service compare: the compose settings of ${commit:0:8} could not be rendered (see above); not comparing."; return 1; }
+  printf '%s' "$HASH_LINES"
+}
+# BOS-3200: the "service hash" lines of a text (what `grep -E` of this pattern kept), read in bash. Sets HASH_LINES, one
+# line each with its newline; returns 1 when there is none.
+HASH_LINE_RE='^[A-Za-z0-9_.-]+ [0-9a-f]{8,}$'
+hash_lines() { # text
+  local l; HASH_LINES=""
+  while IFS= read -r l || [[ -n $l ]]; do
+    if [[ $l =~ $HASH_LINE_RE ]]; then HASH_LINES+="$l"$'\n'; fi
+  done <<<"$1"
+  [[ -n $HASH_LINES ]]
 }
 
 # Names whose hash differs between two "service hash" lists, including services that were added or removed.
@@ -539,34 +560,51 @@ syntax_symlinks() { # head commit: Dockerfile-named symlinks at either commit, o
 # BOS-2974: with ROOT_SCRIPTS=approve, a root-run script in the range that bash cannot parse is not taken in. Only the deployer
 # script has a copy to put back; the others run from the checkout, so a broken deploy.sh would sit there and be the first thing
 # the fixing deploy runs. Refusing the range before the checkout moves is the way back. Read-only; same parser the script runs under.
-root_unparsable_files() { # head commit: changed root-run scripts (at commit) that fail bash -n, one path per line
+root_unparsable_files() { # head commit [names]: changed root-run scripts (at commit) that fail bash -n, one path per line
   [[ $ROOT_SCRIPTS == approve ]] || return 0
-  local p
+  local p names="${3-}" # BOS-3200: needs_hand passes the `git diff --name-only` it already ran, so it is not run twice
+  [[ $# -ge 3 ]] || names="$(g diff --name-only "$1" "$2")"
   while IFS= read -r p; do
     [[ $p =~ $ROOT_RE ]] || continue
     [[ $p == scripts/host-deployer.sh ]] && continue # install-deployer.sh parses it and keeps the old copy
     g cat-file -e "$2:$p" 2>/dev/null || continue # deleted in the range: nothing to parse
     g show "$2:$p" 2>/dev/null | bash -n 2>/dev/null || printf '%s\n' "$p"
-  done < <(g diff --name-only "$1" "$2")
+  done <<<"$names"
+}
+
+# BOS-3200: `grep -E` (keep) or `grep -Ev` (drop) of a regex over a text, in bash so no program is started: sets LINES_OUT,
+# the kept lines without the final newline (what a command substitution of the grep gave).
+filter_lines() { # keep|drop regex text
+  local l; LINES_OUT=""
+  [[ -n $3 ]] || return 0
+  while IFS= read -r l || [[ -n $l ]]; do
+    if [[ $l =~ $2 ]]; then
+      if [[ $1 == keep ]]; then LINES_OUT+="${LINES_OUT:+$'\n'}$l"; fi
+    elif [[ $1 == drop ]]; then
+      LINES_OUT+="${LINES_OUT:+$'\n'}$l"
+    fi
+  done <<<"$3"
 }
 
 needs_hand() { # head commit
-  local head=$1 commit=$2 paths cand syn bad key="$1 $2"
+  local head=$1 commit=$2 allpaths paths cand syn bad key="$1 $2"
   if [[ -n ${HAND_CACHE[$key]+x} ]]; then
     HAND_FILES="${HAND_CACHE[$key]%%$'\x01'*}" HAND_REASON="${HAND_CACHE[$key]#*$'\x01'}"
     [[ -n $HAND_FILES ]]; return
   fi
-  paths="$(g diff --name-only "$head" "$commit" | { grep -Ev "$NOT_INFRA" || true; })"
-  HAND_FILES="$(grep -E "$INFRA" <<<"$paths" | { grep -Ev "$COMPOSE_FILES" || true; } || true)" HAND_REASON=""
-  syn="$(syntax_changed_files "$head" "$commit" | sort -u)"
-  if [[ -n $syn ]]; then HAND_FILES+="${HAND_FILES:+$'\n'}$syn"; fi
-  cand="$(grep -E "$COMPOSE_FILES" <<<"$paths" || true)"
+  allpaths="$(g diff --name-only "$head" "$commit")"
+  filter_lines drop "$NOT_INFRA" "$allpaths"; paths=$LINES_OUT
+  filter_lines keep "$INFRA" "$paths"; filter_lines drop "$COMPOSE_FILES" "$LINES_OUT"
+  HAND_FILES=$LINES_OUT HAND_REASON=""
+  syn="$(syntax_changed_files "$head" "$commit")"
+  if [[ -n $syn ]]; then syn="$(sort -u <<<"$syn")"; HAND_FILES+="${HAND_FILES:+$'\n'}$syn"; fi
+  filter_lines keep "$COMPOSE_FILES" "$paths"; cand=$LINES_OUT
   if [[ -n $cand ]] && compose_hand_reason "$head" "$commit"; then
     HAND_FILES+="${HAND_FILES:+$'\n'}$cand"
   else
     HAND_REASON=""
   fi
-  bad="$(root_unparsable_files "$head" "$commit")"
+  bad="$(root_unparsable_files "$head" "$commit" "$allpaths")"
   if [[ -n $bad ]]; then
     HAND_FILES+="${HAND_FILES:+$'\n'}$bad"
     HAND_REASON+="${HAND_REASON:+; }$(paste -sd, - <<<"$bad") does not parse (bash -n fails), so it was not taken in; no way back is needed because nothing moved"
@@ -575,7 +613,11 @@ needs_hand() { # head commit
   [[ -n $HAND_FILES ]]
 }
 
-service_container() { compose ps -q "$1" 2>/dev/null | head -n 1 || true; } # service: its container id, empty if none
+service_container() { # service: its container id (the first line), empty if none; no `head` started (BOS-3200)
+  local o
+  o="$(compose ps -q "$1" 2>/dev/null)" || true
+  printf '%s\n' "${o%%$'\n'*}"
+}
 
 # A service is "pending" when the live checkout's settings for it differ from what it last ran with and it has not been
 # recreated since: the container id is the proof (a recreate gives a new one, a plain restart or reboot keeps it). The
@@ -819,6 +861,7 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
 # reporter asks for a read this function does not record. The add-on list is the reporter's own; keep both the same.
 ADDON_SERVICES="tailscale:tailscale ntfy:ntfy penpot:penpot-frontend" # add-on name:Compose service label
 have_docker() { command -v docker >/dev/null 2>&1; }
+# shellcheck disable=SC2317 # BOS-3200: report_docker_facts now makes the same key with its own dk_k (hashed once per read); scripts/host-report.test.sh checks the keys it records equal the reporter's
 dk_key() { printf 'docker.%s' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"; }
 report_docker_facts() { # dir
   local dir=$1 ids_nonrunning="" cid cstate_str fmt ncont sids sid svcname pair name
@@ -827,20 +870,38 @@ report_docker_facts() { # dir
   fmt="$fmt_ps"
   # Every read here is the same call the reporter's block makes through docker_read, recorded under the same name
   # (dk_key), so the reporter reads exactly what root saw. Order and fixed --format strings match the block.
+  # BOS-3200: the key (dk_key's text, from the same hash) is worked out once per distinct read and kept, where it was
+  # worked out again to read each file back, and the files are read back by bash (`$(<file)`), not `cat` and `head`.
+  local -A keys=()
+  local DK_K="" DK_OUT=""
+  dk_k() { # docker args: sets DK_K to dk_key of them
+    local ck h
+    printf -v ck '%s\x1f' "$@"
+    if [[ -z ${keys[$ck]+x} ]]; then h="$(printf '%s\0' "$@" | sha256sum)"; keys[$ck]="docker.${h:0:24}"; fi
+    DK_K=${keys[$ck]}
+  }
+  dk_read() { # docker args: sets DK_OUT to what dkr recorded for that read (empty when it recorded nothing)
+    DK_OUT=""; dk_k "$@"
+    if [[ -r $dir/$DK_K.txt ]]; then DK_OUT="$(<"$dir/$DK_K.txt")" || DK_OUT=""; fi
+  }
   dkr() { # docker args: one read, recorded under its key (a failed read records nothing)
-    local k out
-    k="$(dk_key "$@")"; out="$(timeout 10 docker "$@" 2>/dev/null)" || return 0
-    printf '%s' "$out" >"$dir/$k.txt" 2>/dev/null || true
+    local out
+    dk_k "$@"; out="$(timeout 10 docker "$@" 2>/dev/null)" || return 0
+    printf '%s' "$out" >"$dir/$DK_K.txt" 2>/dev/null || true
   }
   dkr ps -a --filter label=com.docker.compose.project --format "$fmt"
   dkr ps -a --filter label=boss-man.launcher=1 --format "$fmt"
   local listing
   # BOS-2890: a newline between the two reads. Each recorded file has no trailing newline, so gluing them would run
   # the last Compose row into the first launcher row and drop the first launcher runner out of the counts.
-  listing="$(printf '%s\n' "$(cat "$dir/$(dk_key ps -a --filter label=com.docker.compose.project --format "$fmt").txt" 2>/dev/null)" "$(cat "$dir/$(dk_key ps -a --filter label=boss-man.launcher=1 --format "$fmt").txt" 2>/dev/null)")"
+  local lst_a lst_b
+  dk_read ps -a --filter label=com.docker.compose.project --format "$fmt"; lst_a=$DK_OUT
+  dk_read ps -a --filter label=boss-man.launcher=1 --format "$fmt"; lst_b=$DK_OUT
+  listing="$lst_a"$'\n'"$lst_b"
+  while [[ $listing == *$'\n' ]]; do listing=${listing%$'\n'}; done # as the `$(printf …)` it was dropped trailing newlines
   while IFS=$'\t' read -r cid _ cstate_str _; do
     [[ $cid =~ ^[0-9a-f]{6,64}$ && $cstate_str != running ]] && ids_nonrunning+=" $cid"
-  done < <(printf '%s\n' "$listing")
+  done <<<"$listing"
   # The exit code, the restart policy and the health start period, per id the listing names. Health reads are made for
   # every id (a running container can be unhealthy); the rest only for the stopped ones.
   # shellcheck disable=SC2016 # the braces are a Go template for docker, not shell expansion
@@ -857,14 +918,14 @@ report_docker_facts() { # dir
   # Restart counts (max), for every container of a compose project.
   dkr ps -aq --filter label=com.docker.compose.project
   local ids
-  ids="$(cat "$dir/$(dk_key ps -aq --filter label=com.docker.compose.project).txt" 2>/dev/null)"
+  dk_read ps -aq --filter label=com.docker.compose.project; ids=$DK_OUT
   if [[ -n ${ids//[[:space:]]/} ]]; then
     # shellcheck disable=SC2086 # docker's own ids, one per line
     dkr inspect -f '{{.RestartCount}}' $ids
   fi
   # The ntfy add-on: its name, its networks and start time, its subscriber count, and whether a server shares a network.
   dkr ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'
-  ncont="$(head -n1 "$dir/$(dk_key ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}').txt" 2>/dev/null)"
+  dk_read ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'; ncont=${DK_OUT%%$'\n'*} # the first line
   if [[ $ncont =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]; then
     # shellcheck disable=SC2016 # Go template
     dkr inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$ncont"
@@ -877,7 +938,7 @@ report_docker_facts() { # dir
   done
   sids=""
   for svcname in server server-blue server-green; do
-    sids+="$(cat "$dir/$(dk_key ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}').txt" 2>/dev/null) "
+    dk_read ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}'; sids+="$DK_OUT "
   done
   for sid in $sids; do
     # shellcheck disable=SC2016 # Go template
@@ -888,10 +949,11 @@ report_docker_facts() { # dir
     name="${pair%%:*}" svc="${pair#*:}"
     dkr ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'
     if [[ $name == tailscale ]] && ! command -v tailscale >/dev/null 2>&1; then
-      local tids
-      tids="$(cat "$dir/$(dk_key ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}').txt" 2>/dev/null)"
-      if grep -q ' running$' <<<"$tids"; then
-        dkr exec "$(head -n1 <<<"$tids" | cut -d' ' -f1)" tailscale status --json
+      local tids tre=$' running(\n|$)' tfirst # a line ending in " running" (it was a grep, a head and a cut)
+      dk_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'; tids=$DK_OUT
+      if [[ $tids =~ $tre ]]; then
+        tfirst=${tids%%$'\n'*}
+        dkr exec "${tfirst%% *}" tailscale status --json
       fi
     fi
   done
@@ -1174,8 +1236,20 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
 # Works on any Linux host: /proc/meminfo, plus a container memory limit it doesn't show (an LXC without lxcfs).
 # ---------------------------------------------------------------------------------------------------
 MEM_TOTAL="" MEM_AVAIL="" SWAP_TOTAL="" SWAP_USED="" NEED_MB="" NEED_FROM="" NEW_SERVER_MB="" LIVE_SERVER_MB="" HOLDING=""
-num_file() { local v; v="$(head -c 64 "$1" 2>/dev/null)" || return 0; v="${v//[[:space:]]/}"; if [[ $v =~ ^[0-9]{1,20}$ ]]; then printf '%s' "$v"; fi; }
-meminfo_kb() { local v; v="$(awk -v k="$1:" '$1 == k { print $2; exit }' "$MEMINFO" 2>/dev/null)" || return 0; if [[ $v =~ ^[0-9]{1,15}$ ]]; then printf '%s' "$v"; fi; }
+# BOS-3200: these three read in bash what `head -c 64` and `awk '$1 == key { print $2; exit }'` read, so a tick starts no
+# program for the memory figures. An unreadable or missing file gives nothing, as before.
+num_file() { # file: the first 64 characters of it, white space dropped, when they are only digits
+  local v=""
+  IFS= read -r -d '' -n 64 v 2>/dev/null <"$1" || true
+  v="${v//[[:space:]]/}"; if [[ $v =~ ^[0-9]{1,20}$ ]]; then printf '%s' "$v"; fi
+}
+second_field() { # file key: the second field of the first line whose first field is key; nothing when absent or unreadable
+  local k v _
+  { while read -r k v _ || [[ -n $k ]]; do
+      if [[ $k == "$2" ]]; then printf '%s' "$v"; return 0; fi
+    done <"$1"; } 2>/dev/null || true
+}
+meminfo_kb() { local v; v="$(second_field "$MEMINFO" "$1:")"; if [[ $v =~ ^[0-9]{1,15}$ ]]; then printf '%s' "$v"; fi; }
 
 read_memory() { # sets MEM_TOTAL, MEM_AVAIL, SWAP_TOTAL, SWAP_USED in MB; left empty when this host can't say
   local t a f b c max cur st sf
@@ -1198,7 +1272,7 @@ read_memory() { # sets MEM_TOTAL, MEM_AVAIL, SWAP_TOTAL, SWAP_USED in MB; left e
     max="$(num_file "$CGROUP_DIR/memory/memory.limit_in_bytes")" cur="$(num_file "$CGROUP_DIR/memory/memory.usage_in_bytes")"
     stat="$CGROUP_DIR/memory/memory.stat" key=total_inactive_file
   fi
-  inact="$(awk -v k="$key" '$1 == k { print $2; exit }' "$stat" 2>/dev/null)" || inact=""
+  inact="$(second_field "$stat" "$key")"
   if [[ -n $cur && $inact =~ ^[0-9]{1,20}$ ]] && ((inact < cur)); then cur=$((cur - inact)); fi
   if [[ -n $max && -n $cur ]] && ((max / 1048576 < MEM_TOTAL)); then
     MEM_TOTAL=$((max / 1048576))
@@ -1246,7 +1320,7 @@ need_memory() { # sets NEED_MB (free memory an update needs) and NEED_FROM (wher
   if bluegreen_enabled; then # the new colour runs beside the live one until the window ends: room for a second server
     [[ $fresh =~ ^[0-9]{1,7}$ ]] || fresh=4096
     server=$((10#$fresh)) NEED_FROM=fresh
-    lim="${BOSSMAN_SERVER_MEMORY:-$(grep -s '^BOSSMAN_SERVER_MEMORY=' "$REPO/.env" | tail -n 1 | cut -d= -f2- || true)}"
+    lim="${BOSSMAN_SERVER_MEMORY:-$(env_file_value BOSSMAN_SERVER_MEMORY)}"
     cap="$(to_mb "$lim")"
     if [[ -n $cap ]] && ((cap > 0 && cap < server)); then server=$cap NEED_FROM=limit; fi # the cap is all it can ever take
     NEW_SERVER_MB=$server
@@ -1335,7 +1409,7 @@ do_update_runner() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" scripts/update-runner.
 # ---------------------------------------------------------------------------------------------------
 bluegreen_enabled() {
   local cf="${COMPOSE_FILE:-}"
-  [[ -n $cf ]] || cf="$(grep -s '^COMPOSE_FILE=' "$REPO/.env" | tail -1 | cut -d= -f2- || true)"
+  [[ -n $cf ]] || cf="$(env_file_value COMPOSE_FILE)"
   [[ $cf == *truenas-bluegreen.yml* ]]
 }
 # BOSSMAN_DEPLOYER is exported so the compose file mounts the very folder this script writes to.
@@ -1345,9 +1419,12 @@ INCLUDE="$D/proxy/active.caddy"
 
 # The colour the proxy sends traffic to, read from the include. Fails if it is missing or unreadable.
 live_colour() {
-  local c
+  local c="" line
   [[ -f $INCLUDE && ! -L $INCLUDE ]] || return 1
-  c="$(sed -n 's/^[[:space:]]*reverse_proxy server-\(blue\|green\)\(-front\)\{0,1\}:.*/\1/p' "$INCLUDE" | head -1)"
+  # BOS-3200: the first line "reverse_proxy server-blue|green[-front]:…", read in bash (it was a sed and a head).
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^[[:space:]]*reverse_proxy\ server-(blue|green)(-front)?: ]]; then c=${BASH_REMATCH[1]}; break; fi
+  done <"$INCLUDE" 2>/dev/null || true
   [[ -n $c ]] && echo "$c"
 }
 
