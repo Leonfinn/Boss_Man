@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ATTACH_FIRST, figureText, HARNESSES, harnessLabel, modelFitProblem, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, type AlwaysTtl, type StepPiece, type StepSource } from "@boss-man/shared";
+import { ATTACH_FIRST, figureText, HARNESSES, harnessLabel, modelFitProblem, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 import { art } from "../brand";
 import { copyText } from "../clipboard";
@@ -495,6 +495,9 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   const [form, setForm] = useState<ModelConfigView>(proposed ?? { harness: "claude", provider: "anthropic", model: "", fundingSourceId: "" });
   if (!before || !proposed) return null;
   const fitProblem = modelFitProblem(form.harness, form.provider, form.model);
+  // BOS-3384: the proposed (or, while editing, the edited) setup, checked for a price before the owner approves.
+  const checked = editing ? form : proposed;
+  const unpriced = unpricedModelWarning(checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.kind : undefined, checked.model);
   const paidFrom = (c: ModelConfigView) => c.fundingSourceName ?? sources.data?.find((s) => s.id === c.fundingSourceId)?.name ?? c.fundingSourceId;
   const rows: Array<[string, string, string]> = [
     ["Harness", harnessLabel(before.harness), harnessLabel(proposed.harness)],
@@ -504,6 +507,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   ];
   return (
     <div style={{ marginTop: 8 }}>
+      {unpriced && <p className="error" role="status">{unpriced}</p>}
       <table className="table" aria-label="Current and proposed model setup">
         <thead>
           <tr>
@@ -1468,6 +1472,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     {role ? <span className="muted"> · {role}</span> : null}
                                     {h.reason ? <span style={{ display: "block" }}>{h.reason}</span> : null}
                                     {h.fundingSourceKind === "subscription" && h.fundingSourceName ? <span className="muted" style={{ display: "block" }}>On your {h.fundingSourceName}: no extra cost</span> : payg ? <span className="muted" style={{ display: "block" }}>Pay as you go: you pay for the time they work</span> : null}
+                                    {unpricedModelWarning(h.fundingSourceKind, h.model) && <span className="error" style={{ display: "block" }}>{unpricedModelWarning(h.fundingSourceKind, h.model)}</span>}
                                     {h.skills?.length ? <span className="muted" style={{ display: "block" }}>Gets from the start: {h.skills.join(", ")}</span> : null}
                                     {(h.harness || h.provider || h.model || h.fundingSourceName) && (
                                       <details style={{ marginTop: 2 }}>

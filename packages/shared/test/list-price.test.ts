@@ -1,6 +1,6 @@
 // BOS-1866: the list-price table and the band a recorded cost must sit in.
 import { describe, expect, it } from "vitest";
-import { checkRunCost, embeddingPriceFor, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost, standardCostMicros } from "../src/list-price.js";
+import { checkRunCost, embeddingPriceFor, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost, standardCostMicros, unpricedModelWarning } from "../src/list-price.js";
 
 const M = 1_000_000;
 
@@ -131,5 +131,19 @@ describe("embeddingPriceFor", () => {
     // A chat model or an unknown embedding model has no embedding price: its call is recorded with tokens and no cost.
     expect(embeddingPriceFor("some/model")).toBeNull();
     expect(embeddingPriceFor(null)).toBeNull();
+  });
+});
+
+describe("unpricedModelWarning (BOS-3384)", () => {
+  const line = "Boss Man has no price for this model: its cost won't be counted.";
+  it("warns for an unpriced model on a source measured in dollars", () => {
+    for (const kind of ["api_credit", "api_payg", "usage_credits"]) expect(unpricedModelWarning(kind, "ollama/kimi-k3.1-pro")).toBe(line);
+  });
+  it("stays quiet on a subscription, no source, no model, or a priced model", () => {
+    expect(unpricedModelWarning("subscription", "kimi-k3.1-pro")).toBeNull();
+    expect(unpricedModelWarning(undefined, "kimi-k3.1-pro")).toBeNull();
+    expect(unpricedModelWarning("api_payg", "")).toBeNull();
+    expect(unpricedModelWarning("api_payg", "default")).toBeNull();
+    expect(unpricedModelWarning("api_payg", "claude-opus-4-5")).toBeNull();
   });
 });

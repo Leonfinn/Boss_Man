@@ -53,6 +53,28 @@ describe("hire form", () => {
   });
 });
 
+describe("unpriced model warning (BOS-3384)", () => {
+  it("shows the warning on the hire form for a pay-as-you-go source and an unpriced model, and not for a priced one", async () => {
+    const sources = [{ id: "s1", name: "Ollama Cloud", kind: "api_payg", provider: "ollama" }];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const body = url.includes("agent-templates") ? { templates: [tpl("engineer", "Engineer")] } : url.includes("funding-sources") ? sources : url.includes("/models") ? { runner: {}, api: [] } : [];
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
+    const funding = await screen.findByLabelText("Paid from");
+    await waitFor(() => expect(funding.querySelectorAll("option").length).toBe(2));
+    fireEvent.change(funding, { target: { value: "s1" } });
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/kimi-k3.1-pro" } });
+    expect(screen.getByText("Boss Man has no price for this model: its cost won't be counted.")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
+    expect(screen.queryByText(/has no price for this model/)).toBeNull();
+  });
+});
+
 describe("Refresh models", () => {
   it("asks the server to probe the runner and says what came back", async () => {
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
