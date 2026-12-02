@@ -188,6 +188,23 @@ describe("semantic wiki search", () => {
     expect(rows.every((r) => r.inputTokens === 1000)).toBe(true);
   });
 
+  it("starts recording once a funding source is added, after embeds that had none (BOS-3334 review)", async () => {
+    const s = await setup();
+    const { fundingSources, costEvents } = await import("../src/db/schema.js");
+    await s.settings();
+    // The owner turned on wiki search before adding the key as a funding source: these calls have nowhere to go.
+    await s.write("Security", "## Login\nlogin steps");
+    await s.bossCosts.flush();
+    expect(await s.db.select().from(costEvents)).toHaveLength(0);
+    // Adding the source later must take effect without a restart: a "no source" is never cached.
+    const [source] = await s.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter", secretId: s.secretId }).returning();
+    await s.write("Security", "## Login\nlogin steps changed");
+    await s.bossCosts.flush();
+    const rows = await s.db.select().from(costEvents);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.fundingSourceId === source!.id)).toBe(true);
+  });
+
   it("records tokens and no guessed cost for an embedding model with no known price (BOS-3334)", async () => {
     const s = await setup();
     const { fundingSources, costEvents } = await import("../src/db/schema.js");

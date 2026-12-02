@@ -41,6 +41,12 @@ export type BossUsage = { providerMicros?: number | null; tokens?: BossTokens | 
 export const BOSS_CALL_BATCH = 500;
 /** How long a cost row waits in the buffer, so a burst of embedding calls is one insert (BOS-3334). */
 export const BOSS_CALL_FLUSH_MS = 2_000;
+/**
+ * How long a found funding source is reused before it is looked up again. Short, because the owner can move a
+ * key between funding sources (or add the source after the key was already in use) and the row must follow
+ * (BOS-3334 review).
+ */
+export const BOSS_CALL_SOURCE_TTL_MS = 60_000;
 
 type Pending = typeof costEvents.$inferInsert;
 
@@ -59,20 +65,26 @@ export function bossCallCost(call: BossCall): number | null {
   return null;
 }
 
-export function bossCostService(db: Db, deps: { log?: (m: string) => void; flushMs?: number } = {}) {
+export function bossCostService(db: Db, deps: { log?: (m: string) => void; flushMs?: number; sourceTtlMs?: number; now?: () => number } = {}) {
   const log = deps.log ?? (() => {});
   const flushMs = deps.flushMs ?? BOSS_CALL_FLUSH_MS;
+  const sourceTtlMs = deps.sourceTtlMs ?? BOSS_CALL_SOURCE_TTL_MS;
+  const now = deps.now ?? (() => Date.now());
   // shortcut: the batch lives in this process; lost on restart, harmless because a few cents of a burst is not worth a job table.
   let buffer: Pending[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
-  // shortcut: the funding source for a key is cached for the life of the process; lost on restart, harmless because it is
-  // only a label on future rows and the lookup is cheap.
-  const sourceCache = new Map<string, string | null>();
+  // shortcut: a found funding source is reused for a short while (BOSS_CALL_SOURCE_TTL_MS); a "not found" is never
+  // cached, because the owner may add the source after the key was already in use (BOS-3334 review).
+  const sourceCache = new Map<string, { id: string; at: number }>();
+  // A warning per company and caller, not one per embedding batch, for the owner who has no funding source yet.
+  const warnedMissing = new Set<string>();
 
   /** The id of the funding source that holds the key: by its secret, then the provider, then the company's grant. */
   async function sourceFor(call: BossCall): Promise<string | null> {
     const cacheKey = `${call.secretId ?? ""}|${call.provider ?? ""}|${call.envName ?? ""}|${call.companyId}`;
-    if (sourceCache.has(cacheKey)) return sourceCache.get(cacheKey)!;
+    const hit = sourceCache.get(cacheKey);
+    if (hit && now() - hit.at < sourceTtlMs) return hit.id;
+    if (hit) sourceCache.delete(cacheKey);
     let id: string | null = null;
     if (call.secretId) {
       const [bySecret] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.secretId, call.secretId)).limit(1);
@@ -98,7 +110,8 @@ export function bossCostService(db: Db, deps: { log?: (m: string) => void; flush
         .limit(1);
       id = byGrant?.id ?? null;
     }
-    sourceCache.set(cacheKey, id);
+    // Never cache a miss: the source may be added, or the key moved, at any time (BOS-3334 review).
+    if (id) sourceCache.set(cacheKey, { id, at: now() });
     return id;
   }
 
@@ -110,6 +123,9 @@ export function bossCostService(db: Db, deps: { log?: (m: string) => void; flush
     try {
       for (let i = 0; i < rows.length; i += BOSS_CALL_BATCH) await db.insert(costEvents).values(rows.slice(i, i + BOSS_CALL_BATCH));
     } catch (err) {
+      // A cached source can go stale (deleted, or its key moved) and a foreign-key failure would drop whole
+      // batches until a restart: clear it so the next call looks the source up again (BOS-3334 review).
+      sourceCache.clear();
       log(`boss call cost: could not record ${rows.length} row(s): ${(err as Error).message}`);
     }
   }
@@ -129,9 +145,15 @@ export function bossCostService(db: Db, deps: { log?: (m: string) => void; flush
       try {
         const fundingSourceId = await sourceFor(call);
         if (!fundingSourceId) {
-          log(`boss call cost: no funding source holds the key for ${call.caller}`);
+          // Once per company and caller, not once per embedding batch (BOS-3334 review).
+          const warnKey = `${call.companyId}|${call.caller}`;
+          if (!warnedMissing.has(warnKey)) {
+            warnedMissing.add(warnKey);
+            log(`boss call cost: no funding source holds the key for ${call.caller} (company ${call.companyId}); will record once one does`);
+          }
           return;
         }
+        warnedMissing.delete(`${call.companyId}|${call.caller}`);
         const micros = bossCallCost(call);
         buffer.push({
           fundingSourceId,
