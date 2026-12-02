@@ -988,6 +988,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2555: the owner's feed flag when a card answer's result never reached them.
     notify: (n) => notes.notify(n),
     homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    // BOS-3345: the unreleased review hold and "nothing is running" raise through the stuck-work ledger (built below; resolved per pass).
+    fault: (f) => ledger.raiseDetected(f),
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
