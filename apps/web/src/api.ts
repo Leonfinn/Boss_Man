@@ -428,6 +428,8 @@ export type FundingStatus = {
     agentsOthers?: { tokens: number; costMicros: number; share: number; count: number } | null;
     projects: Array<{ id: string | null; name: string; company: string | null; tokens: number; costMicros: number; share: number; engagement: boolean }>;
     projectsOthers?: { tokens: number; costMicros: number; share: number; count: number } | null;
+    /** Boss Man's own calls outside an agent run (BOS-3334), by what made them: wiki embeddings, the second opinion. */
+    bossCalls?: Array<{ caller: string; label: string; tokens: number; costMicros: number; share: number }>;
   };
   /** The last 8 weeks, newest first: plan use at each reset, spend and the times work was held for this source's quota. */
   weeks?: Array<{

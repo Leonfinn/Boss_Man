@@ -45,7 +45,7 @@ async function setup(failing = { on: false }) {
     return r.page;
   };
   const rows = () => t!.db.select().from(wikiSectionEmbeddings);
-  return { ...built, company: company.id, req, settings, write, rows, inputs, auth, fetchFn, failing };
+  return { ...built, db, company: company.id, req, settings, write, rows, inputs, auth, fetchFn, failing, secretId: secret.secret.id };
 }
 
 describe("semantic wiki search", () => {
@@ -148,5 +148,56 @@ describe("semantic wiki search", () => {
     s.failing.on = false;
     await s.write("Security", "## Login\nlogin steps changed");
     expect((await view()).status.lastError).toBeNull();
+  });
+
+  it("records each embedding call as a cost against the key's funding source, priced from the price list (BOS-3334)", async () => {
+    const s = await setup();
+    // A funding source that holds the embeddings key, so the call's cost has somewhere to go.
+    const { fundingSources, costEvents } = await import("../src/db/schema.js");
+    const [source] = await s.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter", secretId: s.secretId }).returning();
+    await s.settings();
+    await s.write("Security", "## Authentication\nusers prove who they are with a password");
+    await s.bossCosts.flush();
+    const rows = await s.db.select().from(costEvents);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.caller === "wiki_embeddings")).toBe(true);
+    expect(rows.every((r) => r.fundingSourceId === source!.id)).toBe(true);
+    // gemini-embedding-001 is $0.15 per million input tokens, so a call's cost is its input tokens × 0.15 micro-dollars.
+    expect(rows.every((r) => r.costMicros === Math.round((r.inputTokens ?? 0) * 0.15))).toBe(true);
+    // The key never appears in anything recorded.
+    expect(JSON.stringify(rows)).not.toContain(KEY);
+  });
+
+  it("uses the provider's own cost figure when its reply gives one (BOS-3334)", async () => {
+    const s = await setup();
+    const { fundingSources, costEvents } = await import("../src/db/schema.js");
+    const [source] = await s.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter", secretId: s.secretId }).returning();
+    // An OpenRouter reply that reports its own charge.
+    s.fetchFn.mockImplementation((async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: body.input.map((text, index) => ({ index, embedding: fakeVector(text) })), usage: { prompt_tokens: 1000, cost: 0.00025 } });
+    }) as unknown as typeof fetch);
+    await s.settings();
+    await s.write("Security", "## Login\nlogin steps");
+    await s.bossCosts.flush();
+    const rows = await s.db.select().from(costEvents);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.fundingSourceId === source!.id)).toBe(true);
+    // 0.00025 dollars is 250 micro-dollars, the provider's figure, not the price list's (1000 × 0.15 = 150).
+    expect(rows.every((r) => r.costMicros === 250)).toBe(true);
+    expect(rows.every((r) => r.inputTokens === 1000)).toBe(true);
+  });
+
+  it("records tokens and no guessed cost for an embedding model with no known price (BOS-3334)", async () => {
+    const s = await setup();
+    const { fundingSources, costEvents } = await import("../src/db/schema.js");
+    await s.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter", secretId: s.secretId });
+    await s.settings({ model: "some-vendor/mystery-embed" });
+    await s.write("Security", "## Login\nlogin steps");
+    await s.bossCosts.flush();
+    const rows = await s.db.select().from(costEvents);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.costMicros === 0)).toBe(true);
+    expect(rows.every((r) => (r.inputTokens ?? 0) > 0)).toBe(true);
   });
 });
