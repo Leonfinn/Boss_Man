@@ -467,4 +467,33 @@ if [[ ! -r $NR/src/.env ]]; then # (a user that reads any file, such as root, ca
 fi
 chmod 600 "$NR/src/.env"
 
+# 9. BOS-3364: root hands the reporter whether this host is blue/green and which colour leads, from the deployer's own
+# reading (its COMPOSE_FILE and the include it wrote), so a reporter that cannot open a private .env still hides the idle
+# colour. Root's functions are taken from the deployer as they are; the colour comes from a made-up include.
+bg_fns="$(sed -n '/^bluegreen_enabled() {/,/^}/p;/^live_colour() {/,/^}/p;/^report_bluegreen_facts() {/,/^}/p' "$here/host-deployer.sh")"
+[[ $bg_fns == *"report_bluegreen_facts() {"* && $bg_fns == *"live_colour() {"* && $bg_fns == *"bluegreen_enabled() {"* ]] || fail "the blue/green functions are not in host-deployer.sh"
+BGD="$T/bgfacts"; mkdir -p "$BGD/proxy"; : >"$BGD/.env"
+bg_run() { # compose-file-list, include text: prints BG=<value>;COLOUR=<value>
+  printf '%s' "$2" >"$BGD/proxy/active.caddy"
+  # shellcheck disable=SC2034 # REPO, INCLUDE and COMPOSE_FILE are read by the eval'd functions
+  (REPO="$BGD"; INCLUDE="$BGD/proxy/active.caddy"; COMPOSE_FILE="$1"; eval "$bg_fns"; report_bluegreen_facts; printf 'BG=%s;COLOUR=%s\n' "$BOSSMAN_REPORT_BLUEGREEN" "$BOSSMAN_REPORT_LIVE_COLOUR")
+}
+inc_front=$'# Written by host-deployer.sh. Do not edit. Live colour: green\n(active) {\n\treverse_proxy server-green-front:{args[0]} {\n\t}\n}\n'
+inc_old=$'(active) {\n\treverse_proxy server-blue:{args[0]} {\n\t}\n}\n'
+[[ $(bg_run "docker-compose.yml:deploy/truenas-bluegreen.yml" "$inc_front") == "BG=yes;COLOUR=green" ]] || fail "root did not hand over blue/green and green (front form)"
+[[ $(bg_run "docker-compose.yml:deploy/truenas-bluegreen.yml" "$inc_old") == "BG=yes;COLOUR=blue" ]] || fail "root did not hand over blue/green and blue (old form)"
+# Not blue/green: nothing is handed over, even when an include is lying around.
+[[ $(bg_run "docker-compose.yml" "$inc_front") == "BG=;COLOUR=" ]] || fail "a host without the blue/green overlay must hand over nothing"
+# The setting lives in the checkout's .env, not in root's environment (the usual install): root reads it there.
+printf 'COMPOSE_FILE=docker-compose.yml:deploy/truenas-bluegreen.yml\n' >"$BGD/.env"
+bg_env_run() { printf '%s' "$1" >"$BGD/proxy/active.caddy"
+  # shellcheck disable=SC2034 # REPO and INCLUDE are read by the eval'd functions
+  (REPO="$BGD"; INCLUDE="$BGD/proxy/active.caddy"; unset COMPOSE_FILE; eval "$(sed -n '/^env_file_value() {/,/^}/p' "$here/host-deployer.sh")"; eval "$bg_fns"; report_bluegreen_facts; printf 'BG=%s;COLOUR=%s\n' "$BOSSMAN_REPORT_BLUEGREEN" "$BOSSMAN_REPORT_LIVE_COLOUR"); }
+[[ $(bg_env_run "$inc_front") == "BG=yes;COLOUR=green" ]] || fail "root did not read COMPOSE_FILE from the .env"
+# An include that names no colour: blue/green is on, the colour is empty, never a guess.
+[[ $(bg_env_run $'# nothing here\n') == "BG=yes;COLOUR=" ]] || fail "an include with no colour must hand over an empty colour"
+# The values reach the reporter through the one block it reads.
+grep -qF 'BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR' "$here/host-deployer.sh" || fail "report_env_block does not carry the blue/green facts"
+grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green facts"
+
 echo "host-report.test.sh: ok"

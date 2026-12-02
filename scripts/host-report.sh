@@ -55,7 +55,8 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
       REPO | BOSSMAN_BACKUP_DIR | BOSSMAN_DATA | DOCKER_HOST | NTFY_BASE_URL | REPO_PROBE_SECONDS | COMPOSE_FILE | \
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
-        BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES)
+        BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES | \
+        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -153,13 +154,22 @@ jfield() { # field
 }
 # Blue/green is on when COMPOSE_FILE (environment or .env) names the blue/green overlay; the live colour is what the
 # proxy's include sends traffic to. Read only; anything unreadable means "not blue/green".
+#
+# BOS-3364: the deployer (root) hands over what it reads itself, `BOSSMAN_REPORT_BLUEGREEN=yes` and
+# `BOSSMAN_REPORT_LIVE_COLOUR=blue|green`. A reporter that runs as `nobody` on a root-owned checkout cannot open a private
+# .env, so without them it saw "not blue/green" and counted the idle colour (stopped by the swap) as a stopped container.
+# Handed over, they are what the deployer uses; by hand (nothing handed over) the report reads the files as before.
 bluegreen_enabled() {
+  [[ ${BOSSMAN_REPORT_BLUEGREEN:-} == yes ]] && return 0
   local cf="${COMPOSE_FILE:-}"
   [[ -n $cf ]] || cf="$(grep -s '^COMPOSE_FILE=' "$REPO/.env" | tail -1 | cut -d= -f2- || true)"
   case $cf in *truenas-bluegreen* | *tailscale-bluegreen*) return 0 ;; esac
   return 1
 }
 live_colour() {
+  if [[ ${BOSSMAN_REPORT_BLUEGREEN:-} == yes ]]; then
+    case ${BOSSMAN_REPORT_LIVE_COLOUR:-} in blue | green) printf '%s\n' "$BOSSMAN_REPORT_LIVE_COLOUR"; return 0 ;; esac
+  fi
   local f="$D/proxy/active.caddy"
   [[ -r $f ]] || return 0
   grep -oE 'server-(blue|green)' "$f" 2>/dev/null | head -n 1 | sed 's/^server-//' || true
