@@ -22,7 +22,7 @@ import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { activeWaits, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type Ladder, type Rung } from "./alert-ladder.js";
+import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
 
 export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue";
 export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue"];
@@ -231,25 +231,10 @@ async function tally(db: Db, companyId: string, kind: string, at: Date, add: Tal
 }
 
 type FaultContext = { kind: ExpectKind; key: string; expectationId?: string; tallied?: boolean };
-type RaiseInput = {
-  companyId: string;
-  kind?: string;
-  question: string;
-  ticketId?: string | null;
-  from?: Rung;
-  why?: string;
-  options?: string[];
-  recommended?: string;
-  cause?: Record<string, unknown>;
-  clearWhen?: ClearWhen[];
-  context?: Record<string, unknown>;
-  fixerAgentId?: string | null;
-  minutes?: number;
-  dedupeKey?: string;
-};
 
 export type LedgerDeps = {
-  alerts: { raise: (input: RaiseInput) => Promise<{ id: string; rung: Rung } | null>; climbNow: (decisionId: string, why: string) => Promise<Rung | null> };
+  /** app.ts's ladder itself, passed whole: this file's two .raise calls are the decision writers phone-approve-writers lists. */
+  alerts: Pick<ReturnType<typeof alertLadder>, "raise" | "climbNow">;
   /** The live update waits, with the landing facts (app.ts currentUpdateWaits). Absent: activeWaits(db) alone. */
   updateWaits?: () => Promise<ActiveWait[]>;
   /** The company that runs Boss Man itself: its CEO and infra engineer own update faults. */

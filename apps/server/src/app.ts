@@ -1175,7 +1175,7 @@ export async function buildApp(opts: AppOptions) {
   // The stuck-work ledger (DR-085, BOS-3245): deadlines from stored rows, one fault card per key on the ladder, the
   // delivering wake's receipt. main.ts runs its pass every minute on the leader.
   const ledger = stuckLedger(db, {
-    alerts: { raise: (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]), climbNow: (id, why) => alerts.climbNow(id, why) },
+    alerts,
     updateWaits: () => currentUpdateWaits(),
     homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
     now: opts.now,
