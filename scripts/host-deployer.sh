@@ -1134,10 +1134,44 @@ report_env_block() {
     for k in REPO BOSSMAN_BACKUP_DIR BOSSMAN_DATA DOCKER_HOST NTFY_BASE_URL REPO_PROBE_SECONDS COMPOSE_FILE \
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
-      BOSSMAN_REPORT_HOLD_SIZE; do
+      BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
+}
+# BOS-3347: the network guard's allow lines, read by root and handed to the reporter as facts. The reporter of a root-owned
+# checkout runs as `nobody` (BOS-3336) and cannot open a private `.env`, so without this the panel said the `.env` was not
+# readable and the allow-line comparison was skipped for good. Root reads only what it must hand over: the
+# BOSSMAN_NETGUARD_ALLOW lines, each cut down to its host:port entries (the same filter the reporter applies, so a token that
+# is not host:port, a comment and every other key never leave root). The reporter gets two values, never the file:
+#   BOSSMAN_REPORT_NETGUARD_ENV=found          the .env was read (the line list may still be empty)
+#   BOSSMAN_REPORT_NETGUARD_LINES=<text>       one `BOSSMAN_NETGUARD_ALLOW=host:port host:port` line per line in the file, in order
+# Root opens the file ONCE and checks the open file, not the path, so a link planted in the checkout (a folder another account
+# can write) cannot make root read some other file: it must be a plain file that root itself owns and that no one else can
+# write. A `.env` the checkout's owner owns is skipped here: the reporter runs as that owner and reads it with its own rights.
+# Anything else (no file, a link, not root's, writable by others, unreadable) hands over nothing, and the reporter says what it
+# can see, as it did before. Sets both variables (empty when nothing is handed over); never fails.
+report_netguard_facts() {
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
+  BOSSMAN_REPORT_NETGUARD_ENV="" BOSSMAN_REPORT_NETGUARD_LINES=""
+  local st mode nl tok out="" sep="" n=0 toks tsep
+  local -a ntoks
+  {
+    st="$(stat -L -c '%F %u %a' /dev/stdin 2>/dev/null)" || return 0
+    [[ $st =~ ^regular\ (empty\ )?file\ 0\ ([0-7]{3,4})$ ]] || return 0
+    mode="${BASH_REMATCH[2]}"
+    (((8#$mode & 8#022) == 0)) || return 0
+    while IFS= read -r nl; do
+      ((n < 16)) || break
+      nl="${nl#*=}"; nl="${nl%%[[:space:]]#*}"; nl="${nl//[\"\']/}"
+      IFS=$', \t' read -r -a ntoks <<<"$nl" || true
+      toks="" tsep=""
+      for tok in ${ntoks[@]+"${ntoks[@]}"}; do [[ $tok =~ ^[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$ ]] && { toks+="$tsep$tok"; tsep=" "; }; done
+      out+="${sep}BOSSMAN_NETGUARD_ALLOW=$toks"; sep=$'\n'; n=$((n + 1))
+    done < <(grep -E '^[[:space:]]*(export[[:space:]]+)?BOSSMAN_NETGUARD_ALLOW[[:space:]]*=' || true)
+    BOSSMAN_REPORT_NETGUARD_ENV=found BOSSMAN_REPORT_NETGUARD_LINES="$out"
+  } 2>/dev/null <"$REPO/.env" || true
+  return 0
 }
 report_env() { # $@ = a command; runs it with the reporter's short environment: PATH, the settings it reads, the facts' block
   env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
@@ -1274,7 +1308,7 @@ report_make_copy() { # uid gid base: writes <base>/copy/host-report.sh (root 755
   printf '%s' "$stage"
 }
 write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
-  local src s rc=0 uid="" gid="" probe_uid="" probe_gid="" warn="" stage="" out_file="" pgid="" run="" so_file="" se_file=""
+  local src s rc=0 uid="" gid="" probe_uid="" probe_gid="" root_owned=0 warn="" stage="" out_file="" pgid="" run="" so_file="" se_file=""
   if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $(report_script)"; return 0; fi
   src="$(report_script)" s="$src"
   # CEO/Jane (round 6): root never opens a path inside the checkout as root. The reporter is read as the checkout's
@@ -1303,7 +1337,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
         printf 'host reporting skipped: the checkout %s is owned by root, and this host has no usable "nobody" account to run the report as instead.\n' "$REPO" >&2
         report_stale "the checkout is owned by root and there is no nobody account to run the report as"; return 1
       fi
-      probe_uid=0 probe_gid=0
+      probe_uid=0 probe_gid=0 root_owned=1
       uid=$nuid gid=$ngid
     fi
     # BOS-2987 (Jane's round 6): the run drops to the checkout's owner by uid AND gid, and `--clear-groups` only sheds
@@ -1347,6 +1381,12 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # never the owner's) and hands it over, so the panel keeps the "hold" size when a release is held after a rollback.
   BOSSMAN_REPORT_HOLD_SIZE="$(stat -c %s "$STATE/hold" 2>/dev/null)" || BOSSMAN_REPORT_HOLD_SIZE=""
   [[ $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]] || BOSSMAN_REPORT_HOLD_SIZE=""
+  # BOS-3347: root hands over the network guard's allow lines, but only for a checkout root owns: there the reporter runs as
+  # `nobody` and cannot open a private .env, and only root could have put a link or another file at that path. An ordinary owner's
+  # reporter runs as that owner and reads its own .env; a by-hand run is the file's reader already.
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
+  BOSSMAN_REPORT_NETGUARD_ENV="" BOSSMAN_REPORT_NETGUARD_LINES=""
+  ((root_owned == 0)) || report_netguard_facts # sets both (empty when nothing is handed over)
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then

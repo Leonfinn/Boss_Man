@@ -820,6 +820,23 @@ if [[ $(id -u) == 0 ]]; then
   rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/state/repo-probe"
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the real reporter failed on a root-owned checkout (BOS-3336)"; }
   has "$RO/deployer/outbox/host.json" "\"origin\": \"ssh\""
+  # BOS-3347: the reporter runs as nobody here, which cannot open a private (root, 600) .env. Root reads the network guard's allow
+  # lines itself and hands over only those, so the report still compares them; no other key and no secret reaches it.
+  printf 'SECRET_TOKEN=abc123\nBOSSMAN_NETGUARD_ALLOW=git.example.lan:3000\nBOSSMAN_NETGUARD_ALLOW="penpot.example.lan:9001, 10.0.0.9:22 bad;entry"\n' >"$RO/src/.env"
+  chown root:root "$RO/src/.env"; chmod 600 "$RO/src/.env"
+  ! setpriv --reuid="$nb_uid" --regid="$nb_gid" --clear-groups test -r "$RO/src/.env" || fail "the test's .env is readable by nobody, so it proves nothing (BOS-3347)"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/state/repo-probe"
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the report failed on a root-owned checkout with a private .env (BOS-3347)"; }
+  has "$RO/deployer/outbox/host.json" '"netguardEnv": {"envFound": true, "lines": [["git.example.lan:3000"], ["penpot.example.lan:9001", "10.0.0.9:22"]]}'
+  hasnt "$RO/deployer/outbox/host.json" "abc123"
+  hasnt "$T/out" "Permission denied"
+  # A .env that a group can write is not root's to trust: nothing is handed over, and (nobody being unable to open it) the report
+  # says it could not read the file, so the comparison is skipped rather than guessed.
+  chmod 660 "$RO/src/.env"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/state/repo-probe"
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the report failed on a root-owned checkout with a shared .env (BOS-3347)"; }
+  has "$RO/deployer/outbox/host.json" '"netguardEnv": {"envFound": false, "lines": []}'
+  rm -f "$RO/src/.env"
   # A host with no usable `nobody` account (the lookup finds none) still refuses, with a stale line saying why.
   mkdir -p "$T/nonb"
   # shellcheck disable=SC2016 # this is the fake getent's own script body: its "$1"/"$2"/"$@" expand when it runs

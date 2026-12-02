@@ -406,4 +406,65 @@ printf 'SOAK_SECONDS=abc\n' >"$I/deployer/host.conf"; chmod 600 "$I/deployer/hos
 has "$T/out" "self-check ok"
 rm -f "$I/deployer/host.conf"
 
+# 8. BOS-3347: on a checkout root owns the reporter runs as `nobody`, which cannot open a private .env, so the network
+# guard's allow lines used to be lost ("the .env is not readable" and the comparison skipped). Root now reads just those
+# lines and hands them over as BOSSMAN_REPORT_NETGUARD_ENV / BOSSMAN_REPORT_NETGUARD_LINES; the file and every other key
+# stay with root.
+# 8a. Root's own function (taken from the deployer as it is) with one change: it only accepts a file the ROOT user owns, and
+# this test is not root, so the owner it asks for is swapped for the running user's. The function text is checked to still
+# carry that clause, so a rewrite of it cannot slip past this test unseen.
+me="$(id -u)"
+ng_fn="$(sed -n '/^report_netguard_facts() {/,/^}/p' "$here/host-deployer.sh")"
+[[ -n $ng_fn ]] || fail "report_netguard_facts is not in host-deployer.sh"
+grep -qF 'file\ 0\ ' <<<"$ng_fn" || fail "report_netguard_facts no longer insists the file is root's (owner 0)"
+ng_fn="${ng_fn//file\\ 0\\ /file\\ $me\\ }"
+NG="$T/ng"; mkdir -p "$NG"
+ng_run() { # file: runs root's function against this .env; prints ENV, then the handed-over lines
+  rm -f "$NG/.env"; [[ -z ${1:-} ]] || cp "$1" "$NG/.env"
+  [[ -z ${2:-} ]] || chmod "$2" "$NG/.env"
+  # shellcheck disable=SC2034 # REPO is read by the eval'd function
+  (REPO="$NG"; eval "$ng_fn"; report_netguard_facts; printf 'ENV=%s\n' "$BOSSMAN_REPORT_NETGUARD_ENV"; printf '%s\n' "$BOSSMAN_REPORT_NETGUARD_LINES")
+}
+printf 'SECRET_TOKEN=abc123\nBOSSMAN_NETGUARD_ALLOW=git.example.lan:3000\n# BOSSMAN_NETGUARD_ALLOW=old.example.lan:1\nexport BOSSMAN_NETGUARD_ALLOW="penpot.example.lan:9001, 10.0.0.9:22 bad;entry" # the design tool\nOTHER_KEY=hunter2\n' >"$T/ng.env"
+ng_run "$T/ng.env" 600 >"$T/ng.out"
+has "$T/ng.out" "ENV=found"
+has "$T/ng.out" "BOSSMAN_NETGUARD_ALLOW=git.example.lan:3000"
+has "$T/ng.out" "BOSSMAN_NETGUARD_ALLOW=penpot.example.lan:9001 10.0.0.9:22"
+hasnt "$T/ng.out" "abc123"; hasnt "$T/ng.out" "hunter2"; hasnt "$T/ng.out" "old.example.lan"; hasnt "$T/ng.out" "bad;entry"; hasnt "$T/ng.out" "SECRET_TOKEN"
+[[ $(grep -c '^BOSSMAN_NETGUARD_ALLOW=' "$T/ng.out") == 2 ]] || fail "root handed over a wrong number of allow lines: $(cat "$T/ng.out")"
+# A file others can write is never read (they could have put anything there), and no file hands over nothing.
+ng_run "$T/ng.env" 666 >"$T/ng.out"; has "$T/ng.out" "ENV="; hasnt "$T/ng.out" "ENV=found"; hasnt "$T/ng.out" "git.example.lan"
+ng_run "$T/ng.env" 620 >"$T/ng.out"; hasnt "$T/ng.out" "ENV=found"
+ng_run "" >"$T/ng.out"; hasnt "$T/ng.out" "ENV=found"
+# An empty .env, and one with no allow line, are "found" with no lines (the file was read; there is nothing in it to compare).
+: >"$T/ng-empty.env"; ng_run "$T/ng-empty.env" 600 >"$T/ng.out"; has "$T/ng.out" "ENV=found"; hasnt "$T/ng.out" "BOSSMAN_NETGUARD_ALLOW"
+# A line with no valid entry is still a line (the server counts lines: two or more means an earlier list is ignored).
+printf 'BOSSMAN_NETGUARD_ALLOW=nonsense\nBOSSMAN_NETGUARD_ALLOW=a.example:1\n' >"$T/ng-two.env"; ng_run "$T/ng-two.env" 600 >"$T/ng.out"
+[[ $(grep -c '^BOSSMAN_NETGUARD_ALLOW=' "$T/ng.out") == 2 ]] || fail "a line with no valid entry was dropped: $(cat "$T/ng.out")"
+# At most 16 lines.
+for ((i = 0; i < 20; i++)); do printf 'BOSSMAN_NETGUARD_ALLOW=h%s.example:1\n' "$i"; done >"$T/ng-many.env"; ng_run "$T/ng-many.env" 600 >"$T/ng.out"
+[[ $(grep -c '^BOSSMAN_NETGUARD_ALLOW=' "$T/ng.out") == 16 ]] || fail "root handed over more than 16 allow lines: $(grep -c '^BOSSMAN_NETGUARD_ALLOW=' "$T/ng.out")"
+# 8b. The reporter, with a .env it cannot open (mode 000), says what it was handed instead of "the .env is not readable".
+NR="$T/nr"; mkdir -p "$NR/src/scripts" "$NR/deployer/outbox"
+cp "$I/src/scripts/host-report.sh" "$NR/src/scripts/host-report.sh"
+cp "$T/ng.env" "$NR/src/.env"; chmod 000 "$NR/src/.env"
+if [[ ! -r $NR/src/.env ]]; then # (a user that reads any file, such as root, cannot make a file unreadable)
+  nr_run() { # block: run the reporter with BOSSMAN_REPORT_ENV set to this block ("" for none)
+    (cd "$NR/src" && env -i PATH="$PATH" TMPDIR="$T" BOSSMAN_DEPLOYER="$NR/deployer" REPO="$NR/src" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$1" bash scripts/host-report.sh) 2>"$T/nr.err"
+  }
+  nr_run "" >"$T/nr.json" || { cat "$T/nr.err"; fail "the reporter failed on an unreadable .env"; }
+  has "$T/nr.json" '"netguardEnv": {"envFound": false, "lines": []}'
+  blk="$(printf '%s=%s\0%s=%s\0' BOSSMAN_REPORT_NETGUARD_ENV found BOSSMAN_REPORT_NETGUARD_LINES "$(printf 'BOSSMAN_NETGUARD_ALLOW=a.example:1\nBOSSMAN_NETGUARD_ALLOW=git.example.lan:3000\nBOSSMAN_NETGUARD_ALLOW=penpot.example.lan:9001 10.0.0.9:22')" | base64 -w0)"
+  nr_run "$blk" >"$T/nr.json" || { cat "$T/nr.err"; fail "the reporter failed with allow lines handed over"; }
+  has "$T/nr.json" '"netguardEnv": {"envFound": true, "lines": [["a.example:1"]'
+  has "$T/nr.json" '["git.example.lan:3000"], ["penpot.example.lan:9001", "10.0.0.9:22"]'
+  hasnt "$T/nr.json" "abc123"; hasnt "$T/nr.json" "hunter2"
+  # What is handed over is filtered again by the reporter: a token that is not host:port, and any other key, never reach the report.
+  blk="$(printf '%s=%s\0%s=%s\0' BOSSMAN_REPORT_NETGUARD_ENV found BOSSMAN_REPORT_NETGUARD_LINES "$(printf 'SECRET_TOKEN=abc123\nBOSSMAN_NETGUARD_ALLOW=ok.example:80 secrettoken')" | base64 -w0)"
+  nr_run "$blk" >"$T/nr.json" || { cat "$T/nr.err"; fail "the reporter failed with a bad hand-over"; }
+  has "$T/nr.json" '"netguardEnv": {"envFound": true, "lines": [["ok.example:80"]]}'
+  hasnt "$T/nr.json" "abc123"; hasnt "$T/nr.json" "secrettoken"
+fi
+chmod 600 "$NR/src/.env"
+
 echo "host-report.test.sh: ok"
