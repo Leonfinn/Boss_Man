@@ -39,9 +39,9 @@ const TITLES: Record<ImportStepId, string> = {
 
 const PATHS: Record<ImportStepId, string> = {
   secrets: "Settings → Secrets",
-  funding: "Settings → Agents",
-  unpause: "Settings → Agents",
-  network: "Settings → This host → Network guard",
+  funding: "Agents",
+  unpause: "Agents",
+  network: "Settings → This server → This host → Network guard",
   tickets: "Board",
 };
 

@@ -57,9 +57,9 @@ const list = {
   done: 2,
   steps: [
     { id: "secrets", title: "Type in your secrets again", path: "Settings → Secrets", done: true, lines: ["A very long secret name that goes on and on and on to test wrapping (as A_VERY_LONG_ENVIRONMENT_NAME, for Builder and Fixer)", "Deploy key (as DEPLOY_KEY)", "Mail key (as MAIL_KEY)"] },
-    { id: "funding", title: "Choose what pays for each agent", path: "Settings → Agents", done: true, lines: ["Builder", "Fixer"] },
-    { id: "unpause", title: "Unpause the agents you want working", path: "Settings → Agents", done: false, lines: ["Builder", "Fixer"] },
-    { id: "network", title: "Let the network reach its services", path: "Settings → This host → Network guard", done: false, lines: ["Tool server at a private address (192.168.1.50:8080)"] },
+    { id: "funding", title: "Choose what pays for each agent", path: "Agents", done: true, lines: ["Builder", "Fixer"] },
+    { id: "unpause", title: "Unpause the agents you want working", path: "Agents", done: false, lines: ["Builder", "Fixer"] },
+    { id: "network", title: "Let the network reach its services", path: "Settings → This server → This host → Network guard", done: false, lines: ["Tool server at a private address (192.168.1.50:8080)"] },
     { id: "tickets", title: "Release the parked tickets", path: "Board", done: false, lines: ["OLD-1: Parked blocked", "OLD-2: Parked review", "OLD-3: Another one", "OLD-4: And another"] },
   ],
 } as const as import("../src/components/ImportChecklist").ImportChecklistView;
