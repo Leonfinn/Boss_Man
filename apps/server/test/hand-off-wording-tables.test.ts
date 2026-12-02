@@ -64,7 +64,9 @@ describe("EDGE_CASE_WORDING (BOS-2679)", () => {
 });
 
 describe("EDGE_CASE_REVIEW_LINE (BOS-2679)", () => {
-  it("tells the reviewer to request changes and names the ways a case is covered", () => {
+  it("is a non-empty line that tells the reviewer to request changes and names the ways a case is covered", () => {
+    expect(typeof EDGE_CASE_REVIEW_LINE).toBe("string");
+    expect(EDGE_CASE_REVIEW_LINE.trim()).not.toBe("");
     expect(EDGE_CASE_REVIEW_LINE).toContain("BOS-2679");
     expect(EDGE_CASE_REVIEW_LINE).toMatch(/request changes/i);
     expect(EDGE_CASE_REVIEW_LINE).toContain("ticket id");
@@ -74,7 +76,9 @@ describe("EDGE_CASE_REVIEW_LINE (BOS-2679)", () => {
 });
 
 describe("FOLLOW_UP_HELP", () => {
-  it("keeps the follow-up contract in one help string", () => {
+  it("is a non-empty help string that keeps the follow-up contract in one place", () => {
+    expect(typeof FOLLOW_UP_HELP).toBe("string");
+    expect(FOLLOW_UP_HELP.trim()).not.toBe("");
     expect(FOLLOW_UP_HELP).toContain("followUps:");
     expect(FOLLOW_UP_HELP).toContain("{title, assignee");
     expect(FOLLOW_UP_HELP).toContain("criterion");
@@ -88,6 +92,7 @@ describe("LIVE_DATA_WORDING (BOS-3244)", () => {
   it.each([
     "The correction shows 0 stuck rows on the live server",
     "Counts are right on the live",
+    "The page loads on the live host",
     "Looks right against live data",
     "Works on the owner's server",
     "It works after deploy",
@@ -99,6 +104,7 @@ describe("LIVE_DATA_WORDING (BOS-3244)", () => {
 
   it.each([
     "The unit tests pass",
+    "Check the tests",
     "Run the tests after the parser change",
     "A test shows the old code fails and the new code passes",
     "The page loads in the browser",
