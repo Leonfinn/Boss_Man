@@ -380,6 +380,12 @@ export const ALERT_KIND_NAMES = Object.keys(ALERT_KINDS) as AlertKind[];
 
 /** DR-085: the wake a fault card sends, to its fixer and to the CEO. Waiting class; passes update holds (wake-classes.ts). */
 export const FAULT_REASON = "fault";
+/**
+ * BOS-3369: the wake a host-warning card sends the CEO, instead of the shared "decision" wake. A short reply-lane run
+ * (its own slot, never steered into or folded behind a busy run) that passes update holds (wake-classes.ts). On 2 Dec
+ * two live warnings, both raised just after an update's swap, started no CEO run through the "decision" wake.
+ */
+export const HOST_WARNING_REASON = "host warning";
 /** DR-085: the CEO's answer that says a fault card was a false alarm; counted in detector_tallies.closed_not_fault. */
 export const NOT_A_FAULT = "Not a fault";
 /** A stuck-work fault card (DR-085): it starts with a fixer, skips the Scrum Master, and a held wake is not delivered. */
