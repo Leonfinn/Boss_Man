@@ -10,16 +10,16 @@
  * Imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
-import { WORKING_HOURS_REASON } from "@boss-man/shared";
+import { actionClaim, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, checkJobs, companies, decisions, expectations, runs, tickets, wakes } from "../db/schema.js";
+import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, tickets, wakes } from "../db/schema.js";
 import { canStartNow } from "./agent-wip.js";
 import { openBlockers } from "./ticket-links.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
 import type { ActiveWait } from "./update-waits.js";
 
-export const RUN_KINDS = ["plan-approved-no-run", "run-ended-nothing-next", "slot-free-work-startable", "wake-held-long"] as const;
+export const RUN_KINDS = ["plan-approved-no-run", "run-ended-nothing-next", "slot-free-work-startable", "wake-held-long", "owner-answer-no-result"] as const;
 export type RunKind = (typeof RUN_KINDS)[number];
 /** A start the reconcile wants written, with its own deadline length where it differs from the kind's. */
 export type RunStart = Omit<StartInput, "kind"> & { kind: RunKind; dueAfterMin?: number };
@@ -237,7 +237,73 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     ticketOf: async () => null,
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
   },
+  // Design 4 class E (B6, E1 to E6): the owner answered a card (or pressed its button) and 15 minutes later no run has started
+  // for the agent the answer woke. The owner is the one waiting, so it may always reach them, as a backed status line in their
+  // chat (afterRaise), not a second card. The 30-minute "result in chat" stage of the info-answer rule (owner-result.ts) keeps
+  // its own sweep for now; see the ticket's follow-up.
+  "owner-answer-no-result": {
+    dueAfterMin: 15,
+    actByMin: 30,
+    source: "table",
+    async met(db, row) {
+      const ref = row.subjectRef as Partial<AnswerRef>;
+      const [d] = UUID.test(row.subject) ? await db.select().from(decisions).where(eq(decisions.id, row.subject)) : [];
+      if (!d) return "that card is gone";
+      if (!ref.agentId) return "no agent was woken by the answer";
+      const t = await ticketOf(db, ref.ticketId);
+      if (ref.ticketId && standing(t)) return standing(t)!;
+      const [r] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.agentId, ref.agentId), gte(runs.startedAt, row.startedAt))).limit(1);
+      return r ? "a run started for the agent the answer woke" : null;
+    },
+    async fixer(db, row) {
+      const ref = row.subjectRef as Partial<AnswerRef>;
+      const a = await agentFacts(db, ref.agentId);
+      return a && !a.paused && !a.retiredAt ? a.id : null;
+    },
+    blocksOwner: async () => true,
+    faultKey: (row) => `owner-answer-no-result:${row.subject}`,
+    async words(db, row) {
+      const ref = row.subjectRef as Partial<AnswerRef>;
+      const who = (await agentFacts(db, ref.agentId))?.name ?? "the agent it woke";
+      return `The owner answered "${short(ref.question ?? "a card")}" at ${hhmm(row.startedAt)}; 15 minutes later no run has started for ${who}.`;
+    },
+    ticketOf: async (_db, row) => (row.subjectRef as Partial<AnswerRef>).ticketId ?? null,
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+    // The owner reads this in their chat, worded by actionClaim from facts only: who it went to, when, and whether a run began.
+    async afterRaise(db, row, card, now) {
+      const ref = row.subjectRef as Partial<AnswerRef>;
+      const who = await agentFacts(db, ref.agentId);
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, row.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))).limit(1);
+      if (!ceo) return;
+      const [newest] = who ? await db.select({ startedAt: runs.startedAt }).from(runs).where(and(eq(runs.agentId, who.id), gte(runs.startedAt, row.startedAt))).orderBy(desc(runs.startedAt)).limit(1) : [];
+      const claim = actionClaim({ who: who?.name ?? "The agent", raisedAt: now, run: newest && who ? { agent: who.name, startedAt: newest.startedAt } : null });
+      const text = `Boss Man: your answer to "${short(ref.question ?? "a card", 120)}" has not come back with a result yet. ${claim.text}${ref.ticketId ? ` Ticket: #/tickets/${ref.ticketId}` : ""}`;
+      await db.insert(ownerChatMessages).values({ companyId: row.companyId, agentId: ceo.id, role: "system", text });
+      void card;
+    },
+  },
 };
+
+type AnswerRef = { agentId: string | null; ticketId: string | null; question: string };
+const short = (s: string, n = 120) => s.replace(/\s+/g, " ").trim().slice(0, n);
+
+/** Owner-answered cards whose answer woke their raiser (the "decision answered" wake): the wait starts at the answer. */
+async function answerStarts(db: Db, at: Date): Promise<RunStart[]> {
+  const rows = await db
+    .select({ d: decisions, wakeAgent: wakes.agentId })
+    .from(decisions)
+    .innerJoin(wakes, and(eq(wakes.agentId, decisions.raisedByAgentId), eq(wakes.reason, "decision answered"), sql`${wakes.createdAt} >= ${decisions.answeredAt} - interval '1 minute'`, sql`${wakes.createdAt} <= ${decisions.answeredAt} + interval '10 minutes'`))
+    .where(and(eq(decisions.status, "answered"), eq(decisions.tier, "owner"), isNotNull(decisions.answeredAt), isNotNull(decisions.raisedByAgentId), gte(decisions.answeredAt, new Date(at.getTime() - LOOKBACK_MS)), lte(decisions.answeredAt, at)));
+  const seen = new Set<string>();
+  const out: RunStart[] = [];
+  for (const { d, wakeAgent } of rows) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
+    const ticketId = typeof (d.context as { ticketId?: unknown })?.ticketId === "string" ? (d.context as { ticketId: string }).ticketId : null;
+    out.push({ companyId: d.companyId, kind: "owner-answer-no-result", subject: d.id, ref: { agentId: wakeAgent, ticketId, question: d.question } satisfies AnswerRef, startedAt: d.answeredAt! });
+  }
+  return out;
+}
 
 async function planStarts(db: Db, at: Date): Promise<RunStart[]> {
   const rows = await db
@@ -316,5 +382,5 @@ async function heldStarts(db: Db, at: Date, waits: (() => Promise<ActiveWait[]>)
 
 /** Everything the run and wake kinds want started this pass, from stored rows only. */
 export async function startRunKinds(db: Db, at: Date, deps: { freeSlots?: (companyId: string) => Promise<number>; waits?: () => Promise<ActiveWait[]> }): Promise<RunStart[]> {
-  return [...(await planStarts(db, at)), ...(await runEndedStarts(db, at)), ...(await slotStarts(db, at, deps.freeSlots)), ...(await heldStarts(db, at, deps.waits))];
+  return [...(await planStarts(db, at)), ...(await runEndedStarts(db, at)), ...(await slotStarts(db, at, deps.freeSlots)), ...(await heldStarts(db, at, deps.waits)), ...(await answerStarts(db, at))];
 }

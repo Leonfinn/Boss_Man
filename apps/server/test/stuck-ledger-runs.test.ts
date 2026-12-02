@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, decisions, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, decisions, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { APPROVED_PLAN_LINE } from "../src/services/scheduler.js";
 import { PLAN_APPROVED_NOTE } from "../src/services/stuck-ledger-runs.js";
@@ -213,6 +213,65 @@ describe("slot-free-work-startable (criterion 2)", () => {
     expect(await ctx.faultCards()).toHaveLength(0);
     expect(await ctx.wakesFor(ran.id, "idle slot")).toHaveLength(0);
     expect(await ctx.wakesFor(queued.id, "idle slot")).toHaveLength(0);
+  });
+});
+
+describe("owner-answer-no-result (criterion 4)", () => {
+  async function answered(ticketId: string | null = null) {
+    const [d] = await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.companyId, kind: "question", question: "Which colour should the button be?", recommendedOption: "Blue", tier: "owner", status: "answered", answer: "Green", answeredAt: clock, raisedByAgentId: ctx.dev.id, context: ticketId ? { ticketId } : {} })
+      .returning();
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId, reason: "decision answered", status: "queued", createdAt: clock });
+    await ctx.built.ledger.pass();
+    return d!;
+  }
+  const chatLines = () => ctx.db.select().from(ownerChatMessages);
+
+  it("an owner answer with no run in 15 minutes raises one fault to the card's raiser, and the owner reads a status line built from the fault's facts", async () => {
+    await answered();
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect(await chatLines()).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!).toMatchObject({ forAgentId: ctx.dev.id });
+    expect((cards[0]!.context as { decisionsKind: string }).decisionsKind).toBe("alert:fault_owner");
+    expect(cards[0]!.question).toContain("Which colour should the button be?");
+    // The line is the owner's, in their chat with the CEO, and says only what the record shows: who, when, and that no run began.
+    const lines = await chatLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({ role: "system", agentId: ctx.ceo.id });
+    expect(lines[0]!.text).toContain("Which colour should the button be?");
+    expect(lines[0]!.text).toContain("Developer was alerted: raised at 14:15 UTC, nobody has picked it up yet.");
+    // A later pass adds neither a card nor a line.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    expect(await chatLines()).toHaveLength(1);
+  });
+
+  it("a run for the agent the answer woke meets it: no fault and no line", async () => {
+    await answered();
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect(await chatLines()).toHaveLength(0);
+  });
+
+  it("a card answered by the CEO, or one that woke nobody, raises nothing", async () => {
+    await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "CEO-level", recommendedOption: "x", tier: "ceo", status: "answered", answer: "x", answeredAt: clock, raisedByAgentId: ctx.dev.id });
+    await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "No wake", recommendedOption: "x", tier: "owner", status: "answered", answer: "x", answeredAt: clock, raisedByAgentId: ctx.dev.id });
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, reason: "decision answered", status: "queued", createdAt: clock });
+    await ctx.built.ledger.pass();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
   });
 });
 

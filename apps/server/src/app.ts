@@ -1191,6 +1191,7 @@ export async function buildApp(opts: AppOptions) {
     // itself wake the assignee through the scheduler's own notify (so quiet hours, holds and loop limits apply as to any wake).
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
     wake: (agentId, input) => scheduler.notify(agentId, input),
+    log: (m) => app.log.warn(m),
     now: opts.now,
   });
   // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert.

@@ -63,6 +63,8 @@ export type ExpectRule = {
   act?: (db: Db, row: ExpectRow, ctx: RuleCtx) => Promise<ActResult>;
   /** Minutes Boss Man's own step has to take effect (default 5). */
   graceMin?: number;
+  /** BOS-3248: after the fault is raised, the owner-facing part (a backed status line in their chat), where the owner is the one waiting. Never throws into the pass. */
+  afterRaise?: (db: Db, row: ExpectRow, card: { id: string }, now: Date) => Promise<void>;
   /** BOS-3248: the key of an open fault this one joins (one fault per hold), or null to use its own key. */
   joinKey?: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** One card per key: a second find with the same key adds evidence to the open card. */
@@ -270,6 +272,8 @@ export type LedgerDeps = {
   freeSlots?: (companyId: string) => Promise<number>;
   /** BOS-3248: Boss Man's own wake (the scheduler's notify), for the kinds that start the work themselves. Absent: the step is refused. */
   wake?: RuleCtx["wake"];
+  /** BOS-3248: a line for the server log (a failed owner-facing step). */
+  log?: (msg: string) => void;
 };
 
 export function stuckLedger(db: Db, deps: LedgerDeps) {
@@ -362,6 +366,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       if (await capped(row.companyId, t)) continue;
       const card = await raiseFault({ companyId: row.companyId, kind, key: (await rule.joinKey?.(db, r)) ?? rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
+      if (card && rule.afterRaise) await rule.afterRaise(db, r, card, t).catch((e) => deps.log?.(`stuck ledger: afterRaise ${kind}: ${e instanceof Error ? e.message : String(e)}`));
       await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });
       if (card) raised++;
     }
