@@ -71,24 +71,28 @@ describe("run transcripts (R43)", () => {
     expect((await c.get(`/api/runs/${randomUUID()}/cost-events`)).statusCode).toBe(404);
   });
 
-  it("still reads a run's cost rows when another stored event names the runId in a non-canonical form (BOS-3313)", async () => {
+  it("finds a run's cost rows however the stored runId is written, and no other run's (BOS-3313)", async () => {
     const c = await setup();
     const fs = (await c.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: c.cookie }, payload: { name: "API", kind: "api_payg", provider: "anthropic" } })).json();
     const runId = randomUUID();
     await c.emit({ type: "run.started", runId, agentId: c.ceo.id, acpSessionId: "s1", model: "claude-opus-4-5" });
     await c.emit({ type: "run.cost", runId, fundingSourceId: fs.id, costMicrosDelta: 120_000, model: "claude-opus-4-5" });
-    // An event stored with the run's id written another way (an older server or a re-sent batch). The SQL comparison
-    // could not tell it up, and it must neither be dropped from this run nor make the whole cost read fail.
-    await c.db.insert(runnerEvents).values({
-      runnerId: (await c.db.select().from(runners).limit(1))[0]!.id,
-      seq: 9_999,
-      type: "run.cost",
-      payload: { type: "run.cost", runId: `urn:${runId}`, fundingSourceId: fs.id, costMicrosDelta: 5_000, model: "claude-opus-4-5" },
-      occurredAt: new Date(),
-    });
+    // Rows stored by an older server or a re-sent batch, with the run's id written another way. Each is this run's,
+    // and each must be found: a plain `payload->>'runId' = runId` misses the upper-case and hex-only forms.
+    const runner = (await c.db.select().from(runners).limit(1))[0]!;
+    await c.db.insert(runnerEvents).values([
+      { runnerId: runner.id, seq: 9_999, type: "run.cost", payload: { type: "run.cost", runId: `${runId.toUpperCase()}`, fundingSourceId: fs.id, costMicrosDelta: 5_000, model: "claude-opus-4-5" }, occurredAt: new Date() },
+      { runnerId: runner.id, seq: 10_000, type: "run.cost", payload: { type: "run.cost", runId: `${runId.replace(/-/g, "")}`, fundingSourceId: fs.id, costMicrosDelta: 6_000, model: "claude-opus-4-5" }, occurredAt: new Date() },
+      // Another run whose hex merely ends in this run's hex: it must not be pulled in.
+      { runnerId: runner.id, seq: 10_001, type: "run.cost", payload: { type: "run.cost", runId: `ffffffff-${runId}`, fundingSourceId: fs.id, costMicrosDelta: 777_000, model: "claude-opus-4-5" }, occurredAt: new Date() },
+    ]);
 
     const got = (await c.get(`/api/runs/${runId}/cost-events`)).json();
-    expect(got.items.map((i: { event: { costMicrosDelta?: number } }) => i.event.costMicrosDelta)).toContain(120_000);
+    expect(got.items.map((i: { event: { runId?: string; costMicrosDelta?: number } }) => [i.event.runId, i.event.costMicrosDelta])).toEqual([
+      [runId, 120_000],
+      [runId.toUpperCase(), 5_000],
+      [runId.replace(/-/g, ""), 6_000],
+    ]);
     expect((await c.get(`/api/runs/${randomUUID()}/cost-events`)).statusCode).toBe(404);
   });
 
