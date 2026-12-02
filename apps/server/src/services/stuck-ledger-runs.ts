@@ -1,0 +1,320 @@
+/**
+ * DR-085 (BOS-3248): the run and wake deadline kinds of the stuck-work ledger (design classes B, C and H, BOS-3232 sections 4
+ * and 10): an approved plan with no run, a run that ended with nothing booked next, a free slot beside startable work, and a
+ * wake held too long. Same shape and the same rules as stuck-ledger-handover.ts: stored rows only, no exemptions, a ticket in
+ * Watching is met, and a restart loses nothing.
+ *
+ * Three of these have a step Boss Man takes itself before any fault (rule.act): it wakes the assignee through the scheduler.
+ * Only a refused start, or a start that does not happen within the grace, raises one fault, and it carries the refusal.
+ *
+ * Imports only TYPES from stuck-ledger.ts (no runtime cycle).
+ */
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { WORKING_HOURS_REASON } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { agents, checkJobs, companies, decisions, expectations, runs, tickets, wakes } from "../db/schema.js";
+import { canStartNow } from "./agent-wip.js";
+import { openBlockers } from "./ticket-links.js";
+import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
+import type { StartInput } from "./stuck-ledger-handover.js";
+import type { ActiveWait } from "./update-waits.js";
+
+export const RUN_KINDS = ["plan-approved-no-run", "run-ended-nothing-next", "slot-free-work-startable", "wake-held-long"] as const;
+export type RunKind = (typeof RUN_KINDS)[number];
+/** A start the reconcile wants written, with its own deadline length where it differs from the kind's. */
+export type RunStart = Omit<StartInput, "kind"> & { kind: RunKind; dueAfterMin?: number };
+
+const LOOKBACK_MS = 24 * 3_600_000;
+const UUID = /^[0-9a-f-]{36}$/i;
+const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
+/** The owner's chat wake reason (scheduler.ts CHAT_REASON): a held one is short-fused (5 minutes, not 15). */
+const CHAT_WAKE = "owner_chat";
+/** The words scheduler.ts APPROVED_PLAN_LINE puts in the first run's prompt; the test pins the two together. */
+export const PLAN_APPROVED_NOTE = "The owner approved your plan: start building it now.";
+const HELD_BUSY_AGENT = "at a concurrency limit: this agent is busy";
+/** Wake holds that are by design (the owner's quiet hours, an agent's working hours): not a stall. */
+const BY_DESIGN_HOLD = (reason: string) => reason === WORKING_HOURS_REASON || /quiet hours/i.test(reason);
+
+async function ticketOf(db: Db, id: string | null | undefined) {
+  if (!id || !UUID.test(id)) return null;
+  return (await db.select().from(tickets).where(eq(tickets.id, id)))[0] ?? null;
+}
+async function titleOf(db: Db, id: string | null | undefined): Promise<string> {
+  const t = await ticketOf(db, id);
+  return t ? `"${t.title}"` : "a ticket";
+}
+const standing = (t: Awaited<ReturnType<typeof ticketOf>>): string | null => (!t ? "the ticket is gone" : t.systemState === "done" ? "the ticket is in Done" : t.systemState === "watching" ? "the ticket is in Watching" : null);
+async function runSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
+  const [r] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, ticketId), sql`(${runs.startedAt} >= ${since} or ${runs.endedAt} is null)`)).limit(1);
+  return !!r;
+}
+async function agentFacts(db: Db, id: string | null | undefined) {
+  if (!id) return null;
+  return (await db.select({ id: agents.id, name: agents.name, paused: agents.paused, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.id, id)))[0] ?? null;
+}
+
+/** Boss Man wakes the ticket's assignee itself: refused if they cannot be woken or the scheduler drops the wake. */
+async function wakeAssignee(db: Db, ticketId: string, ctx: RuleCtx, input: { reason: string; note: string; did: string }): Promise<ActResult> {
+  const t = await ticketOf(db, ticketId);
+  if (!t) return { ok: false, refusal: "the ticket is gone" };
+  const a = await agentFacts(db, t.assigneeAgentId);
+  if (!a || a.retiredAt) return { ok: false, refusal: t.assigneeAgentId ? "its assignee is no longer on the team" : "nobody is assigned to it" };
+  if (a.paused) return { ok: false, refusal: `${a.name} is paused` };
+  if (!ctx.wake) return { ok: false, refusal: "Boss Man has no way to wake an agent from here" };
+  const w = await ctx.wake(a.id, { reason: input.reason, ticketId: t.id, note: input.note, priority: 3 });
+  if (w.outcome === "dropped") return { ok: false, refusal: `the wake was dropped (${w.statusReason ?? "no reason given"})` };
+  return { ok: true, did: `${input.did} (${a.name})` };
+}
+
+/** The company's infrastructure engineer, for a held update (a copy of stuck-ledger.ts infraEngineer, which this file cannot import). */
+async function infraId(db: Db, companyId: string): Promise<string | null> {
+  const [a] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.companyId, companyId), eq(agents.template, "senior-infra"), isNull(agents.retiredAt), eq(agents.paused, false)))
+    .orderBy(agents.createdAt)
+    .limit(1);
+  return a?.id ?? null;
+}
+
+type RunRef = { ticketId?: string | null; agentId?: string | null; outcome?: string | null; acted?: string };
+type HeldRef = { cause: string; wakeReason: string; agentId: string; ticketId: string | null; statusReason: string };
+
+/** The hold a wake sits in, as one cause: many held wakes of one cause make one fault. */
+function causeOf(w: { statusReason: string; agentId: string }): string {
+  return w.statusReason === HELD_BUSY_AGENT ? `busy-agent:${w.agentId}` : w.statusReason.replace(/\d+/g, "#").slice(0, 120);
+}
+const isUpdateHold = (statusReason: string) => /update|wrap-up/i.test(statusReason);
+
+export const RUN_RULES: Record<RunKind, ExpectRule> = {
+  // Design 4 class B (B9, H1; BOS-3000): the owner approved a plan and 15 minutes later no run has started. Boss Man starts it.
+  "plan-approved-no-run": {
+    dueAfterMin: 15,
+    actByMin: 30,
+    graceMin: 5,
+    source: "table",
+    async met(db, row) {
+      const t = await ticketOf(db, row.subject);
+      const s = standing(t);
+      if (s) return s;
+      if (!["ready", "in_progress"].includes(t!.systemState)) return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (!t!.assigneeAgentId) return "nobody is assigned to the ticket";
+      if (!t!.planApprovedAt || t!.planApprovedAt.getTime() !== row.startedAt.getTime()) return "the plan was approved again later (a newer deadline covers it)";
+      if ((await openBlockers(db, t!.id)).some((b) => b.kind !== "decision")) return "the ticket waits on another ticket";
+      return (await runSince(db, t!.id, row.startedAt)) ? "a run started on the ticket" : null;
+    },
+    async act(db, row, ctx) {
+      // Not "decision answered": that reason is batched for 2 to 5 minutes, which is a hold of its own. The first run's prompt carries
+      // the approved-plan line whatever the reason (scheduler.ts), and the note repeats it.
+      return wakeAssignee(db, row.subject, ctx, { reason: "missed work", note: `${PLAN_APPROVED_NOTE} Boss Man's check found no run 15 minutes after the approval, so it woke you itself.`, did: "woke the assignee to start the approved plan" });
+    },
+    fixer: async () => null,
+    async blocksOwner(_db, row, now) {
+      return !!now && now.getTime() - row.startedAt.getTime() >= 2 * 3_600_000;
+    },
+    faultKey: (row) => `plan-approved-no-run:${row.subject}`,
+    async words(db, row) {
+      return `The owner approved the plan for ${await titleOf(db, row.subject)} at ${hhmm(row.startedAt)}; 15 minutes later no run has started on it.`;
+    },
+    ticketOf: async () => null,
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+  },
+  // Design 10 row 3 (B10, B11, H3, H6): a run ended on a ticket still In progress, and 15 minutes later nothing is booked: no new
+  // run, no queued or held wake, no schedule_check, no queued check, no state move. Boss Man re-wakes the assignee first.
+  "run-ended-nothing-next": {
+    dueAfterMin: 15,
+    actByMin: 30,
+    graceMin: 5,
+    source: "table",
+    async met(db, row) {
+      const ref = row.subjectRef as RunRef;
+      const [run] = UUID.test(row.subject) ? await db.select().from(runs).where(eq(runs.id, row.subject)) : [];
+      if (!run?.ticketId) return "that run is gone";
+      const t = await ticketOf(db, run.ticketId);
+      const s = standing(t);
+      if (s) return s;
+      if (t!.systemState !== "in_progress") return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (t!.assigneeAgentId !== run.agentId) return "the ticket was handed to someone else";
+      if (t!.stateChangedAt.getTime() > row.startedAt.getTime()) return "the ticket moved after the run ended";
+      if (t!.monitorAt) return "a schedule_check is booked on the ticket";
+      const [newer] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, t!.id), ne(runs.id, run.id), sql`(${runs.startedAt} >= ${row.startedAt} or ${runs.endedAt} is null)`)).limit(1);
+      if (newer) return "a new run started on the ticket";
+      const [job] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, t!.id), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
+      if (job) return "a check is queued or running for the ticket";
+      // After Boss Man's own wake, that wake no longer counts: it is the step being judged. A wake from before it does.
+      const acted = ref.acted ? new Date(ref.acted) : null;
+      const [wake] = await db
+        .select({ id: wakes.id })
+        .from(wakes)
+        .where(and(eq(wakes.ticketId, t!.id), inArray(wakes.status, ["queued", "deferred"]), ...(acted ? [sql`${wakes.createdAt} < ${acted}`] : [])))
+        .limit(1);
+      return wake ? "a wake is queued or held for the ticket" : null;
+    },
+    async act(db, row, ctx) {
+      const [run] = UUID.test(row.subject) ? await db.select().from(runs).where(eq(runs.id, row.subject)) : [];
+      if (!run?.ticketId) return { ok: false, refusal: "the run is gone" };
+      return wakeAssignee(db, run.ticketId, ctx, {
+        reason: "missed work",
+        note: `Your last run on this ticket ended at ${hhmm(row.startedAt)} (${(row.subjectRef as RunRef).outcome ?? "no reason recorded"}) and nothing is booked next: no new run, queued wake, schedule_check, queued check or state move. Carry on with it. If you are waiting on something, call schedule_check for when to look again; if it is finished, move it on.`,
+        did: "woke the assignee again",
+      });
+    },
+    fixer: async () => null,
+    blocksOwner: async () => false,
+    faultKey: (row) => `run-ended-nothing-next:${row.subject}`,
+    async words(db, row) {
+      const ref = row.subjectRef as RunRef;
+      return `A run on ${await titleOf(db, ref.ticketId)} ended at ${hhmm(row.startedAt)} (${ref.outcome ?? "no reason recorded"}); 15 minutes later the ticket is still In progress with no new run, queued or held wake, booked check, queued check or move.`;
+    },
+    ticketOf: async () => null,
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+  },
+  // Design 4 class H: a run slot is free and a startable ticket has had no start for 2 minutes. Boss Man starts it.
+  "slot-free-work-startable": {
+    dueAfterMin: 2,
+    actByMin: 30,
+    graceMin: 3,
+    source: "table",
+    async met(db, row) {
+      const t = await ticketOf(db, row.subject);
+      const s = standing(t);
+      if (s) return s;
+      if (t!.systemState !== "ready") return `the ticket is in ${t!.systemState.replace("_", " ")}`;
+      if (await runSince(db, t!.id, row.startedAt)) return "a run started on the ticket";
+      // After Boss Man's own wake the ticket has a queued wake, which canStartNow reads as "being started": that is the step
+      // being judged, so only a run (above) or a move meets it then.
+      if ((row.subjectRef as { acted?: string }).acted) return null;
+      return (await canStartNow(db, t!)) ? null : "the ticket can no longer start (it waits, is held or its agent is busy)";
+    },
+    async act(db, row, ctx) {
+      return wakeAssignee(db, row.subject, ctx, { reason: "idle slot", note: "A run slot is free and this ticket is assigned to you and ready, so start it now. Boss Man's check found it startable for 2 minutes with no start. If it can't start yet, say why on the ticket and move it back to backlog or blocked.", did: "woke the assignee to start it" });
+    },
+    fixer: async () => null,
+    blocksOwner: async () => false,
+    faultKey: (row) => `slot-free-work-startable:${row.subject}`,
+    async words(db, row) {
+      return `A run slot has been free since ${hhmm(row.startedAt)} and ${await titleOf(db, row.subject)} could start, but nothing has started it.`;
+    },
+    ticketOf: async () => null,
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+  },
+  // Design 10 row 4 (C7, C8, H5): a wake has been held (an update hold, a busy agent, the run cap) for 15 minutes, or 5 for an
+  // urgent ticket or the owner's chat. One fault per hold cause; it joins an open update-wait fault for the same hold.
+  "wake-held-long": {
+    dueAfterMin: 15,
+    actByMin: 30,
+    source: "table",
+    async met(db, row) {
+      const [w] = UUID.test(row.subject) ? await db.select().from(wakes).where(eq(wakes.id, row.subject)) : [];
+      if (!w) return "that wake is gone";
+      if (w.status !== "queued" && w.status !== "deferred") return `the wake ${w.status === "launched" ? "started" : w.status}`;
+      if (!w.statusReason) return "the hold was lifted";
+      return BY_DESIGN_HOLD(w.statusReason) ? "the hold is by design (quiet or working hours)" : null;
+    },
+    async fixer(db, row) {
+      const ref = row.subjectRef as Partial<HeldRef>;
+      return ref.statusReason && isUpdateHold(ref.statusReason) ? infraId(db, row.companyId) : null;
+    },
+    blocksOwner: async () => false,
+    faultKey: (row) => `wake-held-long:${(row.subjectRef as Partial<HeldRef>).cause ?? "unknown"}`,
+    // A fault already open for the same update hold takes this one in (evidence added, nobody woken).
+    async joinKey(db, row) {
+      const ref = row.subjectRef as Partial<HeldRef>;
+      if (!ref.statusReason || !isUpdateHold(ref.statusReason)) return null;
+      const [open] = await db
+        .select({ key: sql<string>`${decisions.context}->'fault'->>'key'` })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, row.companyId), eq(decisions.status, "open"), sql`${decisions.context}->'fault'->>'kind' = 'update-wait-overdue'`))
+        .orderBy(desc(decisions.createdAt))
+        .limit(1);
+      return open?.key ?? null;
+    },
+    async words(db, row) {
+      const ref = row.subjectRef as Partial<HeldRef>;
+      const who = ref.agentId ? (await agentFacts(db, ref.agentId))?.name : null;
+      return `A wake for ${who ?? "an agent"} (${ref.wakeReason ?? "a wake"}${ref.ticketId ? ` on ${await titleOf(db, ref.ticketId)}` : ""}) has been held since ${hhmm(row.startedAt)}: ${ref.statusReason ?? "no reason recorded"}.`;
+    },
+    ticketOf: async () => null,
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+  },
+};
+
+async function planStarts(db: Db, at: Date): Promise<RunStart[]> {
+  const rows = await db
+    .select({ id: tickets.id, companyId: tickets.companyId, at: tickets.planApprovedAt })
+    .from(tickets)
+    .where(and(eq(tickets.planFirst, true), isNotNull(tickets.planApprovedAt), inArray(tickets.systemState, ["ready", "in_progress"]), lte(tickets.planApprovedAt, at), gte(tickets.planApprovedAt, new Date(at.getTime() - LOOKBACK_MS))));
+  return rows.map((r) => ({ companyId: r.companyId, kind: "plan-approved-no-run" as const, subject: r.id, ref: {}, startedAt: r.at! }));
+}
+
+/** Runs that ended on a ticket still In progress with the same agent assigned and no later run: the wait starts when the run ended. */
+async function runEndedStarts(db: Db, at: Date): Promise<RunStart[]> {
+  const rows = await db
+    .select({ id: runs.id, companyId: runs.companyId, ticketId: runs.ticketId, agentId: runs.agentId, outcome: runs.outcome, endedAt: runs.endedAt })
+    .from(runs)
+    .innerJoin(tickets, eq(tickets.id, runs.ticketId))
+    .where(
+      and(
+        isNotNull(runs.endedAt),
+        gte(runs.endedAt, new Date(at.getTime() - LOOKBACK_MS)),
+        lte(runs.endedAt, at),
+        eq(tickets.systemState, "in_progress"),
+        eq(tickets.assigneeAgentId, runs.agentId),
+        sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`,
+        sql`not exists (select 1 from runs later where later.ticket_id = ${runs.ticketId} and later.id <> ${runs.id} and (later.started_at >= ${runs.endedAt} or later.ended_at is null))`,
+      ),
+    );
+  return rows.map((r) => ({ companyId: r.companyId, kind: "run-ended-nothing-next" as const, subject: r.id, ref: { ticketId: r.ticketId, agentId: r.agentId, outcome: r.outcome } satisfies RunRef, startedAt: r.endedAt! }));
+}
+
+/** Startable Ready tickets in a company with a free slot, each written once while its row is open: the wait starts when first seen. */
+async function slotStarts(db: Db, at: Date, freeSlots: ((companyId: string) => Promise<number>) | undefined): Promise<RunStart[]> {
+  if (!freeSlots) return [];
+  const rows = await db
+    .select({ ticket: tickets })
+    .from(tickets)
+    .innerJoin(agents, eq(agents.id, tickets.assigneeAgentId))
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(eq(tickets.systemState, "ready"), eq(agents.paused, false), isNull(agents.retiredAt), eq(companies.paused, false)));
+  const room = new Map<string, number>();
+  const out: RunStart[] = [];
+  for (const { ticket } of rows) {
+    // An approved plan has its own 15-minute deadline (plan-approved-no-run): one stall, one fault.
+    if (ticket.planFirst && ticket.planApprovedAt) continue;
+    if (!room.has(ticket.companyId)) room.set(ticket.companyId, await freeSlots(ticket.companyId));
+    if ((room.get(ticket.companyId) ?? 0) <= 0) continue;
+    if (!(await canStartNow(db, ticket))) continue;
+    const [open] = await db.select({ id: expectations.id }).from(expectations).where(and(eq(expectations.kind, "slot-free-work-startable"), eq(expectations.subject, ticket.id), isNull(expectations.metAt), isNull(expectations.faultId))).limit(1);
+    if (open) continue;
+    out.push({ companyId: ticket.companyId, kind: "slot-free-work-startable", subject: ticket.id, ref: {}, startedAt: at });
+  }
+  return out;
+}
+
+/**
+ * Held wakes (queued or deferred with a reason that is not by design), from when each was created. A wake held by an update
+ * waits at least as long as that update's own expected end, so the update wait's fault (raised then) is the one it joins.
+ */
+async function heldStarts(db: Db, at: Date, waits: (() => Promise<ActiveWait[]>) | undefined): Promise<RunStart[]> {
+  const updateEnd = waits ? Math.max(0, ...(await waits()).map((w) => Date.parse(w.expectedAt))) : 0;
+  const rows = await db
+    .select({ w: wakes, urgent: tickets.urgent })
+    .from(wakes)
+    .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
+    .where(and(inArray(wakes.status, ["queued", "deferred"]), isNotNull(wakes.statusReason), gte(wakes.createdAt, new Date(at.getTime() - LOOKBACK_MS))));
+  const out: RunStart[] = [];
+  for (const { w, urgent } of rows) {
+    const reason = w.statusReason!;
+    if (BY_DESIGN_HOLD(reason)) continue;
+    const ref: HeldRef = { cause: causeOf({ statusReason: reason, agentId: w.agentId }), wakeReason: w.reason, agentId: w.agentId, ticketId: w.ticketId, statusReason: reason };
+    const own = urgent || w.reason === CHAT_WAKE ? 5 : 15;
+    const untilUpdateEnds = isUpdateHold(reason) && updateEnd > w.createdAt.getTime() ? Math.ceil((updateEnd - w.createdAt.getTime()) / 60_000) : 0;
+    out.push({ companyId: w.companyId, kind: "wake-held-long", subject: w.id, ref, startedAt: w.createdAt, dueAfterMin: Math.max(own, untilUpdateEnds) });
+  }
+  return out;
+}
+
+/** Everything the run and wake kinds want started this pass, from stored rows only. */
+export async function startRunKinds(db: Db, at: Date, deps: { freeSlots?: (companyId: string) => Promise<number>; waits?: () => Promise<ActiveWait[]> }): Promise<RunStart[]> {
+  return [...(await planStarts(db, at)), ...(await runEndedStarts(db, at)), ...(await slotStarts(db, at, deps.freeSlots)), ...(await heldStarts(db, at, deps.waits))];
+}
