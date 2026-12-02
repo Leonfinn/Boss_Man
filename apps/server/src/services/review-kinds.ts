@@ -2,7 +2,7 @@
 // any security, infra or adversarial ones) is requested at once. The CEO may order them; each
 // verdict is kept; the ticket passes only when all approve or the CEO has overruled the rest.
 import { and, desc, eq, inArray, isNull, like, max, min, ne, or, sql, type AnyColumn } from "drizzle-orm";
-import { KIND_FOCUS, REVIEW_KINDS, ruleFor, slotRef, ticketRef, type ReviewerRefValue, type ReviewSlot } from "@boss-man/shared";
+import { KIND_FOCUS, REVIEW_KINDS, reviewWording, ruleFor, slotRef, ticketRef, type ReviewerRefValue, type ReviewSlot } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, reviewRequests, runs, tickets, wakes } from "../db/schema.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -10,6 +10,7 @@ import { record } from "./activity.js";
 import { isAfterMerge, readVerdicts } from "@boss-man/shared";
 import { effectivePolicy, otherReviewers, resolveKindReviewer } from "./review-policy.js";
 import { endHolds } from "./review-holds.js";
+import { readPurpose } from "./purpose.js";
 
 export type ReviewRow = typeof reviewRequests.$inferSelect;
 type Ticket = typeof tickets.$inferSelect;
@@ -39,6 +40,12 @@ export async function latestRows(db: Db, ticketId: string): Promise<ReviewRow[]>
   const [m] = await db.select({ n: max(reviewRequests.round) }).from(reviewRequests).where(eq(reviewRequests.ticketId, ticketId));
   if (!m?.n) return [];
   return db.select().from(reviewRequests).where(and(eq(reviewRequests.ticketId, ticketId), eq(reviewRequests.round, m.n))).orderBy(reviewRequests.seq, reviewRequests.kind);
+}
+
+/** BOS-3261: true when the newest round has rows and every one is approved or overruled (a pending, failed or skipped review is not a pass). */
+export async function approvedReview(db: Db, ticketId: string): Promise<boolean> {
+  const rows = await latestRows(db, ticketId);
+  return rows.length > 0 && rows.every((r) => r.status === "approved" || r.status === "overruled");
 }
 
 /**
@@ -185,10 +192,14 @@ export async function wakeReviewers(db: Db, t: Ticket, rows: ReviewRow[], notify
         .join("\n") + `\n  If a before-merge one fails, request changes and say which.${after ? " Review can approve with the after-merge ones still unreported; the ticket keeps them open until they pass." : ""}`
     : "";
   const hasRepo = Object.keys(byAgent).length ? await ticketHasRepo(db, t.id) : true;
+  // BOS-3261: the ordinary review follows the company's purpose; no purpose keeps "code" and its focus line as they were.
+  const wording = Object.keys(byAgent).length ? reviewWording((await readPurpose(db, t.companyId))?.purpose) : null;
   for (const [agentId, mine] of Object.entries(byAgent)) {
     const asks = (await Promise.all(mine.map(async (r) => {
       const why = await fallbackReason(db, t, r);
-      return `  Your ${r.kind} review, round ${r.round}: look at ${KIND_FOCUS[r.kind as ReviewSlot]}.${why ? `\n  You hold the ${r.kind} review as a stand-in, not as its usual reviewer: ${why}.` : ""}`;
+      const own = r.kind === "code" ? wording : null;
+      const name = own ? own.name.toLowerCase() : `${r.kind} review`;
+      return `  Your ${name}, round ${r.round}: look at ${own?.focus ?? KIND_FOCUS[r.kind as ReviewSlot]}.${why ? `\n  You hold the ${name} as a stand-in, not as its usual reviewer: ${why}.` : ""}`;
     }))).join("\n");
     const how = `  ${reviewReadLine(hasRepo)}${mine.length > 1 ? " and the kind of each review" : ""}.`;
     await notify(agentId, { reason: REVIEW_REASON, priority: 3, causedByRunId, note: `${reviewAskPrefix(t.id)}"${t.title}": ${t.stateNote ?? "(no note)"}\n${asks}\n${how}${checklist ? `\nAcceptance criteria:\n${checklist}` : ""}` });

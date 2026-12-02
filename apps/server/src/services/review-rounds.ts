@@ -5,10 +5,11 @@
 // spy on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
-import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
+import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, decisions, reviewRequests, runners, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
+import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
@@ -23,6 +24,7 @@ import { ReviewError, ReviewHeldError, SignoffPendingError, when, type HoldInput
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
+import { termsOnBranch } from "./branch-owner-terms.js";
 
 /** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. */
 export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base"): Promise<WorkspaceDiff> {
@@ -188,16 +190,20 @@ export async function submit(
   if (input.verdict === "approved" && input.reviewerAgentId && !realUseWalkthrough(input.summary)) {
     const openKinds = rows.filter((r) => r.reviewerAgentId === input.reviewerAgentId && r.status === "pending" && (!input.kind || r.kind === input.kind)).map((r) => r.kind);
     const carries = !rows.length || openKinds.some((k) => k === "code" || k === "infra");
-    if (carries && (usabilityGated(t) || touchesInstallSurface(await this.diff(ticketId).then((d) => d.files.map((f) => f.path), () => [] as string[])))) throw new ReviewError(422, REAL_USE_REFUSAL);
+    if (carries && (usabilityGated(t) || touchesInstallSurface(await this.diff(ticketId).then((d) => d.files.map((f) => f.path), () => [] as string[])))) throw new ReviewError(422, t.noCode ? NO_CODE_REAL_USE_REFUSAL : REAL_USE_REFUSAL);
   }
   // BOS-2709: a code approval of a change to an owner screen (web pages and components) carries a "New words:" line,
-  // "none" or the words, each of which is in the owner terms list.
-  if (input.verdict === "approved" && input.reviewerAgentId && newWordsLine(input.summary) === null) {
+  // "none" or the words, each of which is in the owner terms list. BOS-3262: Boss Man's own screens and terms list, so only
+  // for the company whose merges this server deploys; another company's apps/web/src is its own app.
+  const ownRepo = input.verdict === "approved" && !!input.reviewerAgentId && (await serverIsGoLive(db, t.companyId));
+  if (ownRepo && newWordsLine(input.summary) === null) {
     const openKinds = rows.filter((r) => r.reviewerAgentId === input.reviewerAgentId && r.status === "pending" && (!input.kind || r.kind === input.kind)).map((r) => r.kind);
     if ((!rows.length || openKinds.some((k) => k === "code")) && touchesOwnerScreen(await this.diff(ticketId).then((d) => d.files.map((f) => f.path), () => [] as string[]))) throw new ReviewError(422, NEW_WORDS_REFUSAL);
   }
-  if (input.verdict === "approved" && input.reviewerAgentId) {
-    const problem = newWordsLine(input.summary) ? newWordsProblem(input.summary) : null;
+  if (ownRepo) {
+    let problem = newWordsLine(input.summary) ? newWordsProblem(input.summary) : null;
+    // BOS-3283: a word the branch itself adds to owner-terms.ts is not in the live list yet: read the branch's copy before refusing.
+    if (problem) problem = newWordsProblem(input.summary, await termsOnBranch(this, ticketId));
     if (problem) throw new ReviewError(422, problem);
   }
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.

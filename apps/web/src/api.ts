@@ -1,7 +1,7 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, PortalShowVerdict } from "@boss-man/shared";
+import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport };
 
@@ -117,7 +117,7 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
 // ---------- Shapes the screens use ----------
 
 export type Agent = { id: string; companyId: string; name: string; role: "ceo" | "manager" | "worker"; agentKind: string; model: string | null; fundingSourceId: string | null; paused: boolean; starred: boolean; duty: string | null; title?: string | null; template?: string | null; avatarAt?: string | null };
-export type Company = { id: string; name: string; mission: string | null; paused: boolean; goalCheckDays?: number; nudgesPerHour?: number; adviceTimeoutMinutes?: number; maxRunMinutes?: number | null; standingRules?: string | null; standingRulesBy?: string | null; standingRulesAt?: string | null; permissionJudge?: "off" | "watch" | "advise" | "act"; autoTempCleanup?: boolean; fenceMode?: "off" | "watch" | "enforce"; fenceModeChosenAt?: string | null; diskCapBytes?: number | null; holdStartsMergesWaiting?: number | null; holdStartsQuickChecksQueued?: number | null; holdStartsOwnerWaiting?: number | null; ticketPrefix?: string | null; nextTicketNumber?: number; agents: Agent[]; projects?: { id: string; name: string; starred: boolean }[] };
+export type Company = { id: string; name: string; mission: string | null; paused: boolean; purpose?: "code" | "documents" | "homelab" | "media" | null; purposeToggles?: Record<string, boolean | string[]> | null; goalCheckDays?: number; nudgesPerHour?: number; adviceTimeoutMinutes?: number; maxRunMinutes?: number | null; standingRules?: string | null; standingRulesBy?: string | null; standingRulesAt?: string | null; permissionJudge?: "off" | "watch" | "advise" | "act"; autoTempCleanup?: boolean; fenceMode?: "off" | "watch" | "enforce"; fenceModeChosenAt?: string | null; diskCapBytes?: number | null; holdStartsMergesWaiting?: number | null; holdStartsQuickChecksQueued?: number | null; holdStartsOwnerWaiting?: number | null; ticketPrefix?: string | null; nextTicketNumber?: number; agents: Agent[]; projects?: { id: string; name: string; starred: boolean }[] };
 export type Project = {
   id: string;
   companyId: string;
@@ -330,6 +330,10 @@ export type Ticket = {
   urgent?: boolean;
   /** BOS-2485: a standing, repeated job; shown with a "Recurring" label. */
   recurring?: boolean;
+  /** BOS-3263: a regular job's schedule, its next time (ISO) and whether it is paused; sent only for a ticket that has a schedule. */
+  recurSchedule?: RecurSchedule | null;
+  recurNextAt?: string | null;
+  recurPaused?: boolean;
   /** BOS-1516: the urgent mark is the owner's "Priority 1" switch. */
   urgentByOwner?: boolean;
   /** A held wake's reset time and why, when routine work is paused by the quota hold. */

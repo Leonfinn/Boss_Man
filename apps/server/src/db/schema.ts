@@ -1,7 +1,7 @@
 // Boss Man's v1 data model (docs/02-architecture.md). Every company-owned row carries
 // company_id; cross-company links exist only through engagements.
 import { sql } from "drizzle-orm";
-import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type RetroFinding, type SandboxReport, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody } from "@boss-man/shared";
+import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type RetroFinding, type SandboxReport, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
 import {
   type AnyPgColumn,
   bigint,
@@ -60,6 +60,10 @@ export const companies = pgTable("companies", {
   reviewPolicy: jsonb("review_policy").$type<ReviewPolicy>().notNull().default(DEFAULT_REVIEW_POLICY),
   /** Days after a feature is released before the owner is asked whether it moved its goal. */
   goalCheckDays: integer("goal_check_days").notNull().default(14),
+  /** The company's purpose (BOS-3256): a preset that fills its toggles. Null is "not set", and every toggle keeps today's behaviour. */
+  purpose: text("purpose", { enum: PURPOSE_IDS }),
+  /** The toggles as the owner left them (BOS-3256); null until a purpose is picked, which fills them from the B table. */
+  purposeToggles: jsonb("purpose_toggles").$type<PurposeToggles>(),
   /** Most nudges the company's agents may send each other in an hour (BOS-73); past it they write on the ticket instead. */
   nudgesPerHour: integer("nudges_per_hour").notNull().default(30),
   /** Most minutes one run may go before the server stops it (BOS-846); null means no limit. */
@@ -511,6 +515,12 @@ export const tickets = pgTable(
     urgent: boolean("urgent").notNull().default(false),
     /** BOS-2485: a standing, repeated job that stays on the board for good; only a label, no behaviour. */
     recurring: boolean("recurring").notNull().default(false),
+    /** BOS-3263: a regular job's schedule (shared `RecurSchedule`); null on a ticket with only the label. Checked on the way in, never read blind. */
+    recurSchedule: jsonb("recur_schedule"),
+    /** BOS-3263: the next time the minute sweep reopens the ticket; null when there is no schedule. Kept while paused, recomputed on resume. */
+    recurNextAt: timestamp("recur_next_at", { withTimezone: true }),
+    /** BOS-3263: the schedule is paused: nothing reopens until it is resumed. */
+    recurPaused: boolean("recur_paused").notNull().default(false),
     /** BOS-1516: the owner's "Priority 1" switch. It is the urgent mark plus this flag (set by the owner only); tiers read `urgent`, only the merge page reads this. */
     urgentByOwner: boolean("urgent_by_owner").notNull().default(false),
     /**
@@ -2564,6 +2574,19 @@ export const serverSizeReadings = pgTable("server_size_readings", {
   /** BOS-2918: the data disk's used and total bytes that day (null on rows from before, or when statfs could not be read). */
   diskUsedBytes: bigint("disk_used_bytes", { mode: "number" }),
   diskTotalBytes: bigint("disk_total_bytes", { mode: "number" }),
+  /** BOS-2919: Docker's disk use that day, from the host report's `docker system df` totals: each category's size and
+   * reclaimable bytes (null on rows from before, or when the host did not report Docker that day). */
+  dockerImagesBytes: bigint("docker_images_bytes", { mode: "number" }),
+  dockerImagesReclaimableBytes: bigint("docker_images_reclaimable_bytes", { mode: "number" }),
+  dockerBuildCacheBytes: bigint("docker_build_cache_bytes", { mode: "number" }),
+  dockerBuildCacheReclaimableBytes: bigint("docker_build_cache_reclaimable_bytes", { mode: "number" }),
+  dockerVolumesBytes: bigint("docker_volumes_bytes", { mode: "number" }),
+  dockerVolumesReclaimableBytes: bigint("docker_volumes_reclaimable_bytes", { mode: "number" }),
+  dockerContainersBytes: bigint("docker_containers_bytes", { mode: "number" }),
+  dockerContainersReclaimableBytes: bigint("docker_containers_reclaimable_bytes", { mode: "number" }),
+  /** BOS-2919 criterion 3: Boss Man's own ticket workspaces on the runner that day, from its last disk report (null on
+   * rows from before, or when no runner reported one that day). Part of the same biggest-7-day-grower comparison. */
+  workspacesBytes: bigint("workspaces_bytes", { mode: "number" }),
   recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

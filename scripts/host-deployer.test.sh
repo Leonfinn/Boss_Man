@@ -190,6 +190,11 @@ fdreport_facts() { # dir: fills <dir>-facts from the fake docker, as root's read
       grep -q ' running$' <<<"$tids" && dkr "$1" exec "$(head -n1 <<<"$tids" | cut -d' ' -f1)" tailscale status --json
     fi
   done
+  # BOS-2919: docker system df, recorded under the same dk_key. The real deployer makes the read at most once a day
+  # (state/ cache with an attempt stamp) and copies it each tick; here the fixture's fake docker answers it every run,
+  # which is enough for the parity check (host-report.test.sh 2a) to hold: the parity is about which read the reporter
+  # asks for, not the cache. The once-a-day behaviour is tested directly against the real function in host-report.test.sh.
+  dkr "$1" system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}'
 }
 req() { # target commit [id]: write a request the way the server does
   # Build the id first and check it, so a failed node start under load stops here with a clear message.
@@ -412,6 +417,11 @@ if [[ $1 == inspect && $2 == -f && $3 == *Health.FailingStreak* ]]; then
   exit 0
 fi
 if [[ $1 == ps && $2 == -aq ]]; then exit 0; fi
+# BOS-2919: docker's disk use, one tab-separated row per type (Style: Size then Reclaimable with its "(N%)").
+if [[ $1 == system && $2 == df ]]; then
+  printf 'Images\t40.5GB\t12GB (29%%)\nBuild Cache\t30GB\t30GB (100%%)\nLocal Volumes\t5GB\t1GB (20%%)\nContainers\t2GB\t500MB (24%%)\n'
+  exit 0
+fi
 exit 0
 FAKE
 chmod +x "$T/fd/docker"
@@ -673,7 +683,11 @@ if [[ $(id -u) == 0 ]]; then
   RO="$T/root-install"; mkdir -p "$RO/src/scripts" "$RO/deployer/inbox" "$RO/deployer/outbox" "$RO/deployer/state"
   cp "$here/host-report.sh" "$here/host-deployer.sh" "$RO/src/scripts/"
   printf '#!/usr/bin/env bash\n' >"$RO/src/scripts/deploy.sh"
-  chown -R "$TEST_OWNER" "$RO/src" # the checkout is the report owner's; the deployer, its outbox and its state are root's
+  # BOS-2987: a real checkout belongs to its owner AND that owner's own primary group, and the report drops to both
+  # (`chown owner` alone leaves the folder in whatever group it had, root on GitHub, which the group refusal below then
+  # rejects). Set the group too, so the default checkout is the ordinary `user:user` install the reporter is meant for.
+  owner_group="$(id -gn "$TEST_OWNER")"
+  chown -R "$TEST_OWNER:$owner_group" "$RO/src" # the checkout is the report owner's; the deployer, its outbox and its state are root's
   chown root:root "$RO/deployer/outbox" "$RO/deployer/state"
   chmod 755 "$RO/deployer" "$RO/deployer/outbox"
   chmod 700 "$RO/deployer/state"
@@ -712,7 +726,7 @@ if [[ $(id -u) == 0 ]]; then
   env HOME="$T" git -c safe.directory='*' -C "$RO/src" config core.sshCommand "$T/probe-ssh"
   # test-lines-ok: a second `remote add` for an origin that already exists should fail, and its message is not the subject
   env HOME="$T" git -c safe.directory='*' -C "$RO/src" remote add origin "ssh://someone@git.example.test/repo.git" 2>/dev/null
-  chown -R "$TEST_OWNER" "$RO/src"
+  chown -R "$TEST_OWNER:$owner_group" "$RO/src"
   rm -f "$T/probe-as-uid" "$RO/deployer/state/repo-probe"
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   probe_uid="$(cat "$T/probe-as-uid" || true)"
@@ -755,7 +769,7 @@ if [[ $(id -u) == 0 ]]; then
   ((root_lock_free)) || fail "a background child of the owner's ssh kept the deploy lock, as root (BOS-3084)"
   rm -f "$T/probe-ssh" "$T/probe-child.pid" "$RO/deployer/state/repo-probe"
   rm -rf "$RO/src/.git"
-  chown -R "$TEST_OWNER" "$RO/src"
+  chown -R "$TEST_OWNER:$owner_group" "$RO/src"
   # Jane's blocking 1: a reporter that leaves a detached child behind must not keep the deploy lock, and must not make
   # the tick outlast its limit. Replace root's copy of the reporter with one that detaches a long sleep, then run a
   # tick: the next tick's flock -n must succeed, and this one must finish within its limit.
@@ -783,7 +797,7 @@ if [[ $(id -u) == 0 ]]; then
   env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
   [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a root-owned checkout still published a report (BOS-2890)"
   has "$T/out" "owned by root"
-  chown -R "$TEST_OWNER" "$RO/src"
+  chown -R "$TEST_OWNER:$owner_group" "$RO/src"
   getent group docker >/dev/null 2>&1 || groupadd -g 99 docker
   usermod -aG docker "$TEST_OWNER"
   rm -f "$RO/deployer/outbox/host.json"
@@ -793,6 +807,64 @@ if [[ $(id -u) == 0 ]]; then
     hasnt "$T/out" "docker group"
     gpasswd -d "$TEST_OWNER" docker
   fi
+  # BOS-2987 (Jane's round 6): the drop to the checkout's owner keeps its PRIMARY group (`--regid`); `--clear-groups`
+  # only sheds supplementary groups. A checkout whose group is root (gid 0) or the docker group must be refused like a
+  # root owner: one line, a stale line (the panel shows "Not updating"), and nothing run. The owner's uid stays non-zero
+  # here, so this is the group alone. Each case restores the folder's group afterwards.
+  # 1. Primary group root is refused.
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  chgrp root "$RO/src"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a checkout in group root still published a report (BOS-2987)"
+  has "$T/out" "group root"
+  [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in group root left no stale line (BOS-2987)"
+  has "$RO/deployer/outbox/host.json.stale" "group is root"
+  chgrp "$owner_group" "$RO/src"
+  # 2. Primary group = the docker group is refused, found by name. The docker group exists by now: the docker-owner
+  #    case above makes it if the host had none.
+  dgname="$(getent group docker | cut -d: -f1)"
+  if [ -n "$dgname" ]; then
+    rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+    chgrp "$dgname" "$RO/src"
+    env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
+    [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a checkout in the docker group still published a report (BOS-2987)"
+    has "$T/out" "docker group"
+    [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "a checkout in the docker group left no stale line (BOS-2987)"
+    has "$RO/deployer/outbox/host.json.stale" "docker group"
+    chgrp "$owner_group" "$RO/src"
+  fi
+  # 3. An ordinary primary group (the owner's own) still reports, so the refusal never fires on a normal install. The
+  #    group here is the owner's own, never root or docker, and the docker group exists by now.
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "an ordinary-group checkout failed to report (BOS-2987)"; }
+  [[ -s $RO/deployer/outbox/host.json ]] || fail "an ordinary-group checkout published no report (BOS-2987)"
+  hasnt "$T/out" "group is root"
+  hasnt "$T/out" "docker group"
+  # 4. A host with NO docker group still reports (Freddy's round 1: the docker-owner case above always creates the
+  #    group, so without this nothing proves the "no such group" branch). Run the deployer with a `getent` on PATH that
+  #    answers 2 only for `group docker` and passes every other lookup to the real getent.
+  mkdir -p "$T/nodg"
+  mkgen() { # exit code for `group docker`: every other lookup is the real getent's
+    # shellcheck disable=SC2016 # this is the fake getent's own script body: its "$1"/"$2"/"$@" expand when it runs
+    printf '#!/usr/bin/env bash\nif [[ $1 == group && $2 == docker ]]; then exit %s; fi\nexec %s "$@"\n' "$1" "$(command -v getent)" >"$T/nodg/getent"
+    chmod 755 "$T/nodg/getent"
+    sed "s#^export PATH=.*#export PATH=$T/nodg:\$PATH#" "$here/host-deployer.sh" >"$T/nodg/hd.sh"; chmod +x "$T/nodg/hd.sh"
+  }
+  mkgen 2
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$T/nodg/hd.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "a host with no docker group failed to report (BOS-2987)"; }
+  [[ -s $RO/deployer/outbox/host.json ]] || { cat "$T/out"; fail "a host with no docker group published no report (BOS-2987)"; }
+  hasnt "$T/out" "could not find the docker group"
+  # 5. A lookup that ERRORS (NSS down, exit 1) fails closed (Freddy's round 1): the empty result must not be mistaken
+  #    for "no docker group", so nothing is published and the panel says why.
+  mkgen 1
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$T/nodg/hd.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "an errored docker-group lookup still published a report (BOS-2987)"
+  has "$T/out" "could not find the docker group"
+  [[ -s $RO/deployer/outbox/host.json.stale ]] || fail "an errored docker-group lookup left no stale line (BOS-2987)"
+  has "$RO/deployer/outbox/host.json.stale" "could not be looked at"
+  rm -rf "$T/nodg"
   # Jane's blocking (symlink hole): the reporter runs as the checkout's owner and must not be able to write into, or
   # replace, the folder root hands the docker facts over in. Root makes and fills $run/docker itself (755, files 644)
   # before the drop; the owner can read it but not write or swap it. A fake reporter tries both, as the owner, and

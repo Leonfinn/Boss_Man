@@ -5,6 +5,7 @@ import { NoCompany } from "../components/NoCompany";
 import { CompanyReviews } from "../components/ReviewPolicy";
 
 import { Section, useAction } from "./settings/shared";
+import { PurposeSetting } from "./settings/Purpose";
 import { Runner } from "./settings/Runner";
 import { Credentials } from "./settings/Credentials";
 import { ToolServers, DeployTargets, PenpotSettings } from "./settings/Tools";
@@ -42,7 +43,7 @@ import { settingsPath, type SettingsPage } from "./settings-redirect";
 export type { SettingsPage } from "./settings-redirect";
 export { settingsPath, settingsRedirect } from "./settings-redirect";
 type SettingsEntry = { id: SettingsPage; label: string; hint: string; help: string; allCompanies?: boolean; jump?: Array<{ id: string; label: string }> };
-export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly SettingsEntry[] }> = [
+export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly SettingsEntry[]; lead?: boolean }> = [
   {
     label: "Money and access",
     items: [
@@ -100,6 +101,25 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
       { id: "server", label: "This server", hint: "Version, this host, the network guard", help: "This server's version and role, the facts only you can give about its host, and the network guard.", allCompanies: true },
       { id: "devices", label: "Devices and privacy", hint: "Your screens, and private details to block", help: "The screens you use Boss Man on, and details agents must never put in public text.", allCompanies: true },
       { id: "transfer", label: "Import and export", hint: "Move a company in or out as one file", help: "Move a company in or out of Boss Man as one file: a backup, a copy for another Boss Man, or a template.", allCompanies: true },
+    ],
+  },
+  // (BOS-3256) Company is one page, so on the bare menu's wide three-column layout it takes its own row under the
+  // three groups set above (the `lead` class) rather than taking a column and squeezing them. It stays last so the
+  // groups the owner already knows keep their places.
+  {
+    label: "Company",
+    lead: true,
+    items: [
+      {
+        id: "company",
+        label: "Purpose and toggles",
+        hint: "What the company is for, and what that sets up",
+        help: "The company's purpose, and the toggles it fills in. Each toggle can be changed on its own and is kept as you leave it.",
+        jump: [
+          { id: "purpose-h", label: "Purpose" },
+          { id: "purpose-toggles-h", label: "Toggles" },
+        ],
+      },
     ],
   },
 ];
@@ -230,7 +250,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
         )}
       </div>
       {SETTINGS_GROUPS.filter((g) => !found || g.items.some((p) => found.has(p.id))).map((g) => (
-        <div key={g.label} className={g.items.some((p) => p.id === current?.id) ? "set-group set-group-current" : current ? "set-group set-group-other" : "set-group"}>
+        <div key={g.label} className={`${g.items.some((p) => p.id === current?.id) ? "set-group set-group-current" : current ? "set-group set-group-other" : "set-group"}${g.lead ? " set-group-lead" : ""}`}>
           <h2 id={`set-group-${g.label.replace(/\W+/g, "-").toLowerCase()}`} className="set-group-label">
             {g.label}
           </h2>
@@ -289,6 +309,13 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
     </NoCompany>
   ) : null;
   const panels: Record<SettingsPage, ReactNode> = {
+    company: company ? (
+      <div key={company.id} style={{ display: "contents" }}>
+        <PurposeSetting company={company} onChanged={onChanged} />
+      </div>
+    ) : (
+      line
+    ),
     funding: (
       <>
         {company ? (

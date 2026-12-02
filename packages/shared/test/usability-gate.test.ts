@@ -10,8 +10,11 @@ import {
   touchesInstallSurface,
   usabilityGated,
   USABILITY_CRITERION,
+  NO_CODE_USABILITY_CRITERION,
+  NO_CODE_REAL_USE_ASK,
   withUsabilityCriterion,
 } from "../src/usability-gate.js";
+import { watchPhrase } from "../src/acceptance.js";
 
 // BOS-1571: which tickets carry the usability gate, how a reviewer's walk-through is read, and the
 // tripwire for wording that hands the owner a routine duty (the check worker's docs said "Do this
@@ -24,6 +27,22 @@ describe("which tickets carry the usability gate", () => {
     expect(needsUsabilityGate({})).toBe(false);
     expect(needsUsabilityGate({ ownerSetup: "   " })).toBe(false);
     expect(needsUsabilityGate({ featureId: "f1", noCode: true })).toBe(false);
+  });
+
+  it("BOS-3261: a feature's no-code ticket carries it only when the company's toggle says so, with wording that names no Boss Man screen", () => {
+    expect(needsUsabilityGate({ featureId: "f1", noCode: true, gateNoCode: true })).toBe(true);
+    expect(needsUsabilityGate({ featureId: "f1", noCode: true, gateNoCode: false })).toBe(false);
+    // Not a feature's ticket: owner setup steps alone don't pull a no-code ticket in.
+    expect(needsUsabilityGate({ ownerSetup: "Do a thing", noCode: true, gateNoCode: true })).toBe(false);
+    // The toggle never changes a ticket with code.
+    expect(needsUsabilityGate({})).toBe(false);
+    const added = withUsabilityCriterion(["written"], { featureId: "f1", noCode: true, gateNoCode: true });
+    expect(added).toHaveLength(2);
+    expect(added[1]).toBe(NO_CODE_USABILITY_CRITERION);
+    expect(isUsabilityCriterion(NO_CODE_USABILITY_CRITERION)).toBe(true);
+    expect(watchPhrase(NO_CODE_USABILITY_CRITERION)).toBeNull();
+    for (const words of [NO_CODE_USABILITY_CRITERION, NO_CODE_REAL_USE_ASK]) expect(words).not.toMatch(/Settings|Build and update|runner|server update|button|page/i);
+    expect(withUsabilityCriterion(["written"], { featureId: "f1", noCode: true })).toEqual(["written"]);
   });
 
   it("adds the built-in criterion once, and counts a hand-written one", () => {

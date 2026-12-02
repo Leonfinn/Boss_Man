@@ -122,7 +122,7 @@ describe("failingCheckText: what a failing check says (BOS-986)", () => {
   });
 
   it("does not count a fact the host leaves empty when all is well as missing (BOS-2481)", () => {
-    expect([...NORMALLY_EMPTY_FACTS].sort()).toEqual(["compose.liveColour", "repo.probeWhy"]);
+    expect([...NORMALLY_EMPTY_FACTS].sort()).toEqual(["compose.liveColour", "docker.probeWhy", "repo.probeWhy"]);
   });
 
   it("quotes the code host's own reason when there is one, and omits the colon when there is not", () => {

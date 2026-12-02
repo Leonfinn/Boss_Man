@@ -1246,7 +1246,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     )}
                     {asking && (
                       <p role="status" style={{ fontWeight: 600 }}>
-                        CEO is looking at this{advice.note ? <span className="muted" style={{ fontWeight: 400 }}> · you asked: {advice.note}</span> : null}. You can still answer it yourself.
+                        Sent to the CEO for advice{advice.note ? <span className="muted" style={{ fontWeight: 400 }}> · you asked: {advice.note}</span> : null}. You can still answer it yourself.
                       </p>
                     )}
                     {advice?.state === "clarified" && (

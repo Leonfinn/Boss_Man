@@ -288,6 +288,21 @@ export function projectRoutes(
   owner.get("/api/setup-progress", async () => setup.progress());
   owner.put("/api/setup-progress", async (req) => setup.save(z.object({ dismissed: z.boolean(), left: z.boolean(), step: z.number().int().min(0).max(10), companyId: Uuid.nullable(), work: z.enum(["docs", "code"]) }).partial().parse(req.body)));
   owner.get("/api/companies/:id/setup-checklist", async (req, reply) => (await setup.checklist(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
+  // The starter team (BOS-3258): the roles a new company is offered after its purpose, and the one-press hire.
+  owner.get("/api/companies/:id/starter-team", async (req, reply) => (await setup.starterTeam(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
+  owner.post("/api/companies/:id/starter-team", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    const { roleIds } = z.object({ roleIds: z.array(z.string().max(40)).max(20) }).parse(req.body);
+    const r = await setup.hireStarterTeam(id, roleIds);
+    if ("error" in r) {
+      if (r.error === "not_found") return reply.code(404).send({ error: "not_found" });
+      if (r.error === "no_purpose") return reply.code(409).send({ error: "no_purpose", message: "Pick the company's purpose first, then the starter team shows here." });
+      if (r.error === "nothing_ticked") return reply.code(400).send({ error: "nothing_ticked", message: "Tick at least one role to hire." });
+      if (r.error === "unknown_roles") return reply.code(400).send({ error: "unknown_roles", message: `These roles are not part of this purpose's starter team: ${r.unknown?.join(", ")}.` });
+      return reply.code(409).send({ error: "no_model", message: "Set what pays for the CEO first, so the starter team can run on the same account." });
+    }
+    return r;
+  });
 
   // BOS-2814: what keeps this company's agents from starting (a Claude account, who pays for the CEO, a running workspace).
   owner.get("/api/companies/:id/start-block", async (req, reply) => (await setup.startBlock(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));

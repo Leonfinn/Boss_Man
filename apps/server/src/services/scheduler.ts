@@ -162,6 +162,7 @@ import { CARRY_ON_NOTE, DAILY_WATCH_NOTE } from "./check-wording.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
+import { serverIsGoLive } from "./go-live-wait.js";
 import { overlapHold } from "./overlap-hold.js";
 
 /**
@@ -911,7 +912,9 @@ export function schedulerService(
     if (w.reason === WATCH_REASON) lines.push("", ...(await watchDuty(w)));
     if (w.reason === RETRO_REASON) lines.push("", ...RETRO_DUTY);
     if (w.reason === REVIEW_REASON) {
-      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, USABILITY_GATE_GUIDANCE, RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE);
+      // BOS-3262: the screen-change and Surfaces checks are Boss Man's own repo's; another company's reviewers aren't told to apply them.
+      const ownRepo = await serverIsGoLive(db, agent.companyId);
+      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE] : []));
       const copy = await reviewCopy(w);
       if (copy) lines.push(`Your working folder is your own copy of "${copy.title}" as its author left it, uncommitted work included, with its packages installed from the shared store. Read the code around the change and run one related test with \`pnpm vitest run <path/to/that.test.ts>\` there (no permission card) before you give your verdict; nothing you change there reaches the ticket. If the install didn't happen (node_modules is missing or the test command can't find vitest), run \`pnpm install --frozen-lockfile --prefer-offline --store-dir "$(pnpm store path)"\` in that folder first, then run the test. For any other ticket listed, use the review tool's diff and tickets read.`);
     }
@@ -1707,11 +1710,17 @@ export function schedulerService(
       const t = now();
       // Chat runs have their own tools, and a watch report, a tree-stopped brief or a retro (its duty lines go in the prompt) is built from its wake, so none takes a steer.
       if (note && input.reason !== CHAT_REASON && !isReplyLane(input.reason) && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== RETRO_REASON) {
+        // BOS-3305: a run started by a wake with no ticket of its own (a chased or nudged run whose note names one ticket) is recorded
+        // on that ticket but opens in the agent's own folder. A notice for the ticket (a review send-back) steered into it would be
+        // read there and could not be acted on, and nothing would start a run in the checkout. Only a review run is the exception
+        // (it has its own copy for reading), and the CEO, whose runs never use a ticket checkout.
+        const [who] = ticketId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, agentId)) : [];
+        const hasCheckout = ticketId && who?.role !== "ceo" ? sql`not exists (select 1 from ${wakes} where ${wakes.runId} = ${runs.id} and ${wakes.ticketId} is null and ${wakes.reason} <> ${REVIEW_REASON})` : undefined;
         const [live] = await db
           .select({ id: runs.id })
           .from(runs)
           // BOS-1082: a reply run and a watch run name the ticket but have no checkout of it, so work is never steered into them.
-          .where(and(eq(runs.agentId, agentId), isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), ticketId ? or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)) : undefined, ticketId ? eq(runs.ticketId, ticketId) : isNull(runs.ticketId), input.causedByRunId ? ne(runs.id, input.causedByRunId) : undefined))
+          .where(and(eq(runs.agentId, agentId), isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), ticketId ? or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)) : undefined, ticketId ? eq(runs.ticketId, ticketId) : isNull(runs.ticketId), hasCheckout, input.causedByRunId ? ne(runs.id, input.causedByRunId) : undefined))
           .orderBy(desc(runs.startedAt))
           .limit(1);
         if (live) return this.wake({ ...input, agentId, steerRunId: live.id });

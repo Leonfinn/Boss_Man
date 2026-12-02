@@ -248,6 +248,26 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
       };
     },
 
+    /**
+     * One run's cost records (BOS-3290): the per-turn `run.cost` deltas and the final `run.ended`
+     * usage, oldest first. The `run.cost` and `run.ended` events are stored whole in runner_events but
+     * the transcript read above leaves them out (it is a conversation view). The owner reads them here
+     * to compare a run's recorded cost with the cost its tokens imply at list price. Read-only, and the
+     * payloads carry only numbers and a model name: no prompt text and no secrets.
+     */
+    async costEvents(runId: string) {
+      const { run } = await load(runId);
+      const rows = await db
+        .select({ seq: runnerEvents.seq, type: runnerEvents.type, payload: runnerEvents.payload, at: runnerEvents.occurredAt })
+        .from(runnerEvents)
+        .where(and(sql`(${runnerEvents.payload}->>'runId') = ${runId}`, inArray(runnerEvents.type, ["run.cost", "run.ended"])))
+        .orderBy(asc(runnerEvents.seq));
+      return {
+        run: { id: run.id, companyId: run.companyId, model: run.model, inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens },
+        items: rows.map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload })),
+      };
+    },
+
     /** Runs still going, newest first, with agent and ticket names. */
     async active(companyId?: string) {
       return db

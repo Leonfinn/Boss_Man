@@ -62,6 +62,7 @@ export type OwnerSetupFacts = { values?: Record<string, string>; serverHost?: st
   /** BOS-2336: ticket image id → created-at, for R19's 30-day rule. */ images?: Record<string, string>;
   /** BOS-2336: sites whose docs misled the owner lately (outside-site-mismatch.ts), for R19b. */ mismatchedSites?: Record<string, string>;
   /** The clock for R19; tests set it. */ now?: Date;
+  /** BOS-3262: another company's product names (otherProducts); a step naming one skips R7 and R8. */ products?: readonly string[];
   /**
    * BOS-2336: set for a Boss Man-written to-do (raiseOwnerTodo). Its R20 (a prose branch) and R21 (every step names a
    * place) are not applied: they exist so a ticket author's setup steps read as one flat list with a "Where" line, but
@@ -128,7 +129,7 @@ export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts
   const filled = fillOwnerSetup(company.steps, facts.values ?? {});
   const shown = fillServerHost(filled.steps, facts.serverHost);
   const compose = composeFactsFrom(facts.values);
-  const lint = lintOwnerSteps(shown, { ...(compose ? { compose } : {}), ...(facts.hosts ? { hosts: facts.hosts } : {}), ...(facts.serverHost ? { serverHost: facts.serverHost } : {}), ...(facts.options ? { options: facts.options } : {}), ...(facts.images ? { images: facts.images } : {}), ...(facts.mismatchedSites ? { mismatchedSites: facts.mismatchedSites } : {}), ...(facts.now ? { now: facts.now } : {}) });
+  const lint = lintOwnerSteps(shown, { ...(compose ? { compose } : {}), ...(facts.hosts ? { hosts: facts.hosts } : {}), ...(facts.serverHost ? { serverHost: facts.serverHost } : {}), ...(facts.options ? { options: facts.options } : {}), ...(facts.images ? { images: facts.images } : {}), ...(facts.mismatchedSites ? { mismatchedSites: facts.mismatchedSites } : {}), ...(facts.now ? { now: facts.now } : {}), ...(facts.products?.length ? { products: facts.products } : {}) });
   // R20 (BOS-1650) runs on the steps as the owner will read them, after every marker is settled.
   // BOS-1880: the same place check a card gets (BOS-1660), on the steps as the owner reads them, so a go-live card
   // can't send the owner to "the card" for a place. Its Where lines go on the card.

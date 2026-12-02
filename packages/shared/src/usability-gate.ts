@@ -30,20 +30,31 @@ const MAX_CRITERIA = 10;
 /** A usability-gate criterion, built in or written by hand ("USABILITY GATE (applies to this ticket too): …"). */
 export const isUsabilityCriterion = (c: Criterion): boolean => /^\s*usability gate\b/i.test(criterionText(c));
 
+/** BOS-3261: the criterion a feature's no-code ticket carries. It names no Boss Man screen or button, so it fits a document, a plan or a change to a machine. */
+export const NO_CODE_USABILITY_CRITERION =
+  "Usability gate: it delivers its value in real use without the owner on hand: day 1, after routine changes, and a week on. A result nobody can find or use, or one that goes stale unless someone keeps watching it, fails.";
+
+/** BOS-3261: what a reviewer's walk-through of a no-code ticket covers; no Boss Man screen is named. */
+export const NO_CODE_REAL_USE_ASK =
+  "walk the owner's life with the result: day 1, after a routine change, and a week on. Say who reads or uses it, where it lives so they find it, what keeps it current, and who acts when it is wrong. A step they must repeat routinely, or one that only works while someone watches it, fails: request changes.";
+
 export interface GateFields {
   featureId?: string | null;
   ownerSetup?: string | null;
   noCode?: boolean | null;
+  /** BOS-3261: the company's "usability gate on tickets with no code" toggle, read by the caller. Only a feature's no-code tickets then carry the gate; unset means today's behaviour. */
+  gateNoCode?: boolean | null;
 }
 
-/** A feature's ticket, or one with steps the owner does once it is live; never a no-code ticket. */
-export const needsUsabilityGate = (t: GateFields): boolean => !t.noCode && (!!t.featureId || !!t.ownerSetup?.trim());
+/** A feature's ticket, or one with steps the owner does once it is live. A no-code ticket only when the company's toggle says so, and then only a feature's. */
+export const needsUsabilityGate = (t: GateFields): boolean =>
+  t.noCode ? !!t.gateNoCode && !!t.featureId : !!t.featureId || !!t.ownerSetup?.trim();
 
 /** The criteria with the built-in usability criterion added where the ticket needs it and has none.
  * At the 10-criterion cap the list is returned unchanged; the review gate still applies (usabilityGated). */
 export function withUsabilityCriterion(criteria: readonly Criterion[], t: GateFields): Criterion[] {
   if (!needsUsabilityGate(t) || criteria.some(isUsabilityCriterion) || criteria.length >= MAX_CRITERIA) return [...criteria];
-  return [...criteria, USABILITY_CRITERION];
+  return [...criteria, t.noCode ? NO_CODE_USABILITY_CRITERION : USABILITY_CRITERION];
 }
 
 /** True when withUsabilityCriterion added the criterion (so a reply can say so). */
@@ -122,6 +133,9 @@ export const USABILITY_ADDED_NOTE = `Usability gate added as its last acceptance
 
 /** The refusal a reviewer sees when approving a gated ticket without a walk-through. */
 export const REAL_USE_REFUSAL = `This ticket must pass the usability gate before it merges. Add to your summary "${REAL_USE_LABEL} ..." (at least ${REAL_USE_MIN_CHARS} characters): ${REAL_USE_ASK} If nothing the owner runs, sees or repeats changes, say that in one line.`;
+
+/** The refusal for a no-code ticket: the same rule, with a walk-through that names no Boss Man screen. */
+export const NO_CODE_REAL_USE_REFUSAL = `This ticket must pass the usability gate before it is approved. Add to your summary "${REAL_USE_LABEL} ..." (at least ${REAL_USE_MIN_CHARS} characters): ${NO_CODE_REAL_USE_ASK}`;
 
 /** BOS-2074: the ownerSteps value a reviewer gives when every owner setup step is needed and correct. */
 export const OWNER_STEPS_OK = "all needed and correct";

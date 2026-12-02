@@ -38,7 +38,7 @@ function Box({ view }: { view: SelfDeployView }) {
       {s.more && <p data-testid="more">{s.more}</p>}
       {s.next && <p data-testid="next">{s.next}</p>}
       {s.primary && <button data-testid="update-main" className={s.primary.blue ? "primary" : ""}>{s.primary.label}</button>}
-      <TrialLines trial={view.trial ?? null} now={NOW} failureHolds={view.failureHolds ?? []} />
+      <TrialLines trial={view.trial ?? null} now={NOW} failureHolds={view.failureHolds ?? []} runnerUpdate={view.runnerUpdate ?? null} />
     </div>
   );
 }
@@ -73,13 +73,15 @@ describe("BOS-3079: the Updates status box gives one instruction per state", () 
     for (const line of screen.getAllByTestId("failure-hold")) expect(line.textContent).not.toContain("wait until we tell you a retry is safe");
   });
 
-  it("4. in trial: says you don't need to do anything, the press is offered as optional, never instructed", () => {
-    render(<Box view={offered({ trial: { endsAt: iso(14), seconds: 900 } })} />);
+  it("4. in trial: says you don't need to do anything, the press is offered with the card as the other way, never instructed", () => {
+    render(<Box view={offered({ trial: { endsAt: iso(14), seconds: 900 }, runnerUpdate: { state: "needed", words: "x", tickets: ["BOS-1"] } })} />);
     const box = screen.getByTestId("update-status").textContent ?? "";
     expect(box).toContain("You don't need to do anything.");
     const trial = screen.getByTestId("runner-trial").textContent ?? "";
-    expect(trial).toContain("you can also press Build and update runners");
-    expect(trial).toContain("optional");
+    // BOS-3240: says whether a runner update is needed, never "if its build changed how the runners work".
+    expect(trial).toContain("Runner update needed: BOS-1.");
+    expect(trial).toContain("or Boss Man raises a card for it then");
+    expect(trial).not.toMatch(/\bif\b|optional/i);
     // No "Press Build and update runners" as an instruction, and no clock time repeated in the trial line.
     expect(trial).not.toMatch(/^\s*Press Build/);
     expect(trial).not.toMatch(/\d{1,2}[:.]\d{2}/);
