@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AGENT_TEMPLATES } from "../src/agent-templates.js";
-import { DEFAULT_TOGGLES, PURPOSES, PURPOSE_IDS, PURPOSE_PRESETS, presetToggles, purposeLabel, toggleChanges } from "../src/purpose.js";
+import { DEFAULT_TOGGLES, PURPOSES, PURPOSE_IDS, PURPOSE_PRESETS, presetToggles, purposeLabel, starterRolesFor, toggleChanges } from "../src/purpose.js";
 
 // BOS-3256: the purpose preset table and the "what will change" diff. The table is the BOS-3229 spec's B items,
 // one column per purpose; a company with no purpose keeps every toggle at today's behaviour.
@@ -51,5 +51,35 @@ describe("company purpose presets (BOS-3256)", () => {
     expect(names).not.toContain("codeRules");
     // Nothing changes comparing a preset with itself.
     expect(toggleChanges(presetToggles("homelab"), presetToggles("homelab"))).toEqual([]);
+  });
+});
+
+// BOS-3258: the starter team a new company is offered after its purpose. The four base roles plus the purpose's own
+// extra roles from the spec's B table row "Starter team adds".
+describe("starter team roles (BOS-3258)", () => {
+  it("names real hire templates, so no role on the card points at a missing template", () => {
+    const ids = new Set(AGENT_TEMPLATES.map((t) => t.id));
+    for (const id of PURPOSE_IDS) for (const r of starterRolesFor(id)) if (r.template) expect(ids, `${id}'s ${r.name}`).toContain(r.template);
+  });
+
+  it("lists the four base roles for every purpose, plus the purpose's extras from the spec", () => {
+    for (const id of PURPOSE_IDS) {
+      const names = starterRolesFor(id).map((r) => r.name);
+      expect(names).toEqual(expect.arrayContaining(["Scrum Master", "Product Manager", "Wiki Maintainer"]));
+    }
+    expect(starterRolesFor("documents").map((r) => r.name)).toContain("Writer");
+    expect(starterRolesFor("homelab").map((r) => r.name)).toContain("Infrastructure Engineer");
+    expect(starterRolesFor("media").map((r) => r.name)).toEqual(expect.arrayContaining(["Designer", "Writer"]));
+    expect(starterRolesFor("code").map((r) => r.name)).toEqual(expect.arrayContaining(["Senior Developer", "Security Reviewer"]));
+  });
+
+  it("makes the Code second reader the Senior Developer and lists it once; other purposes keep a plain second reader", () => {
+    const code = starterRolesFor("code");
+    expect(code.filter((r) => r.secondReader).map((r) => r.name)).toEqual(["Senior Developer"]);
+    expect(code.filter((r) => r.name === "Senior Developer").length).toBe(1);
+    expect(code.some((r) => r.name === "Second reviewer")).toBe(false);
+    for (const id of ["documents", "homelab", "media"] as const) {
+      expect(starterRolesFor(id).filter((r) => r.secondReader).map((r) => r.name)).toEqual(["Second reviewer"]);
+    }
   });
 });

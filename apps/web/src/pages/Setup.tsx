@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, type Purpose } from "@boss-man/shared";
+import { PURPOSES, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -169,6 +169,87 @@ export function PurposeChoice({ purpose, onPick, busy }: { purpose: Purpose | nu
   );
 }
 
+type StarterTeamData = { purpose: Purpose | null; roles: StarterRole[]; hired: boolean };
+
+/**
+ * The starter team (BOS-3258): one card, right after the purpose is picked, listing the roles Boss Man works best with
+ * plus the purpose's extra roles. Every role is ticked by default; untick any and hire the rest in one press. When the
+ * company already has the whole team the card says so and stops asking. Hidden until a purpose is set, so an existing
+ * company never sees it.
+ */
+export function StarterTeamCard({ company, purpose, onHired }: { company: Company; purpose: Purpose | null; onHired: () => void }) {
+  const team = usePoll((signal) => (purpose ? api<StarterTeamData>(`/api/companies/${company.id}/starter-team`, { signal }) : Promise.resolve({ purpose: null, roles: [] as StarterRole[], hired: false })), 60_000, `starter-team-${company.id}-${purpose ?? "none"}`);
+  const [unticked, setUnticked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  if (!purpose) return null;
+  const roles = team.data?.roles ?? [];
+  if (!roles.length) return null;
+  if (team.data?.hired && !note) {
+    return (
+      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+        Your starter team is set up. You can change who is on the team on the Agents page.
+      </p>
+    );
+  }
+  const hire = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const roleIds = roles.filter((r) => !unticked.has(r.id)).map((r) => r.id);
+      const r = await api<{ hired: string[]; skipped: string[] }>(`/api/companies/${company.id}/starter-team`, { method: "POST", body: { roleIds } });
+      setNote({ ok: true, text: `Hired ${r.hired.length ? r.hired.join(", ") : "nobody new"}${r.skipped.length ? `. Already on your team: ${r.skipped.join(", ")}` : ""}.` });
+      team.reload();
+      onHired();
+    } catch (err) {
+      setNote({ ok: false, text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <h3 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>Your starter team</h3>
+      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+        These are the roles Boss Man works best with. All run on the account you set up for the CEO. Untick any you do not want, then hire them all at once.
+      </p>
+      <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+        {roles.map((r) => (
+          <li key={r.id}>
+            <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 14 }}>
+              <input
+                type="checkbox"
+                checked={!unticked.has(r.id)}
+                onChange={(e) =>
+                  setUnticked((s) => {
+                    const n = new Set(s);
+                    if (e.target.checked) n.delete(r.id);
+                    else n.add(r.id);
+                    return n;
+                  })
+                }
+              />
+              <span>
+                <strong>{r.name}</strong>
+                <br />
+                <small className="muted">{r.why}</small>
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      <button type="button" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || unticked.size === roles.length} onClick={hire}>
+        {busy ? "Hiring…" : "Hire the starter team"}
+      </button>
+      {note && (
+        <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"} style={{ margin: 0 }}>
+          {note.text}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function ProjectStep({ company, work, onWork, onChanged }: { company: Company; work: Work; onWork: (w: Work) => void; onChanged: () => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 30_000, `setup-projects-${company.id}`);
   const [name, setName] = useState("");
@@ -209,6 +290,7 @@ function ProjectStep({ company, work, onWork, onChanged }: { company: Company; w
         Pick the kind of work your team does. You can change it later in Settings.
       </p>
       <PurposeChoice purpose={purpose} onPick={pickPurpose} busy={picking} />
+      <StarterTeamCard company={company} purpose={purpose} onHired={onChanged} />
       {purpose === "media" && (
         <p className="muted" style={{ fontSize: 14, margin: 0 }}>
           Large files such as video: Boss Man hands them over as links for now.
