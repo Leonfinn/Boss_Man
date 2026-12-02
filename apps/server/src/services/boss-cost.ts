@@ -1,10 +1,10 @@
 // Boss Man's own calls to a paid model, recorded as cost (BOS-3334). The wiki's meaning search embeds on a
-// company's saved provider, the optional second opinion asks a model about a permission card, and the model
-// list is read from the provider — none of them is an agent run, so before this their spend never reached
-// Settings → Funding. Each call records one cost row against the funding source that holds its key, labelled
-// by the caller ("Wiki search embeddings", "Permission second opinion"), priced from the provider's own figure
-// where the reply gives one and otherwise from a known price list (never a guess: a model with no price is
-// recorded with its tokens and no cost, the BOS-3208 rule).
+// company's saved provider, the optional second opinion asks a model about a permission card, and the meaning
+// searches over tickets and owner answers embed on the same provider — none of them is an agent run, so before
+// this their spend never reached Settings → Funding. Each call records one cost row against the funding source
+// that holds its key, labelled by the caller ("Wiki search embeddings", "Permission second opinion"), priced from
+// the provider's own figure where the reply gives one and otherwise from a known price list (never a guess: a
+// model with no price is recorded with its tokens and no cost, the BOS-3208 rule).
 //
 // Writes are batched: a burst of embedding calls is buffered and inserted in one statement after a short wait,
 // so a page re-index doesn't open one statement per section. Failure is silent (a logged line, never thrown into

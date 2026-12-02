@@ -1,7 +1,7 @@
 // Boss Man calling a paid model itself, outside an agent run (BOS-3334). The wiki's meaning search embeds on
-// a company's saved provider, the optional second opinion asks a model about a permission card, and the model
-// list is read from the provider. Those calls are paid for by the funding source that holds the key, but they
-// are not agent runs, so they used to be left out of Settings → Funding. This file holds the small, shared
+// a company's saved provider, the optional second opinion asks a model about a permission card, and the meaning
+// searches over tickets and owner answers embed on the same provider. Those calls are paid for by the funding
+// source that holds the key, but they are not agent runs, so they used to be left out of Settings → Funding. This file holds the small, shared
 // pieces: the caller labels the cost rows carry, reading a provider's own cost figure from a reply, and the
 // price-list fallback for a reply that reports tokens but no money.
 
