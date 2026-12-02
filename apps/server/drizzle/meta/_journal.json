@@ -1457,6 +1457,13 @@
       "when": 1796229059759,
       "tag": "0226_boss_calls",
       "breakpoints": true
+    },
+    {
+      "idx": 227,
+      "version": "7",
+      "when": 1796234082047,
+      "tag": "0227_aspiring_ironclad",
+      "breakpoints": true
     }
   ]
 }

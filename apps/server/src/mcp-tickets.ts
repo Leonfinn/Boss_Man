@@ -37,7 +37,8 @@ import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, plan
 import { conflictNote } from "./services/merge-line-conflicts.js";
 import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
 import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
-import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, uncitedCardPasses } from "./services/host-fact-gate.js";
+import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
+import { READBACK_MAX_MS, startReadback } from "./services/stuck-ledger.js";
 import { addTicketDependency, blockedHolds, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
 import { MERGED_BLOCKED_REFUSAL, mergedOrChecksMerged, WATCHING_REFUSAL, watchingRule } from "./services/watching-state.js";
 import { noteBlockedPark, refusalForNamedAgent, refusalForNamedTicket } from "./services/blocked-who-acts.js";
@@ -1007,6 +1008,16 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       } catch (e) {
         if (e instanceof WorkError) return fail(e.message);
         throw e;
+      }
+      // BOS-3249 (design 4F): a ticket parked on an outside service's receipt (Blocked, Watching or Done) gets a readback
+      // deadline: the date the agent gave, at most 3 days. The ledger raises one fault to the assignee if it passes with no
+      // result recorded. The reading it expects is the note's own words.
+      if (moved.changed && (state === "blocked" || state === "watching" || state === "done")) {
+        const receiptText = `${summary ?? ""}\n${blocked_reason ?? ""}`;
+        if (submitReply(receiptText)) {
+          const gave = state === "blocked" ? until : state === "watching" ? watchUntil : null;
+          await startReadback(db, { companyId: scope.companyId, ticketId, state, what: summary?.trim() || `the ${state === "done" ? "" : `${state} `}ticket's outside-service reading`, startedAt: at, dueAt: gave ?? new Date(at.getTime() + READBACK_MAX_MS) }).catch(() => undefined);
+        }
       }
       // BOS-3111: a watch that names an event subscribes to it (one row per ticket and event); a changed watch replaces the old rows.
       // A move out of Blocked (the watch is over, or the ticket is back at work) drops its rows. watch_trigger always comes with watching_for here.

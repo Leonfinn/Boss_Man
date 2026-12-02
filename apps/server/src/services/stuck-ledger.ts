@@ -22,17 +22,28 @@ import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { activeWaits, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
+import { submitReply } from "./host-fact-gate.js";
 
 /** The reasons the scheduler writes on a wake an update or wrap-up hold keeps queued (maintenance.ts holdReasonFor). */
 const UPDATE_HOLD_REASONS: readonly string[] = [HOLD_REASON, WRAPUP_HOLD_REASON];
 import type { ClearWhen } from "./alert-clearing.js";
-import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
+import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type AlertInput, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
 import { HANDOVER_KINDS, HANDOVER_RULES, startHandoverKinds, type HandoverKind } from "./stuck-ledger-handover.js";
 import { RUN_KINDS, RUN_RULES, startRunKinds, type RunKind } from "./stuck-ledger-runs.js";
+import { READBACK_KINDS, READBACK_RULES, readbackStart, startForFeatures, startReadbackKinds, trendUp, trendUpReason, type ReadbackKind } from "./stuck-ledger-readback.js";
 
-// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) are listed there; this line only adds them.
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | HandoverKind | RunKind;
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", ...HANDOVER_KINDS, ...RUN_KINDS];
+/** A detector that keeps its own code but raises through the ledger's one writer (design 3.2, BOS-3249). */
+export type DetectorFaultKind = "cost_out_of_band" | "spend_reconcile" | "host_warning" | "daily_backup_stale";
+/** The longest a readback wait may be: the agent's date, at most 3 days (the standing rule "Outside services"). */
+export const READBACK_MAX_MS = 3 * 86_400_000;
+
+// BOS-3248 adds the hand-over kinds (stuck-ledger-handover.ts); BOS-3249 the readback ones (stuck-ledger-readback.ts).
+export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | HandoverKind | RunKind | ReadbackKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS];
+
+/** Re-exported for mcp-tickets.ts (the set_ticket_state readback), alert-clearing.ts (the trend-up closer) and scheduler.ts (the feature reconcile). */
+export { trendUpReason, startForFeatures };
+export type { ReadbackKind };
 
 /** One deadline as a rule sees it: a stored `expectations` row, or one an adapter builds from another table's rows. */
 export type ExpectRow = { id: string | null; companyId: string; kind: ExpectKind; subject: string; subjectRef: unknown; startedAt: Date; dueAt: Date };
@@ -173,15 +184,26 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
   },
   ...HANDOVER_RULES,
   ...RUN_RULES,
+  ...READBACK_RULES,
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
-export async function startExpectation(db: Db, e: { companyId: string; kind: ExpectKind; subject: string; ref: unknown; startedAt: Date; /** BOS-3248: this start's own deadline length, where it differs from the kind's (an urgent ticket's wake is held 5 minutes, not 15). */ dueAfterMin?: number }): Promise<void> {
+export async function startExpectation(db: Db, e: { companyId: string; kind: ExpectKind; subject: string; ref: unknown; startedAt: Date; /** An explicit deadline (readback's agent-given date); otherwise the kind's length, or this start's own. */ dueAt?: Date; /** BOS-3248: this start's own deadline length, where it differs from the kind's (an urgent ticket's wake is held 5 minutes, not 15). */ dueAfterMin?: number }): Promise<void> {
   const rule = EXPECT_RULES[e.kind];
+  const dueAt = e.dueAt ?? new Date(e.startedAt.getTime() + (e.dueAfterMin ?? rule.dueAfterMin) * 60_000);
   await db
     .insert(expectations)
-    .values({ companyId: e.companyId, kind: e.kind, subject: e.subject, subjectRef: e.ref, startedAt: e.startedAt, dueAt: new Date(e.startedAt.getTime() + (e.dueAfterMin ?? rule.dueAfterMin) * 60_000) })
+    .values({ companyId: e.companyId, kind: e.kind, subject: e.subject, subjectRef: e.ref, startedAt: e.startedAt, dueAt })
     .onConflictDoNothing();
+}
+
+/**
+ * Books a readback deadline (BOS-3249, design 4F) for a ticket that moved to Blocked, Watching or Done on a submit reply.
+ * `dueAt` is the date the agent gave, clamped to READBACK_MAX_MS ahead; `what` is the reading it expects. Called where the
+ * move happens (set_ticket_state, after the move) and by the ledger's reconcile, so a crash between the two is covered.
+ */
+export async function startReadback(db: Db, e: { companyId: string; ticketId: string; state: "blocked" | "watching" | "done"; what: string; startedAt: Date; dueAt: Date }): Promise<void> {
+  await startExpectation(db, await readbackStart(db, e));
 }
 
 /**
@@ -262,7 +284,15 @@ async function tally(db: Db, companyId: string, kind: string, at: Date, add: Tal
     });
 }
 
-type FaultContext = { kind: ExpectKind; key: string; expectationId?: string; tallied?: boolean };
+type FaultContext = { kind: ExpectKind | DetectorFaultKind; key: string; expectationId?: string; tallied?: boolean };
+
+/** The ledger's own fault shape (one deadline kind). */
+export type LedgerFault = { companyId: string; kind: ExpectKind; key: string; ticketId: string | null; evidence: string; fixerAgentId: string | null; blocksOwner: boolean; clearWhen: ClearWhen; expectationId?: string };
+/**
+ * A detector that keeps its own alert kind (design 3.2, BOS-3249 build item 4): it keeps the text and options it already
+ * had, but raises through the ledger's one writer so its cause's fault key folds and server_status "faults" sees it too.
+ */
+export type DetectorFault = { kind: DetectorFaultKind; input: AlertInput; key?: string };
 
 export type LedgerDeps = {
   /** app.ts's ladder itself, passed whole: this file's two .raise calls are the decision writers phone-approve-writers lists. */
@@ -296,8 +326,21 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
   /**
    * Raises one fault card (criterion 3: a second raise with an open key folds into it, adds evidence and a count, and wakes
    * nobody: alert-ladder.ts raise → append). An answered card with the same key no longer holds it, so a new episode raises.
+   *
+   * Two shapes: the ledger's own deadline fault, and a detector that keeps its own alert kind (design 3.2) but now says the
+   * cause's fault key, so the ledger's view (server_status "faults") and the folds see every fault the same way.
    */
-  async function raiseFault(f: { companyId: string; kind: ExpectKind; key: string; ticketId: string | null; evidence: string; fixerAgentId: string | null; blocksOwner: boolean; clearWhen: ClearWhen; expectationId?: string }) {
+  async function raiseFault(f: LedgerFault | DetectorFault) {
+    if ("input" in f) {
+      const key = f.key ?? f.input.dedupeKey ?? `${f.kind}:${f.input.companyId}`;
+      const groupKey = `fault:${f.input.companyId}:${key}`;
+      await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, groupKey), ne(decisions.status, "open")));
+      return deps.alerts.raise({
+        ...f.input,
+        cause: { ...f.input.cause, faultKey: key, faultWords: f.input.cause?.faultWords ?? f.input.question },
+        context: { ...f.input.context, fault: { kind: f.kind, key } satisfies FaultContext },
+      });
+    }
     const groupKey = `fault:${f.companyId}:${f.key}`;
     await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, groupKey), ne(decisions.status, "open")));
     return deps.alerts.raise({
@@ -462,16 +505,36 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const t = now();
       let started = await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) });
       // BOS-3248: the hand-over kinds' starts, from stored rows (a state move, a review ask, an owner answer, a date).
-      for (const s of [...(await startHandoverKinds(db, t)), ...(await startRunKinds(db, t, { freeSlots: deps.freeSlots, waits }))]) {
+      // BOS-3249: the readback starts (a receipt move in the last day); the feature reconcile writes its own rows.
+      for (const s of [
+        ...(await startHandoverKinds(db, t)),
+        ...(await startRunKinds(db, t, { freeSlots: deps.freeSlots, waits })),
+        ...(await startReadbackKinds(db, t, submitReply)),
+      ]) {
         await startExpectation(db, s);
         started++;
       }
+      started += await startForFeatures(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) }).catch(() => 0);
       // The update waits first: a wake held by an update hold joins that wait's fault (wake-held-long joinKey), which has to be open by then.
       const waitFaults = await overdueWaits(t);
       const due = await dueRows(t);
+      // The daily pile trend (design 4G): one fault a day per pile up over 30% on a week ago.
+      const trendFaults = await trendUp(db, t, {
+        raise: (f) => raiseFault(f),
+        alreadyRaisedToday: async (companyId, key, since) => {
+          const [seen] = await db
+            .select({ id: decisions.id })
+            .from(decisions)
+            .where(and(eq(decisions.companyId, companyId), FAULT_KINDS_SQL, sql`${decisions.context}->'fault'->>'key' = ${key}`, gte(decisions.createdAt, since)))
+            .limit(1);
+          return !!seen;
+        },
+        capped,
+        tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add),
+      }).catch(() => 0);
       const climbed = await receipts(t);
       await notFaults();
-      return { started, checked: due.checked, raised: due.raised + waitFaults, climbed };
+      return { started, checked: due.checked, raised: due.raised + waitFaults + trendFaults, climbed };
     },
   };
 }

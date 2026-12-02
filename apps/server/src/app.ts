@@ -1101,6 +1101,8 @@ export async function buildApp(opts: AppOptions) {
     expireSkills: () => skillProposals.expireOld(),
     // Stalled runs go to the Scrum Master first (BOS-119); `alerts` is built below.
     alert: (input) => alerts.raise(input),
+    // DR-085 (BOS-3249): the spend reconcile raises through the ledger's one fault writer so it carries a fault key.
+    fault: (kind, input) => ledger.raiseFault({ kind: kind as "spend_reconcile", input }),
     // The owner's messages on tickets that nobody has answered (BOS-425).
     ownerReplies: (t) => ownerReplies.sweep(t),
     // Whether a run committed (BOS-612): the branch head from the runner that holds the worktree. Read only when a "looks stuck" card is being written.
@@ -1209,8 +1211,9 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
     now: opts.now,
   });
-  // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert.
-  runners.setCostAlertHook((a) => raiseCostAlert((input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]), a));
+  // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert, through
+  // the ledger's one fault writer (BOS-3249, design 3.2) so it carries a fault key.
+  runners.setCostAlertHook((a) => raiseCostAlert((input) => ledger.raiseFault({ kind: "cost_out_of_band", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
   // The GitHub watcher (BOS-1393): main.ts runs runDue() on the leader's timer; the owner's routes save the setting and check now.
   const githubWatch = githubWatchService(db, {
     fetch: opts.fetch,
@@ -1245,7 +1248,9 @@ export async function buildApp(opts: AppOptions) {
       )[0] ?? null,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
     raise: async (input) => {
-      const r = await alerts.raise(input);
+      // DR-085 (BOS-3249): the host warning's card is a detector fault; the owner notice (host_warning_owner) stays on the ladder.
+      const asFault = (input as { kind?: string }).kind === "host_warning";
+      const r = asFault ? await ledger.raiseFault({ kind: "host_warning", input: input as unknown as Parameters<typeof alerts.raise>[0] }) : await alerts.raise(input as Parameters<typeof alerts.raise>[0]);
       if (r) await notes.syncDecisions();
       return r;
     },
@@ -1258,7 +1263,7 @@ export async function buildApp(opts: AppOptions) {
     homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
     raise: async (input) => {
-      const r = await alerts.raise(input as Parameters<typeof alerts.raise>[0]);
+      const r = await ledger.raiseFault({ kind: "daily_backup_stale", input: input as unknown as Parameters<typeof alerts.raise>[0] });
       if (r) await notes.syncDecisions();
       return r;
     },
