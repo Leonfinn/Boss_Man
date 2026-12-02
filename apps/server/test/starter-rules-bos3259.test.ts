@@ -14,7 +14,9 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agentSkills, agents, companies, projects, runners, skills, wikiPages } from "../src/db/schema.js";
 import { BUILTIN_SKILLS, builtinSkill } from "../src/services/builtin-skills.js";
+import { FIXES_MERGE_CHECK_HELP } from "../src/mcp-common.js";
 import { STARTER_SKILLS } from "../src/services/builtin-starter-skills.js";
+import { MERGED_BLOCKED_REFUSAL } from "../src/services/watching-state.js";
 import { briefSlug, writeLesson } from "../src/services/project-brief.js";
 import { seedBuiltins, skillsForRun } from "../src/services/skills.js";
 import { lessonsFrom, wikiService } from "../src/services/wiki.js";
@@ -239,6 +241,31 @@ describe("the text every company reads (BOS-3259)", () => {
     }
     for (const line of [...STARTER_RULES_ALL, ...STARTER_RULES_CODE, ...STARTER_LESSONS]) expect(line).not.toMatch(OWN);
     for (const t of [...AGENT_TEMPLATES, CEO_TEMPLATE]) for (const line of t.codeLines ?? []) expect(line, t.id).not.toMatch(OWN);
+  });
+
+  // Round 3 review: two skills told agents to do what the server refuses or handles another way. Each is pinned to the
+  // product's own wording, so a change in the product that moves the rule fails here too.
+  it("the go-live skill parks merged work in Watching, never Blocked (the server refuses Blocked for merged work)", () => {
+    const text = textOf("merged-waits-quietly-for-go-live");
+    expect(text).toMatch(/Watching/);
+    expect(text).toMatch(/watching_for/);
+    expect(text).toMatch(/watch_until/);
+    expect(text).not.toMatch(/Blocked with blocked_until/);
+    expect(text).toMatch(/never waits in Blocked/);
+    // The product's own refusal names the same two facts, so the skill does not drift from it.
+    expect(MERGED_BLOCKED_REFUSAL).toMatch(/never waits in Blocked/);
+    expect(MERGED_BLOCKED_REFUSAL).toMatch(/state watching with watching_for/);
+  });
+
+  it("the shared gate-fault skill teaches the fixesMergeCheck mark, not hand-made waits-on links", () => {
+    const text = textOf("environment-gate-failures");
+    expect(text).toMatch(/fixesMergeCheck/);
+    expect(text).toMatch(/Do not add waits-on links by hand/);
+    expect(text).not.toMatch(/Link each affected ticket/);
+    expect(builtinSkill("environment-gate-failures")!.description).not.toMatch(/waits-on/);
+    // The product's mark holds the others in review until the fix is merged and live.
+    expect(FIXES_MERGE_CHECK_HELP).toMatch(/merged and live/);
+    expect(FIXES_MERGE_CHECK_HELP).toMatch(/Passed, held/);
   });
 });
 

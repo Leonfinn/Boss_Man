@@ -210,7 +210,7 @@ Merged is not live. The change reaches users after an update, and an update can 
 
 ## Steps
 1. After the merge, say once on the ticket what is left: "merged; only the check on the live version remains".
-2. Park the ticket once, with a date: Blocked with blocked_until, or schedule_check for the time the update is expected. Pick a date you can defend, not the soonest one.
+2. Park the ticket once, with a date. Merged work never waits in Blocked (the server refuses it): move it to Watching with set_ticket_state (watching_for: one line on what you are waiting to read; watch_until: the date you can defend; watch_trigger when an update is the event), and book schedule_check for the time the update is expected. Pick a date you can defend, not the soonest one.
 3. Stay quiet. Do not poll, do not post "still waiting", and do not start the check on the old version.
 4. When you are woken, confirm the change is live (the version or time the update reports), then take the reading.
 5. Report the reading on the ticket and close it. If it fails, say what you saw and open the fix as a new ticket.
@@ -473,7 +473,7 @@ Many updates work on a clean install and fail on a machine that has been running
   },
   {
     name: "environment-gate-failures",
-    description: "When approved tickets fail the merge gate on tests outside their diff, group them as one environment problem. One card, waits-on links, no re-reviews, no probing.",
+    description: "When approved tickets fail the merge gate on tests outside their diff, group them as one environment problem. One fix marked as fixing the merge check, no hand-made links, no re-reviews, no probing.",
     templates: ["senior-infra", "scrum-master"],
     when: ["codeLessonSkills", "homelabSkills"],
     body: `# Gate failures that are the environment
@@ -484,7 +484,7 @@ When several approved tickets fail the same way at the merge gate, in tests thei
 1. Collect the failures: which tickets, which test, which message. If they match, call it one problem.
 2. Check whether main itself fails the same way. If it does, the fix belongs to whoever owns main, not to these tickets.
 3. Open one ticket for the cause, or one card if only the owner can fix it, with the evidence in one place.
-4. Link each affected ticket to it with a waits-on link. They wait in review as held, with their approvals kept.
+4. Mark the fix ticket as fixing the merge check (fixesMergeCheck: true on create_ticket or update_ticket). Do not add waits-on links by hand: a plain link releases at merge, before a runner fix is live. Boss Man holds every other approved ticket in review as "Passed, held", keeps their approvals, and releases them by itself once the fix is merged and live. Set the mark only for a real gate fault, never for one branch's own failure.
 5. Do not re-open reviews, push new commits to the affected branches, or rerun the gate by hand to "see if it clears".
 6. When the cause is fixed and live, the held tickets retry. Check one of them.
 
