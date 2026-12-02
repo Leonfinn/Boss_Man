@@ -195,7 +195,7 @@ Each runner now has a network guard. It refuses private network addresses, such 
 - each company's registered tool servers
 - each project's git host (since 6 November)
 
-If agents need any other service on your home network or tailnet, list it in `.env`:
+If one company's agents need another service on your home network or tailnet, open Settings → Server and runner → This server → Network guard → Extra addresses for a company, pick the company, type its address and port and click Add address. It is live in about 15 seconds for that company only, needs no file edit and no runner rebuild, and is kept in the database, so it survives updates. Prefer it to the `.env` line below, which opens the address for every company. If every company needs the address, list it in `.env`:
 
 ```sh
 BOSSMAN_NETGUARD_ALLOW="host:port host:port"

@@ -55,6 +55,8 @@ const api = urlStub({
   "/api/private-details": { total: 0, counts: {} },
   // The Network guard section only shows once a runner has reported (the panel hides itself with no report), so the walk gives it one.
   "/api/netguard-allow": () => ({ report: { mode: "on", entries: [], lineCanGo: false, automatic: [], env: { lines: [], reportedAt: now(), envFound: true }, warnings: [] } }),
+  // BOS-3267: the Network guard section's "Extra addresses for a company" list loads with the section.
+  "/api/netguard-extras": { extras: [], companies: [{ id: "c1", name: "Acme" }], limits: { perCompany: 20, noteLength: 80 } },
   "/api/host-facts": () => ({ hostName: "host", reportedAt: now(), ownerFacts: [], facts: {} }),
   "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false }],
   "/api/policy-rules": { company: [], global: [], defaults: [], shadowedIds: [] },
