@@ -75,6 +75,8 @@ describe("company import and export (docs/11, step 3)", () => {
     fireEvent.change(screen.getByLabelText("Funding for every agent"), { target: { value: "f1" } });
     fireEvent.click(importBtn());
     expect(await screen.findByText(/Holiday Hours Copy was imported/)).toBeTruthy();
+    // BOS-3269: the done panel points at the company's "Finish moving in" list, not the Decisions page.
+    expect(screen.getByText(/Finish moving in/)).toBeTruthy();
     const post = calls.find((c) => c.url === "/api/companies/import")!;
     expect(post.body).toMatchObject({ name: "Holiday Hours Copy", fundingSourceId: "f1" });
     expect(post.body!.zip).toBe("UEsFBg==");

@@ -94,6 +94,8 @@ describe("Blocked lane groups (BOS-3106)", () => {
       },
       "/api/companies/c1/merge-queue": { waitingCount: 0, stuckCount: 0 },
       "/api/companies/c1/start-block": { items: [], noFunding: [] },
+      // BOS-3269: this company wasn't imported, so there is no "Finish moving in" list.
+      "/api/companies/c1/import-checklist": () => new Response(JSON.stringify({ error: "not_found" }), { status: 404 }),
     });
     render(<Dashboard company={company} />);
     const strip = await screen.findByTestId("work-stands");

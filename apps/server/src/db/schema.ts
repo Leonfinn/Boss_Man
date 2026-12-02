@@ -27,6 +27,26 @@ const id = () => uuid("id").primaryKey().defaultRandom();
 const createdAt = () => timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
 const micros = (name: string) => bigint(name, { mode: "number" });
 
+/**
+ * BOS-3269: what an import left the owner to finish, stored on the company, so the "Finish moving in" list can tick
+ * each step from live facts instead of the import raising a separate card. Secrets carry their name and env name only,
+ * never a value. Empty lists mean that step had nothing to do (already ticked).
+ */
+export type ImportWishes = {
+  /** Secrets the owner must type in again: a global secret by this name, granted as envName to this company. */
+  secrets: Array<{ name: string; envName: string; agents: string[] }>;
+  /** Imported agents that need a funding source; they are matched by id, and a name kept for the lines. */
+  funding: { agents: Array<{ id: string; name: string }> };
+  /** Imported agents to unpause once their model and instructions are checked; matched by id, name kept for the lines. */
+  unpause: { agents: Array<{ id: string; name: string }> };
+  /** Private or stack network addresses the company's services need, by the service's name; done when its row is trusted. */
+  network: Array<{ name: string; address: string }>;
+  /** Tickets the import parked in Backlog; done when each has left Backlog. */
+  parkedTickets: Array<{ id: string; title: string; ref: string | null }>;
+  /** Steps the owner chose to skip; a skipped step never holds the list open (BOS-3269 review). */
+  skipped?: string[];
+};
+
 // ---------- Owner and sessions ----------
 
 export const owners = pgTable("owners", {
@@ -122,6 +142,21 @@ export const companies = pgTable("companies", {
   /** Tickets are referred to as PREFIX-number (e.g. HOL-12); one sequence per company, handed out by a database trigger. */
   ticketPrefix: text("ticket_prefix"),
   nextTicketNumber: integer("next_ticket_number").notNull().default(1),
+  /**
+   * BOS-3269: set when the company came in through an import after this change. Null for every company made
+   * another way and for every import from before it, so those companies get no "Finish moving in" list.
+   */
+  importedAt: timestamp("imported_at", { withTimezone: true }),
+  /**
+   * BOS-3269: what the import left the owner to finish, for the "Finish moving in" list (services/import-checklist.ts).
+   * Secrets are listed by name and env name only, never a value.
+   */
+  importWishes: jsonb("import_wishes").$type<ImportWishes>(),
+  /**
+   * BOS-3269: when the owner hid the "Finish moving in" list. Set, the list is gone for good and no step can keep it
+   * on the dashboard (review asked for a way to finish or dismiss it).
+   */
+  importChecklistDismissedAt: timestamp("import_checklist_dismissed_at", { withTimezone: true }),
   createdAt: createdAt(),
 });
 
@@ -935,6 +970,11 @@ export const costEvents = pgTable(
     cacheReadTokens: integer("cache_read_tokens"),
     cacheWriteTokens: integer("cache_write_tokens"),
     costMicros: micros("cost_micros").notNull(),
+    /**
+     * The figure this row held before the BOS-3206 repair re-priced it from tokens; null on a row the repair never
+     * touched. Copied by the same UPDATE that changes costMicros, so putting it back undoes the repair.
+     */
+    costMicrosRecorded: micros("cost_micros_recorded"),
     basis: costBasis("basis").notNull().default("list_estimate"),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -948,6 +988,11 @@ export const quotaSamples = pgTable(
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
     window: text("window").notNull(),
     utilization: real("utilization").notNull(),
+    /**
+     * The level this sample held before the BOS-3206 repair lowered it; null on a sample the repair never touched. A
+     * marker rather than a plain old value so the repair can also tell it already ran (it lowers again otherwise).
+     */
+    utilizationRecorded: real("utilization_recorded"),
     resetsAt: timestamp("resets_at", { withTimezone: true }),
     status: text("status"),
     overageInUse: boolean("overage_in_use").notNull().default(false),
@@ -1002,6 +1047,11 @@ export const fundingWindowSummaries = pgTable(
     resetsAt: timestamp("resets_at", { withTimezone: true }).notNull(),
     /** Highest share used, 0 to 1 and over. */
     peakUtilization: real("peak_utilization").notNull(),
+    /**
+     * The peak this summary held before the BOS-3206 repair lowered it; null on a summary the repair never touched.
+     * Kept so the lowering has an undo and a second run leaves it alone.
+     */
+    peakUtilizationRecorded: real("peak_utilization_recorded"),
     /** The provider's own limit when it states one (Synthetic); null for windows reported as a share only. */
     limitValue: integer("limit_value"),
   },
@@ -2604,4 +2654,47 @@ export const runnerConnections = pgTable(
     endedHow: text("ended_how"),
   },
   (t) => [index("runner_connections_runner_connected").on(t.runnerId, t.connectedAt)],
+);
+
+/**
+ * DR-085 (BOS-3245): the stuck-work ledger's deadlines. One row per wait Boss Man expects to end: the kind
+ * (stuck-ledger.ts EXPECT_RULES), what it is about (`subject`, e.g. the waiting ticket's id), when it started (a
+ * stored event time, never the server's start) and when it is due. At the due time the rule's `met` is checked:
+ * met stamps `metAt`, not met raises one fault card and stamps `faultId`. Writing the same start twice is a no-op
+ * (the unique index), so the event-time write and the ledger's own reconcile can both write it.
+ */
+export const expectations = pgTable(
+  "expectations",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    subject: text("subject").notNull(),
+    /** What started the wait, e.g. { blockerTicketId, event: "merged" }. */
+    subjectRef: jsonb("subject_ref").notNull().default({}),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+    dueAt: timestamp("due_at", { withTimezone: true }).notNull(),
+    metAt: timestamp("met_at", { withTimezone: true }),
+    faultId: uuid("fault_id").references(() => decisions.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("expectations_one_start").on(t.companyId, t.kind, t.subject, t.startedAt),
+    index("expectations_open_due").on(t.dueAt).where(sql`${t.metAt} is null and ${t.faultId} is null`),
+  ],
+);
+
+/** DR-085 (BOS-3245): per kind and UTC day, what the ledger checked, found, raised, and what the CEO closed as not a fault. */
+export const detectorTallies = pgTable(
+  "detector_tallies",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    day: date("day").notNull(),
+    checked: integer("checked").notNull().default(0),
+    found: integer("found").notNull().default(0),
+    raised: integer("raised").notNull().default(0),
+    closedNotFault: integer("closed_not_fault").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
 );

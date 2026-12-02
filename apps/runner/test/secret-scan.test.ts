@@ -37,7 +37,7 @@ async function setup(env: Record<string, string | undefined>) {
   git(seed, "add", ".");
   git(seed, "commit", "-qm", "init");
   git(seed, "push", "-q", "origin", "HEAD:main");
-  const ws = new Workspaces(tmp("bm-ws-root-"), { ...process.env, BOSSMAN_TICKET_COPIES: "worktree", ...env });
+  const ws = new Workspaces(tmp("bm-ws-root-"), { ...process.env, ...env });
   await ws.ensure({ projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" });
   return { ws, seed };
 }

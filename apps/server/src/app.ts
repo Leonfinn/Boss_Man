@@ -23,6 +23,7 @@ import { modelProbeService } from "./services/model-probe.js";
 import { assetPathOf, PRECOMPRESSED_SUFFIX_LIST } from "@boss-man/shared";
 import { gitHostService } from "./services/git-hosts.js";
 import { setupService } from "./services/setup.js";
+import { starterJobsService } from "./services/starter-jobs.js";
 import { mergeToggles, presetChangeLine } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
 import { runnersService } from "./services/runners.js";
@@ -63,6 +64,7 @@ import { ownerPreferencesService } from "./services/owner-preferences.js";
 import { releaseLogService } from "./services/release-log.js";
 import { ownerSetupFacts } from "./services/owner-setup-check.js";
 import { closeStallAlertForRun, sweepService, type SweepLimits } from "./services/sweeps.js";
+import { stuckLedger } from "./services/stuck-ledger.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
@@ -134,6 +136,7 @@ import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, scheduler
 import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
 import { applyPackage, ImportError, previewPackage, readPackage } from "./services/company-import.js";
+import { importChecklist } from "./services/import-checklist.js";
 import { mcpRoutes } from "./mcp.js";
 import { PrivateDetailsRejected, privateDetailsService } from "./services/private-details.js";
 import { scanListReader, type ScanListWarning } from "./services/scan-list.js";
@@ -365,6 +368,8 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now,
     notify: (n) => notes.notify(n),
     catalog: (companyId) => models.forCompany(companyId),
+    // BOS-3264: the role that does a starter regular job was hired; `starterJobs` is built below, before any hire can run.
+    onHired: (companyId) => starterJobs.ensure(companyId),
     // Tickets the CEO planned for a hire go to them once hired; one already taken or finished is left alone.
     assignPlanned: async (companyId, hired, ticketIds) => {
       for (const id of ticketIds) {
@@ -943,6 +948,8 @@ export async function buildApp(opts: AppOptions) {
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
     landingTurnHeld: async (companyId, ticketId) => (await review.landingTurnStatus(companyId)).some((s) => s.holder?.ticketId === ticketId),
     liveCommit: () => process.env.BOSSMAN_COMMIT || null,
+    // DR-085: an overdue update wait's fault closes when that wait is over; `currentUpdateWaits` is defined further down.
+    updateWaits: () => currentUpdateWaits(),
     now: opts.now,
   });
   // A runner coming back clears "could not start … runner offline" cards at once, on any tier
@@ -1096,10 +1103,14 @@ export async function buildApp(opts: AppOptions) {
       return (await review.keptRound(t.id).catch(() => false)) ? undefined : scheduler.onTicketReview(t.id, null);
     },
     onFeature: (id) => feedback.syncFeature(id),
+    // BOS-3264: a company's first project gives its starter regular jobs somewhere to live.
+    onProject: (companyId) => starterJobs.ensure(companyId),
     // The board's "Approved, merging" cards say where their merge is (BOS-667). `review` is built below; this runs per request.
     runningMerges: () => review.runningMerges(),
     now: opts.now,
   });
+  // BOS-3264: the starter regular jobs, made when the role that does each is hired (hooks above and in agentsSvc).
+  const starterJobs = starterJobsService(db, { work, wiki });
   // The CEO's proposed skills (BOS-86): review by the Security Reviewer where required, the owner's decision, then install.
   const skillProposals = skillProposalsService(db, skillsSvc, {
     createTicket: (projectId, input) => work.createTicket(projectId, input),
@@ -1168,6 +1179,19 @@ export async function buildApp(opts: AppOptions) {
       if (n) await notes.syncDecisions();
       return n;
     },
+    now: opts.now,
+  });
+  // The stuck-work ledger (DR-085, BOS-3245): deadlines from stored rows, one fault card per key on the ladder, the
+  // delivering wake's receipt. main.ts runs its pass every minute on the leader.
+  const ledger = stuckLedger(db, {
+    alerts,
+    updateWaits: () => currentUpdateWaits(),
+    homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    // BOS-3248: the free-capacity kinds count free slots as the scheduler does, and the kinds where Boss Man starts the work
+    // itself wake the assignee through the scheduler's own notify (so quiet hours, holds and loop limits apply as to any wake).
+    freeSlots: (companyId) => scheduler.freeSlots(companyId),
+    wake: (agentId, input) => scheduler.notify(agentId, input),
+    log: (m) => app.log.warn(m),
     now: opts.now,
   });
   // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert.
@@ -1950,6 +1974,8 @@ export async function buildApp(opts: AppOptions) {
       if (!c) return reply.code(404).send({ error: "not_found" });
       // Picking or changing the purpose fills the toggles, so record the purpose and what it turned on or off.
       if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles), detail: { purpose } });
+      // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
+      if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
       if (chosenAt) await closeFenceCard(db, id, chosenAt);
       // Choosing Off is one of the held card's two ways out (BOS-373).
@@ -2569,12 +2595,9 @@ export async function buildApp(opts: AppOptions) {
         return importErrors(reply)(err);
       }
       for (const pageId of done.wikiPageIds) semantic.enqueue(done.companyId, pageId);
-      // The company is already saved and its id is what the caller needs. A failure while raising the
-      // checklist card must not turn a successful import into an error reply with no company id (BOS-927):
-      // log it and still return the import's result.
-      await decisionsSvc
-        .raise({ companyId: done.companyId, agentId: null, question: `${done.name} was imported. Left to do:\n${done.checklist.map((x) => `- ${x}`).join("\n")}`, options: ["Done"], recommended: "Done" })
-        .catch((err) => app.log.error({ err, companyId: done.companyId }, "import checklist card failed"));
+      // BOS-3269: the import no longer raises a separate "Left to do" card. The one ordered "Finish moving in" list on
+      // the company page replaces it: it ticks each step from live facts (services/import-checklist.ts). Nothing here
+      // can fail the import, and the company id is what the caller needs.
       if (launch.enabled)
         void launch.start(done.companyId).catch((err) =>
           notes.notify({ companyId: done.companyId, agentId: null, level: "flag", title: `${done.name}'s runner didn't start`, body: (err as Error).message, link: "#/settings" }).catch(() => {}),
@@ -3215,5 +3238,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, disk, rules, notes, chapters, feedback, wiki, semantic, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, disk, rules, notes, chapters, feedback, wiki, semantic, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

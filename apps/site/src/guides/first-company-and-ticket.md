@@ -22,14 +22,53 @@ Boss Man creates the company's CEO agent and a paused Wiki Maintainer. If the la
 
 ## What will your team work on?
 
-Pick one:
+Pick your company's purpose, one of four:
 
-- **Documents, research and writing**: reports, research, plans and other written work. The agents write their results in your company's **Wiki**. This is the default.
-- **Code in a git repository**: the agents change code in a repository on GitHub or Gitea.
+- **Code on git**: the agents change software in a git repository on GitHub or Gitea, with checks before it merges.
+- **Documents and wiki**: the agents research and write, and their results live in your company's **Wiki**.
+- **Homelab and operations**: the agents change the machines and services you run at home.
+- **Media (preview)**: the agents prepare writing and designs. Large files such as video are handed over as links for now.
 
-A project is one stream of work with its own task board, such as "Client reports". Type a **Project name** and choose **Add the project**. You can change your choice later in **Settings**. For what a documents company sees and skips, see [Using Boss Man for work that isn't code](/guides/work-that-isnt-code).
+The purpose fills in a list of toggles for the company, such as whether this guide shows the git and checks steps and which roles the Hire form lists first. Only **Code on git** shows the **A git token** and **Checks before merging** steps. You can change the purpose, or any toggle on its own, later in **Settings → Company → Purpose and toggles**. There, a new purpose first lists the toggles it would change, and nothing changes until you confirm.
+
+### Your starter team
+
+Once you pick a purpose, a **Your starter team** card appears under it. It lists a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer, plus the roles your purpose adds:
+
+| Purpose | Roles it adds |
+|---|---|
+| Code on git | Senior Developer (who is also the second reviewer) and Security Reviewer |
+| Documents and wiki | Writer |
+| Homelab and operations | Infrastructure Engineer |
+| Media (preview) | Designer and Writer |
+
+Every role is ticked. Untick anyone you don't want, then choose **Hire the starter team**. They all run on the same account as your CEO, and the Wiki Maintainer starts running. The second reviewer reads medium-risk work, so it no longer waits for the CEO. When the whole team is in, the card says "Your starter team is set up". To hire others later, see [Hiring your first team](/guides/hiring-your-first-team).
+
+### The first project
+
+A project is one stream of work with its own task board, such as "Client reports". Type a **Project name** and choose **Add the project**. For what a company with no code sees and skips, see [Using Boss Man for work that isn't code](/guides/work-that-isnt-code).
 
 If you picked code, the project also needs its repository. Paste its address into **Git repo**, for example `https://github.com/you/repo.git`. Under **When work is approved**, choose **Merge into the default branch** or **Open a pull request**. Choose the pull request option if your default branch only accepts pull requests. New to repos, branches and pull requests? See [Code words for owners](/guides/code-words).
+
+### Regular jobs your team starts with
+
+Once you have picked a purpose and added the first project, Boss Man adds a few regular jobs to the board for the roles on your team. A regular job is a task that reopens by itself on a schedule. Its card carries a **Recurring** label.
+
+| Job | Who does it | How often | Log page in the Wiki |
+|---|---|---|---|
+| Monthly spend check | CEO | the 1st of each month at 09:00 | none |
+| Weekly cock-ups review | Senior Developer if you hired one, otherwise the CEO | every Monday at 09:00 | **Cock-ups log**, in the Engineering folder |
+| Feature review | Product Manager | every 48 hours | **Feature review log**, in the Product folder |
+| Milestone review | Product Manager | every 72 hours | none |
+
+- **Spend check**: the CEO reads last month's spend and writes you a short note on the task: the total, the biggest change and anything it changed or suggests.
+- **Cock-ups review**: each time you had to step in to rescue or correct something, the team adds an entry to the Cock-ups log. Each week the review finds what keeps going wrong and fixes the cause.
+- **Feature review**: the Product Manager checks that every piece of work belongs to a feature, or deliberately has none, and that each feature's status is true.
+- **Milestone review**: the Product Manager checks each milestone's date is still honest and tells the CEO when one will be late.
+
+Times are your server's time. Each job waits in **Backlog** and nobody is woken until it is first due. The Product Manager's jobs start when you hire a Product Manager, for example with the starter team. If you hire a Senior Developer later, the cock-ups review moves to them, as long as the CEO still has it.
+
+To change a job's schedule, open the task, set **Repeats** under **Regular job** and choose **Save schedule**. To stop it for a while, choose **Pause schedule**. Boss Man makes each job only once, so a job you delete does not come back. A company that has not picked a purpose gets none of these. It gets them when you pick one.
 
 ## The runner
 

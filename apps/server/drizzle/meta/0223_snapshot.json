@@ -1,5 +1,5 @@
 {
-  "id": "0e97646a-f0ac-4375-a104-b0180108460d",
+  "id": "b944f1f3-a1c6-473a-b0a8-2b377a5d44d2",
   "prevId": "73d9e6d4-8c0c-4188-994e-b51a5bf249f7",
   "version": "7",
   "dialect": "postgresql",
@@ -99,28 +99,6 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'merge_line'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_run_cost_lost": {
-          "name": "activity_run_cost_lost",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "(\"detail\"->>'runId')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"activity\".\"kind\" = 'run_cost_lost'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -2474,6 +2452,24 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "imported_at": {
+          "name": "imported_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "import_wishes": {
+          "name": "import_wishes",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "import_checklist_dismissed_at": {
+          "name": "import_checklist_dismissed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},

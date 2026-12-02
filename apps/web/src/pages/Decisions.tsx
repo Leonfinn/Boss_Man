@@ -1111,6 +1111,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         <div><dt style={{ display: "inline", fontWeight: 600 }}>How long: </dt><dd style={{ display: "inline", margin: 0 }}>About {d.context.opening.minutes} minute{d.context.opening.minutes === 1 ? "" : "s"}</dd></div>
                       </dl>
                     )}
+                    {/* BOS-3339 (DR-086): a plan card opens with the planner's own plain words, above the question and the raw plan. */}
+                    {d.context?.ownerSummary && (
+                      <div data-testid="plan-owner-summary" className="plan-owner-summary" style={{ margin: "0 0 8px", padding: "8px 12px", borderRadius: 8, background: "var(--surface-2, rgba(127,127,127,0.1))", fontSize: 15 }}>
+                        <p style={{ margin: 0, fontWeight: 600 }}>What it does for you</p>
+                        <p style={{ margin: "2px 0 0", whiteSpace: "pre-wrap" }}>{d.context.ownerSummary}</p>
+                      </div>
+                    )}
                     {d.context?.type === "self_deploy" && d.context.urgent ? (
                       // The question's first paragraph is the heading shown just above; the rest is the usual deploy question.
                       <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} /></h2>
@@ -1268,11 +1275,14 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         {advice.what && <p>What it's for: {advice.what}</p>}
                         {advice.denyStops && <p>If you deny it, this won't get done: {advice.denyStops}</p>}
                         {advice.needed && !advice.denyStops && <p>Does this ticket need it? {advice.needed}</p>}
-                        {advice.recommendation && (
+                        {advice.recommendation ? (
                           <p>
                             <span className={`tag ${advice.recommendation === "allow" ? "green" : "red"}`}>{advice.recommendation === "allow" ? "Recommend Allow" : "Recommend Deny"}</span>{" "}
                             {advice.why}
                           </p>
+                        ) : (
+                          // Plans, approvals and questions carry no Allow/Deny: print the CEO's reasoning as plain text.
+                          (advice.why || advice.summary) && <p>{advice.why ?? advice.summary}</p>
                         )}
                         <p className="muted" style={{ fontSize: 13 }}>The card is still yours to answer.</p>
                       </div>

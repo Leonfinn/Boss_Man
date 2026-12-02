@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { infraEngineer } from "./stuck-ledger.js";
 import { z } from "zod";
 import { ticketRef } from "@boss-man/shared";
 import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
@@ -368,13 +369,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    * review settings name a reviewer per risk tier for code reviews, and this is work, not a review.
    */
   async function diagnoser(companyId: string, ceo: { id: string; name: string }) {
-    const [infra] = await db
-      .select({ id: agents.id, name: agents.name })
-      .from(agents)
-      .where(and(eq(agents.companyId, companyId), eq(agents.template, "senior-infra"), isNull(agents.retiredAt), eq(agents.paused, false)))
-      .orderBy(asc(agents.createdAt))
-      .limit(1);
-    return infra ?? ceo;
+    // DR-085: the same agent fixes an overdue update wait (stuck-ledger.ts), so the query lives there.
+    return (await infraEngineer(db, companyId)) ?? ceo;
   }
 
   /** BOS-2609: the project a diagnosis ticket goes in: the oldest open project with a repo (Boss Man's own code), else the newest open one. */

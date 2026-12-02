@@ -122,7 +122,7 @@ describe("two branches that each pass alone (F6)", () => {
     expect(git(o.url, "show", "main:b.txt")).toBe("b");
   });
 
-  it("removes the temporary worktree after a timeout", async () => {
+  it("removes the temporary clone after a timeout", async () => {
     const o = origin();
     const { ws, spec } = await ticketWithCommit(o, "b.txt", "b\n");
     const r = await ws.merge(spec, "main", "Merge B", {}, { commands: ["sleep 30"], timeoutMs: 300 });

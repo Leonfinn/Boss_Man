@@ -84,7 +84,7 @@ export function teamCostLine(kinds: string[], names: string[]): string {
   return `On your ${subNames.join(" and ")}, no extra cost; the rest are pay as you go, so you pay for the time they work`;
 }
 
-export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify; assignPlanned?: (companyId: string, hired: AgentRow, ticketIds: string[]) => Promise<unknown>; catalog?: Catalog } = {}) {
+export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify; assignPlanned?: (companyId: string, hired: AgentRow, ticketIds: string[]) => Promise<unknown>; catalog?: Catalog; /** BOS-3264: a role was just hired, so its starter regular jobs can be created. A failure here never undoes the hire. */ onHired?: (companyId: string, hired: AgentRow) => Promise<unknown> } = {}) {
   const now = opts.now ?? (() => new Date());
   const notify: Notify = opts.notify ?? (async () => undefined);
 
@@ -720,6 +720,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       await giveBuiltinsToAgent(db, companyId, a!.id, tpl?.id);
       await record(a!, "hired", null, { name: a!.name, title: a!.title, template: a!.template }, byAgentId);
       if (becomesWatchdogScrumMaster) await logActivity(db, { companyId, kind: "settings", summary: `${a!.name} was hired as the Scrum Master, so the watchdog's Scrum Master is now ${a!.name}`, detail: { scrumMasterAgentId: a!.id, previous: null, automatic: true } });
+      await Promise.resolve(opts.onHired?.(companyId, a!)).catch(() => undefined);
       return a!;
     },
 
