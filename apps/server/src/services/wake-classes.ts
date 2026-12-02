@@ -66,6 +66,9 @@ const WAKE_TABLE = {
   // DR-085 (BOS-3245): a stuck-work fault card wakes its fixer (on the ticket) or the CEO. The ledger checks the wake
   // started and climbs the card if it did not, so it passes update holds: a held fault wake is the stall it reports.
   fault: "waiting",
+  // BOS-3369: a host-warning card (host-warnings.ts) wakes the CEO in the reply lane, passing update holds: the two live
+  // warnings of 2 Dec both came from an update's swap, and a plain "decision" wake started no CEO run for either.
+  "host warning": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
@@ -144,7 +147,7 @@ export type WakeReason = keyof typeof WAKE_TABLE;
  * "update alert" it starts a work run (the diagnosis needs one); the scheduler marks that run `passed_update_hold`.
  * Reasons listed here pass a wrap-up with no update behind it as well (scheduler.ts checks this list first).
  */
-export const PASSES_UPDATE_HOLD: ReadonlyArray<WakeReason> = ["update alert", "failed update", "fault"];
+export const PASSES_UPDATE_HOLD: ReadonlyArray<WakeReason> = ["update alert", "failed update", "fault", "host warning"];
 
 /** What duringUpdate needs to know about a wake's ticket (BOS-2088). */
 export type HoldTicketFacts = { urgent: boolean; fixesLive: string | null; systemState: string; mergeCommit: string | null };

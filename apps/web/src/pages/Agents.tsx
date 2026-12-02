@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { Star } from "lucide-react";
-import { DAY_NAMES, describeRoles, HARNESSES, isInfiniteModel, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
+import { DAY_NAMES, describeRoles, HARNESSES, isInfiniteModel, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, unpricedModelWarning, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
 import { api, usd, type Company, type FundingSource, type ReviewPolicy } from "../api";
 import { Avatar } from "../components/Avatar";
 import { Loader } from "../components/Loader";
@@ -82,6 +82,12 @@ function KindSelect({ id, value, onChange }: { id: string; value: string; onChan
  * The model field (R60): Default, then what the agent's kind offers on the runner and what its
  * funding source's API key can use, then Other… for a typed ID.
  */
+/** BOS-3384: said before saving when a dollar-measured source is paired with a model Boss Man has no price for. */
+function UnpricedNote({ kind, model }: { kind: string | undefined; model: string }) {
+  const text = unpricedModelWarning(kind, model);
+  return text ? <small className="error" role="status">{text}</small> : null;
+}
+
 function ModelPicker({ id, value, onChange, agentKind, fundingSourceId, lists, refresh }: { id: string; value: string; onChange: (v: string) => void; agentKind: string; fundingSourceId: string; lists: ModelLists | null; refresh: () => Promise<string> }) {
   const [asking, setAsking] = useState(false);
   const [said, setSaid] = useState<string | null>(null);
@@ -480,6 +486,7 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
           <label htmlFor="hire-model">Model</label>
           <ModelPicker id="hire-model" value={form.model} onChange={(model) => setForm({ ...form, model })} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
           <small className="muted">{tpl ? `Suggested: a ${tpl.modelTier} model. ` : ""}Blank uses the agent's default.</small>
+          <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} model={form.model} />
         </div>
         <ThinkingField id="hire-thinking" value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
         <div className="field">
@@ -661,6 +668,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
             <div className="field">
               <label htmlFor={`model-${a.id}`}>Model</label>
               <ModelPicker id={`model-${a.id}`} value={form.model} onChange={(model) => setForm({ ...form, model })} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
+              <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} model={form.model} />
             </div>
             <ThinkingField id={`thinking-${a.id}`} value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
             <div className="field">

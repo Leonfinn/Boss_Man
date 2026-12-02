@@ -343,6 +343,8 @@ export function ChatPage({ companies, companyId, agentId, messageId, maintenance
   const shownText = (m: Message) => (m.text.includes(ASK_CEO) && ceo ? m.text.split(ASK_CEO)[0]! : m.text);
   const partsOf = (m: Message) => ({ id: m.id, parts: visibleParts(shownText(m)) });
   const [findText, setFindText] = useState("");
+  // BOS-3365: on a phone the find bar and Go to date sit behind a search button in the header.
+  const [findOpen, setFindOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [at, setAt] = useState<FindSpot | null>(null);
   const [findNote, setFindNote] = useState<string | null>(null);
@@ -571,7 +573,8 @@ export function ChatPage({ companies, companyId, agentId, messageId, maintenance
           </nav>
           {current && (
             <div className="messenger-chat">
-              <UpdateNote m={maintenance} />
+              {/* BOS-3365: the site-wide banner already says an update waits; the panel adds only the swap, when chat holds. */}
+              {maintenance?.on && !maintenance.chatOpen && <UpdateNote m={maintenance} />}
               <header className="messenger-head">
                 <a className="back" href={`#/chat/${company.id}`} aria-label="Back to the team">
                   ←
@@ -585,8 +588,11 @@ export function ChatPage({ companies, companyId, agentId, messageId, maintenance
                 <button type="button" className="btn" onClick={() => void downloadChat()} disabled={preparing}>
                   {preparing ? "Preparing" : "Download"}
                 </button>
+                <button type="button" className="btn chat-find-toggle" aria-label="Search this chat" aria-expanded={findOpen || query !== ""} onClick={() => setFindOpen((o) => !o)}>
+                  🔍
+                </button>
               </header>
-              <div className="chat-find" role="search">
+              <div className="chat-find" role="search" data-open={findOpen || query !== "" ? "yes" : "no"}>
                 <input
                   type="search"
                   aria-label="Find in this conversation"

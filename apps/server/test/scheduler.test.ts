@@ -1369,6 +1369,17 @@ describe("scheduler", () => {
       expect((await lastRun()).fundingSourceId).toBe(a.id);
     });
 
+    // BOS-3385: an agent on an account with no order (or on an infinite model) isn't placed by the scheduler, yet it runs
+    // on the agent's account; the run records it, so the Funding page counts it there instead of "not recorded".
+    it("records the agent's own account on a run the scheduler did not place", async () => {
+      ctx = await setup({ agent: 5 });
+      const own = (await ctx.req("POST", "/api/funding-sources", { name: "Unranked Max", kind: "subscription", provider: "anthropic" })).json();
+      await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { fundingSourceId: own.id });
+      await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+      expect(await ctx.tick()).toMatchObject({ launched: 1 });
+      expect((await lastRun()).fundingSourceId).toBe(own.id);
+    });
+
     it("moves new runs to the second account when the first is full, and tells the owner once", async () => {
       const { a, b } = await twoAccounts();
       await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
