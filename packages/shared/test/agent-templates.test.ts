@@ -30,8 +30,9 @@ describe("templates", () => {
     expect(["most capable", "balanced", "fast"]).toContain(t.modelTier);
     expect(t.summary.trim().split(/(?<=[.!?])\s+/).length).toBe(1); // one sentence
     expect(t.instructions.length).toBeGreaterThan(100);
-    // A template stays a page, not a manual. The CEO's is the longest; BOS-3270 added its working-notes line (3,1xx).
-    expect(t.instructions.length).toBeLessThan(t.id === "ceo" ? 3200 : 3000);
+    // A template stays a page, not a manual. The CEO's is the longest; BOS-3270 added its working-notes line (3,1xx)
+    // and BOS-3259 its four working rules (3,5xx).
+    expect(t.instructions.length).toBeLessThan(t.id === "ceo" ? 3700 : 3000);
   });
 
   it("marks which roles are for code and which suit any work (BOS-2824)", () => {
