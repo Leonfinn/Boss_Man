@@ -8,7 +8,7 @@
 // packages carry no extras, so an import can never open an address. Every add and remove leaves an activity line with the
 // address and the company, never a secret.
 import { lookup as dnsLookup } from "node:dns/promises";
-import { count, eq, inArray } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Db } from "../db/client.js";
@@ -27,17 +27,6 @@ const AddInput = z.object({
 
 /** How long the form waits for the launcher before saying the list will follow (the sync carries on in the background). */
 const SYNC_WAIT_MS = 10_000;
-
-/** Runs the jobs for one company one after another (a failed job doesn't stop the next). */
-// shortcut: per-process queue, lost on restart harmlessly (an add in flight is retried by the owner); a second server process is covered by the count re-check after the insert. Entries delete themselves when the chain drains.
-const chains = new Map<string, Promise<unknown>>();
-function oneAtATime<T>(key: string, job: () => Promise<T>): Promise<T> {
-  const run = (chains.get(key) ?? Promise.resolve()).then(job, job);
-  const tail = run.catch(() => undefined);
-  chains.set(key, tail);
-  void tail.then(() => { if (chains.get(key) === tail) chains.delete(key); });
-  return run;
-}
 
 export function netguardExtrasRoutes(owner: FastifyInstance, deps: { db: Db; launch: ReturnType<typeof launcherService>; lookup?: HostLookup }) {
   const { db, launch } = deps;
@@ -66,33 +55,31 @@ export function netguardExtrasRoutes(owner: FastifyInstance, deps: { db: Db; lau
     const tooMany = (message: string) => reply.code(409).send({ error: "too_many", message });
     const perCompanyMsg = `A company can have ${MAX_EXTRAS_PER_COMPANY} extra addresses at most. Remove one first.`;
     const wholeListMsg = `This company's whole network guard list can hold ${LAUNCHER_ALLOW_MAX} addresses, and adding this would pass that. Remove one first.`;
-    const extrasNow = async () => (await db.select({ n: count() }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, id)))[0]?.n ?? 0;
-    // Count check and insert run one at a time per company (two owner tabs, a retry beside another add), so two adds that each
-    // fit alone can't both pass the same count. The check after the insert covers what this lock can't see: another server
-    // process during an update overlap, or a tool server added to the same company at the same moment.
-    const outcome = await oneAtATime(id, async () => {
-      if ((await extrasNow()) + checked.addresses.length > MAX_EXTRAS_PER_COMPANY) return { refused: perCompanyMsg } as const;
+    // The company's tool servers, git hosts and Penpot, which share the launcher's limit of 100 with the extras (read before the
+    // transaction: the transaction's own queries must not wait on a second connection).
+    const base = await launch.allowBase(id);
+    // One transaction under a per-company lock held by the database, so the count, the check and the insert are one step: two
+    // adds from two tabs, or from two server processes during an update overlap, queue behind each other and the second sees the
+    // first's rows. A crash or an error anywhere inside rolls the whole add back, so no rows are left over a limit.
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`netguard-extras:${id}`}))`);
+      const existing = (await tx.select({ address: companyNetworkExtras.address }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, id))).map((r) => r.address);
+      if (existing.length + checked.addresses.length > MAX_EXTRAS_PER_COMPANY) return { refused: perCompanyMsg } as const;
       // The launcher refuses a whole list over 100 entries, so never send one (the tool servers and git hosts count too).
-      if ((await launch.allowSize(id)) + checked.addresses.length > LAUNCHER_ALLOW_MAX) return { refused: wholeListMsg } as const;
-      const inserted = await db
+      if (new Set([...base, ...existing, ...checked.addresses]).size > LAUNCHER_ALLOW_MAX) return { refused: wholeListMsg } as const;
+      const inserted = await tx
         .insert(companyNetworkExtras)
         .values(checked.addresses.map((address) => ({ companyId: id, address, note: b.note, allowPrivate: checked.allowPrivate })))
         .onConflictDoNothing()
-        .returning({ id: companyNetworkExtras.id, address: companyNetworkExtras.address });
+        .returning({ address: companyNetworkExtras.address });
       if (inserted.length === 0) return { duplicate: true } as const;
-      // Fails closed: when two adds from different processes both pass, the one that commits last sees both and takes its own back.
-      const tooBig = (await extrasNow()) > MAX_EXTRAS_PER_COMPANY ? perCompanyMsg : (await launch.allowSize(id)) > LAUNCHER_ALLOW_MAX ? wholeListMsg : null;
-      if (tooBig) {
-        await db.delete(companyNetworkExtras).where(inArray(companyNetworkExtras.id, inserted.map((r) => r.id)));
-        return { refused: tooBig } as const;
-      }
+      // The activity line is part of the same step: an add with no line (or a line with no add) can't be left behind.
+      await record(tx, { companyId: id, kind: "settings", summary: `Owner opened ${inserted.map((r) => r.address).join(", ")} for ${co.name} (network guard extra address)` });
       return { rows: inserted } as const;
     });
     if (outcome.refused !== undefined) return tooMany(outcome.refused);
     if (!outcome.rows) return reply.code(409).send({ error: "already_added", message: "This company already has that address." });
-    const { rows } = outcome;
-    await record(db, { companyId: id, kind: "settings", summary: `Owner opened ${rows.map((r) => r.address).join(", ")} for ${co.name} (network guard extra address)` });
-    return reply.code(201).send({ added: rows.map((r) => r.address), sync: await syncSoon(id) });
+    return reply.code(201).send({ added: outcome.rows.map((r) => r.address), sync: await syncSoon(id) });
   });
 
   owner.delete("/api/netguard-extras/:id", async (req, reply) => {

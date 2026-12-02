@@ -210,6 +210,7 @@ export const sendableAddress = (url: string): string | null => sendable(toolServ
  * a tool server they added on the LAN, or a LAN git host they set), so the guard keeps private addresses for it (BOS-708).
  */
 export type AllowEntry = { addr: string; private: boolean };
+type RawAllowEntry = { addr: string | null; private: boolean };
 function sendable(addr: string | null): string | null {
   if (!addr || !LAUNCHER_ALLOW_ENTRY.test(addr)) return null;
   const [host, port] = [addr.slice(0, addr.lastIndexOf(":")), Number(addr.slice(addr.lastIndexOf(":") + 1))];
@@ -327,7 +328,22 @@ export function launcherService(
     }
   }
 
-  async function allowFor(companyId: string): Promise<AllowEntry[]> {
+  // shortcut: per-process queue (lost on restart, harmless: the next start sends every list again). A second server process during an update overlap is not ordered with this one; its start sync settles the list.
+  const allowChains = new Map<string, Promise<unknown>>();
+  /**
+   * Runs the jobs that read a company's allow list and send it one after another (BOS-3267). Without this, a slow send that read
+   * the list before a later add could finish last and put the older list back on the runner. A failed job doesn't stop the next.
+   */
+  function inAllowOrder<T>(companyId: string, job: () => Promise<T>): Promise<T> {
+    const run = (allowChains.get(companyId) ?? Promise.resolve()).then(job, job);
+    const tail = run.catch(() => undefined);
+    allowChains.set(companyId, tail);
+    void tail.then(() => { if (allowChains.get(companyId) === tail) allowChains.delete(companyId); });
+    return run;
+  }
+
+  /** Everything in the company's allow list except the owner's extra addresses: tool servers, git hosts and Penpot (BOS-3267 counts these against the launcher's limit of 100). */
+  async function baseEntries(companyId: string): Promise<{ tools: RawAllowEntry[]; rest: RawAllowEntry[] }> {
     const rows = await db.select({ url: mcpServers.url, allowPrivate: mcpServers.allowPrivate }).from(mcpServers).where(eq(mcpServers.companyId, companyId));
     // The company's own git remotes: each project's host and port only, so its runner can clone and fetch from a LAN git server.
     // Only a project the owner (or a ticked import) let reach private addresses is trusted, so a git address that arrives in
@@ -337,15 +353,25 @@ export function launcherService(
     // private addresses are trusted only for a LAN address (private IP literal or LAN-style name), the git-host rule, so a
     // public name someone re-points at the stack network later is still dropped (BOS-708, BOS-777).
     const penpot = await penpotUrlFor(companyId);
+    return {
+      tools: rows.map((r) => ({ addr: sendable(toolServerAddress(r.url)), private: r.allowPrivate })),
+      rest: [
+        // A public git name is never trusted, even with the project's flag on (rows saved before BOS-777 have it on for any host).
+        ...repos.map((r) => ({ addr: gitHostAddress(r.url!), private: r.allowPrivate && isLanHost(r.url!) })),
+        ...(penpot ? [{ addr: penpotAddress(penpot), private: isLanHost(penpot) }] : []),
+      ],
+    };
+  }
+
+  async function allowFor(companyId: string): Promise<AllowEntry[]> {
+    const base = await baseEntries(companyId);
     // BOS-3267: the owner's extra addresses for this company (Settings → Network guard). Checked when added; checked again
     // here so a row that is no longer sendable, or names one of Boss Man's own services, never reaches the guard.
     const extras = await db.select({ address: companyNetworkExtras.address, allowPrivate: companyNetworkExtras.allowPrivate }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, companyId));
     const entries = [
-      ...rows.map((r) => ({ addr: sendable(toolServerAddress(r.url)), private: r.allowPrivate })),
+      ...base.tools,
       ...extras.map((x) => ({ addr: isStackService(`http://${x.address}/`) ? null : sendable(x.address), private: x.allowPrivate })),
-      // A public git name is never trusted, even with the project's flag on (rows saved before BOS-777 have it on for any host).
-      ...repos.map((r) => ({ addr: gitHostAddress(r.url!), private: r.allowPrivate && isLanHost(r.url!) })),
-      ...(penpot ? [{ addr: penpotAddress(penpot), private: isLanHost(penpot) }] : []),
+      ...base.rest,
     ];
     // Same host:port twice: keep it trusted if either source trusts it.
     const byAddr = new Map<string, boolean>();
@@ -482,18 +508,25 @@ export function launcherService(
      */
     async syncAllow(companyId: string): Promise<"sent" | "later" | "off"> {
       if (!opts) return "off";
-      try {
-        await call("PUT", `/runners/${await slugFor(companyId)}/allow`, await allowBody(companyId));
-        return "sent";
-      } catch {
-        /* the next runner start sends the list again */
-        return "later";
-      }
+      // Read and send as one step, in order per company: the list a later call reads can't be overtaken by an earlier, slower send.
+      return inAllowOrder(companyId, async () => {
+        try {
+          await call("PUT", `/runners/${await slugFor(companyId)}/allow`, await allowBody(companyId));
+          return "sent";
+        } catch {
+          /* the next runner start sends the list again */
+          return "later";
+        }
+      });
     },
 
-    /** How many host:port entries the company's guard list holds now (the launcher refuses a list over 100, so the owner's extras are checked against this). */
-    async allowSize(companyId: string): Promise<number> {
-      return (await allowFor(companyId)).length;
+    /**
+     * The host:port entries in the company's guard list that are not the owner's extras (tool servers, git hosts, Penpot). The launcher
+     * refuses a list over 100 entries, so the extras form counts these plus the extras themselves against that limit.
+     */
+    async allowBase(companyId: string): Promise<string[]> {
+      const base = await baseEntries(companyId);
+      return [...new Set([...base.tools, ...base.rest].flatMap((e) => (e.addr ? [e.addr] : [])))];
     },
 
     /**
@@ -514,7 +547,7 @@ export function launcherService(
             if (gone) {
               await call("DELETE", `/runners/${row.value as string}`);
               await db.delete(settings).where(eq(settings.key, row.key));
-            } else await call("PUT", `/runners/${row.value as string}/allow`, await allowBody(companyId));
+            } else await inAllowOrder(companyId, async () => call("PUT", `/runners/${row.value as string}/allow`, await allowBody(companyId)));
             break;
           } catch (err) {
             if (!(err instanceof LauncherError) || err.status === 404 || i === attempts - 1) break;
@@ -531,12 +564,14 @@ export function launcherService(
       await call("GET", "/runners");
       await expectRestart(db, companyId, "owner restart");
       const { token } = await deps.runners.register(companyId);
-      const body = await allowBody(companyId);
-      // Keep the token body to { token, allow }: an older launcher refuses the unknown `private` key with a 400, and the
-      // token was already rotated, which would cut the runner off until the launcher is rebuilt (BOS-708). The private list
-      // goes in a second call that an older launcher accepts, so a refusal there does no harm.
-      await call("PUT", `/runners/${slug}`, { token, allow: body.allow });
-      await call("PUT", `/runners/${slug}/allow`, body);
+      await inAllowOrder(companyId, async () => {
+        const body = await allowBody(companyId);
+        // Keep the token body to { token, allow }: an older launcher refuses the unknown `private` key with a 400, and the
+        // token was already rotated, which would cut the runner off until the launcher is rebuilt (BOS-708). The private list
+        // goes in a second call that an older launcher accepts, so a refusal there does no harm.
+        await call("PUT", `/runners/${slug}`, { token, allow: body.allow });
+        await call("PUT", `/runners/${slug}/allow`, body);
+      });
       return { slug };
     },
 
