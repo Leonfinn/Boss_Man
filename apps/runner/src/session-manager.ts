@@ -780,6 +780,7 @@ export class SessionManager {
       case "workspace.merge":
       case "workspace.push":
       case "workspace.migrations":
+      case "workspace.adoptMerge":
       case "workspace.detect": {
         const reply = this.opts.reply ?? (() => {});
         const ws = this.opts.workspaces;
@@ -795,11 +796,13 @@ export class SessionManager {
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)
                   : command.type === "workspace.push"
                     ? ws.pushForReview({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets, command.pin)
-                    : command.type === "workspace.migrations"
-                      ? ws.migrations({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.others, secrets)
-                      : mergePhaseOf(command) === "invalid"
-                        ? Promise.reject(new Error(`The "${command.phase}" merge step needs its commit${command.phase === "finish" ? " and tree" : ""}; nothing was merged.`))
-                        : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, command.checks?.length ? { commands: command.checks } : null, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
+                    : command.type === "workspace.adoptMerge"
+                      ? ws.adoptMerge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets)
+                      : command.type === "workspace.migrations"
+                        ? ws.migrations({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.others, secrets)
+                        : mergePhaseOf(command) === "invalid"
+                          ? Promise.reject(new Error(`The "${command.phase}" merge step needs its commit${command.phase === "finish" ? " and tree" : ""}; nothing was merged.`))
+                          : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, command.checks?.length ? { commands: command.checks } : null, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
               );
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),

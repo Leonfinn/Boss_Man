@@ -33,6 +33,12 @@ const QUOTA_WINDOW_START = new Date("2026-11-12T00:00:00Z");
 /** The repair's months (UTC): the ticket covers October and November 2026, the two months before the fix. */
 export const REPAIR_MONTHS = ["2026-10", "2026-11"] as const;
 
+/**
+ * The start of the repair's scope (UTC): a session's earlier runs are read back to here, so the repair can tell whether
+ * the first run it sees really started the session or resumed one that began before October (BOS-3272).
+ */
+const REPAIR_SCOPE_START = new Date("2026-10-01T00:00:00Z");
+
 export type CostMonth = { month: string; recordedMicros: number; correctedMicros: number; tokenPricedMicros: number; rows: number };
 
 /** A resumed run whose rows the repair would re-price, with what it held and what it should hold. */
@@ -85,16 +91,25 @@ const tokensOf = (run: RunRow) => ({ input: run.input, output: run.output, cache
  * holds a piece of the session's history. Each resumed run really cost its own tokens (at list price where the model
  * has one); its figure is brought down to that, never raised. Returns null when the stretch is too short to hold an
  * excess (one run, or two, which a correct or a fresh adapter makes) or has no list price to price its runs by.
+ *
+ * `firstStartedIt` is false when the first run here is not the session's first run overall: the session began before the
+ * repair's scope, so this first run resumed it and its figure already holds the session's inflated total (BOS-3272). Such
+ * a run is priced from its own tokens like the resumed runs, but only ever lowered. When true (the default) the first run
+ * keeps its figure, as before.
+ *
+ * `startedBeforeScope` says the session began earlier still (its pre-scope runs are not in `session`). Then even a short
+ * stretch of one or two in-scope runs is judged: its first run is a resumed run whose figure holds the whole total.
  */
-export function trueSessionCosts(session: RunRow[], rowsOf: Map<string, Row[]>): Map<string, number> | null {
+export function trueSessionCosts(session: RunRow[], rowsOf: Map<string, Row[]>, firstStartedIt = true, startedBeforeScope = false): Map<string, number> | null {
   // not state: a local built and returned within this call.
   const out = new Map<string, number>();
   if (session.length === 0) return out;
   if (!session.some((run) => expectedCostMicros(run.model, tokensOf(run)) !== null)) return null;
   const recordedOf = (run: RunRow) => sumMicros(rowsOf.get(run.id) ?? []);
   // A session that never resumed anything is one run, and a correct adapter's resumed run is two (its history was
-  // already charged before it): anything shorter holds no excess to find.
-  if (session.length < 3) return null;
+  // already charged before it): anything shorter holds no excess to find. A session begun before the repair's scope is
+  // the exception: its history is outside `session`, so its one or two in-scope runs already hold that history.
+  if (session.length < 3 && !startedBeforeScope) return null;
   // The first run started the session, so its figure is right; every run after it resumed, and recorded the session's
   // running total instead of its own share. Each run's own cost is its tokens at list price; a model with no price
   // takes its tokens' share of the session's total. The first run keeps what it holds.
@@ -119,7 +134,9 @@ export function trueSessionCosts(session: RunRow[], rowsOf: Map<string, Row[]>):
     // way it is never more than what the run holds (a run at 0.79x of list is not raised to the list figure). A run
     // that reported no tokens has no share to take, so it keeps what it holds rather than becoming $0 or a made-up share.
     const at = priced[i] ? priced[i]!.lo : tokens[i]! > 0 && totalTokens > 0 ? Math.round((trueTotal * tokenSoFar) / totalTokens) : recordedOf(run);
-    out.set(run.id, i === 0 ? recordedOf(run) : Math.min(at, recordedOf(run)));
+    // The first run keeps its figure only when it really started the session; a first run that resumed a session begun
+    // before the repair's scope holds the session's inflated total too, so it is lowered like the resumed runs.
+    out.set(run.id, i === 0 && firstStartedIt ? recordedOf(run) : Math.min(at, recordedOf(run)));
   });
   return out;
 }
@@ -157,9 +174,10 @@ async function rowsInScope(db: Db, months?: readonly string[]) {
         .where(inArray(runs.id, runIds))
         .orderBy(asc(runs.startedAt))
     : [];
-  // A session is judged with every run of it inside a plan window (a week), so the first run it is compared with is the
-  // one that started it; a run before the repair's own earliest month is outside every plan window the samples care
-  // about. Only rows before the fix are changed (the scope query above); these extra runs are read for their tokens.
+  // The first run of a session started it; every later one resumed it. The session's runs are read back to the start of
+  // the repair's scope, so a first run here that is not the session's earliest overall is known to have resumed one that
+  // began before the scope (BOS-3272). Only rows before the fix are changed (the scope query above); these extra runs are
+  // read for their tokens.
   // not state: local working maps of one repriceResumedSessions call.
   const byRun = new Map<string, RunRow>();
   for (const r of own) byRun.set(r.id, { ...r, input: Number(r.input ?? 0), output: Number(r.output ?? 0), cacheRead: Number(r.cacheRead ?? 0), cacheWrite: Number(r.cacheWrite ?? 0) });
@@ -168,7 +186,7 @@ async function rowsInScope(db: Db, months?: readonly string[]) {
     const others = await db
       .select({ id: runs.id, acpSessionId: runs.acpSessionId, model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens, startedAt: runs.startedAt })
       .from(runs)
-      .where(and(inArray(runs.acpSessionId, sessionIds.slice(i, i + 200)), gte(runs.startedAt, QUOTA_WINDOW_START)))
+      .where(and(inArray(runs.acpSessionId, sessionIds.slice(i, i + 200)), gte(runs.startedAt, REPAIR_SCOPE_START)))
       .orderBy(asc(runs.startedAt));
     for (const r of others) if (!byRun.has(r.id)) byRun.set(r.id, { ...r, input: Number(r.input ?? 0), output: Number(r.output ?? 0), cacheRead: Number(r.cacheRead ?? 0), cacheWrite: Number(r.cacheWrite ?? 0) });
   }
@@ -179,22 +197,40 @@ async function rowsInScope(db: Db, months?: readonly string[]) {
     bySession.set(key, [...(bySession.get(key) ?? []), run]);
   }
   for (const runs of bySession.values()) runs.sort((a, b) => (a.startedAt?.getTime() ?? 0) - (b.startedAt?.getTime() ?? 0));
-  // The first run of a session started it; every later one resumed it.
-  return { rows, rowsOf, stretches: bySession };
+  // A session whose runs reach back before the repair's scope began before it: the first run the repair sees for it is a
+  // resumed run holding the session's inflated total, not the one that started it (BOS-3272). Read only to know that.
+  // not state: a local set of this call.
+  const startedBeforeScope = new Set<string>();
+  for (let i = 0; i < sessionIds.length; i += 200) {
+    const early = await db
+      .select({ sessionId: runs.acpSessionId })
+      .from(runs)
+      .where(and(inArray(runs.acpSessionId, sessionIds.slice(i, i + 200)), lt(runs.startedAt, REPAIR_SCOPE_START)));
+    for (const r of early) if (r.sessionId) startedBeforeScope.add(r.sessionId);
+  }
+  return { rows, rowsOf, stretches: bySession, startedBeforeScope };
 }
 
 type Change = { rows: Row[]; before: number; after: number };
 
 /** What the repair would change, run by run. A stretch of one run, which is a session that never resumed, yields nothing. */
-function planChanges(stretches: Map<string, RunRow[]>, rowsOf: Map<string, Row[]>): Array<{ run: RunRow; session: string; change: Change; tokenPriced: boolean }> {
+function planChanges(stretches: Map<string, RunRow[]>, rowsOf: Map<string, Row[]>, startedBeforeScope: Set<string>): Array<{ run: RunRow; session: string; change: Change; tokenPriced: boolean }> {
   const out: Array<{ run: RunRow; session: string; change: Change; tokenPriced: boolean }> = [];
   for (const [session, stretchRuns] of stretches) {
     const rows = stretchRuns.filter((r) => rowsOf.has(r.id));
-    // The first run of a stretch started the session, so it is not a resumed run and is never touched.
-    if (rows.length < 2 || !rowsOf.has(stretchRuns[0]!.id)) continue;
-    const trueCosts = trueSessionCosts(stretchRuns, rowsOf);
+    // The first run of a stretch started the session, so it is not a resumed run and is never touched. But a stretch
+    // whose session began before the repair's scope (BOS-3272) begins with a resumed run holding the session's inflated
+    // total, so that run is re-priced with the others.
+    const firstStartedIt = !startedBeforeScope.has(session) && rowsOf.has(stretchRuns[0]!.id);
+    // A session that really started inside the scope needs at least one resumed run to hold an excess; a session begun
+    // before it may show as few as one in-scope run (the one whose figure already holds the total), so it is not skipped.
+    if (firstStartedIt && rows.length < 2) continue;
+    if (rows.length === 0) continue;
+    // The repair judges a session by its runs, not just the rows before the fix: a first resumed run whose figure already
+    // holds the session's total is lowered from its own tokens, so the stretch must not be skipped for that case.
+    const trueCosts = trueSessionCosts(stretchRuns, rowsOf, firstStartedIt, startedBeforeScope.has(session));
     if (!trueCosts) continue;
-    for (const run of rows.slice(1)) {
+    for (const run of rows.slice(firstStartedIt ? 1 : 0)) {
       const runRows = rowsOf.get(run.id) ?? [];
       const before = sumMicros(runRows);
       const after = trueCosts.get(run.id) ?? before;
@@ -217,8 +253,8 @@ const monthOf = (d: Date) => d.toISOString().slice(0, 7);
  */
 export async function repriceResumedSessions(db: Db, opts: { dryRun?: boolean; months?: readonly string[] } = {}): Promise<RepairReport> {
   const months = opts.months ?? REPAIR_MONTHS;
-  const { rows, rowsOf, stretches } = await rowsInScope(db, months);
-  const planned = planChanges(stretches, rowsOf);
+  const { rows, rowsOf, stretches, startedBeforeScope } = await rowsInScope(db, months);
+  const planned = planChanges(stretches, rowsOf, startedBeforeScope);
   // not state: locals of this one repriceResumedSessions call, dropped when it returns.
   const newMicros = new Map<string, number>();
   for (const p of planned) for (const row of p.change.rows) newMicros.set(row.id, p.change.after);

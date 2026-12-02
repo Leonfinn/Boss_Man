@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus } from "../api";
 import { usePoll } from "../hooks";
-import { isMadeUpReading, windowHasReset, windowLabel } from "@boss-man/shared";
+import { isMadeUpReading, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -199,6 +199,24 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
       ) : (
         <>
           <span className="muted">Shares are of {w.totalMicros > 0 ? "spend" : "tokens"}.</span>
+          {(w.bossCalls?.length ?? 0) > 0 && (
+            <div>
+              <span className="muted">Boss Man itself (not an agent run)</span>
+              <span className="muted" style={{ display: "block", fontSize: 12 }}>
+                {ownerTerm("boss-man-itself")?.meaning}
+              </span>
+              <ul>
+                {w.bossCalls!.map((r) => (
+                  <li key={r.caller}>
+                    <span>{r.label}</span>
+                    <span className="mono nowrap">
+                      {[w.totalTokens > 0 ? `${compact(r.tokens)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {list("Top agents", w.agents, w.agentsOthers)}
           {list("By project", w.projects, w.projectsOthers)}
         </>
@@ -479,11 +497,16 @@ function SourceCard({ s }: { s: FundingStatus }) {
       <Weeks s={s} />
       {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
         <span className="muted" style={{ fontSize: 12 }}>
-          Counted from Boss Man's own runs. Spend outside Boss Man isn't included: see the{" "}
+          Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
           <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
             Console cost page
           </a>
           .
+        </span>
+      )}
+      {(s.whoUsedIt?.bossCalls?.length ?? 0) > 0 && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          {ownerTerm("wiki-search-embeddings")?.meaning} {ownerTerm("permission-second-opinion")?.meaning}
         </span>
       )}
     </section>

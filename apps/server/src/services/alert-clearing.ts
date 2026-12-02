@@ -21,7 +21,7 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
-import { expectationMetReason, updateWaitGoneReason } from "./stuck-ledger.js";
+import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { lineClearReason } from "./stuck-line-rules.js";
 import type { ActiveWait } from "./update-waits.js";
 
@@ -104,6 +104,10 @@ export type ClearWhen =
   | { kind: "expectationMet"; expectationId: string }
   /** DR-085 (BOS-3245): an overdue update wait's fault: that wait (kind and start) is no longer on. */
   | { kind: "updateWaitGone"; waitKind: string; since: string }
+  /** DR-085 (BOS-3249): a feature whose tickets were all done is now marked Released. */
+  | { kind: "featureReleased"; featureId: string }
+  /** DR-085 (BOS-3249): a pile that was up more than 30% week on week is no longer up (trend-up's fault). */
+  | { kind: "stuckTrendCalm"; pile: string }
   /** DR-085 (BOS-3247), the merge and check line's faults (stuck-line-rules.ts lineClearReason): */
   /** no check has failed with that key for 30 minutes (shared-check-failure). */
   | { kind: "checkFailureQuiet"; companyId: string; key: string }
@@ -216,6 +220,12 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "updateWaitGone":
         if (typeof c.waitKind === "string" && typeof c.since === "string") out.push({ kind: "updateWaitGone", waitKind: c.waitKind, since: c.since });
+        break;
+      case "featureReleased":
+        if (typeof c.featureId === "string") out.push({ kind: "featureReleased", featureId: c.featureId });
+        break;
+      case "stuckTrendCalm":
+        if (typeof c.pile === "string") out.push({ kind: "stuckTrendCalm", pile: c.pile });
         break;
       case "checkFailureQuiet":
         if (typeof c.companyId === "string" && typeof c.key === "string") out.push({ kind: "checkFailureQuiet", companyId: c.companyId, key: c.key });
@@ -448,6 +458,15 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         const since = new Date(now().getTime() - FAILURE_WINDOW_MS);
         if (card.createdAt > since) return null;
         return (await failedSince(db, c.companyId, c.reason, since)) ? null : "no merge has failed for that reason in the last 30 minutes";
+      }
+      case "featureReleased": {
+        const [f] = await db.select({ status: features.status }).from(features).where(eq(features.id, c.featureId));
+        if (!f) return "the feature is no longer on record";
+        return f.status === "released" ? "the feature is released" : null;
+      }
+      case "stuckTrendCalm": {
+        const up = await trendUpReason(db, card.companyId, c.pile, now());
+        return up ? null : "the pile is no longer up on a week ago";
       }
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone

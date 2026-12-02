@@ -109,6 +109,25 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "The person who reads medium-sized work before it goes in, so it no longer waits for you. For a company that works on code it is the Senior Developer; for the others it is a plain reviewer who follows the purpose's own review.",
     pattern: /\bsecond review(er)?\b/i,
   },
+  {
+    // BOS-3334: the Funding card lists what Boss Man spends on its own calls, not only its agents' runs.
+    id: "boss-man-itself",
+    term: "Boss Man itself (not an agent run)",
+    meaning: "Spending Boss Man makes on its own rather than through one of your agents: the search that finds wiki pages and past answers by meaning, and the optional second opinion on a permission card. It is counted on the funding source whose key those calls use.",
+    pattern: /\bboss man itself\b/i,
+  },
+  {
+    id: "wiki-search-embeddings",
+    term: "Wiki search embeddings",
+    meaning: "The paid calls behind the wiki's meaning search: each page and piece of text is turned into a list of numbers (an embedding) once, by the company's chosen provider, so search can find close matches even when the words differ.",
+    pattern: /\bwiki search embeddings\b/i,
+  },
+  {
+    id: "permission-second-opinion",
+    term: "Permission second opinion",
+    meaning: "An optional paid call to a model that reads each permission card and gives its own allow-or-deny view before the card reaches you. Off unless you turn it on.",
+    pattern: /\bpermission second opinion\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
