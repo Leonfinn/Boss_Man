@@ -334,15 +334,42 @@ describe("free run slots offer idle agents their next ticket (BOS-615)", () => {
     expect(note.indexOf("Write up the research")).toBeLessThan(note.indexOf("Important code work"));
     expect(note).toMatch(/assign_ticket/);
 
-    // Not again within the half hour, nor after it while the list is the same.
+    // BOS-3248: once per stretch of "nothing can start", not again after the half hour, and not when the list changes.
     expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
     await c.db.update(wakes).set({ status: "launched", createdAt: new Date(Date.now() - 31 * MIN) }).where(eq(wakes.reason, IDLE_AGENTS_REASON));
     expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
-    // Rex's review is done and he is idle too: the list changed, so the CEO is asked again.
+    // Rex's review is done and he is idle too: the list changed, but it is the same stretch.
     await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.reviewerAgentId, rex.id));
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toHaveLength(1);
+    // The stretch ends when no slot is free; the next stretch of nothing startable asks again, naming Rex too.
+    await c.db.insert(settings).values({ key: "paused", value: true });
+    expect(await c.scheduler.freeSlots(c.company.id)).toBe(0);
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    await c.db.delete(settings).where(eq(settings.key, "paused"));
     expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
     const [latest] = (await c.wakesOf(IDLE_AGENTS_REASON)).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     expect(latest!.note).toContain("- Rex (worker)");
+  });
+
+  it("is not asked when no unassigned work waits, even with an idle agent and a free slot (BOS-3248)", async () => {
+    const c = (ctx = await setup());
+    const { ann } = await team(c);
+    // Only a Backlog ticket assigned to idle Ann: nothing for the CEO to hand out.
+    await c.working("Ann's parked work", ann.id, 0, { systemState: "backlog" });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toEqual([]);
+  });
+
+  it("is not asked while an assigned ticket can start: Boss Man starts it itself (BOS-3248)", async () => {
+    const c = (ctx = await setup());
+    const { ann } = await team(c);
+    const bob = await c.hire("Bob");
+    // Bob's Ready ticket can start now. Ann has nothing: she is idle, and unassigned work waits. The CEO has nothing to decide.
+    await c.working("Bob's next", bob.id, 0, { systemState: "ready" });
+    await c.working("Unassigned", ann.id, 0, { systemState: "backlog", assigneeAgentId: null });
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toEqual([]);
   });
 
   it("offers nothing while no run slot is free", async () => {
@@ -479,6 +506,8 @@ describe("idle agents with startable Ready work (BOS-1180)", () => {
     const held = await c.working("Held behind Zippy", zippy.id, 0, { systemState: "ready", wipHeldAt: new Date(Date.now() - 31 * MIN) });
     await c.working("Only just held", zippy.id, 0, { systemState: "ready", wipHeldAt: new Date(Date.now() - 5 * MIN) });
     await c.run(zippy.id, held, { lastEventAgoMs: MIN });
+    // BOS-3248: the CEO is asked only when unassigned work waits; the held list then rides along.
+    await c.working("Unassigned", ann.id, 0, { systemState: "backlog", assigneeAgentId: null });
     await c.sweeps.run();
     const [ask] = await c.wakesOf(IDLE_AGENTS_REASON);
     expect(ask!.note).toContain("- Ann (worker)");
@@ -492,7 +521,8 @@ describe("idle agents with startable Ready work (BOS-1180)", () => {
 
   it("the held list uses the wake's own held age: a Ready ticket whose wake waits behind a busy agent shows after 30 minutes, with no wipHeldAt (BOS-1635)", async () => {
     const c = (ctx = await setup());
-    await c.hire("Ann");
+    const ann = await c.hire("Ann");
+    await c.working("Unassigned", ann.id, 0, { systemState: "backlog", assigneeAgentId: null });
     const zippy = await c.hire("Zippy");
     const busyOn = await c.working("Zippy's long job", zippy.id, 0);
     const waits = await c.working("Waits behind the run", zippy.id, 0, { systemState: "ready" });
