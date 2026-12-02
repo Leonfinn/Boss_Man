@@ -183,3 +183,70 @@ export function toggleWords(value: boolean | string[]): string {
   if (Array.isArray(value)) return value.length ? value.join(", ") : "None";
   return value ? "On" : "Off";
 }
+
+/**
+ * The starter team (BOS-3258): four roles every new company is offered on one card after its purpose, plus the
+ * purpose's own extra roles from the B table row "Starter team adds". A `template` is a role template id; a role with
+ * no template is a plain agent the server fills in (the second reader and the Wiki Maintainer). `secondReader` marks the
+ * role named in the review policy so medium-risk work no longer goes to the CEO. `duty` is the duty stored on the agent,
+ * so a plain role with no template is still recognised as already hired when the card reloads (BOS-3258).
+ */
+export type StarterRole = {
+  id: "scrum-master" | "product-manager" | "second-reader" | "wiki-maintainer" | "senior-developer" | "security-reviewer" | "writer" | "infra-engineer" | "designer";
+  name: string;
+  /** The hire template the role is hired from; absent for the second reader and the Wiki Maintainer. */
+  template?: string;
+  /** What the role does, in plain words for the card. */
+  why: string;
+  /** The role's standing instructions; absent for a role hired from a template (the template's own are used). */
+  instructions?: string;
+  /** True for the role the review policy names for code on medium-risk work. */
+  secondReader?: boolean;
+  /** The duty stored on the agent, so a plain role with no template (the second reader) is recognised as hired. */
+  duty?: string;
+};
+
+/** The duty the plain second reader carries, so the starter-team card finds it already hired on a later visit. */
+export const SECOND_READER_DUTY = "second_reader";
+
+/** The four roles every new company is offered first, in the order the card lists them. */
+export const STARTER_TEAM_BASE: readonly StarterRole[] = [
+  { id: "scrum-master", name: "Scrum Master", template: "scrum-master", why: "Posts short updates and spots work that is stuck." },
+  { id: "product-manager", name: "Product Manager", template: "product-manager", why: "Turns ideas into well-formed tickets in priority order." },
+  { id: "second-reader", name: "Second reviewer", why: "Reads medium-risk work so it no longer waits for the CEO.", secondReader: true, duty: SECOND_READER_DUTY },
+  { id: "wiki-maintainer", name: "Wiki Maintainer", why: "Keeps the wiki tidy and files what finished work produced.", duty: "wiki" },
+];
+
+/**
+ * The B table row "Starter team adds": the extra roles each purpose brings on top of the four above. A second reader
+ * for Code is the senior developer template; for the others it is a plain reviewer with the purpose's review wording,
+ * so only Code names a template here. Media stays a preview: it adds the Designer and Writer.
+ */
+export const PURPOSE_STARTER_ROLES: Record<Purpose, readonly StarterRole[]> = {
+  code: [
+    { id: "senior-developer", name: "Senior Developer", template: "senior-dev", why: "Reviews risky or complex work and builds the hardest pieces." },
+    { id: "security-reviewer", name: "Security Reviewer", template: "security-reviewer", why: "Reviews changes for security before they ship." },
+  ],
+  documents: [{ id: "writer", name: "Writer", template: "writer", why: "Writes and edits the documents and pages the team produces." }],
+  homelab: [{ id: "infra-engineer", name: "Infrastructure Engineer", template: "senior-infra", why: "Owns the machines, services, backups and deploys you run." }],
+  media: [
+    { id: "designer", name: "Designer", template: "designer", why: "Designs screens and flows and writes clear UI copy." },
+    { id: "writer", name: "Writer", template: "writer", why: "Writes and edits the words that go with the work." },
+  ],
+};
+
+/**
+ * The whole starter team for a purpose: the four base roles then the purpose's extra roles. For Code the base "second
+ * reviewer" becomes the Senior Developer template (it is that role anyway), so the card shows it once, named as the
+ * Senior Developer, and the review policy points at it. Other purposes keep a plain second reader.
+ */
+export function starterRolesFor(purpose: Purpose): StarterRole[] {
+  const extra = PURPOSE_STARTER_ROLES[purpose];
+  const base = STARTER_TEAM_BASE.filter((r) => !(purpose === "code" && r.id === "second-reader"));
+  // Code's senior developer is the second reader too, so the card words it that way and never lists it twice.
+  const extraWithReader = purpose === "code" ? extra.map((r) => (r.id === "senior-developer" ? { ...r, secondReader: true, why: `${r.why} Also reads medium-risk work so it no longer waits for the CEO.` } : r)) : extra;
+  // For purposes other than Code the plain second reader carries the purpose's own review wording (BOS-3261), so it
+  // reads documents, operations changes or media work as that purpose asks, not as a code review.
+  const baseWithInstructions = base.map((r) => (r.id === "second-reader" ? { ...r, instructions: `You are the second reader for this company. You review medium-risk work so it no longer waits for the CEO. Look at ${REVIEW_WORDING[purpose].focus}.` } : r));
+  return [...baseWithInstructions, ...extraWithReader];
+}

@@ -64,6 +64,8 @@ export const OWNER_CONTROLS = {
     // A plan row's one click that makes its funding source and pays for the CEO (the rest is the plan's name), and
     // its busy label (BOS-2815).
     "Pay for the CEO with", "Setting up",
+    // The starter-team card's one hire button and its busy label (BOS-3258).
+    "Hire the starter team", "Hiring",
     "Save", "Edit", "Delete", "Add funding source", "Cancel", "Re-detect",
   ],
   Decisions: [
