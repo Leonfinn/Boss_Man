@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus } from "../api";
 import { usePoll } from "../hooks";
-import { isMadeUpReading, windowHasReset, windowLabel } from "@boss-man/shared";
+import { isMadeUpReading, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -202,6 +202,9 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
           {(w.bossCalls?.length ?? 0) > 0 && (
             <div>
               <span className="muted">Boss Man itself (not an agent run)</span>
+              <span className="muted" style={{ display: "block", fontSize: 12 }}>
+                {ownerTerm("boss-man-itself")?.meaning}
+              </span>
               <ul>
                 {w.bossCalls!.map((r) => (
                   <li key={r.caller}>
@@ -499,6 +502,11 @@ function SourceCard({ s }: { s: FundingStatus }) {
             Console cost page
           </a>
           .
+        </span>
+      )}
+      {(s.whoUsedIt?.bossCalls?.length ?? 0) > 0 && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          {ownerTerm("wiki-search-embeddings")?.meaning} {ownerTerm("permission-second-opinion")?.meaning}
         </span>
       )}
     </section>
