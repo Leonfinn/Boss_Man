@@ -331,6 +331,50 @@ describe("owner-answer-no-result (criterion 4)", () => {
     expect(await ctx.faultCards()).toHaveLength(0);
     expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(0);
   });
+
+  // BOS-3346 (Rex's review): only an information ask owes the owner a result in chat. An ordinary decision, where the agent
+  // acts on the ticket and never posts in the owner's chat, must not get a 30-minute chat-stage fault or status line.
+  it("an ordinary decision (not an information ask) gets no chat-stage fault or line, even with no chat activity", async () => {
+    await answered(); // a plain "Which colour should the button be?" card
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(0);
+  });
+
+  // BOS-3346 (Rex's review): an interim "still working" line in the owner's chat is not the result, so the chat stage stays open.
+  it("an interim reply in the owner's chat does not meet the chat stage: the fault still shows at 30 minutes", async () => {
+    await infoAnswer();
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    await ctx.db.insert(ownerChatMessages).values({ companyId: ctx.companyId, agentId: ctx.dev.id, role: "assistant", text: "Thanks, checking now, back shortly." });
+    ctx.advance(25);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("30 minutes later no result has reached their chat");
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(1);
+  });
+
+  // BOS-3346: the status line is keyed on the card. A second answer whose question quotes the same words still gets its own line.
+  it("two answers with the same question text each get their own status line", async () => {
+    await infoAnswer();
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    const t2 = await ctx.ticket("Find the deploy failure again", "in_progress");
+    const [d2] = await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.companyId, kind: "question", question: "Please paste the deploy log from the failed update.", options: ["Sent it"], recommendedOption: "Sent it", tier: "owner", status: "answered", answer: "Sent it", answeredAt: clock, infoAskWhy: "the owner added a note of their own", infoAskDueAt: new Date(clock.getTime() + 30 * 60_000), raisedByAgentId: ctx.dev.id, context: { type: "question", ticketId: t2.id } })
+      .returning();
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t2.id, reason: "decision answered", status: "queued", createdAt: clock });
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(2);
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(2);
+    void d2;
+  });
 });
 
 describe("wake-held-long (criterion 6)", () => {

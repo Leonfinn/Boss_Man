@@ -4109,13 +4109,15 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           const ownerNote = extra.note?.trim() || null;
           if (ownerNote || ownWords || answer === TODO_PARTLY) {
             const about = await decisionTicketIds(db, d);
-            // BOS-3346: an agent-raised card whose raiser is still an active agent is covered by the ledger's owner-answer-no-result
-            // (its answer wakes the raiser, and the ledger chases a run then a result in chat). The hand-back is only for a card
-            // nobody watches: Boss Man's own, or one whose raiser has left or is the CEO. So one answer is chased by one rule.
-            const [raiser] = d.raisedByAgentId ? await db.select({ role: agents.role, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.id, d.raisedByAgentId)) : [];
-            const raiserWatches = !!raiser && !raiser.retiredAt && raiser.role !== "ceo";
-            if (!d.raisedByAgentId || !raiserWatches) {
-              await raiseOwnerHandBack(db, { companyId: d.companyId, decisionId: id, question: d.question, answer, note: ownerNote, ticketId: about[0] ?? null, why: !d.raisedByAgentId ? "that Boss Man raised itself" : "whose agent has left the company", wake, now: now() });
+            const states = about.length ? await db.select({ s: tickets.systemState }).from(tickets).where(inArray(tickets.id, about)) : [];
+            // An agent-raised card counts only when every ticket it is about is done: while one is open, its agent is woken as before.
+            const finished = states.length > 0 && states.every((r) => r.s === "done");
+            // BOS-3346: an agent-raised card whose ticket is still open is covered by the ledger's owner-answer-no-result (its
+            // answer wakes the raiser, and the ledger chases a run then a result in chat), so the hand-back leaves it to the
+            // ledger: one answer is chased by one rule. A card Boss Man raised itself, or one whose ticket is done (nobody is
+            // working any more), is still handed to the CEO, as before.
+            if (!d.raisedByAgentId || finished) {
+              await raiseOwnerHandBack(db, { companyId: d.companyId, decisionId: id, question: d.question, answer, note: ownerNote, ticketId: about[0] ?? null, why: !d.raisedByAgentId ? "that Boss Man raised itself" : "whose ticket is done", wake, now: now() });
             }
           }
         } catch (err) {

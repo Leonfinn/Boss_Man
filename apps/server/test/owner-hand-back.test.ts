@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, runs, tickets, wakes } from "../src/db/schema.js";
+import { decisions, runs, tickets, wakes } from "../src/db/schema.js";
 import { HAND_BACK_MINUTES, HAND_BACK_NO_TICKET, HAND_BACK_TICKETED, OWNER_HAND_BACK, TODO_DONE, TODO_PARTLY, handBackKey } from "../src/services/decisions.js";
 import { WAKE_CLASS } from "../src/services/wake-classes.js";
 import { issueRunToken } from "../src/mcp.js";
@@ -104,25 +104,13 @@ describe("owner hand-back (BOS-2077)", () => {
     expect(await handBackWakes(c)).toEqual([]);
   });
 
-  // BOS-3346: an agent-raised card whose raiser is still on the team is covered by the ledger's owner-answer-no-result rule
-  // (the answer wakes the raiser, and the ledger chases a run then a result in chat), so the hand-back raises nothing for it:
-  // one answer is chased by one rule. The hand-back is only for a card nobody watches.
-  it("an agent-raised card that outlives its done ticket is left to the ledger, not the hand-back", async () => {
+  // BOS-3346: the hand-back still fires when the ticket is done (nobody is working on it any more, so the ledger's
+  // owner-answer-no-result, which is about work in progress, would not chase a result there).
+  it("an agent-raised card that outlives its done ticket also goes to the CEO", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Sitemap", true);
     const card = await c.setupCard(t.id);
     await c.db.update(decisions).set({ raisedByAgentId: c.worker.id }).where(eq(decisions.id, card.id));
-    await c.decisions.answer(card.id, TODO_DONE, { note: "also add the second sitemap" });
-    expect(await handBackWakes(c)).toEqual([]);
-    expect(await handBackCards(c, card.id)).toEqual([]);
-  });
-
-  it("a card whose agent has left the company still goes to the CEO", async () => {
-    const c = (ctx = await setup());
-    const t = await c.ticket("Sitemap", true);
-    const card = await c.setupCard(t.id);
-    await c.db.update(decisions).set({ raisedByAgentId: c.worker.id }).where(eq(decisions.id, card.id));
-    await c.db.update(agents).set({ retiredAt: new Date() }).where(eq(agents.id, c.worker.id));
     await c.decisions.answer(card.id, TODO_DONE, { note: "also add the second sitemap" });
     expect((await handBackWakes(c)).length).toBe(1);
   });

@@ -14,7 +14,7 @@ import { actionClaim, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, tickets, wakes } from "../db/schema.js";
 import { canStartNow } from "./agent-wip.js";
-import { reportedInChat } from "./owner-result.js";
+import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
@@ -297,19 +297,22 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     async afterRaise(db, row, card, now) {
       const ref = row.subjectRef as Partial<AnswerRef>;
       // One status line per answer: the 15-minute stage's line already tells the owner it is being chased, so the 30-minute
-      // stage (which folds into the same card) adds no second line (BOS-3346: one fault, one line). A line is recognisable by
-      // the question it quotes, which is the same for both stages of one answer.
-      const marker = `has not come back with a result yet.`;
-      const already = await db.select({ text: ownerChatMessages.text }).from(ownerChatMessages).where(and(eq(ownerChatMessages.companyId, row.companyId), eq(ownerChatMessages.role, "system"))).limit(2000);
-      const asked = short(ref.question ?? "a card", 120);
-      if (already.some((l) => l.text.includes(marker) && l.text.includes(`"${asked}"`))) return;
+      // stage (which folds into the same card) adds no second line (BOS-3346: one fault, one line). The line is keyed on the
+      // card (infoAskCardId), so a later card that happens to quote the same question is told separately, and it does not
+      // depend on how far back a text scan reaches.
+      const [alreadyLine] = await db
+        .select({ id: ownerChatMessages.id })
+        .from(ownerChatMessages)
+        .where(and(eq(ownerChatMessages.companyId, row.companyId), eq(ownerChatMessages.infoAskCardId, row.subject)))
+        .limit(1);
+      if (alreadyLine) return;
       const who = await agentFacts(db, ref.agentId);
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, row.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))).limit(1);
       if (!ceo) return;
       const [newest] = who ? await db.select({ startedAt: runs.startedAt }).from(runs).where(and(eq(runs.agentId, who.id), gte(runs.startedAt, row.startedAt))).orderBy(desc(runs.startedAt)).limit(1) : [];
       const claim = actionClaim({ who: who?.name ?? "The agent", raisedAt: now, run: newest && who ? { agent: who.name, startedAt: newest.startedAt } : null });
       const text = `Boss Man: your answer to "${short(ref.question ?? "a card", 120)}" has not come back with a result yet. ${claim.text}${ref.ticketId ? ` Ticket: #/tickets/${ref.ticketId}` : ""}`;
-      await db.insert(ownerChatMessages).values({ companyId: row.companyId, agentId: ceo.id, role: "system", text });
+      await db.insert(ownerChatMessages).values({ companyId: row.companyId, agentId: ceo.id, role: "system", text, infoAskCardId: row.subject });
       void card;
     },
   },
@@ -341,6 +344,10 @@ async function answerStarts(db: Db, at: Date): Promise<RunStart[]> {
     const answered = d.answeredAt!;
     const base = { agentId: wakeAgent, ticketId, question: d.question };
     out.push({ companyId: d.companyId, kind: "owner-answer-no-result", subject: d.id, ref: { ...base, stage: "run", answeredAt: answered.toISOString() } satisfies AnswerRef, startedAt: answered });
+    // Only a card that asks the owner for information (a pasted log, a screenshot, a value) owes them a result in chat.
+    // An ordinary decision is met by the agent acting on the ticket; before BOS-3346 only information asks had the
+    // 30-minute check (owner-result.ts infoAskOf), so the chat stage is written for those cards alone.
+    if (!infoAskOf(d)) continue;
     out.push({
       companyId: d.companyId,
       kind: "owner-answer-no-result",
