@@ -183,6 +183,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // The single-letter-key switch on Settings → Account (BOS-2689, BOS-2671 part 3d).
   "pages/settings/KeyboardShortcuts.tsx": "Account",
   "pages/settings/Watchdog.tsx": "Watchdog",
+  "pages/settings/Purpose.tsx": "Settings",
   "pages/settings/shared.tsx": "Any screen",
   "pages/Setup.tsx": "Setup",
   "pages/SetupClaude.tsx": "Setup",
@@ -249,6 +250,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>FenceSetting": "Permissions",
   "pages/Settings.tsx>SecondOpinionSetting": "Permissions",
   "pages/Settings.tsx>Watchdog": "Watchdog",
+  "pages/Settings.tsx>PurposeSetting": "Settings",
   "pages/Settings.tsx>WorkflowRetros": "Team and CEO",
   "pages/Settings.tsx>Chapters": "Team and CEO",
 };

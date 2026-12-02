@@ -352,7 +352,16 @@ export function agentsToCsv(rows: AgentRow[]): string {
   );
 }
 
-function Hire({ companyId, templates, sources, lists, refresh, onDone }: { companyId: string; templates: Template[]; sources: FundingSource[]; lists: ModelLists | null; refresh: () => Promise<string>; onDone: (name: string) => void }) {
+/**
+ * BOS-3256: the roles a company's purpose leads the Hire form with, by title.
+ * A company with no purpose leads with the usual groups, so nothing changes for it.
+ */
+export function rolesFirstOf(company: Company | undefined): string[] {
+  const v = company?.purpose ? company.purposeToggles?.hireRolesFirst : undefined;
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+}
+
+function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDone }: { companyId: string; templates: Template[]; rolesFirst: string[]; sources: FundingSource[]; lists: ModelLists | null; refresh: () => Promise<string>; onDone: (name: string) => void }) {
   const [tpl, setTpl] = useState<Template | null>(null);
   const [form, setForm] = useState({ name: "", title: "", instructions: "", model: "", thinking: "", fundingSourceId: "", agentKind: "claude" });
   const [error, setError] = useState<string | null>(null);
@@ -404,9 +413,30 @@ function Hire({ companyId, templates, sources, lists, refresh, onDone }: { compa
         <p style={{ margin: "0 0 8px" }}>
           <GuideLink slug="hiring-your-first-team">Which agents do you need? Hiring your first team</GuideLink>
         </p>
+        {/* BOS-3256: a purpose leads with the roles it names first. A company with no purpose leads with the usual groups. */}
+        {rolesFirst.length > 0 && (
+          <div style={{ marginBottom: 10 }}>
+            <p className="muted" style={{ fontSize: 13, fontWeight: 600, margin: "0 0 6px" }}>
+              For this company's purpose
+            </p>
+            <div className="template-grid">
+              {rolesFirst
+                .map((title) => templates.find((t) => t.title === title))
+                .filter((t): t is Template => !!t)
+                .map((t) => (
+                  <label key={t.id} className={`template${tpl?.id === t.id ? " on" : ""}`}>
+                    <input type="radio" name="template" className="sr-only" checked={tpl?.id === t.id} onChange={() => choose(t)} />
+                    <strong>{t.title}</strong>
+                    <span>{t.summary}</span>
+                    <small className="muted">Suggested model: {t.modelTier}</small>
+                  </label>
+                ))}
+            </div>
+          </div>
+        )}
         {/* BOS-2824: most work is not software, so the roles that suit any work come first. */}
         {([["any", "For any kind of work"], ["code", "For code"]] as const).map(([group, label]) => {
-          const inGroup = templates.filter((t) => (t.worksOn ?? "any") === group);
+          const inGroup = templates.filter((t) => (t.worksOn ?? "any") === group && !rolesFirst.includes(t.title));
           return inGroup.length ? (
             <div key={group} style={{ marginBottom: 10 }}>
               <p className="muted" style={{ fontSize: 13, fontWeight: 600, margin: "0 0 6px" }}>
@@ -1158,6 +1188,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
         <Hire
           companyId={company.id}
           templates={templates.data.templates}
+          rolesFirst={rolesFirstOf(company)}
           sources={srcs}
           lists={models.data}
           refresh={refreshModels}
