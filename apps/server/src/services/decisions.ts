@@ -100,6 +100,7 @@ import { activity, agents, budgetPolicies, companies, decisions, deploys, engage
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
 import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
+import { MIGRATION_RENAMED_MARKER_KIND, consumeMigrationRenamedMarker } from "./overlap-return.js";
 import { openAlertsLine } from "./go-live-card.js";
 import { askedQuestion, decisionTicketIds, ownerActed, recentOwnerAnswer, quotedAnswer, similarQuestion } from "./stale-requests.js";
 import { infoAskOf, ownContentOf, reportBackNote, startedInfoAnswer } from "./owner-result.js";
@@ -1254,12 +1255,23 @@ export async function releasedNote(db: Db, ticketId: string, answered?: { questi
  * "migration_renamed" row (only rows written by the hold-release path carry a `renamed` detail). Empty when there is none.
  */
 async function latestMigrationRenamed(db: Db, ticketId: string): Promise<Array<{ from: string; to: string }>> {
-  // Only the release pass that is running now: a renumber from long ago must not colour a later, ordinary release.
+  // Carried forward by a marker (BOS-3327): the release pass records which hold it renumbered for, and the wake that
+  // follows consumes the marker, so a slow sweep still names the renumber. A renumber with no marker (a release that
+  // predates this, or a row from a long-ago cycle) is only honoured for the last 15 minutes, so it can't colour a later,
+  // ordinary release.
+  const toRenamed = (renamed: unknown) =>
+    Array.isArray(renamed)
+      ? renamed.flatMap((r) => (r && typeof r === "object" && typeof (r as { from?: unknown }).from === "string" && typeof (r as { to?: unknown }).to === "string" ? [{ from: (r as { from: string }).from, to: (r as { to: string }).to }] : []))
+      : [];
+  const [marker] = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MIGRATION_RENAMED_MARKER_KIND))).orderBy(desc(activity.at)).limit(1);
+  const fromMarker = toRenamed((marker?.detail as { renamed?: unknown } | null)?.renamed);
+  if (fromMarker.length) {
+    await consumeMigrationRenamedMarker(db, ticketId).catch(() => undefined);
+    return fromMarker;
+  }
   const since = new Date(Date.now() - 15 * 60_000);
   const [row] = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, "migration_renamed"), gte(activity.at, since))).orderBy(desc(activity.at)).limit(1);
-  const d = row?.detail as { renamed?: unknown } | null;
-  if (!Array.isArray(d?.renamed)) return [];
-  return d.renamed.flatMap((r) => (r && typeof r === "object" && typeof (r as { from?: unknown }).from === "string" && typeof (r as { to?: unknown }).to === "string" ? [{ from: (r as { from: string }).from, to: (r as { to: string }).to }] : []));
+  return toRenamed((row?.detail as { renamed?: unknown } | null)?.renamed);
 }
 
 /**

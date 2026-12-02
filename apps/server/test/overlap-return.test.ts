@@ -117,6 +117,9 @@ describe("BOS-3327: a held branch whose update number clashed is renumbered on r
     const rows = await renamedRows(b.id);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.detail).toEqual({ renamed });
+    // The marker the wake reads is carried with it, so the wake names the move even if the sweep runs later on.
+    const [marker] = await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, "migration_renamed_for_wake")));
+    expect(marker?.detail).toEqual({ renamed });
     const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
     expect(notes.map((n) => n.text).join("\n")).toContain("0220_cost to 0222_cost");
   });
@@ -141,5 +144,21 @@ describe("BOS-3327: a held branch whose update number clashed is renumbered on r
     const note = await unblockedNote(ctx.db, b.id);
     expect(note).toContain("0220 to 0222");
     expect(note).not.toContain("Merge main if it clashes");
+  });
+
+  it("the wake reads the marker the release left, even once the renumber row is old; it consumes the marker once", async () => {
+    const { unblockedNote } = await import("../src/services/decisions.js");
+    const { a, b } = await held();
+    await merge(a);
+    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    const renamed = [{ from: "0220_cost", to: "0222_cost" }];
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations: async () => renamed }))).toBe(false);
+    // A slow sweep runs an hour later: the 15-minute row is out of its window, but the marker still names the move.
+    await ctx.db.update(activity).set({ at: new Date(Date.now() - 60 * 60_000) }).where(eq(activity.ticketId, b.id));
+    const note = await unblockedNote(ctx.db, b.id);
+    expect(note).toContain("0220 to 0222");
+    // Consumed: a later ordinary release does not name a renumber that is already done.
+    const [left] = await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, "migration_renamed_for_wake")));
+    expect(left).toBeUndefined();
   });
 });

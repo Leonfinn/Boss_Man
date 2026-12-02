@@ -310,6 +310,7 @@ describe("a held branch is renumbered on the branch itself before review (BOS-33
     expect((await ws.merge(one, "main", "m1")).status).toBe("merged");
     const before = await ws.merge(two, "main", "probe", {}, null, { phase: "prepare" });
     expect(before).toMatchObject({ status: "prepared", renamed: [{ from: "0003_beta", to: "0005_beta" }] });
+    const betaSql = sqlOf(ws.ticketDir(tid(2)), "0003_beta");
 
     const r = await ws.adoptMerge(two, "main");
     expect(r).toMatchObject({ status: "adopted", renamed: [{ from: "0003_beta", to: "0005_beta" }] });
@@ -317,10 +318,19 @@ describe("a held branch is renumbered on the branch itself before review (BOS-33
     const entries = JSON.parse(originFile(o, 2, `${DR}/meta/_journal.json`)).entries as Array<{ tag: string }>;
     expect(entries.map((e) => e.tag)).toEqual(["0001_init", "0002_second", "0003_alpha", "0004_alpha_two", "0005_beta"]);
     // The SQL body is byte-identical to the author's own 0003_beta.sql, only its name moved.
-    expect(originFile(o, 2, `${DR}/0005_beta.sql`)).toBe(sqlOf(ws.ticketDir(tid(2)), "0003_beta").trim());
+    expect(originFile(o, 2, `${DR}/0005_beta.sql`)).toBe(betaSql.trim());
     // main is a parent of the branch's new head: the branch carries main's updates, so it no longer clashes.
     const head = originHead(o, 2);
     expect(git(o.url, "rev-list", "--parents", "-n", "1", head).split(" ").slice(1)).toContain(git(o.url, "rev-parse", "main"));
+    // The author's own copy is moved to the adopted commit, so its journal ends with its update as 0005_beta too.
+    expect(copyHead(ws, 2)).toBe(head);
+    expect(readJson(path.join(ws.ticketDir(tid(2)), DR, "meta", "_journal.json")).entries.map((e: { tag: string }) => e.tag)).toEqual(["0001_init", "0002_second", "0003_alpha", "0004_alpha_two", "0005_beta"]);
+    // The author's next sync and push-for-review keep the renumber and push cleanly (a fast-forward of the adopted head):
+    // the copy's branch is not force-fetched back over it, and the push is not refused as non-fast-forward.
+    const pushed = await ws.pushForReview(two, "main");
+    expect(pushed).toMatchObject({ status: "pushed", commit: head });
+    expect(originHead(o, 2)).toBe(head);
+    expect(originFile(o, 2, `${DR}/meta/_journal.json`)).toContain("0005_beta");
     // And a second run finds nothing left to renumber and pushes nothing more.
     const again = originHead(o, 2);
     expect((await ws.adoptMerge(two, "main")).status).toBe("none");
