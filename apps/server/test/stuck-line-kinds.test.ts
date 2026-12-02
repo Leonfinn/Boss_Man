@@ -9,7 +9,13 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
-import { stuckLedger } from "../src/services/stuck-ledger.js";
+import { readFileSync } from "node:fs";
+import { EXPECT_RULES, stuckLedger } from "../src/services/stuck-ledger.js";
+import { faultFixText } from "../src/services/line-faults.js";
+import { mergeJamService } from "../src/services/merge-jam.js";
+import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
+import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
+import { record } from "../src/services/activity.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { QUEUE_READINGS_KEY } from "../src/services/queue-growth.js";
@@ -55,7 +61,7 @@ async function setup() {
   };
   /** A landing in the project, as the merge line records one. */
   const landed = async (t: typeof tickets.$inferSelect) => lineEvent(db, { id: t.id, companyId }, { event: "merged", commit: "c".repeat(40) }, clock);
-  return { db, close, get built() { return built; }, restart, companyId, projectId: project.id, dev, infra, ceo: ceo!, advance, ticket, job, faultCards, faultWakes, ladderOf, landed };
+  return { db, close, get built() { return built; }, req, restart, companyId, projectId: project.id, dev, infra, ceo: ceo!, advance, ticket, job, faultCards, faultWakes, ladderOf, landed };
 }
 
 beforeEach(async () => {
@@ -417,6 +423,156 @@ describe("main red: a failed check of main's own tip sets it, a branch failure n
       await complete(j.id, tip, over);
     }
     expect((await ctx.db.select().from(projects).where(eq(projects.id, ctx.projectId)))[0]!.mainState).toBe("unknown");
+  });
+
+  it("with a red main, the ticket marked as fixing the merge check is the one merge job still served (the deadlock guard)", async () => {
+    await ctx.db.update(projects).set({ mainState: "red", mainStateCommit: "e".repeat(40) }).where(eq(projects.id, ctx.projectId));
+    const fix = await ctx.ticket("Fix the merge check", { fixesMergeCheck: true });
+    const other = await ctx.ticket("Other change");
+    const q = checkQueue(ctx.db);
+    const base = { companyId: ctx.companyId, projectId: ctx.projectId, kind: "merge" as const, scope: "full" as const, commit: "a".repeat(40), tree: "b".repeat(40) };
+    await q.enqueue({ ...base, ticketId: other.id, fixesMain: false });
+    await q.enqueue({ ...base, ticketId: fix.id, commit: "c".repeat(40), fixesMain: true });
+    const status = await q.status(ctx.companyId);
+    expect(status.queued.map((j) => j.ticketId)).toEqual([fix.id]);
+    expect(status.held.map((j) => j.ticketId)).toEqual([other.id]);
+  });
+});
+
+describe("the Merges are stuck banner reads the open fault (criterion 5)", () => {
+  const lineOf = async () => ((await ctx.req("GET", `/api/companies/${ctx.companyId}/merge-queue`)).json() as { line: Record<string, unknown> }).line;
+
+  it("names the fault's own words, its holder, and whether they have started a run; a run since the card shows it", async () => {
+    const a = await ctx.ticket("Seated change");
+    const withSeat = stuckLedger(ctx.db, { alerts: ctx.built.alerts, homeCompany: async () => ctx.companyId, trainSeats: async () => [{ companyId: ctx.companyId, projectId: ctx.projectId, ticketId: a.id }], now: () => clock });
+    await withSeat.pass();
+    ctx.advance(3);
+    await withSeat.pass();
+    const line = await lineOf();
+    expect(line).toMatchObject({ state: "stuck", cause: "fault", others: 0 });
+    expect(String(line.reason)).toContain('"Seated change" has held a merge-train seat since 14:00 UTC');
+    // The fixer rung: the infra engineer has it and has not started a run on it yet.
+    expect(line.fix).toBe("Infra has it and has not started a run on it yet.");
+    await ctx.db.insert((await import("../src/db/schema.js")).runs).values({ companyId: ctx.companyId, agentId: ctx.infra.id, ticketId: a.id, startedAt: new Date(clock.getTime() + 60_000) });
+    expect((await lineOf()).fix).toBe("Infra has it and started a run on it at 14:04 UTC.");
+  });
+
+  it("says nobody has picked it up yet when no agent holds the card (the owner's rung)", async () => {
+    expect(faultFixText({ holder: null })).toBe("Nobody has picked it up yet.");
+  });
+
+  it("the fault comes ahead of the older causes", async () => {
+    const a = await ctx.ticket("Waiting change");
+    await ctx.job(a.id);
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    const first = await lineOf();
+    expect(first).toMatchObject({ state: "stuck", cause: "fault" });
+    expect(first.ownerLevel).toBe(false);
+    expect(String(first.reason)).toContain("Nothing has merged");
+  });
+
+  it("the jam alert pages the owner for a stuck line a fault explains only when that fault may reach them; older causes alert as before", async () => {
+    const sent: Array<{ level: string; title: string }> = [];
+    const jam = (line: Record<string, unknown>) =>
+      mergeJamService(ctx.db, { view: async () => ({ line }) as never, notify: async (i) => (sent.push({ level: i.level, title: i.title }), { id: `n${sent.length}`, level: i.level }), now: () => clock });
+    const stuck = { state: "stuck", title: "Nothing has merged", reason: "Nothing has merged in Site", fix: "Infra has it.", others: 0 };
+    // A fault the owner has no part in: the banner shows it, the owner is not flagged.
+    await jam({ ...stuck, cause: "fault", ownerLevel: false }).run();
+    expect(sent).toEqual([]);
+    // A fault that may reach them (signed-off work held over 2 hours): flagged once.
+    await jam({ ...stuck, cause: "fault", ownerLevel: true }).run();
+    expect(sent.map((s) => s.level)).toEqual(["flag"]);
+    // An older cause, with no fault open: the owner hears of it as before.
+    await ctx.db.delete(settings).where(sql`${settings.key} like 'merge_jam:%'`);
+    sent.length = 0;
+    await jam({ ...stuck, cause: "no_landing" }).run();
+    expect(sent.map((s) => s.level)).toEqual(["flag"]);
+  });
+
+  it("with no open fault, the older causes still read as before", async () => {
+    expect((await lineOf()).state).toBe("healthy");
+  });
+});
+
+describe("each fault of the line closes by itself when its cause is gone (the new closers)", () => {
+  const closer = (over: Partial<Parameters<typeof alertClearing>[1]> = {}) => alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock, ...over });
+  const open = async (kind: string) => (await ctx.faultCards(kind)).filter((c) => c.status === "open");
+
+  it("shared-check-failure: closes after 30 minutes with no failure of its key; one in the window keeps it open", async () => {
+    const t = await ctx.ticket("Failing change");
+    const key = "check-step:typecheck:enospc";
+    await record(ctx.db, { companyId: ctx.companyId, ticketId: t.id, kind: CHECK_FAILURE_KIND, summary: "x", detail: { key, source: "gate_check", files: [] }, at: clock });
+    await ctx.built.ledger.found("shared-check-failure", { companyId: ctx.companyId, subject: key, ref: { key, words: "The same check failure is on 2 tickets." } });
+    expect(await closer().check()).toBe(0);
+    ctx.advance(29);
+    expect(await closer().check()).toBe(0);
+    ctx.advance(2);
+    expect(await closer().check()).toBe(1);
+    expect(await open("shared-check-failure")).toHaveLength(0);
+  });
+
+  it("idle-check-slot: closes when the queued check is taken", async () => {
+    const t = await ctx.ticket("Queued change", { systemState: "in_progress" });
+    const j = await ctx.job(t.id, { kind: "pre_review", scope: "quick" });
+    await ctx.built.ledger.found("idle-check-slot", { companyId: ctx.companyId, subject: j.id, ticketId: t.id, ref: { machine: "worker:w1", words: "Idle check capacity." } });
+    expect(await closer().check()).toBe(0);
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, j.id));
+    expect(await closer().check()).toBe(1);
+  });
+
+  it("merge-line-stalled: stays while the train still has the stall, closes when it is over, and stays when the server can't say", async () => {
+    await ctx.built.ledger.found("merge-line-stalled", { companyId: ctx.companyId, subject: ctx.projectId, ref: { projectId: ctx.projectId, cause: "empty_seat", words: "Merge line stalled." } });
+    expect(await closer().check()).toBe(0); // no train reader: stays
+    expect(await closer({ mergeStallStanding: () => true }).check()).toBe(0);
+    expect(await closer({ mergeStallStanding: () => false }).check()).toBe(1);
+  });
+
+  it("queue-growing: closes when the oldest check no longer waits over 60 minutes", async () => {
+    const t = await ctx.ticket("Waiting change", { systemState: "in_progress" });
+    await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 90 * MIN) });
+    await ctx.built.ledger.found("queue-growing", { companyId: ctx.companyId, subject: ctx.companyId, ref: { words: "The check queue has grown." } });
+    // Readings are empty, so the queue reads "not longer than 3 passes ago": it closes at once, which is the safe side.
+    expect(await closer().check()).toBe(1);
+  });
+
+  it("the new conditions read back from the card", () => {
+    const c = [
+      { kind: "checkFailureQuiet", companyId: "c", key: "k" },
+      { kind: "mergeStallGone", projectId: "p", cause: "thrash" },
+      { kind: "checkJobTaken", jobId: "j" },
+      { kind: "mainGreen", projectId: "p" },
+      { kind: "queueGrowthOver", companyId: "c" },
+      { kind: "checkJobTaken" },
+    ];
+    expect(clearWhenOf({ clearWhen: c })).toEqual(c.slice(0, 5));
+  });
+});
+
+describe("the five folded alarms raise through the ledger, listed by raise site (criterion 3)", () => {
+  const read = (file: string) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+  const SITES: Array<{ kind: string; file: string; why: string }> = [
+    { kind: "merge-failures", file: "services/merge-failures.ts", why: "merge_failures (BOS-1461)" },
+    { kind: "merge-line-stalled", file: "app.ts", why: "the merge-line stall alarm (BOS-1515, 3192)" },
+    { kind: "landing-turn-late", file: "app.ts", why: "landing_turn_late (BOS-2359)" },
+    { kind: "idle-check-slot", file: "app.ts", why: "the idle check slot (BOS-1814)" },
+    { kind: "line-holder-sent-back", file: "services/line-holder.ts", why: "a line holder sent back (BOS-1669)" },
+  ];
+
+  it("each is raised with its ledger kind, and has a rule with a fault key", () => {
+    for (const s of SITES) {
+      expect(read(s.file), `${s.why} should raise "${s.kind}" in ${s.file}`).toContain(`"${s.kind}"`);
+      expect(Object.keys(EXPECT_RULES), s.why).toContain(s.kind);
+    }
+  });
+
+  it("and none of them still wakes the CEO or raises its own card (the old raise sites are gone)", () => {
+    expect(read("services/merge-failures.ts")).not.toContain('kind: "merge_failures"');
+    expect(read("services/landing-turn-eta.ts")).not.toContain("landing_turn_late");
+    expect(read("services/merge-stall.ts")).not.toContain("tellCeo");
+    expect(read("services/check-idle.ts")).not.toContain("tellCeo");
+    expect(read("services/line-holder.ts")).not.toContain('reason: "line holder sent back"');
   });
 });
 
