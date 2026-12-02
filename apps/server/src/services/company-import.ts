@@ -8,7 +8,7 @@ import { z } from "zod";
 import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
-import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns } from "../db/schema.js";
+import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
 import { EXPORT_FORMAT } from "./company-export.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
 import { MAX_BODY, slugify } from "./wiki.js";
@@ -535,7 +535,9 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     };
     const [c] = await tx
       .insert(companies)
-      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0) })
+      // BOS-3269: importedAt marks this as an import after the "Finish moving in" list existed, so the list shows and no
+      // separate card is raised. importWishes is written below, once the parked tickets have their new ids.
+      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0), importedAt: new Date() })
       .returning();
     // companies.id is the database's own default (gen_random_uuid), so a missing row means the insert did not
     // take at all, not that the id was blank. Say so plainly instead of dereferencing undefined and letting
@@ -626,6 +628,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
 
     const packageRefs = new Set(pkg.tickets.map((x) => x.ref));
     let parkedCount = 0;
+    const parkedRows: Array<{ id: string; title: string; ref: string | null }> = [];
     for (const t of pkg.tickets) {
       const project = projectId.get(t.project);
       if (!project) throw new ImportError(400, `Ticket "${t.title}" is in project "${t.project}", which isn't in the package.`);
@@ -664,6 +667,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
         })
         .returning();
       ticketId.set(t.ref, row!.id);
+      if (parkWhy) parkedRows.push({ id: row!.id, title: t.title, ref: UUID.test(t.ref) ? null : t.ref });
     }
     for (const t of pkg.tickets) {
       const id = ticketId.get(t.ref)!;
@@ -715,8 +719,27 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     // doesn't make the original the one version nobody can get back.
     if (pages.length) await tx.insert(wikiRevisions).values(pages.map((p) => ({ pageId: p.id, title: p.title, body: p.body })));
 
-    // What the owner still has to do, for the checklist decision.
+    // BOS-3269: what the "Finish moving in" list will tick from live facts. Secrets by name and env name only. The
+    // network step names the private or stack services the package brought (their rows are trusted when they came in
+    // past the tick, so the step shows done), and the tickets step names every parked ticket with its new id.
     const slugName = (slug: string) => pkg.agents.find((a) => a.slug === slug)?.name ?? slug;
+    const privateServices = [
+      ...pkg.toolServers.filter((_, i) => flags[i]).map((t) => ({ name: t.name, address: sendableAddress(t.url) ?? t.url })),
+      ...pkg.projects.filter((_, i) => gitFlags[i]).map((p) => ({ name: p.name, address: gitHostAddress(p.repoUrl!) ?? p.repoUrl! })),
+    ];
+    // Agents are matched by id, so renaming one doesn't lose its step (BOS-3269 review); the name is kept for the lines.
+    const wishedAgents = plans.map((p) => ({ id: agentId.get(p.a.slug)!, name: p.a.name }));
+    const wishes: ImportWishes = {
+      secrets: pkg.secrets.map((s) => ({ name: s.name, envName: s.envName, agents: s.agents.map(slugName) })),
+      funding: { agents: wishedAgents },
+      unpause: { agents: wishedAgents },
+      network: privateServices,
+      parkedTickets: parkedRows,
+    };
+    await tx.update(companies).set({ importWishes: wishes }).where(eq(companies.id, companyId));
+
+    // What the owner still has to do, for the company page's import summary. The "Finish moving in" list is raised
+    // from importWishes above, not from this summary.
     const checklist = [
       ...(pkg.company.standingRules ? [`Standing rules came in as plain notes every run reads (they grant no permissions). Read them in Settings and change what doesn't fit:\n${pkg.company.standingRules}`] : []),
       ...pkg.secrets.map((s) => `Add the secret "${s.name}" and grant it as ${s.envName}${s.agents.length ? ` to ${s.agents.map(slugName).join(", ")}` : ""}.`),

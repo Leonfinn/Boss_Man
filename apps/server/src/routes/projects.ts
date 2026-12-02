@@ -3,7 +3,7 @@
 // this registers routes on that instance rather than through app.register, which would add a new scope.
 // The board and a project's ticket routes stay in app.ts with the other ticket routes.
 import type { FastifyInstance } from "fastify";
-import { and, count, desc, eq, gte, isNull, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { NO_CHECK, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -21,6 +21,7 @@ import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js"
 import type { runnersService } from "../services/runners.js";
 import type { secretsService } from "../services/secrets.js";
 import type { setupService } from "../services/setup.js";
+import { importChecklist } from "../services/import-checklist.js";
 import { WorkError, type workService } from "../services/work.js";
 
 const Uuid = z.string().uuid();
@@ -302,6 +303,27 @@ export function projectRoutes(
       return reply.code(409).send({ error: "no_model", message: "Set what pays for the CEO first, so the starter team can run on the same account." });
     }
     return r;
+  });
+
+  // BOS-3269: "Finish moving in", the one ordered list an import leaves the owner, each step ticked from live facts.
+  // Null (404) for a company that wasn't imported after this change, so an older company never grows a new list.
+  owner.get("/api/companies/:id/import-checklist", async (req, reply) => (await importChecklist(db, IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
+  // BOS-3269 review: the owner can hide the list when they've done what they want and left the rest on purpose.
+  owner.post("/api/companies/:id/import-checklist/dismiss", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    const [c] = await db.update(companies).set({ importChecklistDismissedAt: new Date() }).where(and(eq(companies.id, id), isNotNull(companies.importedAt))).returning({ id: companies.id });
+    return c ? { ok: true } : reply.code(404).send({ error: "not_found" });
+  });
+  // BOS-3269 review: a single step the owner chose not to do is skipped, so it stops holding the list open.
+  owner.post("/api/companies/:id/import-checklist/skip", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    const { step } = z.object({ step: z.enum(["secrets", "funding", "unpause", "network", "tickets"]) }).parse(req.body);
+    const [c] = await db.select({ wishes: companies.importWishes, importedAt: companies.importedAt }).from(companies).where(eq(companies.id, id));
+    if (!c || !c.importedAt) return reply.code(404).send({ error: "not_found" });
+    const w = c.wishes ?? { secrets: [], funding: { agents: [] }, unpause: { agents: [] }, network: [], parkedTickets: [] };
+    const skipped = [...new Set([...(w.skipped ?? []), step])];
+    await db.update(companies).set({ importWishes: { ...w, skipped } }).where(eq(companies.id, id));
+    return { ok: true, skipped };
   });
 
   // BOS-2814: what keeps this company's agents from starting (a Claude account, who pays for the CEO, a running workspace).

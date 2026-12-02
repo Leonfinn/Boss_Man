@@ -5,6 +5,7 @@
 sections: 
   - Agents
   - Dashboard
+  - Finish moving in: …
   - Needs you Checking…
   - Needs you …
   - Recent tasks
@@ -12,6 +13,7 @@ sections:
   - Weekly summary
 reads: 
   - /api/companies/:id/dashboard
+  - /api/companies/:id/import-checklist
   - /api/companies/:id/merge-queue
   - /api/companies/:id/start-block
   - /api/companies/:id/weekly-summary/view
@@ -73,6 +75,7 @@ sections:
   - Agents
   - Dashboard
   - Decisions
+  - Finish moving in: …
   - Left your list recently
   - Needs you Checking…
   - Needs you …
@@ -82,6 +85,7 @@ sections:
   - Weekly summary
 reads: 
   - /api/companies/:id/dashboard
+  - /api/companies/:id/import-checklist
   - /api/companies/:id/merge-queue
   - /api/companies/:id/setup-checklist
   - /api/companies/:id/skill-proposals/:id
