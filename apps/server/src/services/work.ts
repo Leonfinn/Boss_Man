@@ -214,6 +214,8 @@ export type WorkHooks = {
   onFeature?: (featureId: string) => Promise<unknown>;
   /** The merges this process is running, with their phase (the review service's markers), so an approved card can say where it is. */
   runningMerges?: () => Array<{ ticketId: string; phase?: MergePhase }>;
+  /** BOS-3264: a project was added to a company, so a starter regular job that was waiting for a project can be created. A failure here never undoes the project. */
+  onProject?: (companyId: string) => Promise<unknown>;
   now?: () => Date;
 };
 
@@ -303,11 +305,13 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
-      return db.transaction(async (tx) => {
+      const created = await db.transaction(async (tx) => {
         const [p] = await tx.insert(projects).values({ companyId, name }).returning();
         await tx.insert(workflowColumns).values(columns.map((c, i) => ({ projectId: p!.id, name: c.name.trim(), systemState: c.systemState, wipLimit: c.wipLimit ?? null, position: i })));
         return p!;
       });
+      await Promise.resolve(hooks.onProject?.(companyId)).catch(() => undefined);
+      return created;
     },
 
     /** Replaces the board's columns. Tickets keep their state and move to the first column showing it. */
