@@ -1,5 +1,5 @@
 {
-  "id": "81434119-722e-459a-b482-7cba9ab97faa",
+  "id": "af7d6519-f0e5-4711-a7fe-191fc37632c7",
   "prevId": "7bae36f1-4190-4158-ab70-db54d655eab1",
   "version": "7",
   "dialect": "postgresql",
@@ -99,28 +99,6 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'merge_line'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_run_cost_lost": {
-          "name": "activity_run_cost_lost",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "(\"detail\"->>'runId')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"activity\".\"kind\" = 'run_cost_lost'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -2551,12 +2529,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "caller": {
-          "name": "caller",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "engagement_id": {
           "name": "engagement_id",
           "type": "uuid",
@@ -2631,6 +2603,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "caller": {
+          "name": "caller",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -14536,6 +14514,66 @@
         }
       },
       "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.stuck_counts": {
+      "name": "stuck_counts",
+      "schema": "",
+      "columns": {
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "day": {
+          "name": "day",
+          "type": "date",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "value": {
+          "name": "value",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "stuck_counts_company_id_companies_id_fk": {
+          "name": "stuck_counts_company_id_companies_id_fk",
+          "tableFrom": "stuck_counts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "stuck_counts_company_id_kind_day_pk": {
+          "name": "stuck_counts_company_id_kind_day_pk",
+          "columns": [
+            "company_id",
+            "kind",
+            "day"
+          ]
+        }
+      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

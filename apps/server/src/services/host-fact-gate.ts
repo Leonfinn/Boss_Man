@@ -78,6 +78,17 @@ const OUTSIDE_SERVICE = /\b(google|bing|search console|webmaster tools?|indexnow
 export const namesOutsideService = (text: string): boolean => OUTSIDE_SERVICE.test(text);
 
 /**
+ * BOS-3249 (design 4F): does this text report an outside service's receipt as the result, rather than its outcome? The
+ * standing rule "Outside services" says a submit reply ("204", "accepted", "pending", "submitted") only shows the service
+ * took the request. A ticket moving on one of these gets a readback deadline. One sentence that names a service and carries
+ * a receipt word is enough; CI, check, merge and review talk is excluded, as ownerTextReceiptRefusal does.
+ */
+export function submitReply(text: string): boolean {
+  const parts = text.split(/(?<=[.!?])\s+|[\n;]+/).map((s) => s.trim()).filter(Boolean);
+  return parts.some((p) => OUTSIDE_SERVICE.test(p) && RECEIPT.test(p) && !ENGINEERING_TALK.test(p));
+}
+
+/**
  * BOS-2076: the refusal for a done move whose "pass" on an outside-service criterion carries no evidence, or null.
  * Evidence is a link, a screenshot of this ticket attached since go-live (its id in the note) or a quoted reading
  * ("..." with at least 6 characters). Criteria with a page or host-fact clause have their own gates. Like R37, one
