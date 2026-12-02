@@ -324,7 +324,9 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         await tally(db, row.companyId, kind, t, { checked: 1 });
         continue;
       }
-      if (await capped(row.companyId, t)) continue; // left open: raised once the hour is up
+      // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
+      // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
+      if (await capped(row.companyId, t)) continue;
       const card = await raiseFault({ companyId: row.companyId, kind, key: rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : null, evidence: await rule.words(db, r), fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });

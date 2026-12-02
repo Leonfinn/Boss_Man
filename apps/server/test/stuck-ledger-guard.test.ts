@@ -56,9 +56,14 @@ describe("the ledger on a real database", () => {
 
   // Criteria 5 and 7: a healthy day gives 0 fault wakes and 0 fault cards, and the tallies show the checks ran. Six blockers
   // merge through the day and each dependent starts within 10 minutes; one wrap-up wait ends before its expected end. The
-  // pass runs every 5 minutes, not every minute as on the server, to keep the file cheap on GitHub: every 30-minute deadline
-  // is still crossed, and a pass is stateless, so the count of passes changes nothing it decides.
-  it("a healthy fixture day raises no fault card and wakes nobody", async () => {
+  // pass runs every 10 minutes (144 passes), not every minute as on the server, to keep the file cheap on GitHub: every
+  // event below falls on a 10-minute step, every 30-minute deadline is still crossed, and a pass is stateless, so the count
+  // of passes changes nothing it decides.
+  // HEALTHY_DAY_LIMIT_MS: about 3 s on the runner (2 Dec) and about 36 s under scripts/squeeze-test.sh (one CPU, 4 busy
+  // loops, about 12x slower); GitHub is 2.5 to 5x slower, so 120 s leaves room. It only catches a pass that
+  // hangs (a lock or an endless loop), not a slow one; the fault and wake counts are what this test proves.
+  const HEALTHY_DAY_LIMIT_MS = 120_000;
+  it("a healthy fixture day raises no fault card and wakes nobody", { timeout: HEALTHY_DAY_LIMIT_MS }, async () => {
     const pairs: Array<{ blocker: string; waiting: string; mergeAt: number }> = [];
     for (let i = 0; i < 6; i++) {
       const [b] = await t.db.insert(tickets).values({ companyId: t.companyId, projectId: t.projectId, title: `Blocker ${i}`, systemState: "review", assigneeAgentId: t.ceo.id }).returning();
@@ -67,7 +72,7 @@ describe("the ledger on a real database", () => {
       pairs.push({ blocker: b!.id, waiting: w!.id, mergeAt: 60 + i * 200 });
     }
     await t.db.delete(wakes);
-    for (let minute = 0; minute < 24 * 60; minute += 5) {
+    for (let minute = 0; minute < 24 * 60; minute += 10) {
       clock = new Date(Date.parse("2026-12-01T00:00:00Z") + minute * 60_000);
       for (const p of pairs) {
         if (minute === p.mergeAt) {
