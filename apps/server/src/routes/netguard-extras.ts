@@ -29,6 +29,7 @@ const AddInput = z.object({
 const SYNC_WAIT_MS = 10_000;
 
 /** Runs the jobs for one company one after another (a failed job doesn't stop the next). */
+// shortcut: per-process queue, lost on restart harmlessly (an add in flight is retried by the owner); a second server process is covered by the count re-check after the insert. Entries delete themselves when the chain drains.
 const chains = new Map<string, Promise<unknown>>();
 function oneAtATime<T>(key: string, job: () => Promise<T>): Promise<T> {
   const run = (chains.get(key) ?? Promise.resolve()).then(job, job);
