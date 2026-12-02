@@ -7,7 +7,7 @@ import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner,
 import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
   effectiveDueDate,
   evaluatePermission,
@@ -97,10 +97,11 @@ import { APPLY_CHANGE, REVERT_CHANGE, checkChangeLink, checkChangeReason } from 
 import { ADD_RULE, notExpired, policyRulesService } from "./policy-rules.js";
 import { effectivePolicy, resolveActor } from "./review-policy.js";
 import { LESSONS_CAP, LESSON_DONT_ADD, LESSON_EDIT, LESSON_DROP, LESSON_MAX, lessonsFrom, lessonsPageRow, normalizeLesson, writeLesson } from "./project-brief.js";
-import { agents, budgetPolicies, companies, decisions, deploys, engagementMessages, engagements, keyResults, milestones, notifications, objectives, policyRules, projects, runnerEvents, runners, runs, ticketArtifacts, ticketDependencies, ticketImages, ticketMessages, tickets, wakes, watchdogActions, wikiPages } from "../db/schema.js";
+import { activity, agents, budgetPolicies, companies, decisions, deploys, engagementMessages, engagements, keyResults, milestones, notifications, objectives, policyRules, projects, runnerEvents, runners, runs, ticketArtifacts, ticketDependencies, ticketImages, ticketMessages, tickets, wakes, watchdogActions, wikiPages } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
 import { overlapHoldBlockers, overlapReleasedLine } from "./overlap-hold.js";
+import { MIGRATION_RENAMED_MARKER_KIND, consumeMigrationRenamedMarker } from "./overlap-return.js";
 import { openAlertsLine } from "./go-live-card.js";
 import { askedQuestion, decisionTicketIds, ownerActed, recentOwnerAnswer, quotedAnswer, similarQuestion } from "./stale-requests.js";
 import { infoAskOf, ownContentOf, reportBackNote, startedInfoAnswer } from "./owner-result.js";
@@ -1251,6 +1252,30 @@ export async function releasedNote(db: Db, ticketId: string, answered?: { questi
 }
 
 /**
+ * BOS-3327: the update numbers a just-lifted overlap hold renumbered on the branch, read from the most recent
+ * "migration_renamed" row (only rows written by the hold-release path carry a `renamed` detail). Empty when there is none.
+ */
+async function latestMigrationRenamed(db: Db, ticketId: string): Promise<Array<{ from: string; to: string }>> {
+  // Carried forward by a marker (BOS-3327): the release pass records which hold it renumbered for, and the wake that
+  // follows consumes the marker, so a slow sweep still names the renumber. A renumber with no marker (a release that
+  // predates this, or a row from a long-ago cycle) is only honoured for the last 15 minutes, so it can't colour a later,
+  // ordinary release.
+  const toRenamed = (renamed: unknown) =>
+    Array.isArray(renamed)
+      ? renamed.flatMap((r) => (r && typeof r === "object" && typeof (r as { from?: unknown }).from === "string" && typeof (r as { to?: unknown }).to === "string" ? [{ from: (r as { from: string }).from, to: (r as { to: string }).to }] : []))
+      : [];
+  const [marker] = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MIGRATION_RENAMED_MARKER_KIND))).orderBy(desc(activity.at)).limit(1);
+  const fromMarker = toRenamed((marker?.detail as { renamed?: unknown } | null)?.renamed);
+  if (fromMarker.length) {
+    await consumeMigrationRenamedMarker(db, ticketId).catch(() => undefined);
+    return fromMarker;
+  }
+  const since = new Date(Date.now() - 15 * 60_000);
+  const [row] = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, "migration_renamed"), gte(activity.at, since))).orderBy(desc(activity.at)).limit(1);
+  return toRenamed((row?.detail as { renamed?: unknown } | null)?.renamed);
+}
+
+/**
  * What the blockers that just resolved produced, for the "unblocked" wake (R85). An answered
  * decision's dependency row is already gone by then, so its question and answer come in as `answered`.
  * The question is cut, never the answer: the answer is what the agent has to act on (BOS-951).
@@ -1281,8 +1306,10 @@ export async function unblockedNote(db: Db, ticketId: string, answered?: { quest
   // BOS-2968: blockers an overlap hold waited on before review say what to do now, not only that they finished.
   const overlap = ids.length ? await overlapHoldBlockers(db, ticketId) : new Set<string>();
   const [co] = overlap.size ? await db.select({ prefix: companies.ticketPrefix }).from(companies).innerJoin(tickets, eq(tickets.companyId, companies.id)).where(eq(tickets.id, ticketId)) : [];
+  // BOS-3327: an overlap hold that was released by renumbering the branch's update says so, instead of "merge main".
+  const renamed = overlap.size ? await latestMigrationRenamed(db, ticketId) : [];
   const lines = blockers.flatMap((b) => {
-    if (b.id && overlap.has(b.id)) return [overlapReleasedLine([{ ref: ticketRef(co?.prefix, b.number), title: b.title ?? "" }])];
+    if (b.id && overlap.has(b.id)) return [overlapReleasedLine([{ ref: ticketRef(co?.prefix, b.number), title: b.title ?? "" }], renamed)];
     if (b.id) {
       const outs = made.filter((m) => m.ticketId === b.id).map((m) => m.slug ?? m.title);
       return [`- "${b.title}" is done.${b.note ? ` Its note: ${b.note}` : ""}${outs.length ? ` It produced: ${outs.join(", ")}.` : ""}`];
