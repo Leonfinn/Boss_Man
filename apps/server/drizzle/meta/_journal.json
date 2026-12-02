@@ -1415,6 +1415,13 @@
       "when": 1796150520576,
       "tag": "0220_company_purpose",
       "breakpoints": true
+    },
+    {
+      "idx": 221,
+      "version": "7",
+      "when": 1796163859894,
+      "tag": "0221_spooky_zaran",
+      "breakpoints": true
     }
   ]
 }

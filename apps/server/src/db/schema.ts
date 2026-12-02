@@ -2568,6 +2568,19 @@ export const serverSizeReadings = pgTable("server_size_readings", {
   /** BOS-2918: the data disk's used and total bytes that day (null on rows from before, or when statfs could not be read). */
   diskUsedBytes: bigint("disk_used_bytes", { mode: "number" }),
   diskTotalBytes: bigint("disk_total_bytes", { mode: "number" }),
+  /** BOS-2919: Docker's disk use that day, from the host report's `docker system df` totals: each category's size and
+   * reclaimable bytes (null on rows from before, or when the host did not report Docker that day). */
+  dockerImagesBytes: bigint("docker_images_bytes", { mode: "number" }),
+  dockerImagesReclaimableBytes: bigint("docker_images_reclaimable_bytes", { mode: "number" }),
+  dockerBuildCacheBytes: bigint("docker_build_cache_bytes", { mode: "number" }),
+  dockerBuildCacheReclaimableBytes: bigint("docker_build_cache_reclaimable_bytes", { mode: "number" }),
+  dockerVolumesBytes: bigint("docker_volumes_bytes", { mode: "number" }),
+  dockerVolumesReclaimableBytes: bigint("docker_volumes_reclaimable_bytes", { mode: "number" }),
+  dockerContainersBytes: bigint("docker_containers_bytes", { mode: "number" }),
+  dockerContainersReclaimableBytes: bigint("docker_containers_reclaimable_bytes", { mode: "number" }),
+  /** BOS-2919 criterion 3: Boss Man's own ticket workspaces on the runner that day, from its last disk report (null on
+   * rows from before, or when no runner reported one that day). Part of the same biggest-7-day-grower comparison. */
+  workspacesBytes: bigint("workspaces_bytes", { mode: "number" }),
   recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

@@ -1,6 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { AGENT_TEMPLATES } from "../src/agent-templates.js";
-import { DEFAULT_TOGGLES, PURPOSES, PURPOSE_IDS, PURPOSE_PRESETS, presetToggles, purposeLabel, starterRolesFor, toggleChanges } from "../src/purpose.js";
+import { DEFAULT_TOGGLES, PURPOSES, PURPOSE_IDS, PURPOSE_PRESETS, presetToggles, purposeLabel, REVIEW_WORDING, reviewWording, starterRolesFor, toggleChanges } from "../src/purpose.js";
+
+describe("review wording by purpose (BOS-3261)", () => {
+  it("names the ordinary review for each purpose, and leaves 'not set' to the old wording", () => {
+    expect(PURPOSE_IDS.map((p) => reviewWording(p)?.name)).toEqual(["Code review", "Document review", "Operations change review", "Media review"]);
+    expect(reviewWording(null)).toBeNull();
+    expect(reviewWording(undefined)).toBeNull();
+    expect(reviewWording("documents")?.focus).not.toMatch(/test/i);
+  });
+
+  it("presets the no-repo review on for Documents, Homelab and Media and off for Code", () => {
+    expect(PURPOSE_IDS.map((p) => PURPOSE_PRESETS[p].documentsCloseWithoutRepo)).toEqual([false, true, true, true]);
+    expect(DEFAULT_TOGGLES.documentsCloseWithoutRepo).toBe(false);
+  });
+});
 
 // BOS-3256: the purpose preset table and the "what will change" diff. The table is the BOS-3229 spec's B items,
 // one column per purpose; a company with no purpose keeps every toggle at today's behaviour.
@@ -80,6 +94,13 @@ describe("starter team roles (BOS-3258)", () => {
     expect(code.some((r) => r.name === "Second reviewer")).toBe(false);
     for (const id of ["documents", "homelab", "media"] as const) {
       expect(starterRolesFor(id).filter((r) => r.secondReader).map((r) => r.name)).toEqual(["Second reviewer"]);
+    }
+  });
+
+  it("gives the plain second reader the purpose's own review focus, so it reads that work as the purpose asks", () => {
+    for (const id of ["documents", "homelab", "media"] as const) {
+      const reader = starterRolesFor(id).find((r) => r.secondReader);
+      expect(reader?.instructions, `${id}'s second reader`).toContain(REVIEW_WORDING[id].focus);
     }
   });
 });

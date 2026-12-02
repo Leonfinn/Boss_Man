@@ -15,6 +15,8 @@ import { FIXES_LIVE_MAX, fixesLiveProblem } from "./services/decisions.js";
 import { LINT_OVERRIDE_HELP, type LintOverrideInput, lintOverrideSchema, parseStoredOverride } from "./services/lint-override.js";
 import { HOST_TOKEN_HELP, type OwnerSetupFacts, SETUP_LINE_MAX, ownerSetupFacts, ownerSetupShapeProblem, ownerSetupWriteCheck } from "./services/owner-setup-check.js";
 import { loadCompanyFacts } from "./services/company-facts.js";
+import { purposeToggleOn } from "./services/purpose.js";
+import { approvedReview } from "./services/review-kinds.js";
 import { splitSteps } from "./services/runner-image.js";
 import { EngagementError } from "./services/engagements.js";
 import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_UP_HELP, followUpCriteria, followUpLiveRefusal, followUpNotReadyRefusal, followUpsSchema, handOffRefusal, openFollowUps, resolveFollowUpAssignees } from "./services/hand-offs.js";
@@ -319,7 +321,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       // BOS-1571: a feature's ticket, or one with owner setup steps, carries the usability gate without anyone remembering it.
       // BOS-2563: a check split out of an after-merge criterion is a watch, not a code change: no code unless the creator says noCode false.
       const noCodeSet = noCode ?? !!checked;
-      const gate = { featureId, ownerSetup, noCode: noCodeSet };
+      const gate = { featureId, ownerSetup, noCode: noCodeSet, gateNoCode: noCodeSet ? await purposeToggleOn(db, scope.companyId, "usabilityGateNoCode") : false };
       const gateAdded = addsUsabilityCriterion(acceptanceCriteria ?? [], gate);
       const criteria = withUsabilityCriterion(acceptanceCriteria ?? [], gate);
       const [t] = await db
@@ -653,6 +655,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         // done (BOS-304): the CEO no longer has to move each research, wiki or docs task by hand.
         const ownNoCode = !!t?.noCode && !!scope.agentId && t.assignee === scope.agentId;
         // A ticket whose change shipped on another ticket has nothing of its own to merge; the CEO or a manager may close it.
+        // BOS-3261: where the company's toggle says so, a ticket in a project with no repo needs an approved review before
+        // it closes (a ticket already done only gets its note replaced). A company with no purpose closes as it always did.
+        if (t && !t.repoUrl && outcome !== "cancelled" && t.systemState !== "done" && (await purposeToggleOn(db, scope.companyId, "documentsCloseWithoutRepo")) && !(await approvedReview(db, ticketId))) {
+          return fail('This company needs a review before a ticket in a project with no repo can close, and this one has none approved yet: move the ticket to "review" instead. It can be closed once its review is approved.');
+        }
         if (t?.repoUrl && outcome !== "cancelled" && !merged && !ownNoCode && !doneNoteOnly) {
           // No code at all means nothing to merge for anyone; otherwise only "nothing changed" can skip review.
           // A manager may still close either, as before, whatever the branch holds.
@@ -748,8 +755,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       }
       // BOS-1571 backstop: a gated ticket made by a path that didn't add the usability criterion (or before it existed)
       // gets it on the move to review, so its author reports it like any other; it is stored with the move.
-      const gateAdded = state === "review" && withCriteria.prev !== "review" && addsUsabilityCriterion(withCriteria.criteria, { featureId: withCriteria.featureId, ownerSetup: ownerSetup ?? withCriteria.ownerSetup, noCode: withCriteria.noCode });
-      if (gateAdded) withCriteria.criteria = withUsabilityCriterion(withCriteria.criteria, { featureId: withCriteria.featureId, ownerSetup: ownerSetup ?? withCriteria.ownerSetup, noCode: withCriteria.noCode });
+      const moveGate = { featureId: withCriteria.featureId, ownerSetup: ownerSetup ?? withCriteria.ownerSetup, noCode: withCriteria.noCode, gateNoCode: state === "review" && withCriteria.noCode ? await purposeToggleOn(db, scope.companyId, "usabilityGateNoCode") : false };
+      const gateAdded = state === "review" && withCriteria.prev !== "review" && addsUsabilityCriterion(withCriteria.criteria, moveGate);
+      if (gateAdded) withCriteria.criteria = withUsabilityCriterion(withCriteria.criteria, moveGate);
       // A merged ticket's setup steps are the ones review saw (BOS-443): a correction before go-live goes through update_ticket (BOS-2075).
       if (ownerSetup !== undefined) {
         const [mergedNow] = await db.select({ mergeCommit: tickets.mergeCommit, ownerSetup: tickets.ownerSetup, ownerSetupDecisionId: tickets.ownerSetupDecisionId }).from(tickets).where(eq(tickets.id, ticketId));

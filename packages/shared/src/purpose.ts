@@ -154,6 +154,19 @@ export const TOGGLE_INFO: Record<PurposeToggle, { label: string; help: string }>
   mergeTrain: { label: "Merge train and waiting for GitHub CI", help: "Approved work joins a merge train and waits for GitHub CI." },
 };
 
+/**
+ * BOS-3261: the name and the questions of the ordinary review (the "code" slot) for each purpose, from the B table.
+ * A company with no purpose (null) keeps "Code review" and its original focus line, word for word.
+ */
+export const REVIEW_WORDING: Record<Purpose, { name: string; focus: string }> = {
+  code: { name: "Code review", focus: "correctness, edge cases, tests and fit with the existing design" },
+  documents: { name: "Document review", focus: "whether the facts are checked, the brief is met and the words are plain" },
+  homelab: { name: "Operations change review", focus: "whether the rollback is named, what else the change touches, and whether it was checked on the real service" },
+  media: { name: "Media review", focus: "whether the brief is met, the rights and sources are right and the file hand-over link works" },
+};
+
+export const reviewWording = (p: PurposeSetting | undefined): { name: string; focus: string } | null => (p ? REVIEW_WORDING[p] : null);
+
 /** The differences between two toggle sets: what picking a purpose would change from the company as it is now. */
 export function toggleChanges(from: Partial<PurposeToggles>, to: Partial<PurposeToggles>): Array<{ toggle: PurposeToggle; from: boolean | string[]; to: boolean | string[] }> {
   const out: Array<{ toggle: PurposeToggle; from: boolean | string[]; to: boolean | string[] }> = [];
@@ -184,6 +197,8 @@ export type StarterRole = {
   template?: string;
   /** What the role does, in plain words for the card. */
   why: string;
+  /** The role's standing instructions; absent for a role hired from a template (the template's own are used). */
+  instructions?: string;
   /** True for the role the review policy names for code on medium-risk work. */
   secondReader?: boolean;
 };
@@ -224,5 +239,8 @@ export function starterRolesFor(purpose: Purpose): StarterRole[] {
   const base = STARTER_TEAM_BASE.filter((r) => !(purpose === "code" && r.id === "second-reader"));
   // Code's senior developer is the second reader too, so the card words it that way and never lists it twice.
   const extraWithReader = purpose === "code" ? extra.map((r) => (r.id === "senior-developer" ? { ...r, secondReader: true, why: `${r.why} Also reads medium-risk work so it no longer waits for the CEO.` } : r)) : extra;
-  return [...base, ...extraWithReader];
+  // For purposes other than Code the plain second reader carries the purpose's own review wording (BOS-3261), so it
+  // reads documents, operations changes or media work as that purpose asks, not as a code review.
+  const baseWithInstructions = base.map((r) => (r.id === "second-reader" ? { ...r, instructions: `You are the second reader for this company. You review medium-risk work so it no longer waits for the CEO. Look at ${REVIEW_WORDING[purpose].focus}.` } : r));
+  return [...baseWithInstructions, ...extraWithReader];
 }

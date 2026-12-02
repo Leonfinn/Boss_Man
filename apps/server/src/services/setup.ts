@@ -221,7 +221,7 @@ async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (
       continue;
     }
     const tpl = role.template ? AGENT_TEMPLATES.find((t) => t.id === role.template) : undefined;
-    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId });
+    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? role.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId });
     hired.push(made.name);
     if (role.secondReader) secondReaderId = made.id;
   }

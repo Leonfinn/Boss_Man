@@ -80,6 +80,8 @@ type ServerHealthView = {
   history?: { day: string; bytes: number }[];
   diskHistory?: { day: string; usedBytes: number; totalBytes: number }[];
   diskTrend?: { perDayBytes: number; growthPercent7d: number; daysToFull: number | null } | null;
+  /** BOS-2919: Docker's disk use by category, with the size 7 days ago when a week-old reading exists. */
+  docker?: { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null }[];
   limits: { statementTimeouts: number; poolFull: number };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -154,6 +156,41 @@ export function DiskHistory({ history, trend }: { history: { day: string; usedBy
   );
 }
 
+/** BOS-2919: Docker's disk use by category, with the 7-day change and how much can be freed, or null when not measured. */
+export function DockerLine({ docker }: { docker: ServerHealthView["docker"] }) {
+  const rows = (docker ?? []).filter((d) => d.sizeBytes > 0 || d.reclaimableBytes > 0);
+  if (!rows.length) return null;
+  const NAME: Record<string, string> = { images: "Images", buildCache: "Rebuild leftovers", volumes: "Volumes", containers: "Containers" };
+  return (
+    <li data-testid="health-docker">
+      Docker:{" "}
+      <details style={{ display: "inline-block", fontSize: 14, verticalAlign: "top" }}>
+        <summary>{rows.map((r) => `${NAME[r.key]} ${healthGb(r.sizeBytes)}`).join(" · ")}</summary>
+        <p className="muted" style={{ margin: "4px 0" }}>
+          What Docker keeps on the disk. <strong>Rebuild leftovers</strong>: pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.
+        </p>
+        <div style={{ overflowX: "auto", marginTop: 4 }}>
+          <table style={{ borderCollapse: "collapse" }}>
+            <tbody>
+              {rows.map((r) => {
+                const diff = r.weekAgoBytes === null ? null : r.sizeBytes - r.weekAgoBytes;
+                return (
+                  <tr key={r.key}>
+                    <td style={{ paddingRight: 16 }}>{NAME[r.key]}</td>
+                    <td style={{ paddingRight: 16 }}>{healthGb(r.sizeBytes)}</td>
+                    <td className="muted" style={{ paddingRight: 16 }}>{diff === null ? "" : `${healthChange(diff)} in 7 days`}</td>
+                    <td className="muted">{r.reclaimableBytes > 0 ? `${healthGb(r.reclaimableBytes)} that can be freed` : ""}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </li>
+  );
+}
+
 /** BOS-2380: the server's own disk, database size and query limits, read when the page loads. Read-only: no buttons. */
 export function ServerHealth() {
   const view = usePoll((signal) => api<ServerHealthView>("/api/data-health", { signal }), 60_000, "data-health");
@@ -162,7 +199,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days). Nothing is stopped by it.
+        Free space on the disk holding the server's data, how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part or the ticket workspaces that grew most, so you know what to clean up. Nothing is stopped by it.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
@@ -171,6 +208,7 @@ export function ServerHealth() {
           ))}
           <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
+            <DockerLine docker={v.docker} />
             <li data-testid="health-db">
               Database: {healthGb(v.database.bytes)}. 1 day ago {healthGb(v.database.dayAgoBytes)}, 7 days ago {healthGb(v.database.weekAgoBytes)}
               {v.database.growthPercent7d !== null ? ` (growth: ${v.database.growthPercent7d > 0 ? "+" : ""}${v.database.growthPercent7d}% in 7 days)` : " (growth: not enough history yet)"}. Earlier days fill in as the server keeps one reading a day.
