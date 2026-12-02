@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi, type Browser, type Server } from "./real-page";
 
 // BOS-3365: Chat on a phone with a runner update waiting. The owner saw about one line of messages: the
@@ -15,7 +15,6 @@ afterAll(async () => {
   await browser?.close();
   await server?.close();
 });
-beforeAll(() => {});
 
 const scratch = process.env.BOSSMAN_SCRATCH;
 const agent = { id: "a1", name: "Radagast", role: "ceo", status: "idle", agentKind: "ceo", companyId: "c1", model: null, fundingSourceId: null, paused: false, starred: false, duty: null };
@@ -69,7 +68,7 @@ describe.skipIf(!browser || !server)("chat on a phone while an update waits (BOS
         expect(got.heading).toBe(false);
         expect(got.findShown).toBe(false);
         expect(got.toggleShown).toBe(true);
-        expect(got.log, JSON.stringify(got.parts)).toBeGreaterThan(got.viewport * 0.3);
+        expect(got.log, JSON.stringify(got.parts)).toBeGreaterThan(got.viewport * 0.5);
         expect(got.overflow).toBeLessThanOrEqual(1);
         await page.click(".chat-find-toggle");
         expect(await page.evaluate(() => getComputedStyle(document.querySelector(".chat-find")!).display !== "none")).toBe(true);
