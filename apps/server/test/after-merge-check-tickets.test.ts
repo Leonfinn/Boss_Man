@@ -61,7 +61,9 @@ describe("check ticket results: the rules", () => {
     expect(checkTicketDoneRefusal(red, "Criterion 1 passed", 1)).toBeNull();
     expect(checkTicketDoneRefusal(red, "1 passed: two runs", 1)).toBeNull();
     expect(checkTicketDoneRefusal(red, "Each red main run has its own fix ticket, ok", 1)).toContain("Only guessed from other words");
-    const clash = checkTicketDoneRefusal(red, "Criterion 1 passed. Two red main runs each opened their own fix ticket", 1);
+    // BOS-3344: the criterion's own "red" restated is not a fail word any more, so BOS-2942's sentence no longer clashes.
+    expect(checkTicketDoneRefusal(red, "Criterion 1 passed. Two red main runs each opened their own fix ticket", 1)).toBeNull();
+    const clash = checkTicketDoneRefusal(red, "Criterion 1 passed. Two red main runs each opened their own fix ticket, one failed to", 1);
     expect(clash).toContain("another sentence of the summary reads as a fail");
     expect(clash).toContain('"1 pass: <what you saw>"');
     // No criteria: checkTicketVerdict can never pass, so the close is refused too.

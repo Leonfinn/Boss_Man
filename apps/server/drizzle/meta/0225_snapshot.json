@@ -1,5 +1,5 @@
 {
-  "id": "c7ac3596-defe-4dc2-9401-5e8a0ab6d743",
+  "id": "da2eb606-dd9b-4363-a2b4-35596e7fe263",
   "prevId": "4e15302b-a87c-40d9-ab20-0f22255b2381",
   "version": "7",
   "dialect": "postgresql",
@@ -2582,6 +2582,12 @@
           "type": "bigint",
           "primaryKey": false,
           "notNull": true
+        },
+        "cost_micros_recorded": {
+          "name": "cost_micros_recorded",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
         },
         "basis": {
           "name": "basis",
@@ -5219,6 +5225,12 @@
           "type": "real",
           "primaryKey": false,
           "notNull": true
+        },
+        "peak_utilization_recorded": {
+          "name": "peak_utilization_recorded",
+          "type": "real",
+          "primaryKey": false,
+          "notNull": false
         },
         "limit_value": {
           "name": "limit_value",
@@ -8647,6 +8659,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "utilization_recorded": {
+          "name": "utilization_recorded",
+          "type": "real",
+          "primaryKey": false,
+          "notNull": false
+        },
         "resets_at": {
           "name": "resets_at",
           "type": "timestamp with time zone",
@@ -11084,66 +11102,6 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.stuck_counts": {
-      "name": "stuck_counts",
-      "schema": "",
-      "columns": {
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "kind": {
-          "name": "kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "value": {
-          "name": "value",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "stuck_counts_company_id_companies_id_fk": {
-          "name": "stuck_counts_company_id_companies_id_fk",
-          "tableFrom": "stuck_counts",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "stuck_counts_company_id_kind_day_pk": {
-          "name": "stuck_counts_company_id_kind_day_pk",
-          "columns": [
-            "company_id",
-            "kind",
-            "day"
-          ]
-        }
-      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

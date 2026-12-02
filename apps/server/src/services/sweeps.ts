@@ -141,6 +141,8 @@ const HELD_START_REASON = "assigned";
 const HELD_LISTED_AFTER_MS = 30 * 60_000;
 /** The settings row, per company, holding when "slots free, agents idle, nothing can start" began (BOS-1662). */
 const NOTHING_STARTABLE_KEY = "nothing_startable_since:";
+/** BOS-3248: where the idle-agents wake keeps the start of the stretch it was asked in (once per stretch, kept over a restart). */
+const IDLE_STRETCH_KEY = "idle_agents_stretch:";
 /**
  * The line a re-queued wake carries at the end of its note: it is how the retries of one original
  * wake are counted without a column (BOS-480), and it tells the agent why it was started again.
@@ -1601,18 +1603,32 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     let asked = 0;
     // Companies whose "nothing can start" clock keeps running (or wasn't judged this pass); every other clock is reset below (BOS-1662).
     const stuckOrUnjudged = new Set<string>();
+    // BOS-3248: companies whose idle-agents stretch is still going (the CEO was asked in it); every other stretch is over.
+    const idleStretch = new Set<string>();
+    /** Whether any assigned Ready ticket of the company could start now: Boss Man starts those itself, so the CEO is not asked. */
+    const anyStartable = async (companyId: string): Promise<boolean> => {
+      const rows = await db
+        .select({ ticket: tickets })
+        .from(tickets)
+        .innerJoin(agents, eq(agents.id, tickets.assigneeAgentId))
+        .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "ready"), eq(agents.paused, false), isNull(agents.retiredAt)))
+        .limit(50);
+      for (const { ticket } of rows) if (await canStartNow(db, ticket)) return true;
+      return false;
+    };
+    const stretchAsked = async (companyId: string): Promise<boolean> => !!(await db.select({ key: settings.key }).from(settings).where(eq(settings.key, `${IDLE_STRETCH_KEY}${companyId}`)))[0];
     for (const [companyId, people] of byCompany) {
       const free = await roomIn(companyId);
       if (free <= 0) continue;
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), eq(agents.paused, false), isNull(agents.retiredAt)));
       if (!ceo) continue;
-      const lastAsks = await db
-        .select({ note: wakes.note, createdAt: wakes.createdAt })
-        .from(wakes)
-        .where(and(eq(wakes.companyId, companyId), eq(wakes.reason, IDLE_AGENTS_REASON), gt(wakes.createdAt, new Date(t.getTime() - limits.missedEveryMs))))
-        .orderBy(desc(wakes.createdAt))
-        .limit(1);
-      if (lastAsks[0] && t.getTime() - lastAsks[0].createdAt.getTime() < limits.idleAskEveryMs) {
+      // BOS-3248 (design `nothing-startable`): the CEO is asked only when nothing can start: free slots, no assigned ticket that
+      // could start now (Boss Man starts those itself: slot-free-work-startable), and unassigned work waiting to be handed out.
+      // And once per stretch: the stretch's start is kept in `settings`, so a restart does not ask again, and it ends (the key is
+      // dropped below) when a ticket can start or the slots or idle agents are gone. Asked 114 times a week before this.
+      if (await anyStartable(companyId)) continue;
+      if (await stretchAsked(companyId)) {
+        idleStretch.add(companyId);
         stuckOrUnjudged.add(companyId);
         continue;
       }
@@ -1694,6 +1710,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (await tellCeoNothingStarts(t, companyId, ceo.id, people, free)) asked++;
         continue;
       }
+      // BOS-3248: no unassigned work to hand out: the CEO has nothing to decide here (held and parked lines are other kinds' own).
+      if (!top.length) continue;
       const heldLines: string[] = [];
       for (const { ticket, prefix, owner } of heldRows) {
         const scope = (await agentWipHold(db, ticket)).hold?.scope;
@@ -1709,12 +1727,15 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ...(top.length ? [`Unassigned tickets, most important first${lineLong ? ` (no-code first: ${waiting} tickets wait to merge)` : ""}:`, ...top, ``] : []),
         ...(heldLines.length ? [`Assigned, but held by a WIP limit for over 30 minutes (each line names the limit; Boss Man doesn't move these; move one to an idle agent with assign_ticket if it fits: check its plan, branch and risk first):`, ...heldLines, ``] : []),
         ...(parkedLines.length ? [`Parked in Backlog and assigned to these idle agents, longest parked first (Boss Man moves nothing: check whether what each waited for has happened; if so, move it to ready for its agent):`, ...parkedLines, ``] : []),
-        `Give an idle agent its next ticket with assign_ticket and move it to ready; Boss Man then starts it in a free slot. Match the role, keep plan-first and risky work for agents who can carry it, and leave an agent idle if nothing fits. You are asked again only when this list changes.`,
+        `Give an idle agent its next ticket with assign_ticket and move it to ready; Boss Man then starts it in a free slot. Match the role, keep plan-first and risky work for agents who can carry it, and leave an agent idle if nothing fits. You are asked once while nothing can start; the next time is after something has started and nothing can start again.`,
       ].join("\n");
-      if (lastAsks[0]?.note?.endsWith(`\n${body}`)) continue;
-      await opts.wake({ agentId: ceo.id, reason: IDLE_AGENTS_REASON, priority: 1, note: `${free} run slot${free === 1 ? " is" : "s are"} free and ${people.length === 1 ? "an agent has" : `${people.length} agents have`} nothing to work on.\n${body}` });
+      await opts.wake({ agentId: ceo.id, reason: IDLE_AGENTS_REASON, priority: 1, note: `${free} run slot${free === 1 ? " is" : "s are"} free and ${people.length === 1 ? "an agent has" : `${people.length} agents have`} nothing to work on, and nothing assigned can start.\n${body}` });
+      await db.insert(settings).values({ key: `${IDLE_STRETCH_KEY}${companyId}`, value: { since: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { since: t.toISOString() } } });
+      idleStretch.add(companyId);
       asked++;
     }
+    // The stretch ended (a ticket could start, or the slots or idle agents are gone): the next one asks again.
+    await db.delete(settings).where(and(like(settings.key, `${IDLE_STRETCH_KEY}%`), idleStretch.size ? notInArray(settings.key, [...idleStretch].map((id) => `${IDLE_STRETCH_KEY}${id}`)) : undefined));
     // The condition ended (or never held) everywhere else: its clock starts afresh next time.
     await db.delete(settings).where(and(like(settings.key, `${NOTHING_STARTABLE_KEY}%`), stuckOrUnjudged.size ? notInArray(settings.key, [...stuckOrUnjudged].map((id) => `${NOTHING_STARTABLE_KEY}${id}`)) : undefined));
     return asked;

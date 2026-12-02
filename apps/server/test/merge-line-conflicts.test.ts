@@ -228,7 +228,7 @@ describe("a plan sharing a file with an urgent in-review ticket (BOS-1411)", () 
     const other = await c.approvedInLine("An urgent in-review ticket", { risk: "high" });
     await c.db.update(tickets).set({ urgent: true, diffFiles: ["src/review.ts"] }).where(eq(tickets.id, other.id));
     const mine = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Plan ticket", assigneeAgentId: c.worker.id, planFirst: true })).json() as { id: string };
-    const plan = "## Plan\n\n## Files\n- `src/review.ts`\n- `src/other.ts`\n\n## Steps\n1. do it";
+    const plan = "## Plan\n\nFor the owner: Reviews no longer wait on a clash that is only in the plan. You will not need to do anything.\n\n## Files\n- `src/review.ts`\n- `src/other.ts`\n\n## Steps\n1. do it";
     const worker = await c.mcp(c.worker.id);
     const asked = textOf(await worker.callTool({ name: "submit_plan", arguments: { ticketId: mine.id, plan } }));
     const cardId = /Plan card ([0-9a-f-]{36})/.exec(asked)?.[1];

@@ -6,14 +6,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { gitAuthEnv } from "../src/workspace.js";
-import { addGitConfig, applyCheckSlots, APP_ROOT, checkQueueDirs, claudeProjectSlug, fencedCommand, fenceProfile, levelFor, pnpmStoreDir, probeLandlock, pruneStore, pruneStores, repoGrant, runnerFence, sandboxSelfTest, shortTmpName, SOCKET_SUFFIX_ROOM, SUN_PATH_MAX, worktreeAdmin } from "../src/fence.js";
+import { addGitConfig, applyCheckSlots, APP_ROOT, checkQueueDirs, claudeProjectSlug, fencedCommand, fenceProfile, levelFor, pnpmStoreDir, probeLandlock, pruneStore, pruneStores, repoGrant, runnerFence, sandboxSelfTest, shortTmpName, SOCKET_SUFFIX_ROOM, SUN_PATH_MAX } from "../src/fence.js";
 import { randomUUID } from "node:crypto";
 
 const { abi } = probeLandlock();
 const live = levelFor(abi).level !== "unavailable";
 
 /** Runs a shell command inside a fence that may write only `inside` (and its temp folder). */
-function fenced(inside: string, script: string, env: NodeJS.ProcessEnv = {}, extra: { readWrite?: string[]; readOnly?: string[]; repo?: { bare: string; admin: string | null } } = {}) {
+function fenced(inside: string, script: string, env: NodeJS.ProcessEnv = {}, extra: { readWrite?: string[]; readOnly?: string[]; repo?: { bare: string } } = {}) {
   const tmp = path.join(inside, ".tmp");
   mkdirSync(tmp, { recursive: true });
   const rules = fenceProfile({ cwd: inside, home: inside, tmp, ...extra });
@@ -38,17 +38,17 @@ describe("fence profile", () => {
       cwd: "/home/node/workspaces/tickets/t1",
       home: "/home/node/runner-data/agents/a1",
       tmp: "/home/node/runner-data/agents/a1/tmp/r1",
-      repo: { bare: "/home/node/workspaces/repos/p.git", admin: "/home/node/workspaces/repos/p.git/worktrees/t1" },
+      repo: repoGrant("/home/node/workspaces/repos/p.git"),
     });
     const all = [...rules.ro, ...rules.rw, ...rules.roFiles, ...rules.rwFiles];
     for (const p of ["/", "/home", "/home/node", "/home/node/workspaces", "/home/node/workspaces/tickets", "/home/node/.claude", "/home/node/runner-data", "/run", "/tmp", "/var"]) {
       expect(all).not.toContain(p);
     }
-    expect(rules.rw).toEqual(
-      expect.arrayContaining(["/home/node/workspaces/tickets/t1", "/home/node/workspaces/repos/p.git/objects", "/home/node/workspaces/repos/p.git/refs", "/home/node/workspaces/repos/p.git/logs", "/home/node/workspaces/repos/p.git/worktrees/t1"]),
-    );
-    // The shared repo's config and hooks, which the runner's own git reads, are read-only.
-    expect(rules.rw).not.toContain("/home/node/workspaces/repos/p.git");
+    expect(rules.rw).toContain("/home/node/workspaces/tickets/t1");
+    // BOS-344: nothing in the shared repo is writable any more, not even what a commit writes (objects, refs, logs, a
+    // worktree's admin folder): a ticket's clone writes its own .git. Its config and hooks, which the runner's own git
+    // reads, stay out of reach too. On the old grant this fails: objects, refs and logs were read-write.
+    expect(rules.rw.filter((p) => p.startsWith("/home/node/workspaces/repos"))).toEqual([]);
     expect(rules.ro).toContain("/home/node/workspaces/repos/p.git");
     expect(rules.ro).toContain(path.resolve(APP_ROOT));
   });
@@ -137,8 +137,8 @@ describe("the runner's fence setting", () => {
   });
 });
 
-/** A bare repo with one ticket worktree, laid out like the runner's. */
-function repoWithWorktree() {
+/** A bare repo with one ticket clone that borrows its objects, laid out like the runner's (BOS-344: no worktrees). */
+function repoWithClone() {
   const root = mkdtempSync(path.join(tmpdir(), "bm-fence-git-"));
   const git = (args: string[], cwd = root) => execFileSync("git", args, { cwd, env: { ...process.env, ...GIT_ID }, encoding: "utf8" }).trim();
   mkdirSync(path.join(root, "src"));
@@ -147,43 +147,24 @@ function repoWithWorktree() {
   git(["add", "a.txt"], path.join(root, "src"));
   git(["commit", "-qm", "init"], path.join(root, "src"));
   git(["clone", "-q", "--bare", "src", "repos/p.git"]);
-  git(["worktree", "add", "-q", "-b", "bossman/t1", path.join(root, "tickets", "t1"), "main"], path.join(root, "repos", "p.git"));
-  git(["worktree", "add", "-q", "--detach", path.join(root, "reviews", "t1"), "main"], path.join(root, "repos", "p.git"));
-  return { root, bare: path.join(root, "repos", "p.git"), ticket: path.join(root, "tickets", "t1"), review: path.join(root, "reviews", "t1"), git };
+  // --shared borrows the bare repo's objects through .git/objects/info/alternates, as the runner's copies do.
+  git(["clone", "-q", "--shared", "--no-checkout", path.join(root, "repos", "p.git"), path.join(root, "tickets", "t1")]);
+  git(["checkout", "-q", "-b", "bossman/t1", "main"], path.join(root, "tickets", "t1"));
+  return { root, bare: path.join(root, "repos", "p.git"), ticket: path.join(root, "tickets", "t1"), git };
 }
 const GIT_ID = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
 
-describe("worktree admin folder", () => {
-  it("is found from the shared repo, for a ticket and for a review copy of the same ticket", () => {
-    const r = repoWithWorktree();
-    expect(worktreeAdmin(r.bare, r.ticket)).toBe(path.join(r.bare, "worktrees", "t1"));
-    const review = worktreeAdmin(r.bare, r.review);
-    expect(review).not.toBeNull();
-    expect(review).not.toBe(path.join(r.bare, "worktrees", "t1"));
-    expect(readFileSync(path.join(review!, "gitdir"), "utf8").trim()).toBe(path.join(r.review, ".git"));
+describe("the shared repo's grant", () => {
+  it("is the repo, read-only, and nothing else: no objects/refs/logs and no worktree admin folder", () => {
+    expect(repoGrant("/w/repos/p.git")).toEqual({ bare: "/w/repos/p.git" });
   });
 
-  it("grants nothing when the agent points its .git file somewhere else", () => {
-    const r = repoWithWorktree();
-    for (const target of [path.join(r.root, "elsewhere"), r.bare, worktreeAdmin(r.bare, r.review)!]) {
-      writeFileSync(path.join(r.ticket, ".git"), `gitdir: ${target}\n`);
-      expect(worktreeAdmin(r.bare, r.ticket)).toBeNull();
-    }
-  });
-
-  it("can't be claimed by another worktree's agent", () => {
-    const r = repoWithWorktree();
-    const review = worktreeAdmin(r.bare, r.review)!;
-    // The ticket's agent points its own admin folder at the review copy (same folder name, t1).
-    writeFileSync(path.join(r.bare, "worktrees", "t1", "gitdir"), path.join(r.review, ".git") + "\n");
-    expect(worktreeAdmin(r.bare, r.review)).toBe(review);
-  });
-
-  it("makes the folders a commit writes, which a fresh bare clone lacks", () => {
-    const r = repoWithWorktree();
-    const grant = repoGrant(r.bare, r.ticket);
-    expect(grant).toEqual({ bare: r.bare, admin: path.join(r.bare, "worktrees", "t1") });
-    for (const d of ["objects", "refs", "logs"]) expect(existsSync(path.join(r.bare, d))).toBe(true);
+  it("makes no folders in a bare repo (the old grant created objects, refs and logs for a commit to write)", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-fence-grant-"));
+    const bare = path.join(root, "repos", "p.git");
+    mkdirSync(bare, { recursive: true });
+    repoGrant(bare);
+    for (const d of ["objects", "refs", "logs"]) expect(existsSync(path.join(bare, d))).toBe(false);
   });
 });
 
@@ -312,18 +293,24 @@ print "NOT FOUND\\n";
     }
   });
 
-  it("lets the agent commit and branch in its worktree, but not touch the shared repo's config or hooks", () => {
-    const r = repoWithWorktree();
-    const repo = repoGrant(r.bare, r.ticket);
+  it("lets the agent commit and branch in its clone, but write nothing in the shared repo (objects, refs, logs, config, hooks)", () => {
+    const r = repoWithClone();
+    const repo = repoGrant(r.bare);
     const env = { ...GIT_ID, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "gc.auto", GIT_CONFIG_VALUE_0: "0" };
+    const bare = r.bare;
     const out = fenced(
       r.ticket,
       [
         'echo b > b.txt && git add b.txt && git commit -qm "agent work" && echo COMMITTED',
         "git branch scratch && echo BRANCHED",
         "echo c > c.txt && git stash -q -u && git stash pop -q && echo STASHED",
-        "git config core.fsmonitor 'touch /tmp/pwned' && echo CONFIG_WRITTEN",
-        `echo 'touch /tmp/pwned' > "${path.join(r.bare, "hooks", "post-checkout")}" && echo HOOK_WRITTEN`,
+        // What the worktree grant used to allow: objects, refs and logs of the shared repo. All refused now.
+        `git --git-dir="${bare}" update-ref refs/heads/planted HEAD && echo REF_WRITTEN`,
+        `echo planted > "${path.join(bare, "refs", "heads", "planted2")}" && echo REF_FILE_WRITTEN`,
+        `echo planted > "${path.join(bare, "objects", "planted")}" && echo OBJECT_WRITTEN`,
+        `mkdir -p "${path.join(bare, "logs")}" && echo planted > "${path.join(bare, "logs", "planted")}" && echo LOG_WRITTEN`,
+        `git --git-dir="${bare}" config core.fsmonitor 'touch /tmp/pwned' && echo CONFIG_WRITTEN`,
+        `echo 'touch /tmp/pwned' > "${path.join(bare, "hooks", "post-checkout")}" && echo HOOK_WRITTEN`,
       ].join("; "),
       env,
       { repo },
@@ -331,9 +318,14 @@ print "NOT FOUND\\n";
     expect(out.stdout).toContain("COMMITTED");
     expect(out.stdout).toContain("BRANCHED");
     expect(out.stdout).toContain("STASHED");
-    expect(out.stdout).not.toContain("CONFIG_WRITTEN");
-    expect(out.stdout).not.toContain("HOOK_WRITTEN");
-    expect(r.git(["log", "-1", "--format=%s", "bossman/t1"], r.bare)).toBe("agent work");
+    for (const written of ["REF_WRITTEN", "REF_FILE_WRITTEN", "OBJECT_WRITTEN", "LOG_WRITTEN", "CONFIG_WRITTEN", "HOOK_WRITTEN"]) expect(out.stdout).not.toContain(written);
+    // The work is in the clone's own repo, and the shared repo is untouched.
+    expect(r.git(["log", "-1", "--format=%s", "bossman/t1"], r.ticket)).toBe("agent work");
+    expect(() => r.git(["rev-parse", "--verify", "-q", "refs/heads/bossman/t1"], r.bare)).toThrow();
+    expect(existsSync(path.join(r.bare, "refs", "heads", "planted"))).toBe(false);
+    expect(existsSync(path.join(r.bare, "refs", "heads", "planted2"))).toBe(false);
+    expect(existsSync(path.join(r.bare, "objects", "planted"))).toBe(false);
+    expect(existsSync(path.join(r.bare, "logs", "planted"))).toBe(false);
     expect(readFileSync(path.join(r.bare, "config"), "utf8")).not.toContain("fsmonitor");
     expect(existsSync(path.join(r.bare, "hooks", "post-checkout"))).toBe(false);
   });

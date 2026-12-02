@@ -34,7 +34,7 @@ describe("main's first-parent log on the runner (BOS-1645)", () => {
     git(seed, "add", ".");
     git(seed, "commit", "-qm", "init");
     git(seed, "push", "-q", "origin", "HEAD:main");
-    const ws = new Workspaces(tmp("bm-ws-root-"), { ...process.env, BOSSMAN_TICKET_COPIES: "worktree" });
+    const ws = new Workspaces(tmp("bm-ws-root-"));
     await ws.ensure({ projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" });
 
     // After the runner's copy exists, a gate merge lands on main elsewhere: a branch commit, then a --no-ff merge.
