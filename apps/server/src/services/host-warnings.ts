@@ -51,12 +51,24 @@ export type HostWarningDeps = {
   homeCompany: () => Promise<string | null>;
   isOpen: (dedupeKey: string) => Promise<boolean>;
   /** The newest card with this dedupe key, open or answered (BOS-2721): when it was raised and what the CEO answered. */
-  card?: (dedupeKey: string) => Promise<{ status: string; createdAt: Date; answer: string | null } | null>;
+  card?: (dedupeKey: string) => Promise<{ id?: string; status: string; createdAt: Date; answer: string | null } | null>;
   /** The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737). */
   ticketFor?: (key: string) => Promise<WarningTicket | null>;
   raise: (input: Record<string, unknown>) => Promise<unknown>;
+  /**
+   * BOS-3369: frees the dedupe key of an answered or closed card, so the same warning coming back raises a new card.
+   * The key is unique, so without this a repeat raise did nothing at all (stuck-ledger.ts and no-progress.ts do the same).
+   */
+  releaseKey?: (dedupeKey: string) => Promise<void>;
+  /** BOS-3369, the receipt: whether a CEO run with the host-warning wake reason started at or after `since`. */
+  ceoRanSince?: (companyId: string, since: Date) => Promise<boolean>;
+  /** BOS-3369: wakes the CEO again about an open card (the scheduler's notify, with HOST_WARNING_REASON). */
+  wakeCeo?: (companyId: string, note: string) => Promise<unknown>;
   log?: (m: string) => void;
 };
+
+/** BOS-3369: how long after the CEO's card is raised, with no host-warning run started, the CEO is woken again. */
+export const HOST_WARNING_REWAKE_MS = 5 * 60_000;
 
 /** `ticket` is the open ticket that names this warning's key in its title or body (the card asks the CEO to put it there). */
 export type WarningHandling = {
@@ -101,9 +113,12 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
       if (!companyId) return raised;
       for (const k of lasting) {
         if (await deps.isOpen(hostWarningAlertKey(k))) {
+          await this.rewake(companyId, k);
           await this.escalate(companyId, k, rec.facts[k]!.value.trim(), raised);
           continue;
         }
+        await deps.releaseKey?.(hostWarningAlertKey(k));
+        await deps.releaseKey?.(hostWarningOwnerKey(k));
         const value = rec.facts[k]!.value.trim();
         const card = await deps.raise({
           companyId,
@@ -121,6 +136,24 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
         }
       }
       return raised;
+    },
+
+    /**
+     * BOS-3369, the receipt: the card is open, 5 minutes have passed and no CEO run with the host-warning reason has started
+     * since it was raised (its wake was held, dropped or lost), so the CEO is woken again. Checked on every pass until a run
+     * starts or the card closes; a repeat joins the wake still waiting (scheduler notify), so it never starts a second run.
+     */
+    async rewake(companyId: string, k: string): Promise<void> {
+      if (!deps.ceoRanSince || !deps.wakeCeo) return;
+      const card = await deps.card?.(hostWarningAlertKey(k));
+      if (!card || card.status !== "open") return;
+      if (deps.now().getTime() - card.createdAt.getTime() < HOST_WARNING_REWAKE_MS) return;
+      if (await deps.ceoRanSince(companyId, card.createdAt)) return;
+      await deps.wakeCeo(
+        companyId,
+        `A host-warning alert is waiting on you${card.id ? ` (decision ${card.id})` : ""}: Settings → This host still shows "${k}", the alert was raised ${Math.round((deps.now().getTime() - card.createdAt.getTime()) / 60_000)} minutes ago, and no run of yours has started on it yet. Read it with the decisions tool, then answer it with a note (whether it matters) or open a ticket with the exact key "${k}" in it.`,
+      );
+      deps.log?.(`host warning: no CEO run on ${k} yet, woke the CEO again`);
     },
 
     /**
@@ -155,7 +188,9 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
       const out: Record<string, WarningHandling> = {};
       for (const [k, w] of Object.entries(s.warnings)) {
         const ticket = (await deps.ticketFor?.(k).catch(() => null)) ?? undefined;
-        const card = (await deps.card?.(hostWarningAlertKey(k)).catch(() => null)) ?? ((await deps.isOpen(hostWarningAlertKey(k))) ? { status: "open", createdAt: null, answer: null } : null);
+        const found = (await deps.card?.(hostWarningAlertKey(k)).catch(() => null)) ?? ((await deps.isOpen(hostWarningAlertKey(k))) ? { status: "open", createdAt: null, answer: null } : null);
+        // BOS-3369: an answered card raised before this warning began is about an earlier one with the same key (old news).
+        const card = found && found.status !== "open" && found.createdAt && found.createdAt.getTime() < Date.parse(w.since) ? null : found;
         const alertedAt = card?.createdAt ? { alertedAt: card.createdAt.toISOString() } : {};
         if (!card) out[k] = { state: "watching", reports: w.reports, since: w.since };
         else if (card.status === "open") out[k] = { state: "ceo_told", reports: w.reports, since: w.since, ...alertedAt };

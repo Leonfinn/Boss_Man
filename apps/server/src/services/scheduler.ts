@@ -45,6 +45,7 @@ import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
+import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, duringUpdate, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
@@ -110,7 +111,7 @@ export const CEO_REPLY_REASON = "ceo reply";
  */
 export const UPDATE_ALERT_REASON = "update alert";
 /** Wakes that start a short reply-lane run (purpose "reply"). */
-export const REPLY_LANE_REASONS: readonly string[] = [CEO_REPLY_REASON, UPDATE_ALERT_REASON];
+export const REPLY_LANE_REASONS: readonly string[] = [CEO_REPLY_REASON, UPDATE_ALERT_REASON, HOST_WARNING_REASON];
 export const isReplyLane = (reason: string) => REPLY_LANE_REASONS.includes(reason);
 export const REPLY_PURPOSE = "reply";
 /** BOS-2088: the prompt line of a run an update hold let through because its ticket is urgent or fixes a live problem. */
@@ -926,6 +927,11 @@ export function schedulerService(
       lines.push(
         "",
         "This is a short run about an update that is waiting (it started while the update holds other work, so keep it short: the swap may happen while you work). Read server_status's updateWaits, decide whether anything needs doing (cancel or go ahead with the update, tell the owner, or nothing), do it, and stop. Don't start other work, edit files or run long commands.",
+      );
+    if (w.reason === HOST_WARNING_REASON)
+      lines.push(
+        "",
+        "This is a short run about a warning on Settings → This host (it may have started while an update holds other work, so keep it short). Read the card named below with the decisions tool, find out what is behind the warning (host facts, server_status, the open tickets), then answer the card with a note saying whether it matters, or open a ticket with the warning's exact key in it. Don't take over other work, edit files or run long commands.",
       );
     if (passedHold.has(w.id)) lines.push("", w.reason === FAILED_UPDATE_REASON ? PASSED_HOLD_FAILED_UPDATE_LINE : PASSED_UPDATE_HOLD_LINE);
     if (w.reason === CEO_REPLY_REASON)
