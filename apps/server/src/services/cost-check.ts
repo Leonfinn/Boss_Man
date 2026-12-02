@@ -81,11 +81,12 @@ export const unpricedModelKey = (fundingSourceId: string, model: string) => `unp
 export type UnpricedFinding = { companyId: string; fundingSourceId: string; sourceKind: string; model: string; question: string };
 
 /**
- * BOS-3383: whether a just-checked run is one whose model has no list price on a dollar-measured funding source, so
- * its cost is counted as nothing. Call after `checkEndedRun` (it reads the run's stored check). All of these must hold:
- * the cost check marked the run `skipped:no_list_price`; it used tokens; no cost was recorded for it (a run whose tool
- * recorded a real cost is counted right, and is not this fault); and its source is not a subscription (a plan is shown
- * by its allowance, so "$0 spent" is not what the owner reads there). Never throws; null when it is none of that.
+ * BOS-3383: whether a just-checked run is one whose model has no list price on a funding source, so its cost is
+ * counted as nothing. Call after `checkEndedRun` (it reads the run's stored check). All of these must hold: the cost
+ * check marked the run `skipped:no_list_price`; the run has a funding source; it used tokens; and no cost was recorded
+ * for it (a run whose tool recorded a real cost is counted right, and is not this fault). Every kind of source counts,
+ * a subscription too: a plan shown by its allowance still feeds the spend figures and the agents' caps with $0, and the
+ * ticket's own example is a Synthetic model. Never throws; null when it is none of that.
  */
 export async function checkUnpricedRun(tx: Handle, runId: string): Promise<UnpricedFinding | null> {
   try {
@@ -96,7 +97,7 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
       .leftJoin(agents, eq(agents.id, runs.agentId))
       .where(eq(runs.id, runId));
     if (!run || run.check !== "skipped:no_list_price" || !run.model || !run.sourceId || !run.sourceName || !run.sourceKind) return null;
-    if (run.sourceKind === "subscription" || Number(run.tokens) <= 0) return null;
+    if (Number(run.tokens) <= 0) return null;
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
     if (Number(spent?.micros ?? 0) !== 0) return null;
     return {

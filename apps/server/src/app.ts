@@ -1214,7 +1214,7 @@ export async function buildApp(opts: AppOptions) {
   // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert, through
   // the ledger's one fault writer (BOS-3249, design 3.2) so it carries a fault key.
   runners.setCostAlertHook((a) => raiseCostAlert((input) => ledger.raiseFault({ kind: "cost_out_of_band", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
-  // BOS-3383: the first run on a dollar-measured source whose model has no list price raises one fault per source and model.
+  // BOS-3383: the first run on a funding source whose model has no list price raises one fault per source and model.
   runners.setUnpricedAlertHook((a) => raiseUnpricedAlert((input) => ledger.raiseFault({ kind: "unpriced_model", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
   // The GitHub watcher (BOS-1393): main.ts runs runDue() on the leader's timer; the owner's routes save the setting and check now.
   const githubWatch = githubWatchService(db, {

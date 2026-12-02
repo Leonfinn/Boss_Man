@@ -51,7 +51,7 @@ describe("checkUnpricedRun", () => {
     expect(found!.question).toMatch(/tokens or allowance/);
   });
 
-  it("finds a run on a pay-as-you-go source too (every dollar-measured kind, not only credit)", async () => {
+  it("finds a run on a pay-as-you-go source too (every kind of source, not only credit)", async () => {
     const [payg] = await db.insert(fundingSources).values({ name: "Gateway", kind: "api_payg", provider: "gateway" }).returning();
     expect(await checkUnpricedRun(db, await endedRun({ source: payg! }))).not.toBeNull();
   });
@@ -61,8 +61,8 @@ describe("checkUnpricedRun", () => {
     expect(await checkUnpricedRun(db, id)).toBeNull();
   });
 
-  it("finds nothing on a subscription: its plan is shown by allowance, not dollars", async () => {
-    expect(await checkUnpricedRun(db, await endedRun({ source: plan }))).toBeNull();
+  it("finds a run on a subscription too (a Synthetic model): its $0 still feeds the spend figures and caps", async () => {
+    expect(await checkUnpricedRun(db, await endedRun({ source: plan }))).toMatchObject({ fundingSourceId: plan.id, sourceKind: "subscription" });
   });
 
   it("finds nothing when the run used no tokens, or recorded a real cost, or has no source or model", async () => {

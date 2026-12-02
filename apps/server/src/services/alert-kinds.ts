@@ -267,8 +267,8 @@ export const ALERT_KINDS = {
   cost_out_of_band: {
     topRung: "ceo",
   },
-  // cost-check.ts (BOS-3383): the first run on a dollar-measured funding source whose model has no list price, so its cost
-  // is counted as nothing. Stops at the CEO, never the owner; one card per funding source and model, closed by itself
+  // cost-check.ts (BOS-3383): the first run on a funding source whose model has no list price, so its cost is counted as
+  // nothing. Stops at the CEO, never the owner; one card per funding source and model, closed by itself
   // (unpricedModelGone) once Boss Man has a price for the model or the source changes kind.
   unpriced_model: {
     topRung: "ceo",
