@@ -594,11 +594,14 @@ changed_symlinks() { # head commit: changed paths that are a symlink at either c
 syntax_symlinks() { # head commit: Dockerfile-named symlinks at either commit, one path per line
   local c ent p
   for c in "$1" "$2"; do
+    # BOS-3200: `read -d ''` from a pipe reads one byte per system call, so looping over every path of the tree (about 3000
+    # today, twice a check) cost 0.2 s each time. grep keeps only the symlink records (same NUL-separated lines, mode first),
+    # so the loop sees a handful. grep exits 1 when there is none, which is the normal case.
     while IFS= read -r -d '' ent; do
       [[ $ent == 120000\ * ]] || continue
       p="${ent#*$'\t'}"
       if [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]]; then printf '%s\n' "$p"; fi
-    done < <(g ls-tree -r -z "$c")
+    done < <(g ls-tree -r -z "$c" | { grep -az '^120000 ' || true; })
   done | sort -u
 }
 
