@@ -83,14 +83,23 @@ async function setup(table: Record<string, string[]> = {}) {
   const make = async (name: string) => ((await req("POST", "/api/companies", { name })).json() as { company: { id: string } }).company.id;
   const homelab = await make("Home Lab Co");
   const other = await make("Other Co");
-  // Company creation starts each runner (a PUT per company); wait for them so later calls are ours.
-  await vi.waitFor(() => expect(fake.calls.filter((c) => c.method === "PUT" && !c.path.endsWith("/allow")).length).toBeGreaterThanOrEqual(2));
+  // Company creation starts each runner in the background: GET /runners, then PUT the runner, then PUT its allow list (the last
+  // call of the start). Wait until each company's allow list has reached the launcher, then run one send of our own per company:
+  // sends are in order per company, so ours returns only after the start's send is done. Nothing of the setup is in flight when
+  // the call log is cleared, so a later test's "nothing was sent" is about that test alone.
+  await vi.waitFor(() => {
+    for (const slug of ["home-lab-co", "other-co"]) expect(fake.calls.some((c) => c.method === "PUT" && c.path === `/runners/${slug}/allow`), slug).toBe(true);
+  });
+  await built.launcher.syncAllow(homelab);
+  await built.launcher.syncAllow(other);
   fake.calls.length = 0;
   return { ...built, db, close, req, fake, homelab, other };
 }
 const allowPuts = (c: { fake: { calls: Call[] } }, slug: string) => c.fake.calls.filter((x) => x.method === "PUT" && x.path === `/runners/${slug}/allow`);
 
-describe("extra addresses for a company (BOS-3267)", () => {
+// Every test opens its own database and builds the whole app (the first one in a worker also loads it cold: 3 s on a quiet machine, more on a busy one).
+// The package's vitest config allows 30 s for that; a run started from the repo root doesn't read it and would cut the first test at vitest's 5 s default, so the limit is stated here.
+describe("extra addresses for a company (BOS-3267)", { timeout: 30_000 }, () => {
   it("adds one for one company: the list sent to the launcher has it, with the private mark, and the other company's does not", async () => {
     const c = (ctx = await setup());
     const r = await c.req("POST", `/api/companies/${c.homelab}/netguard-extras`, { address: "192.168.1.50:8443", note: "TrueNAS API" });
