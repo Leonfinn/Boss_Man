@@ -267,6 +267,12 @@ export const ALERT_KINDS = {
   cost_out_of_band: {
     topRung: "ceo",
   },
+  // cost-check.ts (BOS-3383): the first run on a funding source whose model has no list price, so its cost is counted as
+  // nothing. Stops at the CEO, never the owner; one card per funding source and model, closed by itself
+  // (unpricedModelGone) once Boss Man has a price for the model or the source changes kind.
+  unpriced_model: {
+    topRung: "ceo",
+  },
   // spend-reconcile.ts (BOS-3207): a month's recorded cost is outside 0.4 to 1.5 of its runs' tokens at list price.
   // Stops at the CEO, never the owner; one card per company and month, closed by itself (spendReconcileClosed) once
   // the month is back in band or a month after it ended.
