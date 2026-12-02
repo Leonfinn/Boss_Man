@@ -2698,3 +2698,21 @@ export const detectorTallies = pgTable(
   },
   (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
 );
+
+/**
+ * DR-085 (BOS-3249): one stored reading a day of a work pile Boss Man watches for slow growth: how many tickets are Blocked,
+ * Watching, or In progress with no run (kind = "blocked" | "watching" | "in-progress-no-run"). Once a day the first pass of
+ * the day writes the reading (later passes update it); trend-up compares it with the same kind 7 days earlier. Kept in the
+ * database so a restart or a takeover never loses the week-ago figure the way an in-memory one would.
+ */
+export const stuckCounts = pgTable(
+  "stuck_counts",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** "blocked" | "watching" | "in-progress-no-run". */
+    kind: text("kind").notNull(),
+    day: date("day").notNull(),
+    value: integer("value").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
+);
