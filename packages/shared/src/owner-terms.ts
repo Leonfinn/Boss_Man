@@ -57,6 +57,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bwatching\b/i,
   },
   {
+    // BOS-2919: the Docker build cache on the Server health panel (the deployer's `docker system df` reading).
+    id: "rebuild-leftovers",
+    term: "Rebuild leftovers",
+    meaning: "Pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.",
+    pattern: /\brebuild leftovers\b/i,
+  },
+  {
     // BOS-2965, BOS-3160: the live half of the Watching lane, never the lane's total.
     id: "checking-live",
     term: "Checking live",
