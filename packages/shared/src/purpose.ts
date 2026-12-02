@@ -154,6 +154,19 @@ export const TOGGLE_INFO: Record<PurposeToggle, { label: string; help: string }>
   mergeTrain: { label: "Merge train and waiting for GitHub CI", help: "Approved work joins a merge train and waits for GitHub CI." },
 };
 
+/**
+ * BOS-3261: the name and the questions of the ordinary review (the "code" slot) for each purpose, from the B table.
+ * A company with no purpose (null) keeps "Code review" and its original focus line, word for word.
+ */
+export const REVIEW_WORDING: Record<Purpose, { name: string; focus: string }> = {
+  code: { name: "Code review", focus: "correctness, edge cases, tests and fit with the existing design" },
+  documents: { name: "Document review", focus: "whether the facts are checked, the brief is met and the words are plain" },
+  homelab: { name: "Operations change review", focus: "whether the rollback is named, what else the change touches, and whether it was checked on the real service" },
+  media: { name: "Media review", focus: "whether the brief is met, the rights and sources are right and the file hand-over link works" },
+};
+
+export const reviewWording = (p: PurposeSetting | undefined): { name: string; focus: string } | null => (p ? REVIEW_WORDING[p] : null);
+
 /** The differences between two toggle sets: what picking a purpose would change from the company as it is now. */
 export function toggleChanges(from: Partial<PurposeToggles>, to: Partial<PurposeToggles>): Array<{ toggle: PurposeToggle; from: boolean | string[]; to: boolean | string[] }> {
   const out: Array<{ toggle: PurposeToggle; from: boolean | string[]; to: boolean | string[] }> = [];
