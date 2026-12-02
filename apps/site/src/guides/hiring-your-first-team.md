@@ -16,6 +16,8 @@ Every new company has two agents:
 
 The CEO can do small tasks itself, but it is meant to hand work on. So hire at least one agent who does the work.
 
+A new company's setup guide offers a starter team on one card, right after you pick the company's purpose: a Scrum Master, a Product Manager, a second reviewer and a running Wiki Maintainer, plus the roles that purpose adds. See [Your starter team](/guides/first-company-and-ticket#your-starter-team). The roles below are for hiring on your own, or for a company that skipped the card.
+
 ## Who to hire
 
 Start small. You can hire more later, and the CEO suggests hires when the work grows.
@@ -39,6 +41,8 @@ Other roles that suit any kind of work: **Data & Analytics**, **Support**, **Scr
 | **QA** (optional) | Tests work before it ships and reports what breaks. |
 
 Other roles for code: **Designer** (screens and flows for an app), **Security Reviewer**, **Adversarial Reviewer**, **Senior Infrastructure Engineer** and **Release Manager**. If the words repo, branch and merge are new, see [Code words for owners](/guides/code-words).
+
+You don't need a Security Reviewer to add skills. Every skill is still your decision. With no Security Reviewer, a skill from a retro or an update check is read by the CEO first, and the card says so. A skill the CEO wrote itself is not reviewed by anyone: the card says that, lists what to check and recommends "Don't add it". Hire a Security Reviewer and new skills get an independent read before they reach you.
 
 ### Do I need a reviewer?
 

@@ -5,7 +5,7 @@
 // spy on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
-import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
+import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, decisions, reviewRequests, runners, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
@@ -190,7 +190,7 @@ export async function submit(
   if (input.verdict === "approved" && input.reviewerAgentId && !realUseWalkthrough(input.summary)) {
     const openKinds = rows.filter((r) => r.reviewerAgentId === input.reviewerAgentId && r.status === "pending" && (!input.kind || r.kind === input.kind)).map((r) => r.kind);
     const carries = !rows.length || openKinds.some((k) => k === "code" || k === "infra");
-    if (carries && (usabilityGated(t) || touchesInstallSurface(await this.diff(ticketId).then((d) => d.files.map((f) => f.path), () => [] as string[])))) throw new ReviewError(422, REAL_USE_REFUSAL);
+    if (carries && (usabilityGated(t) || touchesInstallSurface(await this.diff(ticketId).then((d) => d.files.map((f) => f.path), () => [] as string[])))) throw new ReviewError(422, t.noCode ? NO_CODE_REAL_USE_REFUSAL : REAL_USE_REFUSAL);
   }
   // BOS-2709: a code approval of a change to an owner screen (web pages and components) carries a "New words:" line,
   // "none" or the words, each of which is in the owner terms list. BOS-3262: Boss Man's own screens and terms list, so only

@@ -43,12 +43,15 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   spend_rate_alerted: "an alert marker",
   spend_reconcile_raised: "an alert marker",
   "unblocked-catchup": "a card marker",
+  "starter-job": "a once-only marker naming the standing ticket this company's server made for a starter job (BOS-3264)",
   // Not settings rows: rate counters and card keys that happen to be shaped like one.
   act: "a portal rate counter, not a setting",
   idea: "a portal rate counter, not a setting",
   mail: "a portal rate counter, not a setting",
   portal: "a portal rate counter, not a setting",
   "spend-reconcile": "a card dedupe key, not a setting",
+  fault: "a stuck-work fault card's group key, not a setting",
+  "fault-cap": "a card dedupe key, not a setting",
 };
 
 /**

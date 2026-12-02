@@ -614,10 +614,10 @@ function PackView({ company, pack, rows, onChanged, onPick, onClose }: { company
 }
 
 const PROPOSALS_PAGE = 50;
-type ProposalRow = { id: string; name: string; source: "draft" | "link" | "retro"; status: string; verdict: string | null; reviewRequired: boolean; overridden: boolean; createdAt: string };
+type ProposalRow = { id: string; name: string; source: "draft" | "link" | "retro"; status: string; verdict: string | null; reviewRequired: boolean; reviewBy?: "reviewer" | "ceo" | "owner"; overridden: boolean; createdAt: string };
 const PROPOSAL_STATUS: Record<string, string> = {
   proposed: "Waiting",
-  in_review: "With the Security Reviewer",
+  in_review: "Being reviewed",
   awaiting_owner: "Waiting for your decision",
   installed: "Added",
   rejected: "Not added",
@@ -640,7 +640,7 @@ function Proposals({ companyId }: { companyId: string }) {
         {rows.map((p) => (
           <li key={p.id}>
             <span className="mono">{p.name}</span> · {p.source === "link" ? "from the internet" : p.source === "retro" ? "from a workflow retro" : "CEO draft"} · {PROPOSAL_STATUS[p.status] ?? p.status}
-            {` · security review: ${p.verdict ? p.verdict.replace("_", " ") : "pending"}`}
+            {p.reviewBy === "owner" ? " · not reviewed: you decide" : ` · ${p.reviewBy === "ceo" ? "review by the CEO (no Security Reviewer)" : "security review"}: ${p.verdict ? p.verdict.replace("_", " ") : "pending"}`}
             {p.overridden ? " · added against the reviewer's advice" : ""}
             {p.status === "awaiting_owner" ? <> · <a href="#/decisions">Decide</a></> : null}
           </li>

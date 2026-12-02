@@ -7,7 +7,8 @@
 import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
-import { decisions, features, reviewHolds, reviewRequests, runners, runs, secrets, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { decisions, features, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { signoffClearedReason } from "./signoff.js";
 import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
@@ -20,6 +21,8 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { expectationMetReason, updateWaitGoneReason } from "./stuck-ledger.js";
+import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
 export type ClearWhen =
@@ -81,6 +84,8 @@ export type ClearWhen =
   | { kind: "costBackInBand"; companyId: string }
   /** The monthly spend reconciliation's card (BOS-3207): the month is back in band, or it is over (a month after it). */
   | { kind: "spendReconcileClosed"; companyId: string; month: string }
+  /** The held-cost-repair card (BOS-3206): the owner applied the correction anyway, so the held marker is gone. */
+  | { kind: "costRepairReleased"; companyId: string }
   /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
   | { kind: "idleSlotsGone"; companyId: string }
   /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
@@ -93,7 +98,11 @@ export type ClearWhen =
   /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
-  | { kind: "holdClosed"; holdId: string };
+  | { kind: "holdClosed"; holdId: string }
+  /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
+  | { kind: "expectationMet"; expectationId: string }
+  /** DR-085 (BOS-3245): an overdue update wait's fault: that wait (kind and start) is no longer on. */
+  | { kind: "updateWaitGone"; waitKind: string; since: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -166,6 +175,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "spendReconcileClosed":
         if (typeof c.companyId === "string" && typeof c.month === "string") out.push({ kind: "spendReconcileClosed", companyId: c.companyId, month: c.month });
         break;
+      case "costRepairReleased":
+        if (typeof c.companyId === "string") out.push({ kind: "costRepairReleased", companyId: c.companyId });
+        break;
       case "idleSlotsGone":
         if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
         break;
@@ -186,6 +198,12 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "holdClosed":
         if (typeof c.holdId === "string") out.push({ kind: "holdClosed", holdId: c.holdId });
+        break;
+      case "expectationMet":
+        if (typeof c.expectationId === "string") out.push({ kind: "expectationMet", expectationId: c.expectationId });
+        break;
+      case "updateWaitGone":
+        if (typeof c.waitKind === "string" && typeof c.since === "string") out.push({ kind: "updateWaitGone", waitKind: c.waitKind, since: c.since });
         break;
       default:
         break;
@@ -238,6 +256,8 @@ export type AlertClearingDeps = {
   landingTurnHeld?: (companyId: string, ticketId: string) => Promise<boolean>;
   /** The commit this server was built from (BOSSMAN_COMMIT); without it a "server has commit" condition never clears. */
   liveCommit?: () => string | null;
+  /** DR-085: the live update waits with the landing facts (app.ts currentUpdateWaits); absent: activeWaits(db) alone. */
+  updateWaits?: () => Promise<ActiveWait[]>;
   now?: () => Date;
 };
 
@@ -360,6 +380,11 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backInBandReason(db, c.companyId, card.createdAt);
       case "spendReconcileClosed":
         return reconcileClosedReason(db, c.companyId, c.month, now());
+      case "costRepairReleased": {
+        // The correction applies (the held marker is gone), so nothing is waiting on the figure any more.
+        const [held] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, COST_REPAIR_HELD));
+        return held ? null : "the held cost correction was applied";
+      }
       case "idleSlotsGone":
         return idleSlotsGoneReason(db, c.companyId, (deps.now ?? (() => new Date()))());
       case "sweepStepOk":
@@ -376,6 +401,10 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!h) return "the hold is no longer on record";
         return h.status === "open" ? null : `the hold was ${h.status}${h.closedBy ? ` by ${h.closedBy}` : ""}`;
       }
+      case "expectationMet":
+        return expectationMetReason(db, c.expectationId, now(), deps.updateWaits);
+      case "updateWaitGone":
+        return updateWaitGoneReason(db, c.waitKind, c.since, deps.updateWaits);
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
         return (await deps.landingTurnHeld(c.companyId, c.ticketId)) ? null : "that ticket no longer holds the landing turn";

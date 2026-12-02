@@ -1,6 +1,7 @@
-import { and, count, desc, eq, gte, lt, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, gte, isNotNull, isNull, lt, notInArray, sql, type SQL } from "drizzle-orm";
 import {
   billingCycle,
+  bossCallerLabel,
   boundsAsEpoch,
   budgetStatus,
   creditStatus,
@@ -589,6 +590,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * "Who used it": this source's last 7 days from its cost events, split by agent and by project. Each row has plan
      * tokens (input + output), pay-as-you-go spend and its share of the source's total; the top 5 of each split show
      * and "everyone else" sums the rest. Engagement work counts under the charged company and project (R26).
+     * Boss Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, by what made the call, and
+     * kept out of the agent and project splits so no agent looks like it spent them.
      */
     async whoUsedIt(id: string, now = new Date(), days = 7, top = 5) {
       const since = new Date(now.getTime() - days * 86_400_000);
@@ -599,12 +602,20 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const [total] = await db.select({ tokens, micros }).from(costEvents).where(where);
       const totalTokens = Number(total?.tokens ?? 0);
       const totalMicros = Number(total?.micros ?? 0);
-      if (totalTokens <= 0 && totalMicros <= 0) return { days, totalTokens: 0, totalMicros: 0, agents: [], projects: [] };
+      if (totalTokens <= 0 && totalMicros <= 0) return { days, totalTokens: 0, totalMicros: 0, agents: [], projects: [], bossCalls: [] };
+      // Boss Man's own calls (BOS-3334): held apart from the agent and project splits, grouped by what made them.
+      const bossRows = await db
+        .select({ caller: costEvents.caller, tokens, micros })
+        .from(costEvents)
+        .where(and(where, isNotNull(costEvents.caller)))
+        .groupBy(costEvents.caller);
+      // The agent and project splits count only agent-run cost: a caller-labelled row would otherwise land under "No project".
+      const runWhere = and(where, isNull(costEvents.caller));
       const agentRows = await db
         .select({ key: costEvents.agentId, name: agents.name, tokens, micros, engaged })
         .from(costEvents)
         .leftJoin(agents, eq(agents.id, costEvents.agentId))
-        .where(where)
+        .where(runWhere)
         .groupBy(costEvents.agentId, agents.name);
       const projectKey = sql<string | null>`coalesce(${costEvents.chargedProjectId}, ${costEvents.projectId})`;
       const projectRows = await db
@@ -612,7 +623,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .from(costEvents)
         .leftJoin(projects, eq(projects.id, projectKey))
         .leftJoin(companies, eq(companies.id, sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId})`))
-        .where(where)
+        .where(runWhere)
         .groupBy(projectKey, projects.name, companies.name);
       // One basis for order and share, so the column adds to 100%: spend when the source has any, else tokens.
       const bySpend = totalMicros > 0;
@@ -628,7 +639,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       };
       const a = shape(agentRows, "Unknown agent");
       const p = shape(projectRows, "No project");
-      return { days, totalTokens, totalMicros, agents: a.rows, agentsOthers: a.others, projects: p.rows, projectsOthers: p.others };
+      const bossCalls = bossRows
+        .map((r) => ({ caller: r.caller!, label: bossCallerLabel(r.caller) ?? r.caller!, tokens: Number(r.tokens), costMicros: Number(r.micros), share: share({ tokens: Number(r.tokens), micros: Number(r.micros) }) }))
+        .sort((x, y) => (bySpend ? y.costMicros - x.costMicros : y.tokens - x.tokens));
+      return { days, totalTokens, totalMicros, agents: a.rows, agentsOthers: a.others, projects: p.rows, projectsOthers: p.others, bossCalls };
     },
 
     /**

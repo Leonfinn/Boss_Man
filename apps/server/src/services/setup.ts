@@ -1,9 +1,10 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { CONNECT_ENV_NAMES, DEFAULT_TOGGLES } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
+import { record } from "./activity.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -29,7 +30,9 @@ export function formatSetupDuration(minutes: number): string {
  */
 const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN", ...CONNECT_ENV_NAMES];
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean }) {
+type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
+
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput) => Promise<{ id: string; name: string }> }) {
   return {
     async progress(): Promise<SetupProgress> {
       const read = async (): Promise<SetupProgress> => {
@@ -142,5 +145,93 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         { id: "merged", label: "First task finished", done: (finished?.n ?? 0) > 0 },
       ];
     },
+
+    /**
+     * The starter team a company is offered on the setup guide (BOS-3258): the four base roles plus the purpose's
+     * extra roles. A company with no purpose has no card, so an existing company is never offered one.
+     */
+    async starterTeam(companyId: string) {
+      const [c] = await db.select({ purpose: companies.purpose }).from(companies).where(eq(companies.id, companyId));
+      if (!c) return null;
+      if (!c.purpose) return { purpose: null, roles: [] as StarterRole[], hired: false };
+      const roles = starterRolesFor(c.purpose);
+      // Done once every role it would hire is already on the team and running (the owner may have hired some
+      // elsewhere), so the card stops asking; a partly-hired team keeps the card so the rest can go in one press. The
+      // Wiki Maintainer a new company starts with is paused, so it does not count until it is started here.
+      const team = await db.select({ template: agents.template, duty: agents.duty, id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const has = (role: StarterRole) => team.some((a) => !a.paused && roleMatch(role, a));
+      return { purpose: c.purpose, roles, hired: roles.every(has) };
+    },
+
+    /** The one-press starter team (BOS-3258): see hireStarterTeam below. */
+    async hireStarterTeam(companyId: string, ids: string[]) {
+      return hireStarterTeam(db, companyId, ids, deps.hire);
+    },
   };
+}
+
+/** Whether an agent on the team already fills a starter role: by its hire template, or (a plain role) by its duty. */
+function roleMatch(role: StarterRole, a: { template: string | null; duty: string | null }): boolean {
+  if (role.template) return a.template === role.template;
+  return !!role.duty && a.duty === role.duty;
+}
+
+type StarterHire = { id: string; name: string };
+type HireResult = { hired: string[]; skipped: string[]; secondReader: string | null } | { error: "not_found" | "no_purpose" | "nothing_ticked" | "no_model" | "unknown_roles"; unknown?: string[] };
+
+/**
+ * The one-press starter team (BOS-3258): hire the ticked roles on the company's normal model setup, start the Wiki
+ * Maintainer, and name the second reader in the review policy so medium-risk work no longer goes to the CEO. Every
+ * role is hired as the CEO already runs (same harness, provider, model and funding), so no extra provider is switched
+ * on. The owner approving the card is the approval, so nothing waits: no role is paused. Each role already on the team
+ * is left alone, so a second press never makes a second copy.
+ */
+async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (companyId: string, input: StarterHireInput) => Promise<StarterHire>): Promise<HireResult> {
+  const [c] = await db.select({ purpose: companies.purpose, policy: companies.reviewPolicy }).from(companies).where(eq(companies.id, companyId));
+  if (!c) return { error: "not_found" };
+  if (!c.purpose) return { error: "no_purpose" };
+  const wanted = new Set(ids);
+  const all = starterRolesFor(c.purpose);
+  const picked = all.filter((r) => wanted.has(r.id));
+  const unknown = [...wanted].filter((id) => !all.some((r) => r.id === id));
+  if (unknown.length) return { error: "unknown_roles", unknown };
+  if (!picked.length) return { error: "nothing_ticked" };
+  // The company's normal model: the CEO is set up first, and every starter role runs on the same setup.
+  const [ceo] = await db.select({ agentKind: agents.agentKind, model: agents.model, thinking: agents.thinking, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+  if (!ceo?.fundingSourceId) return { error: "no_model" };
+
+  const hired: string[] = [];
+  const skipped: string[] = [];
+  let secondReaderId: string | null = null;
+  const team = await db.select({ id: agents.id, template: agents.template, duty: agents.duty, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+  const find = (role: StarterRole) => team.find((a) => roleMatch(role, a));
+  for (const role of picked) {
+    const existing = find(role);
+    // The Wiki Maintainer a new company starts with is paused with no model: the approval starts it on the normal
+    // model rather than skipping it. Any other role already on the team is left alone, so no second copy is made.
+    if (existing && !(role.id === "wiki-maintainer" && existing.paused)) {
+      if (role.secondReader) secondReaderId = existing.id;
+      skipped.push(role.name);
+      continue;
+    }
+    if (existing) {
+      // The paused Wiki Maintainer: give it the normal model and start it. Its row is updated directly because it is
+      // already hired (hiring again would make a second one), and it has no model to pick or watchdog to claim.
+      await db.update(agents).set({ agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId, paused: false }).where(eq(agents.id, existing.id));
+      hired.push(role.name);
+      continue;
+    }
+    const tpl = role.template ? AGENT_TEMPLATES.find((t) => t.id === role.template) : undefined;
+    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? role.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId, duty: tpl?.duty ?? role.duty ?? null });
+    hired.push(made.name);
+    if (role.secondReader) secondReaderId = made.id;
+  }
+  // Name the second reader for medium-risk code reviews, so a medium ticket no longer waits for the CEO. Only when a
+  // second reader was just hired or found: if the owner left it unticked, the policy is left as it is.
+  if (secondReaderId) {
+    const policy: ReviewPolicy = { ...(c.policy ?? DEFAULT_REVIEW_POLICY), medium: { ...(c.policy ?? DEFAULT_REVIEW_POLICY).medium, reviewer: secondReaderId } };
+    await db.update(companies).set({ reviewPolicy: policy }).where(eq(companies.id, companyId));
+  }
+  if (hired.length) await record(db, { companyId, kind: "settings", summary: `Owner set up the starter team: ${hired.join(", ")}` });
+  return { hired, skipped, secondReader: secondReaderId };
 }

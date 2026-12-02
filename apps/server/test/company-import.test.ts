@@ -86,8 +86,10 @@ describe("company import (docs/11, step 2)", () => {
     expect(((await req("GET", "/api/secrets")).json() as unknown[]).length).toBe(1);
     const wiki = (await req("GET", `/api/companies/${companyId}/wiki`)).json();
     expect(JSON.stringify(wiki)).toContain("Deploy");
+    // BOS-3269: the import raises no separate card; its one ordered "Finish moving in" list stands in its place.
     const decisions = JSON.stringify((await req("GET", "/api/decisions")).json());
-    expect(decisions).toContain("Holiday Hours Copy was imported");
+    expect(decisions).not.toContain("Holiday Hours Copy was imported");
+    expect((await req("GET", `/api/companies/${companyId}/import-checklist`)).statusCode).toBe(200);
   });
 
   // BOS-763: standing rules travel as plain text and the checklist lists them.
@@ -698,5 +700,162 @@ describe("imported Blocked and Review tickets are parked (BOS-3254)", () => {
     const cards = JSON.stringify((await req("GET", "/api/decisions")).json());
     expect(cards).not.toContain("Approve and merge");
     expect(cards).not.toContain("sign-off");
+  });
+});
+
+// BOS-3269: an import leaves one ordered "Finish moving in" list on the company page instead of a handful of separate
+// cards. Each step ticks itself from live facts; a company imported before this change gets no list and keeps its cards.
+describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
+  const packageBytes = () => {
+    const secrets = [
+      { name: "Gitea token", kind: "generic", envName: "GITEA_TOKEN", agents: ["builder", "fixer"] },
+      { name: "Deploy key", kind: "generic", envName: "DEPLOY_KEY", agents: [] },
+      { name: "Mail key", kind: "generic", envName: "MAIL_KEY", agents: [] },
+    ];
+    const tickets = [
+      { ref: "OLD-1", project: "ops", title: "Parked blocked", state: "blocked", waitsOn: ["GONE-9"] },
+      { ref: "OLD-2", project: "ops", title: "Parked review", state: "review" },
+      { ref: "OLD-3", project: "ops", title: "Ready ticket", state: "ready" },
+      { ref: "OLD-4", project: "ops", title: "Backlog ticket", state: "backlog" },
+    ];
+    return Buffer.from(
+      zipSync({
+        "manifest.json": strToU8('{"format":"bossman-company/1"}'),
+        "company.json": strToU8('{"name":"Moving Co"}'),
+        "agents/builder/agent.json": strToU8('{"name":"Builder","role":"worker","agentKind":"claude"}'),
+        "agents/fixer/agent.json": strToU8('{"name":"Fixer","role":"worker","agentKind":"claude"}'),
+        "projects/ops/project.json": strToU8(JSON.stringify({ name: "Ops", columns: ["backlog", "ready", "in_progress", "blocked", "review", "done"].map((systemState) => ({ name: systemState, systemState })) })),
+        "secrets.json": strToU8(JSON.stringify(secrets)),
+        "tickets.jsonl": strToU8(tickets.map((t) => JSON.stringify(t)).join("\n") + "\n"),
+      }),
+    ).toString("base64");
+  };
+
+  it("shows one list of five steps in order and raises no import card", async () => {
+    const { req } = await setup();
+    const res = await req("POST", "/api/companies/import", { zip: packageBytes(), name: "Moving Co" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+
+    // No separate "Left to do" card for the import.
+    const cards = JSON.stringify((await req("GET", "/api/decisions")).json());
+    expect(cards).not.toContain("Left to do");
+
+    const list = (await req("GET", `/api/companies/${companyId}/import-checklist`)).json() as { steps: Array<{ id: string; done: boolean; lines: string[] }>; done: number; total: number };
+    expect(list.steps.map((s) => s.id)).toEqual(["secrets", "funding", "unpause", "network", "tickets"]);
+    expect(list.total).toBe(5);
+    // The first four all need the owner; network had nothing private in this package, so it starts ticked.
+    expect(Object.fromEntries(list.steps.map((s) => [s.id, s.done]))).toEqual({ secrets: false, funding: false, unpause: false, network: true, tickets: false });
+    const secretsStep = list.steps.find((s) => s.id === "secrets")!;
+    // Each secret is named by name and env name only, never a value.
+    expect(secretsStep.lines).toEqual(["Gitea token (as GITEA_TOKEN, for Builder, Fixer)", "Deploy key (as DEPLOY_KEY)", "Mail key (as MAIL_KEY)"]);
+    expect(JSON.stringify(list)).not.toContain("sk-");
+    expect(list.steps.find((s) => s.id === "tickets")!.lines).toEqual(["OLD-1: Parked blocked", "OLD-2: Parked review"]);
+  });
+
+  it("ticks each step by itself once the owner does it", async () => {
+    const { req } = await setup();
+    const res = await req("POST", "/api/companies/import", { zip: packageBytes(), name: "Moving Co" });
+    const { companyId } = res.json() as { companyId: string };
+    const step = async (id: string) => ((await req("GET", `/api/companies/${companyId}/import-checklist`)).json() as { steps: Array<{ id: string; done: boolean }> }).steps.find((s) => s.id === id)!.done;
+
+    // (1) Type in each secret and grant it as its env name.
+    for (const [name, env] of [["Gitea token", "GITEA_TOKEN"], ["Deploy key", "DEPLOY_KEY"], ["Mail key", "MAIL_KEY"]]) {
+      const secret = (await req("POST", "/api/secrets", { name, kind: "generic", value: "value-not-shown-123" })).json().secret.id as string;
+      expect((await req("POST", `/api/secrets/${secret}/grants`, { companyId, envName: env })).statusCode).toBe(201);
+    }
+    expect(await step("secrets")).toBe(true);
+
+    // (2) Give each imported agent a funding source.
+    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const team = ((await req("GET", "/api/companies")).json() as Array<{ id: string; agents: Array<{ id: string; name: string }> }>).find((c) => c.id === companyId)!.agents;
+    for (const a of team) expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id })).statusCode).toBe(200);
+    expect(await step("funding")).toBe(true);
+
+    // (3) Unpause each imported agent.
+    for (const a of team) expect((await req("PATCH", `/api/agents/${a.id}`, { paused: false })).statusCode).toBe(200);
+    expect(await step("unpause")).toBe(true);
+
+    // (5) Release the parked tickets: move each out of Backlog.
+    const board = (await req("GET", `/api/companies/${companyId}/dashboard`)).json() as { recentTickets: Array<{ id: string; title: string }> };
+    const parkedIds = ["Parked blocked", "Parked review"].map((title) => board.recentTickets.find((t) => t.title === title)!.id);
+    for (const id of parkedIds) expect((await req("POST", `/api/tickets/${id}/state`, { state: "ready" })).statusCode).toBe(200);
+    expect(await step("tickets")).toBe(true);
+
+    // Network had nothing private in this package, so it starts ticked.
+    expect(await step("network")).toBe(true);
+  });
+
+  it("shows no list (404) for a company that wasn't imported after this change", async () => {
+    const { req } = await setup();
+    // An ordinary company (never imported) has no list.
+    const { company } = (await req("POST", "/api/companies", { name: "Plain Co" })).json() as { company: { id: string } };
+    expect((await req("GET", `/api/companies/${company.id}/import-checklist`)).statusCode).toBe(404);
+  });
+
+  // BOS-3269 review: the list must be able to finish. A renamed or deleted agent still ticks, and the owner can skip a
+  // step or hide the list for the things they've chosen not to do, rather than a card that nags for good.
+  const importMoving = async (req: Awaited<ReturnType<typeof setup>>["req"]) => {
+    const res = await req("POST", "/api/companies/import", { zip: packageBytes(), name: "Moving Co" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const step = async (id: string) => ((await req("GET", `/api/companies/${companyId}/import-checklist`)).json() as { steps: Array<{ id: string; done: boolean }> }).steps.find((s) => s.id === id)!.done;
+    const agentsOf = async () => ((await req("GET", "/api/companies")).json() as Array<{ id: string; agents: Array<{ id: string; name: string }> }>).find((c) => c.id === companyId)!.agents;
+    return { companyId, step, agentsOf };
+  };
+
+  it("still ticks the unpause and funding steps after an imported agent is renamed", async () => {
+    const { req } = await setup();
+    const { companyId, step, agentsOf } = await importMoving(req);
+    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    for (const a of await agentsOf()) {
+      expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id, paused: false })).statusCode).toBe(200);
+    }
+    // Rename one after it was funded and unpaused: matched by id, the steps stay done rather than reopening.
+    const [first] = await agentsOf();
+    expect((await req("PATCH", `/api/agents/${first!.id}`, { name: `${first!.name} the Second` })).statusCode).toBe(200);
+    expect(await step("funding")).toBe(true);
+    expect(await step("unpause")).toBe(true);
+    expect(companyId).toBeTruthy();
+  });
+
+  it("treats an imported agent that was retired or deleted as done", async () => {
+    const { req } = await setup();
+    const { step, agentsOf } = await importMoving(req);
+    for (const a of await agentsOf()) expect((await req("POST", `/api/agents/${a.id}/retire`)).statusCode).toBe(200);
+    // With every agent retired the owner doesn't want any of them working or funded, so both steps are done.
+    expect(await step("funding")).toBe(true);
+    expect(await step("unpause")).toBe(true);
+  });
+
+  it("lets the owner skip one step they chose not to do, and hide the whole list", async () => {
+    const { req } = await setup();
+    const { companyId, step } = await importMoving(req);
+    // Leave one imported agent paused on purpose: the owner skips the unpause step, and it ticks.
+    expect(await step("unpause")).toBe(false);
+    expect((await req("POST", `/api/companies/${companyId}/import-checklist/skip`, { step: "unpause" })).statusCode).toBe(200);
+    expect(await step("unpause")).toBe(true);
+    // Hide the list: it disappears for good, even with other steps still open.
+    expect((await req("POST", `/api/companies/${companyId}/import-checklist/dismiss`, {})).statusCode).toBe(200);
+    expect((await req("GET", `/api/companies/${companyId}/import-checklist`)).statusCode).toBe(404);
+  });
+
+  it("lets the owner skip the parked-tickets step they chose to leave in Backlog", async () => {
+    const { req } = await setup();
+    const { companyId, step } = await importMoving(req);
+    // Both parked tickets stay in Backlog on purpose: skipping the step ticks it without touching the tickets.
+    expect(await step("tickets")).toBe(false);
+    expect((await req("POST", `/api/companies/${companyId}/import-checklist/skip`, { step: "tickets" })).statusCode).toBe(200);
+    expect(await step("tickets")).toBe(true);
+  });
+
+  it("raises no list for a company imported before this change (importedAt null)", async () => {
+    const { req } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Old Import Co" })).json() as { company: { id: string } };
+    // A company that exists but was never imported after this change gets a 404 and no list, so an older import keeps
+    // whatever cards it had instead of growing a new checklist.
+    const res = await req("GET", `/api/companies/${company.id}/import-checklist`);
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual({ error: "not_found" });
   });
 });

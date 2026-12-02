@@ -57,6 +57,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bwatching\b/i,
   },
   {
+    // BOS-2919: the Docker build cache on the Server health panel (the deployer's `docker system df` reading).
+    id: "rebuild-leftovers",
+    term: "Rebuild leftovers",
+    meaning: "Pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.",
+    pattern: /\brebuild leftovers\b/i,
+  },
+  {
     // BOS-2965, BOS-3160: the live half of the Watching lane, never the lane's total.
     id: "checking-live",
     term: "Checking live",
@@ -88,6 +95,38 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     term: "Preset",
     meaning: "A set of starting values a choice fills in for you, such as the toggles a purpose sets. A preset is never final: you can change any value it set, and your change stays.",
     pattern: /\bpresets?\b/i,
+  },
+  {
+    // BOS-3258: the setup guide's one-card offer of the team a new company needs.
+    id: "starter-team",
+    term: "Starter team",
+    meaning: "The people a new company is offered in one go right after you pick what it is for: a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer, plus the roles your purpose adds. They are all ticked, and you can untick anyone before hiring them together.",
+    pattern: /\bstarter team\b/i,
+  },
+  {
+    id: "second-reviewer",
+    term: "Second reviewer",
+    meaning: "The person who reads medium-sized work before it goes in, so it no longer waits for you. For a company that works on code it is the Senior Developer; for the others it is a plain reviewer who follows the purpose's own review.",
+    pattern: /\bsecond review(er)?\b/i,
+  },
+  {
+    // BOS-3334: the Funding card lists what Boss Man spends on its own calls, not only its agents' runs.
+    id: "boss-man-itself",
+    term: "Boss Man itself (not an agent run)",
+    meaning: "Spending Boss Man makes on its own rather than through one of your agents: the search that finds wiki pages and past answers by meaning, and the optional second opinion on a permission card. It is counted on the funding source whose key those calls use.",
+    pattern: /\bboss man itself\b/i,
+  },
+  {
+    id: "wiki-search-embeddings",
+    term: "Wiki search embeddings",
+    meaning: "The paid calls behind the wiki's meaning search: each page and piece of text is turned into a list of numbers (an embedding) once, by the company's chosen provider, so search can find close matches even when the words differ.",
+    pattern: /\bwiki search embeddings\b/i,
+  },
+  {
+    id: "permission-second-opinion",
+    term: "Permission second opinion",
+    meaning: "An optional paid call to a model that reads each permission card and gives its own allow-or-deny view before the card reaches you. Off unless you turn it on.",
+    pattern: /\bpermission second opinion\b/i,
   },
 ];
 

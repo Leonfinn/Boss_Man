@@ -6,7 +6,7 @@ import { checkRequestService, CheckRequestError } from "./services/check-request
 import { checkQueue } from "./services/check-queue.js";
 import { setKeyResultValue } from "./services/key-result-readings.js";
 import { failedChecksText } from "./services/check-failures.js";
-import { changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
+import { changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planSummaryCheck, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -77,6 +77,7 @@ import type { serverStatusService } from "./services/server-status.js";
 import { ADDONS, type AddonFacts } from "./services/addons.js";
 import { CAP, criteriaWarning, criterionArg, criterionAt, criterionLines, cut, fail, findProject, FIXES_LIVE_HELP, managerIn, REF, refsOf, stagingTexts, stagingWarning, STATES, text, thinTicketWarning, TREE_REASON, TREE_ROOT_LINE, treeRefusal, urgentHeldMessage, withNote, type Scope } from "./mcp-common.js";
 import { registerClearCheck, registerScheduleCheck, registerTicketAdmin, registerTicketMoves } from "./mcp-tickets.js";
+import { recordFaultPlan } from "./services/stuck-ledger.js";
 import { registerAgentAdminTools } from "./mcp-agent-admin.js";
 import { buildPaServer } from "./mcp-pa.js";
 import { registerRetro, registerWatchdog } from "./mcp-watchdog.js";
@@ -342,6 +343,21 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   );
 
   registerScheduleCheck(server, db, { work, review }, scope, hooks);
+
+  // DR-085 (BOS-3245): the fixer's answer to a stuck-work fault card. The decisions tool is the CEO's, and the fixer is usually a worker.
+  server.registerTool(
+    "fault",
+    {
+      description:
+        "Answer a stuck-work fault Boss Man raised to you (its wake names the fault id). Usually you just do the work: a run on the ticket, or the cause going away, closes the fault by itself. When it can't be done now, action plan says what you will do and by when (at most 24 hours ahead); that time becomes the fault's deadline, and if it is still stuck then, it goes to the CEO. Only the agent the fault is with now can answer.",
+      inputSchema: { action: z.enum(["plan"]), id: z.string().uuid(), plan: z.string().min(1).max(500), by: z.string().datetime({ offset: true }) },
+    },
+    async ({ id, plan, by }) => {
+      if (!scope.agentId) return fail("Only an agent can answer a fault.");
+      const refused = await recordFaultPlan(db, { companyId: scope.companyId, agentId: scope.agentId, decisionId: id, plan, by: new Date(by), now: new Date() });
+      return refused ? fail(refused) : text(`Recorded. The fault's deadline is now ${by}; if it is still stuck then, it goes to the CEO.`);
+    },
+  );
 
   server.registerTool(
     "request_check",
@@ -661,7 +677,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "submit_plan",
     {
-      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
+      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
       inputSchema: { ticketId: z.string().uuid(), plan: z.string().min(1).max(40000) },
     },
     async ({ ticketId, plan }) => {
@@ -671,6 +687,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       if (t.planApprovedAt) return fail("This ticket's plan is already approved; go ahead with it.");
       // BOS-1571: the approver sees how the owner lives with it before any code is written.
       if (usabilityGated(t) && !realUseWalkthrough(plan)) return fail(PLAN_REAL_USE_REFUSAL);
+      // BOS-3339 (DR-086): the card opens with the planner's plain words, so a plan without them never becomes a card.
+      const summary = planSummaryCheck(plan, t.title, "call submit_plan again");
+      if (!summary.ok) return fail(summary.refusal);
       const reviewWrite = await reviewTicketWriteRefusal(db, scope.companyId, ticketId, scope.agentId);
       if (reviewWrite) return fail(reviewWrite);
       let d: { id: string };
@@ -683,6 +702,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           recommended: APPROVE_PLAN,
           blocksTicketId: ticketId,
           plan,
+          ownerSummary: summary.summary,
         });
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
@@ -925,9 +945,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "runs",
     {
       description:
-        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price.",
+        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets.",
       inputSchema: {
-        action: z.enum(["list", "message", "stop", "history"]),
+        action: z.enum(["list", "message", "stop", "history", "cost"]),
         from: z.string().max(40).optional(),
         to: z.string().max(40).optional(),
         limit: z.number().int().min(1).max(500).optional(),
@@ -939,6 +959,20 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async (input) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role, name: agents.name, template: agents.template }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+      if (input.action === "cost") {
+        // BOS-3313: the per-turn cost data was readable only through the owner-only route, so neither the CEO nor
+        // its Data & Analytics agent could show it. Same read, same readers as history, and the run must be ours.
+        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read a run's cost records.");
+        if (!input.runId) return fail("Give the runId.");
+        try {
+          const data = await runs.costEvents(input.runId);
+          if (data.run.companyId !== scope.companyId) return fail("That run is not in your company.");
+          return text(JSON.stringify(data));
+        } catch (err) {
+          if (err instanceof RunError) return fail(err.message);
+          throw err;
+        }
+      }
       if (input.action === "history") {
         if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read finished runs.");
         const to = input.to ? new Date(input.to) : new Date();

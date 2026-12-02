@@ -85,7 +85,7 @@ export function teamCostLine(kinds: string[], names: string[]): string {
   return `On your ${subNames.join(" and ")}, no extra cost; the rest are pay as you go, so you pay for the time they work`;
 }
 
-export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify; assignPlanned?: (companyId: string, hired: AgentRow, ticketIds: string[]) => Promise<unknown>; catalog?: Catalog } = {}) {
+export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify; assignPlanned?: (companyId: string, hired: AgentRow, ticketIds: string[]) => Promise<unknown>; catalog?: Catalog; /** BOS-3264: a role was just hired, so its starter regular jobs can be created. A failure here never undoes the hire. */ onHired?: (companyId: string, hired: AgentRow) => Promise<unknown> } = {}) {
   const now = opts.now ?? (() => new Date());
   const notify: Notify = opts.notify ?? (async () => undefined);
 
@@ -695,9 +695,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     },
 
     /** Hires an agent, optionally from a template; the template fills in what isn't given. */
-    async hire(companyId: string, input: { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; reportsTo?: string | null }, byAgentId: string | null = null) {
+    async hire(companyId: string, input: { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; reportsTo?: string | null; duty?: string | null }, byAgentId: string | null = null) {
       const tpl = input.template ? AGENT_TEMPLATES.find((x) => x.id === input.template) : undefined;
       if (input.template && !tpl) throw new AgentError(422, `There's no template called ${input.template}.`);
+      // A plain role (no template) may carry a duty so the starter-team card finds it on a later visit (BOS-3258).
       // A new agent's name is a speaker label in agent conversations too, so the rename rules apply (BOS-265 review).
       const problem = speakerNameProblem(input.name);
       if (problem) throw new AgentError(422, problem);
@@ -711,7 +712,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .insert(agents)
         .values({
           companyId,
-          duty: tpl?.duty ?? (becomesWatchdogScrumMaster ? SCRUM_MASTER : null),
+          duty: tpl?.duty ?? (becomesWatchdogScrumMaster ? SCRUM_MASTER : (input.duty ?? null)),
+          // A duty role starts paused for the owner to pick a model (the assistant); a role given a duty here already
+          // has a model, so the starter team brings it in ready (BOS-3258).
           paused: !!tpl?.duty,
           name: input.name,
           role: input.role ?? tpl?.role ?? "worker",
@@ -730,6 +733,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       await giveBuiltinsToAgent(db, companyId, a!.id, tpl?.id);
       await record(a!, "hired", null, { name: a!.name, title: a!.title, template: a!.template }, byAgentId);
       if (becomesWatchdogScrumMaster) await logActivity(db, { companyId, kind: "settings", summary: `${a!.name} was hired as the Scrum Master, so the watchdog's Scrum Master is now ${a!.name}`, detail: { scrumMasterAgentId: a!.id, previous: null, automatic: true } });
+      await Promise.resolve(opts.onHired?.(companyId, a!)).catch(() => undefined);
       return a!;
     },
 

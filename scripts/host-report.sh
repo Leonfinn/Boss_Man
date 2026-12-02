@@ -27,6 +27,9 @@
 #     `BOSSMAN_REPORT_DOCKER_DIR` (a root 700 folder of the exact text each `docker` call printed). With none of them
 #     (run by hand) this probes and reads docker itself, as it always did, into its own temporary folder that it
 #     removes; it never opens the deployer's state folder.
+#   - On a checkout root owns, this runs as `nobody` and cannot open a private .env (BOS-3347), so root also hands over the
+#     network guard's allow lines as `BOSSMAN_REPORT_NETGUARD_ENV` (found) and `BOSSMAN_REPORT_NETGUARD_LINES` (one
+#     `BOSSMAN_NETGUARD_ALLOW=...` line per line in the file). They go through the same host:port filter as a file read here.
 #   - It asks for no privilege and runs no deploy, build or check script.
 # Run it by hand with:
 #   bash scripts/host-report.sh
@@ -52,7 +55,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
       REPO | BOSSMAN_BACKUP_DIR | BOSSMAN_DATA | DOCKER_HOST | NTFY_BASE_URL | REPO_PROBE_SECONDS | COMPOSE_FILE | \
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
-        BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE)
+        BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -98,7 +101,7 @@ if [[ -f "$REPO/.env" ]]; then
     _k="${_k#"${_k%%[![:space:]]*}"}"; _k="${_k%"${_k##*[![:space:]]}"}"
     _k="${_k#export }"
     case $_k in REPO | BOSSMAN_BACKUP_DIR | BOSSMAN_DATA) [[ -n ${!_k:-} ]] || export "$_k=$_v" ;; esac
-  done < <(grep -E '^[[:space:]]*(export[[:space:]]+)?(REPO|BOSSMAN_BACKUP_DIR|BOSSMAN_DATA)[[:space:]]*=' "$REPO/.env" || true)
+  done < <(grep -sE '^[[:space:]]*(export[[:space:]]+)?(REPO|BOSSMAN_BACKUP_DIR|BOSSMAN_DATA)[[:space:]]*=' "$REPO/.env" || true) # -s: a private .env (root-owned checkout, run as nobody) is not an error
 fi
 REPO="${REPO:-$_here/..}" REPO="$(cd "$REPO" 2>/dev/null && pwd)" || { echo "host-report: no checkout at $REPO." >&2; exit 1; }
 # BOS-2890: this reporter never makes a folder of its own under the deployer's state folder (root 700, and the whole
@@ -125,7 +128,16 @@ export BOSSMAN_REPORT_DEPLOYER_SHA
 # a readable mode (the chmod below sets 644), and never one only its writer could read.
 umask 022
 
-g() { (umask 022; git -C "$REPO" "$@"); }
+# The deployer hands over the repo probe's result (BOSSMAN_REPORT_PROBE) when it runs this as root. On a checkout root
+# owns, root runs this as an unprivileged account that does not own it, and git refuses such a repo ("dubious
+# ownership"), so the one read this makes of it (`remote get-url`, to say how origin is reached) would show "no origin".
+# In that one case, and only then, name the checkout as safe: nothing here runs what the checkout's config names (the
+# ssh command is used only when no probe was handed over, below), and a by-hand run never takes this branch.
+if [[ -n ${BOSSMAN_REPORT_PROBE:-} ]]; then
+  g() { (umask 022; git -c safe.directory="$REPO" -C "$REPO" "$@"); }
+else
+  g() { (umask 022; git -C "$REPO" "$@"); }
+fi
 jstr() {
   local s=$1
   s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
@@ -188,6 +200,29 @@ docker_read() { # docker args...
   timeout 10 docker "$@" 2>/dev/null || true
 }
 dk_key() { printf 'docker.%s' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"; }
+# BOS-2919: docker reports sizes as text ("40.5GB", "512MB", "1.2kB", "12B"; reclaimable also carries "(38%)").
+# Turn one such figure into whole bytes (each unit is 1024 of the one below, docker's own decimal-ish steps), or empty
+# when it isn't a figure. Trailing " (38%)" is dropped. Used for `docker system df`'s Size and Reclaimable columns.
+docker_size_bytes() { # "40.5GB (38%)" -> bytes
+  local s=$1 unit num mult
+  s="${s%% (*}"                                   # drop a trailing " (38%)"
+  s="${s//[[:space:]]/}"
+  [[ $s =~ ^([0-9]+([.][0-9]+)?)([A-Za-z]*)$ ]] || return 0
+  num="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[3]}"
+  case $unit in
+    "" | B) mult=1 ;;
+    kB | KB | K) mult=1000 ;;
+    KiB) mult=1024 ;;
+    MB | M) mult=1000000 ;;
+    MiB) mult=1048576 ;;
+    GB | G) mult=1000000000 ;;
+    GiB) mult=1073741824 ;;
+    TB | T) mult=1000000000000 ;;
+    TiB) mult=1099511627776 ;;
+    *) return 0 ;;
+  esac
+  awk -v n="$num" -v m="$mult" 'BEGIN { printf "%.0f", n * m }'
+}
 env_value() { # key: the value of KEY in the checkout's .env (environment first); only called for keys on PORT_KEYS
   local v="${!1:-}"
   [[ -n $v ]] || v="$(grep -s "^$1=" "$REPO/.env" | tail -1 | cut -d= -f2- || true)"
@@ -367,7 +402,17 @@ host_extra_facts() {
   # (any token that isn't host:port is dropped), and no other key is read.
   local nlines="" nlsep="" nl tok toks tsep nc=0 envfound=false
   local -a ntoks
-  [[ -r $REPO/.env ]] && envfound=true
+  # BOS-3347: on a checkout root owns this runs as `nobody`, which cannot open a private .env. Root then read the file itself
+  # and handed over only the allow lines (BOSSMAN_REPORT_NETGUARD_ENV=found, BOSSMAN_REPORT_NETGUARD_LINES: one
+  # `BOSSMAN_NETGUARD_ALLOW=...` line per line in the file); they go through the same host:port filter below, so the file and
+  # every other key stay root's. With nothing handed over (an ordinary owner, or a by-hand run) the file is read here.
+  if [[ ${BOSSMAN_REPORT_NETGUARD_ENV:-} == found ]]; then
+    envfound=true
+    netguard_source() { printf '%s\n' "${BOSSMAN_REPORT_NETGUARD_LINES:-}" | grep -E '^BOSSMAN_NETGUARD_ALLOW=' || true; }
+  else
+    [[ -r $REPO/.env ]] && envfound=true
+    netguard_source() { grep -sE '^[[:space:]]*(export[[:space:]]+)?BOSSMAN_NETGUARD_ALLOW[[:space:]]*=' "$REPO/.env" || true; }
+  fi
   while IFS= read -r nl; do
     ((nc < 16)) || break
     nl="${nl#*=}"; nl="${nl%%[[:space:]]#*}"; nl="${nl//[\"\']/}"
@@ -375,7 +420,7 @@ host_extra_facts() {
     toks="" tsep=""
     for tok in "${ntoks[@]}"; do [[ $tok =~ ^[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$ ]] && { toks+="$tsep$(jstr "$tok")"; tsep=", "; }; done
     nlines+="${nlsep}[$toks]"; nlsep=", "; nc=$((nc + 1))
-  done < <(grep -sE '^[[:space:]]*(export[[:space:]]+)?BOSSMAN_NETGUARD_ALLOW[[:space:]]*=' "$REPO/.env" || true)
+  done < <(netguard_source)
   out+="$sep\"netguardEnv\": {\"envFound\": $envfound, \"lines\": [$nlines]}"
   # --- memory, in kB, from /proc/meminfo
   local mt ma
@@ -407,6 +452,41 @@ host_extra_facts() {
     adds+="$adsep$(jstr "$name"): $(jstr "$state")"; adsep=", "
   done
   out+="$sep\"addons\": {$adds}"
+  # --- BOS-2919: Docker's disk use from `docker system df`, so the disk-trend warning can name what grew (images,
+  # build cache, local volumes, containers), not just Boss Man's workspaces. One read with an explicit --format (Jane's
+  # BOS-2890 condition): one row per type, three tab-separated columns, so the text is the same on every Docker version.
+  # Each figure is turned into bytes here. A failed or unreadable read leaves the section out and records why, like
+  # repo.probeWhy; the rest of the report is untouched. Docker CLI only: no host paths, addresses or app names.
+  local df dfwhy="" dftype dfsize dfrecl img_s="" img_r="" bc_s="" bc_r="" vol_s="" vol_r="" con_s="" con_r=""
+  if [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]] || have_docker; then
+    df="$(docker_read system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}')" || df=""
+    while IFS=$'\t' read -r dftype dfsize dfrecl; do
+      [[ -n $dftype ]] || continue
+      local sb rb
+      sb="$(docker_size_bytes "${dfsize:-0}")" rb="$(docker_size_bytes "${dfrecl:-0}")"
+      [[ $sb =~ ^[0-9]+$ ]] || sb="" ; [[ $rb =~ ^[0-9]+$ ]] || rb=""
+      [[ -n $sb ]] || continue
+      case $dftype in
+        Images) img_s=$sb img_r="${rb:-0}" ;;
+        "Build Cache" | Build*) bc_s=$sb bc_r="${rb:-0}" ;;
+        "Local Volumes" | Local*) vol_s=$sb vol_r="${rb:-0}" ;;
+        Containers) con_s=$sb con_r="${rb:-0}" ;;
+      esac
+    done < <(printf '%s\n' "$df")
+    [[ -n $img_s || -n $bc_s || -n $vol_s || -n $con_s ]] || dfwhy="docker system df reported nothing this report can read"
+  else
+    dfwhy="docker is not installed, so its disk use is not known"
+  fi
+  if [[ -n $dfwhy ]]; then
+    out+="$sep\"docker\": {\"probeWhy\": $(jstr "$dfwhy")}"
+  else
+    local dparts=""
+    [[ -n $img_s ]] && dparts+="\"images\": {\"size\": $img_s, \"reclaimable\": ${img_r:-0}}"
+    [[ -n $bc_s ]] && dparts+="${dparts:+, }\"buildCache\": {\"size\": $bc_s, \"reclaimable\": ${bc_r:-0}}"
+    [[ -n $vol_s ]] && dparts+="${dparts:+, }\"volumes\": {\"size\": $vol_s, \"reclaimable\": ${vol_r:-0}}"
+    [[ -n $con_s ]] && dparts+="${dparts:+, }\"containers\": {\"size\": $con_s, \"reclaimable\": ${con_r:-0}}"
+    out+="$sep\"docker\": {$dparts}"
+  fi
   # --- read-only checks (DR-024), chosen by name from this fixed list
   # BOS-986: container_status counts only containers that are not running AND are meant to be. A one-shot setup or
   # init container that finished (exit 0, restart policy "no") is not a fault, and neither is the blue/green standby

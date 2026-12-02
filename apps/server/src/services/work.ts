@@ -37,6 +37,7 @@ import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
 import { checkQueue } from "./check-queue.js";
 import { workingHoursNotes } from "./working-hours-note.js";
+import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
 
 export { WorkError };
@@ -213,6 +214,8 @@ export type WorkHooks = {
   onFeature?: (featureId: string) => Promise<unknown>;
   /** The merges this process is running, with their phase (the review service's markers), so an approved card can say where it is. */
   runningMerges?: () => Array<{ ticketId: string; phase?: MergePhase }>;
+  /** BOS-3264: a project was added to a company, so a starter regular job that was waiting for a project can be created. A failure here never undoes the project. */
+  onProject?: (companyId: string) => Promise<unknown>;
   now?: () => Date;
 };
 
@@ -302,11 +305,13 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
-      return db.transaction(async (tx) => {
+      const created = await db.transaction(async (tx) => {
         const [p] = await tx.insert(projects).values({ companyId, name }).returning();
         await tx.insert(workflowColumns).values(columns.map((c, i) => ({ projectId: p!.id, name: c.name.trim(), systemState: c.systemState, wipLimit: c.wipLimit ?? null, position: i })));
         return p!;
       });
+      await Promise.resolve(hooks.onProject?.(companyId)).catch(() => undefined);
+      return created;
     },
 
     /** Replaces the board's columns. Tickets keep their state and move to the first column showing it. */
@@ -644,7 +649,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const featureP1 = featureId ? !!(await db.select({ p: features.priorityOne }).from(features).where(eq(features.id, featureId)))[0]?.p : false;
       const col = await placement(projectId, { columnId: input.columnId, state: input.state }, { overLimit: input.overLimit });
       // BOS-1571: a feature's ticket, or one with owner setup steps, carries the usability gate from the start.
-      const criteria = withUsabilityCriterion(input.acceptanceCriteria ?? [], { featureId, ownerSetup: input.ownerSetup, noCode: input.noCode });
+      const criteria = withUsabilityCriterion(input.acceptanceCriteria ?? [], { featureId, ownerSetup: input.ownerSetup, noCode: input.noCode, gateNoCode: input.noCode ? await purposeToggleOn(db, p.companyId, "usabilityGateNoCode") : false });
       const [t] = await db
         .insert(tickets)
         .values({
@@ -901,7 +906,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // usability gate; the write that makes it due adds it, so nobody has to remember it.
       if (!t.mergeCommit && (fields.featureId !== undefined || fields.ownerSetup !== undefined || fields.acceptanceCriteria !== undefined || fields.noCode !== undefined)) {
         const criteria = fields.acceptanceCriteria ?? readCriteria(t.acceptanceCriteria);
-        const gate = { featureId: fields.featureId !== undefined ? fields.featureId : t.featureId, ownerSetup: fields.ownerSetup !== undefined ? fields.ownerSetup : t.ownerSetup, noCode: fields.noCode ?? t.noCode };
+        const gate = { featureId: fields.featureId !== undefined ? fields.featureId : t.featureId, ownerSetup: fields.ownerSetup !== undefined ? fields.ownerSetup : t.ownerSetup, noCode: fields.noCode ?? t.noCode, gateNoCode: (fields.noCode ?? t.noCode) ? await purposeToggleOn(db, t.companyId, "usabilityGateNoCode") : false };
         if (addsUsabilityCriterion(criteria, gate)) fields.acceptanceCriteria = withUsabilityCriterion(criteria, gate);
       }
       if (dest) Object.assign(fields, { projectId: dest.id });

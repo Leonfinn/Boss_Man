@@ -72,6 +72,7 @@ case "$*" in
   "inspect -f {{.HostConfig.RestartPolicy.Name}}"*) echo unless-stopped ;;
   "inspect -f {{.State.StartedAt}}"*) echo 2026-01-01T00:00:00Z ;;
   "exec bm-ntfy-1 "*) echo 'ntfy_subscribers_total 2' ;;
+  "system df --format "*) printf 'Images\t40.5GB\t12GB (29%%)\nBuild Cache\t30GB\t30GB (100%%)\nLocal Volumes\t5GB\t1GB (20%%)\nContainers\t2GB\t500MB (24%%)\n' ;;
   *) echo 0 ;;
 esac
 FAKE
@@ -84,6 +85,13 @@ chmod +x "$K/bin/docker"
 # shellcheck disable=SC2016 # the fake's own script text, expanded when the fake runs
 printf '#!/usr/bin/env bash\n[[ ${1:-} =~ ^[0-9]+$ && ${2:-} == docker ]] && { shift; exec "$@"; }\nexec %q "$@"\n' "$(command -v timeout)" >"$K/bin/timeout"
 chmod +x "$K/bin/timeout"
+# The fake has no real `timeout` in it; if `timeout` resolves to this script, it drops the limit for docker. Check that
+# it does before relying on it: on a machine where `timeout` is a builtin or a shell function `command -v` hands back no
+# path to run, the wrapper would not mean what the comparison below assumes, and a real limit could kill root's reads
+# under load and report a phantom "missing read". This fails loudly with the reason instead.
+fake_timeout="$(env PATH="$K/bin:$PATH" bash -c 'command -v timeout' 2>/dev/null || true)" # test-lines-ok: the result is asserted below; a machine with no timeout prints nothing, which is the case it names
+[[ -x "$K/bin/timeout" && $fake_timeout == "$K/bin/timeout" ]] \
+  || fail "the fake docker timeout did not take effect (timeout resolves to '$fake_timeout'); the parity check needs a real timeout binary on PATH"
 sed "s#^export PATH=.*#export PATH=$K/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-keys.sh"
 : >"$K/reporter.log"
 (cd "$I/src" && FAKE_DOCKER_LOG="$K/reporter.log" BOSSMAN_REPORT_OUT=- bash scripts/host-report-keys.sh >"$K/by-hand.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed against the fake docker"; }
@@ -105,18 +113,35 @@ for a in mawk gawk original-awk busybox awk; do
   awk_dirs+=("$T/awk-$a")
 done
 ((${#awk_dirs[@]} > 0)) || fail "no awk found to test with"
+# One parity pass: run root's own function against the fake into a fresh folder, under the given awk folder, and return
+# the keys the reporter asked for that root never recorded. A real gap (a read the reporter makes but root's code never
+# makes) is deterministic, so it shows on every pass; a single rare miss (a read that did not finish on a heavily loaded
+# machine) does not. So each awk's comparison is run three times and only fails when a key is missing every time, so a
+# one-off miss cannot fail the build while a real one still does. (Three, not two: a full check has been seen to lose
+# this same two-read pair of the second container twice under load, so two passes were not enough.)
+root_parity() { # awkdir dir out-file -> prints the missing keys
+  local awkdir=$1 dir=$2 log=$3
+  mkdir -p "$dir"
+  (
+    eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
+    declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
+    PATH="$awkdir:$K/bin:$PATH" FAKE_DOCKER_LOG="$log" report_docker_facts "$dir"
+  )
+  local recorded
+  recorded="$(cd "$dir" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
+  comm -23 <(printf '%s\n' "$asked") <(printf '%s\n' "$recorded")
+}
 # Root's own function, taken from the deployer as it is (with the add-on list and the two helpers it uses), run once
 # under each awk. The last run (the machine's own `awk`) leaves the reads in $K/root that the steps below hand over.
 for d in "${awk_dirs[@]}"; do
   a="${d##*/awk-}"
   rm -rf "$K/root"; mkdir -p "$K/root"; : >"$K/root.log"
-  (
-    eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
-    declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
-    PATH="$d:$K/bin:$PATH" FAKE_DOCKER_LOG="$K/root.log" report_docker_facts "$K/root"
-  )
-  recorded="$(cd "$K/root" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
-  missing="$(comm -23 <(printf '%s\n' "$asked") <(printf '%s\n' "$recorded"))"
+  missing="$(root_parity "$d" "$K/root" "$K/root.log")"
+  for pass in 2 3; do
+    [[ -z $missing ]] && break
+    rm -rf "$K/root"; : >"$K/root$pass.log"
+    missing="$(root_parity "$d" "$K/root" "$K/root$pass.log")"
+  done
   [[ -z $missing ]] || fail "with $a as awk, the reporter asks for docker reads root never records (add them to report_docker_facts in host-deployer.sh, and keep its awk portable): $missing"
 done
 # And handed root's reads, the reporter says the same about the containers as when it read docker itself.
@@ -129,7 +154,78 @@ for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy":
   [[ $a == "$b" ]] || fail "handed root's reads, the $part section differs: by hand '$a', handed '$b'"
 done
 grep -qF '"unhealthy": 1' "$K/handed.json" || fail "the fake docker's unhealthy database was not counted"
-rm -f "$I/src/scripts/host-report-keys.sh"
+# 2c. BOS-2919: Docker's disk use from `docker system df`. The fake reports all four types with sizes and reclaimable; the
+# section names each with its size and reclaimable in bytes (40.5GB -> 40500000000, 12GB (29%) -> 12000000000). By hand
+# (docker itself) and handed root's read, the section is the same, so it is part of the parity above.
+has "$K/by-hand.json" '"docker": {"images": {"size": 40500000000, "reclaimable": 12000000000}, "buildCache": {"size": 30000000000, "reclaimable": 30000000000}, "volumes": {"size": 5000000000, "reclaimable": 1000000000}, "containers": {"size": 2000000000, "reclaimable": 500000000}}'
+has "$K/handed.json" '"docker": {"images": {"size": 40500000000, "reclaimable": 12000000000}'
+hasnt "$K/handed.json" '"docker": {"probeWhy"'
+# The once-a-day guard lives in root's read (report_docker_facts): its cache file and day stamp are written under state/.
+grep -q 'report-docker-df.txt' "$here/host-deployer.sh" || fail "root's docker read has no once-a-day cache for docker system df (BOS-2919)"
+# A docker that fails (or reports nothing) leaves the section out with a reason, and the rest of the report is untouched.
+KF="$T/kfail"; mkdir -p "$KF/bin"; printf '#!/usr/bin/env bash\ncase "$*" in "system df --format "*) exit 1 ;; *) printf "abc123def456\\tbm-db-1\\trunning\\tUp 2 hours (healthy)\\t2 hours ago\\tbm\\tdb\\t-\\t-\\n" ;; esac\n' >"$KF/bin/docker"; chmod +x "$KF/bin/docker"
+sed "s#^export PATH=.*#export PATH=$KF/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-kfail.sh"
+(cd "$I/src" && BOSSMAN_REPORT_OUT=- bash scripts/host-report-kfail.sh >"$T/kfail.json" 2>"$T/kfail.err") || { cat "$T/kfail.err"; fail "a failing docker system df made the whole report fail (BOS-2919)"; }
+has "$T/kfail.json" '"docker": {"probeWhy":'
+hasnt "$T/kfail.json" '"docker": {"images"'
+has "$T/kfail.json" '"container_status": {' # the rest of the report is still there
+rm -f "$I/src/scripts/host-report-keys.sh" "$I/src/scripts/host-report-kfail.sh"
+
+# 2d. BOS-2919: `report_docker_facts` reads `docker system df` at most once a day, does not retry a failed read every
+# tick, and never publishes a cache from another day (Dougal's infra review). Run the real function against a fake
+# docker that counts its `system df` calls, with a fake `date` that we set to control the day and the attempt hour.
+DD="$T/dfday"; mkdir -p "$DD/bin" "$DD/facts"
+cat >"$DD/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+if [[ $1 == system && $2 == df ]]; then
+  printf 'system df\n' >>"$FAKE_DF_CALLS"
+  [[ ${FAKE_DF_FAIL:-} == 1 ]] && exit 1
+  printf 'Images\t40GB\t12GB (29%%)\nBuild Cache\t30GB\t30GB (100%%)\n'
+  exit 0
+fi
+exit 0
+FAKE
+# A fake `date` for the two forms the function uses: "-u +%Y-%m-%d" (the day) and "-u +%s" (now, in seconds). Anything
+# else falls through to the real date. FAKE_DF_EPOCH sets the clock.
+cat >"$DD/bin/date" <<'FAKE'
+#!/usr/bin/env bash
+if [[ -n ${FAKE_DF_EPOCH:-} ]]; then
+  if [[ $* == "-u +%Y-%m-%d" ]]; then date -u -d "@$FAKE_DF_EPOCH" +%Y-%m-%d; exit 0; fi
+  if [[ $* == "-u +%s" ]]; then echo "$FAKE_DF_EPOCH"; exit 0; fi
+fi
+exec /bin/date "$@"
+FAKE
+chmod +x "$DD/bin/docker" "$DD/bin/date"
+dfcall() { # epoch [fail]: run the real report_docker_facts once with the fake clock; prints the system df call count
+  : >"$DD/calls"
+  (
+    eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
+    declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
+    rm -rf "$DD/facts"; mkdir -p "$DD/facts" "$DD/state"
+    STATE="$DD/state" PATH="$DD/bin:$PATH" FAKE_DF_CALLS="$DD/calls" FAKE_DF_EPOCH="$1" FAKE_DF_FAIL="${2:-}" report_docker_facts "$DD/facts"
+  )
+  wc -l <"$DD/calls" | tr -d ' '
+}
+DFKEY="$(printf 'docker.%s' "$(printf '%s\0' system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' | sha256sum | cut -c1-24)").txt"
+# Day 1000, first tick: one read, and the read is published for the reporter.
+[[ $(dfcall 86400000) == 1 ]] || fail "the first tick of the day should read docker system df once"
+[[ -s $DD/facts/$DFKEY ]] || fail "today's docker system df read was not published"
+# Same day, a later tick: no new read (at most once a day).
+[[ $(dfcall 86400300) == 0 ]] || fail "a second tick on the same day must not read docker system df again (at most once a day)"
+# Next day: one more read.
+[[ $(dfcall 172800000) == 1 ]] || fail "the first tick of the next day should read docker system df once"
+# A failed read is stamped: the next tick the same hour does not retry (no 10 s hammering every minute).
+rm -f "$DD/state"/report-docker-df.day
+[[ $(dfcall 259200000 1) == 1 ]] || fail "a failed day read should be attempted once"
+[[ $(dfcall 259200060 1) == 0 ]] || fail "a failed read must not retry on the next tick (it is stamped for the hour)"
+# An old cache is never published as today's: yesterday's text with no read today leaves the key out (the reporter then
+# writes docker.probeWhy). Set a day-old cache and stamp, make today's read fail, and check nothing is published.
+rm -rf "$DD/state" "$DD/facts"; mkdir -p "$DD/state" "$DD/facts"
+printf 'Images\t99GB\t1GB (1%%)\n' >"$DD/state/report-docker-df.txt"
+date -u -d "@$((518400000 - 86400))" +%Y-%m-%d >"$DD/state/report-docker-df.day"
+[[ $(dfcall 518400000 1) == 1 ]] || fail "a day-old cache with no read today should still make one attempt"
+[[ ! -e $DD/facts/$DFKEY ]] || fail "a cache from another day must never be published as today's figures (BOS-2919, Dougal)"
+rm -rf "$DD"
 
 # 2b. Root publishes a report only if it is JSON the server can read (Freddy, round 8): report_check, taken from the
 # deployer as it is, must agree with the server's own reader (JSON.parse, one object, "version" === 1) on every case
@@ -309,5 +405,66 @@ printf 'SOAK_SECONDS=abc\n' >"$I/deployer/host.conf"; chmod 600 "$I/deployer/hos
 (cd "$I/src" && BOSSMAN_DEPLOYER="$I/deployer" bash scripts/host-deployer.sh --self-check) >"$T/out" 2>&1 || { cat "$T/out"; fail "--self-check failed on a host with a bad SOAK_SECONDS"; }
 has "$T/out" "self-check ok"
 rm -f "$I/deployer/host.conf"
+
+# 8. BOS-3347: on a checkout root owns the reporter runs as `nobody`, which cannot open a private .env, so the network
+# guard's allow lines used to be lost ("the .env is not readable" and the comparison skipped). Root now reads just those
+# lines and hands them over as BOSSMAN_REPORT_NETGUARD_ENV / BOSSMAN_REPORT_NETGUARD_LINES; the file and every other key
+# stay with root.
+# 8a. Root's own function (taken from the deployer as it is) with one change: it only accepts a file the ROOT user owns, and
+# this test is not root, so the owner it asks for is swapped for the running user's. The function text is checked to still
+# carry that clause, so a rewrite of it cannot slip past this test unseen.
+me="$(id -u)"
+ng_fn="$(sed -n '/^report_netguard_facts() {/,/^}/p' "$here/host-deployer.sh")"
+[[ -n $ng_fn ]] || fail "report_netguard_facts is not in host-deployer.sh"
+grep -qF 'file\ 0\ ' <<<"$ng_fn" || fail "report_netguard_facts no longer insists the file is root's (owner 0)"
+ng_fn="${ng_fn//file\\ 0\\ /file\\ $me\\ }"
+NG="$T/ng"; mkdir -p "$NG"
+ng_run() { # file: runs root's function against this .env; prints ENV, then the handed-over lines
+  rm -f "$NG/.env"; [[ -z ${1:-} ]] || cp "$1" "$NG/.env"
+  [[ -z ${2:-} ]] || chmod "$2" "$NG/.env"
+  # shellcheck disable=SC2034 # REPO is read by the eval'd function
+  (REPO="$NG"; eval "$ng_fn"; report_netguard_facts; printf 'ENV=%s\n' "$BOSSMAN_REPORT_NETGUARD_ENV"; printf '%s\n' "$BOSSMAN_REPORT_NETGUARD_LINES")
+}
+printf 'SECRET_TOKEN=abc123\nBOSSMAN_NETGUARD_ALLOW=git.example.lan:3000\n# BOSSMAN_NETGUARD_ALLOW=old.example.lan:1\nexport BOSSMAN_NETGUARD_ALLOW="penpot.example.lan:9001, 10.0.0.9:22 bad;entry" # the design tool\nOTHER_KEY=hunter2\n' >"$T/ng.env"
+ng_run "$T/ng.env" 600 >"$T/ng.out"
+has "$T/ng.out" "ENV=found"
+has "$T/ng.out" "BOSSMAN_NETGUARD_ALLOW=git.example.lan:3000"
+has "$T/ng.out" "BOSSMAN_NETGUARD_ALLOW=penpot.example.lan:9001 10.0.0.9:22"
+hasnt "$T/ng.out" "abc123"; hasnt "$T/ng.out" "hunter2"; hasnt "$T/ng.out" "old.example.lan"; hasnt "$T/ng.out" "bad;entry"; hasnt "$T/ng.out" "SECRET_TOKEN"
+[[ $(grep -c '^BOSSMAN_NETGUARD_ALLOW=' "$T/ng.out") == 2 ]] || fail "root handed over a wrong number of allow lines: $(cat "$T/ng.out")"
+# A file others can write is never read (they could have put anything there), and no file hands over nothing.
+ng_run "$T/ng.env" 666 >"$T/ng.out"; has "$T/ng.out" "ENV="; hasnt "$T/ng.out" "ENV=found"; hasnt "$T/ng.out" "git.example.lan"
+ng_run "$T/ng.env" 620 >"$T/ng.out"; hasnt "$T/ng.out" "ENV=found"
+ng_run "" >"$T/ng.out"; hasnt "$T/ng.out" "ENV=found"
+# An empty .env, and one with no allow line, are "found" with no lines (the file was read; there is nothing in it to compare).
+: >"$T/ng-empty.env"; ng_run "$T/ng-empty.env" 600 >"$T/ng.out"; has "$T/ng.out" "ENV=found"; hasnt "$T/ng.out" "BOSSMAN_NETGUARD_ALLOW"
+# A line with no valid entry is still a line (the server counts lines: two or more means an earlier list is ignored).
+printf 'BOSSMAN_NETGUARD_ALLOW=nonsense\nBOSSMAN_NETGUARD_ALLOW=a.example:1\n' >"$T/ng-two.env"; ng_run "$T/ng-two.env" 600 >"$T/ng.out"
+[[ $(grep -c '^BOSSMAN_NETGUARD_ALLOW=' "$T/ng.out") == 2 ]] || fail "a line with no valid entry was dropped: $(cat "$T/ng.out")"
+# At most 16 lines.
+for ((i = 0; i < 20; i++)); do printf 'BOSSMAN_NETGUARD_ALLOW=h%s.example:1\n' "$i"; done >"$T/ng-many.env"; ng_run "$T/ng-many.env" 600 >"$T/ng.out"
+[[ $(grep -c '^BOSSMAN_NETGUARD_ALLOW=' "$T/ng.out") == 16 ]] || fail "root handed over more than 16 allow lines: $(grep -c '^BOSSMAN_NETGUARD_ALLOW=' "$T/ng.out")"
+# 8b. The reporter, with a .env it cannot open (mode 000), says what it was handed instead of "the .env is not readable".
+NR="$T/nr"; mkdir -p "$NR/src/scripts" "$NR/deployer/outbox"
+cp "$I/src/scripts/host-report.sh" "$NR/src/scripts/host-report.sh"
+cp "$T/ng.env" "$NR/src/.env"; chmod 000 "$NR/src/.env"
+if [[ ! -r $NR/src/.env ]]; then # (a user that reads any file, such as root, cannot make a file unreadable)
+  nr_run() { # block: run the reporter with BOSSMAN_REPORT_ENV set to this block ("" for none)
+    (cd "$NR/src" && env -i PATH="$PATH" TMPDIR="$T" BOSSMAN_DEPLOYER="$NR/deployer" REPO="$NR/src" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$1" bash scripts/host-report.sh) 2>"$T/nr.err"
+  }
+  nr_run "" >"$T/nr.json" || { cat "$T/nr.err"; fail "the reporter failed on an unreadable .env"; }
+  has "$T/nr.json" '"netguardEnv": {"envFound": false, "lines": []}'
+  blk="$(printf '%s=%s\0%s=%s\0' BOSSMAN_REPORT_NETGUARD_ENV found BOSSMAN_REPORT_NETGUARD_LINES "$(printf 'BOSSMAN_NETGUARD_ALLOW=a.example:1\nBOSSMAN_NETGUARD_ALLOW=git.example.lan:3000\nBOSSMAN_NETGUARD_ALLOW=penpot.example.lan:9001 10.0.0.9:22')" | base64 -w0)"
+  nr_run "$blk" >"$T/nr.json" || { cat "$T/nr.err"; fail "the reporter failed with allow lines handed over"; }
+  has "$T/nr.json" '"netguardEnv": {"envFound": true, "lines": [["a.example:1"]'
+  has "$T/nr.json" '["git.example.lan:3000"], ["penpot.example.lan:9001", "10.0.0.9:22"]'
+  hasnt "$T/nr.json" "abc123"; hasnt "$T/nr.json" "hunter2"
+  # What is handed over is filtered again by the reporter: a token that is not host:port, and any other key, never reach the report.
+  blk="$(printf '%s=%s\0%s=%s\0' BOSSMAN_REPORT_NETGUARD_ENV found BOSSMAN_REPORT_NETGUARD_LINES "$(printf 'SECRET_TOKEN=abc123\nBOSSMAN_NETGUARD_ALLOW=ok.example:80 secrettoken')" | base64 -w0)"
+  nr_run "$blk" >"$T/nr.json" || { cat "$T/nr.err"; fail "the reporter failed with a bad hand-over"; }
+  has "$T/nr.json" '"netguardEnv": {"envFound": true, "lines": [["ok.example:80"]]}'
+  hasnt "$T/nr.json" "abc123"; hasnt "$T/nr.json" "secrettoken"
+fi
+chmod 600 "$NR/src/.env"
 
 echo "host-report.test.sh: ok"

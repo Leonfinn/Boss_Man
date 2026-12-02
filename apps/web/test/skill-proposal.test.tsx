@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SKILL_REVIEW_CHECKLIST } from "@boss-man/shared";
 import type { Company, Decision } from "../src/api";
 import { Decisions } from "../src/pages/Decisions";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -71,5 +73,25 @@ describe("skill decision", () => {
     await waitFor(() => expect(screen.getByText("Security review pending")).toBeTruthy());
     expect(screen.queryByText("No review needed")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  // BOS-3260: the company has no Security Reviewer.
+  it("says nobody reviewed a skill the CEO wrote when the company has no Security Reviewer, and lists the checklist", async () => {
+    stubFetchByUrl({ "/api/companies/c1/skill-proposals/p1": proposal({ source: "draft", sourceUrl: null, pinnedRef: null, hasScripts: false, verdict: null, findings: null, reviewBy: "owner" }), "/api/decisions/d1/opened": { ok: true }, "/api/decisions/tally*": { open: 1, waiting: 0 } });
+    render(<Decisions decisions={[decision({ options: ["Add the skill", "Don't add it"], recommendedOption: "Don't add it" })]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    await waitFor(() => expect(screen.getByText("Not reviewed: you decide with this checklist")).toBeTruthy());
+    expect(screen.queryByText("Security review pending")).toBeNull();
+    expect(SKILL_REVIEW_CHECKLIST.length).toBeGreaterThan(0);
+    for (const line of SKILL_REVIEW_CHECKLIST) expect(screen.getByText(line)).toBeTruthy();
+    // Nobody else read the files, so the untrusted notice must not claim a reviewer did.
+    expect(document.body.textContent).not.toMatch(/read the files too/);
+  });
+
+  it("names the CEO as the reviewer, not the Security Reviewer, when the CEO reviewed it", async () => {
+    stubFetchByUrl({ "/api/companies/c1/skill-proposals/p1": proposal({ reviewBy: "ceo" }), "/api/decisions/d1/opened": { ok: true }, "/api/decisions/tally*": { open: 1, waiting: 0 } });
+    render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/the CEO advises against/));
+    expect(screen.getByText(/CEO review \(the company has no Security Reviewer\): Advised against/)).toBeTruthy();
+    expect(screen.queryByText(/^Security Reviewer:/)).toBeNull();
   });
 });

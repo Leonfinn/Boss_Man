@@ -1,6 +1,6 @@
 // BOS-1866: the list-price table and the band a recorded cost must sit in.
 import { describe, expect, it } from "vitest";
-import { checkRunCost, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost } from "../src/list-price.js";
+import { checkRunCost, embeddingPriceFor, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost, standardCostMicros } from "../src/list-price.js";
 
 const M = 1_000_000;
 
@@ -72,6 +72,24 @@ describe("checkRunCost", () => {
   });
 });
 
+describe("standardCostMicros (BOS-3312)", () => {
+  const M = 1_000_000;
+  it("prices a run at the standard cache rates (read 0.1x, 5-minute write 1.25x), one figure", () => {
+    // Opus 4.5 $5/$25: 38 in, 6252 out, 905,101 read, 62,144 written = about $1.00 (the BOS-3290 run).
+    expect(standardCostMicros("claude-opus-4-5", { input: 38, output: 6_252, cacheRead: 905_101, cacheWrite: 62_144 })).toBe(997_441);
+    // Sonnet 5.5 $2/$10 with 1M in and 100k out, no cache: $3.00.
+    expect(standardCostMicros("claude-sonnet-5-5", { input: M, output: 100_000, cacheRead: 0, cacheWrite: 0 })).toBe(3 * M);
+  });
+  it("takes a bare alias range at its top, the current rate of the family", () => {
+    // Bare "opus": $4/$20 to $5/$25, taken at $5/$25.
+    expect(standardCostMicros("opus", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBe(5 * M);
+  });
+  it("is null for a model with no list price", () => {
+    expect(standardCostMicros("qwen3:8b", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+    expect(standardCostMicros(null, { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+  });
+});
+
 // BOS-3208: only a model this table prices may have its recorded figure counted as plan use.
 describe("hasListPrice", () => {
   it("is true for Claude models and false for other providers'", () => {
@@ -101,5 +119,17 @@ describe("recordsPlanCost", () => {
     expect(recordsPlanCost(undefined, "qwen3:8b")).toBe(true);
     expect(recordsPlanCost("anthropic", null)).toBe(true);
     expect(recordsPlanCost(null, null)).toBe(true);
+  });
+});
+
+// BOS-3334: embedding models have their own input price, for the cost Boss Man's own meaning-search embeddings record.
+describe("embeddingPriceFor", () => {
+  it("prices the two embedding families Boss Man can be set up on, by model id after any provider prefix", () => {
+    expect(embeddingPriceFor("google/gemini-embedding-001")).toBe(0.15);
+    expect(embeddingPriceFor("text-embedding-3-small")).toBe(0.02);
+    expect(embeddingPriceFor("text-embedding-3-large")).toBe(0.13);
+    // A chat model or an unknown embedding model has no embedding price: its call is recorded with tokens and no cost.
+    expect(embeddingPriceFor("some/model")).toBeNull();
+    expect(embeddingPriceFor(null)).toBeNull();
   });
 });

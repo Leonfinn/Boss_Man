@@ -128,6 +128,52 @@ describe("runner protocol (R31)", () => {
     conn.stop();
   });
 
+  it("reconciles an Opus run's cost to current list price when the adapter counter priced it at the old rates (BOS-3312)", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const runId = randomUUID();
+    // The live shape (BOS-3290): the adapter's counter charged Opus 4.5 at the old $15/$75, so its per-turn
+    // deltas summed to $3.06, while the tokens at the current $5/$25 cost $1.00.
+    const usage = { inputTokens: 38, outputTokens: 6_252, cachedReadTokens: 905_101, cachedWriteTokens: 62_144 };
+    // The scheduler creates the run row (with its funding source) before the runner starts; the runner's events
+    // then fill in the session. Without the row, the run has no funding source to book the correction against.
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() });
+    conn.emit({ type: "run.started", runId, agentId: null, acpSessionId: "s-opus", model: "claude-opus-4-5" });
+    conn.emit({ type: "run.cost", runId, fundingSourceId: ctx.fundingId, costMicrosDelta: 2_000_000, model: "claude-opus-4-5" });
+    conn.emit({ type: "run.cost", runId, fundingSourceId: ctx.fundingId, costMicrosDelta: 1_060_000, model: "claude-opus-4-5" });
+    conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage });
+    await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+
+    const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
+    const total = costs.reduce((s, c) => s + c.costMicros, 0);
+    // $1.00 at list price ($5/$25 with standard cache rates), whatever the counter said.
+    expect(total).toBe(997_441);
+    expect(costs.length).toBe(3);
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(run!.costCheck).toBe("ok");
+    conn.stop();
+  });
+
+  it("leaves a run whose counter is already at list price untouched", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const runId = randomUUID();
+    // 1M in, 100k out of claude-sonnet-5-5 at $2/$10 is $3.00; the counter already reports it.
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() });
+    conn.emit({ type: "run.started", runId, agentId: null, acpSessionId: "s-ok", model: "claude-sonnet-5-5" });
+    conn.emit({ type: "run.cost", runId, fundingSourceId: ctx.fundingId, costMicrosDelta: 3_000_000, model: "claude-sonnet-5-5" });
+    conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage: { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+    await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+
+    const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
+    expect(costs.map((c) => c.costMicros)).toEqual([3_000_000]);
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(run!.costCheck).toBe("ok");
+    conn.stop();
+  });
+
   it("replays from the journal after a runner restart without duplicating", async () => {
     const first = runner();
     first.conn.start();

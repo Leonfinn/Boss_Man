@@ -42,9 +42,17 @@ export function overlapYieldNote(urgent: Named, files: string[]): string {
   return `Waits for urgent ${nameOf(urgent)} to land first: it changes the same files (${namedFiles(files)}), and an urgent ticket is never held behind one that isn't. Your approvals are kept; this merges by itself once it has landed, unless the merge then clashes.`;
 }
 
-/** What the "unblocked" wake adds when the blockers that merged were an overlap hold's (empty otherwise). */
-export function overlapReleasedLine(merged: Named[]): string {
+/**
+ * What the "unblocked" wake adds when the blockers that merged were an overlap hold's (empty otherwise).
+ * BOS-3327: when the branch's update was already renumbered (main merged in and the number moved by Boss Man), the
+ * line says so in one plain line instead of telling the author to merge main by hand.
+ */
+export function overlapReleasedLine(merged: Named[], renamed: Array<{ from: string; to: string }> = []): string {
   const one = merged.length === 1;
+  if (renamed.length) {
+    const moved = renamed.map((r) => `${r.from.slice(0, 4)} to ${r.to.slice(0, 4)}`).join(", ");
+    return `- ${list(merged.map((m) => m.ref ?? `"${m.title}"`))} ${one ? "is" : "are"} on main. Boss Man merged main into your branch and renumbered your database update (${moved}); the SQL is unchanged. Run your checks, then move this ticket to review.`;
+  }
   return `- ${list(merged.map((m) => m.ref ?? `"${m.title}"`))} ${one ? "is" : "are"} on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.`;
 }
 

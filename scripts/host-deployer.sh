@@ -175,18 +175,31 @@ readable_problem() { # checkout folder: prints nothing when all is readable, els
 }
 # END readable-check
 
-now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+# BOS-3200: bash's own clock (the same UTC text `date -u` printed), so no program is started per call.
+now() { TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T\n' -1; }
 log() { ((DRY)) || printf '%s %s\n' "$(now)" "$*" >>"$LOG"; printf '%s\n' "$*"; }
+# BOS-3200: the value of KEY in the checkout's .env, as `grep -s '^KEY=' | tail -n 1 | cut -d= -f2-` gave it (the last
+# such line, everything after its first "="), read in bash so a tick starts no program for it. Empty when absent.
+env_file_value() { # key
+  local line v=""
+  if [[ -r $REPO/.env ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line == "$1="* ]]; then v=${line#*=}; fi
+    done <"$REPO/.env" 2>/dev/null || true
+  fi
+  printf '%s' "$v"
+}
 # JSON string literal for a value: escapes \ and ", writes newline/CR/tab as escapes and drops other control characters.
-jstr() {
+jstrv() { # BOS-3200: the same literal, set in JV so a loop that builds a list does not fork a $(jstr ...) per item
   local s=$1
   s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
   s=${s//[[:cntrl:]]/}
-  printf '"%s"' "$s"
+  printf -v JV '"%s"' "$s"
 }
+jstr() { jstrv "$1"; printf '%s' "$JV"; }
 json() { # key=value ...: a flat object of strings, written as {"k": "v", ...} and a newline
   local a out="" sep=""
-  for a in "$@"; do out+="$sep$(jstr "${a%%=*}"): $(jstr "${a#*=}")"; sep=", "; done
+  for a in "$@"; do jstrv "${a%%=*}"; out+="$sep$JV: "; jstrv "${a#*=}"; out+="$JV"; sep=", "; done
   printf '{%s}\n' "$out"
 }
 # The value of a top-level string, number or boolean field of a flat JSON text on stdin; empty when absent or not simple.
@@ -383,10 +396,10 @@ split_hash() {
 # checkout folder's name the way Compose normalises it. Empty if nothing can be told (the render then fails).
 compose_project() {
   local cid p=""
-  cid="$(compose ps -q db 2>/dev/null | head -n 1)" || cid=""
+  cid="$(service_container db)" || cid=""
   if [[ -n $cid ]]; then p="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$cid" 2>/dev/null)" || p=""; fi
   [[ -n $p ]] || p="${COMPOSE_PROJECT_NAME:-}"
-  [[ -n $p ]] || p="$(grep -s '^COMPOSE_PROJECT_NAME=' "$REPO/.env" | tail -1 | cut -d= -f2- | tr -d "'\"" || true)"
+  if [[ -z $p ]]; then p="$(env_file_value COMPOSE_PROJECT_NAME)"; p="${p//[\'\"]/}"; fi
   [[ -n $p ]] || p="$(basename "$(cd "$REPO" 2>/dev/null && pwd)" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
   printf '%s' "$p"
 }
@@ -417,14 +430,23 @@ render_hashes() { # commit project
   local commit=$1 project=$2 out="" rc=0
   prepare_render "$commit" "$project" || return 1
   out="$(cd "$RENDER_DIR" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT=compare timeout 120 docker compose --project-name "$project" config --hash '*' 2>>"$LOG")" || rc=$?
-  if ((rc != 0)) || ! grep -qE '^[A-Za-z0-9_.-]+ [0-9a-f]{8,}$' <<<"$out"; then
+  if ((rc != 0)) || ! hash_lines "$out"; then
     # An older Compose has no --hash: hash each service's block of the rendered file instead.
     out="$(cd "$RENDER_DIR" && BOSSMAN_DEPLOYER="$D" BOSSMAN_COMMIT=compare timeout 120 docker compose --project-name "$project" config 2>>"$LOG" | split_hash)" || out=""
   fi
   rm -rf "$RENDER_DIR"
-  out="$(grep -E '^[A-Za-z0-9_.-]+ [0-9a-f]{8,}$' <<<"$out" || true)"
-  [[ -n $out ]] || { log "Service compare: the compose settings of ${commit:0:8} could not be rendered (see above); not comparing."; return 1; }
-  printf '%s\n' "$out"
+  hash_lines "$out" || { log "Service compare: the compose settings of ${commit:0:8} could not be rendered (see above); not comparing."; return 1; }
+  printf '%s' "$HASH_LINES"
+}
+# BOS-3200: the "service hash" lines of a text (what `grep -E` of this pattern kept), read in bash. Sets HASH_LINES, one
+# line each with its newline; returns 1 when there is none.
+HASH_LINE_RE='^[A-Za-z0-9_.-]+ [0-9a-f]{8,}$'
+hash_lines() { # text
+  local l; HASH_LINES=""
+  while IFS= read -r l || [[ -n $l ]]; do
+    if [[ $l =~ $HASH_LINE_RE ]]; then HASH_LINES+="$l"$'\n'; fi
+  done <<<"$1"
+  [[ -n $HASH_LINES ]]
 }
 
 # Names whose hash differs between two "service hash" lists, including services that were added or removed.
@@ -572,45 +594,65 @@ changed_symlinks() { # head commit: changed paths that are a symlink at either c
 syntax_symlinks() { # head commit: Dockerfile-named symlinks at either commit, one path per line
   local c ent p
   for c in "$1" "$2"; do
+    # BOS-3200: `read -d ''` from a pipe reads one byte per system call, so looping over every path of the tree (about 3000
+    # today, twice a check) cost 0.2 s each time. grep keeps only the symlink records (same NUL-separated lines, mode first),
+    # so the loop sees a handful. grep exits 1 when there is none, which is the normal case.
     while IFS= read -r -d '' ent; do
       [[ $ent == 120000\ * ]] || continue
       p="${ent#*$'\t'}"
       if [[ ${p,,} =~ (dockerfile|containerfile)[^/]*$ && ! $p =~ \.dockerignore$ ]]; then printf '%s\n' "$p"; fi
-    done < <(g ls-tree -r -z "$c")
+    done < <(g ls-tree -r -z "$c" | { grep -az '^120000 ' || true; })
   done | sort -u
 }
 
 # BOS-2974: with ROOT_SCRIPTS=approve, a root-run script in the range that bash cannot parse is not taken in. Only the deployer
 # script has a copy to put back; the others run from the checkout, so a broken deploy.sh would sit there and be the first thing
 # the fixing deploy runs. Refusing the range before the checkout moves is the way back. Read-only; same parser the script runs under.
-root_unparsable_files() { # head commit: changed root-run scripts (at commit) that fail bash -n, one path per line
+root_unparsable_files() { # head commit [names]: changed root-run scripts (at commit) that fail bash -n, one path per line
   [[ $ROOT_SCRIPTS == approve ]] || return 0
-  local p
+  local p names="${3-}" # BOS-3200: needs_hand passes the `git diff --name-only` it already ran, so it is not run twice
+  [[ $# -ge 3 ]] || names="$(g diff --name-only "$1" "$2")"
   while IFS= read -r p; do
     [[ $p =~ $ROOT_RE ]] || continue
     [[ $p == scripts/host-deployer.sh ]] && continue # install-deployer.sh parses it and keeps the old copy
     g cat-file -e "$2:$p" 2>/dev/null || continue # deleted in the range: nothing to parse
     g show "$2:$p" 2>/dev/null | bash -n 2>/dev/null || printf '%s\n' "$p"
-  done < <(g diff --name-only "$1" "$2")
+  done <<<"$names"
+}
+
+# BOS-3200: `grep -E` (keep) or `grep -Ev` (drop) of a regex over a text, in bash so no program is started: sets LINES_OUT,
+# the kept lines without the final newline (what a command substitution of the grep gave).
+filter_lines() { # keep|drop regex text
+  local l; LINES_OUT=""
+  [[ -n $3 ]] || return 0
+  while IFS= read -r l || [[ -n $l ]]; do
+    if [[ $l =~ $2 ]]; then
+      if [[ $1 == keep ]]; then LINES_OUT+="${LINES_OUT:+$'\n'}$l"; fi
+    elif [[ $1 == drop ]]; then
+      LINES_OUT+="${LINES_OUT:+$'\n'}$l"
+    fi
+  done <<<"$3"
 }
 
 needs_hand() { # head commit
-  local head=$1 commit=$2 paths cand syn bad key="$1 $2"
+  local head=$1 commit=$2 allpaths paths cand syn bad key="$1 $2"
   if [[ -n ${HAND_CACHE[$key]+x} ]]; then
     HAND_FILES="${HAND_CACHE[$key]%%$'\x01'*}" HAND_REASON="${HAND_CACHE[$key]#*$'\x01'}"
     [[ -n $HAND_FILES ]]; return
   fi
-  paths="$(g diff --name-only "$head" "$commit" | { grep -Ev "$NOT_INFRA" || true; })"
-  HAND_FILES="$(grep -E "$INFRA" <<<"$paths" | { grep -Ev "$COMPOSE_FILES" || true; } || true)" HAND_REASON=""
-  syn="$(syntax_changed_files "$head" "$commit" | sort -u)"
-  if [[ -n $syn ]]; then HAND_FILES+="${HAND_FILES:+$'\n'}$syn"; fi
-  cand="$(grep -E "$COMPOSE_FILES" <<<"$paths" || true)"
+  allpaths="$(g diff --name-only "$head" "$commit")"
+  filter_lines drop "$NOT_INFRA" "$allpaths"; paths=$LINES_OUT
+  filter_lines keep "$INFRA" "$paths"; filter_lines drop "$COMPOSE_FILES" "$LINES_OUT"
+  HAND_FILES=$LINES_OUT HAND_REASON=""
+  syn="$(syntax_changed_files "$head" "$commit")"
+  if [[ -n $syn ]]; then syn="$(sort -u <<<"$syn")"; HAND_FILES+="${HAND_FILES:+$'\n'}$syn"; fi
+  filter_lines keep "$COMPOSE_FILES" "$paths"; cand=$LINES_OUT
   if [[ -n $cand ]] && compose_hand_reason "$head" "$commit"; then
     HAND_FILES+="${HAND_FILES:+$'\n'}$cand"
   else
     HAND_REASON=""
   fi
-  bad="$(root_unparsable_files "$head" "$commit")"
+  bad="$(root_unparsable_files "$head" "$commit" "$allpaths")"
   if [[ -n $bad ]]; then
     HAND_FILES+="${HAND_FILES:+$'\n'}$bad"
     HAND_REASON+="${HAND_REASON:+; }$(paste -sd, - <<<"$bad") does not parse (bash -n fails), so it was not taken in; no way back is needed because nothing moved"
@@ -619,7 +661,11 @@ needs_hand() { # head commit
   [[ -n $HAND_FILES ]]
 }
 
-service_container() { compose ps -q "$1" 2>/dev/null | head -n 1 || true; } # service: its container id, empty if none
+service_container() { # service: its container id (the first line), empty if none; no `head` started (BOS-3200)
+  local o
+  o="$(compose ps -q "$1" 2>/dev/null)" || true
+  printf '%s\n' "${o%%$'\n'*}"
+}
 
 # BOS-3038: the commit the live server really runs, from its own container: the server image bakes BOSSMAN_COMMIT in as an
 # environment variable (the Dockerfile's ARG -> ENV), the value /api/health answers. The checkout's HEAD is not that: a
@@ -690,7 +736,7 @@ service_report() { # live-commit tip-commit [from-commit] (tip empty or equal to
 }
 json_names() { # space-separated names: a JSON array of strings
   local n out="" sep=""
-  for n in $1; do out+="$sep$(jstr "$n")"; sep=", "; done
+  for n in $1; do jstrv "$n"; out+="$sep$JV"; sep=", "; done
   printf '[%s]' "$out"
 }
 
@@ -704,7 +750,8 @@ refresh_available() {
   local head tip running base note commits="$STATE/avail.commits" paths="$STATE/avail.paths"
   head="$(g rev-parse HEAD)"; tip="$(remote_tip)"
   [[ -n $tip ]] || { log "Could not read main from origin; will try again."; return 0; }
-  [[ $tip != "$(cat "$STATE/hold" 2>/dev/null)" ]] || tip="$head" # held after a manual rollback until main moves on
+  local heldtip=""; if [[ -r $STATE/hold ]]; then heldtip="$(<"$STATE/hold")" || heldtip=""; fi
+  [[ $tip != "$heldtip" ]] || tip="$head" # held after a manual rollback until main moves on
   # BOS-3038: the range of what is waiting starts at the commit the live server runs, not at the checkout. A by-hand card's
   # first step pins the checkout ahead of what runs; counting from the checkout then hid every file in between (28 Nov:
   # docker-compose.yml, this script, launcher and runner files), so a card could offer a phone Approve that needed hands.
@@ -741,7 +788,7 @@ refresh_available() {
   local out="" sep="" line sha p
   while IFS= read -r line; do
     [[ -n ${line//[[:space:]]/} ]] || continue
-    sha="${line%% *}"; out+="$sep{\"sha\": $(jstr "$sha"), \"subject\": $(jstr "${line#* }")}"; sep=", "
+    sha="${line%% *}"; jstrv "$sha"; out+="$sep{\"sha\": $JV, \"subject\": "; jstrv "${line#* }"; out+="$JV}"; sep=", "
   done <"$commits"
   local clist="[$out]" plist="" ilist="" rlist="" runner=false
   sep="" out=""
@@ -749,8 +796,8 @@ refresh_available() {
   # scripts/host-deployer.sh, which git lists late (paths are sorted), so the old 300-path cap could hide the copy step.
   while IFS= read -r p; do
     [[ -n ${p//[[:space:]]/} ]] || continue
-    plist+="$sep$(jstr "$p")"; sep=", "
-    if [[ $p =~ $ROOT_RE ]]; then rlist+="${rlist:+, }$(jstr "$p")"; fi # BOS-2884: the root-run scripts this range changes
+    jstrv "$p"; plist+="$sep$JV"; sep=", "
+    if [[ $p =~ $ROOT_RE ]]; then rlist+="${rlist:+, }$JV"; fi # BOS-2884: the root-run scripts this range changes
     if [[ $p =~ $RUNNER_PATHS ]]; then runner=true; fi
   done <"$paths"
   # Only what really sends the update to the hand path (BOS-2885): the same verdict as the refusal and pick_newest_checked.
@@ -758,7 +805,7 @@ refresh_available() {
   if [[ $tip != "$head" ]] && needs_hand "$base" "$tip"; then
     while IFS= read -r p; do
       [[ -n $p ]] || continue
-      ilist+="${ilist:+, }$(jstr "$p")"
+      jstrv "$p"; ilist+="${ilist:+, }$JV"
     done <<<"$HAND_FILES"
     [[ -z $HAND_REASON ]] || hreason=", \"handReason\": $(jstr "$HAND_REASON")"
     # BOS-2901: the update needs hands, but the commits before the first hand change may not. Walk main's own history
@@ -778,10 +825,10 @@ refresh_available() {
       local pr=false prlist=""
       while IFS= read -r p; do
         [[ -n $p ]] || continue
-        pplist+="${pplist:+, }$(jstr "$p")"
+        jstrv "$p"; pplist+="${pplist:+, }$JV"
         if [[ $p =~ $RUNNER_PATHS ]]; then pr=true; fi
         # BOS-2975: the root-run scripts the phone deploy takes (head..phone), not the whole waiting range up to the tip.
-        if [[ $p =~ $ROOT_RE ]]; then prlist+="${prlist:+, }$(jstr "$p")"; fi
+        if [[ $p =~ $ROOT_RE ]]; then prlist+="${prlist:+, }$JV"; fi
       done <<<"$phonepaths"
       hreason+=", \"phoneTip\": $(jstr "$phone"), \"phonePaths\": [$pplist], \"phoneRootPaths\": [$prlist], \"phoneRunnerChanged\": $pr"
     fi
@@ -837,8 +884,9 @@ refresh_available() {
 #   - The run is its own session and is killed as a whole at the limit (`setsid` + `kill -- -pgid`), so a child left
 #     behind holds nothing of root's; it may only survive as the checkout's owner. The files are capped at 2 MiB each
 #     while they are written (`prlimit --fsize`) and stderr is read at most 64 KiB.
-#   - If that user OWNS the checkout but is root, the reporter is not run at all and root logs one line: it would be a
-#     way to run as root. A docker-group owner is not refused: the run drops supplementary groups (`--clear-groups`), so
+#   - If root OWNS the checkout, the reporter is never run as root (it would be a way to run merged code as root); BOS-3336:
+#     it runs as the host's `nobody` account instead, by number, and the repo probe stays root's own git (see
+#     write_host_facts). With no usable `nobody` account it is not run and root logs one line. A docker-group owner is not refused: the run drops supplementary groups (`--clear-groups`), so
 #     it never has the docker group and cannot reach the docker socket (BOS-2890, Dougal and Freddy round 5).
 # The reporter is given a short environment, not this script's whole one (root's cron may have filled it with secrets):
 # PATH, the settings it reads, and the facts root read for it (BOSSMAN_REPORT_ENV). Its one warning line goes to this
@@ -947,6 +995,7 @@ report_probe() { # cache seconds [uid gid]: sets REPORT_PROBE (ok|failed), REPOR
 # reporter asks for a read this function does not record. The add-on list is the reporter's own; keep both the same.
 ADDON_SERVICES="tailscale:tailscale ntfy:ntfy penpot:penpot-frontend" # add-on name:Compose service label
 have_docker() { command -v docker >/dev/null 2>&1; }
+# shellcheck disable=SC2317 # BOS-3200: report_docker_facts now makes the same key with its own dk_k (hashed once per read); scripts/host-report.test.sh checks the keys it records equal the reporter's
 dk_key() { printf 'docker.%s' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)"; }
 report_docker_facts() { # dir
   local dir=$1 ids_nonrunning="" cid cstate_str fmt ncont sids sid svcname pair name
@@ -955,20 +1004,38 @@ report_docker_facts() { # dir
   fmt="$fmt_ps"
   # Every read here is the same call the reporter's block makes through docker_read, recorded under the same name
   # (dk_key), so the reporter reads exactly what root saw. Order and fixed --format strings match the block.
+  # BOS-3200: the key (dk_key's text, from the same hash) is worked out once per distinct read and kept, where it was
+  # worked out again to read each file back, and the files are read back by bash (`$(<file)`), not `cat` and `head`.
+  local -A keys=()
+  local DK_K="" DK_OUT=""
+  dk_k() { # docker args: sets DK_K to dk_key of them
+    local ck h
+    printf -v ck '%s\x1f' "$@"
+    if [[ -z ${keys[$ck]+x} ]]; then h="$(printf '%s\0' "$@" | sha256sum)"; keys[$ck]="docker.${h:0:24}"; fi
+    DK_K=${keys[$ck]}
+  }
+  dk_read() { # docker args: sets DK_OUT to what dkr recorded for that read (empty when it recorded nothing)
+    DK_OUT=""; dk_k "$@"
+    if [[ -r $dir/$DK_K.txt ]]; then DK_OUT="$(<"$dir/$DK_K.txt")" || DK_OUT=""; fi
+  }
   dkr() { # docker args: one read, recorded under its key (a failed read records nothing)
-    local k out
-    k="$(dk_key "$@")"; out="$(timeout 10 docker "$@" 2>/dev/null)" || return 0
-    printf '%s' "$out" >"$dir/$k.txt" 2>/dev/null || true
+    local out
+    dk_k "$@"; out="$(timeout 10 docker "$@" 2>/dev/null)" || return 0
+    printf '%s' "$out" >"$dir/$DK_K.txt" 2>/dev/null || true
   }
   dkr ps -a --filter label=com.docker.compose.project --format "$fmt"
   dkr ps -a --filter label=boss-man.launcher=1 --format "$fmt"
   local listing
   # BOS-2890: a newline between the two reads. Each recorded file has no trailing newline, so gluing them would run
   # the last Compose row into the first launcher row and drop the first launcher runner out of the counts.
-  listing="$(printf '%s\n' "$(cat "$dir/$(dk_key ps -a --filter label=com.docker.compose.project --format "$fmt").txt" 2>/dev/null)" "$(cat "$dir/$(dk_key ps -a --filter label=boss-man.launcher=1 --format "$fmt").txt" 2>/dev/null)")"
+  local lst_a lst_b
+  dk_read ps -a --filter label=com.docker.compose.project --format "$fmt"; lst_a=$DK_OUT
+  dk_read ps -a --filter label=boss-man.launcher=1 --format "$fmt"; lst_b=$DK_OUT
+  listing="$lst_a"$'\n'"$lst_b"
+  while [[ $listing == *$'\n' ]]; do listing=${listing%$'\n'}; done # as the `$(printf …)` it was dropped trailing newlines
   while IFS=$'\t' read -r cid _ cstate_str _; do
     [[ $cid =~ ^[0-9a-f]{6,64}$ && $cstate_str != running ]] && ids_nonrunning+=" $cid"
-  done < <(printf '%s\n' "$listing")
+  done <<<"$listing"
   # The exit code, the restart policy and the health start period, per id the listing names. Health reads are made for
   # every id (a running container can be unhealthy); the rest only for the stopped ones.
   # shellcheck disable=SC2016 # the braces are a Go template for docker, not shell expansion
@@ -987,14 +1054,14 @@ report_docker_facts() { # dir
   # Restart counts (max), for every container of a compose project.
   dkr ps -aq --filter label=com.docker.compose.project
   local ids
-  ids="$(cat "$dir/$(dk_key ps -aq --filter label=com.docker.compose.project).txt" 2>/dev/null)"
+  dk_read ps -aq --filter label=com.docker.compose.project; ids=$DK_OUT
   if [[ -n ${ids//[[:space:]]/} ]]; then
     # shellcheck disable=SC2086 # docker's own ids, one per line
     dkr inspect -f '{{.RestartCount}}' $ids
   fi
   # The ntfy add-on: its name, its networks and start time, its subscriber count, and whether a server shares a network.
   dkr ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'
-  ncont="$(head -n1 "$dir/$(dk_key ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}').txt" 2>/dev/null)"
+  dk_read ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'; ncont=${DK_OUT%%$'\n'*} # the first line
   if [[ $ncont =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]; then
     # shellcheck disable=SC2016 # Go template
     dkr inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$ncont"
@@ -1007,7 +1074,7 @@ report_docker_facts() { # dir
   done
   sids=""
   for svcname in server server-blue server-green; do
-    sids+="$(cat "$dir/$(dk_key ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}').txt" 2>/dev/null) "
+    dk_read ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}'; sids+="$DK_OUT "
   done
   for sid in $sids; do
     # shellcheck disable=SC2016 # Go template
@@ -1018,14 +1085,45 @@ report_docker_facts() { # dir
     name="${pair%%:*}" svc="${pair#*:}"
     dkr ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'
     if [[ $name == tailscale ]] && ! command -v tailscale >/dev/null 2>&1; then
-      local tids
-      tids="$(cat "$dir/$(dk_key ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}').txt" 2>/dev/null)"
-      if grep -q ' running$' <<<"$tids"; then
-        dkr exec "$(head -n1 <<<"$tids" | cut -d' ' -f1)" tailscale status --json
+      local tids tre=$' running(\n|$)' tfirst # a line ending in " running" (it was a grep, a head and a cut)
+      dk_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'; tids=$DK_OUT
+      if [[ $tids =~ $tre ]]; then
+        tfirst=${tids%%$'\n'*}
+        dkr exec "${tfirst%% *}" tailscale status --json
       fi
     fi
   done
   # The ntfy reach check compares the networks above; nothing more to read there.
+  # BOS-2919: Docker's disk use from `docker system df`, for the disk-trend warning. It is a heavy read on a big host,
+  # so it is made at most once a day: the result is kept in state/ (root 700) with the day it was taken, and every tick
+  # copies that day's text under the same dk_key the reporter looks up. The format is fixed and explicit (Jane's
+  # BOS-2890 condition), so the text is the same across Docker versions and the reporter can parse it.
+  # Dougal's infra review: a failure is stamped too, so it does not retry every tick (an attempt at most hourly); the
+  # cache is copied only when it is today's, so yesterday's figures are never published as today's (with no read this
+  # day, the reporter finds no key and writes docker.probeWhy, which is what "records why" asks for). The timeout is
+  # longer than the other reads because on a big host `system df` is slow.
+  local dfday dfcache dfstamp dfattempt dfnow dfcache_key dfout
+  dfcache="${STATE:-$dir}/report-docker-df.txt" dfstamp="${STATE:-$dir}/report-docker-df.day" dfattempt="${STATE:-$dir}/report-docker-df.attempt"
+  dfnow="$(date -u +%Y-%m-%d)"
+  dfday="$(cat "$dfstamp" 2>/dev/null)" || dfday=""
+  # No read yet today, and the last attempt is at least an hour old (or there is none): try once.
+  local dfnow_s dfattempt_s
+  dfnow_s="$(date -u +%s)"
+  dfattempt_s="$(cat "$dfattempt" 2>/dev/null)" || dfattempt_s=""
+  [[ $dfattempt_s =~ ^[0-9]+$ ]] || dfattempt_s=0
+  if [[ $dfday != "$dfnow" ]] && ((dfnow_s - dfattempt_s >= 3600)); then
+    printf '%s' "$dfnow_s" >"$dfattempt" 2>/dev/null || true
+    if dfout="$(timeout 45 docker system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}' 2>/dev/null)" && [[ -n $dfout ]]; then
+      printf '%s' "$dfout" >"$dfcache" 2>/dev/null || true
+      printf '%s' "$dfnow" >"$dfstamp" 2>/dev/null || true
+      dfday="$dfnow"
+    fi
+  fi
+  # Only today's read is published; a cache from another day is left alone and the reporter reports nothing for Docker.
+  if [[ $dfday == "$dfnow" ]] && [[ -s $dfcache ]]; then
+    dfcache_key="$(dk_key system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}')"
+    cp -f "$dfcache" "$dir/$dfcache_key.txt" 2>/dev/null || true
+  fi
   return 0
 }
 # The reporter's environment as one base64 block of NUL-separated KEY=value (base64 because a command substitution
@@ -1036,10 +1134,44 @@ report_env_block() {
     for k in REPO BOSSMAN_BACKUP_DIR BOSSMAN_DATA DOCKER_HOST NTFY_BASE_URL REPO_PROBE_SECONDS COMPOSE_FILE \
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
-      BOSSMAN_REPORT_HOLD_SIZE; do
+      BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
+}
+# BOS-3347: the network guard's allow lines, read by root and handed to the reporter as facts. The reporter of a root-owned
+# checkout runs as `nobody` (BOS-3336) and cannot open a private `.env`, so without this the panel said the `.env` was not
+# readable and the allow-line comparison was skipped for good. Root reads only what it must hand over: the
+# BOSSMAN_NETGUARD_ALLOW lines, each cut down to its host:port entries (the same filter the reporter applies, so a token that
+# is not host:port, a comment and every other key never leave root). The reporter gets two values, never the file:
+#   BOSSMAN_REPORT_NETGUARD_ENV=found          the .env was read (the line list may still be empty)
+#   BOSSMAN_REPORT_NETGUARD_LINES=<text>       one `BOSSMAN_NETGUARD_ALLOW=host:port host:port` line per line in the file, in order
+# Root opens the file ONCE and checks the open file, not the path, so a link planted in the checkout (a folder another account
+# can write) cannot make root read some other file: it must be a plain file that root itself owns and that no one else can
+# write. A `.env` the checkout's owner owns is skipped here: the reporter runs as that owner and reads it with its own rights.
+# Anything else (no file, a link, not root's, writable by others, unreadable) hands over nothing, and the reporter says what it
+# can see, as it did before. Sets both variables (empty when nothing is handed over); never fails.
+report_netguard_facts() {
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
+  BOSSMAN_REPORT_NETGUARD_ENV="" BOSSMAN_REPORT_NETGUARD_LINES=""
+  local st mode nl tok out="" sep="" n=0 toks tsep
+  local -a ntoks
+  {
+    st="$(stat -L -c '%F %u %a' /dev/stdin 2>/dev/null)" || return 0
+    [[ $st =~ ^regular\ (empty\ )?file\ 0\ ([0-7]{3,4})$ ]] || return 0
+    mode="${BASH_REMATCH[2]}"
+    (((8#$mode & 8#022) == 0)) || return 0
+    while IFS= read -r nl; do
+      ((n < 16)) || break
+      nl="${nl#*=}"; nl="${nl%%[[:space:]]#*}"; nl="${nl//[\"\']/}"
+      IFS=$', \t' read -r -a ntoks <<<"$nl" || true
+      toks="" tsep=""
+      for tok in ${ntoks[@]+"${ntoks[@]}"}; do [[ $tok =~ ^[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$ ]] && { toks+="$tsep$tok"; tsep=" "; }; done
+      out+="${sep}BOSSMAN_NETGUARD_ALLOW=$toks"; sep=$'\n'; n=$((n + 1))
+    done < <(grep -E '^[[:space:]]*(export[[:space:]]+)?BOSSMAN_NETGUARD_ALLOW[[:space:]]*=' || true)
+    BOSSMAN_REPORT_NETGUARD_ENV=found BOSSMAN_REPORT_NETGUARD_LINES="$out"
+  } 2>/dev/null <"$REPO/.env" || true
+  return 0
 }
 report_env() { # $@ = a command; runs it with the reporter's short environment: PATH, the settings it reads, the facts' block
   env -i PATH="$PATH" BOSSMAN_DEPLOYER="$D" BOSSMAN_REPORT_LOG="$LOG" BOSSMAN_REPORT_STATE="$STATE" \
@@ -1176,7 +1308,7 @@ report_make_copy() { # uid gid base: writes <base>/copy/host-report.sh (root 755
   printf '%s' "$stage"
 }
 write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
-  local src s rc=0 uid="" gid="" warn="" stage="" out_file="" pgid="" run="" so_file="" se_file=""
+  local src s rc=0 uid="" gid="" probe_uid="" probe_gid="" root_owned=0 warn="" stage="" out_file="" pgid="" run="" so_file="" se_file=""
   if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $(report_script)"; return 0; fi
   src="$(report_script)" s="$src"
   # CEO/Jane (round 6): root never opens a path inside the checkout as root. The reporter is read as the checkout's
@@ -1187,9 +1319,26 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     uid="$(stat -c %u "$REPO" 2>/dev/null)" || uid=""
     gid="$(stat -c %g "$REPO" 2>/dev/null)" || gid=""
     [[ $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]] || { printf 'host reporting skipped: the checkout %s has no owner this script can read by number.\n' "$REPO" >&2; report_stale "the checkout's owner could not be read"; return 1; }
+    probe_uid=$uid probe_gid=$gid
     if ((uid == 0)); then
-      printf 'host reporting skipped: the checkout %s is owned by root (uid 0), and a report run as root would be code a merged change controls run as root.\n' "$REPO" >&2
-      report_stale "the checkout is owned by root; the report is not run as root"; return 1
+      # BOS-3336: a checkout root owns (an install cloned as root, which docs/09 never forbade) used to be refused for good, so
+      # the panel said "Not updating" from the first update that carried the reporter. Running the reporter AS root stays
+      # refused (merged code would run as root). It runs instead as the host's `nobody` account, by number: not uid 0, no
+      # supplementary groups, no new privileges, and only what that account can read (the reporter and the checkout's
+      # world-readable files, read below as that account, never as root). Both ids come from the passwd entry by name
+      # and are refused if missing, 0 or not numbers; the group checks below then apply to that gid like any other.
+      # The repo probe is the one read that needs the checkout's own rights (its .git and deploy key are root's), so it
+      # stays root's own git (probe_uid=0), exactly as the tick's fetch reads that checkout: nobody but root could have
+      # written to a root-owned .git, so no unprivileged code is run as root by this.
+      local nb="" nuid="" ngid=""
+      nb="$(getent passwd nobody 2>/dev/null)" || nb=""
+      IFS=: read -r _ _ nuid ngid _ <<<"$nb"
+      if ! [[ $nuid =~ ^[0-9]{1,10}$ && $ngid =~ ^[0-9]{1,10}$ ]] || ((nuid == 0 || ngid == 0)); then
+        printf 'host reporting skipped: the checkout %s is owned by root, and this host has no usable "nobody" account to run the report as instead.\n' "$REPO" >&2
+        report_stale "the checkout is owned by root and there is no nobody account to run the report as"; return 1
+      fi
+      probe_uid=0 probe_gid=0 root_owned=1
+      uid=$nuid gid=$ngid
     fi
     # BOS-2987 (Jane's round 6): the run drops to the checkout's owner by uid AND gid, and `--clear-groups` only sheds
     # SUPPLEMENTARY groups. The primary group (`--regid`) survives, so a checkout whose group is root or the docker group
@@ -1225,18 +1374,24 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   chmod 700 "$STATE/report-docker" 2>/dev/null || true
   rm -f "$STATE/report-docker"/*.txt 2>/dev/null || true
   REPORT_PROBE="" REPORT_PROBE_AT="" REPORT_PROBE_ENC=""
-  report_probe "$STATE/repo-probe" "${REPO_PROBE_SECONDS:-3600}" "$uid" "$gid"
+  report_probe "$STATE/repo-probe" "${REPO_PROBE_SECONDS:-3600}" "$probe_uid" "$probe_gid"
   [[ -e $STATE/repo-probe ]] || printf '%s %s %s\n' "$REPORT_PROBE" "$REPORT_PROBE_AT" "$REPORT_PROBE_ENC" >"$STATE/repo-probe" 2>/dev/null || true
   report_docker_facts "$STATE/report-docker"
   # Rod (round 5): `state/hold` is root 700, so the reporter cannot stat it; root reads its size (it is root's own file,
   # never the owner's) and hands it over, so the panel keeps the "hold" size when a release is held after a rollback.
   BOSSMAN_REPORT_HOLD_SIZE="$(stat -c %s "$STATE/hold" 2>/dev/null)" || BOSSMAN_REPORT_HOLD_SIZE=""
   [[ $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]] || BOSSMAN_REPORT_HOLD_SIZE=""
+  # BOS-3347: root hands over the network guard's allow lines, but only for a checkout root owns: there the reporter runs as
+  # `nobody` and cannot open a private .env, and only root could have put a link or another file at that path. An ordinary owner's
+  # reporter runs as that owner and reads its own .env; a by-hand run is the file's reader already.
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
+  BOSSMAN_REPORT_NETGUARD_ENV="" BOSSMAN_REPORT_NETGUARD_LINES=""
+  ((root_owned == 0)) || report_netguard_facts # sets both (empty when nothing is handed over)
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then
-    # As root: run it as the checkout's owner, by NUMBER. A root-owned checkout is refused above (uid 0), because that
-    # would run merged code as root, and so is a checkout whose PRIMARY group is root or the docker group (BOS-2987).
+    # As root: run it as the checkout's owner, by NUMBER. A root-owned checkout runs it as `nobody` instead (BOS-3336), since
+    # root itself would run merged code as root. A checkout whose PRIMARY group is root or the docker group is refused (BOS-2987).
     # A docker-group OWNER is still NOT refused: the reporter is started with `--clear-groups`, so it never carries the
     # owner's supplementary docker group and cannot reach the docker socket (BOS-2890, Dougal and Freddy round 5).
     # Refusing that owner broke the documented install, where the checkout's owner is in the docker group; the primary
@@ -1337,8 +1492,20 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
 # Works on any Linux host: /proc/meminfo, plus a container memory limit it doesn't show (an LXC without lxcfs).
 # ---------------------------------------------------------------------------------------------------
 MEM_TOTAL="" MEM_AVAIL="" SWAP_TOTAL="" SWAP_USED="" NEED_MB="" NEED_FROM="" NEW_SERVER_MB="" LIVE_SERVER_MB="" HOLDING=""
-num_file() { local v; v="$(head -c 64 "$1" 2>/dev/null)" || return 0; v="${v//[[:space:]]/}"; if [[ $v =~ ^[0-9]{1,20}$ ]]; then printf '%s' "$v"; fi; }
-meminfo_kb() { local v; v="$(awk -v k="$1:" '$1 == k { print $2; exit }' "$MEMINFO" 2>/dev/null)" || return 0; if [[ $v =~ ^[0-9]{1,15}$ ]]; then printf '%s' "$v"; fi; }
+# BOS-3200: these three read in bash what `head -c 64` and `awk '$1 == key { print $2; exit }'` read, so a tick starts no
+# program for the memory figures. An unreadable or missing file gives nothing, as before.
+num_file() { # file: the first 64 characters of it, white space dropped, when they are only digits
+  local v=""
+  IFS= read -r -d '' -n 64 v 2>/dev/null <"$1" || true
+  v="${v//[[:space:]]/}"; if [[ $v =~ ^[0-9]{1,20}$ ]]; then printf '%s' "$v"; fi
+}
+second_field() { # file key: the second field of the first line whose first field is key; nothing when absent or unreadable
+  local k v _
+  { while read -r k v _ || [[ -n $k ]]; do
+      if [[ $k == "$2" ]]; then printf '%s' "$v"; return 0; fi
+    done <"$1"; } 2>/dev/null || true
+}
+meminfo_kb() { local v; v="$(second_field "$MEMINFO" "$1:")"; if [[ $v =~ ^[0-9]{1,15}$ ]]; then printf '%s' "$v"; fi; }
 
 read_memory() { # sets MEM_TOTAL, MEM_AVAIL, SWAP_TOTAL, SWAP_USED in MB; left empty when this host can't say
   local t a f b c max cur st sf
@@ -1361,7 +1528,7 @@ read_memory() { # sets MEM_TOTAL, MEM_AVAIL, SWAP_TOTAL, SWAP_USED in MB; left e
     max="$(num_file "$CGROUP_DIR/memory/memory.limit_in_bytes")" cur="$(num_file "$CGROUP_DIR/memory/memory.usage_in_bytes")"
     stat="$CGROUP_DIR/memory/memory.stat" key=total_inactive_file
   fi
-  inact="$(awk -v k="$key" '$1 == k { print $2; exit }' "$stat" 2>/dev/null)" || inact=""
+  inact="$(second_field "$stat" "$key")"
   if [[ -n $cur && $inact =~ ^[0-9]{1,20}$ ]] && ((inact < cur)); then cur=$((cur - inact)); fi
   if [[ -n $max && -n $cur ]] && ((max / 1048576 < MEM_TOTAL)); then
     MEM_TOTAL=$((max / 1048576))
@@ -1409,7 +1576,7 @@ need_memory() { # sets NEED_MB (free memory an update needs) and NEED_FROM (wher
   if bluegreen_enabled; then # the new colour runs beside the live one until the window ends: room for a second server
     [[ $fresh =~ ^[0-9]{1,7}$ ]] || fresh=4096
     server=$((10#$fresh)) NEED_FROM=fresh
-    lim="${BOSSMAN_SERVER_MEMORY:-$(grep -s '^BOSSMAN_SERVER_MEMORY=' "$REPO/.env" | tail -n 1 | cut -d= -f2- || true)}"
+    lim="${BOSSMAN_SERVER_MEMORY:-$(env_file_value BOSSMAN_SERVER_MEMORY)}"
     cap="$(to_mb "$lim")"
     if [[ -n $cap ]] && ((cap > 0 && cap < server)); then server=$cap NEED_FROM=limit; fi # the cap is all it can ever take
     NEW_SERVER_MB=$server
@@ -1498,7 +1665,7 @@ do_update_runner() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" scripts/update-runner.
 # ---------------------------------------------------------------------------------------------------
 bluegreen_enabled() {
   local cf="${COMPOSE_FILE:-}"
-  [[ -n $cf ]] || cf="$(grep -s '^COMPOSE_FILE=' "$REPO/.env" | tail -1 | cut -d= -f2- || true)"
+  [[ -n $cf ]] || cf="$(env_file_value COMPOSE_FILE)"
   [[ $cf == *truenas-bluegreen.yml* ]]
 }
 # BOSSMAN_DEPLOYER is exported so the compose file mounts the very folder this script writes to.
@@ -1508,9 +1675,12 @@ INCLUDE="$D/proxy/active.caddy"
 
 # The colour the proxy sends traffic to, read from the include. Fails if it is missing or unreadable.
 live_colour() {
-  local c
+  local c="" line
   [[ -f $INCLUDE && ! -L $INCLUDE ]] || return 1
-  c="$(sed -n 's/^[[:space:]]*reverse_proxy server-\(blue\|green\)\(-front\)\{0,1\}:.*/\1/p' "$INCLUDE" | head -1)"
+  # BOS-3200: the first line "reverse_proxy server-blue|green[-front]:…", read in bash (it was a sed and a head).
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^[[:space:]]*reverse_proxy\ server-(blue|green)(-front)?: ]]; then c=${BASH_REMATCH[1]}; break; fi
+  done <"$INCLUDE" 2>/dev/null || true
   [[ -n $c ]] && echo "$c"
 }
 

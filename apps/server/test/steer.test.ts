@@ -148,6 +148,44 @@ describe("finished-run history through MCP", () => {
   });
 });
 
+describe("one run's per-turn cost records through MCP (BOS-3313)", () => {
+  it("gives the CEO and the Data & Analytics agent a run's run.cost deltas and final usage, refuses others, and stays in the company", async () => {
+    const c = (ctx = await setup());
+    const [analyst] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Moony", role: "worker", agentKind: "claude", template: "data-analytics" }).returning();
+    const [other] = await c.db.insert(companies).values({ name: "Other Co" }).returning();
+    const at = new Date(Date.now() - 3_600_000);
+    const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, startedAt: at, endedAt: new Date(at.getTime() + 90_000), outcome: "done", model: "claude-opus-4-5", inputTokens: 38, outputTokens: 6_252, cachedReadTokens: 905_101, cachedWriteTokens: 62_144 }).returning();
+    // run.cost is what the adapter sends per turn; the server stores each whole in runner_events. The cost source is
+    // irrelevant to this read; use the seeded funding source the route uses.
+    const [src] = await c.db.insert(fundingSources).values({ name: "Claude", kind: "subscription", provider: "anthropic" }).returning();
+    for (const costMicrosDelta of [1_500_000, 1_560_000]) await c.emit({ type: "run.cost", runId: run!.id, fundingSourceId: src!.id, costMicrosDelta, model: "claude-opus-4-5" });
+    await c.emit({ type: "run.ended", runId: run!.id, stopReason: "end_turn", error: null, usage: { inputTokens: 38, outputTokens: 6_252, cachedReadTokens: 905_101, cachedWriteTokens: 62_144 } });
+    // A run in another company, and a run with no cost rows at all.
+    const [foreign] = await c.db.insert(runs).values({ companyId: other!.id, startedAt: at, endedAt: new Date(), outcome: "done", model: "claude-opus-4-5" }).returning();
+    const [empty] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, startedAt: at, endedAt: new Date(at.getTime() + 60_000), outcome: "done", model: "claude-opus-4-5" }).returning();
+    const cost = (args: object) => ({ name: "runs", arguments: { action: "cost", ...args } });
+
+    const asWorker = await c.mcp(c.worker.id);
+    expect(textOf(await asWorker.callTool(cost({ runId: run!.id })))).toMatch(/Only your company's CEO or its Data & Analytics agent/);
+    await asWorker.close();
+
+    for (const id of [c.ceo.id, analyst!.id]) {
+      const m = await c.mcp(id);
+      const data = JSON.parse(textOf(await m.callTool(cost({ runId: run!.id }))));
+      expect(data.run).toMatchObject({ id: run!.id, model: "claude-opus-4-5", inputTokens: 38, outputTokens: 6_252, cachedReadTokens: 905_101, cachedWriteTokens: 62_144 });
+      const costs = data.items.filter((i: { type: string }) => i.type === "run.cost").map((i: { event: { costMicrosDelta: number } }) => i.event.costMicrosDelta);
+      expect(costs).toEqual([1_500_000, 1_560_000]);
+      expect(data.items.some((i: { type: string }) => i.type === "run.ended")).toBe(true);
+      // A run with no cost rows is shown as empty, not refused.
+      expect(JSON.parse(textOf(await m.callTool(cost({ runId: empty!.id })))).items.filter((i: { type: string }) => i.type === "run.cost")).toEqual([]);
+      // Another company's run is refused.
+      expect(textOf(await m.callTool(cost({ runId: foreign!.id })))).toBe("That run is not in your company.");
+      expect(textOf(await m.callTool(cost({})))).toBe("Give the runId.");
+      await m.close();
+    }
+  });
+});
+
 describe("undelivered permission verdicts (R22)", () => {
   it("flags an answer the runner couldn't receive, and re-sends it when the runner returns", async () => {
     const c = (ctx = await setup());

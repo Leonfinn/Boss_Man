@@ -13,6 +13,7 @@ import { checkLimitReconciler, readRunnerAgents } from "./services/check-limit.j
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
+import { runCostRepairOnce } from "./services/cost-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 
 const env = process.env;
@@ -43,7 +44,7 @@ const leader = createLeader({
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   liveValidator: providerLiveValidator,
@@ -124,6 +125,8 @@ const bg = createBackground(
     { name: "token expiry watch", everyMs: Number(env.BOSSMAN_TOKEN_EXPIRY_MS ?? 6 * 3_600_000), firstAfterMs: 5 * 60_000, run: async () => { await tokenExpiry.check(); } },
     // Boss Man's own alerts that sat on the Scrum Master or the CEO past the time limit move up a rung (BOS-64).
     { name: "alert ladder", everyMs: Number(env.BOSSMAN_ALERT_LADDER_MS ?? 60_000), run: () => alerts.sweep() },
+    // The stuck-work ledger (DR-085, BOS-3245): due deadlines raise one fault card each, and a fault card whose wake didn't start climbs. Stored rows only, no model. // leader-only
+    { name: "stuck ledger", everyMs: Number(env.BOSSMAN_STUCK_LEDGER_MS ?? 60_000), run: async () => { await ledger.pass(); } },
     // Main's GitHub CI (BOS-1072): one ticket per distinct failing step, later runs added to it, a note when green again. Quiet where there is no GitHub CI. // leader-only
     { name: "main CI watch", everyMs: Number(env.BOSSMAN_MAIN_CI_MS ?? 10 * 60_000), run: async () => { await mainCi.run(); } },
     // The release window (BOS-3211): opens when main's docs-check record changes, closes when the next Release run ends (or 36 h); workflow-file merges wait in it. // leader-only
@@ -189,6 +192,11 @@ leader.onPromote(async () => {
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
   bg.startBackground();
   void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
+  // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it
+  // runs once however often the server starts; a failure leaves the guard unset and is retried on the next start.
+  // Runs after startBackground() so it never delays or holds up the background loops.
+  // A skip is never silent: it raises one CEO card, so the alert ladder is passed too (BOS-3206 review).
+  void runCostRepairOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "cost repair failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.

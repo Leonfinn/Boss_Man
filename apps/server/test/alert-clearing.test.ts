@@ -7,7 +7,8 @@ import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
-import { activity, decisions, fundingSources, notifications, quotaSamples, runners, runs as runsTable, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, fundingSources, notifications, quotaSamples, runners, runs as runsTable, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { COST_REPAIR_HELD } from "../src/services/cost-repair.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -121,6 +122,33 @@ describe("one closer for Boss Man's own cards (DR-016, BOS-470)", () => {
     const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
     expect(after!.status).toBe("withdrawn");
     expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/room again/i);
+  });
+
+  it("closes the held-cost-repair card by itself once the correction has applied and the held marker is gone (BOS-3206)", async () => {
+    ctx = await setup();
+    const [card] = await ctx.db
+      .insert(decisions)
+      .values({
+        companyId: ctx.company.id,
+        kind: "question",
+        question: "The one-time correction of the past cost rows was held back.",
+        options: ["Got it"],
+        recommendedOption: "Got it",
+        tier: "ceo",
+        dedupeKey: `cost-repair-held:${ctx.company.id}`,
+        context: { type: "question", clearWhen: [{ kind: "costRepairReleased", companyId: ctx.company.id }] },
+      })
+      .returning();
+    // The held marker is still there: the card stays open.
+    await ctx.db.insert(settings).values({ key: COST_REPAIR_HELD, value: { at: ctx.clock().toISOString(), novMicros: 0 } });
+    await ctx.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id)))[0]!.status).toBe("open");
+    // The correction applied (the held marker is gone): the card closes by itself with the reason.
+    await ctx.db.delete(settings).where(eq(settings.key, COST_REPAIR_HELD));
+    await ctx.sweep();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("withdrawn");
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/applied/i);
   });
 
   it("leaves an auth-error card open while the account has room in its quota windows, and closes it only on a clean run on that account (BOS-469, security review)", async () => {

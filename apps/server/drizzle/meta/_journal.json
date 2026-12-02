@@ -1415,6 +1415,48 @@
       "when": 1796150520576,
       "tag": "0220_company_purpose",
       "breakpoints": true
+    },
+    {
+      "idx": 221,
+      "version": "7",
+      "when": 1796163859894,
+      "tag": "0221_spooky_zaran",
+      "breakpoints": true
+    },
+    {
+      "idx": 222,
+      "version": "7",
+      "when": 1796197091653,
+      "tag": "0222_far_lord_hawal",
+      "breakpoints": true
+    },
+    {
+      "idx": 223,
+      "version": "7",
+      "when": 1796197091654,
+      "tag": "0223_bright_jack_murdock",
+      "breakpoints": true
+    },
+    {
+      "idx": 224,
+      "version": "7",
+      "when": 1796197091655,
+      "tag": "0224_stuck_ledger",
+      "breakpoints": true
+    },
+    {
+      "idx": 225,
+      "version": "7",
+      "when": 1796229059758,
+      "tag": "0225_empty_aqueduct",
+      "breakpoints": true
+    },
+    {
+      "idx": 226,
+      "version": "7",
+      "when": 1796229059759,
+      "tag": "0226_boss_calls",
+      "breakpoints": true
     }
   ]
 }

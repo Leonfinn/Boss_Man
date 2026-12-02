@@ -190,6 +190,11 @@ fdreport_facts() { # dir: fills <dir>-facts from the fake docker, as root's read
       grep -q ' running$' <<<"$tids" && dkr "$1" exec "$(head -n1 <<<"$tids" | cut -d' ' -f1)" tailscale status --json
     fi
   done
+  # BOS-2919: docker system df, recorded under the same dk_key. The real deployer makes the read at most once a day
+  # (state/ cache with an attempt stamp) and copies it each tick; here the fixture's fake docker answers it every run,
+  # which is enough for the parity check (host-report.test.sh 2a) to hold: the parity is about which read the reporter
+  # asks for, not the cache. The once-a-day behaviour is tested directly against the real function in host-report.test.sh.
+  dkr "$1" system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}'
 }
 req() { # target commit [id]: write a request the way the server does
   # Build the id first and check it, so a failed node start under load stops here with a clear message.
@@ -412,6 +417,11 @@ if [[ $1 == inspect && $2 == -f && $3 == *Health.FailingStreak* ]]; then
   exit 0
 fi
 if [[ $1 == ps && $2 == -aq ]]; then exit 0; fi
+# BOS-2919: docker's disk use, one tab-separated row per type (Style: Size then Reclaimable with its "(N%)").
+if [[ $1 == system && $2 == df ]]; then
+  printf 'Images\t40.5GB\t12GB (29%%)\nBuild Cache\t30GB\t30GB (100%%)\nLocal Volumes\t5GB\t1GB (20%%)\nContainers\t2GB\t500MB (24%%)\n'
+  exit 0
+fi
 exit 0
 FAKE
 chmod +x "$T/fd/docker"
@@ -782,11 +792,63 @@ if [[ $(id -u) == 0 ]]; then
   # Jane's blocking 2: a checkout owned by root publishes nothing and says why. A docker-group owner DOES publish: the
   # reporter runs with `--clear-groups`, so it never has the docker group and cannot reach the socket (BOS-2890, Dougal
   # and Freddy round 5). Refusing the docker group broke the documented install, where the owner is in that group.
-  rm -f "$RO/deployer/outbox/host.json"
-  chown -R root "$RO/src"
-  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || true
-  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a root-owned checkout still published a report (BOS-2890)"
-  has "$T/out" "owned by root"
+  # BOS-3336: that refusal left a root-owned checkout (an install cloned as root) with "Not updating" for good. It now
+  # reports, run as the host's `nobody` account, never as root; the repo probe stays root's own git on that checkout. The
+  # stand-in reporter prints the uid, gid and groups it ran with in the report's name, and a git repo with a fake
+  # core.sshCommand (root-owned, so root's own git runs it) records the uid the probe ran as.
+  nb_uid="$(getent passwd nobody | cut -d: -f3)"; nb_gid="$(getent passwd nobody | cut -d: -f4)"
+  cp "$RO/src/scripts/host-report.sh" "$T/real-report.keep"
+  # shellcheck disable=SC2016 # the stand-in reporter's own body: its $(id ...) expands when it runs
+  printf '#!/usr/bin/env bash\nprintf "{\\"version\\": 1, \\"name\\": \\"uid%%s-gid%%s-groups%%s\\", \\"writtenAt\\": \\"2026-01-01T00:00:00Z\\", \\"ownership\\": []}\\n" "$(id -u)" "$(id -g)" "$(id -G | tr " " _)"\n' >"$RO/src/scripts/host-report.sh"
+  printf '#!/usr/bin/env bash\nid -u >"%s/probe-as-uid"\nexit 255\n' "$T" >"$T/probe-ssh"; chmod 755 "$T/probe-ssh"
+  chown -R root:root "$RO/src"
+  env HOME="$T" git -C "$RO/src" init -q
+  env HOME="$T" git -C "$RO/src" config core.sshCommand "$T/probe-ssh"
+  env HOME="$T" git -C "$RO/src" remote add origin "ssh://someone@git.example.test/repo.git"
+  chmod -R go+rX "$RO/src"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale" "$T/probe-as-uid" "$RO/deployer/state/repo-probe"
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "a root-owned checkout did not report (BOS-3336)"; }
+  [[ -s $RO/deployer/outbox/host.json && $(stat -c %u "$RO/deployer/outbox/host.json") == 0 ]] || fail "a root-owned checkout published no root-owned report (BOS-3336)"
+  [[ ! -e $RO/deployer/outbox/host.json.stale ]] || fail "a root-owned checkout left a stale line after reporting (BOS-3336)"
+  [[ $nb_uid != 0 && $nb_gid != 0 ]] || fail "this machine's nobody account is root; the BOS-3336 cases cannot run"
+  has "$RO/deployer/outbox/host.json" "\"name\": \"uid${nb_uid}-gid${nb_gid}-groups${nb_gid}\""
+  [[ -s $T/probe-as-uid && "$(cat "$T/probe-as-uid")" == 0 ]] || fail "the repo probe of a root-owned checkout did not run as the checkout's owner, root (BOS-3336)"
+  hasnt "$T/out" "owned by root"
+  # The real reporter, run as nobody over the root-owned git repo, still says how origin is reached (git refuses the repo
+  # for another user unless the checkout is named safe, which the reporter does only when root handed it the probe).
+  cp "$T/real-report.keep" "$RO/src/scripts/host-report.sh"; chown root:root "$RO/src/scripts/host-report.sh"; chmod 755 "$RO/src/scripts/host-report.sh"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/state/repo-probe"
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the real reporter failed on a root-owned checkout (BOS-3336)"; }
+  has "$RO/deployer/outbox/host.json" "\"origin\": \"ssh\""
+  # BOS-3347: the reporter runs as nobody here, which cannot open a private (root, 600) .env. Root reads the network guard's allow
+  # lines itself and hands over only those, so the report still compares them; no other key and no secret reaches it.
+  printf 'SECRET_TOKEN=abc123\nBOSSMAN_NETGUARD_ALLOW=git.example.lan:3000\nBOSSMAN_NETGUARD_ALLOW="penpot.example.lan:9001, 10.0.0.9:22 bad;entry"\n' >"$RO/src/.env"
+  chown root:root "$RO/src/.env"; chmod 600 "$RO/src/.env"
+  ! setpriv --reuid="$nb_uid" --regid="$nb_gid" --clear-groups test -r "$RO/src/.env" || fail "the test's .env is readable by nobody, so it proves nothing (BOS-3347)"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/state/repo-probe"
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the report failed on a root-owned checkout with a private .env (BOS-3347)"; }
+  has "$RO/deployer/outbox/host.json" '"netguardEnv": {"envFound": true, "lines": [["git.example.lan:3000"], ["penpot.example.lan:9001", "10.0.0.9:22"]]}'
+  hasnt "$RO/deployer/outbox/host.json" "abc123"
+  hasnt "$T/out" "Permission denied"
+  # A .env that a group can write is not root's to trust: nothing is handed over, and (nobody being unable to open it) the report
+  # says it could not read the file, so the comparison is skipped rather than guessed.
+  chmod 660 "$RO/src/.env"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/state/repo-probe"
+  env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the report failed on a root-owned checkout with a shared .env (BOS-3347)"; }
+  has "$RO/deployer/outbox/host.json" '"netguardEnv": {"envFound": false, "lines": []}'
+  rm -f "$RO/src/.env"
+  # A host with no usable `nobody` account (the lookup finds none) still refuses, with a stale line saying why.
+  mkdir -p "$T/nonb"
+  # shellcheck disable=SC2016 # this is the fake getent's own script body: its "$1"/"$2"/"$@" expand when it runs
+  printf '#!/usr/bin/env bash\nif [[ $1 == passwd && $2 == nobody ]]; then exit 2; fi\nexec %s "$@"\n' "$(command -v getent)" >"$T/nonb/getent"
+  chmod 755 "$T/nonb/getent"
+  sed "s#^export PATH=.*#export PATH=$T/nonb:\$PATH#" "$here/host-deployer.sh" >"$T/nonb/hd.sh"; chmod +x "$T/nonb/hd.sh"
+  rm -f "$RO/deployer/outbox/host.json" "$RO/deployer/outbox/host.json.stale"
+  env BOSSMAN_DEPLOYER="$RO/deployer" bash "$T/nonb/hd.sh" --report >"$T/out" 2>&1 || true
+  [[ ! -e $RO/deployer/outbox/host.json ]] || fail "a root-owned checkout with no nobody account still published a report (BOS-3336)"
+  has "$T/out" "no usable \"nobody\" account"
+  has "$RO/deployer/outbox/host.json.stale" "no nobody account"
+  rm -rf "$RO/src/.git" "$T/probe-ssh" "$T/probe-as-uid" "$T/nonb" "$T/real-report.keep"
   chown -R "$TEST_OWNER:$owner_group" "$RO/src"
   getent group docker >/dev/null 2>&1 || groupadd -g 99 docker
   usermod -aG docker "$TEST_OWNER"
@@ -1094,7 +1156,7 @@ printf '{\n  "id": "11111111-1111-1111-1111-111111111116",\n  "target": "server"
 [[ $(status id) == 11111111-1111-1111-1111-111111111116 ]] || fail "a pretty-printed request was not read"
 rm -f "$D/state/last-server"
 # 7d. Status text with quotes, backslashes and newlines is written as valid JSON.
-(eval "$(sed -n '/^jstr() {/,/^}/p;/^json() {/,/^}/p' "$here/host-deployer.sh")"; json message=$'say "hi"\\ \n\tdone' >"$T/j.json")
+(eval "$(sed -n '/^jstrv() {/,/^}/p;/^jstr() {/p;/^json() {/,/^}/p' "$here/host-deployer.sh")"; json message=$'say "hi"\\ \n\tdone' >"$T/j.json")
 [[ $(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).message)' "$T/j.json") == $'say "hi"\\ \n\tdone' ]] || fail "json escaping"
 # 7e. The host needs no node: the script only runs node inside a container (compose exec).
 ! grep -nE '(^|[^a-z-])node -e' "$here/host-deployer.sh" | grep -v 'compose exec' || fail "host-deployer.sh runs node on the host"

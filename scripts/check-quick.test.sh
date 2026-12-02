@@ -10,7 +10,7 @@ t="$(mktemp -d)"; holder=""; trap '[ -z "$holder" ] || kill "$holder" 2>/dev/nul
 fail() { echo "FAIL: $*"; exit 1; }
 
 repo="$t/repo"; mkdir -p "$repo/scripts" "$t/bin"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$repo/scripts/"
 cat >"$repo/scripts/check-shell.sh" <<'S'
 #!/usr/bin/env bash
 echo "check-shell" >>"$LOG"
@@ -82,6 +82,8 @@ logged "pnpm --filter @boss-man/web exec vitest related --run src/a.ts" "web"
 logged "pnpm --filter @boss-man/web build" "web"
 notlogged "@boss-man/server" "web"
 notlogged "check-shell" "web"
+# BOS-3241: the log names this machine's awk, so a stale check machine can be told from broken code.
+grep -q "^check machine: awk is " "$t/out" || fail "awk header line: $(cat "$t/out")"
 # BOS-2732: every branch checks its added proof files, and a failure names the step.
 logged "node scripts/check-proof-files.mjs origin/main" "proof files step"
 grep -q "^PASS  no added proof files" "$t/out" || fail "proof files PASS line: $(cat "$t/out")"
@@ -238,6 +240,10 @@ wr() { mkdir -p "$repo/$(dirname "$1")"; printf '%s\n' "$2" >"$repo/$1"; }
 wr apps/server/test/ratchet.test.ts 'import { readFileSync } from "node:fs"; const root = new URL(".", import.meta.url); readFileSync(root);'
 wr apps/server/test/plain.test.ts 'import { readFileSync } from "node:fs"; readFileSync("/tmp/fixture-made-by-the-test");'
 wr apps/server/test/locate-only.test.ts 'const here = __dirname; it("x", () => here);'
+# BOS-3360: vitest runs from the package folder, so a literal relative path is a repo read (the decision-card writers guard).
+wr apps/server/test/writers.test.ts 'import { readFileSync } from "node:fs"; readFileSync("src/services/decisions.ts", "utf8");'
+# shellcheck disable=SC2016  # the ${p} is TypeScript, written into the file as it stands
+wr apps/server/test/built-path.test.ts 'import { readFileSync } from "node:fs"; const p = "/tmp/x"; readFileSync(`${p}.br`);'
 wr apps/web/test/scan.ts 'import { readdirSync } from "node:fs"; export const SRC = new URL("..", import.meta.url); readdirSync(SRC);'
 wr apps/web/test/inventory.test.ts 'import { SRC } from "./scan"; it("x", () => SRC);'
 wr apps/web/test/shell-layout.test.ts 'import { launch } from "./real-page"; await launch();'
@@ -260,15 +266,16 @@ notlogged "ratchet.test.ts" "hand run whole-repo"
 # At the gate: the server's reading tests run, as one named-file run from the package; a test that reads only its own fixture
 # and a test that only finds its folder do not.
 run 0 "the gate runs the whole-repo tests of a touched package" env BOSSMAN_MERGE_CHECK=1
-logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate server"
+logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts" "gate server"
 notlogged "plain.test.ts" "gate server plain"
+notlogged "built-path.test.ts" "gate server built path"
 notlogged "locate-only.test.ts" "gate server locate-only"
 notlogged "@boss-man/web exec vitest run" "gate untouched web package"
 # BOS-1789 criterion 2: the test that imports a reading helper through an alias, two folders down and through a second helper is picked up.
 logged "test/aliased.test.ts" "aliased nested helper"
 # Criterion 1 (the other side): a server change does not run the runner test whose helper reads apps/web.
 notlogged "via-helper.test.ts" "gate server change, runner test reads web"
-wrt "PASS  whole-repo tests (apps/server, 3 files)" "gate PASS line"
+wrt "PASS  whole-repo tests (apps/server, 4 files)" "gate PASS line"
 # CHECK_QUICK_WHOLE_REPO=1 asks for them in a hand run.
 run 0 "a hand run can ask for them" env CHECK_QUICK_WHOLE_REPO=1
 logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "asked for"
@@ -803,7 +810,7 @@ grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "conflict: mer
 
 # BOS-2484: the report-only squeeze. A fresh repo with a stub scripts/squeeze-test.sh that logs its file and answers by name.
 repo="$t/sq"; mkdir -p "$repo/scripts"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/shell-tests-for-changes.sh" "$here/squeeze-skip.txt" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/squeeze-skip.txt" "$repo/scripts/"
 cp "$t/repo/scripts/check-shell.sh" "$repo/scripts/"
 cat >"$repo/scripts/squeeze-test.sh" <<'S'
 #!/usr/bin/env bash

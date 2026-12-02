@@ -23,6 +23,12 @@ export function presetChangeLine(purpose: Purpose, before: PurposeToggles | null
   return `Owner picked the purpose ${purposeLabel(purpose)}; toggles changed: ${changed.map((k) => `${k} ${toggleWords(from[k])} → ${toggleWords(to[k])}`).join(", ")}`;
 }
 
+/** One toggle as a company has it now (BOS-3261). A company with no purpose reads false: its three review behaviours stay as they were before purposes existed. */
+export async function purposeToggleOn(db: Db, companyId: string, toggle: "documentsCloseWithoutRepo" | "usabilityGateNoCode"): Promise<boolean> {
+  const c = await readPurpose(db, companyId);
+  return !!c?.purpose && !!togglesOf(c.toggles)[toggle];
+}
+
 /** A company's stored purpose and toggles, for a route that has to know what a change would do. */
 export async function readPurpose(db: Db, companyId: string) {
   const [c] = await db.select({ purpose: companies.purpose, toggles: companies.purposeToggles }).from(companies).where(eq(companies.id, companyId));

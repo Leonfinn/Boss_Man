@@ -95,6 +95,45 @@ export function expectedCostMicros(model: string | null | undefined, t: RunToken
   return { lo: Math.round(at("lo")), hi: Math.round(at("hi")) };
 }
 
+/**
+ * What the run's tokens should cost at list price at the *standard* cache rates (read 0.1x input, a 5-minute cache
+ * write at 1.25x input), as one figure, or null with no price for the model (BOS-3312).
+ *
+ * The band above (expectedCostMicros) deliberately spans the cache multipliers so a real bill at either rate still
+ * passes. When correcting a recorded figure to list price, the standard rates give the one figure to correct to: a
+ * range row (a bare "opus"/"sonnet" alias) is taken at its top, the current rate of that family.
+ */
+export function standardCostMicros(model: string | null | undefined, t: RunTokens): number | null {
+  const price = listPriceFor(model);
+  if (!price) return null;
+  const inPrice = price.input.hi;
+  const micros = t.input * inPrice + t.output * price.output.hi + t.cacheRead * inPrice * 0.1 + t.cacheWrite * inPrice * 1.25;
+  return Math.round(micros);
+}
+
+/**
+ * Embedding models' published input price, in US dollars per million tokens (BOS-3334), for the two embedding
+ * families Boss Man itself can be set up on (the wiki meaning search's default is google/gemini-embedding-001 on
+ * OpenRouter; OpenAI's text-embedding-3 is the common alternative). Read 2 Dec 2026 from OpenRouter's model page
+ * (openrouter.ai/google/gemini-embedding-001, $0.15 per million) and OpenAI's pricing (platform.openai.com/docs/
+ * pricing: text-embedding-3-small $0.02, text-embedding-3-large $0.13 per million). A model not here gets no
+ * guessed price: its call is recorded with its tokens and no cost, the BOS-3208 rule.
+ */
+const EMBEDDING_PRICES: Array<{ match: RegExp; perMillion: number }> = [
+  { match: /gemini-embedding-001/, perMillion: 0.15 },
+  { match: /text-embedding-3-small/, perMillion: 0.02 },
+  { match: /text-embedding-3-large/, perMillion: 0.13 },
+  { match: /text-embedding-ada-002/, perMillion: 0.1 },
+];
+
+/** The embedding model's published input price per million tokens, or null when Boss Man has no figure for it. */
+export function embeddingPriceFor(model: string | null | undefined): number | null {
+  if (!model) return null;
+  const id = model.trim().toLowerCase();
+  for (const row of EMBEDDING_PRICES) if (row.match.test(id)) return row.perMillion;
+  return null;
+}
+
 export type CostCheck =
   | { status: "ok" }
   | { status: "out_of_band"; recordedMicros: number; expectedLo: number; expectedHi: number }

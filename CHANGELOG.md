@@ -102,6 +102,19 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
 
+## 2 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Each company now has a purpose: Code on git, Documents and wiki, Homelab and operations, or Media (preview). A new company picks it in the setup guide's second step. Choosing one fills in a list of toggles, such as whether the setup guide shows the git and checks steps and which roles the Hire form lists first. You can change each toggle on its own in Settings → Company → Purpose and toggles. Changing the purpose there first lists the toggles it would change, and nothing changes until you confirm. An existing company reads "Purpose: not set" and works exactly as before until you pick one.
+- Right after you pick a purpose, the setup guide offers a starter team on one card: a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer that is already running, plus the roles your purpose adds. Untick anyone you don't want, then choose **Hire the starter team**. The second reviewer reads medium-risk work, so it no longer waits for the CEO.
+- A company with a purpose now starts with a few regular jobs on its board, each made when the role that does it is on the team: the CEO's monthly spend check, a weekly cock-ups review on Mondays (the Senior Developer's once you hire one) with a "Cock-ups log" page in the Wiki, and the Product Manager's feature review every 48 hours, with a "Feature review log" page, and milestone review every 72 hours. Each waits in Backlog until it is first due. A job you delete does not come back, and a company with no purpose gets none until you pick one.
+- Reviews now fit the company's purpose. A Documents company's reviewer checks the facts, the brief and plain words, not tests. A Homelab company's reviewer checks the rollback, what else the change touches and whether it was checked on the real service. A Media company's reviewer checks the brief, rights and sources, and the hand-over link.
+- With a Documents, Homelab or Media purpose, a task in a project with no repository can't be closed until its review is approved. With any purpose picked, a feature's tasks that change no code also get the usability check: does it work in real use, on day 1 and a week on. Both are toggles in Settings → Company → Purpose and toggles.
+- Server health (Settings → Server and runner → Updates) now shows a Docker line: how much space images, rebuild leftovers, volumes and containers take, their change over 7 days, and how much can be freed. It is read once a day, on a server with the host deployer set up.
+- The daily disk warning now names the part that grew most, using the same names as Server health (for example "Rebuild leftovers +40.0 GB this week; 68.0 GB in all can be freed"). The figure that can be freed is for the whole part, not only this week's growth.
+- After you import a company, its dashboard shows one "Finish moving in" list instead of separate cards: the secrets to type in again, what pays for each agent, which agents to unpause, the network addresses its services need, and which parked tickets to release. Each step says where to go, ticks itself once it is done, and has a Skip; **Hide this list** puts the list away. A company imported before this change has no list.
+
 ## 1 December 2026
 
 **In image 0.1.0-beta.4**

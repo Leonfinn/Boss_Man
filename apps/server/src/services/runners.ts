@@ -6,7 +6,7 @@ import { AddonReport, isInfiniteModel, recordsPlanCost, type JournalEntry, type 
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
-import { checkEndedRun } from "./cost-check.js";
+import { checkEndedRun, reconcileRunCost } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { redact } from "./error-buffer.js";
@@ -120,6 +120,53 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       .where(and(isNull(notifications.readAt), sql`${notifications.decisionId} in (select ${decisions.id} from ${decisions} where coalesce(${decisions.context}->>'runId', '') = ${runId} and ${decisions.status} <> 'open')`));
     if (ended && ended.purpose !== "chat") await record(tx, { companyId: ended.companyId, agentId: ended.agentId, ticketId: ended.ticketId, kind: "run_ended", summary: `Run ended: ${ended.outcome ?? "ended"}`, at });
     return ended;
+  }
+
+  /**
+   * Adds one cost row to an ended run so its total matches list price when the agent tool's own counter priced the
+   * model at out-of-date rates (BOS-3312). Runs after `markEnded`, so the run's token counts are already stored. The
+   * per-turn `run.cost` rows are left as recorded. Same skips as the per-turn path: an infinite-model run spends no
+   * plan credits, and an unpriced provider's figure is not kept — but here the adjustment only ever applies to a run
+   * whose model has a list price, so `reconcileRunCost` itself returns null for those.
+   */
+  async function reconcileEndedRunCost(tx: Tx, runId: string, companyId: string, at: Date) {
+    const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
+    if (!run || !run.fundingSourceId) return;
+    if (isInfiniteModel(run.model)) return;
+    const delta = await reconcileRunCost(tx, runId);
+    if (delta === null) return;
+    const [eng] = run.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
+    const ticketId = run.ticketId ?? run.runTicketId;
+    const [ticketRow] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
+    // Engagement work is charged to the requester up to its cap, as the per-turn path does; a negative delta is
+    // shared the same way (a correction that lowers the total reduces the requester's charge first).
+    const base = {
+      fundingSourceId: run.fundingSourceId,
+      companyId,
+      projectId: ticketRow?.projectId ?? null,
+      runId,
+      agentId: run.agentId ?? null,
+      engagementId: run.engagementId ?? null,
+      model: run.model,
+      basis: "list_estimate" as const,
+      occurredAt: at,
+    };
+    if (!eng || eng.budgetCapMicros == null) {
+      await funding.recordCost({ ...base, costMicros: delta }, tx);
+      return;
+    }
+    // Keep the requester's share within the cap on both an increase and a decrease: only the part already charged to
+    // them can be given back, and only the room left can be moved to them.
+    const [sum] = await tx
+      .select({ total: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` })
+      .from(costEvents)
+      .where(and(eq(costEvents.engagementId, eng.id), isNotNull(costEvents.chargedCompanyId)));
+    const chargedSoFar = Number(sum?.total ?? 0);
+    const left = Math.max(0, eng.budgetCapMicros - chargedSoFar);
+    const toRequester = delta > 0 ? Math.min(delta, left) : Math.max(delta, -chargedSoFar);
+    if (toRequester !== 0) await funding.recordCost({ ...base, costMicros: toRequester, chargedCompanyId: eng.requesterCompanyId, chargedProjectId: eng.requesterProjectId }, tx);
+    const rest = delta - toRequester;
+    if (rest !== 0) await funding.recordCost({ ...base, costMicros: rest }, tx);
   }
 
   /** The first SQLSTATE five-character code found on the error or the errors it wraps, if any. */
@@ -249,6 +296,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         return [];
       case "run.ended":
         await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        // Bring a Claude run's cost to list price when the agent tool's counter priced it at out-of-date rates
+        // (BOS-3312). The per-turn run.cost rows stay as recorded; one final adjustment makes the run's total match
+        // its tokens at the current price. Only an out-of-band run with a priced model is touched.
+        await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
         // The cost sanity check (BOS-1866): stored with the run's end; the CEO alert goes out after the commit.
         const costAlert = await checkEndedRun(tx, event.runId);
         return costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : [];

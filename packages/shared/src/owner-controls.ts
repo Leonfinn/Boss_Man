@@ -49,6 +49,8 @@ export const OWNER_CONTROLS = {
     "Turn them on", "Turn off single-letter keys",
     // The one-time keyboard tip (BOS-2690, part 3e), on any screen it shows on.
     "Show shortcuts", "Got it",
+    // The "Finish moving in" list on the Dashboard (BOS-3269): leave one step, or hide the list once done.
+    "Skip", "Hide this list",
   ],
   "Log in": ["Create owner account", "Log in"],
   Setup: [
@@ -64,6 +66,8 @@ export const OWNER_CONTROLS = {
     // A plan row's one click that makes its funding source and pays for the CEO (the rest is the plan's name), and
     // its busy label (BOS-2815).
     "Pay for the CEO with", "Setting up",
+    // The starter-team card's one hire button and its busy label (BOS-3258).
+    "Hire the starter team", "Hiring",
     "Save", "Edit", "Delete", "Add funding source", "Cancel", "Re-detect",
   ],
   Decisions: [

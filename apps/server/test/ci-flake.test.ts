@@ -354,7 +354,7 @@ describe("gateRerunCommand, run by a real sh", () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
     const SH = "scripts/thing.test.sh";
     // TMPDIR as a check job has it (its own folder): test-shell.sh makes its output file there.
-    const gitEnv = { PATH: process.env.PATH ?? "", HOME: root, TMPDIR: root, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
+    const gitEnv = { PATH: process.env.PATH ?? "", HOME: root, TMPDIR: root, TEST_SHELL_ANY_AWK: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
     const git = (dir: string, ...args: string[]) => {
       const r = spawnSync("git", args, { cwd: dir, env: gitEnv, encoding: "utf8" });
       if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
@@ -373,7 +373,7 @@ describe("gateRerunCommand, run by a real sh", () => {
       const dir = path.join(root, `shrepo${n++}`);
       mkdirSync(dir);
       git(dir, "init", "-q");
-      if (o.tools !== false) for (const s of ["test-shell.sh", "shell-tests-for-changes.sh"]) put(dir, `scripts/${s}`, readFileSync(path.join(repoRoot, "scripts", s), "utf8"));
+      if (o.tools !== false) for (const s of ["test-shell.sh", "check-awk.sh", "shell-tests-for-changes.sh"]) put(dir, `scripts/${s}`, readFileSync(path.join(repoRoot, "scripts", s), "utf8"));
       put(dir, SH, '#!/usr/bin/env bash\nhere="$(cd "$(dirname "$0")" && pwd)"\n"$here/thing.sh"\n');
       put(dir, "scripts/thing.sh", `#!/usr/bin/env bash\n${o.thing}\n`);
       put(dir, "README.md", "readme\n");
