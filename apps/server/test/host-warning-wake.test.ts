@@ -3,7 +3,7 @@
 // hold once no other work runs. These tests drive the real app: the host-warning pass, the alert ladder and the scheduler.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, like } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -105,6 +105,16 @@ describe("host warning: the CEO's run (BOS-3369)", () => {
     await c.lasting();
     const first = (await c.card())!;
     await c.decisions.answer(first.id, "Got it", { note: "The idle colour after a swap: harmless." });
+    expect((await c.hostWarnings.handling())[KEY]).toMatchObject({ state: "ceo_answered", answer: "Got it" });
+    // While the warning still shows, the answered card stays the one: answering frees its key, yet the next reports raise
+    // no second card (each would wake the CEO again).
+    const hostCards = async () => (await c.db.select({ id: decisions.id }).from(decisions).where(like(decisions.question, `Settings → This host has shown "${KEY}"%`))).length;
+    for (let i = 0; i < 2; i++) {
+      c.advance(1);
+      await c.report({ [KEY]: "1" });
+      expect(await c.hostWarnings.check()).toEqual([]);
+    }
+    expect(await hostCards()).toBe(1);
     expect((await c.hostWarnings.handling())[KEY]).toMatchObject({ state: "ceo_answered" });
     c.advance(1);
     await c.report({}); // the warning goes away
