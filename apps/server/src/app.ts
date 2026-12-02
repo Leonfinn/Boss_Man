@@ -23,6 +23,7 @@ import { modelProbeService } from "./services/model-probe.js";
 import { assetPathOf, PRECOMPRESSED_SUFFIX_LIST } from "@boss-man/shared";
 import { gitHostService } from "./services/git-hosts.js";
 import { setupService } from "./services/setup.js";
+import { starterJobsService } from "./services/starter-jobs.js";
 import { mergeToggles, presetChangeLine } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
 import { runnersService } from "./services/runners.js";
@@ -365,6 +366,8 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now,
     notify: (n) => notes.notify(n),
     catalog: (companyId) => models.forCompany(companyId),
+    // BOS-3264: the role that does a starter regular job was hired; `starterJobs` is built below, before any hire can run.
+    onHired: (companyId) => starterJobs.ensure(companyId),
     // Tickets the CEO planned for a hire go to them once hired; one already taken or finished is left alone.
     assignPlanned: async (companyId, hired, ticketIds) => {
       for (const id of ticketIds) {
@@ -1096,10 +1099,14 @@ export async function buildApp(opts: AppOptions) {
       return (await review.keptRound(t.id).catch(() => false)) ? undefined : scheduler.onTicketReview(t.id, null);
     },
     onFeature: (id) => feedback.syncFeature(id),
+    // BOS-3264: a company's first project gives its starter regular jobs somewhere to live.
+    onProject: (companyId) => starterJobs.ensure(companyId),
     // The board's "Approved, merging" cards say where their merge is (BOS-667). `review` is built below; this runs per request.
     runningMerges: () => review.runningMerges(),
     now: opts.now,
   });
+  // BOS-3264: the starter regular jobs, made when the role that does each is hired (hooks above and in agentsSvc).
+  const starterJobs = starterJobsService(db, { work, wiki });
   // The CEO's proposed skills (BOS-86): review by the Security Reviewer where required, the owner's decision, then install.
   const skillProposals = skillProposalsService(db, skillsSvc, {
     createTicket: (projectId, input) => work.createTicket(projectId, input),
@@ -1950,6 +1957,8 @@ export async function buildApp(opts: AppOptions) {
       if (!c) return reply.code(404).send({ error: "not_found" });
       // Picking or changing the purpose fills the toggles, so record the purpose and what it turned on or off.
       if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles), detail: { purpose } });
+      // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
+      if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
       if (chosenAt) await closeFenceCard(db, id, chosenAt);
       // Choosing Off is one of the held card's two ways out (BOS-373).
