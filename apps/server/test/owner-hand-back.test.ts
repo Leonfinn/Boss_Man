@@ -104,6 +104,8 @@ describe("owner hand-back (BOS-2077)", () => {
     expect(await handBackWakes(c)).toEqual([]);
   });
 
+  // BOS-3346: the hand-back still fires when the ticket is done (nobody is working on it any more, so the ledger's
+  // owner-answer-no-result, which is about work in progress, would not chase a result there).
   it("an agent-raised card that outlives its done ticket also goes to the CEO", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Sitemap", true);

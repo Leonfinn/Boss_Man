@@ -28,6 +28,19 @@ export type AutomaticEntry = {
   notAllowed: string | null;
 };
 
+/** BOS-3267: one extra address the owner opened for one company (Settings → Network guard → Extra addresses). Never a secret. */
+export type ExtraEntry = {
+  id: string;
+  companyId: string;
+  company: string;
+  address: string;
+  note: string;
+  /** The guard keeps private addresses for it (the owner opened a home-network address on purpose). */
+  trusted: boolean;
+  /** The plain reason the guard now drops it, or null when it is allowed. */
+  notAllowed: string | null;
+};
+
 export type NetguardAllowReport = {
   /** The launcher's guard mode (auto, enforce or off); null when there is no launcher or it is older than BOS-770. */
   mode: string | null;
@@ -37,6 +50,8 @@ export type NetguardAllowReport = {
   lineCanGo: boolean;
   /** Every address the guard opens by itself (BOS-791), in address order; null when Boss Man couldn't work them out. */
   automatic: AutomaticEntry[] | null;
+  /** The extra addresses the owner opened per company (BOS-3267); empty when none. They never count toward `lineCanGo`. */
+  extras: ExtraEntry[];
   /** What .env holds now, line by line, as the host deployer last reported; null without a deployer report. */
   env: { lines: string[][]; reportedAt: string; envFound: boolean } | null;
   /** Plain-words warnings: a duplicate line, entries a duplicate hides, or a launcher that hasn't read .env since it changed. */
@@ -69,7 +84,10 @@ export function netguardAllowReport(input: {
   penpot?: string[];
   /** What the guard opens by itself, per address (BOS-791): null when it couldn't be worked out. */
   automatic?: AutomaticEntry[] | null;
+  /** The owner's per-company extra addresses (BOS-3267). */
+  extras?: ExtraEntry[];
 }): NetguardAllowReport {
+  const extras = input.extras ?? [];
   const sets: [CoveredBy, Set<string>][] = [
     ["tool server", new Set(input.toolServers.map(key))],
     ["git host", new Set(input.gitHosts.map(key))],
@@ -80,7 +98,10 @@ export function netguardAllowReport(input: {
   const entries = allow?.map((entry) => {
     const coveredBy = covers(entry);
     const what = coveredBy.map((k) => (k === "Penpot" ? "the Penpot set in Settings" : `a ${k}`)).join(" and ");
-    return { entry, coveredBy, note: coveredBy.length ? (allow.length === 1 ? COVERED_NOTE : `Already allowed by Boss Man (${what}); this entry can go from the line.`) : null };
+    // An extra address opens it for one company only, so the line (every company) is not "covered" by it: a note, never "can go".
+    const forCompanies = [...new Set(extras.filter((x) => key(x.address) === key(entry)).map((x) => x.company))];
+    const extraNote = forCompanies.length ? `Also added under Extra addresses for ${forCompanies.join(", ")}; this line opens it for every company.` : null;
+    return { entry, coveredBy, note: coveredBy.length ? (allow.length === 1 ? COVERED_NOTE : `Already allowed by Boss Man (${what}); this entry can go from the line.`) : extraNote };
   }) ?? null;
   const warnings: string[] = [];
   const lines = input.env?.lines ?? [];
@@ -112,5 +133,5 @@ export function netguardAllowReport(input: {
         return by;
       }, new Map<string, AutomaticEntry>()).values()].sort((a, b) => a.address.localeCompare(b.address) || (a.company ?? "").localeCompare(b.company ?? ""))
     : input.automatic ?? null;
-  return { mode: input.launcher?.mode ?? null, entries, lineCanGo: !!entries?.length && entries.every((e) => e.coveredBy.length > 0), automatic, env: input.env, warnings };
+  return { mode: input.launcher?.mode ?? null, entries, lineCanGo: !!entries?.length && entries.every((e) => e.coveredBy.length > 0), automatic, extras, env: input.env, warnings };
 }

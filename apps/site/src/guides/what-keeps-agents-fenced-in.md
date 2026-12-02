@@ -77,7 +77,7 @@ Two gaps are known. A port that your machine publishes on its own public address
 
 ### Letting agents reach something on your network
 
-Sometimes agents need a service at home, such as a design tool. Boss Man opens each project's git host and each tool server by itself. For anything else, add its address and port to `BOSSMAN_NETGUARD_ALLOW` in your `.env` file, for example `BOSSMAN_NETGUARD_ALLOW="192.168.1.20:9001"`. The full steps are in [`docs/27-netguard.md`](@repo/blob/main/docs/27-netguard.md).
+Sometimes agents need a service at home, such as a design tool. Boss Man opens each project's git host and each tool server by itself. For another service at home, such as a NAS or Home Assistant, open Settings → Server and runner → This server → Network guard → Extra addresses for a company, pick the company, type the address and port (for example `192.168.1.20:9001`) and click Add address. It opens for that company only, takes about 15 seconds and needs no file edit or runner rebuild. If every company needs the same address, add it to `BOSSMAN_NETGUARD_ALLOW` in your `.env` file instead, for example `BOSSMAN_NETGUARD_ALLOW="192.168.1.20:9001"`. The full steps are in [`docs/27-netguard.md`](@repo/blob/main/docs/27-netguard.md).
 
 ## If a lock can't be proven
 

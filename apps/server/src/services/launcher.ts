@@ -7,8 +7,8 @@ import { isIP } from "node:net";
 import { inV4Ranges, inV6Ranges, NON_PUBLIC_V4, NON_PUBLIC_V6 } from "@boss-man/shared";
 import { and, eq, isNotNull, isNull, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, mcpServers, projects, runners, settings } from "../db/schema.js";
-import { DROPPED_PRIVATE, DROPPED_TIED_TO_SERVER, type AutomaticEntry } from "./netguard-allow.js";
+import { companies, companyNetworkExtras, mcpServers, projects, runners, settings } from "../db/schema.js";
+import { DROPPED_PRIVATE, DROPPED_TIED_TO_SERVER, type AutomaticEntry, type ExtraEntry } from "./netguard-allow.js";
 import { markStopped } from "./runner-connections.js";
 import { expectRestart } from "./runner-restarts.js";
 import type { runnersService } from "./runners.js";
@@ -210,6 +210,7 @@ export const sendableAddress = (url: string): string | null => sendable(toolServ
  * a tool server they added on the LAN, or a LAN git host they set), so the guard keeps private addresses for it (BOS-708).
  */
 export type AllowEntry = { addr: string; private: boolean };
+type RawAllowEntry = { addr: string | null; private: boolean };
 function sendable(addr: string | null): string | null {
   if (!addr || !LAUNCHER_ALLOW_ENTRY.test(addr)) return null;
   const [host, port] = [addr.slice(0, addr.lastIndexOf(":")), Number(addr.slice(addr.lastIndexOf(":") + 1))];
@@ -327,7 +328,22 @@ export function launcherService(
     }
   }
 
-  async function allowFor(companyId: string): Promise<AllowEntry[]> {
+  // shortcut: per-process queue (lost on restart, harmless: the next start sends every list again). A second server process during an update overlap is not ordered with this one; its start sync settles the list.
+  const allowChains = new Map<string, Promise<unknown>>();
+  /**
+   * Runs the jobs that read a company's allow list and send it one after another (BOS-3267). Without this, a slow send that read
+   * the list before a later add could finish last and put the older list back on the runner. A failed job doesn't stop the next.
+   */
+  function inAllowOrder<T>(companyId: string, job: () => Promise<T>): Promise<T> {
+    const run = (allowChains.get(companyId) ?? Promise.resolve()).then(job, job);
+    const tail = run.catch(() => undefined);
+    allowChains.set(companyId, tail);
+    void tail.then(() => { if (allowChains.get(companyId) === tail) allowChains.delete(companyId); });
+    return run;
+  }
+
+  /** Everything in the company's allow list except the owner's extra addresses: tool servers, git hosts and Penpot (BOS-3267 counts these against the launcher's limit of 100). */
+  async function baseEntries(companyId: string): Promise<{ tools: RawAllowEntry[]; rest: RawAllowEntry[] }> {
     const rows = await db.select({ url: mcpServers.url, allowPrivate: mcpServers.allowPrivate }).from(mcpServers).where(eq(mcpServers.companyId, companyId));
     // The company's own git remotes: each project's host and port only, so its runner can clone and fetch from a LAN git server.
     // Only a project the owner (or a ticked import) let reach private addresses is trusted, so a git address that arrives in
@@ -337,11 +353,25 @@ export function launcherService(
     // private addresses are trusted only for a LAN address (private IP literal or LAN-style name), the git-host rule, so a
     // public name someone re-points at the stack network later is still dropped (BOS-708, BOS-777).
     const penpot = await penpotUrlFor(companyId);
+    return {
+      tools: rows.map((r) => ({ addr: sendable(toolServerAddress(r.url)), private: r.allowPrivate })),
+      rest: [
+        // A public git name is never trusted, even with the project's flag on (rows saved before BOS-777 have it on for any host).
+        ...repos.map((r) => ({ addr: gitHostAddress(r.url!), private: r.allowPrivate && isLanHost(r.url!) })),
+        ...(penpot ? [{ addr: penpotAddress(penpot), private: isLanHost(penpot) }] : []),
+      ],
+    };
+  }
+
+  async function allowFor(companyId: string): Promise<AllowEntry[]> {
+    const base = await baseEntries(companyId);
+    // BOS-3267: the owner's extra addresses for this company (Settings → Network guard). Checked when added; checked again
+    // here so a row that is no longer sendable, or names one of Boss Man's own services, never reaches the guard.
+    const extras = await db.select({ address: companyNetworkExtras.address, allowPrivate: companyNetworkExtras.allowPrivate }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, companyId));
     const entries = [
-      ...rows.map((r) => ({ addr: sendable(toolServerAddress(r.url)), private: r.allowPrivate })),
-      // A public git name is never trusted, even with the project's flag on (rows saved before BOS-777 have it on for any host).
-      ...repos.map((r) => ({ addr: gitHostAddress(r.url!), private: r.allowPrivate && isLanHost(r.url!) })),
-      ...(penpot ? [{ addr: penpotAddress(penpot), private: isLanHost(penpot) }] : []),
+      ...base.tools,
+      ...extras.map((x) => ({ addr: isStackService(`http://${x.address}/`) ? null : sendable(x.address), private: x.allowPrivate })),
+      ...base.rest,
     ];
     // Same host:port twice: keep it trusted if either source trusts it.
     const byAddr = new Map<string, boolean>();
@@ -425,7 +455,7 @@ export function launcherService(
      * is sent (allowFor), never a second copy. Only host:port, names and reasons come out: never a URL or a token.
      * Calls allowFor once per company: fine for the handful of companies one server holds, and only on a Settings load.
      */
-    async ownAllows(): Promise<{ toolServers: string[]; gitHosts: string[]; penpot: string[]; automatic: AutomaticEntry[] }> {
+    async ownAllows(): Promise<{ toolServers: string[]; gitHosts: string[]; penpot: string[]; automatic: AutomaticEntry[]; extras: ExtraEntry[] }> {
       const mcp = await db.select({ url: mcpServers.url, name: mcpServers.name, companyId: mcpServers.companyId, company: companies.name }).from(mcpServers).innerJoin(companies, eq(companies.id, mcpServers.companyId));
       const repos = await db.select({ url: projects.repoUrl, name: projects.name, companyId: projects.companyId, company: companies.name }).from(projects).innerJoin(companies, eq(companies.id, projects.companyId)).where(and(isNotNull(projects.repoUrl), isNull(projects.archivedAt)));
       const pens = deps.penpotUrl
@@ -433,8 +463,13 @@ export function launcherService(
         : [];
       // Trust comes from allowFor itself, per company: the exact `private` flag the guard is sent for each host:port, after
       // allowFor's own merge (an address both a trusted and an untrusted row name is trusted). Never re-derived here.
+      const extraRows = await db
+        .select({ id: companyNetworkExtras.id, address: companyNetworkExtras.address, note: companyNetworkExtras.note, companyId: companyNetworkExtras.companyId, company: companies.name })
+        .from(companyNetworkExtras)
+        .innerJoin(companies, eq(companies.id, companyNetworkExtras.companyId))
+        .orderBy(companies.name, companyNetworkExtras.address);
       const sent = new Map<string, Map<string, boolean>>();
-      for (const id of new Set([...mcp, ...repos, ...pens].map((r) => r.companyId))) sent.set(id, new Map((await allowFor(id)).map((e) => [e.addr, e.private])));
+      for (const id of new Set([...mcp, ...repos, ...pens, ...extraRows].map((r) => r.companyId))) sent.set(id, new Map((await allowFor(id)).map((e) => [e.addr, e.private])));
       const row = async (url: string, address: string | null, kind: AutomaticEntry["kind"], name: string, companyId: string, company: string): Promise<AutomaticEntry | null> => {
         const trust = address ? sent.get(companyId)?.get(address) : undefined;
         if (trust === undefined) return null; // not in the list the guard is sent
@@ -451,19 +486,47 @@ export function launcherService(
       ])).filter((e): e is AutomaticEntry => !!e);
       // An .env line only "can go" when Boss Man really opens that address: one the guard drops still needs the line.
       const open = (kind: AutomaticEntry["kind"]) => [...new Set(automatic.filter((e) => e.kind === kind && !e.notAllowed).map((e) => e.address))];
+      // BOS-3267: the owner's extra addresses, each with whether the guard keeps it. Never counted for the .env line: that line is
+      // for every company, an extra only for one.
+      const extras: ExtraEntry[] = await Promise.all(
+        extraRows.map(async (x) => {
+          const trusted = sent.get(x.companyId)?.get(x.address) ?? false;
+          const host = x.address.slice(0, x.address.lastIndexOf(":"));
+          const notAllowed = !trusted && (await resolvesStack(`http://${host}/`, lookup)) === "stack" ? (isStackService(`http://${host}/`) ? DROPPED_TIED_TO_SERVER : DROPPED_PRIVATE) : null;
+          return { id: x.id, companyId: x.companyId, company: x.company, address: x.address, note: x.note, trusted, notAllowed };
+        }),
+      );
       // Only what the guard is actually sent: tool servers, project git hosts and each company's Penpot (BOS-1582). The
       // other add-ons (ntfy, Tailscale) are not opened by the guard, so they don't appear.
-      return { toolServers: open("tool server"), gitHosts: open("git host"), penpot: open("Penpot"), automatic };
+      return { toolServers: open("tool server"), gitHosts: open("git host"), penpot: open("Penpot"), automatic, extras };
     },
 
-    /** Tells the launcher the company's tool servers again (after one is added or removed). Best effort: a launcher that is down picks them up at the next start. */
-    async syncAllow(companyId: string) {
-      if (!opts) return;
-      try {
-        await call("PUT", `/runners/${await slugFor(companyId)}/allow`, await allowBody(companyId));
-      } catch {
-        /* the next runner start sends the list again */
-      }
+    /**
+     * Tells the launcher the company's tool servers again (after one is added or removed). Best effort: a launcher that is down picks them up at the next start.
+     * Says what happened (BOS-3267) so a form can tell the owner: "sent" (the launcher took the list; the guard reads it within about 15 seconds),
+     * "later" (it couldn't be reached, or the company has no runner yet: the list goes out when it next starts) or "off" (no launcher here).
+     */
+    async syncAllow(companyId: string): Promise<"sent" | "later" | "off"> {
+      if (!opts) return "off";
+      // Read and send as one step, in order per company: the list a later call reads can't be overtaken by an earlier, slower send.
+      return inAllowOrder(companyId, async () => {
+        try {
+          await call("PUT", `/runners/${await slugFor(companyId)}/allow`, await allowBody(companyId));
+          return "sent";
+        } catch {
+          /* the next runner start sends the list again */
+          return "later";
+        }
+      });
+    },
+
+    /**
+     * The host:port entries in the company's guard list that are not the owner's extras (tool servers, git hosts, Penpot). The launcher
+     * refuses a list over 100 entries, so the extras form counts these plus the extras themselves against that limit.
+     */
+    async allowBase(companyId: string): Promise<string[]> {
+      const base = await baseEntries(companyId);
+      return [...new Set([...base.tools, ...base.rest].flatMap((e) => (e.addr ? [e.addr] : [])))];
     },
 
     /**
@@ -484,7 +547,7 @@ export function launcherService(
             if (gone) {
               await call("DELETE", `/runners/${row.value as string}`);
               await db.delete(settings).where(eq(settings.key, row.key));
-            } else await call("PUT", `/runners/${row.value as string}/allow`, await allowBody(companyId));
+            } else await inAllowOrder(companyId, async () => call("PUT", `/runners/${row.value as string}/allow`, await allowBody(companyId)));
             break;
           } catch (err) {
             if (!(err instanceof LauncherError) || err.status === 404 || i === attempts - 1) break;
@@ -501,12 +564,14 @@ export function launcherService(
       await call("GET", "/runners");
       await expectRestart(db, companyId, "owner restart");
       const { token } = await deps.runners.register(companyId);
-      const body = await allowBody(companyId);
-      // Keep the token body to { token, allow }: an older launcher refuses the unknown `private` key with a 400, and the
-      // token was already rotated, which would cut the runner off until the launcher is rebuilt (BOS-708). The private list
-      // goes in a second call that an older launcher accepts, so a refusal there does no harm.
-      await call("PUT", `/runners/${slug}`, { token, allow: body.allow });
-      await call("PUT", `/runners/${slug}/allow`, body);
+      await inAllowOrder(companyId, async () => {
+        const body = await allowBody(companyId);
+        // Keep the token body to { token, allow }: an older launcher refuses the unknown `private` key with a 400, and the
+        // token was already rotated, which would cut the runner off until the launcher is rebuilt (BOS-708). The private list
+        // goes in a second call that an older launcher accepts, so a refusal there does no harm.
+        await call("PUT", `/runners/${slug}`, { token, allow: body.allow });
+        await call("PUT", `/runners/${slug}/allow`, body);
+      });
       return { slug };
     },
 

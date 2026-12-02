@@ -11,6 +11,26 @@ import { COVERED_NOTE, DROPPED_PRIVATE, netguardAllowReport, type AutomaticEntry
 const ENV_AT = "2026-11-08T18:00:00Z";
 const env = (lines: string[][]) => ({ envFound: true, lines, reportedAt: ENV_AT });
 
+describe("netguardAllowReport: extra addresses (BOS-3267)", () => {
+  const extra = (company: string, address: string) => ({ id: `${company}-${address}`, companyId: company, company, address, note: "", trusted: true, notAllowed: null });
+
+  it("carries the extras through, and an extra never makes the .env line removable", () => {
+    const extras = [extra("Home Lab Co", "192.168.1.50:8443")];
+    const r = netguardAllowReport({ launcher: { mode: "auto", allow: ["192.168.1.50:8443"] }, env: env([["192.168.1.50:8443"]]), toolServers: [], gitHosts: [], extras });
+    expect(r.extras).toEqual(extras);
+    // The line opens it for every company; the extra only for one, so the line is not "covered" and cannot go.
+    expect(r.lineCanGo).toBe(false);
+    expect(r.entries![0]).toMatchObject({ coveredBy: [] });
+    expect(r.entries![0]!.note).toBe("Also added under Extra addresses for Home Lab Co; this line opens it for every company.");
+  });
+
+  it("is empty without extras and leaves an uncovered entry without a note", () => {
+    const r = netguardAllowReport({ launcher: { mode: "auto", allow: ["192.168.1.50:8443"] }, env: null, toolServers: [], gitHosts: [] });
+    expect(r.extras).toEqual([]);
+    expect(r.entries![0]!.note).toBeNull();
+  });
+});
+
 describe("netguardAllowReport", () => {
   it("marks a lone entry that a project's git host covers: the line can go", () => {
     const r = netguardAllowReport({ launcher: { mode: "auto", allow: ["Git.Example.lan:3000"] }, env: env([["Git.Example.lan:3000"]]), toolServers: [], gitHosts: ["git.example.lan:3000"] });
