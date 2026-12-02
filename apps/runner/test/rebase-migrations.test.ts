@@ -282,6 +282,95 @@ describe("the merge gate renumbers a clashing migration (BOS-690)", () => {
   });
 });
 
+describe("a held branch is renumbered on the branch itself before review (BOS-3327)", () => {
+  /** The branch as pushed to origin, which is where a held ticket's branch lives before review. */
+  const originHead = (o: { url: string }, n: number) => git(o.url, "rev-parse", `refs/heads/bossman/${tid(n)}`);
+  const originFile = (o: { url: string }, n: number, rel: string) => git(o.url, "show", `refs/heads/bossman/${tid(n)}:${rel}`);
+  /** True when origin has this ticket's branch at all. */
+  const pushed = (o: { url: string }, n: number) => {
+    try {
+      git(o.url, "rev-parse", "--verify", "--quiet", `refs/heads/bossman/${tid(n)}`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** The ticket's own copy, the author's head, which cannot be renumbered by adopting a merge. */
+  const copyHead = (ws: Workspaces, n: number) => git(ws.ticketDir(tid(n)), "rev-parse", "HEAD");
+
+  it("(a) 0220 clashing with main's 0220 and 0221 is renumbered to 0222 on the branch, same SQL body; main is merged in", async () => {
+    const o = origin();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-rb-ws-")));
+    // main takes 0003 and 0004; the branch also wrote 0003 (the same number as main's 0003).
+    const one = await ticket(ws, o, 1, (d) => {
+      addMigration(d, 3, "alpha", 3000, addColumn("alpha"));
+      addMigration(d, 4, "alpha_two", 3150, addColumn("alpha2"));
+    });
+    const two = await ticket(ws, o, 2, (d) => addMigration(d, 3, "beta", 3100, addColumn("beta")));
+    expect((await ws.merge(one, "main", "m1")).status).toBe("merged");
+    const before = await ws.merge(two, "main", "probe", {}, null, { phase: "prepare" });
+    expect(before).toMatchObject({ status: "prepared", renamed: [{ from: "0003_beta", to: "0005_beta" }] });
+
+    const r = await ws.adoptMerge(two, "main");
+    expect(r).toMatchObject({ status: "adopted", renamed: [{ from: "0003_beta", to: "0005_beta" }] });
+    // The branch, as pushed, now ends with its update, and its SQL body is byte-identical.
+    const entries = JSON.parse(originFile(o, 2, `${DR}/meta/_journal.json`)).entries as Array<{ tag: string }>;
+    expect(entries.map((e) => e.tag)).toEqual(["0001_init", "0002_second", "0003_alpha", "0004_alpha_two", "0005_beta"]);
+    // The SQL body is byte-identical to the author's own 0003_beta.sql, only its name moved.
+    expect(originFile(o, 2, `${DR}/0005_beta.sql`)).toBe(sqlOf(ws.ticketDir(tid(2)), "0003_beta").trim());
+    // main is a parent of the branch's new head: the branch carries main's updates, so it no longer clashes.
+    const head = originHead(o, 2);
+    expect(git(o.url, "rev-list", "--parents", "-n", "1", head).split(" ").slice(1)).toContain(git(o.url, "rev-parse", "main"));
+    // And a second run finds nothing left to renumber and pushes nothing more.
+    const again = originHead(o, 2);
+    expect((await ws.adoptMerge(two, "main")).status).toBe("none");
+    expect(originHead(o, 2)).toBe(again);
+  });
+
+  it("(b) a clash outside the update folder is refused and the branch is left untouched", async () => {
+    const o = origin();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-rb-ws-")));
+    const one = await ticket(ws, o, 1, (d) => {
+      addMigration(d, 3, "alpha", 3000, addColumn("alpha"));
+      writeFileSync(path.join(d, "app.txt"), "one\nTWO-A\nthree\n");
+    });
+    const two = await ticket(ws, o, 2, (d) => {
+      addMigration(d, 3, "beta", 3100, addColumn("beta"));
+      writeFileSync(path.join(d, "app.txt"), "one\nTWO-B\nthree\n");
+    });
+    await ws.merge(one, "main", "m1");
+    const copyBefore = copyHead(ws, 2);
+    const r = await ws.adoptMerge(two, "main");
+    expect(r.status).toBe("refused");
+    // Nothing was committed or pushed: the author's copy and origin's branch are as they were.
+    expect(copyHead(ws, 2)).toBe(copyBefore);
+    expect(pushed(o, 2)).toBe(false);
+  });
+
+  it("(d) a branch with nothing to renumber is left exactly as it was", async () => {
+    const o = origin();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-rb-ws-")));
+    const one = await ticket(ws, o, 1, (d) => writeFileSync(path.join(d, "other.txt"), "x\n"));
+    await ws.merge(one, "main", "m1"); // other.txt is on main now, so the branch has nothing to do
+    const two = await ticket(ws, o, 2, (d) => writeFileSync(path.join(d, "third.txt"), "y\n"));
+    const copyBefore = copyHead(ws, 2);
+    expect(await ws.adoptMerge(two, "main")).toEqual({ status: "none" });
+    expect(copyHead(ws, 2)).toBe(copyBefore);
+    expect(pushed(o, 2)).toBe(false);
+  });
+
+  it("a branch already carrying main merges nothing and is left unchanged", async () => {
+    const o = origin();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-rb-ws-")));
+    const one = await ticket(ws, o, 1, (d) => addMigration(d, 3, "alpha", 3000, addColumn("alpha")));
+    // The branch merged main itself, so main is already an ancestor of its head.
+    await ws.merge(one, "main", "m1");
+    const headAfterMerge = copyHead(ws, 1);
+    expect(await ws.adoptMerge(one, "main")).toEqual({ status: "none" });
+    expect(copyHead(ws, 1)).toBe(headAfterMerge);
+  });
+});
+
 describe("scripts/rebase-migrations.mjs", () => {
   it("shows the renames the gate would make, and refuses what the gate refuses", async () => {
     const o = origin();

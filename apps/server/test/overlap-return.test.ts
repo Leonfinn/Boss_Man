@@ -39,7 +39,8 @@ const row = async (id: string) => (await ctx.db.select().from(tickets).where(eq(
 const unblocked = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.reason, "unblocked")));
 const lineEvents = (id: string) => ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, OVERLAP_RETURN_KIND)));
 const settled: string[] = [];
-const deps = (over: Partial<Parameters<typeof returnHeldToReview>[2]> = {}) => ({ head: async () => HEAD, cleanWithMain: async () => true, settle: async (id: string) => void settled.push(id), ...over });
+const deps = (over: Partial<Parameters<typeof returnHeldToReview>[2]> = {}) => ({ head: async () => HEAD, cleanWithMain: async () => true, adoptMigrations: async () => null, settle: async (id: string) => void settled.push(id), ...over });
+const renamedRows = (id: string) => ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "migration_renamed")));
 
 /** B is held behind merged-soon A the way overlapHold leaves it: Blocked, a waits-on link until merged, an overlap_hold row. */
 async function held() {
@@ -98,5 +99,47 @@ describe("a lifted same-file hold goes back to review by itself (BOS-3143)", () 
     await ctx.scheduler.onTicketMerged(a.id);
     expect((await row(b.id)).systemState).toBe("ready");
     expect(await unblocked(b.id)).toHaveLength(1);
+  });
+});
+
+describe("BOS-3327: a held branch whose update number clashed is renumbered on release", () => {
+  it("adopted: the branch was renumbered, so the ticket is not returned by itself; a note and a record name the numbers", async () => {
+    const { a, b } = await held();
+    await merge(a);
+    // Back to blocked, the way the release left it before the renumber step runs.
+    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    const renamed = [{ from: "0220_cost", to: "0222_cost" }];
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations: async () => renamed }))).toBe(false);
+    // Not returned by itself: the head changed with the renumber, so a fresh check is needed and the author is woken.
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(settled).toEqual([]);
+    // The record carries the renames the wake reads, and the conversation says what moved.
+    const rows = await renamedRows(b.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.detail).toEqual({ renamed });
+    const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
+    expect(notes.map((n) => n.text).join("\n")).toContain("0220_cost to 0222_cost");
+  });
+
+  it("nothing to renumber: today's behaviour, the unchanged clean branch goes back to review", async () => {
+    const { a, b } = await held();
+    await merge(a);
+    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations: async () => null }))).toBe(true);
+    expect((await row(b.id)).systemState).toBe("review");
+    expect(await renamedRows(b.id)).toEqual([]);
+  });
+
+  it("the wake note for a renumbered branch names the old and new number; without a renumber it still says merge main", async () => {
+    const { unblockedNote } = await import("../src/services/decisions.js");
+    const { a, b } = await held();
+    // No renumber on record: today's wording.
+    const plain = await unblockedNote(ctx.db, b.id);
+    expect(plain).toContain("Merge main if it clashes");
+    // A renumber written by the release makes the note name the move instead.
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: "migration_renamed", summary: "x", detail: { renamed: [{ from: "0220_cost", to: "0222_cost" }] } });
+    const note = await unblockedNote(ctx.db, b.id);
+    expect(note).toContain("0220 to 0222");
+    expect(note).not.toContain("Merge main if it clashes");
   });
 });

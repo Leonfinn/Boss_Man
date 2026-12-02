@@ -28,7 +28,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { finishesStep, stepLimitMs } from "./check-clock.js";
-import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
 import { GitConfigGuard } from "./git-config-guard.js";
@@ -1541,6 +1541,54 @@ export class Workspaces {
       // A failed fetch isn't fatal: the check then reads the refs it already has, as before.
       await this.fetchOrigin(repo, auth, this.fetchTimeoutMs).catch(() => undefined);
       return checkMigrations((args) => this.gitCode(args, { cwd: repo }), repo, { branch: branchFor(spec.ticketId), target, others });
+    });
+  }
+
+  /**
+   * BOS-3327: a held branch whose only clash with the target is a database-update number is renumbered before review,
+   * with the gate's own step (BOS-690). The target is merged into the branch and its new migration renumbered onto the
+   * branch, then the result is committed onto the branch and pushed there (a fast-forward: the branch head is a parent),
+   * so its journal is right before the author hands it in. A clash beyond update numbers is refused and nothing moves.
+   */
+  async adoptMerge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, secrets: Record<string, string | undefined> = {}): Promise<AdoptMergeResult> {
+    const auth = gitAuthEnv(secrets);
+    return this.withRepoLock(spec.projectId, async () => {
+      const repo = this.repoDir(spec.projectId);
+      if (!existsSync(path.join(repo, "HEAD"))) return { status: "refused", reason: "this runner has no copy of that project's repo." };
+      const dir = this.ticketDir(spec.ticketId);
+      if (existsSync(path.join(dir, ".git"))) {
+        const dirty = await this.uncommitted(repo, dir);
+        if (dirty) return { status: "refused", reason: "the ticket's copy has uncommitted changes.", ...("files" in dirty ? { files: dirty.files } : {}) };
+        if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
+      }
+      const name = branchFor(spec.ticketId);
+      const branch = `refs/heads/${name}`;
+      // A held branch may already be on origin from an earlier release; take origin's copy when it is ahead of the shared repo's,
+      // so a second release finds nothing left to do rather than rebuilding an already adopted merge.
+      await this.fetchOrigin(repo, auth, this.fetchTimeoutMs).catch(() => undefined);
+      const originRef = `refs/remotes/origin/${name}`;
+      const revParse = async (ref: string) => {
+        const r = await this.gitCode(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd: repo });
+        return r.code === 0 ? r.stdout.trim() : null;
+      };
+      const [originSha, localSha] = await Promise.all([revParse(originRef), revParse(branch)]);
+      if (originSha && localSha && originSha !== localSha && (await this.gitCode(["merge-base", "--is-ancestor", localSha, originSha], { cwd: repo })).code === 0) {
+        await this.git(["update-ref", branch, originSha], { cwd: repo });
+      }
+      // tryMerge already merges the target in and renumbers a clashing migration with the gate's step (BOS-690), or refuses it.
+      const tried = await this.tryMerge(repo, branch, target, auth);
+      if (tried.status === "already_merged") return { status: "none" };
+      if (tried.status === "conflicts") return { status: "refused", reason: "a clash beyond the update numbers.", files: tried.files };
+      if (tried.status !== "clean") return { status: "refused", reason: "the merge could not be built." };
+      // No renumber: nothing to adopt, leave the branch as it is.
+      if (!tried.renamed?.length) return { status: "none" };
+      // Merge the target into the branch and commit: the branch head is the second parent, so the push is a fast-forward.
+      const commit = await this.git(["commit-tree", tried.tree, "-p", tried.targetSha, "-p", tried.branchSha, "-m", "Merge main and renumber the database update\n\nBoss Man did this when the same-file hold lifted: main took this branch's update number, so the update was renumbered with the same SQL (BOS-3327)."], { cwd: repo, env: this.authorEnv() });
+      const pushed = await this.pushOrigin(repo, commit, name, auth);
+      if (pushed.code !== 0) throw new Error(`Couldn't push the renumbered branch: ${pushed.stderr.slice(0, 500)}`);
+      // The shared repo's own copy of the branch moves too, so a check, a diff or a second release reads the renumbered head.
+      await this.git(["update-ref", branch, commit], { cwd: repo });
+      return { status: "adopted", commit, renamed: tried.renamed };
     });
   }
 

@@ -13,11 +13,18 @@ import { moveTicket } from "./ticket-moves.js";
 
 export const OVERLAP_RETURN_KIND = "overlap_hold_returned";
 
+export type MigrationRenamed = { from: string; to: string };
+
 export type OverlapReturnDeps = {
   /** The head of the ticket's branch now (null when it can't be read). */
   head: (ticketId: string) => Promise<string | null>;
   /** Whether the branch merges cleanly with main as it is now (a read-only try); false when unsure. */
   cleanWithMain: (ticketId: string) => Promise<boolean>;
+  /**
+   * BOS-3327: when the branch's only clash with main is a database-update number, renumber it on the branch itself (the
+   * gate's own step) and return what moved; none/refused/absent when there is nothing to do or it can't be done safely.
+   */
+  adoptMigrations?: (ticketId: string) => Promise<MigrationRenamed[] | null>;
   /** check-hold's settle: opens the reviews of a held ticket whose quick check passed. */
   settle: (ticketId: string) => Promise<unknown>;
   now?: () => Date;
@@ -32,6 +39,16 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     if ((await openBlockers(db, ticketId)).length) return false;
     // Only a ticket the overlap hold sent out of review: its rows name the blockers.
     if (!(await overlapHoldBlockers(db, ticketId)).size) return false;
+    // BOS-3327: if main took this branch's update number, renumber it on the branch now, so the author doesn't hand-edit the
+    // journal. The head changes with the renumber, so the quick check no longer covers it: the author is woken (below the
+    // early return), with the wake's note saying what moved. A clash beyond update numbers, or no clash, falls through.
+    const renamed = d.adoptMigrations ? await d.adoptMigrations(ticketId).catch(() => null) : null;
+    if (renamed?.length) {
+      const at = d.now?.() ?? new Date();
+      await record(db, { companyId: t.companyId, ticketId, kind: "migration_renamed", summary: `Migration ${renamed.map((r) => `${r.from} became ${r.to}`).join("; ")}; the SQL is unchanged, renumbered on the branch with main's numbers because another ticket took the number first.`, detail: { renamed }, at });
+      await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `Boss Man merged main into your branch and renumbered your database update (${renamed.map((r) => `${r.from} to ${r.to}`).join(", ")}): another ticket had taken its number. The SQL is unchanged. Run your checks, then move this ticket to review.` });
+      return false;
+    }
     const head = await d.head(ticketId);
     if (!head) return false;
     const [last] = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt)).limit(1);
