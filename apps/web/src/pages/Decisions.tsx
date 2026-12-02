@@ -1268,11 +1268,14 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         {advice.what && <p>What it's for: {advice.what}</p>}
                         {advice.denyStops && <p>If you deny it, this won't get done: {advice.denyStops}</p>}
                         {advice.needed && !advice.denyStops && <p>Does this ticket need it? {advice.needed}</p>}
-                        {advice.recommendation && (
+                        {advice.recommendation ? (
                           <p>
                             <span className={`tag ${advice.recommendation === "allow" ? "green" : "red"}`}>{advice.recommendation === "allow" ? "Recommend Allow" : "Recommend Deny"}</span>{" "}
                             {advice.why}
                           </p>
+                        ) : (
+                          // Plans, approvals and questions carry no Allow/Deny: print the CEO's reasoning as plain text.
+                          (advice.why || advice.summary) && <p>{advice.why ?? advice.summary}</p>
                         )}
                         <p className="muted" style={{ fontSize: 13 }}>The card is still yours to answer.</p>
                       </div>

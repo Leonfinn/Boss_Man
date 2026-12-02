@@ -23,9 +23,12 @@ import { activeWaits, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
+import { HANDOVER_KINDS, HANDOVER_RULES, startHandoverKinds, type HandoverKind } from "./stuck-ledger-handover.js";
+import { RUN_KINDS, RUN_RULES, startRunKinds, type RunKind } from "./stuck-ledger-runs.js";
 
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started";
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started"];
+// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) are listed there; this line only adds them.
+export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started" | HandoverKind | RunKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", ...HANDOVER_KINDS, ...RUN_KINDS];
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
@@ -33,7 +36,16 @@ export const REGULAR_JOB_START_MIN = 60;
 /** One deadline as a rule sees it: a stored `expectations` row, or one an adapter builds from another table's rows. */
 export type ExpectRow = { id: string | null; companyId: string; kind: ExpectKind; subject: string; subjectRef: unknown; startedAt: Date; dueAt: Date };
 /** What a rule may read besides the database: the clock and the live update waits (with the landing facts app.ts adds). */
-export type RuleCtx = { now: Date; waits: () => Promise<ActiveWait[]> };
+export type RuleCtx = {
+  now: Date;
+  waits: () => Promise<ActiveWait[]>;
+  /** BOS-3248: free run slots in a company (the scheduler's own count), for the free-capacity kinds. Absent: no slot is known to be free. */
+  freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-3248: Boss Man's own wake of an agent (the scheduler's notify), for the kinds where Boss Man starts the work itself. */
+  wake?: (agentId: string, input: { reason: string; ticketId: string | null; note: string; priority?: number }) => Promise<{ outcome: string; statusReason: string | null }>;
+};
+/** BOS-3248: what Boss Man's own step at a deadline came to: done (a grace period follows), or refused with the reason. */
+export type ActResult = { ok: true; did: string } | { ok: false; refusal: string };
 
 export type ExpectRule = {
   /** Minutes from the start to the deadline. */
@@ -45,11 +57,25 @@ export type ExpectRule = {
   /** The agent who fixes it, or null for "the CEO". */
   fixer: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** Whether the fault may reach the owner (through the CEO). */
-  blocksOwner: (db: Db, row: ExpectRow) => Promise<boolean>;
+  blocksOwner: (db: Db, row: ExpectRow, now?: Date) => Promise<boolean>;
+  /**
+   * BOS-3248: what Boss Man does itself at the deadline, before any fault (it starts the run, re-wakes the assignee). Done: the
+   * row's deadline moves out by `graceMin` and a fault is raised only if the wait is still not met then ("it didn't happen").
+   * Refused: the fault is raised at once and names the refusal. Left out: the fault is raised at the deadline.
+   */
+  act?: (db: Db, row: ExpectRow, ctx: RuleCtx) => Promise<ActResult>;
+  /** Minutes Boss Man's own step has to take effect (default 5). */
+  graceMin?: number;
+  /** BOS-3248: after the fault is raised, the owner-facing part (a backed status line in their chat), where the owner is the one waiting. Never throws into the pass. */
+  afterRaise?: (db: Db, row: ExpectRow, card: { id: string }, now: Date) => Promise<void>;
+  /** BOS-3248: the key of an open fault this one joins (one fault per hold), or null to use its own key. */
+  joinKey?: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** One card per key: a second find with the same key adds evidence to the open card. */
   faultKey: (row: ExpectRow) => string;
   /** The evidence line, in plain words. */
   words: (db: Db, row: ExpectRow) => Promise<string>;
+  /** The ticket a fault wakes its fixer on (BOS-3248), or null for none. Left out: only blocker-done-not-moved, on its subject. */
+  ticketOf?: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** "table": rows in `expectations`; "adapter": read from another table each pass (never copied). */
   source: "table" | "adapter";
   /** How the card closes by itself: the shape alert-clearing.ts checks. */
@@ -180,20 +206,23 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       return !!t?.urgent;
     },
     faultKey: (row) => `regular-job-not-started:${row.subject}`,
+    ticketOf: async (_db, row) => row.subject,
     async words(db, row) {
       const title = await ticketTitle(db, row.subject);
       return `The regular job ${title} came due and was reopened at ${hhmm(row.startedAt)}; no run has started on it by ${hhmm(row.dueAt)}.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
   },
+  ...HANDOVER_RULES,
+  ...RUN_RULES,
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
-export async function startExpectation(db: Db, e: { companyId: string; kind: ExpectKind; subject: string; ref: unknown; startedAt: Date }): Promise<void> {
+export async function startExpectation(db: Db, e: { companyId: string; kind: ExpectKind; subject: string; ref: unknown; startedAt: Date; /** BOS-3248: this start's own deadline length, where it differs from the kind's (an urgent ticket's wake is held 5 minutes, not 15). */ dueAfterMin?: number }): Promise<void> {
   const rule = EXPECT_RULES[e.kind];
   await db
     .insert(expectations)
-    .values({ companyId: e.companyId, kind: e.kind, subject: e.subject, subjectRef: e.ref, startedAt: e.startedAt, dueAt: new Date(e.startedAt.getTime() + rule.dueAfterMin * 60_000) })
+    .values({ companyId: e.companyId, kind: e.kind, subject: e.subject, subjectRef: e.ref, startedAt: e.startedAt, dueAt: new Date(e.startedAt.getTime() + (e.dueAfterMin ?? rule.dueAfterMin) * 60_000) })
     .onConflictDoNothing();
 }
 
@@ -310,11 +339,18 @@ export type LedgerDeps = {
   /** The company that runs Boss Man itself: its CEO and infra engineer own update faults. */
   homeCompany: () => Promise<string | null>;
   now?: () => Date;
+  /** BOS-3248: the scheduler's free run slots for a company. Absent: the free-capacity kinds see no free slot and raise nothing. */
+  freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-3248: Boss Man's own wake (the scheduler's notify), for the kinds that start the work themselves. Absent: the step is refused. */
+  wake?: RuleCtx["wake"];
+  /** BOS-3248: a line for the server log (a failed owner-facing step). */
+  log?: (msg: string) => void;
 };
 
 export function stuckLedger(db: Db, deps: LedgerDeps) {
   const now = deps.now ?? (() => new Date());
   const waits = deps.updateWaits ?? (() => activeWaits(db));
+  const ruleCtx = (t: Date): RuleCtx => ({ now: t, waits, freeSlots: deps.freeSlots, wake: deps.wake });
 
   async function newFaultsLastHour(companyId: string, t: Date): Promise<number> {
     const [r] = await db
@@ -372,18 +408,36 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const rule = EXPECT_RULES[kind];
       if (!rule || rule.source !== "table") continue;
       const r: ExpectRow = { ...row, kind };
-      const why = await rule.met(db, r, { now: t, waits });
+      const why = await rule.met(db, r, ruleCtx(t));
       checked++;
       if (why) {
         await db.update(expectations).set({ metAt: t }).where(eq(expectations.id, row.id));
         await tally(db, row.companyId, kind, t, { checked: 1 });
         continue;
       }
+      // BOS-3248: Boss Man's own step first. Done: the deadline moves out by the grace and nothing is raised unless it is still
+      // not met then. Refused: raised at once, with the refusal in the words. The mark is on the stored row, so a restart keeps it.
+      let tail = "";
+      if (rule.act) {
+        const ref = (row.subjectRef ?? {}) as { acted?: string; did?: string };
+        if (!ref.acted) {
+          const res = await rule.act(db, r, ruleCtx(t));
+          if (res.ok) {
+            await db.update(expectations).set({ dueAt: new Date(t.getTime() + (rule.graceMin ?? 5) * 60_000), subjectRef: { ...(row.subjectRef as object), acted: t.toISOString(), did: res.did } }).where(eq(expectations.id, row.id));
+            await tally(db, row.companyId, kind, t, { checked: 1 });
+            continue;
+          }
+          tail = ` Boss Man tried to start it itself and was refused: ${res.refusal}`;
+        } else {
+          tail = ` Boss Man ${ref.did ?? "started it itself"} at ${hhmm(new Date(ref.acted))}, and ${rule.graceMin ?? 5} minutes later it still has not happened.`;
+        }
+      }
       // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
       // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
       if (await capped(row.companyId, t)) continue;
-      const card = await raiseFault({ companyId: row.companyId, kind, key: rule.faultKey(r), ticketId: kind === "update-wait-overdue" ? null : row.subject, evidence: await rule.words(db, r), fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r), clearWhen: rule.clearWhen(r), expectationId: row.id });
+      const card = await raiseFault({ companyId: row.companyId, kind, key: (await rule.joinKey?.(db, r)) ?? rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
+      if (card && rule.afterRaise) await rule.afterRaise(db, r, card, t).catch((e) => deps.log?.(`stuck ledger: afterRaise ${kind}: ${e instanceof Error ? e.message : String(e)}`));
       await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });
       if (card) raised++;
     }
@@ -466,11 +520,17 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
      */
     async pass(): Promise<{ started: number; checked: number; raised: number; climbed: number }> {
       const t = now();
-      const started =
+      let started =
         (await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) })) +
         (await startForRegularJobs(db, { since: new Date(t.getTime() - 24 * 3_600_000) }));
-      const due = await dueRows(t);
+      // BOS-3248: the hand-over kinds' starts, from stored rows (a state move, a review ask, an owner answer, a date).
+      for (const s of [...(await startHandoverKinds(db, t)), ...(await startRunKinds(db, t, { freeSlots: deps.freeSlots, waits }))]) {
+        await startExpectation(db, s);
+        started++;
+      }
+      // The update waits first: a wake held by an update hold joins that wait's fault (wake-held-long joinKey), which has to be open by then.
       const waitFaults = await overdueWaits(t);
+      const due = await dueRows(t);
       const climbed = await receipts(t);
       await notFaults();
       return { started, checked: due.checked, raised: due.raised + waitFaults, climbed };

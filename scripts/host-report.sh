@@ -125,7 +125,16 @@ export BOSSMAN_REPORT_DEPLOYER_SHA
 # a readable mode (the chmod below sets 644), and never one only its writer could read.
 umask 022
 
-g() { (umask 022; git -C "$REPO" "$@"); }
+# The deployer hands over the repo probe's result (BOSSMAN_REPORT_PROBE) when it runs this as root. On a checkout root
+# owns, root runs this as an unprivileged account that does not own it, and git refuses such a repo ("dubious
+# ownership"), so the one read this makes of it (`remote get-url`, to say how origin is reached) would show "no origin".
+# In that one case, and only then, name the checkout as safe: nothing here runs what the checkout's config names (the
+# ssh command is used only when no probe was handed over, below), and a by-hand run never takes this branch.
+if [[ -n ${BOSSMAN_REPORT_PROBE:-} ]]; then
+  g() { (umask 022; git -c safe.directory="$REPO" -C "$REPO" "$@"); }
+else
+  g() { (umask 022; git -C "$REPO" "$@"); }
+fi
 jstr() {
   local s=$1
   s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}

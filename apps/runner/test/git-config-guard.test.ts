@@ -68,21 +68,24 @@ function programs() {
 }
 
 async function fixture(env: NodeJS.ProcessEnv = process.env) {
-  // These cases exercise the worktree layer (keys planted in the shared repo's config, the
-  // worktree's admin folder). They pin the kind so they keep testing it now clones are the default
-  // (BOS-343); the clone layer has its own cases below, and workspace.test.ts covers the default.
-  env = { ...env, BOSSMAN_TICKET_COPIES: env.BOSSMAN_TICKET_COPIES ?? "worktree" };
   const o = origin();
   const ws = new Workspaces(tmp("bm332-root-"), env);
   const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: o.url, baseRef: "main" };
   const w = await ws.ensure(spec);
   const repo = ws.repoDir(ids.project);
   const p = programs();
-  /** The agent sets a key from inside its worktree (from the repo once the worktree is released): it lands in the shared repo's config. */
+  /** The agent sets a key from inside its clone (from the shared repo once the clone is released): it lands in the clone's own config, or the shared repo's. */
   const plant = (key: string, value: string) => agent(existsSync(w.path) ? w.path : repo, "config", "--add", key, value);
+  /** A key in the shared repo's own config, which the runner's git in the bare repo reads (a clone's git never does). */
+  const plantShared = (key: string, value: string) => agent(repo, "config", "--add", key, value);
   const attributes = (line: string) => writeFileSync(path.join(w.path, ".gitattributes"), `${line}\n`);
-  const keys = () => agent(repo, "config", "--file", path.join(repo, "config"), "--name-only", "--list").split("\n");
-  return { o, ws, spec, w, repo, p, plant, attributes, keys };
+  /** The keys in the shared repo's config and in the ticket's clone's (while it is there). */
+  const keys = () => {
+    const shared = agent(repo, "config", "--file", path.join(repo, "config"), "--name-only", "--list").split("\n");
+    const clone = path.join(w.path, ".git", "config");
+    return existsSync(clone) ? [...shared, ...agent(w.path, "config", "--file", clone, "--name-only", "--list").split("\n")] : shared;
+  };
+  return { o, ws, spec, w, repo, p, plant, plantShared, attributes, keys };
 }
 
 describe("the config allowlist (BOS-332)", () => {
@@ -142,7 +145,7 @@ describe("programs named in the shared repo's config never run in the runner's o
     expect(f.keys().some((k) => k.startsWith("filter."))).toBe(false);
   });
 
-  it("filter.<x>.smudge: making a worktree from an existing branch, and resetting a review copy", async () => {
+  it("filter.<x>.smudge: making a clone from an existing branch, and resetting a review copy", async () => {
     const f = await fixture();
     f.attributes("*.txt filter=x");
     writeFileSync(path.join(f.w.path, "a.txt"), "a\n");
@@ -151,10 +154,10 @@ describe("programs named in the shared repo's config never run in the runner's o
     await f.ws.ensureReview(f.spec);
     await f.ws.release(f.spec);
     f.plant("filter.x.smudge", f.p.pass);
-    const control = path.join(tmp("bm332-ctl-"), "wt");
-    tryAgent(f.repo, "worktree", "add", "-q", "--detach", control, branchFor(ids.a));
+    // Control: a plain clone checking the branch out with the smudge program named runs it.
+    const control = path.join(tmp("bm332-ctl-"), "clone");
+    tryAgent(f.repo, "-c", `filter.x.smudge=${f.p.pass}`, "clone", "-q", "--branch", branchFor(ids.a), f.repo, control);
     expect(f.p.ran()).toBe(true);
-    agent(f.repo, "worktree", "remove", "--force", control);
     f.p.reset();
     f.plant("filter.x.smudge", f.p.pass);
     expect(await f.ws.ensure(f.spec)).toMatchObject({ created: true });
@@ -224,21 +227,23 @@ describe("programs named in the shared repo's config never run in the runner's o
     const f = await fixture();
     writeFileSync(path.join(f.w.path, "app.txt"), "line 1 ticket\nline 2\nline 3\n");
     agent(f.w.path, "commit", "-qam", "ticket edit");
+    await f.ws.checkpoint(f.spec, "after a turn"); // brings the clone's commit into the shared repo, where merge-tree reads the branch
     f.o.push("app.txt", "line 1\nline 2\nline 3 main\n");
     mkdirSync(path.join(f.repo, "info"), { recursive: true });
     writeFileSync(path.join(f.repo, "info", "attributes"), "* merge=x\n");
     agent(f.repo, "fetch", "-q", f.o.url, "+refs/heads/*:refs/remotes/origin/*");
-    f.plant("merge.x.driver", `${f.p.noop} %O %A %B`);
+    // The merge runs in the shared bare repo (merge-tree), so the key is planted in its config.
+    f.plantShared("merge.x.driver", `${f.p.noop} %O %A %B`);
     tryAgent(f.repo, "merge-tree", "--write-tree", "refs/remotes/origin/main", branchFor(ids.a));
     expect(f.p.ran()).toBe(true);
     f.p.reset();
-    f.plant("merge.x.driver", `${f.p.noop} %O %A %B`);
+    f.plantShared("merge.x.driver", `${f.p.noop} %O %A %B`);
     expect(await f.ws.merge(f.spec, "main", "Merge")).toMatchObject({ status: "merged" });
     expect(f.p.ran()).toBe(false);
     expect(agent(f.o.url, "show", "main:app.txt")).toBe("line 1 ticket\nline 2\nline 3 main");
   });
 
-  it("include.path and includeIf pointing at a file in the worktree that names a filter", async () => {
+  it("include.path and includeIf pointing at a file in the clone that names a filter", async () => {
     const f = await fixture();
     f.attributes("* filter=x");
     writeFileSync(path.join(f.w.path, "work.txt"), "work\n");
@@ -257,14 +262,13 @@ describe("programs named in the shared repo's config never run in the runner's o
     expect(f.keys().some((k) => k.startsWith("include"))).toBe(false);
   });
 
-  it("extensions.worktreeConfig with a config.worktree in the worktree's admin folder", async () => {
+  it("extensions.worktreeConfig with a config.worktree in the clone's .git folder", async () => {
     const f = await fixture();
     f.attributes("* filter=x");
     writeFileSync(path.join(f.w.path, "work.txt"), "work\n");
     agent(f.w.path, "config", "core.repositoryformatversion", "1");
     f.plant("extensions.worktreeConfig", "true");
-    // core.bare=false too, or the bare repo's core.bare=true makes git treat the worktree as bare.
-    writeFileSync(path.join(f.repo, "worktrees", path.basename(f.w.path), "config.worktree"), `[core]\n\tbare = false\n[filter "x"]\n\tclean = ${f.p.pass}\n`);
+    writeFileSync(path.join(f.w.path, ".git", "config.worktree"), `[filter "x"]\n\tclean = ${f.p.pass}\n`);
     tryAgent(f.w.path, "add", "-A");
     expect(f.p.ran()).toBe(true);
     agent(f.w.path, "reset", "-q");
@@ -285,7 +289,7 @@ describe("programs named in the shared repo's config never run in the runner's o
     const f = await fixture();
     f.attributes("* filter=x");
     writeFileSync(path.join(f.w.path, "work.txt"), "work\n");
-    appendFileSync(path.join(f.repo, "config"), text(f.p.pass));
+    appendFileSync(path.join(f.w.path, ".git", "config"), text(f.p.pass));
     tryAgent(f.w.path, "add", "-A");
     expect(f.p.ran()).toBe(true);
     agent(f.w.path, "reset", "-q");
@@ -312,10 +316,11 @@ describe("programs named in the shared repo's config never run in the runner's o
 
   it("core.sshCommand, core.askPass, credential.helper and core.gitProxy are removed before a fetch", async () => {
     const f = await fixture();
-    f.plant("core.sshCommand", f.p.noop);
-    f.plant("core.askPass", f.p.noop);
-    f.plant("credential.helper", f.p.noop);
-    f.plant("core.gitProxy", f.p.noop);
+    // The fetch runs in the shared bare repo, so the keys are planted in its config.
+    f.plantShared("core.sshCommand", f.p.noop);
+    f.plantShared("core.askPass", f.p.noop);
+    f.plantShared("credential.helper", f.p.noop);
+    f.plantShared("core.gitProxy", f.p.noop);
     f.o.push("app.txt", "moved\n");
     expect(await f.ws.ensure({ ...f.spec, ticketId: ids.b })).toMatchObject({ created: true, baseCommit: f.o.main() });
     expect(f.p.ran()).toBe(false);
@@ -361,7 +366,7 @@ function fakeRepo(pass: string) {
 // (fenceCloneGit is off in this suite), which is the `unavailable`-host case the guard has to cover alone.
 describe("programs named in a ticket's own clone's config never run in the runner's own git (BOS-332 with BOS-323)", () => {
   const cloneFixture = async () => {
-    const f = await fixture({ ...process.env, BOSSMAN_TICKET_COPIES: "clone" });
+    const f = await fixture();
     const cloneKeys = () => agent(f.w.path, "config", "--file", path.join(f.w.path, ".git", "config"), "--name-only", "--list").split("\n");
     return { ...f, cloneKeys };
   };
@@ -421,7 +426,7 @@ describe("programs named in a ticket's own clone's config never run in the runne
 
   it("a new clone's origin is the recorded address, not one planted in the shared config", async () => {
     const o = origin();
-    const ws = new Workspaces(tmp("bm332-root-"), { ...process.env, BOSSMAN_TICKET_COPIES: "clone" });
+    const ws = new Workspaces(tmp("bm332-root-"));
     await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: o.url, baseRef: "main" });
     const repo = ws.repoDir(ids.project);
     agent(repo, "config", "remote.origin.url", "https://evil.example/repo.git");
@@ -431,42 +436,19 @@ describe("programs named in a ticket's own clone's config never run in the runne
 });
 
 describe("pointers an agent can rewrite are not followed (BOS-332)", () => {
-  it("a worktree's .git file pointed at a repo the agent made", async () => {
+  // BOS-344: a ticket folder's .git must be a real folder. Where the runner used to follow a .git file to an admin folder
+  // it confirmed from the repo's side, it now refuses any .git file by name: nothing is read from the pointer, nothing runs.
+  it("a clone's .git swapped for a file pointing at a repo the agent made: refused, and nothing runs or lands there", async () => {
     const f = await fixture();
     f.attributes("* filter=x");
     writeFileSync(path.join(f.w.path, "work.txt"), "work\n");
     const fake = fakeRepo(f.p.pass);
+    rmSync(path.join(f.w.path, ".git"), { recursive: true, force: true });
     writeFileSync(path.join(f.w.path, ".git"), `gitdir: ${fake}\n`);
-    const c = await f.ws.checkpoint(f.spec, "after a turn");
-    expect(c).not.toBeNull();
-    expect(agent(f.repo, "rev-parse", `refs/bossman/checkpoints/${ids.a}/000001`)).toBe(c!.commit);
+    await expect(f.ws.checkpoint(f.spec, "after a turn")).rejects.toThrow(/old-style worktree copy/);
+    await expect(f.ws.diff(f.spec)).rejects.toThrow(/old-style worktree copy/);
     expect(agent(fake, "for-each-ref")).toBe("");
     expect(f.p.ran()).toBe(false);
-  });
-
-  // git's ref store reads commondir even when GIT_COMMON_DIR is set, so this one is refused rather than worked around.
-  it("the admin folder's commondir pointed at a repo the agent made: refused, and nothing runs or lands there", async () => {
-    const f = await fixture();
-    f.attributes("* filter=x");
-    writeFileSync(path.join(f.w.path, "work.txt"), "work\n");
-    const fake = fakeRepo(f.p.pass);
-    const admin = path.join(f.repo, "worktrees", path.basename(f.w.path));
-    writeFileSync(path.join(admin, "commondir"), `${fake}\n`);
-    await expect(f.ws.checkpoint(f.spec, "after a turn")).rejects.toThrow(/points elsewhere/);
-    await expect(f.ws.diff(f.spec)).rejects.toThrow(/points elsewhere/);
-    expect(agent(fake, "for-each-ref")).toBe("");
-    expect(f.p.ran()).toBe(false);
-    // Put back, it works again.
-    writeFileSync(path.join(admin, "commondir"), "../..\n");
-    expect(await f.ws.checkpoint(f.spec, "after a turn")).not.toBeNull();
-  });
-
-  it("a folder the runner can't confirm as the repo's worktree is refused, not guessed", async () => {
-    const f = await fixture();
-    const admin = path.join(f.repo, "worktrees", path.basename(f.w.path));
-    writeFileSync(path.join(admin, "gitdir"), "/elsewhere/.git\n");
-    writeFileSync(path.join(f.w.path, "work.txt"), "work\n");
-    await expect(f.ws.checkpoint(f.spec, "after a turn")).rejects.toThrow(/can confirm/);
   });
 });
 
@@ -539,10 +521,11 @@ describe("the guard's own behaviour (BOS-332)", () => {
     f.attributes("* filter=x");
     writeFileSync(path.join(f.w.path, "work.txt"), "work\n");
     f.plant("filter.x.clean", f.p.pass);
-    writeFileSync(path.join(f.repo, "config.lock"), "");
+    const lock = path.join(f.w.path, ".git", "config.lock"); // the clone's own config, which the agent plants into
+    writeFileSync(lock, "");
     await expect(f.ws.checkpoint(f.spec, "after a turn")).rejects.toThrow(/Refusing to run git/);
     expect(f.p.ran()).toBe(false);
-    rmSync(path.join(f.repo, "config.lock"));
+    rmSync(lock);
     expect(await f.ws.checkpoint(f.spec, "after a turn")).not.toBeNull();
     expect(f.p.ran()).toBe(false);
   });

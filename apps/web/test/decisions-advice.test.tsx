@@ -82,6 +82,29 @@ describe("ask the CEO for advice", () => {
     expect(screen.getByText(/automatic check suggested Deny, but the CEO/)).toBeTruthy();
   });
 
+  it("shows the CEO's advice on a plan card, which has no Allow or Deny", () => {
+    render(
+      <Decisions
+        decisions={[
+          decision({
+            kind: "plan",
+            options: ["Approve plan", "Keep planning"],
+            context: { advice: { state: "advised", what: "Adds a new settings page.", needed: "Yes, the ticket asks for it.", summary: "Safe to approve.", why: "It only touches the web app." } },
+          }),
+        ]}
+        companies={[company]}
+        loaded
+        agentsWorking={0}
+        onAnswered={() => {}}
+      />,
+    );
+    expect(screen.getByText(/The CEO's advice/)).toBeTruthy();
+    expect(screen.getByText(/Adds a new settings page/)).toBeTruthy();
+    expect(screen.getByText(/the ticket asks for it/)).toBeTruthy();
+    expect(screen.getByText(/It only touches the web app/)).toBeTruthy();
+    expect(screen.queryByText(/Recommend (Allow|Deny)/)).toBeNull();
+  });
+
   it("shows the CEO's advice on a permission card", () => {
     render(
       <Decisions

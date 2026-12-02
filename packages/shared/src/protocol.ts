@@ -120,16 +120,6 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     totalBytes: z.number().nonnegative().optional(),
     /** True when the runner is holding new runs and checks for lack of space. */
     holding: z.boolean().optional(),
-    /**
-     * Old worktree-style copies (BOS-3062): the ones this pass turned into clones, and the ones it could not (with why;
-     * nothing is deleted). Absent from an older runner.
-     */
-    worktreeCopies: z
-      .object({
-        converted: z.array(z.string()),
-        stuck: z.array(z.object({ ticketId: z.string(), kind: z.enum(["ticket", "review"]), reason: z.string() })),
-      })
-      .optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
     releaseFailures: z.array(z.object({ ticketId: z.string(), reason: z.string() })).optional(),
     /** Ticket folders git no longer knew about (or scratch folders past their keep), removed in this pass. */
@@ -180,7 +170,7 @@ export const WorkerRepos = z.array(z.object({ projectId: Uuid, haves: z.array(Co
 export type WorkerRepos = z.infer<typeof WorkerRepos>;
 
 /**
- * Run a queued check job (DR-003, BOS-316) in a process the runner owns, in its own detached worktree of this exact commit.
+ * Run a queued check job (DR-003, BOS-316) in a process the runner owns, in its own detached clone of this exact commit.
  * It is not tied to any agent session. Answered with check.progress and check.done messages, not a reply.
  * `bundle` (BOS-1436) goes only to a check worker: the code is waiting on the server for it to download first.
  * `kind` (BOS-2977): the queue job's kind. Only "pre_review" loosens anything (check-quick may skip a broad related-test
@@ -345,7 +335,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   /** Check the runner's add-ons (docs/12); answered with AddonReport[]. Sent only to runners with the "addons" feature. */
   z.object({ type: z.literal("addons.check"), requestId: z.string() }),
   /**
-   * Run a queued check job (DR-003, BOS-316) in a process the runner owns, in its own detached worktree of this exact commit.
+   * Run a queued check job (DR-003, BOS-316) in a process the runner owns, in its own detached clone of this exact commit.
    * It is not tied to any agent session. Answered with check.progress and check.done messages, not a reply.
    */
   CheckRunCommand,

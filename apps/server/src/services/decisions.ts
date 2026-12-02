@@ -3318,7 +3318,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         // Any other card only carries a plain note answering the owner's question.
         const nextAdvice: Advice = permission
           ? { ...advice, state: "advised", at, what, needed, recommendation: input.recommendation, why }
-          : { state: "advised", at, note: advice?.note, originalQuestion: advice?.originalQuestion, summary: why, why };
+          : { state: "advised", at, note: advice?.note, originalQuestion: advice?.originalQuestion, summary: why, why, ...(what ? { what } : {}), ...(needed ? { needed } : {}) };
         const [done] = await db
           .update(decisions)
           .set({ context: mergeContext({ advice: nextAdvice }) })

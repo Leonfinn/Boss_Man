@@ -884,8 +884,9 @@ refresh_available() {
 #   - The run is its own session and is killed as a whole at the limit (`setsid` + `kill -- -pgid`), so a child left
 #     behind holds nothing of root's; it may only survive as the checkout's owner. The files are capped at 2 MiB each
 #     while they are written (`prlimit --fsize`) and stderr is read at most 64 KiB.
-#   - If that user OWNS the checkout but is root, the reporter is not run at all and root logs one line: it would be a
-#     way to run as root. A docker-group owner is not refused: the run drops supplementary groups (`--clear-groups`), so
+#   - If root OWNS the checkout, the reporter is never run as root (it would be a way to run merged code as root); BOS-3336:
+#     it runs as the host's `nobody` account instead, by number, and the repo probe stays root's own git (see
+#     write_host_facts). With no usable `nobody` account it is not run and root logs one line. A docker-group owner is not refused: the run drops supplementary groups (`--clear-groups`), so
 #     it never has the docker group and cannot reach the docker socket (BOS-2890, Dougal and Freddy round 5).
 # The reporter is given a short environment, not this script's whole one (root's cron may have filled it with secrets):
 # PATH, the settings it reads, and the facts root read for it (BOSSMAN_REPORT_ENV). Its one warning line goes to this
@@ -1273,7 +1274,7 @@ report_make_copy() { # uid gid base: writes <base>/copy/host-report.sh (root 755
   printf '%s' "$stage"
 }
 write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; used by --report/--facts
-  local src s rc=0 uid="" gid="" warn="" stage="" out_file="" pgid="" run="" so_file="" se_file=""
+  local src s rc=0 uid="" gid="" probe_uid="" probe_gid="" warn="" stage="" out_file="" pgid="" run="" so_file="" se_file=""
   if ((DRY)); then log "[dry-run] would write $OUTBOX/host.json with $(report_script)"; return 0; fi
   src="$(report_script)" s="$src"
   # CEO/Jane (round 6): root never opens a path inside the checkout as root. The reporter is read as the checkout's
@@ -1284,9 +1285,26 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
     uid="$(stat -c %u "$REPO" 2>/dev/null)" || uid=""
     gid="$(stat -c %g "$REPO" 2>/dev/null)" || gid=""
     [[ $uid =~ ^[0-9]{1,10}$ && $gid =~ ^[0-9]{1,10}$ ]] || { printf 'host reporting skipped: the checkout %s has no owner this script can read by number.\n' "$REPO" >&2; report_stale "the checkout's owner could not be read"; return 1; }
+    probe_uid=$uid probe_gid=$gid
     if ((uid == 0)); then
-      printf 'host reporting skipped: the checkout %s is owned by root (uid 0), and a report run as root would be code a merged change controls run as root.\n' "$REPO" >&2
-      report_stale "the checkout is owned by root; the report is not run as root"; return 1
+      # BOS-3336: a checkout root owns (an install cloned as root, which docs/09 never forbade) used to be refused for good, so
+      # the panel said "Not updating" from the first update that carried the reporter. Running the reporter AS root stays
+      # refused (merged code would run as root). It runs instead as the host's `nobody` account, by number: not uid 0, no
+      # supplementary groups, no new privileges, and only what that account can read (the reporter and the checkout's
+      # world-readable files, read below as that account, never as root). Both ids come from the passwd entry by name
+      # and are refused if missing, 0 or not numbers; the group checks below then apply to that gid like any other.
+      # The repo probe is the one read that needs the checkout's own rights (its .git and deploy key are root's), so it
+      # stays root's own git (probe_uid=0), exactly as the tick's fetch reads that checkout: nobody but root could have
+      # written to a root-owned .git, so no unprivileged code is run as root by this.
+      local nb="" nuid="" ngid=""
+      nb="$(getent passwd nobody 2>/dev/null)" || nb=""
+      IFS=: read -r _ _ nuid ngid _ <<<"$nb"
+      if ! [[ $nuid =~ ^[0-9]{1,10}$ && $ngid =~ ^[0-9]{1,10}$ ]] || ((nuid == 0 || ngid == 0)); then
+        printf 'host reporting skipped: the checkout %s is owned by root, and this host has no usable "nobody" account to run the report as instead.\n' "$REPO" >&2
+        report_stale "the checkout is owned by root and there is no nobody account to run the report as"; return 1
+      fi
+      probe_uid=0 probe_gid=0
+      uid=$nuid gid=$ngid
     fi
     # BOS-2987 (Jane's round 6): the run drops to the checkout's owner by uid AND gid, and `--clear-groups` only sheds
     # SUPPLEMENTARY groups. The primary group (`--regid`) survives, so a checkout whose group is root or the docker group
@@ -1322,7 +1340,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   chmod 700 "$STATE/report-docker" 2>/dev/null || true
   rm -f "$STATE/report-docker"/*.txt 2>/dev/null || true
   REPORT_PROBE="" REPORT_PROBE_AT="" REPORT_PROBE_ENC=""
-  report_probe "$STATE/repo-probe" "${REPO_PROBE_SECONDS:-3600}" "$uid" "$gid"
+  report_probe "$STATE/repo-probe" "${REPO_PROBE_SECONDS:-3600}" "$probe_uid" "$probe_gid"
   [[ -e $STATE/repo-probe ]] || printf '%s %s %s\n' "$REPORT_PROBE" "$REPORT_PROBE_AT" "$REPORT_PROBE_ENC" >"$STATE/repo-probe" 2>/dev/null || true
   report_docker_facts "$STATE/report-docker"
   # Rod (round 5): `state/hold` is root 700, so the reporter cannot stat it; root reads its size (it is root's own file,
@@ -1332,8 +1350,8 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then
-    # As root: run it as the checkout's owner, by NUMBER. A root-owned checkout is refused above (uid 0), because that
-    # would run merged code as root, and so is a checkout whose PRIMARY group is root or the docker group (BOS-2987).
+    # As root: run it as the checkout's owner, by NUMBER. A root-owned checkout runs it as `nobody` instead (BOS-3336), since
+    # root itself would run merged code as root. A checkout whose PRIMARY group is root or the docker group is refused (BOS-2987).
     # A docker-group OWNER is still NOT refused: the reporter is started with `--clear-groups`, so it never carries the
     # owner's supplementary docker group and cannot reach the docker socket (BOS-2890, Dougal and Freddy round 5).
     # Refusing that owner broke the documented install, where the checkout's owner is in the docker group; the primary
