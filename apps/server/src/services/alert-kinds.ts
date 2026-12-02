@@ -45,7 +45,9 @@ export type ClearWhen =
    * A token-expiry card (BOS-2825): the secret has a newer version than the one the card named, so a new value
    * was saved. The date closing it would miss a token replaced early but saved without a new date.
    */
-  | { kind: "secretReplaced"; secretId: string; version: number };
+  | { kind: "secretReplaced"; secretId: string; version: number }
+  /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
+  | { kind: "costRepairReleased"; companyId: string };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
@@ -269,6 +271,12 @@ export const ALERT_KINDS = {
   // Stops at the CEO, never the owner; one card per company and month, closed by itself (spendReconcileClosed) once
   // the month is back in band or a month after it ended.
   spend_reconcile: {
+    topRung: "ceo",
+  },
+  // cost-repair.ts (BOS-3206): the one-time correction of the past cost rows was held back because November's
+  // token-priced total fell outside the $10K-$25K the analysis expected. Stops at the CEO, never the owner; one card
+  // per company, closed by itself (costRepairReleased) once the owner applies it anyway and the held marker is gone.
+  cost_repair_held: {
     topRung: "ceo",
   },
   // idle-slots-alert.ts (BOS-1881): free run slots outnumbered the startable Ready tickets, with an agent idle, for 30
