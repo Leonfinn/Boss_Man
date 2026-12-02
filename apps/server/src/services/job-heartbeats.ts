@@ -142,7 +142,7 @@ export function jobHeartbeatService(db: Db, deps: { now?: () => Date; log?: (m: 
       const ageMs = sweep ? sweep.ageMs : Math.max(0, at.getTime() - baseline(null));
       if (ageMs > limit) {
         jobs[SWEEP_JOB] = { ageSeconds: Math.round(ageMs / 1000), ok: false };
-        return { jobs, unhealthy: true, why: `the minute sweep has had no good pass for ${Math.round(ageMs / 60_000)} minutes` };
+        return { jobs, unhealthy: true, why: `the minute sweep has had no good pass for ${ageMs < 120_000 ? `${Math.round(ageMs / 1000)} seconds` : `${Math.round(ageMs / 60_000)} minutes`}` };
       }
       return { jobs, unhealthy: false, why: null };
     },
