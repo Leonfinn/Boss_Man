@@ -1,8 +1,8 @@
 // The Settings addresses, kept apart from the Settings page itself so the app shell can redirect an old address
 // without loading the whole Settings page (BOS-1843: pages load when opened). test/first-load.test.ts keeps
 // SETTINGS_PAGE_IDS equal to the pages in Settings.tsx.
-export type SettingsPage = "funding" | "secrets" | "tools" | "reviews" | "team" | "watchdog" | "permissions" | "updates" | "limits" | "runner" | "email" | "server" | "devices" | "transfer" | "account" | "notifications";
-export const SETTINGS_PAGE_IDS: readonly SettingsPage[] = ["notifications","funding", "secrets", "tools", "reviews", "team", "watchdog", "permissions", "updates", "limits", "runner", "email", "server", "devices", "transfer", "account"];
+export type SettingsPage = "company" | "funding" | "secrets" | "tools" | "reviews" | "team" | "watchdog" | "permissions" | "updates" | "limits" | "runner" | "email" | "server" | "devices" | "transfer" | "account" | "notifications";
+export const SETTINGS_PAGE_IDS: readonly SettingsPage[] = ["company", "notifications","funding", "secrets", "tools", "reviews", "team", "watchdog", "permissions", "updates", "limits", "runner", "email", "server", "devices", "transfer", "account"];
 
 /** The address of a Settings page: its own URL for a company, else the menu. */
 export const settingsPath = (companyId: string | undefined, page: SettingsPage) => (companyId ? `settings/${companyId}/${page}` : "settings");

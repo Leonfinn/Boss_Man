@@ -1,0 +1,172 @@
+// A company's purpose (BOS-3256): one choice the owner makes in the setup guide, changeable in Settings.
+// It is only a preset: it fills the company's toggle list once, and every toggle can then be changed on its own
+// and is kept as the owner left it. A company with no purpose keeps every toggle at today's behaviour, so an
+// existing company reads "not set" and nothing changes for it.
+
+export const PURPOSE_IDS = ["code", "documents", "homelab", "media"] as const;
+/** "not set" is an existing company; it is never stored as a preset and every toggle then keeps today's behaviour. */
+export type Purpose = (typeof PURPOSE_IDS)[number];
+export type PurposeSetting = Purpose | null;
+
+export type PurposeInfo = { id: Purpose; label: string; summary: string };
+export const PURPOSES: readonly PurposeInfo[] = [
+  { id: "code", label: "Code on git", summary: "Agents change software in a git repository, with checks before it merges." },
+  { id: "documents", label: "Documents and wiki", summary: "Agents research and write; their results live in the company's wiki." },
+  { id: "homelab", label: "Homelab and operations", summary: "Agents change the machines and services you run at home, carefully." },
+  { id: "media", label: "Media (preview)", summary: "Agents prepare writing and designs; large files are handed over as links for now." },
+];
+
+export const purposeLabel = (p: PurposeSetting): string => PURPOSES.find((x) => x.id === p)?.label ?? "Not set";
+
+/**
+ * The B table of the BOS-3229 spec, one row per toggle. "On" / "Off" is the value a purpose presets; the owner
+ * can change any row afterwards. The hire form's role order is a list of role titles, longest first.
+ */
+export const PURPOSE_TOGGLES = [
+  /** Section 9 finding 10: the setup guide shows the git, repo and checks steps. */
+  "setupCodeSteps",
+  /** T9-T14, T18: the roles the Hire form leads with. */
+  "hireRolesFirst",
+  /** Section 9 finding 9 (BOS-3261 builds the wording); the preset is the flag. */
+  "documentsCloseWithoutRepo",
+  /** R10, finding 4: the usability gate applies to no-code feature tickets. */
+  "usabilityGateNoCode",
+  /** R4, R5, R6, R8 in the starter rules (BOS-3259). */
+  "codeRules",
+  /** K3-K6 lesson skills (BOS-3259). */
+  "codeLessonSkills",
+  /** Section 10: change control, inventory, monitoring (a later ticket). */
+  "homelabSkills",
+  /** T6: infra and adversarial reviews on high and critical work (BOS-3261). */
+  "infraReviewOffered",
+  /** I16: decision records in the wiki (a later ticket). */
+  "decisionRecords",
+  /** S12, S14 (S12/S14 already work; the preset is the flag). */
+  "mergeTrain",
+] as const;
+export type PurposeToggle = (typeof PURPOSE_TOGGLES)[number];
+
+export type PurposeToggles = {
+  /** The setup guide shows the git, repo and checks steps. */
+  setupCodeSteps: boolean;
+  /** The roles the Hire form leads with, by template title ("Engineer", "QA", ...). */
+  hireRolesFirst: string[];
+  /** A ticket in a project with no repo can close without a code review (the review-name ticket builds the wording). */
+  documentsCloseWithoutRepo: boolean;
+  /** The usability gate applies to no-code feature tickets too. */
+  usabilityGateNoCode: boolean;
+  /** Starter rules carry the code rules (scratch copies, branches, gate faults, checks). */
+  codeRules: boolean;
+  /** Starter lesson skills for code work. */
+  codeLessonSkills: boolean;
+  /** Starter skills for running a homelab: change control, inventory, monitoring. */
+  homelabSkills: boolean;
+  /** Infra and adversarial reviews are offered on high and critical work (off until a reviewer is hired). */
+  infraReviewOffered: boolean;
+  /** Decision records are kept in the wiki. */
+  decisionRecords: boolean;
+  /** Approved work joins a merge train, waiting for GitHub CI. */
+  mergeTrain: boolean;
+};
+
+/** What a company has today: every toggle at the behaviour it had before purposes existed, so an unset purpose changes nothing. */
+export const DEFAULT_TOGGLES: PurposeToggles = {
+  setupCodeSteps: true,
+  hireRolesFirst: [],
+  documentsCloseWithoutRepo: false,
+  usabilityGateNoCode: true,
+  codeRules: false,
+  codeLessonSkills: false,
+  homelabSkills: false,
+  infraReviewOffered: false,
+  decisionRecords: false,
+  mergeTrain: false,
+};
+
+const onlyToggles = (t: Partial<PurposeToggles>): PurposeToggles => ({ ...DEFAULT_TOGGLES, ...t });
+
+/** The B table, purpose by purpose. "Off" is left out so it reads as the default. */
+export const PURPOSE_PRESETS: Record<Purpose, PurposeToggles> = {
+  code: onlyToggles({
+    setupCodeSteps: true,
+    hireRolesFirst: ["Senior Developer", "QA", "Security Reviewer", "Release Manager"],
+    documentsCloseWithoutRepo: false,
+    usabilityGateNoCode: true,
+    codeRules: true,
+    codeLessonSkills: true,
+    homelabSkills: false,
+    infraReviewOffered: false,
+    decisionRecords: true,
+    mergeTrain: false,
+  }),
+  documents: onlyToggles({
+    setupCodeSteps: false,
+    hireRolesFirst: ["Writer", "Researcher"],
+    documentsCloseWithoutRepo: true,
+    usabilityGateNoCode: true,
+    codeRules: false,
+    codeLessonSkills: false,
+    homelabSkills: false,
+    infraReviewOffered: false,
+    decisionRecords: false,
+    mergeTrain: false,
+  }),
+  homelab: onlyToggles({
+    setupCodeSteps: false,
+    hireRolesFirst: ["Senior Infrastructure Engineer"],
+    documentsCloseWithoutRepo: true,
+    usabilityGateNoCode: true,
+    codeRules: false,
+    codeLessonSkills: false,
+    homelabSkills: true,
+    infraReviewOffered: false,
+    decisionRecords: true,
+    mergeTrain: false,
+  }),
+  media: onlyToggles({
+    setupCodeSteps: false,
+    hireRolesFirst: ["Designer", "Writer"],
+    documentsCloseWithoutRepo: true,
+    usabilityGateNoCode: true,
+    codeRules: false,
+    codeLessonSkills: false,
+    homelabSkills: false,
+    infraReviewOffered: false,
+    decisionRecords: false,
+    mergeTrain: false,
+  }),
+};
+
+/** The toggle values a purpose fills in when it is picked. A copy each time, so changing one never changes the table. */
+export const presetToggles = (p: Purpose): PurposeToggles => ({ ...PURPOSE_PRESETS[p], hireRolesFirst: [...PURPOSE_PRESETS[p].hireRolesFirst] });
+
+/** The label each toggle has in Settings, and what changing it does, in plain words. */
+export const TOGGLE_INFO: Record<PurposeToggle, { label: string; help: string }> = {
+  setupCodeSteps: { label: "Setup guide: the git, repo and checks steps", help: "Shows the git token and checks steps while the setup guide runs." },
+  hireRolesFirst: { label: "Hire form: the roles it leads with", help: "These roles are listed first in the Hire form." },
+  documentsCloseWithoutRepo: { label: "Work with no repo: review before closing", help: "Needs a review before a ticket in a project with no repo can close." },
+  usabilityGateNoCode: { label: "Usability gate on tickets with no code", help: "Checks that a feature works in real use, even when it changes nothing in a repo." },
+  codeRules: { label: "Starter rules: the code rules", help: "Starter rules cover scratch copies, branches, gate faults and checks." },
+  codeLessonSkills: { label: "Starter lesson skills for code", help: "Starter skills that teach code habits." },
+  homelabSkills: { label: "Homelab starter skills", help: "Starter skills for change control, inventory and monitoring." },
+  infraReviewOffered: { label: "Infra and adversarial reviews on high-risk work", help: "These reviews are offered once a reviewer is hired." },
+  decisionRecords: { label: "Decision records in the wiki", help: "Keeps company decisions as wiki pages." },
+  mergeTrain: { label: "Merge train and waiting for GitHub CI", help: "Approved work joins a merge train and waits for GitHub CI." },
+};
+
+/** The differences between two toggle sets: what picking a purpose would change from the company as it is now. */
+export function toggleChanges(from: Partial<PurposeToggles>, to: Partial<PurposeToggles>): Array<{ toggle: PurposeToggle; from: boolean | string[]; to: boolean | string[] }> {
+  const out: Array<{ toggle: PurposeToggle; from: boolean | string[]; to: boolean | string[] }> = [];
+  for (const key of PURPOSE_TOGGLES) {
+    const a = from[key] ?? DEFAULT_TOGGLES[key];
+    const b = to[key] ?? DEFAULT_TOGGLES[key];
+    if (JSON.stringify(a) !== JSON.stringify(b)) out.push({ toggle: key, from: a, to: b });
+  }
+  return out;
+}
+
+/** A toggle's value in plain words, for the list of changes and the Settings screen. */
+export function toggleWords(value: boolean | string[]): string {
+  if (Array.isArray(value)) return value.length ? value.join(", ") : "None";
+  return value ? "On" : "Off";
+}

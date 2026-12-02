@@ -81,6 +81,7 @@ import { planOverlapNote as overlapNoteOf, planOverlaps } from "./merge-line-con
 import { overrideLines, parseStoredOverride, resolveOverride } from "./lint-override.js";
 import { type CardLint, type LintFinding, SCREEN_DIFFERENT_OPTION, THIS_HOST_POINTER, fillHostTokensIn, lintLines, outsideSiteKeys, unfilledTokens } from "./steps.js";
 import { HOST_TOKEN_HELP, NOT_GIVEN, type OwnerSetupFacts, checkOwnerSetup } from "./owner-setup-check.js";
+import { otherProducts } from "./go-live-wait.js";
 import { loadCompanyFacts } from "./company-facts.js";
 import type { Addon } from "./addons.js";
 import { type CardOpening, type OwnerOnlyKind, routeAgentCard, CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP, isSystemCard, ceoAnswerRefusal, OWNER_ONLY_ANSWER_TYPES, fileList } from "./card-check.js";
@@ -822,7 +823,9 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
   // them, and the owner's card goes out on a later pass once they pass (release-log.ts retries while it is open).
   // DR-057: other companies' records are read here, per card, by the server (an agent can't see them).
   const company = t.facts?.company ?? (await loadCompanyFacts(db, t.companyId, t.steps));
-  const check = checkOwnerSetup(t.steps, { ...(t.facts ?? {}), ...(company ? { company } : {}) }, "raise");
+  // BOS-3262: the same product names the write-time check used, so a step it let through isn't refused at go-live.
+  const products = t.facts?.products ?? (await otherProducts(db, t.companyId));
+  const check = checkOwnerSetup(t.steps, { ...(t.facts ?? {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}) }, "raise");
   // BOS-1660: the why and if-skipped lines are read by the owner as much as the steps: host tokens are filled there too,
   // and one left over (no recorded fact) sends the CEO the same fix card, never the owner a raw `{{…}}`.
   const hostValues = t.facts?.values ?? {};

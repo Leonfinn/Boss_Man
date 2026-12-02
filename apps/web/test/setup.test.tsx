@@ -93,35 +93,39 @@ function mockDocsLocal() {
 
 describe("setup wizard: what will your team work on (BOS-2813)", () => {
   const docsProject = { ...project, repoUrl: null };
-  function mockDocs(step: number, work?: "docs" | "code") {
+  function mockDocs(step: number) {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        const body = url === "/api/setup-progress" ? { dismissed: false, step, companyId: "c1", ...(work ? { work } : {}) } : url.endsWith("/projects") ? [docsProject] : [];
+        const body = url === "/api/setup-progress" ? { dismissed: false, step, companyId: "c1" } : url.endsWith("/projects") ? [docsProject] : [];
         return new Response(JSON.stringify(body), { status: 200 });
       }),
     );
   }
-
-  it("defaults to Documents: no repo fields, no git-token or checks steps, 'step 2 of 7'", async () => {
+  it("asks the four purposes on step 2 and keeps the git and checks steps out until the purpose turns them on, 'step 2 of 7'", async () => {
     mockDocs(1);
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
-    expect(((await screen.findByLabelText("Documents, research and writing", { exact: false })) as HTMLInputElement).checked).toBe(true);
+    for (const label of ["Code on git", "Documents and wiki", "Homelab and operations", "Media (preview)"]) expect(await screen.findByLabelText(label, { exact: false })).toBeTruthy();
     expect(screen.queryByLabelText("Git repo")).toBeNull();
-    expect(screen.queryByText(/A git token/)).toBeNull();
     expect(screen.queryByText(/Checks before merging/)).toBeNull();
     expect(screen.getByText(/step 2 of 7/)).toBeTruthy();
   });
 
-  it("Code shows the repo fields, saves the choice and brings the two steps back", async () => {
-    mockDocs(1);
+  it("picking Code stores the purpose and brings the two steps back", async () => {
+    const urls: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "PATCH") urls.push({ url, body: JSON.parse(String(init.body)) });
+        const body = url === "/api/setup-progress" ? { dismissed: false, step: 1, companyId: "c1" } : url.endsWith("/projects") ? [docsProject] : [];
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
-    fireEvent.click(await screen.findByLabelText("Code in a git repository", { exact: false }));
+    fireEvent.click(await screen.findByLabelText("Code on git", { exact: false }));
     expect(await screen.findByLabelText("Git repo")).toBeTruthy();
     expect(screen.getByText(/A git token/)).toBeTruthy();
-    expect(screen.getByText(/step 2 of 9/)).toBeTruthy();
-    const put = vi.mocked(fetch).mock.calls.find(([u, i]) => u === "/api/setup-progress" && (i as RequestInit | undefined)?.method === "PUT");
-    expect(JSON.parse(String((put![1] as RequestInit).body))).toEqual({ work: "code" });
+    expect(urls).toContainEqual({ url: "/api/companies/c1", body: { purpose: "code" } });
   });
 
   it("goes from the connect and workspace steps straight on to funding without the code steps", async () => {

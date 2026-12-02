@@ -7,6 +7,7 @@ import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { checkJobs, checkResults, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { serverIsGoLive } from "./go-live-wait.js";
 import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, timedOutJobs, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiTarget, type CiTiming } from "./ci-publish.js";
 import { SAFE_TEST_PATH, repoRelative } from "./ci-flake.js";
 import type { CiRun, gitHostService } from "./git-hosts.js";
@@ -51,6 +52,15 @@ export type PreflightDeps = {
    */
   releaseHolds?: (ticketId: string) => PromiseLike<unknown> | unknown;
 };
+
+/**
+ * BOS-3262: GitHub's CI before review only for the company whose merges this server deploys. Which files need it
+ * (touchesGithubOnlyJobs) is a list of Boss Man's own folders and images; another company's repo has its own CI, which
+ * its merge gate already waits for. Another company gets no context, so its project can't run the early jobs.
+ */
+export function homeCompanyOnly<T>(db: Db, context: (t: { id: string; companyId: string; projectId: string }) => Promise<T | null>) {
+  return async (t: { id: string; companyId: string; projectId: string }): Promise<T | null> => ((await serverIsGoLive(db, t.companyId)) ? context(t) : null);
+}
 
 /** BOS-2880: where GitHub's CI before review stands for a commit, as the "Being checked" hold reads it. */
 export type PreflightHoldState = { state: "none" | "passed" | "waiting" } | { state: "failed"; detail: string };

@@ -23,7 +23,10 @@ import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
 import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriterion } from "./services/render-check-gate.js";
 import { readVerdicts, authorNewWordsRefusal, describeRecurSchedule, parseRecurSchedule } from "@boss-man/shared";
 import { renderCheckForMove } from "./services/render-check-move.js";
+import { NO_CHECK_COMMAND } from "./services/check-request.js";
+import { otherProducts, serverIsGoLive } from "./services/go-live-wait.js";
 import { ownerFacingFiles, SURFACES_MAX, surfacesProblem, surfacesRefusal } from "./services/surfaces-gate.js";
+import { termsOnBranch } from "./services/branch-owner-terms.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
 import { wipQueuedNote } from "./services/agent-wip.js";
@@ -91,7 +94,8 @@ async function checkSetupWrite(db: Db, hostFacts: Services["hostFacts"] | undefi
 async function setupFacts(db: Db, hostFacts: Services["hostFacts"] | undefined, companyId: string, steps: string[]): Promise<OwnerSetupFacts> {
   if (!steps.length) return {};
   const company = await loadCompanyFacts(db, companyId, steps);
-  return { ...(hostFacts ? await ownerSetupFacts(hostFacts) : {}), ...(company ? { company } : {}) };
+  const products = await otherProducts(db, companyId);
+  return { ...(hostFacts ? await ownerSetupFacts(hostFacts) : {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}) };
 }
 
 /**
@@ -905,7 +909,10 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         if (bad) return fail(bad);
       }
       let renderUnread = "";
-      if (state === "review" && !sameState && !withCriteria.noCode) {
+      // BOS-3262: the four gates below match Boss Man's own folders, lists and screens (apps/web/src, owner-controls.ts,
+      // its render tests), so they run only for the company whose merges this server deploys. Another company's repo
+      // may use the same folder names for its own app, and was asked for Boss Man's Surfaces, render test and words.
+      if (state === "review" && !sameState && !withCriteria.noCode && (await serverIsGoLive(db, scope.companyId))) {
         // Both checks read the branch diff; diffOnce asks the runner for it once. Both refusals are given together.
         const reads = diffOnce(review);
         const [r, g] = await Promise.all([renderCheckForMove(db, reads, { ticketId, companyId: scope.companyId, noVisualChange }), listGuardForMove(db, reads, { ticketId, companyId: scope.companyId })]);
@@ -915,7 +922,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const ownerFacing = withRepo?.url ? ownerFacingFiles(await reads.diff(ticketId, scope.companyId).catch(() => ({ files: [] }))) : [];
         const surfacesRefused = ownerFacing.length ? surfacesRefusal(ownerFacing) : undefined;
         // BOS-3144: the "New words:" line the reviewer's approval needs (BOS-2709), asked of the author first. An unreadable diff skips it.
-        const wordsRefused = await reads.diff(ticketId, scope.companyId).then((d) => authorNewWordsRefusal(d.files.map((f) => f.path), summary), () => null);
+        // BOS-3283: a term the branch adds to owner-terms.ts counts, read from the branch's own copy of the file.
+        const wordsRefused = await reads.diff(ticketId, scope.companyId).then(async (d) => {
+          const paths = d.files.map((f) => f.path);
+          const first = authorNewWordsRefusal(paths, summary);
+          return first ? authorNewWordsRefusal(paths, summary, await termsOnBranch(reads, ticketId, scope.companyId)) : null;
+        }, () => null);
         if (r.refusal || guardRefusal || surfacesRefused || wordsRefused) return fail([r.refusal, guardRefusal, surfacesRefused, wordsRefused].filter(Boolean).join("\n\n"));
         if (surfaces?.trim()) summary = `${summary?.trim() ?? ""}\nSurfaces: ${surfaces.trim()}`;
         if (r.skipped) renderUnread = "\n\nThe branch's diff couldn't be read, so the screen-change check (BOS-2511) was skipped: if this changes a screen's layout, add a render test and before/after screenshots anyway; the reviewer will ask for them.";
@@ -963,6 +975,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // BOS-1906: with no passing quick check on the head, Boss Man queues it and the ticket waits in review as "Being checked":
       // no review round opens and no reviewer is woken until it passes.
       const beingChecked = state === "review" && !sameState && checkRequests ? await checkRequests.holdForReview({ companyId: scope.companyId, agentId: scope.agentId, ticketId }) : { held: false as const };
+      // BOS-3262: a project with no check and no check script: the move goes ahead unchecked, and the state note says so.
+      const noCheck = !beingChecked.held && "noCheck" in beingChecked && !!beingChecked.noCheck;
+      if (noCheck) summary = `${summary?.trim() ?? ""}\n${NO_CHECK_COMMAND}`.trim();
       let moved: Awaited<ReturnType<typeof moveTicket>>;
       try {
         moved = await moveTicket(db, ticketId, state, {
@@ -1100,7 +1115,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         }
       }
       const heldNote = heldEarly.length ? `\n\nNot counted yet: ${heldEarly.map((h) => `"${h}"`).join(", ")} ${heldEarly.length > 1 ? "are checks" : "is a check"} for after the work is live, so the pass was stored as "not yet checked". Report it once the ticket is live.` : "";
-      return text(`Ticket ${ticketId} is now ${state}.${heldNote}${moved.urgentOver ? " It started over your WIP limit because it is urgent." : ""}${beingChecked.held ? ` Boss Man queued its quick check (${beingChecked.where}), so it waits in Review as "Being checked" and no reviewer is woken until the check passes. A pass opens the reviews by itself; you are woken only if it fails. End your turn; don't call request_check or poll.` : ""}${sameState ? (reAsked.length ? ` It was already in review, so the note changed and no new round opened. ${reAsked.join(" and ")} asked for changes on earlier code and ${reAsked.length > 1 ? "were" : "was"} asked to review again; reviewers who approved were not asked.` : " It was already there, so only the note changed and no reviews were re-requested (no reviewer who asked for changes needed to look again).") : ""}${followUp}${tieNote}${watchNote}${planNote}${warn}${setupHint}${signoffHint}${(await getHold(db)) && !(await runPassedHold(db, scope.runId)) ? ` ${WRAP_UP}` : ""}${waitsOnAdvice(summary)}`);
+      return text(`Ticket ${ticketId} is now ${state}.${heldNote}${moved.urgentOver ? " It started over your WIP limit because it is urgent." : ""}${beingChecked.held ? ` Boss Man queued its quick check (${beingChecked.where}), so it waits in Review as "Being checked" and no reviewer is woken until the check passes. A pass opens the reviews by itself; you are woken only if it fails. End your turn; don't call request_check or poll.` : ""}${noCheck ? ` ${NO_CHECK_COMMAND} The reviews opened straight away.` : ""}${sameState ? (reAsked.length ? ` It was already in review, so the note changed and no new round opened. ${reAsked.join(" and ")} asked for changes on earlier code and ${reAsked.length > 1 ? "were" : "was"} asked to review again; reviewers who approved were not asked.` : " It was already there, so only the note changed and no reviews were re-requested (no reviewer who asked for changes needed to look again).") : ""}${followUp}${tieNote}${watchNote}${planNote}${warn}${setupHint}${signoffHint}${(await getHold(db)) && !(await runPassedHold(db, scope.runId)) ? ` ${WRAP_UP}` : ""}${waitsOnAdvice(summary)}`);
     },
   );
 }

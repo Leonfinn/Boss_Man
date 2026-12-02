@@ -62,4 +62,6 @@ export * from "./wrap-up-words.js";
 export { findSecretKind } from "./secret-rules.mjs";
 export * from "./attach-options.js";
 export * from "./action-claim.js";
+export * from "./settled-facts.js";
 export * from "./outside-service-readings.js";
+export * from "./purpose.js";

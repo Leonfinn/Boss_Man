@@ -27,7 +27,7 @@ describe("Settings side list groups", () => {
     expect(current[0]!.querySelector(".set-group-label")!.textContent).toBe("Server and runner");
     expect(current[0]!.querySelector(".set-group-fold")).toBeNull();
     const folds = [...c.querySelectorAll<HTMLAnchorElement>(".set-group-fold")];
-    expect(folds.map((a) => a.textContent)).toEqual(["Money and access›", "How the team works›"]);
+    expect(folds.map((a) => a.textContent)).toEqual(["Money and access›", "How the team works›", "Company›"]);
     expect(folds[0]!.getAttribute("href")).toBe("#/settings/c1/funding");
   });
 
@@ -35,6 +35,6 @@ describe("Settings side list groups", () => {
     const c = menu(undefined);
     expect(c.querySelectorAll(".set-group-fold")).toHaveLength(0);
     expect(c.querySelectorAll(".set-group-current")).toHaveLength(0);
-    expect(c.querySelectorAll(".set-nav li")).toHaveLength(16);
+    expect(c.querySelectorAll(".set-nav li")).toHaveLength(17);
   });
 });

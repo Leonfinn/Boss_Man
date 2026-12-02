@@ -51,7 +51,7 @@ describe("Find a setting box", () => {
     fireEvent.change(box, { target: { value: "zzzznomatch" } });
     fireEvent.keyDown(box, { key: "Escape" });
     expect(box.value).toBe("");
-    expect(c.querySelectorAll(".set-nav > .set-group > ul > li")).toHaveLength(16);
+    expect(c.querySelectorAll(".set-nav > .set-group > ul > li")).toHaveLength(17);
   });
 
   it("a jump entry match shows under its page and its link opens that page", () => {

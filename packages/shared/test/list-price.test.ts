@@ -18,6 +18,15 @@ describe("listPriceFor", () => {
     expect(listPriceFor("claude-fable-5-1")).toEqual({ input: { lo: 10, hi: 10 }, output: { lo: 50, hi: 50 } });
     expect(listPriceFor("fable")).toEqual({ input: { lo: 8, hi: 10 }, output: { lo: 40, hi: 50 } });
   });
+  // BOS-3286: the rows the flagged Opus and Sonnet runs price against, checked against the same page. If any of these
+  // drifts, a run costed correctly at the provider's price would be flagged (or a wrong one would pass).
+  it("prices the current Opus and Sonnet rows as the page does", () => {
+    expect(listPriceFor("claude-opus-5-5")).toEqual({ input: { lo: 4, hi: 4 }, output: { lo: 20, hi: 20 } });
+    expect(listPriceFor("claude-opus-5")).toEqual({ input: { lo: 5, hi: 5 }, output: { lo: 25, hi: 25 } });
+    expect(listPriceFor("claude-sonnet-5")).toEqual({ input: { lo: 2, hi: 2 }, output: { lo: 10, hi: 10 } });
+    expect(listPriceFor("claude-sonnet-5-5")).toEqual({ input: { lo: 2, hi: 2 }, output: { lo: 10, hi: 10 } });
+    expect(listPriceFor("claude-sonnet-4-6")).toEqual({ input: { lo: 3, hi: 3 }, output: { lo: 15, hi: 15 } });
+  });
   it("gives a bare alias the range of the family", () => {
     expect(listPriceFor("opus")?.input).toEqual({ lo: 4, hi: 5 });
   });
@@ -44,6 +53,16 @@ describe("checkRunCost", () => {
     const e = expectedCostMicros("claude-sonnet-5-5", heavy)!;
     expect(e.hi).toBeGreaterThan(e.lo);
     expect(checkRunCost("claude-sonnet-5-5", heavy, e.hi).status).toBe("ok");
+  });
+  // BOS-3286: a long, cache-heavy agent run (most input is cache reads) costed correctly at the provider's own price
+  // must sit inside the band. If the table or the cache multipliers were wrong, these would flag — and that is exactly
+  // the false flag the flagged Fable/Opus rows were checked against.
+  it("does not flag a long cache-heavy run costed correctly at Fable 5.2 or Opus 5.5 list price", () => {
+    const long = { input: 50_000, output: 30_000, cacheRead: 2 * M, cacheWrite: 200_000 };
+    // Fable 5.2 at $8/$40, cache read 0.025x, 5-minute cache write 1.25x: $4.00.
+    expect(checkRunCost("claude-fable-5-2", long, 4 * M).status).toBe("ok");
+    // Opus 5.5 at $4/$20, cache read 0.05x: $2.20.
+    expect(checkRunCost("claude-opus-5-5", long, 2_200_000).status).toBe("ok");
   });
   it("skips, with a reason, what it cannot judge", () => {
     expect(checkRunCost("qwen3:8b", tokens, 24 * M)).toEqual({ status: "skipped", reason: "no_list_price" });

@@ -1,5 +1,5 @@
 {
-  "id": "8b4bcf6d-8a78-4b98-9bb8-7160acd8a191",
+  "id": "25643271-927e-4bfe-a805-c974b0bd4d75",
   "prevId": "0a0e6c4b-938e-41b6-ab05-de3c34c3d623",
   "version": "7",
   "dialect": "postgresql",
@@ -2434,24 +2434,24 @@
           "notNull": true,
           "default": 1
         },
-        "imported_at": {
-          "name": "imported_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "import_wishes": {
-          "name": "import_wishes",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "purpose": {
+          "name": "purpose",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "purpose_toggles": {
+          "name": "purpose_toggles",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},

@@ -5,7 +5,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, decisions, nudges, runs, wakes } from "../src/db/schema.js";
+import { activity, agents, decisions, nudges, runs, tickets, wakes } from "../src/db/schema.js";
+import { noRepoFolderNote } from "../src/services/no-repo-wording.js";
 import { SCRUM_MASTER_DUTY } from "../src/services/watchdog.js";
 import { eq } from "drizzle-orm";
 import { issueRunToken } from "../src/mcp.js";
@@ -95,7 +96,7 @@ describe("notify (R86)", () => {
   });
 
   // BOS-1120: whatever woke the run, one that has a ticket opens in that ticket's checkout with the same workspace as "assigned".
-  it.each(["assigned", "decision answered", "nudge", "check due"])("a %s wake with a ticket opens in the ticket's checkout", async (reason) => {
+  it.each(["assigned", "decision answered", "nudge", "check due", "review"])("a %s wake with a ticket opens in the ticket's checkout", async (reason) => {
     const c = (ctx = await setup());
     await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/example/app.git" });
     await c.scheduler.wake({ agentId: c.bob.id, ticketId: c.ticket.id, reason, note: "hello" });
@@ -103,6 +104,88 @@ describe("notify (R86)", () => {
     const start = c.starts().find((s) => s.agentId === c.bob.id)!;
     expect(start.cwd).toBe(`/ws/${c.ticket.id}`);
     expect(start.workspace).toMatchObject({ projectId: c.project.id, ticketId: c.ticket.id, repoUrl: "https://github.com/example/app.git" });
+  });
+
+  // BOS-3305: the real send-back path (a reviewer's changes_requested ends in review.sendBack), not a hand-made wake.
+  it("a review send-back starts the author's run in the ticket's checkout, the folder an assignment gives", async () => {
+    const c = (ctx = await setup());
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/example/app.git" });
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, c.ticket.id));
+    await c.review.sendBack(c.ticket.id, "Rex asks for two fixes.", "Rex");
+    await c.scheduler.tick();
+    const start = c.starts().find((s) => s.agentId === c.bob.id)!;
+    expect(start.cwd).toBe(`/ws/${c.ticket.id}`);
+    expect(start.workspace).toMatchObject({ projectId: c.project.id, ticketId: c.ticket.id });
+    expect(start.prompt).toContain("Rex asks for two fixes.");
+    // The same folder and workspace an assignment gives.
+    await c.db.delete(wakes);
+    await c.db.update(runs).set({ endedAt: new Date() });
+    await c.scheduler.wake({ agentId: c.bob.id, ticketId: c.ticket.id, reason: "assigned", note: "hello" });
+    await c.scheduler.tick();
+    const assigned = c.starts().filter((s) => s.agentId === c.bob.id)[1]!;
+    expect({ cwd: start.cwd, workspace: start.workspace }).toEqual({ cwd: assigned.cwd, workspace: assigned.workspace });
+  });
+
+  it("a review send-back on a ticket with no repo still starts, and its text says there is no checkout", async () => {
+    const c = (ctx = await setup());
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, c.ticket.id));
+    await c.review.sendBack(c.ticket.id, "Rex asks for two fixes.", "Rex");
+    await c.scheduler.tick();
+    const start = c.starts().find((s) => s.agentId === c.bob.id)!;
+    expect(start.workspace).toBeUndefined();
+    expect(start.prompt).toContain(noRepoFolderNote(start.cwd));
+  });
+
+  // BOS-3305 scope: a nudge with no ticket, and a wake about another ticket, start where they always did.
+  it("a nudge with no ticket, and a wake about another ticket, start where they did before", async () => {
+    const c = (ctx = await setup());
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/example/app.git" });
+    const other = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Other", assigneeAgentId: c.alice.id, state: "in_progress" })).json() as { id: string };
+    await c.db.delete(wakes);
+    await c.scheduler.wake({ agentId: c.bob.id, reason: "nudge", note: "Alice says hello." });
+    await c.scheduler.wake({ agentId: c.alice.id, ticketId: other.id, reason: "message", note: "About the other one." });
+    await c.scheduler.tick();
+    const nudged = c.starts().find((s) => s.agentId === c.bob.id)!;
+    expect(nudged.cwd).toBe(`/ws/agents/${c.bob.id}`);
+    expect(nudged.workspace).toBeUndefined();
+    const about = c.starts().find((s) => s.agentId === c.alice.id)!;
+    expect(about.cwd).toBe(`/ws/${other.id}`);
+    expect(about.workspace).toMatchObject({ ticketId: other.id });
+  });
+
+  // BOS-3305: a run woken with no ticket whose note names one ticket is recorded on that ticket but opens outside its checkout.
+  // A send-back for that ticket must not be steered into it: the author could read the fixes there but not make them.
+  it("doesn't steer a send-back into a live run that is on the ticket but has no checkout of it", async () => {
+    const c = (ctx = await setup());
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/example/app.git" });
+    await c.scheduler.wake({ agentId: c.bob.id, reason: "chased", note: `Please look at ${c.ticket.id}.` });
+    await c.scheduler.tick();
+    const first = c.starts().find((s) => s.agentId === c.bob.id)!;
+    expect(first.workspace).toBeUndefined();
+    expect(first.cwd).toBe(`/ws/agents/${c.bob.id}`);
+    expect((await c.db.select().from(runs).where(eq(runs.id, first.runId)))[0]).toMatchObject({ ticketId: c.ticket.id });
+    const w = await c.scheduler.notify(c.bob.id, { ticketId: c.ticket.id, reason: "review", note: "Please fix the two things.", priority: 3 });
+    expect(w.status).toBe("queued");
+    expect(c.sent.some((x) => x.type === "run.message")).toBe(false);
+    // Once that run is over, the send-back starts a run in the ticket's checkout.
+    await c.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, first.runId));
+    await c.scheduler.tick();
+    const second = c.starts().filter((s) => s.agentId === c.bob.id)[1]!;
+    expect(second.cwd).toBe(`/ws/${c.ticket.id}`);
+    expect(second.workspace).toMatchObject({ ticketId: c.ticket.id });
+    expect(second.prompt).toContain("Please fix the two things.");
+  });
+
+  it("still steers a send-back into a live run that started with the ticket's checkout", async () => {
+    const c = (ctx = await setup());
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/example/app.git" });
+    await c.scheduler.wake({ agentId: c.bob.id, ticketId: c.ticket.id, reason: "assigned", note: "Start." });
+    await c.scheduler.tick();
+    const first = c.starts().find((s) => s.agentId === c.bob.id)!;
+    expect(first.workspace).toMatchObject({ ticketId: c.ticket.id });
+    const w = await c.scheduler.notify(c.bob.id, { ticketId: c.ticket.id, reason: "review", note: "Please fix the two things.", priority: 3 });
+    expect(w.status).toBe("steered");
+    expect(c.sent.find((x) => x.type === "run.message")).toMatchObject({ runId: first.runId });
   });
 
   it("steers a ticketless notice into a ticketless run", async () => {

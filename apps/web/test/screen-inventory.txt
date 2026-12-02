@@ -227,6 +227,12 @@ sections:
   - Sign out other devices
 reads: (none)
 
+## #/settings/<company>/company
+sections: 
+  - Purpose
+  - Toggles
+reads: (none)
+
 ## #/settings/<company>/devices
 sections: 
   - Private details to block
