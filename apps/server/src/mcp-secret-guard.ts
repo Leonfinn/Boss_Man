@@ -26,7 +26,7 @@ const READ_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["skills", new Set(["list", "proposals", "proposal", "proposal_file"])],
   ["engagement", new Set(["list", "view"])],
   ["deploy", new Set(["targets", "history"])],
-  ["runs", new Set(["list", "history"])],
+  ["runs", new Set(["list", "history", "cost"])],
   ["standing_rules", new Set(["read"])],
   ["feedback", new Set(["inbox", "features"])],
   ["security_alert", new Set(["read"])],

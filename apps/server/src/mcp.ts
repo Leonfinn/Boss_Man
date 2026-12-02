@@ -925,9 +925,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "runs",
     {
       description:
-        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price.",
+        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets.",
       inputSchema: {
-        action: z.enum(["list", "message", "stop", "history"]),
+        action: z.enum(["list", "message", "stop", "history", "cost"]),
         from: z.string().max(40).optional(),
         to: z.string().max(40).optional(),
         limit: z.number().int().min(1).max(500).optional(),
@@ -939,6 +939,20 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async (input) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role, name: agents.name, template: agents.template }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+      if (input.action === "cost") {
+        // BOS-3313: the per-turn cost data was readable only through the owner-only route, so neither the CEO nor
+        // its Data & Analytics agent could show it. Same read, same readers as history, and the run must be ours.
+        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read a run's cost records.");
+        if (!input.runId) return fail("Give the runId.");
+        try {
+          const data = await runs.costEvents(input.runId);
+          if (data.run.companyId !== scope.companyId) return fail("That run is not in your company.");
+          return text(JSON.stringify(data));
+        } catch (err) {
+          if (err instanceof RunError) return fail(err.message);
+          throw err;
+        }
+      }
       if (input.action === "history") {
         if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read finished runs.");
         const to = input.to ? new Date(input.to) : new Date();
