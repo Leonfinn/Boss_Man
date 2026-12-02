@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { windowHasReset } from "@boss-man/shared";
-import { engagements, quotaSamples } from "../src/db/schema.js";
+import { engagements, costEvents, fundingSources, quotaSamples, runs } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp;
@@ -89,6 +89,29 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     expect(charged).toMatchObject({ company: "App Co", tokens: 700, engagement: true });
     const own = who.projects.find((p: { name: string }) => p.name === "Provider work");
     expect(own).toMatchObject({ company: "Provider Co", tokens: 2100, engagement: false });
+  });
+
+  it("shows Boss Man's own calls outside an agent run under their labels, in the total and out of the agent split (BOS-3334)", async () => {
+    const appCo = await company("App Co");
+    const router = (await post("/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json();
+    const [source] = await t.db.select().from(fundingSources).where(eq(fundingSources.id, router.id));
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, model: "gpt-5" }).returning();
+    // One agent run, and two calls Boss Man made itself.
+    await post("/api/cost-events", { fundingSourceId: router.id, companyId: appCo, costUsd: 1, runId: run!.id, inputTokens: 100, outputTokens: 100 });
+    await t.db.insert(costEvents).values({ fundingSourceId: source!.id, companyId: appCo, caller: "wiki_embeddings", model: "google/gemini-embedding-001", inputTokens: 4000, costMicros: 600 });
+    await t.db.insert(costEvents).values({ fundingSourceId: source!.id, companyId: appCo, caller: "second_opinion", model: "some/model", inputTokens: 900, outputTokens: 100, costMicros: 1_200 });
+    const status = (await get(`/api/funding-sources/${router.id}/status`)).json();
+    expect(status.totalSpentMicros).toBe(1_001_800);
+    const who = status.whoUsedIt;
+    expect(who.totalTokens).toBe(5_200);
+    expect(who.bossCalls.map((r: { caller: string; label: string; costMicros: number }) => [r.caller, r.label, r.costMicros])).toEqual([
+      ["second_opinion", "Permission second opinion", 1_200],
+      ["wiki_embeddings", "Wiki search embeddings", 600],
+    ]);
+    // The agent and project splits hold only the agent run, so no agent looks like it made those calls.
+    expect(who.agents).toHaveLength(1);
+    expect(who.agents[0]).toMatchObject({ tokens: 200, costMicros: 1_000_000 });
+    expect(who.projects).toHaveLength(1);
   });
 
   it("uses one basis (spend) for order and share when agents' token and money splits differ, so shares add to 1", async () => {

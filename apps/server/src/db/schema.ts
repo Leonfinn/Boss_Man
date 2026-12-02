@@ -960,6 +960,8 @@ export const costEvents = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
+    /** What Boss Man itself spent on a call that is not an agent run (BOS-3334): "Wiki search embeddings", "Permission second opinion", and so on. Null for a run's cost. */
+    caller: text("caller"),
     engagementId: uuid("engagement_id").references(() => engagements.id, { onDelete: "set null" }),
     /** Charge-back (R26): engagement work is charged to the requester's company and project. */
     chargedCompanyId: uuid("charged_company_id").references(() => companies.id, { onDelete: "set null" }),
@@ -970,6 +972,11 @@ export const costEvents = pgTable(
     cacheReadTokens: integer("cache_read_tokens"),
     cacheWriteTokens: integer("cache_write_tokens"),
     costMicros: micros("cost_micros").notNull(),
+    /**
+     * The figure this row held before the BOS-3206 repair re-priced it from tokens; null on a row the repair never
+     * touched. Copied by the same UPDATE that changes costMicros, so putting it back undoes the repair.
+     */
+    costMicrosRecorded: micros("cost_micros_recorded"),
     basis: costBasis("basis").notNull().default("list_estimate"),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -983,6 +990,11 @@ export const quotaSamples = pgTable(
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
     window: text("window").notNull(),
     utilization: real("utilization").notNull(),
+    /**
+     * The level this sample held before the BOS-3206 repair lowered it; null on a sample the repair never touched. A
+     * marker rather than a plain old value so the repair can also tell it already ran (it lowers again otherwise).
+     */
+    utilizationRecorded: real("utilization_recorded"),
     resetsAt: timestamp("resets_at", { withTimezone: true }),
     status: text("status"),
     overageInUse: boolean("overage_in_use").notNull().default(false),
@@ -1037,6 +1049,11 @@ export const fundingWindowSummaries = pgTable(
     resetsAt: timestamp("resets_at", { withTimezone: true }).notNull(),
     /** Highest share used, 0 to 1 and over. */
     peakUtilization: real("peak_utilization").notNull(),
+    /**
+     * The peak this summary held before the BOS-3206 repair lowered it; null on a summary the repair never touched.
+     * Kept so the lowering has an undo and a second run leaves it alone.
+     */
+    peakUtilizationRecorded: real("peak_utilization_recorded"),
     /** The provider's own limit when it states one (Synthetic); null for windows reported as a share only. */
     limitValue: integer("limit_value"),
   },
@@ -2678,6 +2695,24 @@ export const detectorTallies = pgTable(
     found: integer("found").notNull().default(0),
     raised: integer("raised").notNull().default(0),
     closedNotFault: integer("closed_not_fault").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
+);
+
+/**
+ * DR-085 (BOS-3249): one stored reading a day of a work pile Boss Man watches for slow growth: how many tickets are Blocked,
+ * Watching, or In progress with no run (kind = "blocked" | "watching" | "in-progress-no-run"). Once a day the first pass of
+ * the day writes the reading (later passes update it); trend-up compares it with the same kind 7 days earlier. Kept in the
+ * database so a restart or a takeover never loses the week-ago figure the way an in-memory one would.
+ */
+export const stuckCounts = pgTable(
+  "stuck_counts",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** "blocked" | "watching" | "in-progress-no-run". */
+    kind: text("kind").notNull(),
+    day: date("day").notNull(),
+    value: integer("value").notNull(),
   },
   (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
 );

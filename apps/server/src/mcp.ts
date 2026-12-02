@@ -6,7 +6,7 @@ import { checkRequestService, CheckRequestError } from "./services/check-request
 import { checkQueue } from "./services/check-queue.js";
 import { setKeyResultValue } from "./services/key-result-readings.js";
 import { failedChecksText } from "./services/check-failures.js";
-import { changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
+import { changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planSummaryCheck, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -677,7 +677,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "submit_plan",
     {
-      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
+      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
       inputSchema: { ticketId: z.string().uuid(), plan: z.string().min(1).max(40000) },
     },
     async ({ ticketId, plan }) => {
@@ -687,6 +687,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       if (t.planApprovedAt) return fail("This ticket's plan is already approved; go ahead with it.");
       // BOS-1571: the approver sees how the owner lives with it before any code is written.
       if (usabilityGated(t) && !realUseWalkthrough(plan)) return fail(PLAN_REAL_USE_REFUSAL);
+      // BOS-3339 (DR-086): the card opens with the planner's plain words, so a plan without them never becomes a card.
+      const summary = planSummaryCheck(plan, t.title, "call submit_plan again");
+      if (!summary.ok) return fail(summary.refusal);
       const reviewWrite = await reviewTicketWriteRefusal(db, scope.companyId, ticketId, scope.agentId);
       if (reviewWrite) return fail(reviewWrite);
       let d: { id: string };
@@ -699,6 +702,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           recommended: APPROVE_PLAN,
           blocksTicketId: ticketId,
           plan,
+          ownerSummary: summary.summary,
         });
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);

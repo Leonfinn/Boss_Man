@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { costEvents, runs } from "../src/db/schema.js";
+import { eq } from "drizzle-orm";
+import { costEvents, runs, settings } from "../src/db/schema.js";
+import { COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_HELD } from "../src/services/cost-repair.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp;
@@ -87,5 +89,30 @@ describe("project page: star and spend", () => {
     expect((await anon("GET", `/api/companies/${co}/projects`)).statusCode).toBe(401);
     expect((await anon("GET", "/api/setup-progress")).statusCode).toBe(401);
     expect((await anon("GET", `/api/projects/${p.id}/brief`)).statusCode).toBe(401);
+    expect((await anon("POST", `/api/projects/${p.id}/cost-repair/apply`)).statusCode).toBe(401);
+  });
+
+  // BOS-3206 review (infra round 3): a held cost correction the owner cannot otherwise release. The owner's "apply
+  // anyway" records the figure they accept, so the next start applies it instead of holding again.
+  it("applies a held cost correction only after the owner approves it", async () => {
+    const co = (await req("POST", "/api/companies", { name: "Co" })).json().company.id;
+    const p = (await req("POST", `/api/companies/${co}/projects`, { name: "Site" })).json();
+    // Nothing is held, so there is nothing to apply.
+    expect((await req("POST", `/api/projects/${p.id}/cost-repair/apply`)).statusCode).toBe(409);
+    // A held marker (as a start writes when November is outside the bounds) with the figure it saw.
+    await t.db.insert(settings).values({ key: COST_REPAIR_HELD, value: { at: new Date().toISOString(), novMicros: 54_000_000_000 } });
+    const res = await req("POST", `/api/projects/${p.id}/cost-repair/apply`);
+    expect(res.statusCode).toBe(200);
+    expect(res.json().novMicros).toBe(54_000_000_000);
+    // The reply says it applied (round 4): a caller must never report "applied" on a held or failed run.
+    expect(res.json().applied).toBe(true);
+    // The route records the approval and applies it straight away: the held marker and the approval are spent and the
+    // done marker is set, so a later start never holds it again.
+    expect(await t.db.select().from(settings).where(eq(settings.key, COST_REPAIR_HELD))).toHaveLength(0);
+    expect(await t.db.select().from(settings).where(eq(settings.key, COST_REPAIR_APPROVED))).toHaveLength(0);
+    expect(await t.db.select().from(settings).where(eq(settings.key, COST_REPAIR_DONE))).toHaveLength(1);
+    // An unknown project is not found, and nothing changes.
+    const unknown = await req("POST", "/api/projects/00000000-0000-0000-0000-000000000000/cost-repair/apply");
+    expect(unknown.statusCode).toBe(404);
   });
 });
