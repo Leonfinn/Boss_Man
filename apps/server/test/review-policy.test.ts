@@ -23,7 +23,8 @@ afterEach(async () => {
 });
 
 const DIFF = { baseCommit: "a".repeat(40), head: "b".repeat(40), commits: [{ sha: "b".repeat(40), subject: "Work" }], files: [{ path: "x", added: 1, removed: 0 }], diff: "diff --git a/x b/x", truncated: false };
-const PLAN = "1. Read the limiter.";
+// BOS-3339: every plan opens with the planner's plain words, or the plan door sends it back.
+const PLAN = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\n1. Read the limiter.";
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
 
 /** pr: the project lands by pull request (helpers/pr-landing.ts), so its checks run through the in-process gate (BOS-1503). */

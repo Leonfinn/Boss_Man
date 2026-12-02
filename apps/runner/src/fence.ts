@@ -47,16 +47,13 @@ const SYSTEM_RO = ["/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc", "/opt", "/
 const DEVICES_RW = ["/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/ptmx"];
 
 export type FenceSpec = {
-  /** The session's working folder: the ticket's worktree, a review copy, or a chat folder. */
+  /** The session's working folder: the ticket's copy, a review copy, or a chat folder. */
   cwd: string;
   /** The agent's own home (harness state and caches) and this run's temp folder inside it. */
   home: string;
   tmp: string;
-  /**
-   * The ticket's shared bare repo, and for a worktree its admin folder. A ticket's own clone
-   * (BOS-323) keeps everything it writes in its own .git, so the shared repo is read-only to it.
-   */
-  repo?: { bare: string; admin: string | null; clone?: boolean };
+  /** The ticket's shared bare repo. A ticket's own clone keeps everything it writes in its own .git, so the shared repo is read-only to it. */
+  repo?: { bare: string };
   /** More folders to read (skills, the adapter's install) or write (the pnpm store, the check queue). */
   readOnly?: string[];
   readWrite?: string[];
@@ -65,20 +62,13 @@ export type FenceSpec = {
 /**
  * The rules for one session. Nothing is granted on the workspaces root or the shared Claude
  * folder: a rule covers everything beneath it, so it would expose other tickets and agents.
- * The shared repo is readable, but only what a commit writes (objects, refs, logs and this
- * worktree's admin folder) is writable: its config and hooks, which the runner's own git
- * reads, stay out of reach.
+ * The shared repo is readable and nothing in it is writable: its config and hooks, which the
+ * runner's own git reads, stay out of reach.
  */
 export function fenceProfile(spec: FenceSpec): FenceRules {
   const ro = [...SYSTEM_RO, APP_ROOT, ...(spec.readOnly ?? [])];
   const rw = [spec.cwd, spec.home, spec.tmp, "/dev/shm", "/dev/pts", ...(spec.readWrite ?? [])];
-  if (spec.repo) {
-    ro.push(spec.repo.bare);
-    if (!spec.repo.clone) {
-      rw.push(...["objects", "refs", "logs"].map((d) => path.join(spec.repo!.bare, d)));
-      if (spec.repo.admin) rw.push(spec.repo.admin);
-    }
-  }
+  if (spec.repo) ro.push(spec.repo.bare);
   const uniq = (list: string[]) => [...new Set(list.filter(Boolean).map((p) => path.resolve(p)))];
   return { ro: uniq(ro), rw: uniq(rw), roFiles: [], rwFiles: DEVICES_RW };
 }
@@ -95,46 +85,13 @@ export function fencedCommand(rules: FenceRules, bin: string, args: string[]): {
 }
 
 /**
- * A worktree's admin folder in the shared repo: the one folder that points at the worktree
- * (its gitdir file) and that the worktree points at (its .git file). Each side can be rewritten
- * by one agent only, so no agent can get another's folder granted; an agent that breaks its own
- * link gets none, and its git stops working.
+ * The shared repo's grant for a session working in one of its clones: read-only, all of it. A clone
+ * keeps everything it writes in its own .git, so nothing of the shared repo (objects, refs, logs,
+ * config, hooks) is writable from a session (BOS-344: the worktree grant that opened objects, refs
+ * and logs, and a worktree's admin folder, is gone).
  */
-export function worktreeAdmin(bare: string, cwd: string): string | null {
-  const dir = path.join(bare, "worktrees");
-  const dotGit = path.join(path.resolve(cwd), ".git");
-  let pointsTo: string | null = null;
-  try {
-    const m = /^gitdir: (.+)$/m.exec(readFileSync(dotGit, "utf8"));
-    pointsTo = m ? path.resolve(cwd, m[1]!.trim()) : null;
-  } catch {
-    return null;
-  }
-  let names: string[] = [];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return null;
-  }
-  const linked = names.filter((name) => {
-    const admin = path.join(dir, name);
-    try {
-      return admin === pointsTo && readFileSync(path.join(admin, "gitdir"), "utf8").trim() === dotGit;
-    } catch {
-      return false;
-    }
-  });
-  return linked.length === 1 ? path.join(dir, linked[0]!) : null;
-}
-
-/**
- * The shared repo's grant for a session working in one of its worktrees. Git won't create the
- * folders a commit writes once the repo's root is read-only, so they're made here first.
- */
-export function repoGrant(bare: string, cwd: string): { bare: string; admin: string | null; clone?: boolean } {
-  if (statSync(path.join(cwd, ".git"), { throwIfNoEntry: false })?.isDirectory()) return { bare, admin: null, clone: true };
-  for (const d of ["objects", "refs", "logs"]) mkdirSync(path.join(bare, d), { recursive: true });
-  return { bare, admin: worktreeAdmin(bare, cwd) };
+export function repoGrant(bare: string): { bare: string } {
+  return { bare };
 }
 
 /**

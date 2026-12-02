@@ -366,6 +366,24 @@ describe("the CEO advises without being asked (BOS-233)", () => {
     expect(after.context).toMatchObject({ advice: { state: "advised", summary: expect.stringContaining("Stripe") } });
   });
 
+  it("keeps what and needed on a non-permission card's advice, and no empty keys without them", async () => {
+    const c = (ctx = await setup());
+    const withFields = await c.question();
+    expect((await c.req("POST", `/api/decisions/${withFields.d.id}/ask-advice`, {})).statusCode).toBe(200);
+    const ceo = await c.mcp(c.ceo.id);
+    const r = await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: withFields.d.id, outcome: "advice", what: "Picks the payment provider for checkout.", needed: "Yes, checkout can't ship without it.", why: "Either is fine; Stripe is the one the team already uses." } });
+    expect(isError(r)).toBe(false);
+    const advice = ((await row(c, withFields.d.id)).context as { advice: Record<string, unknown> }).advice;
+    expect(advice).toMatchObject({ state: "advised", what: "Picks the payment provider for checkout.", needed: "Yes, checkout can't ship without it.", why: expect.stringContaining("Stripe") });
+
+    const plain = await c.question();
+    expect((await c.req("POST", `/api/decisions/${plain.d.id}/ask-advice`, {})).statusCode).toBe(200);
+    expect(isError(await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: plain.d.id, outcome: "advice", why: "Either is fine; Stripe is the one the team already uses." } }))).toBe(false);
+    const plainAdvice = ((await row(c, plain.d.id)).context as { advice: Record<string, unknown> }).advice;
+    expect(plainAdvice).not.toHaveProperty("what");
+    expect(plainAdvice).not.toHaveProperty("needed");
+  });
+
   it("a permission card the CEO raised itself can't be advised by the CEO", async () => {
     const c = (ctx = await setup());
     const [d] = await c.db

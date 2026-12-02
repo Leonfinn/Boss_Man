@@ -49,24 +49,28 @@ describe("check job folders", () => {
     expect(existsSync(path.join(root, "check-jobs", jobId))).toBe(false);
   });
 
-  it("removes check-jobs and check-jobs-home folders no running job owns, and prunes the stale worktree entry", async () => {
+  it("removes check-jobs and check-jobs-home folders no running job owns, built-but-unfinished clones included", async () => {
     const { root, commit } = setup();
     const ws = new Workspaces(root, process.env);
     const jobId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const halfBuilt = "ffffffff-ffff-4fff-8fff-ffffffffffff";
     const repo = path.join(root, "repos", `${projectId}.git`);
-    // A worktree and a home folder as a killed runner leaves them.
+    // A job's clone, one cut short while being built (makeClone builds beside the folder, as .<jobId>.new), and a home
+    // folder, as a killed runner leaves them.
     mkdirSync(path.join(root, "check-jobs"), { recursive: true });
-    git(repo, "worktree", "add", "--quiet", "--detach", path.join(root, "check-jobs", jobId), commit);
+    git(root, "clone", "-q", "--shared", "--no-checkout", repo, path.join(root, "check-jobs", jobId));
+    git(path.join(root, "check-jobs", jobId), "checkout", "-q", "--detach", commit);
+    mkdirSync(path.join(root, "check-jobs", `.${halfBuilt}.new`, ".git"), { recursive: true });
     mkdirSync(path.join(root, "check-jobs-home", jobId, "tmp"), { recursive: true });
     writeFileSync(path.join(root, "check-jobs-home", jobId, "tmp", "junk"), "x");
     mkdirSync(path.join(root, "check-jobs-home", "not-a-job"), { recursive: true });
 
     const report = await ws.housekeeping();
-    expect(report.removed).toEqual(expect.arrayContaining([`check-jobs/${jobId}`, `check-jobs-home/${jobId}`, "check-jobs-home/not-a-job"]));
+    expect(report.removed).toEqual(expect.arrayContaining([`check-jobs/${jobId}`, `check-jobs/.${halfBuilt}.new`, `check-jobs-home/${jobId}`, "check-jobs-home/not-a-job"]));
     expect(existsSync(path.join(root, "check-jobs", jobId))).toBe(false);
+    expect(existsSync(path.join(root, "check-jobs", `.${halfBuilt}.new`))).toBe(false);
     expect(existsSync(path.join(root, "check-jobs-home"))).toBe(true);
     expect(existsSync(path.join(root, "check-jobs-home", jobId))).toBe(false);
-    expect(git(repo, "worktree", "list")).not.toContain(jobId);
   });
 
   it("leaves a running job's folders alone", async () => {
@@ -78,7 +82,7 @@ describe("check job folders", () => {
     const release = path.join(tmp("bm-cjc-release-"), "release");
     const running = ws.runCommitCheck({ projectId, jobId, commit }, `while [ ! -e '${release}' ]; do sleep 0.1; done`, 120_000);
     const jobDir = path.join(root, "check-jobs", jobId);
-    // Wait for the worktree to appear (event, with a deadline) instead of a fixed sleep.
+    // Wait for the job's clone to appear (event, with a deadline) instead of a fixed sleep.
     const deadline = Date.now() + 30_000;
     while (!existsSync(jobDir) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     try {

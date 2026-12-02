@@ -63,8 +63,63 @@ async function setup(opts: { listen?: boolean; answers?: { verify?: (command: st
   return { ...built, db, req, company, ceo, worker, project, runner: runner!, sent, emit, ticket, mcp };
 }
 
-const PLAN = "1. Read the limiter.\n2. Add the window test.";
+// BOS-3339: every plan opens with the planner's plain words, or the plan door sends it back.
+const SUMMARY = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.";
+const PLAN = `${SUMMARY}\n\n1. Read the limiter.\n2. Add the window test.`;
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+
+describe("the plan door needs a plain-words summary (BOS-3339, DR-086)", () => {
+  const present = async (c: Awaited<ReturnType<typeof setup>>, ticketId: string, detail: string, requestId: string) => {
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId, startedAt: new Date() });
+    c.sent.length = 0;
+    await c.emit({ type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail });
+    return runId;
+  };
+
+  it("sends a plan with no summary back to the agent with the reason, denies it and raises no card", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true });
+    const runId = await present(c, t.id, "1. Read the limiter.\n2. Add the window test.", "n1");
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(0);
+    // The agent reads why as its next turn, then the permission is denied so it stays in plan mode.
+    expect(c.sent.map((x) => x.type)).toEqual(["run.message", "permission.decide"]);
+    expect(c.sent[0]).toMatchObject({ runId, text: expect.stringContaining('no "For the owner:" paragraph') });
+    expect((c.sent[0] as { text: string }).text).toContain("present the plan again with ExitPlanMode");
+    expect(c.sent[1]).toMatchObject({ runId, requestId: "n1", verdict: "deny" });
+    // Nothing is stored as the ticket's plan, and the CEO is not woken for a card that doesn't exist.
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.plan).toBeNull();
+    expect((await c.db.select().from(wakes)).filter((w) => w.reason === "ceo reply")).toHaveLength(0);
+  });
+
+  it("refuses a summary that only repeats the title, is too long, or has a file name", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true });
+    const cases: Array<[string, RegExp]> = [
+      ["For the owner: Add rate limiting\n\n1. Do it.", /only repeats the ticket's title/],
+      ["For the owner: Limits are checked. Bursts are caught. Slow moments go away. The owner sees fewer errors.\n\n1. Do it.", /too long/],
+      ["For the owner: The limiter in limiter.ts now holds up under a burst, so you see fewer slow moments.\n\n1. Do it.", /engineer wording/],
+    ];
+    let n = 0;
+    for (const [plan, why] of cases) {
+      await present(c, t.id, plan, `n-bad-${++n}`);
+      expect(c.sent[0], plan).toMatchObject({ type: "run.message", text: expect.stringMatching(why) });
+      expect(c.sent[1]).toMatchObject({ type: "permission.decide", verdict: "deny" });
+    }
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(0);
+  });
+
+  it("raises the card with the summary stored on it, and tells the CEO the planner's words", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true });
+    await present(c, t.id, PLAN, "n-ok");
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    expect(d).toBeTruthy();
+    expect((d!.context as { ownerSummary?: string }).ownerSummary).toBe(SUMMARY.replace("For the owner: ", ""));
+    // The plan itself still goes on the ticket whole, summary included.
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.plan).toBe(PLAN);
+  });
+});
 
 describe("plan-first tickets (R40)", () => {
   it("start in plan mode; the plan goes to the CEO, feedback keeps the agent planning, approval lets it build", async () => {
@@ -143,7 +198,7 @@ describe("plan-first tickets (R40)", () => {
     await c.db.update(tickets).set({ plan: PLAN, planApprovedAt: at }).where(eq(tickets.id, t.id));
     const runId = randomUUID();
     await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId: t.id });
-    await c.emit({ type: "run.permission_request", runId, requestId: "k1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: "A different plan." });
+    await c.emit({ type: "run.permission_request", runId, requestId: "k1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: `${SUMMARY}\n\nA different plan.` });
     const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
     c.sent.length = 0;
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Keep planning" });
