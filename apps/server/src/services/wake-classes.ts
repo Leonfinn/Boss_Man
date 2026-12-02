@@ -68,6 +68,9 @@ const WAKE_TABLE = {
   fault: "waiting",
   // BOS-3363: a fault card about the update itself ("update-wait-overdue"); passes update holds, since the hold is the stall.
   "update fault": "waiting",
+  // BOS-3369: a host-warning card (host-warnings.ts) wakes the CEO in the reply lane, passing update holds: the two live
+  // warnings of 2 Dec both came from an update's swap, and a plain "decision" wake started no CEO run for either.
+  "host warning": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
@@ -149,8 +152,10 @@ export type WakeReason = keyof typeof WAKE_TABLE;
  * BOS-3363: "fault" (every stuck-work fault card, DR-085) was listed by BOS-3245 and is not any more: on 2 Dec 18:36 a
  * fault wake about an unanswered review started a new work run during a runner update hold. Only a fault about the update
  * itself passes, under its own reason "update fault" (alert-kinds.ts faultWakeReason).
+ *
+ * BOS-3369: "host warning" passes too: a short CEO reply-lane run about a host warning, which an update's swap raises.
  */
-export const PASSES_UPDATE_HOLD: ReadonlyArray<WakeReason> = ["update alert", "failed update", "update fault"];
+export const PASSES_UPDATE_HOLD: ReadonlyArray<WakeReason> = ["update alert", "failed update", "update fault", "host warning"];
 
 /** What duringUpdate needs to know about a wake's ticket (BOS-2088). */
 export type HoldTicketFacts = { urgent: boolean; fixesLive: string | null; systemState: string; mergeCommit: string | null };
