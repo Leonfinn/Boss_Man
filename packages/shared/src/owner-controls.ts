@@ -49,6 +49,8 @@ export const OWNER_CONTROLS = {
     "Turn them on", "Turn off single-letter keys",
     // The one-time keyboard tip (BOS-2690, part 3e), on any screen it shows on.
     "Show shortcuts", "Got it",
+    // The "Finish moving in" list on the Dashboard (BOS-3269): leave one step, or hide the list once done.
+    "Skip", "Hide this list",
   ],
   "Log in": ["Create owner account", "Log in"],
   Setup: [

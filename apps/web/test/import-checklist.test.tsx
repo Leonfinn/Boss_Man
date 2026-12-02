@@ -46,4 +46,24 @@ describe("Finish moving in (BOS-3269)", () => {
     await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled());
     expect(screen.queryByTestId("import-checklist")).toBeNull();
   });
+
+  it("offers Skip on an open step and Hide for the whole list, and sends them", async () => {
+    const posts: Array<{ url: string; body: unknown }> = [];
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if ((init?.method ?? "GET") === "POST") {
+        posts.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+        return json({ ok: true });
+      }
+      return json({ name: "Moving Co", total: 5, done: 1, steps: [step("secrets", false), step("funding", true), step("unpause", false), step("network", true), step("tickets", true)] });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<ImportChecklist companyId="c2" />);
+    const skip = await screen.findByTestId("import-step-skip-unpause");
+    skip.click();
+    await waitFor(() => expect(posts.some((p) => p.url.endsWith("/import-checklist/skip") && (p.body as { step: string }).step === "unpause")).toBe(true));
+    // A done step has no Skip.
+    expect(screen.queryByTestId("import-step-skip-funding")).toBeNull();
+    screen.getByTestId("import-checklist-hide").click();
+    await waitFor(() => expect(posts.some((p) => p.url.endsWith("/import-checklist/dismiss"))).toBe(true));
+  });
 });

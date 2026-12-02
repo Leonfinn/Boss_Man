@@ -727,16 +727,19 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       ...pkg.toolServers.filter((_, i) => flags[i]).map((t) => ({ name: t.name, address: sendableAddress(t.url) ?? t.url })),
       ...pkg.projects.filter((_, i) => gitFlags[i]).map((p) => ({ name: p.name, address: gitHostAddress(p.repoUrl!) ?? p.repoUrl! })),
     ];
+    // Agents are matched by id, so renaming one doesn't lose its step (BOS-3269 review); the name is kept for the lines.
+    const wishedAgents = plans.map((p) => ({ id: agentId.get(p.a.slug)!, name: p.a.name }));
     const wishes: ImportWishes = {
       secrets: pkg.secrets.map((s) => ({ name: s.name, envName: s.envName, agents: s.agents.map(slugName) })),
-      funding: { agents: plans.map((p) => p.a.name) },
-      unpause: { agents: plans.map((p) => p.a.name) },
+      funding: { agents: wishedAgents },
+      unpause: { agents: wishedAgents },
       network: privateServices,
       parkedTickets: parkedRows,
     };
     await tx.update(companies).set({ importWishes: wishes }).where(eq(companies.id, companyId));
 
-    // What the owner still has to do, for the company page's import summary and the older checklist card.
+    // What the owner still has to do, for the company page's import summary. The "Finish moving in" list is raised
+    // from importWishes above, not from this summary.
     const checklist = [
       ...(pkg.company.standingRules ? [`Standing rules came in as plain notes every run reads (they grant no permissions). Read them in Settings and change what doesn't fit:\n${pkg.company.standingRules}`] : []),
       ...pkg.secrets.map((s) => `Add the secret "${s.name}" and grant it as ${s.envName}${s.agents.length ? ` to ${s.agents.map(slugName).join(", ")}` : ""}.`),

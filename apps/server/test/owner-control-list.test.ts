@@ -87,6 +87,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // BOS-2669 ticket 3: the Edit shortcuts dialog, opened from the menu on any screen.
   "shortcuts-editor.tsx": "Any screen",
   "components/ImageAttach.tsx": "Any screen",
+  // The "Finish moving in" list an import leaves on the Dashboard: its per-step Skip and "Hide this list" (BOS-3269).
+  "components/ImportChecklist.tsx": "Any screen",
   // The Dashboard's "Company paused" notice has a Resume button: the same "Resume" the stop-all banner lists.
   "components/DashboardPanels.tsx": "Any screen",
   // Opened from a picture in any Markdown text.

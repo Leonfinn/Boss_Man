@@ -35,14 +35,16 @@ const micros = (name: string) => bigint(name, { mode: "number" });
 export type ImportWishes = {
   /** Secrets the owner must type in again: a global secret by this name, granted as envName to this company. */
   secrets: Array<{ name: string; envName: string; agents: string[] }>;
-  /** Why this step is here for the owner to read; empty for a step with nothing to do. */
-  funding: { agents: string[] };
-  /** Imported agents to unpause once their model and instructions are checked. */
-  unpause: { agents: string[] };
+  /** Imported agents that need a funding source; they are matched by id, and a name kept for the lines. */
+  funding: { agents: Array<{ id: string; name: string }> };
+  /** Imported agents to unpause once their model and instructions are checked; matched by id, name kept for the lines. */
+  unpause: { agents: Array<{ id: string; name: string }> };
   /** Private or stack network addresses the company's services need, by the service's name; done when its row is trusted. */
   network: Array<{ name: string; address: string }>;
   /** Tickets the import parked in Backlog; done when each has left Backlog. */
   parkedTickets: Array<{ id: string; title: string; ref: string | null }>;
+  /** Steps the owner chose to skip; a skipped step never holds the list open (BOS-3269 review). */
+  skipped?: string[];
 };
 
 // ---------- Owner and sessions ----------
@@ -146,6 +148,11 @@ export const companies = pgTable("companies", {
    * Secrets are listed by name and env name only, never a value.
    */
   importWishes: jsonb("import_wishes").$type<ImportWishes>(),
+  /**
+   * BOS-3269: when the owner hid the "Finish moving in" list. Set, the list is gone for good and no step can keep it
+   * on the dashboard (review asked for a way to finish or dismiss it).
+   */
+  importChecklistDismissedAt: timestamp("import_checklist_dismissed_at", { withTimezone: true }),
   createdAt: createdAt(),
 });
 

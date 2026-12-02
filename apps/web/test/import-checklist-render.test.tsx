@@ -64,7 +64,7 @@ const list = {
   ],
 } as const as import("../src/components/ImportChecklist").ImportChecklistView;
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ImportChecklistBody list={list} />)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ImportChecklistBody list={list} onSkip={() => {}} onDismiss={() => {}} />)}</main></body></html>`;
 
 /** What the owner sees in the block, read from the rendered page. */
 const read = () => {
@@ -110,6 +110,9 @@ describe.skipIf(!browser)("Finish moving in list in a real browser (BOS-3269)", 
         expect(got.text).toContain("Settings → Secrets");
         expect(got.text).toContain("A very long secret name");
         expect(got.text).toContain("OLD-4: And another");
+        // Each open step offers Skip, and the list offers a way to hide itself (BOS-3269 review).
+        expect(got.text).toContain("Skip");
+        expect(got.text).toContain("Hide this list");
 
         for (const s of got.steps) {
           expect(s.inside).toBe(true);

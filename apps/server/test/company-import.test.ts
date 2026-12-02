@@ -792,4 +792,70 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
     const { company } = (await req("POST", "/api/companies", { name: "Plain Co" })).json() as { company: { id: string } };
     expect((await req("GET", `/api/companies/${company.id}/import-checklist`)).statusCode).toBe(404);
   });
+
+  // BOS-3269 review: the list must be able to finish. A renamed or deleted agent still ticks, and the owner can skip a
+  // step or hide the list for the things they've chosen not to do, rather than a card that nags for good.
+  const importMoving = async (req: Awaited<ReturnType<typeof setup>>["req"]) => {
+    const res = await req("POST", "/api/companies/import", { zip: packageBytes(), name: "Moving Co" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const step = async (id: string) => ((await req("GET", `/api/companies/${companyId}/import-checklist`)).json() as { steps: Array<{ id: string; done: boolean }> }).steps.find((s) => s.id === id)!.done;
+    const agentsOf = async () => ((await req("GET", "/api/companies")).json() as Array<{ id: string; agents: Array<{ id: string; name: string }> }>).find((c) => c.id === companyId)!.agents;
+    return { companyId, step, agentsOf };
+  };
+
+  it("still ticks the unpause and funding steps after an imported agent is renamed", async () => {
+    const { req } = await setup();
+    const { companyId, step, agentsOf } = await importMoving(req);
+    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    for (const a of await agentsOf()) {
+      expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id, paused: false })).statusCode).toBe(200);
+    }
+    // Rename one after it was funded and unpaused: matched by id, the steps stay done rather than reopening.
+    const [first] = await agentsOf();
+    expect((await req("PATCH", `/api/agents/${first!.id}`, { name: `${first!.name} the Second` })).statusCode).toBe(200);
+    expect(await step("funding")).toBe(true);
+    expect(await step("unpause")).toBe(true);
+    expect(companyId).toBeTruthy();
+  });
+
+  it("treats an imported agent that was retired or deleted as done", async () => {
+    const { req } = await setup();
+    const { step, agentsOf } = await importMoving(req);
+    for (const a of await agentsOf()) expect((await req("POST", `/api/agents/${a.id}/retire`)).statusCode).toBe(200);
+    // With every agent retired the owner doesn't want any of them working or funded, so both steps are done.
+    expect(await step("funding")).toBe(true);
+    expect(await step("unpause")).toBe(true);
+  });
+
+  it("lets the owner skip one step they chose not to do, and hide the whole list", async () => {
+    const { req } = await setup();
+    const { companyId, step } = await importMoving(req);
+    // Leave one imported agent paused on purpose: the owner skips the unpause step, and it ticks.
+    expect(await step("unpause")).toBe(false);
+    expect((await req("POST", `/api/companies/${companyId}/import-checklist/skip`, { step: "unpause" })).statusCode).toBe(200);
+    expect(await step("unpause")).toBe(true);
+    // Hide the list: it disappears for good, even with other steps still open.
+    expect((await req("POST", `/api/companies/${companyId}/import-checklist/dismiss`, {})).statusCode).toBe(200);
+    expect((await req("GET", `/api/companies/${companyId}/import-checklist`)).statusCode).toBe(404);
+  });
+
+  it("lets the owner skip the parked-tickets step they chose to leave in Backlog", async () => {
+    const { req } = await setup();
+    const { companyId, step } = await importMoving(req);
+    // Both parked tickets stay in Backlog on purpose: skipping the step ticks it without touching the tickets.
+    expect(await step("tickets")).toBe(false);
+    expect((await req("POST", `/api/companies/${companyId}/import-checklist/skip`, { step: "tickets" })).statusCode).toBe(200);
+    expect(await step("tickets")).toBe(true);
+  });
+
+  it("raises no list for a company imported before this change (importedAt null)", async () => {
+    const { req } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Old Import Co" })).json() as { company: { id: string } };
+    // A company that exists but was never imported after this change gets a 404 and no list, so an older import keeps
+    // whatever cards it had instead of growing a new checklist.
+    const res = await req("GET", `/api/companies/${company.id}/import-checklist`);
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual({ error: "not_found" });
+  });
 });
