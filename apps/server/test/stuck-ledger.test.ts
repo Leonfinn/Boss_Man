@@ -1,9 +1,12 @@
 // DR-085 (BOS-3245): the stuck-work ledger core. A deadline from a stored event time, one fault card per key on the alert
 // ladder, the delivering wake's receipt, the act-by climb, and the owner only for an urgent ticket. Injected clock throughout.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
+import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
@@ -27,6 +30,10 @@ async function setup() {
   let built = await build(db);
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  // A real MCP agent connection, so a test can drive set_ticket_state (the readback wiring lives there, not in the ledger).
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
+  const clients: Client[] = [];
   const companyId = ((await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } }).company.id;
   const dev = (await req("POST", `/api/companies/${companyId}/agents`, { name: "Developer" })).json() as { id: string };
   const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
@@ -47,15 +54,23 @@ async function setup() {
   const restart = async () => {
     await built.app.close();
     built = await build(db);
+    await built.app.listen({ host: "127.0.0.1", port: 0 });
   };
-  return { db, close, get built() { return built; }, restart, companyId, dev, ceo: ceo!, blocker: blocker!, waiting: waiting!, advance, merge, faultCards, faultWakes, ladderOf };
+  const mcp = async () => {
+    const token = await issueRunToken(db, { companyId, agentId: dev.id, runId: randomUUID() });
+    const c = new Client({ name: "test", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    clients.push(c);
+    return c;
+  };
+  const call = async (c: Client, name: string, args: Record<string, unknown>) => ((await c.callTool({ name, arguments: args })) as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+  return { db, close: async () => (await Promise.all(clients.map((c) => c.close().catch(() => undefined))), await built.app.close(), await close()), get built() { return built; }, restart, companyId, dev, ceo: ceo!, blocker: blocker!, waiting: waiting!, project: project.id, advance, merge, faultCards, faultWakes, ladderOf, mcp, call };
 }
 
 beforeEach(async () => {
   ctx = await setup();
 });
 afterEach(async () => {
-  await ctx.built.app.close();
   await ctx.close();
 });
 
@@ -335,6 +350,18 @@ describe("readback-due (BOS-3249 criterion 1)", () => {
     expect(row!.metAt).not.toBeNull();
   });
 
+  it("another agent's run on the ticket does not count as the assignee's reading: the fault still comes", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap 3", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "blocked", what: "the readback", startedAt: clock, dueAt: new Date(clock.getTime() + 86_400_000) });
+    ctx.advance(60);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, ticketId: t!.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.forAgentId).toBe(ctx.dev.id);
+  });
+
   it("the date is clamped to 3 days", async () => {
     const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Long readback", systemState: "watching", assigneeAgentId: ctx.dev.id }).returning();
     await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "watching", what: "x", startedAt: clock, dueAt: new Date(clock.getTime() + 10 * 86_400_000) });
@@ -366,6 +393,14 @@ describe("trend-up (BOS-3249 criterion 2)", () => {
   it("a pile that fell back is never 'up'", async () => {
     await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "watching", day: "2026-11-24", value: 20 });
     for (let i = 0; i < 3; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Watched ${i}`, systemState: "watching", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("a week-ago reading older than 10 days is a stale baseline: no trend is reported", async () => {
+    // The last reading before the 7-day cutoff is 20 days old, well past the 10-day bound.
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "blocked", day: "2026-11-11", value: 5 });
+    for (let i = 0; i < 20; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Stale ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
   });
@@ -434,11 +469,33 @@ describe("the four old detectors raise through raiseFault (BOS-3249 criterion 3)
   });
 });
 
-describe("submitReply also backs the readback detector", () => {
-  it("a state note with a receipt starts a readback at set_ticket_state", async () => {
-    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Watch", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
-    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "blocked", what: "the reading", startedAt: clock, dueAt: new Date(clock.getTime() + 86_400_000) });
-    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, t!.id));
-    expect(row!.kind).toBe("readback-due");
+describe("set_ticket_state books the readback (BOS-3249 criterion 1, the entry point)", () => {
+  const due = "2026-12-04T14:00:00.000Z";
+  const readbackRows = (ticketId: string) => ctx.db.select().from(expectations).where(and(eq(expectations.subject, ticketId), eq(expectations.kind, "readback-due")));
+
+  it("a move to Blocked with a receipt summary and a blocked_until books one readback-due row, due at that date", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
+    const c = await ctx.mcp();
+    const reply = await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Google Search Console accepted the sitemap; submitted, pending", blocked_until: due, blocked_reason: "Search Console shows the sitemap read with no errors" });
+    expect(reply).not.toMatch(/refus/i);
+    expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t!.id)))[0]!.systemState).toBe("blocked");
+    const rows = await readbackRows(t!.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.dueAt.toISOString()).toBe(due);
+    expect((rows[0]!.subjectRef as { state: string }).state).toBe("blocked");
+  });
+
+  it("a move to Blocked with a plain summary books no readback", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Plain wait", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
+    const c = await ctx.mcp();
+    await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Waiting on the vendor's answer", blocked_until: due, blocked_reason: "the vendor replies" });
+    expect(await readbackRows(t!.id)).toHaveLength(0);
+  });
+
+  it("a move that changes nothing (already Blocked) books no readback", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Already blocked", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+    const c = await ctx.mcp();
+    await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Google Search Console accepted the sitemap; submitted, pending", blocked_until: due, blocked_reason: "the sitemap read" });
+    expect(await readbackRows(t!.id)).toHaveLength(0);
   });
 });

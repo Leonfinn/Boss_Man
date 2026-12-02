@@ -36,6 +36,8 @@ export type StuckPileKind = "blocked" | "watching" | "in-progress-no-run";
 export const STUCK_PILES: StuckPileKind[] = ["blocked", "watching", "in-progress-no-run"];
 /** A pile that grew more than this over the week raises one fault (G2: 49 -> 62 -> 82 went unnoticed). */
 export const TREND_GROWTH = 0.3;
+/** How old the week-ago reading may be; past this the baseline is stale and no trend is reported. */
+export const TREND_BASELINE_MAX_DAYS = 10;
 
 /** One deadline as a rule sees it: a stored `expectations` row, or one an adapter builds from another table's rows. */
 export type ExpectRow = { id: string | null; companyId: string; kind: ExpectKind; subject: string; subjectRef: unknown; startedAt: Date; dueAt: Date };
@@ -184,10 +186,13 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
       // Left the state the readback was booked for: the wait it was parked on is over (reopened, or closed with a result).
       if (ref.state !== "done" && t.systemState !== ref.state) return `the ticket is in ${t.systemState}, no longer ${ref.state}`;
       if (ref.state === "done" && t.systemState !== "done") return `the ticket is in ${t.systemState}, no longer done`;
-      // A run on the ticket since the move, or an agent's reply on it since then: someone looked and recorded the reading.
-      const [r] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, row.subject), or(gte(runs.startedAt, row.startedAt), isNull(runs.endedAt)))).limit(1);
-      if (r) return "a run on the ticket recorded a result";
-      const [m] = await db.select({ id: ticketMessages.id }).from(ticketMessages).where(and(eq(ticketMessages.ticketId, row.subject), eq(ticketMessages.author, "agent"), gte(ticketMessages.createdAt, row.startedAt))).limit(1);
+      // The assignee's run on the ticket since the move, or its agent reply since then: someone looked and recorded the
+      // reading. Another agent's run (a reviewer's wake, say) is not the assignee's reading, so it does not hide a miss.
+      const [r] = t.assigneeAgentId
+        ? await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, row.subject), eq(runs.agentId, t.assigneeAgentId), or(gte(runs.startedAt, row.startedAt), isNull(runs.endedAt)))).limit(1)
+        : [undefined];
+      if (r) return "the assignee's run on the ticket recorded a result";
+      const [m] = await db.select({ id: ticketMessages.id }).from(ticketMessages).where(and(eq(ticketMessages.ticketId, row.subject), eq(ticketMessages.author, "agent"), t.assigneeAgentId ? eq(ticketMessages.agentId, t.assigneeAgentId) : sql`false`, gte(ticketMessages.createdAt, row.startedAt))).limit(1);
       if (m) return "an agent replied on the ticket with the reading";
       if (!t.assigneeAgentId) return "nobody is assigned to the ticket";
       return null;
@@ -361,15 +366,16 @@ export async function currentPileCount(db: Db, companyId: string, pile: StuckPil
 }
 
 /**
- * Reads the pile's stored reading a day, returning the 7-days-ago value (the first reading on or before now-7d). Null if
- * the week-ago reading is not on record yet (a fresh install has nothing to compare with).
+ * Reads the pile's stored reading a day, returning the 7-days-ago value (the latest reading on or before now-7d). Null if
+ * the week-ago reading is not on record yet (a fresh install has nothing to compare with), or if that reading is older than
+ * TREND_BASELINE_MAX_DAYS: after a long gap the old baseline is stale, and comparing today with it would be misleading.
  */
 async function weekAgoPile(db: Db, companyId: string, pile: StuckPileKind, at: Date): Promise<number | null> {
   const cutoff = day(new Date(at.getTime() - 7 * 86_400_000));
   const [r] = await db
     .select({ value: stuckCounts.value })
     .from(stuckCounts)
-    .where(and(eq(stuckCounts.companyId, companyId), eq(stuckCounts.kind, pile), lte(stuckCounts.day, cutoff)))
+    .where(and(eq(stuckCounts.companyId, companyId), eq(stuckCounts.kind, pile), lte(stuckCounts.day, cutoff), gte(stuckCounts.day, day(new Date(at.getTime() - TREND_BASELINE_MAX_DAYS * 86_400_000)))))
     .orderBy(desc(stuckCounts.day))
     .limit(1);
   return r?.value ?? null;
@@ -580,7 +586,11 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
     const cos = await db.select({ id: companies.id }).from(companies).where(eq(companies.paused, false));
     let raised = 0;
     for (const c of cos) {
-      const today = await snapshotPiles(db, c.id, t);
+      // Once a day: if today's reading is already stored, later passes in the same day read it instead of re-counting.
+      const storedToday = await db.select({ kind: stuckCounts.kind, value: stuckCounts.value }).from(stuckCounts).where(and(eq(stuckCounts.companyId, c.id), eq(stuckCounts.day, day(t))));
+      const today = storedToday.length === STUCK_PILES.length
+        ? (Object.fromEntries(storedToday.map((r) => [r.kind, r.value])) as Record<StuckPileKind, number>)
+        : await snapshotPiles(db, c.id, t);
       for (const pile of STUCK_PILES) {
         const weekAgo = await weekAgoPile(db, c.id, pile, t);
         if (weekAgo === null || weekAgo <= 0) continue;
