@@ -13,6 +13,7 @@ import { checkLimitReconciler, readRunnerAgents } from "./services/check-limit.j
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
+import { runCostRepairOnce } from "./services/cost-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 
 const env = process.env;
@@ -191,6 +192,11 @@ leader.onPromote(async () => {
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
   bg.startBackground();
   void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
+  // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it
+  // runs once however often the server starts; a failure leaves the guard unset and is retried on the next start.
+  // Runs after startBackground() so it never delays or holds up the background loops.
+  // A skip is never silent: it raises one CEO card, so the alert ladder is passed too (BOS-3206 review).
+  void runCostRepairOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "cost repair failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.
