@@ -3,7 +3,7 @@
 // (`runs.costCheck`), the cost panel warns beside figures that include it, and the CEO (not the owner) gets one
 // alert per company that closes by itself (DR-016, clearWhen costBackInBand) once the recent checked runs are in band.
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
-import { checkRunCost, COST_SKIP_TEXT } from "@boss-man/shared";
+import { checkRunCost, COST_SKIP_TEXT, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, runs, tickets } from "../db/schema.js";
 
@@ -37,6 +37,40 @@ export async function checkEndedRun(tx: Handle, runId: string): Promise<{ compan
     };
   } catch (err) {
     console.warn(`cost check failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/**
+ * The amount to add to a run's cost so its total matches list price (BOS-3312), or null when nothing should change.
+ *
+ * A Claude run's per-turn `run.cost` figures come from the agent tool's own counter, which can price a model at
+ * out-of-date rates (an Opus 4.5 run recorded $3.06 at the old $15/$75 instead of the current $5/$25, about $1.00).
+ * The counter is cumulative and gives no per-turn tokens, so the turns cannot be repriced individually; instead this
+ * returns one final adjustment that brings the run's summed cost to what its tokens should cost at list price
+ * (`standardCostMicros`: standard cache rates, so the figure is one number, not a band). It only acts when the recorded
+ * figure is out of band and the model has a list price, so a run whose counter is already right is left alone and a
+ * model with no price is never guessed. A price range (a bare "opus"/"sonnet" alias) is taken at its top, the current
+ * rate of that family: the exact version may not be reported.
+ */
+export async function reconcileRunCost(tx: Handle, runId: string): Promise<number | null> {
+  try {
+    const [run] = await tx
+      .select({ model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
+      .from(runs)
+      .where(eq(runs.id, runId));
+    if (!run) return null;
+    const tokens = { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 };
+    const target = standardCostMicros(run.model, tokens);
+    if (target === null) return null;
+    const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
+    const recorded = Number(spent?.micros ?? 0);
+    if (recorded === 0) return null;
+    if (checkRunCost(run.model, tokens, recorded).status !== "out_of_band") return null;
+    const delta = target - recorded;
+    return delta === 0 ? null : delta;
+  } catch (err) {
+    console.warn(`cost reconcile failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
 }

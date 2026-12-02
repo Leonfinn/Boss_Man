@@ -95,6 +95,22 @@ export function expectedCostMicros(model: string | null | undefined, t: RunToken
   return { lo: Math.round(at("lo")), hi: Math.round(at("hi")) };
 }
 
+/**
+ * What the run's tokens should cost at list price at the *standard* cache rates (read 0.1x input, a 5-minute cache
+ * write at 1.25x input), as one figure, or null with no price for the model (BOS-3312).
+ *
+ * The band above (expectedCostMicros) deliberately spans the cache multipliers so a real bill at either rate still
+ * passes. When correcting a recorded figure to list price, the standard rates give the one figure to correct to: a
+ * range row (a bare "opus"/"sonnet" alias) is taken at its top, the current rate of that family.
+ */
+export function standardCostMicros(model: string | null | undefined, t: RunTokens): number | null {
+  const price = listPriceFor(model);
+  if (!price) return null;
+  const inPrice = price.input.hi;
+  const micros = t.input * inPrice + t.output * price.output.hi + t.cacheRead * inPrice * 0.1 + t.cacheWrite * inPrice * 1.25;
+  return Math.round(micros);
+}
+
 export type CostCheck =
   | { status: "ok" }
   | { status: "out_of_band"; recordedMicros: number; expectedLo: number; expectedHi: number }
