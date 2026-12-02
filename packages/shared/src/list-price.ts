@@ -111,6 +111,29 @@ export function standardCostMicros(model: string | null | undefined, t: RunToken
   return Math.round(micros);
 }
 
+/**
+ * Embedding models' published input price, in US dollars per million tokens (BOS-3334), for the two embedding
+ * families Boss Man itself can be set up on (the wiki meaning search's default is google/gemini-embedding-001 on
+ * OpenRouter; OpenAI's text-embedding-3 is the common alternative). Read 2 Dec 2026 from OpenRouter's model page
+ * (openrouter.ai/google/gemini-embedding-001, $0.15 per million) and OpenAI's pricing (platform.openai.com/docs/
+ * pricing: text-embedding-3-small $0.02, text-embedding-3-large $0.13 per million). A model not here gets no
+ * guessed price: its call is recorded with its tokens and no cost, the BOS-3208 rule.
+ */
+const EMBEDDING_PRICES: Array<{ match: RegExp; perMillion: number }> = [
+  { match: /gemini-embedding-001/, perMillion: 0.15 },
+  { match: /text-embedding-3-small/, perMillion: 0.02 },
+  { match: /text-embedding-3-large/, perMillion: 0.13 },
+  { match: /text-embedding-ada-002/, perMillion: 0.1 },
+];
+
+/** The embedding model's published input price per million tokens, or null when Boss Man has no figure for it. */
+export function embeddingPriceFor(model: string | null | undefined): number | null {
+  if (!model) return null;
+  const id = model.trim().toLowerCase();
+  for (const row of EMBEDDING_PRICES) if (row.match.test(id)) return row.perMillion;
+  return null;
+}
+
 export type CostCheck =
   | { status: "ok" }
   | { status: "out_of_band"; recordedMicros: number; expectedLo: number; expectedHi: number }
@@ -136,3 +159,17 @@ export const COST_SKIP_TEXT: Record<string, string> = {
   no_tokens: "no tokens recorded",
   too_small: "too small to compare",
 };
+
+/** Funding kinds measured in dollars: API credit, pay-as-you-go and credits bought on top of a plan. A subscription is measured in plan use. */
+const DOLLAR_KINDS: readonly string[] = ["api_credit", "api_payg", "usage_credits"];
+
+/**
+ * BOS-3384: the line shown before the owner approves (or saves) a model on a funding source measured in dollars when
+ * Boss Man has no list price for that model, so its cost would not be counted. Null when there is nothing to warn
+ * about: no model chosen (the agent's default), a subscription, no source, or a model the table prices.
+ */
+export function unpricedModelWarning(kind: string | null | undefined, model: string | null | undefined): string | null {
+  if (!kind || !DOLLAR_KINDS.includes(kind)) return null;
+  if (!model || !model.trim() || model.trim().toLowerCase() === "default") return null;
+  return hasListPrice(model) ? null : "Boss Man has no price for this model: its cost won't be counted.";
+}

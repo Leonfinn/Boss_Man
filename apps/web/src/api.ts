@@ -415,8 +415,12 @@ export type FundingStatus = {
     /** The warnings the owner has had this period (80, 100). */
     warned: number[];
   } | null;
-  /** The last 7 days, oldest first (UTC days). */
+  /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). */
   daily: Array<{ day: string; runs: number; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** The zone the days are cut in: the server's own. */
+  timeZone?: string;
+  /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
+  notRecorded?: { runs: number; tokens: number };
   /** The last 7 days per company, biggest first. */
   byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: number; costMicros: number }>;
   /** The last 7 days by agent and by project: plan tokens, pay-as-you-go spend and share of the source's total. */
@@ -428,6 +432,8 @@ export type FundingStatus = {
     agentsOthers?: { tokens: number; costMicros: number; share: number; count: number } | null;
     projects: Array<{ id: string | null; name: string; company: string | null; tokens: number; costMicros: number; share: number; engagement: boolean }>;
     projectsOthers?: { tokens: number; costMicros: number; share: number; count: number } | null;
+    /** Boss Man's own calls outside an agent run (BOS-3334), by what made them: wiki embeddings, the second opinion. */
+    bossCalls?: Array<{ caller: string; label: string; tokens: number; costMicros: number; share: number }>;
   };
   /** The last 8 weeks, newest first: plan use at each reset, spend and the times work was held for this source's quota. */
   weeks?: Array<{

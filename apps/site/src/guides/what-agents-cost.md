@@ -46,6 +46,8 @@ Boss Man's caps count its own estimates. They do not see extra usage or top-up c
 - **A project's Budget tab.** This month's pay-as-you-go spend against its cap, with a forecast of when it reaches the limit, and its costliest tasks.
 - **Settings → Funding.** Each funding source, each plan's allowance, and the **Spending limits** table with how much of each limit is used.
 
+**Spend that is not an agent's.** Boss Man makes a few paid calls of its own on an API key, such as an OpenRouter key. They are the meaning search, which finds wiki pages, tickets and past answers by meaning rather than exact words, and the optional second opinion, where a model gives its view on a permission card before it reaches you. On that key's card in **Settings → Funding**, open **Who used it, last 7 days**. These calls are listed in their own group, **Boss Man itself (not an agent run)**, by what made them: **Wiki search embeddings**, **Ticket meaning search**, **Owner-answer meaning search** and **Permission second opinion**. They count in the card's total and in **Last 8 weeks**, but not under any agent or project. Where the provider reports the cost of a call, Boss Man uses that figure. Otherwise it is an estimate from list prices, and a model with no known price shows tokens with no dollar figure. As with agents' work, it is not a bill: your provider's own usage page has the real figure.
+
 ## Related
 
 - [Connect a Claude account](/guides/connect-a-claude-account): plan or API key, and how to connect each.

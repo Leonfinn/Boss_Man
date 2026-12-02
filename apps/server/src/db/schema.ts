@@ -960,6 +960,8 @@ export const costEvents = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
+    /** What Boss Man itself spent on a call that is not an agent run (BOS-3334): "Wiki search embeddings", "Permission second opinion", and so on. Null for a run's cost. */
+    caller: text("caller"),
     engagementId: uuid("engagement_id").references(() => engagements.id, { onDelete: "set null" }),
     /** Charge-back (R26): engagement work is charged to the requester's company and project. */
     chargedCompanyId: uuid("charged_company_id").references(() => companies.id, { onDelete: "set null" }),
@@ -2459,6 +2461,26 @@ export const mcpServers = pgTable(
   (t) => [uniqueIndex("mcp_servers_company_name").on(t.companyId, t.name)],
 );
 
+/**
+ * BOS-3267: an extra home-network address (host:port) the owner opened for one company's runners, beside the tool servers
+ * and git hosts Boss Man opens by itself. One row per host:port. Owner-written only, never part of a company package.
+ */
+export const companyNetworkExtras = pgTable(
+  "company_network_extras",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** host:port, as the launcher takes it (checked by services/netguard-extras.ts). */
+    address: text("address").notNull(),
+    /** The owner's own words on what it is ("TrueNAS API"), 80 characters at most. */
+    note: text("note").notNull().default(""),
+    /** The address resolved to private addresses only when it was added, so the guard keeps them for it (the tool server rule, BOS-708). */
+    allowPrivate: boolean("allow_private").notNull().default(false),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("company_network_extras_company_address").on(t.companyId, t.address)],
+);
+
 /** The picture the owner uploaded for an agent: png, jpeg or webp bytes, checked on upload. Kept apart so agent rows stay small. */
 /** Images attached to a ticket, such as a tester's screenshots (PNG, JPEG or WebP, checked by their bytes). */
 export const ticketImages = pgTable(
@@ -2693,6 +2715,24 @@ export const detectorTallies = pgTable(
     found: integer("found").notNull().default(0),
     raised: integer("raised").notNull().default(0),
     closedNotFault: integer("closed_not_fault").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
+);
+
+/**
+ * DR-085 (BOS-3249): one stored reading a day of a work pile Boss Man watches for slow growth: how many tickets are Blocked,
+ * Watching, or In progress with no run (kind = "blocked" | "watching" | "in-progress-no-run"). Once a day the first pass of
+ * the day writes the reading (later passes update it); trend-up compares it with the same kind 7 days earlier. Kept in the
+ * database so a restart or a takeover never loses the week-ago figure the way an in-memory one would.
+ */
+export const stuckCounts = pgTable(
+  "stuck_counts",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** "blocked" | "watching" | "in-progress-no-run". */
+    kind: text("kind").notNull(),
+    day: date("day").notNull(),
+    value: integer("value").notNull(),
   },
   (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
 );

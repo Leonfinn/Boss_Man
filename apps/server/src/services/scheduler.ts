@@ -23,7 +23,7 @@ import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
-import { startForBlockers } from "./stuck-ledger.js";
+import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
 import { effectivePolicy } from "./review-policy.js";
@@ -45,6 +45,7 @@ import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
+import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, duringUpdate, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
@@ -110,7 +111,7 @@ export const CEO_REPLY_REASON = "ceo reply";
  */
 export const UPDATE_ALERT_REASON = "update alert";
 /** Wakes that start a short reply-lane run (purpose "reply"). */
-export const REPLY_LANE_REASONS: readonly string[] = [CEO_REPLY_REASON, UPDATE_ALERT_REASON];
+export const REPLY_LANE_REASONS: readonly string[] = [CEO_REPLY_REASON, UPDATE_ALERT_REASON, HOST_WARNING_REASON];
 export const isReplyLane = (reason: string) => REPLY_LANE_REASONS.includes(reason);
 export const REPLY_PURPOSE = "reply";
 /** BOS-2088: the prompt line of a run an update hold let through because its ticket is urgent or fixes a live problem. */
@@ -927,6 +928,11 @@ export function schedulerService(
         "",
         "This is a short run about an update that is waiting (it started while the update holds other work, so keep it short: the swap may happen while you work). Read server_status's updateWaits, decide whether anything needs doing (cancel or go ahead with the update, tell the owner, or nothing), do it, and stop. Don't start other work, edit files or run long commands.",
       );
+    if (w.reason === HOST_WARNING_REASON)
+      lines.push(
+        "",
+        "This is a short run about a warning on Settings → This host (it may have started while an update holds other work, so keep it short). Read the card named below with the decisions tool, find out what is behind the warning (host facts, server_status, the open tickets), then answer the card with a note saying whether it matters, or open a ticket with the warning's exact key in it. Don't take over other work, edit files or run long commands.",
+      );
     if (passedHold.has(w.id)) lines.push("", w.reason === FAILED_UPDATE_REASON ? PASSED_HOLD_FAILED_UPDATE_LINE : PASSED_UPDATE_HOLD_LINE);
     if (w.reason === CEO_REPLY_REASON)
       lines.push(
@@ -1264,7 +1270,7 @@ export function schedulerService(
     // the wrong ticket.
     const origin = w.reason;
     const aboutTicket = onTicket ? null : w.reason === "nudge" ? await ticketNamedIn(w.note, w.companyId) : null;
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? agent.fundingSourceId ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
@@ -2536,7 +2542,9 @@ export function schedulerService(
       // BOS-1161: a merge settles questions about the ticket (and what waits on it) as much as finishing does, and only the
       // merge happens for a ticket with an after-merge check left. Cards that named the merge in clearsWhen are closed by the
       // closer; the rest are flagged and their authors woken.
-      const [merged] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+      const [merged] = await db.select({ companyId: tickets.companyId, featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
+      // BOS-3249 (design 4G): a merged ticket may be the last of its feature; the ledger books its "not released" deadline.
+      if (merged?.featureId) await startForFeatures(db, { featureIds: [merged.featureId] }).catch(() => 0);
       if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", now: now(), wake: (input) => this.notify(input.agentId, input) });
     },
 
@@ -2572,6 +2580,9 @@ export function schedulerService(
       for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
       // DR-085 (BOS-3245): as in onTicketMerged, from the stored done time.
       if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
+      // BOS-3249 (design 4G): a done ticket may be the last of its feature; the ledger books its "not released" deadline.
+      const [doneFeature] = await db.select({ featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
+      if (doneFeature?.featureId) await startForFeatures(db, { featureIds: [doneFeature.featureId] }).catch(() => 0);
       // The wiki maintainer files what finished work produced (R73). One waiting run covers
       // every ticket finished before it starts, and a paused maintainer's run waits.
       const [done] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));

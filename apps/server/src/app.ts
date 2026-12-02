@@ -3,12 +3,13 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, 
 import cookie from "@fastify/cookie";
 import fastifyStatic from "@fastify/static";
 import websocket from "@fastify/websocket";
-import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { HOST_WARNING_REASON } from "./services/alert-kinds.js";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
 import { RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
-import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
+import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
@@ -128,6 +129,7 @@ import { TicketChatError, ticketChatService } from "./services/ticket-chat.js";
 import { ownerRepliesService } from "./services/owner-replies.js";
 import { buildBrief } from "./services/brief.js";
 import { wikiSemanticService } from "./services/wiki-semantic.js";
+import { bossCostService } from "./services/boss-cost.js";
 import { ownerAnswerEmbedLoop } from "./services/owner-answers.js";
 import { meaningBriefLines, ticketMeaningEmbedLoop } from "./services/ticket-meaning.js";
 import { SecondOpinionSettings, secondOpinionService } from "./services/second-opinion.js";
@@ -158,6 +160,7 @@ import { emailSettingsRoutes } from "./routes/email-settings.js";
 import { weeklySummaryRoutes } from "./routes/weekly-summary.js";
 import { weeklySummaryService } from "./services/weekly-summary.js";
 import { PENPOT_ENV, penpotRoutes } from "./routes/penpot.js";
+import { netguardExtrasRoutes } from "./routes/netguard-extras.js";
 import { mailerService } from "./services/mailer.js";
 import { wikiRoutes } from "./routes/wiki.js";
 import { skillRoutes } from "./routes/skills.js";
@@ -525,8 +528,12 @@ export async function buildApp(opts: AppOptions) {
     fetch: opts.fetch,
   });
   notes.setApproveHook(phoneApprove);
+  // What Boss Man itself spends on a paid model outside an agent run (BOS-3334): wiki meaning search, the second
+  // opinion and the model list. Recorded against the funding source that holds the key, batched, flushed on close.
+  const bossCosts = bossCostService(db, { log: (m) => app.log.warn(m) });
+  app.addHook("onClose", async () => bossCosts.flush());
   // The optional model second opinion on permission cards (BOS-338): off until the owner sets it up.
-  const secondOpinion = secondOpinionService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, workspaceRoot: opts.workspaceRoot ?? "/home/node/workspaces", now: opts.now });
+  const secondOpinion = secondOpinionService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, workspaceRoot: opts.workspaceRoot ?? "/home/node/workspaces", now: opts.now, costs: bossCosts });
   decisionsSvc.setSecondOpinion(secondOpinion);
   app.addHook("onClose", async () => decisionsSvc.drainSecondOpinions());
   const deploysSvc = deploysService(db, {
@@ -604,6 +611,16 @@ export async function buildApp(opts: AppOptions) {
           if (!t || !runner || !p) return false;
           const r = await runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch, message: "Check before review", phase: "prepare" }) as never, MERGE_WAIT_MS).catch(() => null);
           return r?.status === "prepared";
+        },
+        adoptMigrations: async (id) => {
+          const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
+          if (!t) return null;
+          const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
+          const [p] = await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId));
+          // Only a runner that has the step: an older one would drop the command and the branch would stay clashing.
+          if (!runner || !p || !runners.can(runner.id, "migration-adopt")) return null;
+          const r = await runners.request<AdoptMergeResult>(runner.id, (requestId) => ({ type: "workspace.adoptMerge", requestId, projectId: t.projectId, ticketId: id, target: p.defaultBranch }) as never, MERGE_WAIT_MS).catch(() => null);
+          return r?.status === "adopted" ? r.renamed : null;
         },
         settle: async (id) => checkHold?.settle(id),
         now: opts.now,
@@ -787,7 +804,7 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
   });
   const ticketChat = ticketChatService(db, { runs: runsSvc, notify: (agentId, w) => scheduler.notify(agentId, w), replyLane: (agentId, w) => scheduler.replyLaneFor(agentId, { reason: "message", ...w }), replies: ownerReplies });
-  const semantic = wikiSemanticService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, log: (m) => app.log.warn(m), debounceMs: opts.semanticDebounceMs });
+  const semantic = wikiSemanticService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, log: (m) => app.log.warn(m), debounceMs: opts.semanticDebounceMs, costs: bossCosts });
   app.addHook("onClose", async () => semantic.stop());
   // Owner-answer meaning search (BOS-1593): embeds new owner answers every two minutes for companies that switched it on.
   const ownerAnswerEmbeds = ownerAnswerEmbedLoop(db, { companies: () => semantic.ownerAnswerCompanies(), embedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), log: (m) => app.log.warn(m) });
@@ -1086,6 +1103,8 @@ export async function buildApp(opts: AppOptions) {
     expireSkills: () => skillProposals.expireOld(),
     // Stalled runs go to the Scrum Master first (BOS-119); `alerts` is built below.
     alert: (input) => alerts.raise(input),
+    // DR-085 (BOS-3249): the spend reconcile raises through the ledger's one fault writer so it carries a fault key.
+    fault: (kind, input) => ledger.raiseFault({ kind: kind as "spend_reconcile", input }),
     // The owner's messages on tickets that nobody has answered (BOS-425).
     ownerReplies: (t) => ownerReplies.sweep(t),
     // Whether a run committed (BOS-612): the branch head from the runner that holds the worktree. Read only when a "looks stuck" card is being written.
@@ -1194,8 +1213,9 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
     now: opts.now,
   });
-  // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert.
-  runners.setCostAlertHook((a) => raiseCostAlert((input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]), a));
+  // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert, through
+  // the ledger's one fault writer (BOS-3249, design 3.2) so it carries a fault key.
+  runners.setCostAlertHook((a) => raiseCostAlert((input) => ledger.raiseFault({ kind: "cost_out_of_band", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
   // The GitHub watcher (BOS-1393): main.ts runs runDue() on the leader's timer; the owner's routes save the setting and check now.
   const githubWatch = githubWatchService(db, {
     fetch: opts.fetch,
@@ -1230,7 +1250,9 @@ export async function buildApp(opts: AppOptions) {
       )[0] ?? null,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
     raise: async (input) => {
-      const r = await alerts.raise(input);
+      // DR-085 (BOS-3249): the host warning's card is a detector fault; the owner notice (host_warning_owner) stays on the ladder.
+      const asFault = (input as { kind?: string }).kind === "host_warning";
+      const r = asFault ? await ledger.raiseFault({ kind: "host_warning", input: input as unknown as Parameters<typeof alerts.raise>[0] }) : await alerts.raise(input as Parameters<typeof alerts.raise>[0]);
       if (r) await notes.syncDecisions();
       return r;
     },
@@ -1243,7 +1265,7 @@ export async function buildApp(opts: AppOptions) {
     homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
     raise: async (input) => {
-      const r = await alerts.raise(input as Parameters<typeof alerts.raise>[0]);
+      const r = await ledger.raiseFault({ kind: "daily_backup_stale", input: input as unknown as Parameters<typeof alerts.raise>[0] });
       if (r) await notes.syncDecisions();
       return r;
     },
@@ -1269,7 +1291,15 @@ export async function buildApp(opts: AppOptions) {
     facts: () => hostFacts.sync(),
     homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
-    card: async (dedupeKey) => (await db.select({ status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).limit(1))[0] ?? null,
+    card: async (dedupeKey) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).orderBy(desc(decisions.createdAt)).limit(1))[0] ?? null,
+    // BOS-3369: the streak's own card by id (answering frees the key), the receipt and the re-wake.
+    cardById: async (id) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.id, id)).limit(1))[0] ?? null,
+    ceoRanSince: async (companyId, since) =>
+      (await db.select({ id: runsTable.id }).from(runsTable).innerJoin(agents, eq(agents.id, runsTable.agentId)).where(and(eq(runsTable.companyId, companyId), eq(agents.role, "ceo"), eq(runsTable.origin, HOST_WARNING_REASON), gte(runsTable.startedAt, since))).limit(1)).length > 0,
+    wakeCeo: async (companyId, note) => {
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      if (ceo) await scheduler.notify(ceo.id, { reason: HOST_WARNING_REASON, ticketId: null, priority: 4, note });
+    },
     ticketFor: async (key) => {
       const [t] = await db
         .select({ id: tickets.id, title: tickets.title, number: tickets.number, prefix: companies.ticketPrefix, agentId: tickets.assigneeAgentId, agent: agents.name })
@@ -2122,6 +2152,7 @@ export async function buildApp(opts: AppOptions) {
     weeklySummaryRoutes(owner, { weekly: weeklySummary, mailer });
     // BOS-1582: Settings → Tools → Penpot, one form for the four Penpot secrets.
     penpotRoutes(owner, { db, secretsSvc });
+    netguardExtrasRoutes(owner, { db, launch, lookup: opts.lookup });
 
     /** Issues the company's runner token. It is shown once; issuing again replaces it. */
     owner.post("/api/companies/:id/runner", async (req, reply) => {
@@ -2328,7 +2359,7 @@ export async function buildApp(opts: AppOptions) {
 
     owner.get("/api/funding-sources/:id/status", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      // Days follow the viewer's timezone (the browser sends it), else the server's.
+      // Days follow the server's own zone (TZ), the same on every screen; the page says which (BOS-3385). `tz` is an override for tests and scripts only.
       const { tz } = z.object({ tz: z.string().max(64).optional() }).parse(req.query);
       return (await funding.status(id, new Date(), timeZoneOr(tz, OWNER_TZ))) ?? reply.code(404).send({ error: "not_found" });
     });
@@ -3238,5 +3269,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, disk, rules, notes, chapters, feedback, wiki, semantic, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

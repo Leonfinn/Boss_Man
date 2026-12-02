@@ -1,6 +1,7 @@
-import { and, count, desc, eq, gte, lt, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, gte, isNotNull, isNull, lt, notInArray, sql, type SQL } from "drizzle-orm";
 import {
   billingCycle,
+  bossCallerLabel,
   boundsAsEpoch,
   budgetStatus,
   creditStatus,
@@ -411,6 +412,28 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   }
 
   /**
+   * The runs this account served (BOS-3385): the account the scheduler started the run on, else the account its own
+   * cost rows were booked to. Never the agent's configured "Paid from": after a switch to another account that would
+   * show the other account's runs here. A run with neither record is on no account's list (see `notRecordedRuns`).
+   */
+  function servedBy(id: string): SQL {
+    return sql`(${runs.fundingSourceId} = ${id} or (${runs.fundingSourceId} is null and ${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null)))`;
+  }
+
+  /**
+   * Runs of the last `days` days with no record of which account served them (no account on the run, no cost row)
+   * whose agent is set to pay from this source: the card says so rather than counting them on the agent's setting.
+   */
+  async function notRecordedRuns(id: string, since: Date) {
+    const [row] = await db
+      .select({ runs: count(), tokens: sql<number>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)::float8` })
+      .from(runs)
+      .innerJoin(agents, eq(agents.id, runs.agentId))
+      .where(and(gte(runs.startedAt, since), isNull(runs.fundingSourceId), eq(agents.fundingSourceId, id), sql`${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)`));
+    return { runs: Number(row?.runs ?? 0), tokens: Number(row?.tokens ?? 0) };
+  }
+
+  /**
    * How far back a forecast must read a window's samples to see the whole window so far: a day
    * (FORECAST_WINDOW_MS), or longer when the window has more of it left than that (a week's reset).
    */
@@ -500,6 +523,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         /** Synthetic's own used/limit reading, its age and its history; null for other providers. */
         providerQuota: await providerQuota(source),
         daily: await this.daily(id, now, timeZone),
+        /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
+        timeZone,
+        /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
+        notRecorded: await notRecordedRuns(id, new Date(now.getTime() - 7 * 86_400_000)),
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now),
         whoUsedIt: await this.whoUsedIt(id, now),
@@ -533,8 +560,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const runsHere = await db
         .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens })
         .from(runs)
-        .leftJoin(agents, eq(agents.id, runs.agentId))
-        .where(and(gte(runs.startedAt, since), sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null) or ${agents.fundingSourceId} = ${id})`));
+        .where(and(gte(runs.startedAt, since), servedBy(id)));
       const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since)));
       // One pass per row, not one per row per day (BOS-643: a week of runs froze the server).
       const byDay = new Map(dates.map((d) => [d, { day: d, runs: 0, inputTokens: 0, outputTokens: 0, costMicros: 0 }]));
@@ -561,8 +587,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const used = await db
         .select({ companyId: runs.companyId, runs: count(), input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)`, output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)` })
         .from(runs)
-        .leftJoin(agents, eq(agents.id, runs.agentId))
-        .where(and(gte(runs.startedAt, since), sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null) or ${agents.fundingSourceId} = ${id})`))
+        .where(and(gte(runs.startedAt, since), servedBy(id)))
         .groupBy(runs.companyId);
       const money = await db
         .select({ companyId: costEvents.companyId, micros: sql<number>`coalesce(sum(${costEvents.costMicros}), 0)` })
@@ -589,6 +614,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * "Who used it": this source's last 7 days from its cost events, split by agent and by project. Each row has plan
      * tokens (input + output), pay-as-you-go spend and its share of the source's total; the top 5 of each split show
      * and "everyone else" sums the rest. Engagement work counts under the charged company and project (R26).
+     * Boss Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, by what made the call, and
+     * kept out of the agent and project splits so no agent looks like it spent them.
      */
     async whoUsedIt(id: string, now = new Date(), days = 7, top = 5) {
       const since = new Date(now.getTime() - days * 86_400_000);
@@ -599,12 +626,20 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const [total] = await db.select({ tokens, micros }).from(costEvents).where(where);
       const totalTokens = Number(total?.tokens ?? 0);
       const totalMicros = Number(total?.micros ?? 0);
-      if (totalTokens <= 0 && totalMicros <= 0) return { days, totalTokens: 0, totalMicros: 0, agents: [], projects: [] };
+      if (totalTokens <= 0 && totalMicros <= 0) return { days, totalTokens: 0, totalMicros: 0, agents: [], projects: [], bossCalls: [] };
+      // Boss Man's own calls (BOS-3334): held apart from the agent and project splits, grouped by what made them.
+      const bossRows = await db
+        .select({ caller: costEvents.caller, tokens, micros })
+        .from(costEvents)
+        .where(and(where, isNotNull(costEvents.caller)))
+        .groupBy(costEvents.caller);
+      // The agent and project splits count only agent-run cost: a caller-labelled row would otherwise land under "No project".
+      const runWhere = and(where, isNull(costEvents.caller));
       const agentRows = await db
         .select({ key: costEvents.agentId, name: agents.name, tokens, micros, engaged })
         .from(costEvents)
         .leftJoin(agents, eq(agents.id, costEvents.agentId))
-        .where(where)
+        .where(runWhere)
         .groupBy(costEvents.agentId, agents.name);
       const projectKey = sql<string | null>`coalesce(${costEvents.chargedProjectId}, ${costEvents.projectId})`;
       const projectRows = await db
@@ -612,7 +647,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .from(costEvents)
         .leftJoin(projects, eq(projects.id, projectKey))
         .leftJoin(companies, eq(companies.id, sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId})`))
-        .where(where)
+        .where(runWhere)
         .groupBy(projectKey, projects.name, companies.name);
       // One basis for order and share, so the column adds to 100%: spend when the source has any, else tokens.
       const bySpend = totalMicros > 0;
@@ -628,7 +663,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       };
       const a = shape(agentRows, "Unknown agent");
       const p = shape(projectRows, "No project");
-      return { days, totalTokens, totalMicros, agents: a.rows, agentsOthers: a.others, projects: p.rows, projectsOthers: p.others };
+      const bossCalls = bossRows
+        .map((r) => ({ caller: r.caller!, label: bossCallerLabel(r.caller) ?? r.caller!, tokens: Number(r.tokens), costMicros: Number(r.micros), share: share({ tokens: Number(r.tokens), micros: Number(r.micros) }) }))
+        .sort((x, y) => (bySpend ? y.costMicros - x.costMicros : y.tokens - x.tokens));
+      return { days, totalTokens, totalMicros, agents: a.rows, agentsOthers: a.others, projects: p.rows, projectsOthers: p.others, bossCalls };
     },
 
     /**

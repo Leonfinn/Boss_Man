@@ -4,10 +4,11 @@
 // and the caller then lets the rules judge decide alone. It never answers a card.
 import { and, eq, gte, sql } from "drizzle-orm";
 import { z } from "zod";
-import { SECOND_OPINION_DEADLINE_MS, parseSecondOpinion, redactForModel, secondOpinionSystemPrompt, secondOpinionUserPrompt } from "@boss-man/shared";
+import { SECOND_OPINION_DEADLINE_MS, parseSecondOpinion, providerCostMicros, providerTokens, redactForModel, secondOpinionSystemPrompt, secondOpinionUserPrompt } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, settings } from "../db/schema.js";
 import { record } from "./activity.js";
+import type { BossCost } from "./boss-cost.js";
 
 export const SecondOpinionSettings = z.object({
   enabled: z.boolean(),
@@ -107,7 +108,7 @@ function retryAfterMs(h: string | null, nowMs: number): number | null {
 
 export function secondOpinionService(
   db: Db,
-  deps: { reveal: (secretId: string) => Promise<string | null>; fetch?: typeof fetch; workspaceRoot?: string; deadlineMs?: number; now?: () => Date },
+  deps: { reveal: (secretId: string) => Promise<string | null>; fetch?: typeof fetch; workspaceRoot?: string; deadlineMs?: number; now?: () => Date; costs?: BossCost },
 ) {
   const doFetch = deps.fetch ?? fetch;
   const deadline = deps.deadlineMs ?? SECOND_OPINION_DEADLINE_MS;
@@ -119,7 +120,7 @@ export function secondOpinionService(
     return parsed.success ? parsed.data : SECOND_OPINION_DEFAULTS;
   }
 
-  async function call(s: SecondOpinionSettings, card: SecondOpinionCard): Promise<SecondOpinionResult> {
+  async function call(s: SecondOpinionSettings, card: SecondOpinionCard, companyId?: string): Promise<SecondOpinionResult> {
     let apiKey: string | null = null;
     if (s.secretId) {
       apiKey = await deps.reveal(s.secretId).catch(() => null);
@@ -161,6 +162,10 @@ export function secondOpinionService(
           // OpenRouter can send 200 with only an error (the provider failed after the headers went out).
           if (data && !data.choices && data.error) return { failed: describeFailure(200, JSON.stringify(data), apiKey, s.baseUrl).text };
           const answer = parseSecondOpinion(data?.choices?.[0]?.message?.content);
+          // Record what the call cost (BOS-3334): the provider's own figure where it gives one, else the tokens it
+          // names. Chat tokens have no local price list, so without the provider's figure the row keeps the tokens
+          // and records no cost, never a guessed price (the BOS-3208 rule).
+          if (companyId) await deps.costs?.record({ companyId, caller: "second_opinion", model: s.model, secretId: s.secretId, providerMicros: providerCostMicros(data)?.micros ?? null, tokens: providerTokens(data), kind: "chat" }).catch(() => {});
           return answer ?? { failed: "the model's answer wasn't a valid verdict" };
         }
         const text = (await res.text().catch(() => "")).slice(0, 20_000);
@@ -218,7 +223,7 @@ export function secondOpinionService(
       try {
         const s = await getSettings(companyId);
         if (!s.enabled || !s.baseUrl || !s.model) return { failed: "it is off" };
-        return await call(s, card);
+        return await call(s, card, companyId);
       } catch {
         return { failed: "it could not be asked" };
       }
