@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, runners } from "../src/db/schema.js";
+import { activity, costEvents, decisions, runners } from "../src/db/schema.js";
 
 // BOS-338: the optional model second opinion. Off by default; it can only make a card stricter; any failure
 // means the rules judge decides alone, within the deadline; what is sent is redacted, and the key only goes
@@ -338,5 +338,21 @@ describe("model second opinion (BOS-338)", () => {
     const all = JSON.stringify(await ctx.db.select().from(activity).where(eq(activity.kind, "settings")));
     expect(all).not.toContain("token=abc");
     expect(all).not.toContain(secretId);
+  });
+
+  it("records the call's cost against the key's funding source, with the provider's own figure (BOS-3334)", async () => {
+    // A reply that reports its own charge, as OpenRouter does.
+    ctx = await setup(async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"verdict":"allow","reason":"ok"}' } }], usage: { prompt_tokens: 900, completion_tokens: 100, cost: 0.0012 } }), { status: 200, headers: { "content-type": "application/json" } }));
+    const key = ["sk-or-v1", "SECRETKEY0123456789abcdefABCDEF"].join("-");
+    const secret = (await ctx.req("POST", "/api/secrets", { name: "router key", kind: "generic", value: key })).json() as { secret: { id: string } };
+    const source = (await ctx.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter", secretId: secret.secret.id })).json() as { id: string };
+    await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { permissionJudge: "advise" });
+    await ctx.turnOn({ secretId: secret.secret.id });
+    await ctx.settled((await ctx.raise(JUDGE_ALLOWS)).id);
+    await ctx.bossCosts.flush();
+    const rows = await ctx.db.select().from(costEvents);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ caller: "second_opinion", fundingSourceId: source.id, model: "some/model", costMicros: 1200, inputTokens: 900, outputTokens: 100 });
+    expect(JSON.stringify(rows)).not.toContain(key);
   });
 });
