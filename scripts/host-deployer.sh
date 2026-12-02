@@ -186,15 +186,16 @@ env_file_value() { # key
   printf '%s' "$v"
 }
 # JSON string literal for a value: escapes \ and ", writes newline/CR/tab as escapes and drops other control characters.
-jstr() {
+jstrv() { # BOS-3200: the same literal, set in JV so a loop that builds a list does not fork a $(jstr ...) per item
   local s=$1
   s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
   s=${s//[[:cntrl:]]/}
-  printf '"%s"' "$s"
+  printf -v JV '"%s"' "$s"
 }
+jstr() { jstrv "$1"; printf '%s' "$JV"; }
 json() { # key=value ...: a flat object of strings, written as {"k": "v", ...} and a newline
   local a out="" sep=""
-  for a in "$@"; do out+="$sep$(jstr "${a%%=*}"): $(jstr "${a#*=}")"; sep=", "; done
+  for a in "$@"; do jstrv "${a%%=*}"; out+="$sep$JV: "; jstrv "${a#*=}"; out+="$JV"; sep=", "; done
   printf '{%s}\n' "$out"
 }
 # The value of a top-level string, number or boolean field of a flat JSON text on stdin; empty when absent or not simple.
@@ -658,7 +659,7 @@ service_report() { # live-commit tip-commit (tip empty or equal to live: nothing
 }
 json_names() { # space-separated names: a JSON array of strings
   local n out="" sep=""
-  for n in $1; do out+="$sep$(jstr "$n")"; sep=", "; done
+  for n in $1; do jstrv "$n"; out+="$sep$JV"; sep=", "; done
   printf '[%s]' "$out"
 }
 
@@ -672,7 +673,8 @@ refresh_available() {
   local head tip commits="$STATE/avail.commits" paths="$STATE/avail.paths"
   head="$(g rev-parse HEAD)"; tip="$(remote_tip)"
   [[ -n $tip ]] || { log "Could not read main from origin; will try again."; return 0; }
-  [[ $tip != "$(cat "$STATE/hold" 2>/dev/null)" ]] || tip="$head" # held after a manual rollback until main moves on
+  local heldtip=""; if [[ -r $STATE/hold ]]; then heldtip="$(<"$STATE/hold")" || heldtip=""; fi
+  [[ $tip != "$heldtip" ]] || tip="$head" # held after a manual rollback until main moves on
   : >"$commits"; : >"$paths"
   if [[ $tip != "$head" ]]; then
     g fetch --quiet origin main || { log "git fetch failed; will try again."; return 0; }
@@ -689,7 +691,7 @@ refresh_available() {
   local out="" sep="" line sha p
   while IFS= read -r line; do
     [[ -n ${line//[[:space:]]/} ]] || continue
-    sha="${line%% *}"; out+="$sep{\"sha\": $(jstr "$sha"), \"subject\": $(jstr "${line#* }")}"; sep=", "
+    sha="${line%% *}"; jstrv "$sha"; out+="$sep{\"sha\": $JV, \"subject\": "; jstrv "${line#* }"; out+="$JV}"; sep=", "
   done <"$commits"
   local clist="[$out]" plist="" ilist="" rlist="" runner=false
   sep="" out=""
@@ -697,8 +699,8 @@ refresh_available() {
   # scripts/host-deployer.sh, which git lists late (paths are sorted), so the old 300-path cap could hide the copy step.
   while IFS= read -r p; do
     [[ -n ${p//[[:space:]]/} ]] || continue
-    plist+="$sep$(jstr "$p")"; sep=", "
-    if [[ $p =~ $ROOT_RE ]]; then rlist+="${rlist:+, }$(jstr "$p")"; fi # BOS-2884: the root-run scripts this range changes
+    jstrv "$p"; plist+="$sep$JV"; sep=", "
+    if [[ $p =~ $ROOT_RE ]]; then rlist+="${rlist:+, }$JV"; fi # BOS-2884: the root-run scripts this range changes
     if [[ $p =~ $RUNNER_PATHS ]]; then runner=true; fi
   done <"$paths"
   # Only what really sends the update to the hand path (BOS-2885): the same verdict as the refusal and pick_newest_checked.
@@ -706,7 +708,7 @@ refresh_available() {
   if [[ $tip != "$head" ]] && needs_hand "$head" "$tip"; then
     while IFS= read -r p; do
       [[ -n $p ]] || continue
-      ilist+="${ilist:+, }$(jstr "$p")"
+      jstrv "$p"; ilist+="${ilist:+, }$JV"
     done <<<"$HAND_FILES"
     [[ -z $HAND_REASON ]] || hreason=", \"handReason\": $(jstr "$HAND_REASON")"
     # BOS-2901: the update needs hands, but the commits before the first hand change may not. Walk main's own history
@@ -726,10 +728,10 @@ refresh_available() {
       local pr=false prlist=""
       while IFS= read -r p; do
         [[ -n $p ]] || continue
-        pplist+="${pplist:+, }$(jstr "$p")"
+        jstrv "$p"; pplist+="${pplist:+, }$JV"
         if [[ $p =~ $RUNNER_PATHS ]]; then pr=true; fi
         # BOS-2975: the root-run scripts the phone deploy takes (head..phone), not the whole waiting range up to the tip.
-        if [[ $p =~ $ROOT_RE ]]; then prlist+="${prlist:+, }$(jstr "$p")"; fi
+        if [[ $p =~ $ROOT_RE ]]; then prlist+="${prlist:+, }$JV"; fi
       done <<<"$phonepaths"
       hreason+=", \"phoneTip\": $(jstr "$phone"), \"phonePaths\": [$pplist], \"phoneRootPaths\": [$prlist], \"phoneRunnerChanged\": $pr"
     fi
