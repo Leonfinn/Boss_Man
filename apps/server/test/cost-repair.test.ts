@@ -133,6 +133,54 @@ describe("repriceResumedSessions (BOS-3206)", () => {
     // The second run is priced at its own tokens: 2M at $3, down from 31M.
     expect(await rowsOf(second)).toEqual([{ micros: 6_000_000, recorded: 31_000_000 }]);
   });
+
+  it("lowers the first in-scope run of a session that started before October, and only ever lowers (BOS-3272)", async () => {
+    const s = await setup();
+    // The session began in September (outside the repair's scope) and was resumed in October: its first run in scope
+    // holds the session's whole inflated total, not its own cost. Its own tokens price it at $3 (1M input at $3/M).
+    const september = await s.run({ sessionId: "old", startedAt: "2026-09-20T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } });
+    const october = await s.run({ sessionId: "old", startedAt: "2026-10-04T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } });
+    await s.cost(september, 20_000_000, "2026-09-20T10:00:00Z");
+    await s.cost(october, 42_000_000, "2026-10-04T10:00:00Z");
+    const report = await repriceResumedSessions(db(), {});
+    // The October run is re-priced from the session's inflated total down to its own tokens; the September row is outside
+    // the repair's months, so it is never touched.
+    expect(report.runsChanged).toBe(1);
+    expect(await rowsOf(september)).toEqual([{ micros: 20_000_000, recorded: null }]);
+    expect(await rowsOf(october)).toEqual([{ micros: 3_000_000, recorded: 42_000_000 }]);
+    // Idempotent: a second run changes nothing, and the old figure is kept so it can be undone.
+    expect(await repriceResumedSessions(db(), {})).toMatchObject({ runsChanged: 0, rowsChanged: 0 });
+    expect(await rowsOf(october)).toEqual([{ micros: 3_000_000, recorded: 42_000_000 }]);
+  });
+
+  it("never raises the first in-scope run of a pre-October session (BOS-3272)", async () => {
+    const s = await setup();
+    // The September run was recorded below its own list price; the October resumed run recorded above it. The repair
+    // lowers the October run to its own tokens but never raises the September run, which is outside its months anyway.
+    const september = await s.run({ sessionId: "old2", startedAt: "2026-09-20T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } });
+    const october = await s.run({ sessionId: "old2", startedAt: "2026-10-04T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } });
+    await s.cost(september, 1_000_000, "2026-09-20T10:00:00Z");
+    await s.cost(october, 40_000_000, "2026-10-04T10:00:00Z");
+    await repriceResumedSessions(db(), {});
+    expect(await rowsOf(october)).toEqual([{ micros: 3_000_000, recorded: 40_000_000 }]);
+  });
+
+  it("leaves a session that really started inside the scope unchanged in its first run (BOS-3272)", async () => {
+    const s = await setup();
+    // The session's own first run is in October: it started the session, so it keeps its figure. Only the resumed run
+    // after it is lowered.
+    const first = await s.run({ sessionId: "new", startedAt: "2026-10-03T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } });
+    const second = await s.run({ sessionId: "new", startedAt: "2026-10-04T10:00:00Z", tokens: { inputTokens: 2_000_000, outputTokens: 0 } });
+    const third = await s.run({ sessionId: "new", startedAt: "2026-10-05T10:00:00Z", tokens: { inputTokens: 3_000_000, outputTokens: 0 } });
+    await s.cost(first, 21_000_000, "2026-10-03T10:00:00Z");
+    await s.cost(second, 42_000_000, "2026-10-04T10:00:00Z");
+    await s.cost(third, 63_000_000, "2026-10-05T10:00:00Z");
+    await repriceResumedSessions(db(), {});
+    // The first run started the session, so it keeps 21M exactly; the two resumed runs drop to their own tokens.
+    expect(await rowsOf(first)).toEqual([{ micros: 21_000_000, recorded: null }]);
+    expect(await rowsOf(second)).toEqual([{ micros: 6_000_000, recorded: 42_000_000 }]);
+    expect(await rowsOf(third)).toEqual([{ micros: 9_000_000, recorded: 63_000_000 }]);
+  });
 });
 
 describe("costRowAudit (BOS-3206 step 0)", () => {
@@ -168,6 +216,16 @@ describe("trueSessionCosts", () => {
   it("leaves a stretch of two runs alone: a correct or a fresh adapter makes that shape", () => {
     const runs = [run("r1", 1_000_000), run("r2", 1_000_000)];
     const rows = new Map(runs.map((r) => [r.id, [row(r.id, 30_000_000)]]));
+    expect(trueSessionCosts(runs, rows)).toBeNull();
+  });
+
+  it("prices a short stretch's first run from its tokens when the session started before the scope (BOS-3272)", () => {
+    // One in-scope run of a session that began before October: it did not start the session, so its figure (the
+    // session's whole total, 42) is lowered to its own tokens, 1M at $3.
+    const runs = [run("r1", 1_000_000)];
+    const rows = new Map([[ "r1", [row("r1", 42_000_000)] ]]);
+    expect(trueSessionCosts(runs, rows, false, true)!.get("r1")).toBe(3_000_000);
+    // As a session that really started here, the same single run keeps its figure (and is not priced at all).
     expect(trueSessionCosts(runs, rows)).toBeNull();
   });
 });

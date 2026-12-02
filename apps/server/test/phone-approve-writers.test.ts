@@ -170,7 +170,12 @@ describe("rule 1: the writers guard", () => {
       }
       if (Object.keys(counts).length) found[f.replace(/\\/g, "/")] = counts;
     }
-    expect(found).toEqual(Object.fromEntries(Object.entries(WRITERS).map(([f, w]) => [f, w.counts])));
+    const listed = Object.fromEntries(Object.entries(WRITERS).map(([f, w]) => [f, w.counts]));
+    // BOS-3360: name the files that differ and what to do, so a check failure says it without reading the diff.
+    const differ = [...new Set([...Object.keys(found), ...Object.keys(listed)])]
+      .filter((f) => JSON.stringify(found[f] ?? {}) !== JSON.stringify(listed[f] ?? {}))
+      .map((f) => `${f} (found ${JSON.stringify(found[f] ?? {})}, listed ${JSON.stringify(listed[f] ?? {})})`);
+    expect(found, `A decision-card writer was added or removed in ${differ.join("; ")}. Update that file's counts in WRITERS in apps/server/test/phone-approve-writers.test.ts and add to its "why" the new writer and why it can't be phone-approved (no raising agent, no approveSummary, ...).`).toEqual(listed);
   });
 
   it("only raise() ever stores an approveSummary", () => {
