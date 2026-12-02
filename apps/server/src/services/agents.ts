@@ -1,7 +1,7 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem, fitsFundingSources, type FundingFit } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
 import { SCRUM_MASTER } from "./run-capabilities.js";
 import { giveBuiltinsToAgent } from "./skills.js";
@@ -56,7 +56,8 @@ const AVATAR_MAX_BYTES = 256 * 1024;
 const REASON_MAX = 240;
 
 type Notify = (n: { companyId: string; agentId: string | null; level: "note" | "flag"; title: string; body: string | null; link: string }) => Promise<unknown>;
-type ModelCatalog = { runner: Record<string, { models: ModelChoice[]; observedAt?: string }>; api: Array<{ fundingSourceId: string; name: string; provider: string; models: ModelChoice[]; error: string | null }> };
+type ModelCatalog = { runner: Record<string, { models: ModelChoice[]; observedAt?: string }>; api: Array<{ fundingSourceId: string; name: string; provider: string; models: ModelChoice[]; error: string | null }>; infinite?: Array<{ fundingSourceId: string; name: string; model: ModelChoice }> };
+type FundingRow = typeof fundingSources.$inferSelect;
 type Catalog = (companyId: string) => Promise<ModelCatalog>;
 
 /** Which funding providers can run on each harness; a mismatch would launch an agent that can't work. */
@@ -112,12 +113,65 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     return AGENT_APPROVALS.includes(row?.value as AgentApprovals) ? (row!.value as AgentApprovals) : "hires";
   }
 
-  /** The funding source a provider change should use, when the owner gave a provider but no source. */
-  async function sourceFor(provider: string, currentId: string | null, currentProvider: string | null): Promise<string> {
-    if (currentId && currentProvider === provider) return currentId;
-    const matches = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, provider as (typeof fundingSources.$inferSelect)["provider"]));
-    if (matches.length === 1) return matches[0]!.id;
-    throw new AgentError(422, `Choose the funding source to pay from as well: ${matches.length ? `there are ${matches.length} for ${providerLabel(provider)}` : `there is none for ${providerLabel(provider)}`}. Call model_options to see them.`);
+  /**
+   * The funding sources that can pay for a model, in the order the owner would pick them (BOS-3335): the
+   * shared fitsFundingSources rule, fed with what the server knows. The current source comes first when it
+   * fits. `currentId` may be null; `rows` may be given when the caller already read them.
+   */
+  async function fittingSources(companyId: string, harness: string, model: string, currentId: string | null, rows?: FundingRow[]): Promise<FundingFit[]> {
+    if (!model.trim()) return [];
+    const all = rows ?? (await db.select().from(fundingSources));
+    let catalog: ModelCatalog | null = null;
+    try {
+      catalog = opts.catalog ? await opts.catalog(companyId) : null;
+    } catch {
+      // A model list that can't be read only means a source is judged by its provider, not that it can't pay.
+      catalog = null;
+    }
+    const offered = (id: string) => catalog?.api.find((a) => a.fundingSourceId === id)?.models.map((m) => m.value) ?? [];
+    const fits: FundingFit[] = all.map((s) => {
+      const listed = offered(s.id);
+      // The runner's reported list is one account's own; a source that is a subscription is that provider's plan.
+      const subscription = s.kind === "subscription";
+      return { id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, ...(subscription ? { accountsForModels: true } : {}), ...(listed.length ? { models: listed } : {}) };
+    });
+    return fitsFundingSources(harness, model, fits, currentId);
+  }
+
+  /** No source can pay for this model (BOS-3335): one plain refusal that names where to add one, or another model. */
+  const noSourceForModel = (model: string, harness: string) => new AgentError(422, `No funding source can pay for ${model} on ${harnessLabel(harness)}. Add one in Settings → Funding, or pick another model. Call model_options to see the sources and their models.`);
+
+  /**
+   * The source to pay from for a whole setup when none can be named: the source of the provider when one fits,
+   * else the one that can pay for the model. A Claude model with no Claude account gets a plain refusal that
+   * says which provider serves it (BOS-3335), naming Settings → Funding to add one.
+   */
+  async function pickFundingSource(companyId: string, harness: string, provider: string, model: string): Promise<string> {
+    const byProvider = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, provider as FundingRow["provider"]));
+    if (!byProvider.length && modelFitProblem(harness, provider, model)) throw noSourceForModel(model, harness);
+    return deriveFundingSource(companyId, harness, provider, model, null);
+  }
+
+  /**
+   * The source to pay an agent from when the owner (or the CEO) didn't name one, or named one that can't
+   * pay for the model (BOS-3335): the current source when it fits the provider, else a source that fits the
+   * model, else a source of the provider. Refuses plainly when nothing fits.
+   */
+  async function deriveFundingSource(companyId: string, harness: string, provider: string, model: string, currentId: string | null): Promise<string> {
+    const all = await db.select().from(fundingSources);
+    const byProvider = all.filter((s) => s.provider === provider);
+    const current = currentId ? all.find((s) => s.id === currentId) : undefined;
+    const fits = await fittingSources(companyId, harness, model, currentId, all);
+    if (!modelFitProblem(harness, provider, model)) {
+      // The model is the provider's kind: keep the current source when it is of that provider and fits, else the first fit of that provider.
+      if (current && current.provider === provider && fits.some((f) => f.id === currentId)) return current.id;
+      const fit = fits.find((f) => f.provider === provider);
+      if (fit) return fit.id;
+    }
+    // The provider doesn't serve the model by kind: only a source whose key lists it can pay (a gateway).
+    if (fits.length) return fits[0]!.id;
+    if (byProvider.length) throw new AgentError(422, `No funding source you have for ${providerLabel(provider)} can pay for ${model}. Add one in Settings → Funding, or pick another model.`);
+    throw noSourceForModel(model, harness);
   }
 
   /**
@@ -218,7 +272,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     async proposeHire(companyId: string, ceoId: string, p: HireProposal): Promise<{ decisionId: string }> {
       const tpl = p.template ? AGENT_TEMPLATES.find((x) => x.id === p.template) : undefined;
       if (p.template && !tpl) throw new AgentError(422, `There's no template called ${p.template}. Templates: ${AGENT_TEMPLATES.map((x) => x.id).join(", ")}.`);
-      const config = await validateModelConfig(companyId, p);
+      // BOS-3335: with no source named, the model picks it, the same way the Agents page does; the card shows the value.
+      const given = p.fundingSourceId?.trim() ? p : { ...p, fundingSourceId: p.model && p.harness && p.provider ? await pickFundingSource(companyId, p.harness, p.provider, p.model) : p.fundingSourceId };
+      const config = await validateModelConfig(companyId, given);
       await checkSkills(companyId, p.skills ?? [], builtinSkillsForTemplate(p.template));
       const job = p.title ?? tpl?.title ?? "agent";
       const instructions = p.instructions !== undefined ? p.instructions : (tpl?.instructions ?? null);
@@ -248,20 +304,40 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       if (a.retiredAt) throw new AgentError(409, `${a.name} is retired.`);
       const [currentSource] = a.fundingSourceId ? await db.select().from(fundingSources).where(eq(fundingSources.id, a.fundingSourceId)) : [];
       const currentProvider = currentSource?.provider ?? "";
+      const model = p.model ?? a.model;
       let fundingSourceId = p.fundingSourceId ?? "";
-      let provider = p.provider?.trim() ?? "";
-      // A provider-only change picks the matching source, unless the current source already
-      // pays with that provider; a source the CEO named is checked against it below.
-      const providerChanged = provider !== "" && provider !== currentProvider;
-      if (!fundingSourceId && providerChanged) fundingSourceId = await sourceFor(provider, a.fundingSourceId, currentProvider || null);
+      const stagingHarness0 = p.harness ?? a.agentKind;
+      // The provider that can pay for the model, judged without any source: the target provider when the current
+      // source can't pay for the new model, so a model that moved to another provider is judged and re-picked
+      // (BOS-3335).
+      const kindProvider = model ? (await fittingSources(a.companyId, stagingHarness0, model, null))[0]?.provider ?? "" : "";
+      // No provider named: the source the CEO named names it; else the provider that can pay for the model; else the current one.
+      const namedProvider = p.fundingSourceId ? (await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, p.fundingSourceId)))[0]?.provider : undefined;
+      let provider = p.provider?.trim() || namedProvider || kindProvider || currentProvider;
       if (!fundingSourceId) fundingSourceId = a.fundingSourceId ?? "";
-      if (fundingSourceId && !provider) {
-        const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
-        provider = source?.provider ?? "";
+      // BOS-3335: with no source named (or one that can't pay for the chosen model), it is derived the same
+      // way the Agents page picks it: the current source when it fits, else the one that fits, else a
+      // source of the provider. A model change therefore moves "paid from" on its own, never silently wrong.
+      // The current source comes first, so a source that can't pay for the new model is re-picked.
+      const stageModel = model ?? "";
+      const stageProvider = provider || currentProvider;
+      const fitsNow = await fittingSources(a.companyId, stagingHarness0, stageModel, a.fundingSourceId ?? null);
+      const namedSource = p.fundingSourceId ? (await db.select().from(fundingSources).where(eq(fundingSources.id, p.fundingSourceId)))[0] : undefined;
+      // A source the CEO named is kept as named: validateModelConfig gives the one plain fit or provider reason for it
+      // (BOS-477). Only no source named is picked from the model: the current source first when it still fits, else a
+      // source of the target provider, else the first fit that can pay for the model.
+      if (!p.fundingSourceId) {
+        fundingSourceId = (fitsNow.find((f) => f.id === a.fundingSourceId) ?? fitsNow.find((f) => f.provider === stageProvider) ?? fitsNow[0])?.id ?? (stageProvider ? await deriveFundingSource(a.companyId, stagingHarness0, stageProvider, stageModel, a.fundingSourceId ?? null) : fundingSourceId);
       }
-      const config = await validateModelConfig(a.companyId, { harness: p.harness ?? a.agentKind, provider: provider || currentProvider, model: p.model ?? a.model, fundingSourceId });
+      // A named source whose provider isn't the target's, with a model that target provider doesn't serve by kind, is
+      // the real problem: refuse with that plain reason (BOS-477) rather than the pair's mismatch.
+      const harness = p.harness ?? a.agentKind;
+      const kindProblem = modelFitProblem(harness, stageProvider, stageModel);
+      if (kindProblem && (!namedSource || namedSource.provider !== stageProvider)) throw new AgentError(422, kindProblem);
+      const config = await validateModelConfig(a.companyId, { harness, provider: stageProvider, model: stageModel, fundingSourceId });
       const before: AgentModelConfig = { harness: a.agentKind, provider: currentProvider, model: a.model ?? "", fundingSourceId: a.fundingSourceId ?? "", fundingSourceName: currentSource?.name };
-      if (before.harness === config.harness && before.provider === config.provider && before.model === config.model && before.fundingSourceId === config.fundingSourceId) throw new AgentError(422, `${a.name} is already set up that way.`);
+      const same = before.harness === config.harness && before.provider === config.provider && before.model === config.model && before.fundingSourceId === config.fundingSourceId;
+      if (same) throw new AgentError(422, `${a.name} is already set up that way.`);
       const open = await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.companyId, a.companyId), eq(decisions.status, "open")));
       if (open.some((d) => {
         const ctx = d.context as { type?: string; agentId?: string } | null;
@@ -279,7 +355,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           question: [`The CEO wants to change ${a.name}'s model setup.`, `Current: ${labelConfig(before)}`, `Proposed: ${labelConfig(config)}`, p.reason ? `Why: ${p.reason}` : null, when].filter(Boolean).join("\n\n"),
           options: [MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT],
           recommendedOption: MODEL_APPROVE,
-          context: { type: "model_change", agentId, before, proposed: config, runningRunId: running?.id ?? null, byAgentId: ceoId },
+          context: { type: "model_change", agentId, before, proposed: config, derivedSource: !p.fundingSourceId || p.fundingSourceId !== config.fundingSourceId, runningRunId: running?.id ?? null, byAgentId: ceoId },
         })
         .returning({ id: decisions.id });
       return { decisionId: d!.id };
@@ -514,7 +590,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       for (const h of plan.hires) {
         if (h.template && !AGENT_TEMPLATES.some((x) => x.id === h.template)) throw new AgentError(422, `There's no template called ${h.template}. Templates: ${AGENT_TEMPLATES.map((x) => x.id).join(", ")}.`);
         await checkSkills(companyId, h.skills ?? [], builtinSkillsForTemplate(h.template));
-        const config = await validateModelConfig(companyId, h);
+        // BOS-3335: with no source named, each hire's model picks it; the plan's cost line uses the derived kind.
+        const priced = h.fundingSourceId?.trim() ? h : { ...h, fundingSourceId: h.model && h.harness && h.provider ? await pickFundingSource(companyId, h.harness, h.provider, h.model) : h.fundingSourceId };
+        const config = await validateModelConfig(companyId, priced);
         const [source] = await db.select({ kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, config.fundingSourceId));
         hires.push({ ...h, ...config, harness: config.harness, provider: config.provider, model: config.model, fundingSourceId: config.fundingSourceId, fundingSourceName: config.fundingSourceName, fundingSourceKind: source?.kind });
       }
@@ -695,6 +773,15 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       // Master hired from the template becomes the picked one when the company has none; a company that already
       // has one keeps it, and the owner can still change the pick in Settings (watchdog.update).
       const becomesWatchdogScrumMaster = tpl?.id === "scrum-master" && !(await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.duty, SCRUM_MASTER), isNull(agents.retiredAt)))).length;
+      const agentKind = input.agentKind ?? "claude";
+      // BOS-3335: with a model and no "paid from", the Agents page's own rule picks the source, so a hire made
+      // without one isn't left with none (only when there is a source to pick from).
+      let fundingSourceId = input.fundingSourceId ?? null;
+      if (!fundingSourceId && input.model?.trim() && (await db.select({ id: fundingSources.id }).from(fundingSources)).length) {
+        const pick = (await fittingSources(companyId, agentKind, input.model, null))[0];
+        if (!pick) throw noSourceForModel(input.model, agentKind);
+        fundingSourceId = pick.id;
+      }
       const [a] = await db
         .insert(agents)
         .values({
@@ -705,10 +792,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           paused: !!tpl?.duty,
           name: input.name,
           role: input.role ?? tpl?.role ?? "worker",
-          agentKind: input.agentKind ?? "claude",
+          agentKind,
           model: input.model ?? null,
           thinking: input.thinking ?? null,
-          fundingSourceId: input.fundingSourceId ?? null,
+          fundingSourceId,
           reportsTo: input.reportsTo ?? null,
           template: tpl?.id ?? null,
           title: input.title !== undefined ? input.title : (tpl?.title ?? null),
@@ -725,8 +812,26 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     },
 
     /** Changes an agent, keeping each changed field with its old value. */
-    async update(agentId: string, patch: AgentPatch, byAgentId: string | null = null) {
+    async update(agentId: string, patch: AgentPatch, byAgentId: string | null = null, opts2: { confirmFunding?: boolean } = {}) {
       const before = await agent(agentId);
+      // BOS-3335: a new model without a new source re-picks "paid from" the same way the Agents page does, so a
+      // stored source that can't pay for the new model is never left behind. A company with no sources to pick
+      // from (never set up, or a choice made without one) leaves it as it is.
+      if (patch.model && patch.model !== before.model && patch.fundingSourceId === undefined && before.fundingSourceId) {
+        const harness = patch.agentKind ?? before.agentKind;
+        const stillFits = (await fittingSources(before.companyId, harness, patch.model, before.fundingSourceId))[0]?.id === before.fundingSourceId;
+        if (!stillFits) {
+          const pick = (await fittingSources(before.companyId, harness, patch.model, before.fundingSourceId))[0];
+          if (!pick) throw noSourceForModel(patch.model, harness);
+          patch = { ...patch, fundingSourceId: pick.id };
+        }
+      }
+      // A move from a subscription (a plan) to a pay-as-you-go source is never silent: the owner confirms it (BOS-3335).
+      if (!opts2.confirmFunding && patch.fundingSourceId != null && patch.fundingSourceId !== before.fundingSourceId) {
+        const [from] = before.fundingSourceId ? await db.select().from(fundingSources).where(eq(fundingSources.id, before.fundingSourceId)) : [];
+        const [to] = await db.select().from(fundingSources).where(eq(fundingSources.id, patch.fundingSourceId));
+        if (from?.kind === "subscription" && to && to.kind !== "subscription") throw new AgentError(409, `confirm_payg:${JSON.stringify({ from: from.name, to: to.name })}`);
+      }
       if (before.retiredAt && patch.paused === false) throw new AgentError(409, `${before.name} is retired. Rehire them first.`);
       if (patch.workingHours) {
         const problem = workingHoursProblem(patch.workingHours);

@@ -61,26 +61,32 @@ export function agentRunsRoutes(
 
   // Agents (R62): change them and retire them; hiring from a template stays in app.ts with the company routes.
   const agentErrors = (reply: import("fastify").FastifyReply) => (err: unknown) => {
-    if (err instanceof AgentError) return reply.code(err.status).send({ error: "agent", message: err.message });
+    if (err instanceof AgentError) {
+      // A move from a plan to pay-as-you-go comes back as its own code, so the page asks the owner to confirm (BOS-3335).
+      const payg = /^confirm_payg:(.*)$/s.exec(err.message);
+      if (payg) return reply.code(409).send({ error: "confirm_payg", ...(JSON.parse(payg[1]!) as object) });
+      return reply.code(err.status).send({ error: "agent", message: err.message });
+    }
     throw err;
   };
   const Instructions = z.string().trim().max(20_000).nullable();
   owner.patch("/api/agents/:id", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const b = z
-      .object({ name: z.string().trim().min(1).max(80), title: z.string().trim().max(80).nullable(), instructions: Instructions, model: z.string().nullable(), thinking: z.enum(THINKING_LEVELS).nullable(), fundingSourceId: Uuid.nullable(), agentKind: z.string().min(1), paused: z.boolean(), starred: z.boolean(), workingHours: z.object({ days: z.array(z.number().int().min(0).max(6)).min(1).max(7), start: z.string(), end: z.string(), timeZone: z.string().min(1).max(80) }).nullable() })
+      .object({ name: z.string().trim().min(1).max(80), title: z.string().trim().max(80).nullable(), instructions: Instructions, model: z.string().nullable(), thinking: z.enum(THINKING_LEVELS).nullable(), fundingSourceId: Uuid.nullable(), agentKind: z.string().min(1), paused: z.boolean(), starred: z.boolean(), workingHours: z.object({ days: z.array(z.number().int().min(0).max(6)).min(1).max(7), start: z.string(), end: z.string(), timeZone: z.string().min(1).max(80) }).nullable(), confirmFunding: z.boolean() })
       .partial()
       .parse(req.body);
     // Who reviews what is set only in Settings > Reviews now (BOS-198); say so rather than drop it quietly.
     if (req.body && typeof req.body === "object" && "reviewKind" in req.body) return reply.code(400).send({ error: "moved", message: "Reviewers are chosen in Settings > Reviews." });
-    const patch = b;
+    // confirmFunding is the owner's second press on a move from a plan to pay-as-you-go (BOS-3335); it isn't a field to save.
+    const { confirmFunding, ...patch } = b;
     const [before] = await db.select().from(agents).where(eq(agents.id, id));
     if (!before) return reply.code(404).send({ error: "not_found" });
     // An agent with a standing job starts with no model; it needs one before it can run (R73).
     if (b.paused === false && before.duty && !(b.model !== undefined ? b.model : before.model)) {
       return reply.code(409).send({ error: "needs_model", message: `Choose a model for ${before.name} before starting it.` });
     }
-    return agentsSvc.update(id, patch).then((a) => {
+    return agentsSvc.update(id, patch, null, { confirmFunding }).then((a) => {
       // Unpausing lets its waiting work start now rather than at the next tick.
       if ((b.paused === false && before.paused) || (b.workingHours !== undefined && JSON.stringify(b.workingHours) !== JSON.stringify(before.workingHours))) void scheduler.tick().catch((err) => log.error({ err }, "tick after unpause failed"));
       return a;

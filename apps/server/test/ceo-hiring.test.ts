@@ -468,4 +468,79 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     expect(await c.db.select().from(agents).where(eq(agents.name, "Old"))).toEqual([]);
     await client.close();
   });
+
+  // BOS-3335: the funding source is picked from the model, never left for the owner to get wrong.
+  it("picks paid from from the model when fundingSourceId is left out (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    // One Claude account: a Claude model hire with no source is paid from it; the card names it.
+    const hire = setupArgs(c, { name: "Sol", reason: "Needs a hand." });
+    delete (hire as { fundingSourceId?: string }).fundingSourceId;
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: hire }))).toMatch(/waiting for the owner's approval/);
+    const [hd] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "hire");
+    expect(hd!.question).toContain("Paid from: Claude Max");
+    expect((hd!.context as { proposal: { fundingSourceId: string } }).proposal.fundingSourceId).toBe(c.funding.id);
+    await client.close();
+  });
+
+  it("picks the account in account order, and refuses a model no source can pay for (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    // A second Claude account ranks first, so it is the one picked for a Claude model with none named.
+    const second = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json() as { id: string };
+    await c.db.update(fundingSources).set({ fallbackRank: 2 }).where(eq(fundingSources.id, c.funding.id));
+    const client = await c.mcp(c.ceo.id);
+    const hire = setupArgs(c, { name: "Sol", reason: "Needs a hand." });
+    delete (hire as { fundingSourceId?: string }).fundingSourceId;
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: hire }))).toMatch(/waiting/);
+    const [hd] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "hire");
+    expect((hd!.context as { proposal: { fundingSourceId: string } }).proposal.fundingSourceId).toBe(second.id);
+
+    // A Synthetic model with no Synthetic source: a plain refusal naming Settings → Funding, and no card raised.
+    const before = (await c.db.select().from(decisions)).length;
+    const bad = await client.callTool({ name: "propose_hire", arguments: { name: "Syn", harness: "opencode", provider: "synthetic", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", reason: "Trying Synthetic." } });
+    expect(bad).toMatchObject({ isError: true });
+    expect(textOf(bad)).toContain("Settings → Funding");
+    expect((await c.db.select().from(decisions)).length).toBe(before);
+    await client.close();
+  });
+
+  it("re-picks paid from when an agent's model moves to one its source can't pay for, and says what it changed from (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const synthetic = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    // The engineer sits on the Claude account.
+    await c.db.update(agents).set({ agentKind: "opencode", model: "claude-opus-4-5", fundingSourceId: c.funding.id }).where(eq(agents.id, c.worker.id));
+    const client = await c.mcp(c.ceo.id);
+    // Ask for only the model: the source must follow it, not be named.
+    expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", harness: "opencode", provider: "synthetic", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", reason: "Cheaper." } }))).toMatch(/waiting/);
+    const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change");
+    const ctx2 = d!.context as { proposed: { fundingSourceId: string }; derivedSource?: boolean };
+    expect(ctx2.proposed.fundingSourceId).toBe(synthetic.id);
+    expect(ctx2.derivedSource).toBe(true);
+    expect(d!.question).toContain("Paid from: Claude Max");
+    expect(d!.question).toContain("Paid from: Synthetic");
+    await client.close();
+  });
+
+  it("re-picks paid from on the owner's agent settings form when the model changes (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const synthetic = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    await c.db.update(agents).set({ agentKind: "opencode", model: "claude-opus-4-5", fundingSourceId: c.funding.id }).where(eq(agents.id, c.worker.id));
+    // A PATCH that changes only the model moves the source with it, so the stored pair is never wrong.
+    expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", agentKind: "opencode" })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic.id });
+  });
+
+  it("asks the owner to confirm a move from a plan to a pay-as-you-go source (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const payg = (await c.req("POST", "/api/funding-sources", { name: "Anthropic API", kind: "api_payg", provider: "anthropic" })).json() as { id: string };
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: c.funding.id }).where(eq(agents.id, c.worker.id));
+    // A plain save that moves to the pay-as-you-go source is refused until the owner confirms.
+    const asked = await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id });
+    expect(asked.statusCode).toBe(409);
+    expect(asked.json()).toMatchObject({ error: "confirm_payg", from: "Claude Max", to: "Anthropic API" });
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]!.fundingSourceId).toBe(c.funding.id);
+    // The second press with the confirmation moves it.
+    expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id, confirmFunding: true })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]!.fundingSourceId).toBe(payg.id);
+  });
 });
