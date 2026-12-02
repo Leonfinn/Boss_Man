@@ -136,6 +136,38 @@ describe("starter team at setup (BOS-3258)", () => {
     expect((await c.hirePost(co.id, ["not-a-role"])).statusCode).toBe(400);
   });
 
+  // BOS-3258 review: the plain second reader has no template, so it needs a marker the card finds on a later visit.
+  // Without one the card never says "set up" and every repeat press makes another Second reviewer.
+  it("hires exactly one Second reviewer for a purpose other than Code, and the card settles after one press", async () => {
+    const c = (ctx = await setup());
+    const f = await c.funding();
+    for (const purpose of ["documents", "homelab", "media"]) {
+      const co = await c.company(`${purpose} Co`);
+      await c.setUpCeo(co, f.id);
+      await c.req("PATCH", `/api/companies/${co.id}`, { purpose });
+      const roles = (await c.team(co.id)).roles;
+      expect(roles.some((r) => r.id === "second-reader"), `${purpose} offers a second reader`).toBe(true);
+      const second = roles.find((r) => r.id === "second-reader")!;
+      const res = await c.hirePost(co.id, [second.id]);
+      expect(res.statusCode, `${purpose}: ${res.body}`).toBe(200);
+      const first = res.json() as { hired: string[]; secondReader: string };
+      expect(first.hired).toEqual(["Second reviewer"]);
+      // A second press finds the one already hired instead of making another, and the review policy keeps that one.
+      const again = (await c.hirePost(co.id, [second.id])).json() as { hired: string[]; skipped: string[]; secondReader: string };
+      expect(again.hired).toEqual([]);
+      expect(again.skipped).toEqual(["Second reviewer"]);
+      expect(again.secondReader).toBe(first.secondReader);
+      const readers = (await c.live(co.id)).filter((a) => a.duty === "second_reader");
+      expect(readers.length, `${purpose} has one second reader`).toBe(1);
+      const [co2] = await c.db.select({ policy: companies.reviewPolicy }).from(companies).where(eq(companies.id, co.id));
+      expect(co2!.policy.medium.reviewer).toBe(first.secondReader);
+      // Every listed role already on the team means the card reports the team as set up, so it stops asking.
+      const full = (await c.hirePost(co.id, roles.map((r) => r.id))).json() as { hired: string[] };
+      expect(full.hired).not.toContain("Second reviewer");
+      expect((await c.team(co.id)).hired).toBe(true);
+    }
+  });
+
   it("refuses to hire before what pays for the CEO is set, so no role runs on an unknown account", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Code Co");

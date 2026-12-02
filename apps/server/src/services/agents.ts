@@ -682,9 +682,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     },
 
     /** Hires an agent, optionally from a template; the template fills in what isn't given. */
-    async hire(companyId: string, input: { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; reportsTo?: string | null }, byAgentId: string | null = null) {
+    async hire(companyId: string, input: { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; reportsTo?: string | null; duty?: string | null }, byAgentId: string | null = null) {
       const tpl = input.template ? AGENT_TEMPLATES.find((x) => x.id === input.template) : undefined;
       if (input.template && !tpl) throw new AgentError(422, `There's no template called ${input.template}.`);
+      // A plain role (no template) may carry a duty so the starter-team card finds it on a later visit (BOS-3258).
       // A new agent's name is a speaker label in agent conversations too, so the rename rules apply (BOS-265 review).
       const problem = speakerNameProblem(input.name);
       if (problem) throw new AgentError(422, problem);
@@ -698,7 +699,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .insert(agents)
         .values({
           companyId,
-          duty: tpl?.duty ?? (becomesWatchdogScrumMaster ? SCRUM_MASTER : null),
+          duty: tpl?.duty ?? (becomesWatchdogScrumMaster ? SCRUM_MASTER : (input.duty ?? null)),
+          // A duty role starts paused for the owner to pick a model (the assistant); a role given a duty here already
+          // has a model, so the starter team brings it in ready (BOS-3258).
           paused: !!tpl?.duty,
           name: input.name,
           role: input.role ?? tpl?.role ?? "worker",

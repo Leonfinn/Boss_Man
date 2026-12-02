@@ -188,7 +188,8 @@ export function toggleWords(value: boolean | string[]): string {
  * The starter team (BOS-3258): four roles every new company is offered on one card after its purpose, plus the
  * purpose's own extra roles from the B table row "Starter team adds". A `template` is a role template id; a role with
  * no template is a plain agent the server fills in (the second reader and the Wiki Maintainer). `secondReader` marks the
- * role named in the review policy so medium-risk work no longer goes to the CEO.
+ * role named in the review policy so medium-risk work no longer goes to the CEO. `duty` is the duty stored on the agent,
+ * so a plain role with no template is still recognised as already hired when the card reloads (BOS-3258).
  */
 export type StarterRole = {
   id: "scrum-master" | "product-manager" | "second-reader" | "wiki-maintainer" | "senior-developer" | "security-reviewer" | "writer" | "infra-engineer" | "designer";
@@ -201,14 +202,19 @@ export type StarterRole = {
   instructions?: string;
   /** True for the role the review policy names for code on medium-risk work. */
   secondReader?: boolean;
+  /** The duty stored on the agent, so a plain role with no template (the second reader) is recognised as hired. */
+  duty?: string;
 };
+
+/** The duty the plain second reader carries, so the starter-team card finds it already hired on a later visit. */
+export const SECOND_READER_DUTY = "second_reader";
 
 /** The four roles every new company is offered first, in the order the card lists them. */
 export const STARTER_TEAM_BASE: readonly StarterRole[] = [
   { id: "scrum-master", name: "Scrum Master", template: "scrum-master", why: "Posts short updates and spots work that is stuck." },
   { id: "product-manager", name: "Product Manager", template: "product-manager", why: "Turns ideas into well-formed tickets in priority order." },
-  { id: "second-reader", name: "Second reviewer", why: "Reads medium-risk work so it no longer waits for the CEO.", secondReader: true },
-  { id: "wiki-maintainer", name: "Wiki Maintainer", why: "Keeps the wiki tidy and files what finished work produced." },
+  { id: "second-reader", name: "Second reviewer", why: "Reads medium-risk work so it no longer waits for the CEO.", secondReader: true, duty: SECOND_READER_DUTY },
+  { id: "wiki-maintainer", name: "Wiki Maintainer", why: "Keeps the wiki tidy and files what finished work produced.", duty: "wiki" },
 ];
 
 /**

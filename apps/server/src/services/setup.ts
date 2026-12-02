@@ -30,7 +30,7 @@ export function formatSetupDuration(minutes: number): string {
  */
 const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN", ...CONNECT_ENV_NAMES];
 
-type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null };
+type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
 export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput) => Promise<{ id: string; name: string }> }) {
   return {
@@ -170,10 +170,10 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
   };
 }
 
-/** Whether an agent on the team already fills a starter role: by its hire template, or (the Wiki Maintainer) by its duty. */
+/** Whether an agent on the team already fills a starter role: by its hire template, or (a plain role) by its duty. */
 function roleMatch(role: StarterRole, a: { template: string | null; duty: string | null }): boolean {
   if (role.template) return a.template === role.template;
-  return role.id === "wiki-maintainer" && a.duty === "wiki";
+  return !!role.duty && a.duty === role.duty;
 }
 
 type StarterHire = { id: string; name: string };
@@ -215,13 +215,14 @@ async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (
       continue;
     }
     if (existing) {
-      // The paused Wiki Maintainer: give it the normal model and start it.
+      // The paused Wiki Maintainer: give it the normal model and start it. Its row is updated directly because it is
+      // already hired (hiring again would make a second one), and it has no model to pick or watchdog to claim.
       await db.update(agents).set({ agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId, paused: false }).where(eq(agents.id, existing.id));
       hired.push(role.name);
       continue;
     }
     const tpl = role.template ? AGENT_TEMPLATES.find((t) => t.id === role.template) : undefined;
-    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? role.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId });
+    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? role.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId, duty: tpl?.duty ?? role.duty ?? null });
     hired.push(made.name);
     if (role.secondReader) secondReaderId = made.id;
   }
