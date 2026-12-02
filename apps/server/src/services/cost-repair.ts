@@ -222,7 +222,7 @@ type Change = { rows: Row[]; before: number; after: number; afterOf: Map<string,
  * goes down; a run whose rows sum to 0 keeps 0 on each.
  */
 export function splitRunMicros(rows: readonly { id: string; micros: number }[], after: number): Map<string, number> {
-  const out = new Map<string, number>();
+  const out = new Map<string, number>(); // not state: a local built and returned by this call.
   const total = rows.reduce((n, r) => n + r.micros, 0);
   if (rows.length === 0) return out;
   if (rows.length === 1 || total <= 0) {
@@ -289,8 +289,7 @@ export async function repriceResumedSessions(db: Db, opts: { dryRun?: boolean; m
   // the token-priced figure all read this one per-row map, so a run with more than one row never sums above its total.
   const newMicros = new Map<string, number>();
   for (const p of planned) for (const [rowId, micros] of p.change.afterOf) newMicros.set(rowId, micros);
-  const projectName = new Map<string, string>();
-  // not state: see aboves, locals of this call.
+  const projectName = new Map<string, string>(); // not state: a local of this call.
   for (const p of await db.select({ id: projects.id, name: projects.name }).from(projects)) projectName.set(p.id, p.name);
 
   // A month's figures cover the whole month, as the page shows them: every row as recorded, then the corrected total
