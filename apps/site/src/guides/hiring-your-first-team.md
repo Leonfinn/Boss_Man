@@ -40,6 +40,8 @@ Other roles that suit any kind of work: **Data & Analytics**, **Support**, **Scr
 
 Other roles for code: **Designer** (screens and flows for an app), **Security Reviewer**, **Adversarial Reviewer**, **Senior Infrastructure Engineer** and **Release Manager**. If the words repo, branch and merge are new, see [Code words for owners](/guides/code-words).
 
+You don't need a Security Reviewer to add skills. Every skill is still your decision. With no Security Reviewer, a skill from a retro or an update check is read by the CEO first, and the card says so. A skill the CEO wrote itself is not reviewed by anyone: the card says that, lists what to check and recommends "Don't add it". Hire a Security Reviewer and new skills get an independent read before they reach you.
+
 ### Do I need a reviewer?
 
 No. Every task is reviewed before it counts as done, but if you have hired no reviewer, the CEO reviews it. For medium-risk and higher work, Boss Man asks a Senior Developer if you have one. For high and critical work, you sign off as well. See [Risk levels](/guides/reviews-and-merge-queue#risk-levels).

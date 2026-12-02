@@ -1422,6 +1422,13 @@
       "when": 1796163859894,
       "tag": "0221_spooky_zaran",
       "breakpoints": true
+    },
+    {
+      "idx": 222,
+      "version": "7",
+      "when": 1796197091653,
+      "tag": "0222_far_lord_hawal",
+      "breakpoints": true
     }
   ]
 }

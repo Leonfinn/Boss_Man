@@ -2346,6 +2346,12 @@ export const skillProposals = pgTable(
     hasScripts: boolean("has_scripts").notNull(),
     scriptFiles: jsonb("script_files").$type<string[]>().notNull().default([]),
     reviewRequired: boolean("review_required").notNull(),
+    /**
+     * Who checks the skill before the owner decides (BOS-3260), fixed by propose() from the company's setup and never
+     * taken from a caller: the Security Reviewer, the CEO (a company with no Security Reviewer, a skill the CEO did not
+     * write), or nobody (the CEO wrote it and there is no Security Reviewer: the owner decides with the checklist).
+     */
+    reviewBy: text("review_by").$type<"reviewer" | "ceo" | "owner">().notNull().default("reviewer"),
     status: text("status").$type<"proposed" | "in_review" | "awaiting_owner" | "installed" | "rejected" | "stale" | "expired">().notNull().default("proposed"),
     reviewTicketId: uuid("review_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
     verdict: text("verdict").$type<"recommend" | "conditions" | "advise_against">(),
