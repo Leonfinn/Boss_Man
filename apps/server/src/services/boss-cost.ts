@@ -77,6 +77,7 @@ export function bossCostService(db: Db, deps: { log?: (m: string) => void; flush
   // cached, because the owner may add the source after the key was already in use (BOS-3334 review).
   const sourceCache = new Map<string, { id: string; at: number }>();
   // A warning per company and caller, not one per embedding batch, for the owner who has no funding source yet.
+  // lost on restart, harmless because the worst case is one extra warning line per company and caller after a restart.
   const warnedMissing = new Set<string>();
 
   /** The id of the funding source that holds the key: by its secret, then the provider, then the company's grant. */
