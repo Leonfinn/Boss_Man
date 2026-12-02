@@ -118,6 +118,20 @@ describe("hung runs (BOS-3363)", () => {
     const [card] = await c.hungCards();
     expect(card!.question).toContain("not started it a third time");
   });
+
+  it("a \"Keep waiting\" answer on the run's stall card holds the stop until the card has asked again and a full limit passed", async () => {
+    const c = (ctx = await setup());
+    const kept = await c.startRun(20);
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "stalled_run", question: "Quiet?", options: ["Keep waiting", "Cancel the run"], recommendedOption: "Keep waiting", status: "answered", answer: "Keep waiting", answeredAt: c.clock(), context: { type: "stalled_run", runId: kept } });
+    // 79 min since its last event but 59 since the answer (30 until the card asks again, plus a 30-min limit): left alone.
+    c.advance(59 * MIN);
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([]);
+    // Past that it is stopped.
+    c.advance(2 * MIN);
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([kept]);
+  });
 });
 
 describe("stuck-work fault wakes during an update hold (BOS-3363)", () => {

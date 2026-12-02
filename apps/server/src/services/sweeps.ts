@@ -547,7 +547,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * stopped through the Stop button's cancel, so no update drain waits on it (the drain counts live runs, and an unconfirmed
    * cancel is ended by endUnconfirmedCancels). Its wake is queued again as a fresh start (not a resume of the hung session),
    * once: a run that hangs again after that retry is only stopped, and the card says so. Each stop raises a `hung_run`
-   * card for the CEO. Left alone: a run waiting on a permission answer, the owner's chat, a run already told to stop, one
+   * card for the CEO. A "Keep waiting" answer on the run's stall card holds the stop off until the card has asked again and a full hung limit has passed since. Left alone: a run waiting on a permission answer, the owner's chat, a run already told to stop, one
    * that never started (neverStartedRuns), and one whose runner is offline (lostRuns).
    */
   async function hungRuns(t: Date) {
@@ -571,6 +571,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const command = await busyInCommand(r.run.id);
       const limit = command ? Math.max(own, command.checkScript ? limits.checkQueueAfterMs : limits.hungInCommandAfterMs) : own;
       if (idle < limit) continue;
+      // Someone answered this run's stall card "Keep waiting": that choice is honoured. The stall card asks again
+      // keepWaitingMs after the answer, and that new card gets a full hung limit before the run is stopped.
+      const [kept] = await db
+        .select({ at: max(decisions.answeredAt) })
+        .from(decisions)
+        .where(and(eq(decisions.kind, "stalled_run"), eq(decisions.answer, KEEP_WAITING), sql`${decisions.context}->>'runId' = ${r.run.id}`));
+      if (kept?.at && t.getTime() - kept.at.getTime() < limits.keepWaitingMs + limit) continue;
       const why = `hung: no events for ${Math.round(idle / 60_000)} min`;
       try {
         await opts.cancelRun(r.run.id, why);
