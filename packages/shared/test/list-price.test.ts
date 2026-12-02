@@ -1,6 +1,6 @@
 // BOS-1866: the list-price table and the band a recorded cost must sit in.
 import { describe, expect, it } from "vitest";
-import { checkRunCost, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost } from "../src/list-price.js";
+import { checkRunCost, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost, standardCostMicros } from "../src/list-price.js";
 
 const M = 1_000_000;
 
@@ -69,6 +69,24 @@ describe("checkRunCost", () => {
     expect(checkRunCost("claude-sonnet-5-5", tokens, 0)).toEqual({ status: "skipped", reason: "no_recorded_cost" });
     expect(checkRunCost("claude-sonnet-5-5", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 5 * M)).toEqual({ status: "skipped", reason: "no_tokens" });
     expect(checkRunCost("claude-sonnet-5-5", { input: 100, output: 100, cacheRead: 0, cacheWrite: 0 }, 10_000)).toEqual({ status: "skipped", reason: "too_small" });
+  });
+});
+
+describe("standardCostMicros (BOS-3312)", () => {
+  const M = 1_000_000;
+  it("prices a run at the standard cache rates (read 0.1x, 5-minute write 1.25x), one figure", () => {
+    // Opus 4.5 $5/$25: 38 in, 6252 out, 905,101 read, 62,144 written = about $1.00 (the BOS-3290 run).
+    expect(standardCostMicros("claude-opus-4-5", { input: 38, output: 6_252, cacheRead: 905_101, cacheWrite: 62_144 })).toBe(997_441);
+    // Sonnet 5.5 $2/$10 with 1M in and 100k out, no cache: $3.00.
+    expect(standardCostMicros("claude-sonnet-5-5", { input: M, output: 100_000, cacheRead: 0, cacheWrite: 0 })).toBe(3 * M);
+  });
+  it("takes a bare alias range at its top, the current rate of the family", () => {
+    // Bare "opus": $4/$20 to $5/$25, taken at $5/$25.
+    expect(standardCostMicros("opus", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBe(5 * M);
+  });
+  it("is null for a model with no list price", () => {
+    expect(standardCostMicros("qwen3:8b", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+    expect(standardCostMicros(null, { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
   });
 });
 
