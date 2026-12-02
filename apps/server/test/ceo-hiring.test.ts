@@ -235,6 +235,31 @@ describe("the CEO builds the team (R62)", () => {
     await client.close();
   });
 
+  it("lets the owner approve or edit a plan-to-pay-as-you-go model change on the card, which is the confirmation (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const api = (await c.req("POST", "/api/funding-sources", { name: "Anthropic API", kind: "api_payg", provider: "anthropic" })).json() as { id: string };
+    // The agent starts on the Claude Max subscription plan.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: c.funding.id }).where(eq(agents.id, c.worker.id));
+
+    // The CEO proposes moving it to the API key (pay as you go).
+    expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", fundingSourceId: api.id, reason: "The plan is used up." } }))).toMatch(/waiting for the owner/);
+    const [first] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change" && x.status === "open");
+    // Approving the card is the owner's confirmation: it goes through, not the raw confirm_payg refusal.
+    const approved = await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Approve" });
+    expect(approved.statusCode).toBeLessThan(300);
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ fundingSourceId: api.id });
+
+    // An Edit from the plan to another pay-as-you-go source is also the owner's confirmation.
+    await c.db.update(agents).set({ fundingSourceId: c.funding.id }).where(eq(agents.id, c.worker.id));
+    expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", fundingSourceId: api.id, reason: "The plan is used up." } }))).toMatch(/waiting for the owner/);
+    const [second] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change" && x.status === "open");
+    const edited = await c.req("POST", `/api/decisions/${second!.id}/answer`, { answer: "Edit", modelConfig: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: api.id } });
+    expect(edited.statusCode).toBeLessThan(300);
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ fundingSourceId: api.id });
+    await client.close();
+  });
+
   it("lists every live agent's current setup so a change across the team can be checked (BOS-477)", async () => {
     const c = (ctx = await setup());
     const synthetic = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };

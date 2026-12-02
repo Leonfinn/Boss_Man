@@ -86,7 +86,8 @@ export function agentRunsRoutes(
     if (b.paused === false && before.duty && !(b.model !== undefined ? b.model : before.model)) {
       return reply.code(409).send({ error: "needs_model", message: `Choose a model for ${before.name} before starting it.` });
     }
-    return agentsSvc.update(id, patch, null, { confirmFunding }).then((a) => {
+    // The owner's own save re-picks "paid from" when the model changes (BOS-3335); its second press confirms a move to pay-as-you-go.
+    return agentsSvc.update(id, patch, null, { confirmFunding, deriveFunding: true }).then((a) => {
       // Unpausing lets its waiting work start now rather than at the next tick.
       if ((b.paused === false && before.paused) || (b.workingHours !== undefined && JSON.stringify(b.workingHours) !== JSON.stringify(before.workingHours))) void scheduler.tick().catch((err) => log.error({ err }, "tick after unpause failed"));
       return a;

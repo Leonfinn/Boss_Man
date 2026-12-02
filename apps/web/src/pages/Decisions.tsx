@@ -498,7 +498,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   // A move from a plan to pay as you go asks for one more press before it saves (BOS-3335).
   const [confirmPayg, setConfirmPayg] = useState(false);
   // The sources' model lists, so a source on a gateway or an API key can be judged by what it serves (BOS-3335).
-  const listed = usePoll((signal) => api<ModelLists>(`/api/companies/${d.companyId ?? ""}/models`, { signal }).catch(() => ({ runner: {}, api: [] })), 300_000, `model-change-models-${d.id}`);
+  const listed = usePoll((signal) => (d.companyId ? api<ModelLists>(`/api/companies/${d.companyId}/models`, { signal }).catch(() => ({ runner: {}, api: [] })) : Promise.resolve({ runner: {}, api: [] })), 300_000, `model-change-models-${d.id}`);
   if (!before || !proposed) return null;
   const fitProblem = modelFitProblem(form.harness, form.provider, form.model);
   const paidFrom = (c: ModelConfigView) => c.fundingSourceName ?? sources.data?.find((s) => s.id === c.fundingSourceId)?.name ?? c.fundingSourceId;

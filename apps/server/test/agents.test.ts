@@ -5,7 +5,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { AGENT_TEMPLATES } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { teamCostLine } from "../src/services/agents.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -162,6 +162,19 @@ describe("the Agents tab (R62)", () => {
     const model = history.find((h) => h.c.field === "model")!;
     await c.req("PATCH", `/api/agents/${eng.id}`, { model: "claude-sonnet-5-5" });
     expect((await c.req("POST", `/api/agent-changes/${model.c.id}/undo`)).statusCode).toBe(409);
+  });
+
+  it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [fund] = await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_payg", provider: "anthropic" }).returning();
+    // Stored on a pay-as-you-go source; a model-only change keeps it (no subscription to move off), and undo must not re-pick it.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: fund!.id }).where(eq(agents.id, eng.id));
+    await c.req("PATCH", `/api/agents/${eng.id}`, { model: "claude-sonnet-4-5" });
+    const history = (await c.req("GET", `/api/agents/${eng.id}/history`)).json() as Array<{ c: { id: string; field: string } }>;
+    const model = history.find((h) => h.c.field === "model")!;
+    expect((await c.req("POST", `/api/agent-changes/${model.c.id}/undo`)).statusCode).toBeLessThan(300);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "claude-opus-4-5", fundingSourceId: fund!.id });
   });
 
   it("retires an agent: its open tickets and watches are freed, it can't get new work, and undo rehires it", async () => {

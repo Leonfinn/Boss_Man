@@ -370,7 +370,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const [running] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.agentId, a.id), isNull(runs.endedAt))).limit(1);
       // The row is updated at once, but "after the run" still holds: scheduler.launch reads the agent's
       // config when a run starts, so a run already in flight keeps the setup it launched with.
-      await this.update(a.id, { agentKind: checked.harness, model: checked.model, fundingSourceId: checked.fundingSourceId }, ctx.byAgentId);
+      // Approving (or editing) the card is the owner's confirmation of a move from a plan to pay-as-you-go (BOS-3335).
+      await this.update(a.id, { agentKind: checked.harness, model: checked.model, fundingSourceId: checked.fundingSourceId }, ctx.byAgentId, { confirmFunding: true });
       return { afterRunId: running?.id ?? null };
     },
 
@@ -811,17 +812,22 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       return a!;
     },
 
-    /** Changes an agent, keeping each changed field with its old value. */
-    async update(agentId: string, patch: AgentPatch, byAgentId: string | null = null, opts2: { confirmFunding?: boolean } = {}) {
+    /**
+     * Changes an agent, keeping each changed field with its old value. `deriveFunding` is set only by the owner's
+     * own settings save (BOS-3335): a new model there re-picks "paid from" the same way the form shows it. Undo,
+     * a retro change and an approved card restore a stored source exactly, so they leave it alone.
+     */
+    async update(agentId: string, patch: AgentPatch, byAgentId: string | null = null, opts2: { confirmFunding?: boolean; deriveFunding?: boolean } = {}) {
       const before = await agent(agentId);
       // BOS-3335: a new model without a new source re-picks "paid from" the same way the Agents page does, so a
       // stored source that can't pay for the new model is never left behind. A company with no sources to pick
       // from (never set up, or a choice made without one) leaves it as it is.
-      if (patch.model && patch.model !== before.model && patch.fundingSourceId === undefined && before.fundingSourceId) {
+      if (opts2.deriveFunding && patch.model && patch.model !== before.model && patch.fundingSourceId === undefined && before.fundingSourceId) {
         const harness = patch.agentKind ?? before.agentKind;
-        const stillFits = (await fittingSources(before.companyId, harness, patch.model, before.fundingSourceId))[0]?.id === before.fundingSourceId;
+        const fits = await fittingSources(before.companyId, harness, patch.model, before.fundingSourceId);
+        const stillFits = fits[0]?.id === before.fundingSourceId;
         if (!stillFits) {
-          const pick = (await fittingSources(before.companyId, harness, patch.model, before.fundingSourceId))[0];
+          const pick = fits[0];
           if (!pick) throw noSourceForModel(patch.model, harness);
           patch = { ...patch, fundingSourceId: pick.id };
         }

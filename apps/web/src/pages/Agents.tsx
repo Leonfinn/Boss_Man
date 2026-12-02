@@ -412,12 +412,9 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
   const [form, setForm] = useState({ name: "", title: "", instructions: "", model: "", thinking: "", fundingSourceId: "", agentKind: "claude" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // A move from a plan to pay as you go asks for one more press before it saves (BOS-3335).
-  const [confirmPayg, setConfirmPayg] = useState(false);
   const fits = fundingFits(sources, lists);
   const nowFits = fitsFundingSources(form.agentKind, form.model, fits, form.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
-  const needsPayg = movesToPayAsYouGo(null, picked);
   // No source can pay: only when the company has sources to judge by. Without any, a hire is left as it was (BOS-3335).
   const noSource = fits.length > 0 && !!form.model.trim() && !picked;
   // The instructions box is kept in this browser as it is typed (DR-045); it goes once the hire goes
@@ -537,7 +534,7 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
         </div>
         <ThinkingField id="hire-thinking" value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
         <div className="field">
-          <FundingField id="hire-funding" model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => { setForm({ ...form, fundingSourceId }); setConfirmPayg(false); }} sources={sources} lists={lists} />
+          <FundingField id="hire-funding" model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => setForm({ ...form, fundingSourceId })} sources={sources} lists={lists} />
         </div>
       </div>
       <div className="field">
@@ -672,8 +669,10 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   };
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    // The model's own source is sent, so changing the model re-picks "paid from" on the same rule (BOS-3335).
-    const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, fundingSourceId: picked?.id ?? (form.fundingSourceId || null), agentKind: form.agentKind, workingHours: form.hours.on ? { days: [...form.hours.days].sort(), start: form.hours.start, end: form.hours.end, timeZone: form.hours.timeZone.trim() } : null };
+    // The model's own source is sent, so changing the model re-picks "paid from" on the same rule (BOS-3335). An
+    // untouched source (an agent stored with none still has none) is left out, so a routine save never sets one.
+    const nextSource = picked?.id ?? (form.fundingSourceId || null);
+    const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, ...(nextSource !== (a.fundingSourceId ?? null) ? { fundingSourceId: nextSource } : {}), agentKind: form.agentKind, workingHours: form.hours.on ? { days: [...form.hours.days].sort(), start: form.hours.start, end: form.hours.end, timeZone: form.hours.timeZone.trim() } : null };
     if (form.hours.on && !form.hours.days.length) {
       setNote({ ok: false, text: "Choose at least one day for the working hours." });
       return;

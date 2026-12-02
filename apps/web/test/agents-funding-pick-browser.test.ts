@@ -107,13 +107,18 @@ const SIZES = [
   { name: "phone-390", width: 390, height: 844, touch: true },
 ];
 
-describe.skipIf(!built)("BOS-3335 Paid from follows the model in a real browser", () => {
+// The browser is launched once for the file: a missing one skips the tests (which the merge gate fails unless the
+// file is on the skip list), never silently passes them.
+const browser = await launch();
+afterAll(async () => {
+  await browser?.close();
+});
+
+describe.skipIf(!built || !browser)("BOS-3335 Paid from follows the model in a real browser", () => {
   for (const s of SIZES) {
     it(`${s.name}: the picked source shows, fits, and the form doesn't scroll sideways`, async () => {
-      const browser = await launch();
-      if (!browser) return;
+      const ctx = await browser!.newContext({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, deviceScaleFactor: 1 });
       try {
-        const ctx = await browser.newContext({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, deviceScaleFactor: 1 });
         const page = await ctx.newPage();
         await page.goto(`${base}/#/agents/c1`, { waitUntil: "networkidle" });
         // Before: the agent list.
@@ -129,10 +134,11 @@ describe.skipIf(!built)("BOS-3335 Paid from follows the model in a real browser"
         expect(line, "the changed-source line is on the form").toBe(true);
         const overflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
         expect(overflow.sw, `page scroll width ${JSON.stringify(overflow)}`).toBeLessThanOrEqual(overflow.cw);
+        // Bring the Paid from field into view so the phone shot shows it, not just the top of the form.
+        await page.getByText("Paid from changed: Claude Max → Synthetic.").first().scrollIntoViewIfNeeded();
         await saveShot(`bos-3335-after-${s.name}.png`, page);
-        await ctx.close();
       } finally {
-        await browser.close();
+        await ctx.close();
       }
     }, 60_000);
   }
