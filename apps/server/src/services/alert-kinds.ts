@@ -118,6 +118,11 @@ export const ALERT_KINDS = {
   run_time_limit: {
     topRung: "owner",
   },
+  // sweeps.ts hungRuns (BOS-3363): a run silent past its hung limit on a connected runner was stopped and its work queued
+  // again. Boss Man already acted; the CEO hears of it and looks at the model if it repeats. One card per stopped run.
+  hung_run: {
+    topRung: "ceo",
+  },
   // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
   // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
   github_watch: {
@@ -378,8 +383,24 @@ export type AlertKind = keyof typeof ALERT_KINDS;
 
 export const ALERT_KIND_NAMES = Object.keys(ALERT_KINDS) as AlertKind[];
 
-/** DR-085: the wake a fault card sends, to its fixer and to the CEO. Waiting class; passes update holds (wake-classes.ts). */
+/**
+ * DR-085: the wake a fault card sends, to its fixer and to the CEO. Waiting class. BOS-3363: an update hold holds it like
+ * any work wake (it started a new run during a runner update hold on 2 Dec 18:36); it starts after the swap, and the
+ * ledger's receipt does not count the wait against it (stuck-ledger.ts receipts).
+ */
 export const FAULT_REASON = "fault";
+/**
+ * BOS-3363: the wake of a fault card about an update itself (stuck-ledger.ts "update-wait-overdue"). It passes update
+ * holds (wake-classes.ts PASSES_UPDATE_HOLD): the hold is what it reports, so holding it would hide the stall.
+ */
+export const UPDATE_FAULT_REASON = "update fault";
+/** The fault kinds whose wakes pass an update hold: they report on the update the hold waits for. */
+const UPDATE_FAULT_KINDS: readonly string[] = ["update-wait-overdue"];
+/** The wake reason for a fault card, from its stored context (stuck-ledger.ts FaultContext). */
+export const faultWakeReason = (context: unknown): typeof FAULT_REASON | typeof UPDATE_FAULT_REASON => {
+  const kind = (context as { fault?: { kind?: unknown } } | null)?.fault?.kind;
+  return typeof kind === "string" && UPDATE_FAULT_KINDS.includes(kind) ? UPDATE_FAULT_REASON : FAULT_REASON;
+};
 /** DR-085: the CEO's answer that says a fault card was a false alarm; counted in detector_tallies.closed_not_fault. */
 export const NOT_A_FAULT = "Not a fault";
 /** A stuck-work fault card (DR-085): it starts with a fixer, skips the Scrum Master, and a held wake is not delivered. */

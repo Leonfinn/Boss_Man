@@ -21,6 +21,10 @@ import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { activeWaits, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
+import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
+
+/** The reasons the scheduler writes on a wake an update or wrap-up hold keeps queued (maintenance.ts holdReasonFor). */
+const UPDATE_HOLD_REASONS: readonly string[] = [HOLD_REASON, WRAPUP_HOLD_REASON];
 import type { ClearWhen } from "./alert-clearing.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
 import { HANDOVER_KINDS, HANDOVER_RULES, startHandoverKinds, type HandoverKind } from "./stuck-ledger-handover.js";
@@ -408,6 +412,13 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       if (!del || del.failed || ladder.parked || del.rung !== ladder.rung) continue;
       const [w] = await db.select().from(wakes).where(eq(wakes.id, del.wakeId));
       let why: string | null = null;
+      // BOS-3363: a fault wake an update hold holds (scheduler.ts marks it queued with the hold's reason) starts after the
+      // swap; that is not a failed delivery. Its clock restarts while it waits, so it gets its full QUEUED_RECEIPT_MIN once
+      // the hold lifts. A hold that outlives its own end is reported by the update-wait-overdue fault, which passes.
+      if (w && w.status === "queued" && UPDATE_HOLD_REASONS.includes(w.statusReason ?? "")) {
+        await db.update(decisions).set({ context: mergeContext({ ladder: { ...ladder, delivery: { ...del, at: t.toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+        continue;
+      }
       if (!w) why = "its wake is no longer on record";
       else if (w.status === "dropped" && w.statusReason !== SUPERSEDED) why = `its wake was dropped (${w.statusReason ?? "no reason given"})`;
       else if (w.status === "deferred") why = `its wake was held (${w.statusReason ?? "no reason given"})`;

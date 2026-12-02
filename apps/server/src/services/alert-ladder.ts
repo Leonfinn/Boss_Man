@@ -24,7 +24,7 @@ import type { LintOverrideInput } from "./lint-override.js";
 import type { HostFacts } from "./steps.js";
 import type { Addon, AddonFacts } from "./addons.js";
 import { mergeContext } from "./decision-context.js";
-import { type AlertCause, type AlertKind, type AlertRung, FAULT_REASON, isAlertKind, isFaultLadder, kindCeiling, kindRow, kindStart, NOT_A_FAULT } from "./alert-kinds.js";
+import { type AlertCause, type AlertKind, type AlertRung, faultWakeReason, isAlertKind, isFaultLadder, kindCeiling, kindRow, kindStart, NOT_A_FAULT } from "./alert-kinds.js";
 import { ALERT_REASON, SCRUM_MASTER_DUTY, WATCHDOG_REWAKE_REASON, WatchdogError, watchdogPausedUntil, type watchdogService } from "./watchdog.js";
 
 /** The most a card waits with the CEO, counted from when it was raised, whether or not a CEO run has started (BOS-180). */
@@ -376,12 +376,12 @@ export function alertLadder(
       if (!moved.length) return null;
       // High priority: the owner would otherwise have been told now, quiet hours or not.
       // Every card waiting on the CEO shares one ticketless "decision" wake (or the CEO's live run), so a busy CEO is woken once for all of them (BOS-180).
-      // DR-085: a fault card wakes with its own reason instead, on the ticket for the fixer and ticketless for the CEO. That
-      // reason passes update holds, and it is not the reply lane, whose "ceo reply" wake an update can hold.
+      // DR-085: a fault card wakes with its own reason instead, on the ticket for the fixer and ticketless for the CEO. It is
+      // not the reply lane. BOS-3363: an update hold holds it, except a fault about the update itself ("update fault").
       const w = await deps.notify(
         h.agent.id,
         fault
-          ? { ticketId: rung === "fixer" ? ladder.ticketId : null, reason: FAULT_REASON, priority: 3, note: note(rung, d, next, minutes) }
+          ? { ticketId: rung === "fixer" ? ladder.ticketId : null, reason: faultWakeReason(d.context), priority: 3, note: note(rung, d, next, minutes) }
           : rung === "ceo"
             ? { ticketId: null, reason: "decision", priority: 3, replyLane: true, note: note(rung, d, next, minutes) }
             : { ticketId: ladder.ticketId, reason: ALERT_REASON, priority: 3, note: note(rung, d, next, minutes) },
@@ -469,7 +469,7 @@ export function alertLadder(
     if (!moved) return false;
     // High priority, as a hand-over: it waited for the CEO, so quiet hours must not delay it further.
     const fault = isFaultLadder(ladder);
-    const w = await deps.notify(ceo.id, fault ? { ticketId: null, reason: FAULT_REASON, priority: 3, note: note("ceo", d, next, minutes) } : { ticketId: null, reason: "decision", priority: 3, replyLane: true, note: note("ceo", d, next, minutes) });
+    const w = await deps.notify(ceo.id, fault ? { ticketId: null, reason: faultWakeReason(d.context), priority: 3, note: note("ceo", d, next, minutes) } : { ticketId: null, reason: "decision", priority: 3, replyLane: true, note: note("ceo", d, next, minutes) });
     // DR-085: the receipt for a fault card offered again; a held or dropped one is caught by the ledger's next pass.
     if (fault) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung: "ceo", at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
     await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: ceo.id, decisionId: d.id, reason: "the CEO can take it again", summary: `Alert handed to ${ceo.name}: the CEO can take it again` });
