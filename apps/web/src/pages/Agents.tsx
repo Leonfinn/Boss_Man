@@ -537,7 +537,7 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
           <label htmlFor="hire-model">Model</label>
           <ModelPicker id="hire-model" value={form.model} onChange={(model) => setForm({ ...form, model })} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
           <small className="muted">{tpl ? `Suggested: a ${tpl.modelTier} model. ` : ""}Blank uses the agent's default.</small>
-          <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} model={form.model} />
+          <UnpricedNote kind={picked?.kind} model={form.model} />
         </div>
         <ThinkingField id="hire-thinking" value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
         <div className="field">
@@ -733,7 +733,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
             <div className="field">
               <label htmlFor={`model-${a.id}`}>Model</label>
               <ModelPicker id={`model-${a.id}`} value={form.model} onChange={(model) => { setForm({ ...form, model }); setConfirmPayg(false); }} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
-              <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} model={form.model} />
+          <UnpricedNote kind={picked?.kind} model={form.model} />
             </div>
             <ThinkingField id={`thinking-${a.id}`} value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
             <FundingField id={`funding-${a.id}`} model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => { setForm({ ...form, fundingSourceId }); setConfirmPayg(false); }} sources={sources} lists={lists} before={a.fundingSourceId} />

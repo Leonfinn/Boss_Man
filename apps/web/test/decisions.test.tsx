@@ -694,6 +694,7 @@ describe("model change cards (BOS-128)", () => {
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
         { id: "f2", name: "Ollama Cloud", kind: sourceKind.current, provider: "ollama" },
       ]), { status: 200, headers: { "content-type": "application/json" } });
+      if (String(url).endsWith("/models")) return new Response(JSON.stringify({ runner: {}, api: [] }), { status: 200, headers: { "content-type": "application/json" } });
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetch);
@@ -701,11 +702,13 @@ describe("model change cards (BOS-128)", () => {
     const card = modelChange({ context: { type: "model_change", before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1" }, proposed: { harness: "opencode", provider: "ollama", model: "kimi-k3.1-pro", fundingSourceId: "f2" } } });
     render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(screen.getByText(warning)).toBeTruthy());
-    // Editing onto the subscription source takes the warning away.
+    // Editing the model re-picks "Paid from" (BOS-3335), so the source and the warning follow the new model.
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(screen.getByLabelText("Harness")).toBeTruthy());
-    fireEvent.change(screen.getByLabelText("Paid from"), { target: { value: "f1" } });
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
     expect(screen.queryByText(warning)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
+    expect(screen.getByText(warning)).toBeTruthy();
   });
 
   it("refuses an edited model the account can't serve before sending it (BOS-477)", async () => {
