@@ -159,6 +159,7 @@ import { emailSettingsRoutes } from "./routes/email-settings.js";
 import { weeklySummaryRoutes } from "./routes/weekly-summary.js";
 import { weeklySummaryService } from "./services/weekly-summary.js";
 import { PENPOT_ENV, penpotRoutes } from "./routes/penpot.js";
+import { netguardExtrasRoutes } from "./routes/netguard-extras.js";
 import { mailerService } from "./services/mailer.js";
 import { wikiRoutes } from "./routes/wiki.js";
 import { skillRoutes } from "./routes/skills.js";
@@ -2142,6 +2143,7 @@ export async function buildApp(opts: AppOptions) {
     weeklySummaryRoutes(owner, { weekly: weeklySummary, mailer });
     // BOS-1582: Settings → Tools → Penpot, one form for the four Penpot secrets.
     penpotRoutes(owner, { db, secretsSvc });
+    netguardExtrasRoutes(owner, { db, launch, lookup: opts.lookup });
 
     /** Issues the company's runner token. It is shown once; issuing again replaces it. */
     owner.post("/api/companies/:id/runner", async (req, reply) => {
