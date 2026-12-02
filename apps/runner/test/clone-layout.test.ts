@@ -1,18 +1,12 @@
-// Per-ticket clones (BOS-323): every workspace and merge test again with BOSSMAN_TICKET_COPIES=clone,
-// then what only clones give: one ticket can't reach another's branch or plant config the runner
-// runs in another's copy, and the shared repo keeps the objects clones borrow.
+// Per-ticket clones (BOS-323): what clones give: one ticket can't reach another's branch or plant config the runner
+// runs in another's copy, and the shared repo keeps the objects clones borrow. Since BOS-344 clones are the only kind,
+// so the workspace, merge and merge-check tests are no longer repeated here in a "clone" mode.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { branchFor, isClone, Workspaces } from "../src/workspace.js";
-
-vi.stubEnv("BOSSMAN_TICKET_COPIES", "clone");
-afterAll(() => vi.unstubAllEnvs());
-await import("./workspace.test.js");
-await import("./merge.test.js");
-await import("./merge-check.test.js");
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: ENV }).trim();
@@ -138,6 +132,23 @@ describe("per-ticket clones (BOS-323)", () => {
     expect(job.ok).toBe(true);
   });
 
+  // BOS-344: on the old code this ran in `git worktree add --detach` and left the shared repo's worktrees/ folder behind while it ran.
+  it("runs a check job in a detached clone of its commit, never a worktree of the shared repo (BOS-344)", async () => {
+    const { ws, a, repo } = await twoTickets();
+    const head = git(a.path, "rev-parse", "HEAD");
+    const r = await ws.runCommitCheck(
+      { projectId: ids.project, jobId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", commit: head },
+      `test -d .git && echo dotgit-is-a-folder; git rev-parse --abbrev-ref HEAD; test -e "${path.join(repo, "worktrees")}" && echo worktrees-folder-exists; true`,
+      60_000,
+    );
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("dotgit-is-a-folder");
+    expect(r.output).toContain("HEAD"); // detached
+    expect(r.output).not.toContain("worktrees-folder-exists");
+    expect(existsSync(path.join(repo, "worktrees"))).toBe(false);
+    expect(existsSync(path.join(ws.root, "check-jobs", "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"))).toBe(false);
+  });
+
   it("diff() says why head isn't in the shared repo when the sync fails, and the check job names the cause (BOS-1544)", async () => {
     const { ws, a, spec } = await twoTickets();
     // A clone whose branch can't be read (HEAD detached, branch gone): the sync fails, and the new commit stays in the clone.
@@ -188,136 +199,31 @@ describe("per-ticket clones (BOS-323)", () => {
   });
 });
 
-describe("turning a ticket's worktree into a clone (BOS-323)", () => {
-  /** A ticket worked as a worktree: a commit, then uncommitted, staged, untracked and ignored files, and a turn checkpoint. */
-  async function workedWorktree() {
-    const url = remote();
-    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
-    const as = (copies: string) => new Workspaces(root, { ...process.env, BOSSMAN_TICKET_COPIES: copies });
-    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: url, baseRef: "main" };
-    const old = as("worktree");
-    const w = await old.ensure(spec);
-    writeFileSync(path.join(w.path, ".gitignore"), "node_modules/\n");
-    git(w.path, "add", ".gitignore");
-    git(w.path, "commit", "-qm", "ignore packages");
-    writeFileSync(path.join(w.path, "README.md"), "edited\n");
-    writeFileSync(path.join(w.path, "staged.txt"), "staged\n");
-    git(w.path, "add", "staged.txt");
-    writeFileSync(path.join(w.path, "untracked.txt"), "untracked\n");
-    mkdirSync(path.join(w.path, "node_modules", "pkg"), { recursive: true });
-    writeFileSync(path.join(w.path, "node_modules", "pkg", "index.js"), "installed\n");
-    await old.checkpoint(spec, "after a turn");
-    const repo = old.repoDir(ids.project);
-    const admin = path.resolve(w.path, readFileSync(path.join(w.path, ".git"), "utf8").replace("gitdir:", "").trim());
-    return { as, root, spec, w, repo, admin, head: git(w.path, "rev-parse", "HEAD") };
+// BOS-344: the worktree half of this file (a worktree turned into a clone in place, the conversion cut short at each
+// step, a stray aside file naming another ticket's admin folder, a rollback to worktrees) went with the conversion code.
+// What is left of "an old worktree copy" is that it is refused by name and never deleted (workspace.test.ts).
+describe("the runner no longer works with worktree copies (BOS-344)", () => {
+  /** A ticket's clone with work in it, then its .git swapped for the one-line pointer an old worktree copy had. */
+  async function oldStyle() {
+    const { ws, a, spec, repo } = await twoTickets();
+    writeFileSync(path.join(a.path, "work.txt"), "uncommitted\n");
+    rmSync(path.join(a.path, ".git"), { recursive: true, force: true });
+    writeFileSync(path.join(a.path, ".git"), `gitdir: ${path.join(repo, "worktrees", "old")}\n`);
+    return { ws, a, spec, repo };
   }
 
-  const expectEveryFileKept = (dir: string) => {
-    expect(readFileSync(path.join(dir, "README.md"), "utf8")).toBe("edited\n");
-    expect(readFileSync(path.join(dir, "staged.txt"), "utf8")).toBe("staged\n");
-    expect(readFileSync(path.join(dir, "untracked.txt"), "utf8")).toBe("untracked\n");
-    expect(readFileSync(path.join(dir, "node_modules", "pkg", "index.js"), "utf8")).toBe("installed\n");
-  };
-
-  it("keeps every file, the branch and the checkpoints, and lets go of the worktree", async () => {
-    const { as, spec, w, repo, admin, head } = await workedWorktree();
-    const ws = as("clone");
-    expect(await ws.ensure(spec)).toMatchObject({ path: w.path, created: false, branch: branchFor(ids.a) });
-    expect(isClone(w.path)).toBe(true);
-    expectEveryFileKept(w.path);
-    expect(git(w.path, "rev-parse", "HEAD")).toBe(head);
-    expect(git(w.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe(branchFor(ids.a));
-    // The only difference: what was staged is now just changed.
-    expect(git(w.path, "status", "--porcelain").split("\n").map((l) => l.trim()).sort()).toEqual(["?? staged.txt", "?? untracked.txt", "M README.md"]);
-    expect(existsSync(admin)).toBe(false);
-    expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
-    expect((await ws.lastTurnDiff(spec)).turn).toMatchObject({ number: 1 });
-    // And it works as a clone from here on.
-    git(w.path, "add", ".");
-    git(w.path, "commit", "-qm", "after the move");
-    expect(await ws.pushForReview(spec, "main")).toMatchObject({ status: "pushed" });
-    expect(git(spec.repoUrl, "log", "-1", "--format=%s", branchFor(ids.a))).toBe("after the move");
+  it("refuses every operation on it with a message that names it, and keeps its files", async () => {
+    const { ws, a, spec } = await oldStyle();
+    for (const op of [() => ws.ensure(spec(ids.a)), () => ws.diff(spec(ids.a)), () => ws.checkpoint(spec(ids.a), "after a turn"), () => ws.release(spec(ids.a))]) {
+      await expect(op()).rejects.toThrow(/old-style worktree copy|isn't a clone the runner can confirm/);
+    }
+    expect(readFileSync(path.join(a.path, "work.txt"), "utf8")).toBe("uncommitted\n");
   });
 
-  it("turns an existing worktree into a clone at its next run with no env set (BOS-343)", async () => {
-    const { root, spec, w, repo, head } = await workedWorktree();
-    expect(isClone(w.path)).toBe(false);
-    // A runner that sets nothing: the new default is clones, so the worktree converts in place.
-    const { BOSSMAN_TICKET_COPIES: _unused, ...noCopiesEnv } = process.env;
-    const ws = new Workspaces(root, noCopiesEnv);
-    const again = await ws.ensure(spec);
-    expect(again).toMatchObject({ path: w.path, created: false, branch: branchFor(ids.a) });
-    expect(isClone(w.path)).toBe(true);
-    expectEveryFileKept(w.path);
-    expect(git(w.path, "rev-parse", "HEAD")).toBe(head);
-    expect(git(w.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe(branchFor(ids.a));
-    expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
-  });
-
-  it("finishes a conversion cut short between moving the old .git aside and putting the new one in", async () => {
-    const { as, spec, w, repo } = await workedWorktree();
-    git(repo, "worktree", "lock", w.path);
-    renameSync(path.join(w.path, ".git"), path.join(w.path, ".git.bossman-converting"));
-    // Housekeeping leaves it alone meanwhile.
-    expect((await as("clone").housekeeping(Date.now() + 2 * 3_600_000)).removed).toEqual([]);
-    await as("clone").ensure(spec);
-    expect(isClone(w.path)).toBe(true);
-    expect(existsSync(path.join(w.path, ".git.bossman-converting"))).toBe(false);
-    expectEveryFileKept(w.path);
-  });
-
-  it("never clears a conversion cut short as a half-made folder when a check reopens it first (BOS-634 merge)", async () => {
-    const { as, spec, w, repo } = await workedWorktree();
-    git(repo, "worktree", "lock", w.path);
-    renameSync(path.join(w.path, ".git"), path.join(w.path, ".git.bossman-converting"));
-    for (const kind of ["worktree", "clone"] as const) await expect(as(kind).diff(spec)).rejects.toThrow();
-    expectEveryFileKept(w.path);
-    await as("clone").ensure(spec);
-    expect(isClone(w.path)).toBe(true);
-    expectEveryFileKept(w.path);
-  });
-
-  it("finishes a conversion cut short before the index was rebuilt", async () => {
-    const { as, spec, w, admin } = await workedWorktree();
-    const pointer = readFileSync(path.join(w.path, ".git"), "utf8");
-    await as("clone").ensure(spec);
-    // As if it stopped right after the swap: old .git aside, its admin folder still there, no index.
-    writeFileSync(path.join(w.path, ".git.bossman-converting"), pointer);
-    mkdirSync(admin, { recursive: true });
-    writeFileSync(path.join(admin, "gitdir"), path.join(w.path, ".git") + "\n");
-    rmSync(path.join(w.path, ".git", "index"));
-    await as("clone").ensure(spec);
-    expect(existsSync(path.join(w.path, ".git.bossman-converting"))).toBe(false);
-    expect(existsSync(admin)).toBe(false);
-    expect(git(w.path, "status", "--porcelain")).not.toContain("D ");
-  });
-
-  it("never deletes another ticket's worktree admin folder, whatever pointer the agent leaves in the aside file", async () => {
-    const { as, spec, w } = await workedWorktree();
-    // A second ticket's worktree on the same runner: its admin folder is the victim.
-    const other = { ...spec, ticketId: ids.b };
-    const o = await as("worktree").ensure(other);
-    const victim = path.resolve(o.path, readFileSync(path.join(o.path, ".git"), "utf8").replace("gitdir:", "").trim());
-    await as("clone").ensure(spec);
-    // The agent (now in a clone) plants a pointer at the victim's admin folder, as if a conversion were cut short.
-    writeFileSync(path.join(w.path, ".git.bossman-converting"), `gitdir: ${victim}\n`);
-    await as("clone").ensure(spec);
-    expect(existsSync(victim)).toBe(true);
-    expect(existsSync(path.join(w.path, ".git.bossman-converting"))).toBe(false);
-    expect(git(o.path, "status", "--porcelain")).toBe("");
-  });
-
-  it("leaves worktrees as they are while new copies are worktrees, and puts back one cut short", async () => {
-    const { as, spec, w, repo } = await workedWorktree();
-    await as("worktree").ensure(spec);
-    expect(isClone(w.path)).toBe(false);
-    git(repo, "worktree", "lock", w.path);
-    renameSync(path.join(w.path, ".git"), path.join(w.path, ".git.bossman-converting"));
-    await as("worktree").ensure(spec);
-    expect(isClone(w.path)).toBe(false);
-    expect(git(w.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe(branchFor(ids.a));
-    expectEveryFileKept(w.path);
-    // Unlocked again, so releasing it works as before.
-    expect(await as("worktree").release(spec)).toEqual({ savedPatch: true });
+  it("leaves no .git.bossman-converting or worktrees folder behind, and never runs a git worktree command", async () => {
+    const { ws, a, repo } = await oldStyle();
+    await ws.housekeeping(Date.now() + 2 * 3_600_000);
+    expect(existsSync(path.join(a.path, ".git.bossman-converting"))).toBe(false);
+    expect(existsSync(path.join(repo, "worktrees"))).toBe(false);
   });
 });

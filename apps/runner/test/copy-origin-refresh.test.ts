@@ -46,15 +46,15 @@ const ID_ENV = { GIT_AUTHOR_NAME: ID.NAME, GIT_AUTHOR_EMAIL: ID.EMAIL, GIT_COMMI
 
 afterEach(() => vi.restoreAllMocks());
 
-for (const copies of ["worktree", "clone"] as const) {
+// BOS-344: the worktree arm of this loop is gone with the worktrees; the loop stays one element long so the suite's body keeps its shape.
+for (const copies of ["clone"] as const) {
   describe(`a ticket's ${copies} gets a fresh origin (BOS-853)`, () => {
     async function setup() {
       const url = upstream();
-      // The worktree arm is pinned (BOS-343): this suite covers the worktree layer, and unset now means a clone.
-      const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")), { ...process.env, BOSSMAN_TICKET_COPIES: copies === "clone" ? "clone" : "worktree" });
+      const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
       const spec = { projectId: ids.project, ticketId: ids.ticket, repoUrl: url, baseRef: "main" };
       const dir = (await ws.ensure(spec)).path;
-      expect(isClone(dir)).toBe(copies === "clone");
+      expect(isClone(dir)).toBe(true);
       return { url, ws, spec, dir, repo: ws.repoDir(ids.project) };
     }
 
@@ -84,8 +84,8 @@ for (const copies of ["worktree", "clone"] as const) {
         expect(git(dir, "rev-parse", "refs/remotes/origin/main")).toBe(git(repo, "rev-parse", "refs/remotes/origin/main"));
         expect(git(dir, "rev-parse", "refs/remotes/origin/main")).toBe(tip);
       }
-      // A worktree's fetch writes into the shared repo itself: it must bring nothing but origin's branches there. git 2.48+
-      // also records origin's HEAD on fetch (remote.<name>.followRemoteHEAD): a symbolic ref to origin/main, not a branch.
+      // The shared repo must hold nothing but origin's branches. git 2.48+ also records origin's HEAD on fetch
+      // (remote.<name>.followRemoteHEAD): a symbolic ref to origin/main, not a branch.
       const fetched = git(repo, "for-each-ref", "--format=%(refname) %(symref)", "refs/remotes/origin/").split("\n").filter((l) => !l.startsWith("refs/remotes/origin/HEAD refs/remotes/origin/"));
       expect(fetched.map((l) => l.trim())).toEqual(["refs/remotes/origin/main"]);
       // Without the runner's config the same fetch goes to the upstream address and fails, as it did before BOS-853.
@@ -183,7 +183,7 @@ for (const copies of ["worktree", "clone"] as const) {
 
     it("puts no credential in the session's env or the copy's config, and a push from the copy changes no ref", async () => {
       const url = upstream();
-      const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")), { ...process.env, BOSSMAN_TICKET_COPIES: copies === "clone" ? "clone" : "" });
+      const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")), { ...process.env });
       const spec = { projectId: ids.project, ticketId: ids.ticket, repoUrl: url, baseRef: "main" };
       const token = "ghp_bos853notarealtoken";
       const dir = (await ws.ensure(spec, { GIT_TOKEN: token })).path;

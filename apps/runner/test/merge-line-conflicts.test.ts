@@ -40,13 +40,15 @@ async function origin(files: Record<string, string>) {
   git(seed, "add", ".");
   git(seed, "commit", "-qm", "init");
   git(seed, "push", "-q", "origin", "HEAD:main");
-  const ws = new Workspaces(tmp("bm-ws-root-"), { ...process.env, BOSSMAN_TICKET_COPIES: "worktree" });
+  const ws = new Workspaces(tmp("bm-ws-root-"));
   const ensure = (ticketId: string) => ws.ensure({ projectId: project, ticketId, repoUrl: bare, baseRef: "main" });
   const commit = async (ticketId: string, file: string, content: string) => {
     const w = await ensure(ticketId);
     writeFileSync(path.join(w.path, file), content);
     git(w.path, "add", ".");
     git(w.path, "commit", "-qm", `work on ${file}`);
+    // A clone's commits reach the shared repo, where other tickets' merges read them, at a turn's end.
+    await ws.checkpoint({ projectId: project, ticketId }, "after a turn");
   };
   return { ws, bare, ensure, commit, mainSha: () => git(bare, "rev-parse", "main") };
 }
@@ -88,7 +90,8 @@ describe("merge-line conflicts on the runner (BOS-1411)", () => {
     await o.commit(A, "src/app.ts", "1\n2\n3\n4\nFIVE-BY-A\n6\n7\n8\n9\n10\n");
     const mine = await o.ensure(B);
     // B carries C's whole branch (as a stack would): merging C says nothing, so C is skipped.
-    git(mine.path, "merge", "-q", "--no-edit", `bossman/${C}`);
+    git(mine.path, "fetch", "-q", "shared");
+    git(mine.path, "merge", "-q", "--no-edit", `shared/bossman/${C}`);
     writeFileSync(path.join(mine.path, "src/app.ts"), "1\n2\n3\n4\nFIVE-BY-B\n6\n7\n8\n9\n10\n");
     git(mine.path, "add", ".");
     git(mine.path, "commit", "-qm", "work on src/app.ts");
