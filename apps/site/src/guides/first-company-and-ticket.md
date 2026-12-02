@@ -22,12 +22,31 @@ Boss Man creates the company's CEO agent and a paused Wiki Maintainer. If the la
 
 ## What will your team work on?
 
-Pick one:
+Pick your company's purpose, one of four:
 
-- **Documents, research and writing**: reports, research, plans and other written work. The agents write their results in your company's **Wiki**. This is the default.
-- **Code in a git repository**: the agents change code in a repository on GitHub or Gitea.
+- **Code on git**: the agents change software in a git repository on GitHub or Gitea, with checks before it merges.
+- **Documents and wiki**: the agents research and write, and their results live in your company's **Wiki**.
+- **Homelab and operations**: the agents change the machines and services you run at home.
+- **Media (preview)**: the agents prepare writing and designs. Large files such as video are handed over as links for now.
 
-A project is one stream of work with its own task board, such as "Client reports". Type a **Project name** and choose **Add the project**. You can change your choice later in **Settings**. For what a documents company sees and skips, see [Using Boss Man for work that isn't code](/guides/work-that-isnt-code).
+The purpose fills in a list of toggles for the company, such as whether this guide shows the git and checks steps and which roles the Hire form lists first. Only **Code on git** shows the **A git token** and **Checks before merging** steps. You can change the purpose, or any toggle on its own, later in **Settings → Company → Purpose and toggles**. There, a new purpose first lists the toggles it would change, and nothing changes until you confirm.
+
+### Your starter team
+
+Once you pick a purpose, a **Your starter team** card appears under it. It lists a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer, plus the roles your purpose adds:
+
+| Purpose | Roles it adds |
+|---|---|
+| Code on git | Senior Developer (who is also the second reviewer) and Security Reviewer |
+| Documents and wiki | Writer |
+| Homelab and operations | Infrastructure Engineer |
+| Media (preview) | Designer and Writer |
+
+Every role is ticked. Untick anyone you don't want, then choose **Hire the starter team**. They all run on the same account as your CEO, and the Wiki Maintainer starts running. The second reviewer reads medium-risk work, so it no longer waits for the CEO. When the whole team is in, the card says "Your starter team is set up". To hire others later, see [Hiring your first team](/guides/hiring-your-first-team).
+
+### The first project
+
+A project is one stream of work with its own task board, such as "Client reports". Type a **Project name** and choose **Add the project**. For what a company with no code sees and skips, see [Using Boss Man for work that isn't code](/guides/work-that-isnt-code).
 
 If you picked code, the project also needs its repository. Paste its address into **Git repo**, for example `https://github.com/you/repo.git`. Under **When work is approved**, choose **Merge into the default branch** or **Open a pull request**. Choose the pull request option if your default branch only accepts pull requests. New to repos, branches and pull requests? See [Code words for owners](/guides/code-words).
 
