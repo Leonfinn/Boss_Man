@@ -3,7 +3,7 @@
 // ended wakes the agent again on the same ticket with the message instead.
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
+import { activity, agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
 import type { runnersService } from "./runners.js";
 
@@ -257,14 +257,50 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
      */
     async costEvents(runId: string) {
       const { run } = await load(runId);
+      // BOS-3313: the live read returned nothing for either run. This reads every cost row by type and compares the
+      // run id in code instead of `payload->>'runId' = runId` in SQL, where one stored row whose json runId is not
+      // plain canonical text (an older server, a padded or upper-case id) can abort the whole statement. `run.cost`
+      // and `run.ended` are rare, so the type filter keeps it a small read; a payload that does not name this run is
+      // dropped here.
       const rows = await db
         .select({ seq: runnerEvents.seq, type: runnerEvents.type, payload: runnerEvents.payload, at: runnerEvents.occurredAt })
         .from(runnerEvents)
-        .where(and(sql`(${runnerEvents.payload}->>'runId') = ${runId}`, inArray(runnerEvents.type, ["run.cost", "run.ended"])))
+        .where(inArray(runnerEvents.type, ["run.cost", "run.ended"]))
         .orderBy(asc(runnerEvents.seq));
+      const bare = runId.toLowerCase().replace(/-/g, "");
+      const items = rows
+        .filter((r) => {
+          // PGlite and node-postgres can differ on whether jsonb comes back parsed; accept both.
+          let payload = r.payload as unknown;
+          if (typeof payload === "string") {
+            try {
+              payload = JSON.parse(payload);
+            } catch {
+              return false;
+            }
+          }
+          const id = payload && (payload as { runId?: unknown }).runId;
+          if (typeof id !== "string") return false;
+          // The same uuid written another way (upper case, braces, a urn: prefix) is still this run: the canonical
+          // text, its hex only, or a prefix in front of it. A different id, even one ending in this hex, is not.
+          const text = id.trim().toLowerCase();
+          const hex = text.replace(/[{}-]/g, "");
+          return text === runId || hex === bare || hex.endsWith(bare) || text.endsWith(`/${bare}`);
+        })
+        .map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload }));
+      // BOS-3313, why a per-turn row can be missing: say so on the read itself rather than showing a short list
+      // as if the run never reported that turn. Kept to the code and the event's position, never the error text.
+      const lost = await db
+        .select({ detail: activity.detail })
+        .from(activity)
+        .where(eq(activity.kind, "run_cost_lost"))
+        .orderBy(asc(activity.at));
       return {
         run: { id: run.id, companyId: run.companyId, model: run.model, inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens },
-        items: rows.map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload })),
+        items,
+        lostEvents: lost
+          .filter((l) => (l.detail as { runId?: unknown } | null)?.runId === runId)
+          .map((l) => ({ type: (l.detail as { type?: string })?.type ?? null, seq: (l.detail as { seq?: number })?.seq ?? null })),
       };
     },
 

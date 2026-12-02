@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import type { RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, costEvents, runners, runs } from "../src/db/schema.js";
+import { agents, costEvents, runnerEvents, runners, runs } from "../src/db/schema.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -69,6 +69,44 @@ describe("run transcripts (R43)", () => {
     expect(got.items.map((i: { event: { costMicrosDelta?: number } }) => i.event.costMicrosDelta ?? null)).toEqual([120_000, 80_000, null]);
     expect(got.items.at(-1).event.usage).toMatchObject({ inputTokens: 41_000, outputTokens: 3_000 });
     expect((await c.get(`/api/runs/${randomUUID()}/cost-events`)).statusCode).toBe(404);
+  });
+
+  it("still reads a run's cost rows when another stored event names the runId in a non-canonical form (BOS-3313)", async () => {
+    const c = await setup();
+    const fs = (await c.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: c.cookie }, payload: { name: "API", kind: "api_payg", provider: "anthropic" } })).json();
+    const runId = randomUUID();
+    await c.emit({ type: "run.started", runId, agentId: c.ceo.id, acpSessionId: "s1", model: "claude-opus-4-5" });
+    await c.emit({ type: "run.cost", runId, fundingSourceId: fs.id, costMicrosDelta: 120_000, model: "claude-opus-4-5" });
+    // An event stored with the run's id written another way (an older server or a re-sent batch). The SQL comparison
+    // could not tell it up, and it must neither be dropped from this run nor make the whole cost read fail.
+    await c.db.insert(runnerEvents).values({
+      runnerId: (await c.db.select().from(runners).limit(1))[0]!.id,
+      seq: 9_999,
+      type: "run.cost",
+      payload: { type: "run.cost", runId: `urn:${runId}`, fundingSourceId: fs.id, costMicrosDelta: 5_000, model: "claude-opus-4-5" },
+      occurredAt: new Date(),
+    });
+
+    const got = (await c.get(`/api/runs/${runId}/cost-events`)).json();
+    expect(got.items.map((i: { event: { costMicrosDelta?: number } }) => i.event.costMicrosDelta)).toContain(120_000);
+    expect((await c.get(`/api/runs/${randomUUID()}/cost-events`)).statusCode).toBe(404);
+  });
+
+  it("says when a run's cost event could not be recorded, so a short per-turn list has a reason (BOS-3313)", async () => {
+    const c = await setup();
+    const runId = randomUUID();
+    await c.emit({ type: "run.started", runId, agentId: c.ceo.id, acpSessionId: "s1", model: "claude-opus-4-5" });
+    // A run.cost whose apply fails for good (its funding source is gone) is kept and acked, and its cost is lost.
+    await c.runners.ingest((await c.db.select().from(runners).limit(1))[0]!, {
+      seq: 9_001,
+      at: new Date().toISOString(),
+      event: { type: "run.cost", runId, fundingSourceId: randomUUID(), costMicrosDelta: 7_000, model: "claude-opus-4-5" } as never,
+    });
+
+    const got = (await c.get(`/api/runs/${runId}/cost-events`)).json();
+    // This file's setup gives every minted run id a live row, so the list is not asserted empty here; the point is
+    // that the lost event is named.
+    expect(got.lostEvents).toEqual([{ type: "run.cost", seq: 9_001 }]);
   });
 
   it("lists finished runs newest first with their cost", async () => {
