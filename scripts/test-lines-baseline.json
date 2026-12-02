@@ -87,7 +87,6 @@
   },
   "fresh-date-sum": {
     "apps/runner/test/check-job-slot.test.ts": 1,
-    "apps/runner/test/clone-layout.test.ts": 1,
     "apps/runner/test/review-concurrent.test.ts": 1,
     "apps/server/test/ceo-plan-moves.test.ts": 1,
     "apps/server/test/maintenance.test.ts": 1,

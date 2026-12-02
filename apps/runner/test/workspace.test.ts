@@ -67,7 +67,8 @@ describe("git workspaces (R38)", () => {
     await expect(ws.ensure(spec)).rejects.toThrow(/old-style worktree copy/);
     await expect(ws.release(spec)).rejects.toThrow(/old-style worktree copy/);
     // Housekeeping, even long after, warns and keeps it (a copy "git no longer knows" used to be removed after ten minutes).
-    expect((await ws.housekeeping(Date.now() + 5 * 3_600_000)).removed).toEqual([]);
+    const later = Date.now();
+    expect((await ws.housekeeping(later + 5 * 3_600_000)).removed).toEqual([]);
     expect(readFileSync(path.join(w.path, "work.txt"), "utf8")).toBe("uncommitted\n");
   });
 

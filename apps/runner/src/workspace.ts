@@ -641,11 +641,13 @@ export class Workspaces {
    * repo's objects (no copy of history) and gets origin's branches and tags as they were last
    * fetched, so origin/<default> is current without a network call.
    */
-  private async initClone(repo: string, tmp: string) {
+  private async initClone(repo: string, tmp: string, checkJob = false) {
     // Clones borrow objects the shared repo might otherwise prune once nothing there points at them.
     await this.git(["config", "gc.pruneExpire", "never"], { cwd: repo });
-    // The recorded address, not the config's (BOS-332): an agent may have pointed origin elsewhere.
-    const url = await this.remoteUrl(repo);
+    // The recorded address, not the config's (BOS-332): an agent may have pointed origin elsewhere. A check job never
+    // fetches or pushes, and a check worker's repo (made from a bundle) has no address at all, so for a job the
+    // shared repo's own path stands in (a local path: it reaches no network).
+    const url = checkJob ? await this.remoteUrl(repo).catch(() => repo) : await this.remoteUrl(repo);
     rmSync(tmp, { recursive: true, force: true });
     mkdirSync(path.dirname(tmp), { recursive: true });
     await this.git(["init", "--quiet", tmp]);
@@ -668,9 +670,9 @@ export class Workspaces {
   private buildDir = (dir: string) => path.join(path.dirname(dir), `.${path.basename(dir)}.new`);
 
   /** A new copy of the shared repo at commit, as a clone: on branch, or detached when branch is null. */
-  private async makeClone(repo: string, dir: string, commit: string, branch: string | null) {
+  private async makeClone(repo: string, dir: string, commit: string, branch: string | null, checkJob = false) {
     const tmp = this.buildDir(dir);
-    await this.initClone(repo, tmp);
+    await this.initClone(repo, tmp, checkJob);
     await this.setHead(repo, tmp, commit, branch);
     await this.git(["reset", "--hard", "--quiet"], { cwd: tmp, repo });
     renameSync(tmp, dir);
@@ -1454,7 +1456,7 @@ export class Workspaces {
           throw new Error(`commit ${spec.commit.slice(0, 12)} isn't in this runner's shared repo, so there is nothing to check out. The code isn't at fault: the ticket's copy wasn't synced there (the runner's log says why: "Couldn't bring ticket ... over"), or on a check worker the bundle didn't carry it.`);
         }
         // A detached clone of exactly this commit (BOS-344), borrowing the shared repo's objects: the job writes only its own .git.
-        await this.makeClone(repo, dir, spec.commit, null);
+        await this.makeClone(repo, dir, spec.commit, null, true);
       });
       try {
         // BOS-1435: the machine's per-check caps (BOSSMAN_CHECK_THREADS / _MEMORY_MB), already bounded by checkLimitsEnv. The
