@@ -32,6 +32,8 @@ describe("templateInstructions (BOS-3299)", () => {
     expect(templateInstructions("not-a-template")).toBeNull();
     expect(templateInstructions("")).toBeNull();
     expect(templateInstructions("ceo")).toBeNull();
+    // KEEP_AS_IS is a choice, not a template, so it names no instructions.
+    expect(templateInstructions(KEEP_AS_IS)).toBeNull();
   });
 });
 
