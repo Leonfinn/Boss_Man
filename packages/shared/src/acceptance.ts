@@ -45,6 +45,26 @@ const tokens = (s: string) => norm(s).split(/[^a-z0-9]+/).filter((w) => w.length
 
 const PASS = /\b(pass|passed|passes|passing|ok|done|yes|green|✓|✔)\b/i;
 const FAIL = /\b(fail|failed|fails|failing|broken|red|✗|✘)\b/i;
+const VERDICT_WORDS = /\b(?:pass|passed|passes|passing|ok|done|yes|green|fail|failed|fails|failing|broken|red)\b/gi;
+
+/**
+ * BOS-3344: a sentence that restates a criterion carries the criterion's own verdict words, which are not a verdict.
+ * BOS-2659's criterion "no GitHub run fails on a guard ... that the quick check passed" was closed with that sentence
+ * plus ": pass", the "fails" it restated outvoted the pass, and Boss Man opened a follow-up for a check that passed.
+ * So each verdict word the criterion holds is taken out of the sentence once (same word, any case) before the sentence
+ * is read; a bare restatement then reads as not reported, and the author's own pass or fail still counts.
+ */
+function withoutOwnWords(sentence: string, criterion: string): string {
+  const own = new Map<string, number>();
+  for (const w of criterion.match(VERDICT_WORDS) ?? []) own.set(w.toLowerCase(), (own.get(w.toLowerCase()) ?? 0) + 1);
+  if (!own.size) return sentence;
+  return sentence.replace(VERDICT_WORDS, (w) => {
+    const left = own.get(w.toLowerCase()) ?? 0;
+    if (!left) return w;
+    own.set(w.toLowerCase(), left - 1);
+    return " ";
+  });
+}
 
 /** "1 pass", "C2 fail: why", "3: ok": a criterion's number (in criteria order) then its verdict word. */
 const NUMBERED = /^(?:criterion\s+|c)?(\d{1,2})\s*[:=)-]?\s*(pass(?:ed|es|ing)?|ok|done|yes|green|✓|✔|fail(?:ed|s|ing)?|broken|red|✗|✘)(?!\w)/i;
@@ -156,7 +176,11 @@ export function readVerdicts(criteria: readonly Criterion[], note: string | null
         if (hit >= need && hit > (best < 0 ? 0 : want.filter((w) => bag[best]!.has(w)).length)) best = i;
       }
       if (best >= 0) {
-        verdict = FAIL.test(raw[best]!) ? "fail" : PASS.test(raw[best]!) ? "pass" : null;
+        const said = withoutOwnWords(raw[best]!, criterion);
+        // A criterion with no fail word in it ("Tests pass") restated as "The tests pass on main." still affirms it:
+        // with no fail word the criterion can only be restated in its passing sense, so that reads as pass, as it did
+        // before. Only a criterion that holds a fail word ("no run fails") makes a bare restatement not reported.
+        verdict = FAIL.test(said) ? "fail" : PASS.test(said) || (!FAIL.test(criterion) && PASS.test(raw[best]!)) ? "pass" : null;
         if (verdict) wordAt = best;
       }
     }

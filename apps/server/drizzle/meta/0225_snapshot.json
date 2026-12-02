@@ -1,5 +1,5 @@
 {
-  "id": "b8ffaa7b-d228-4a23-bbe5-2c33ebf13c85",
+  "id": "da2eb606-dd9b-4363-a2b4-35596e7fe263",
   "prevId": "4e15302b-a87c-40d9-ab20-0f22255b2381",
   "version": "7",
   "dialect": "postgresql",
@@ -2582,6 +2582,12 @@
           "type": "bigint",
           "primaryKey": false,
           "notNull": true
+        },
+        "cost_micros_recorded": {
+          "name": "cost_micros_recorded",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
         },
         "basis": {
           "name": "basis",
@@ -5220,6 +5226,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "peak_utilization_recorded": {
+          "name": "peak_utilization_recorded",
+          "type": "real",
+          "primaryKey": false,
+          "notNull": false
+        },
         "limit_value": {
           "name": "limit_value",
           "type": "integer",
@@ -5650,56 +5662,6 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.job_heartbeats": {
-      "name": "job_heartbeats",
-      "schema": "",
-      "columns": {
-        "name": {
-          "name": "name",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "finished_at": {
-          "name": "finished_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "ok_at": {
-          "name": "ok_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "result": {
-          "name": "result",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "''"
-        },
-        "interval_ms": {
-          "name": "interval_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "due_ms": {
-          "name": "due_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -8696,6 +8658,12 @@
           "type": "real",
           "primaryKey": false,
           "notNull": true
+        },
+        "utilization_recorded": {
+          "name": "utilization_recorded",
+          "type": "real",
+          "primaryKey": false,
+          "notNull": false
         },
         "resets_at": {
           "name": "resets_at",

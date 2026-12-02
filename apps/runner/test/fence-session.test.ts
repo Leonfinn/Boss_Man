@@ -93,7 +93,7 @@ async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; works
     ...(opts.boardToolsOnly ? { boardToolsOnly: true } : {}),
   });
   await ended;
-  // A run on a ticket works in its worktree, which the runner set up from the repo: that is where the probe wrote.
+  // A run on a ticket works in its clone, which the runner set up from the repo: that is where the probe wrote.
   const work = opts.workspace ? path.join(root, "workspaces", "tickets", ticketId) : cwd;
   const endedEvent = events.find((e) => e.type === "run.ended") as { error?: string | null } | undefined;
   if (!existsSync(path.join(work, "reach.json"))) throw new Error(`the probe wrote nothing in ${work}: ${endedEvent?.error ?? "no error"}`);
@@ -345,7 +345,7 @@ describe.skipIf(!live || !claude)("Claude Code inside the fence (stub model)", (
     await stub.close();
   });
 
-  it.each(["worktree", "clone"] as const)("works a ticket in its git %s and keeps the project's shared memory", async (copies) => {
+  it("works a ticket in its git clone and keeps the project's shared memory", async () => {
     const remote = mkdtempSync(path.join(tmpdir(), "bm-remote-"));
     const g = (args: string[], cwd = remote) => execFileSync("git", args, { cwd, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" }, encoding: "utf8" }).trim();
     g(["init", "-q", "-b", "main"]);
@@ -353,7 +353,7 @@ describe.skipIf(!live || !claude)("Claude Code inside the fence (stub model)", (
     g(["add", "."]);
     g(["commit", "-qm", "init"]);
     const root = mkdtempSync(path.join(tmpdir(), "bm-fence-claude-"));
-    const workspaces = new Workspaces(path.join(root, "workspaces"), { ...process.env, BOSSMAN_TICKET_COPIES: copies });
+    const workspaces = new Workspaces(path.join(root, "workspaces"));
     workspaces.fenceCloneGit = true;
     const sharedClaude = path.join(root, "shared-claude");
     const agentsRoot = path.join(root, "agents");
@@ -393,16 +393,15 @@ describe.skipIf(!live || !claude)("Claude Code inside the fence (stub model)", (
 
     expect(events.find((e) => e.type === "run.started")).toMatchObject({ fenced: true });
     expect(events.find((e) => e.type === "run.ended")).toMatchObject({ stopReason: "end_turn", error: null });
-    // The stub's first step writes spike.txt in the worktree; the runner's checkpoint still works on it.
+    // The stub's first step writes spike.txt in the clone; the runner's checkpoint still works on it.
     expect(existsSync(path.join(workspaces.ticketDir(ticketId), "spike.txt"))).toBe(true);
     expect(events).toContainEqual(expect.objectContaining({ type: "run.update", update: { kind: "checkpoint", turn: 1, files: 1 } }));
     // Claude Code's state went to the agent's own folder, not the shared one.
     expect(existsSync(path.join(agentsRoot, agentId, ".claude", "projects"))).toBe(true);
     expect(existsSync(path.join(sharedClaude, "projects", claudeProjectSlug(workspaces.ticketDir(ticketId))))).toBe(false);
-    // The project's auto-memory is still the shared folder, linked under Claude's key for the copy:
-    // the shared repo for a worktree, the clone itself for a clone (BOS-323).
+    // The project's auto-memory is still the shared folder, linked under Claude's key for the copy: the clone itself (BOS-323).
     const slug = claudeProjectSlug(workspaces.repoDir(projectId));
-    const key = claudeProjectSlug(copies === "clone" ? workspaces.ticketDir(ticketId) : workspaces.repoDir(projectId));
+    const key = claudeProjectSlug(workspaces.ticketDir(ticketId));
     expect(readlinkSync(path.join(agentsRoot, agentId, ".claude", "projects", key, "memory"))).toBe(path.join(sharedClaude, "projects", slug, "memory"));
     expect(stubLog.some((l) => l.step === "final")).toBe(true);
   }, 120_000);

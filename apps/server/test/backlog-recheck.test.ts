@@ -178,6 +178,9 @@ describe("the idle-agents wake lists parked tickets assigned to the idle agents 
     const newer = await c.ticket("Newer gate", c.worker.id);
     await c.db.update(tickets).set({ systemState: "backlog", stateNote: "Parked: waits for two weeks of watch data.", stateChangedAt: new Date(Date.now() - 20 * DAY), blockedUntil: new Date(Date.now() + 3 * DAY) }).where(eq(tickets.id, older.id));
     await c.db.update(tickets).set({ systemState: "backlog", stateNote: "Parked until alpha closes.", stateChangedAt: new Date(Date.now() - 2 * DAY) }).where(eq(tickets.id, newer.id));
+    // BOS-3248: the CEO is asked only when unassigned work waits to be handed out; the parked list rides along with it.
+    const unassigned = await c.ticket("Unassigned work", c.worker.id);
+    await c.db.update(tickets).set({ systemState: "backlog", assigneeAgentId: null }).where(eq(tickets.id, unassigned.id));
     // Assigning the tickets queued wakes for the engineer, which would make them busy: drop them, as a settled team has none.
     await c.db.delete(wakes);
     await c.sweeps.run();

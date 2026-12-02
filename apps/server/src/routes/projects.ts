@@ -7,7 +7,7 @@ import { and, count, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-o
 import { z } from "zod";
 import { NO_CHECK, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, tickets } from "../db/schema.js";
+import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
 import type { gitHostService } from "../services/git-hosts.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
@@ -15,6 +15,7 @@ import { record } from "../services/activity.js";
 import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks, listFlaggedRuns } from "../services/cost-check.js";
+import { approveHeldCostRepair, costRowAudit, COST_REPAIR_HELD, refundQuotaHolds, repriceResumedSessions, REPAIR_MONTHS, runCostRepairOnce } from "../services/cost-repair.js";
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
 import { validZone } from "../services/spend-report.js";
 import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js";
@@ -283,6 +284,42 @@ export function projectRoutes(
     const tz = (req.query as { tz?: string }).tz;
     const months = await projectMonthlyTrend(db, id, { timeZone: validZone(typeof tz === "string" ? tz : undefined), now: t });
     return { months, costCheck, flaggedRuns, tokens, monthMicros: month, totalMicros: all, ticketCostCapMicros: p.cap, monthlyCapMicros: p.monthlyCap, monthStart: monthStart.toISOString(), plan, topTickets: top.map((r) => ({ id: r.id, title: r.title, micros: Number(r.micros), planMicros: Number(r.planMicros) })) };
+  });
+
+  // The cost-data repair (BOS-3206), read-only: the dry run's figures and the step-0 checks, so the owner or the CEO can
+  // see what the correction would change. ?months=2026-10,2026-11 picks the months (default: the two the ticket covers);
+  // the correction itself is applied automatically at first start after the update (runCostRepairOnce), not from this page.
+  owner.get("/api/projects/:id/cost-repair", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    const [p] = await db.select({ id: projects.id }).from(projects).where(eq(projects.id, id));
+    if (!p) return reply.code(404).send({ error: "not_found" });
+    // A month must be YYYY-MM with a real month (1-12): 2026-13 would otherwise reach the database as a date error (500),
+    // and a list where every entry is invalid must not widen the scan to every month (BOS-3206 review, security).
+    const monthsParam = (req.query as { months?: string }).months;
+    const asked = monthsParam ? monthsParam.split(",").map((m) => m.trim()).filter((m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(m)) : [];
+    const months = asked.length ? asked : [...REPAIR_MONTHS];
+    // A correction held back by the bounds check says so here, with the figure it saw (BOS-3206 review, infra round 2), so
+    // the owner or the CEO can see on the page that it is waiting, not silently skipped.
+    const [held] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_HELD));
+    const heldOut = (held?.value as { at?: string; novMicros?: number } | undefined) ?? null;
+    return { report: await repriceResumedSessions(db, { dryRun: true, months }), audit: await costRowAudit(db), quota: await refundQuotaHolds(db, { dryRun: true }), held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
+  });
+
+  // The owner-only apply route for a held correction (BOS-3206 review, round 5): a held correction cannot be released
+  // by code (its figure is still outside the bounds) and there is no on-screen button yet, so a developer checks the
+  // figure with the owner and the owner applies it here. The owner, having looked at the figure, records that they
+  // accept it; it then applies the correction now (runCostRepairOnce). The reply says whether it applied, so a caller
+  // never reports "applied" on a held or failed run; the approval stands and the next start retries.
+  owner.post("/api/projects/:id/cost-repair/apply", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    const [p] = await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name }).from(projects).where(eq(projects.id, id));
+    if (!p) return reply.code(404).send({ error: "not_found" });
+    const res = await approveHeldCostRepair(db);
+    if (!res.approved) return reply.code(409).send({ error: "not_held", message: "There is no held cost correction to apply." });
+    await record(db, { companyId: p.companyId, kind: "settings", summary: `Owner chose to apply the held past-cost correction for project ${p.name} anyway (November at $${((res.novMicros ?? 0) / 1e6).toFixed(2)})` });
+    // Apply it now rather than waiting for the next start; the approval makes runCostRepairOnce take the held path.
+    const applied = await runCostRepairOnce(db, (m) => req.log.info(m));
+    return { approved: true, applied: applied.applied, novMicros: res.novMicros, runsChanged: applied.runsChanged, rowsChanged: applied.rowsChanged };
   });
 
   // The setup wizard (R56): where the owner is in it, and what's still to do for a company.

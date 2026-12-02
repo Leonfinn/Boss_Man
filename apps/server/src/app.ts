@@ -1208,6 +1208,10 @@ export async function buildApp(opts: AppOptions) {
     jobs: jobBeats,
     jobWatch: () => jobBeats.watched(),
     adapters: ledgerAdapters,
+    // BOS-3248: the free-capacity kinds count free slots as the scheduler does, and the kinds where Boss Man starts the work
+    // itself wake the assignee through the scheduler's own notify (so quiet hours, holds and loop limits apply as to any wake).
+    freeSlots: (companyId) => scheduler.freeSlots(companyId),
+    wake: (agentId, input) => scheduler.notify(agentId, input),
     log: (m) => app.log.warn(m),
     now: opts.now,
   });

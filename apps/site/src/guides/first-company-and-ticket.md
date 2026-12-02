@@ -50,6 +50,26 @@ A project is one stream of work with its own task board, such as "Client reports
 
 If you picked code, the project also needs its repository. Paste its address into **Git repo**, for example `https://github.com/you/repo.git`. Under **When work is approved**, choose **Merge into the default branch** or **Open a pull request**. Choose the pull request option if your default branch only accepts pull requests. New to repos, branches and pull requests? See [Code words for owners](/guides/code-words).
 
+### Regular jobs your team starts with
+
+Once you have picked a purpose and added the first project, Boss Man adds a few regular jobs to the board for the roles on your team. A regular job is a task that reopens by itself on a schedule. Its card carries a **Recurring** label.
+
+| Job | Who does it | How often | Log page in the Wiki |
+|---|---|---|---|
+| Monthly spend check | CEO | the 1st of each month at 09:00 | none |
+| Weekly cock-ups review | Senior Developer if you hired one, otherwise the CEO | every Monday at 09:00 | **Cock-ups log**, in the Engineering folder |
+| Feature review | Product Manager | every 48 hours | **Feature review log**, in the Product folder |
+| Milestone review | Product Manager | every 72 hours | none |
+
+- **Spend check**: the CEO reads last month's spend and writes you a short note on the task: the total, the biggest change and anything it changed or suggests.
+- **Cock-ups review**: each time you had to step in to rescue or correct something, the team adds an entry to the Cock-ups log. Each week the review finds what keeps going wrong and fixes the cause.
+- **Feature review**: the Product Manager checks that every piece of work belongs to a feature, or deliberately has none, and that each feature's status is true.
+- **Milestone review**: the Product Manager checks each milestone's date is still honest and tells the CEO when one will be late.
+
+Times are your server's time. Each job waits in **Backlog** and nobody is woken until it is first due. The Product Manager's jobs start when you hire a Product Manager, for example with the starter team. If you hire a Senior Developer later, the cock-ups review moves to them, as long as the CEO still has it.
+
+To change a job's schedule, open the task, set **Repeats** under **Regular job** and choose **Save schedule**. To stop it for a while, choose **Pause schedule**. Boss Man makes each job only once, so a job you delete does not come back. A company that has not picked a purpose gets none of these. It gets them when you pick one.
+
 ## The runner
 
 The runner is your agents' workspace: a separate, locked-down space where they work. Wait for it to say **Connected**. This can take up to a minute. If it says **Not connected**, choose **Start the runner**. To find out more, see [Your agents' workspace (the runner)](/guides/the-runner).

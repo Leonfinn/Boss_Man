@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { isClone, Workspaces } from "../src/workspace.js";
+import { Workspaces } from "../src/workspace.js";
 
 // Root fix for the ENOTEMPTY cleanup flake: stop git starting detached background work (gc, maintenance) in the test
 // repos at all. Set on process.env so the Workspaces code under test (which reads it by default) is covered as well.
@@ -489,11 +489,10 @@ describe("the commits a branch carries from other open tickets (BOS-130)", () =>
   const otherTicket = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const ids2 = { other: otherTicket };
   /**
-   * What a developer merges to take in another ticket's branch: a worktree sees it directly; a
-   * clone (BOS-323) fetches it from the shared repo once a turn's end has brought it there.
+   * What a developer merges to take in another ticket's branch: the clone (BOS-323) fetches it from the
+   * shared repo once a turn's end has brought it there.
    */
   const branchOf = async (ws: Workspaces, dir: string, ticketId: string) => {
-    if (!isClone(dir)) return `bossman/${ticketId}`;
     await ws.checkpoint({ projectId: ids.project, ticketId }, "after a turn");
     git(dir, "fetch", "-q", "shared");
     return `shared/bossman/${ticketId}`;
@@ -802,7 +801,7 @@ describe("the commits a branch carries from other open tickets (BOS-130)", () =>
     git(b.path, "add", ".");
     git(b.path, "commit", "-qm", "b1");
     // 2. This ticket (A) is reset to main, fast-forwarded onto B, then commits its own work.
-    git(w.path, "reset", "-q", "--hard", isClone(w.path) ? "origin/main" : "main");
+    git(w.path, "reset", "-q", "--hard", "origin/main");
     git(w.path, "merge", "--ff-only", await branchOf(ws, w.path, bId));
     writeFileSync(path.join(w.path, "a2.txt"), "a2\n");
     git(w.path, "add", ".");

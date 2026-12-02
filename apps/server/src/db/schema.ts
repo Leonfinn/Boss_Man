@@ -970,6 +970,11 @@ export const costEvents = pgTable(
     cacheReadTokens: integer("cache_read_tokens"),
     cacheWriteTokens: integer("cache_write_tokens"),
     costMicros: micros("cost_micros").notNull(),
+    /**
+     * The figure this row held before the BOS-3206 repair re-priced it from tokens; null on a row the repair never
+     * touched. Copied by the same UPDATE that changes costMicros, so putting it back undoes the repair.
+     */
+    costMicrosRecorded: micros("cost_micros_recorded"),
     basis: costBasis("basis").notNull().default("list_estimate"),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -983,6 +988,11 @@ export const quotaSamples = pgTable(
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
     window: text("window").notNull(),
     utilization: real("utilization").notNull(),
+    /**
+     * The level this sample held before the BOS-3206 repair lowered it; null on a sample the repair never touched. A
+     * marker rather than a plain old value so the repair can also tell it already ran (it lowers again otherwise).
+     */
+    utilizationRecorded: real("utilization_recorded"),
     resetsAt: timestamp("resets_at", { withTimezone: true }),
     status: text("status"),
     overageInUse: boolean("overage_in_use").notNull().default(false),
@@ -1037,6 +1047,11 @@ export const fundingWindowSummaries = pgTable(
     resetsAt: timestamp("resets_at", { withTimezone: true }).notNull(),
     /** Highest share used, 0 to 1 and over. */
     peakUtilization: real("peak_utilization").notNull(),
+    /**
+     * The peak this summary held before the BOS-3206 repair lowered it; null on a summary the repair never touched.
+     * Kept so the lowering has an undo and a second run leaves it alone.
+     */
+    peakUtilizationRecorded: real("peak_utilization_recorded"),
     /** The provider's own limit when it states one (Synthetic); null for windows reported as a share only. */
     limitValue: integer("limit_value"),
   },
