@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, decisions, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, decisions, notifications, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { APPROVED_PLAN_LINE } from "../src/services/scheduler.js";
 import { PLAN_APPROVED_NOTE } from "../src/services/stuck-ledger-runs.js";
@@ -35,7 +35,7 @@ async function setup() {
   const wakesFor = (ticketId: string, reason: string) => db.select().from(wakes).where(and(eq(wakes.ticketId, ticketId), eq(wakes.reason, reason)));
   const ladderOf = async (id: string) => ((await db.select().from(decisions).where(eq(decisions.id, id)))[0]!.context as { ladder: Ladder }).ladder;
   const endedRun = (ticketId: string, outcome: string, agentId = dev.id) => db.insert(runs).values({ companyId, agentId, ticketId, startedAt: new Date(clock.getTime() - 600_000), endedAt: clock, outcome }).returning();
-  return { db, close, built, companyId, dev, ceo: ceo!, advance, ticket, faultCards, wakesFor, ladderOf, endedRun };
+  return { db, close, built, companyId, dev, ceo: ceo!, advance, ticket, faultCards, wakesFor, ladderOf, endedRun, req };
 }
 
 beforeEach(async () => {
@@ -272,6 +272,108 @@ describe("owner-answer-no-result (criterion 4)", () => {
     ctx.advance(30);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  // BOS-3346: the 30-minute result-in-chat stage of the info-answer rule is folded into this same rule. One answer, one
+  // fault, one status line, and the old owner-result sweep (reportDueInfoAnswers) raises nothing for it.
+  async function infoAnswer() {
+    const t = await ctx.ticket("Find the deploy failure", "in_progress");
+    const [d] = await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.companyId, kind: "question", question: "Please paste the deploy log from the failed update.", options: ["Sent it"], recommendedOption: "Sent it", tier: "owner", status: "answered", answer: "Sent it", answeredAt: clock, infoAskWhy: "the owner added a note of their own", infoAskDueAt: new Date(clock.getTime() + 30 * 60_000), raisedByAgentId: ctx.dev.id, context: { type: "question", ticketId: t.id } })
+      .returning();
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, reason: "decision answered", status: "queued", createdAt: clock });
+    await ctx.built.ledger.pass();
+    return { t, d: d! };
+  }
+
+  it("an info-ask answer with no result in chat 30 minutes on: the ledger raises one fault and one line, and the old sweep raises nothing", async () => {
+    await infoAnswer();
+    // No run for the raiser: the 15-minute run stage fires first, to the raiser, as a fault_owner, with one owner line.
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    let cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("15 minutes later no run has started");
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(1);
+    // At 30 minutes the chat stage is due: it folds into the SAME fault (one key), so there is still one card and one line.
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(1);
+    // The old owner-result sweep raises nothing for the same answer: no "a result for the owner" wake, no "No result yet" flag.
+    await ctx.built.sweeps.run();
+    expect((await ctx.db.select().from(wakes)).filter((w) => w.reason === "a result for the owner")).toHaveLength(0);
+    expect((await ctx.db.select().from(notifications)).filter((n) => n.title.includes("No result yet"))).toHaveLength(0);
+  });
+
+  it("a run started but no result in chat by 30 minutes: one fault and one line, on the chat stage", async () => {
+    await infoAnswer();
+    // The run stage is met by a run; the chat stage is not (nothing said in the owner's chat).
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(25);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("30 minutes later no result has reached their chat");
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(1);
+  });
+
+  it("an info-ask answer whose result reaches the owner's chat is met at 30 minutes: no chat-stage fault and no line", async () => {
+    await infoAnswer();
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    await ctx.db.insert(ownerChatMessages).values({ companyId: ctx.companyId, agentId: ctx.dev.id, role: "assistant", text: "The log showed a stale runner image; it was rebuilt and the update went through, nothing for you to do." });
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(0);
+  });
+
+  // BOS-3346 (Rex's review): only an information ask owes the owner a result in chat. An ordinary decision, where the agent
+  // acts on the ticket and never posts in the owner's chat, must not get a 30-minute chat-stage fault or status line.
+  it("an ordinary decision (not an information ask) gets no chat-stage fault or line, even with no chat activity", async () => {
+    await answered(); // a plain "Which colour should the button be?" card
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(0);
+  });
+
+  // BOS-3346 (Rex's review): an interim "still working" line in the owner's chat is not the result, so the chat stage stays open.
+  it("an interim reply in the owner's chat does not meet the chat stage: the fault still shows at 30 minutes", async () => {
+    await infoAnswer();
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    await ctx.db.insert(ownerChatMessages).values({ companyId: ctx.companyId, agentId: ctx.dev.id, role: "assistant", text: "Thanks, checking now, back shortly." });
+    ctx.advance(25);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("30 minutes later no result has reached their chat");
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(1);
+  });
+
+  // BOS-3346: the status line is keyed on the card. A second answer whose question quotes the same words still gets its own line.
+  it("two answers with the same question text each get their own status line", async () => {
+    await infoAnswer();
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    const t2 = await ctx.ticket("Find the deploy failure again", "in_progress");
+    const [d2] = await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.companyId, kind: "question", question: "Please paste the deploy log from the failed update.", options: ["Sent it"], recommendedOption: "Sent it", tier: "owner", status: "answered", answer: "Sent it", answeredAt: clock, infoAskWhy: "the owner added a note of their own", infoAskDueAt: new Date(clock.getTime() + 30 * 60_000), raisedByAgentId: ctx.dev.id, context: { type: "question", ticketId: t2.id } })
+      .returning();
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t2.id, reason: "decision answered", status: "queued", createdAt: clock });
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(2);
+    expect((await chatLines()).filter((l) => l.text.includes("has not come back with a result yet"))).toHaveLength(2);
+    void d2;
   });
 });
 
