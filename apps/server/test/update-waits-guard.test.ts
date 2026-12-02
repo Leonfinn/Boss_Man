@@ -43,6 +43,7 @@ describe("update waits guard (BOS-2058)", () => {
     "services/runner-report.ts",
     "services/scheduler.ts",
     "services/self-deploy.ts",
+    "services/stuck-line-rules.ts", // BOS-3247: reads the soft hold only to stand down while it lasts (no-landing, seat-no-check); it holds no work back
     "services/sweeps.ts",
     "services/update-waits.ts",
     "services/watchdog.ts",
