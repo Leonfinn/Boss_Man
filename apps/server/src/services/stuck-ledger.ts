@@ -23,9 +23,11 @@ import { activeWaits, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
+import { HANDOVER_KINDS, HANDOVER_RULES, startHandoverKinds, type HandoverKind } from "./stuck-ledger-handover.js";
 
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue";
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue"];
+// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) are listed there; this line only adds them.
+export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | HandoverKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", ...HANDOVER_KINDS];
 
 /** One deadline as a rule sees it: a stored `expectations` row, or one an adapter builds from another table's rows. */
 export type ExpectRow = { id: string | null; companyId: string; kind: ExpectKind; subject: string; subjectRef: unknown; startedAt: Date; dueAt: Date };
@@ -47,6 +49,8 @@ export type ExpectRule = {
   faultKey: (row: ExpectRow) => string;
   /** The evidence line, in plain words. */
   words: (db: Db, row: ExpectRow) => Promise<string>;
+  /** The ticket a fault wakes its fixer on (BOS-3248), or null for none. Left out: only blocker-done-not-moved, on its subject. */
+  ticketOf?: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** "table": rows in `expectations`; "adapter": read from another table each pass (never copied). */
   source: "table" | "adapter";
   /** How the card closes by itself: the shape alert-clearing.ts checks. */
@@ -141,6 +145,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     },
     clearWhen: (row) => ({ kind: "updateWaitGone", waitKind: (row.subjectRef as WaitRef).waitKind, since: (row.subjectRef as WaitRef).since }),
   },
+  ...HANDOVER_RULES,
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
@@ -312,7 +317,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
       // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
       if (await capped(row.companyId, t)) continue;
-      const card = await raiseFault({ companyId: row.companyId, kind, key: rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : null, evidence: await rule.words(db, r), fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r), clearWhen: rule.clearWhen(r), expectationId: row.id });
+      const card = await raiseFault({ companyId: row.companyId, kind, key: rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: await rule.words(db, r), fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });
       if (card) raised++;
@@ -396,7 +401,12 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
      */
     async pass(): Promise<{ started: number; checked: number; raised: number; climbed: number }> {
       const t = now();
-      const started = await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) });
+      let started = await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) });
+      // BOS-3248: the hand-over kinds' starts, from stored rows (a state move, a review ask, an owner answer, a date).
+      for (const s of await startHandoverKinds(db, t)) {
+        await startExpectation(db, s);
+        started++;
+      }
       const due = await dueRows(t);
       const waitFaults = await overdueWaits(t);
       const climbed = await receipts(t);
