@@ -1104,7 +1104,7 @@ printf '{\n  "id": "11111111-1111-1111-1111-111111111116",\n  "target": "server"
 [[ $(status id) == 11111111-1111-1111-1111-111111111116 ]] || fail "a pretty-printed request was not read"
 rm -f "$D/state/last-server"
 # 7d. Status text with quotes, backslashes and newlines is written as valid JSON.
-(eval "$(sed -n '/^jstr() {/,/^}/p;/^json() {/,/^}/p' "$here/host-deployer.sh")"; json message=$'say "hi"\\ \n\tdone' >"$T/j.json")
+(eval "$(sed -n '/^jstrv() {/,/^}/p;/^jstr() {/p;/^json() {/,/^}/p' "$here/host-deployer.sh")"; json message=$'say "hi"\\ \n\tdone' >"$T/j.json")
 [[ $(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).message)' "$T/j.json") == $'say "hi"\\ \n\tdone' ]] || fail "json escaping"
 # 7e. The host needs no node: the script only runs node inside a container (compose exec).
 ! grep -nE '(^|[^a-z-])node -e' "$here/host-deployer.sh" | grep -v 'compose exec' || fail "host-deployer.sh runs node on the host"
