@@ -693,7 +693,9 @@ export function feedbackService(
      * BOS-2893: whether a delivery ticket has already delivered: it was merged and live while the feature was live, then
      * reopened by a later move. Only such a ticket releases the feature again without being done; a ticket filed after
      * the feature first went live is new work and holds it open until it is done (BOS-2835), a reopened never-merged one
-     * holds it open, and one whose head moved on after its merge is not delivered again.
+     * holds it open, and one whose head moved on after its merge (while it is being built again, In progress or Review)
+     * is not delivered again. A sweep-maintained branch-head marker on a Watching/Blocked/Ready ticket never counts as
+     * new work (BOS-3301).
      */
     async hasMergedDelivery(t: typeof tickets.$inferSelect, feature: typeof features.$inferSelect, delivery: Array<typeof tickets.$inferSelect>): Promise<boolean> {
       if (!t.mergeCommit || t.systemState === "done") return false;
@@ -711,8 +713,18 @@ export function feedbackService(
       const stamps = delivery.map((o) => o.liveAt ?? o.liveMarkedAt).filter((d): d is Date => !!d);
       const firstLive = stamps.length ? new Date(Math.min(...stamps.map((d) => d.getTime()))) : feature.liveBaselineAt;
       if (firstLive && t.createdAt > firstLive) return false;
-      const head = (t.checkedCommit ?? t.progressHead ?? "").toLowerCase();
-      if (head && head !== t.mergeCommit.toLowerCase()) return false;
+      // BOS-3301: only a ticket that is being built again (In progress or Review) can have new work past its merge. Its
+      // head is the commit the gate checked at the merge, or the branch head the sweep last read. `progressHead` is a
+      // marker the sweep maintains (it records a branch read), not a ticket move, so for a Watching, Blocked or Ready
+      // ticket it must not hold the feature open: a sweeping read that appears, changes or clears it was flipping the
+      // feature between released and in progress on its own. The gate's own `checkedCommit` is stable either way.
+      if (t.systemState === "in_progress" || t.systemState === "review") {
+        const head = (t.checkedCommit ?? t.progressHead ?? "").toLowerCase();
+        if (head && head !== t.mergeCommit.toLowerCase()) return false;
+      } else if (t.checkedCommit) {
+        // Outside those states only the gate's checked commit counts: a re-checked head means the merge landed other code.
+        if (t.checkedCommit.toLowerCase() !== t.mergeCommit.toLowerCase()) return false;
+      }
       return true;
     },
 

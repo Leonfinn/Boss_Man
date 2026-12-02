@@ -303,6 +303,46 @@ describe("syncFeature: the ordered rule table", () => {
     await ctx.db.update(tickets).set({ systemState: "done", mergeCommit: NEW, mergedAt: new Date(), goLiveWait: null }).where(eq(tickets.id, early.id));
     expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
   });
+
+  // BOS-3301: the feature was "closed" (released) about once a minute. The cause was a Watching ticket whose
+  // `progressHead` — a branch-head marker the sweep maintains, not a ticket move — was read, written or cleared
+  // between sweeps, flipping the feature between released and in progress. Delivery must ride on the tickets, so a
+  // sweep-maintained head on a Watching/Blocked/Ready ticket no longer counts as new work, and two syncs over the
+  // same data leave it alone.
+  it("BOS-3301: a Watching ticket's moving branch-head marker never flips a released feature, and a second sync changes nothing", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature();
+    const shipped = await merged({ featureId: f.id, systemState: "done" }, new Date("2026-10-01T00:00:00Z"));
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
+    // A later merged-and-live build, moved back to Watching for its after-merge check.
+    const watch = await merged({ featureId: f.id, systemState: "watching", touchesRunner: false, noCode: false }, new Date("2026-10-02T00:00:00Z"));
+    const status = async () => (await ctx.feat(f.id)).status;
+    expect(await status()).toBe("released");
+    // The sweep reads the branch head, then loses it, exactly as it can between passes: the feature must not move.
+    for (const head of ["d".repeat(40), null, NEW, null]) {
+      await ctx.db.update(tickets).set({ progressHead: head }).where(eq(tickets.id, watch.id));
+      expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+      expect(await status()).toBe("released");
+      // Run over the same data again: the second sync changes nothing.
+      expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+      expect(await status()).toBe("released");
+    }
+    expect(shipped.systemState).toBe("done");
+  });
+
+  it("BOS-3301: a merged ticket being built again (Review) whose head moved on still holds the feature open (BOS-2893 kept)", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature();
+    await merged({ featureId: f.id, systemState: "done" }, new Date("2026-10-01T00:00:00Z"));
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
+    // Reopened for more work: back in Review with a new commit past the merge.
+    const again = await merged({ featureId: f.id, systemState: "review", touchesRunner: false, noCode: false }, new Date("2026-10-02T00:00:00Z"));
+    await ctx.db.update(tickets).set({ progressHead: "d".repeat(40) }).where(eq(tickets.id, again.id));
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("in_progress");
+    // Two syncs over that data: the second changes nothing.
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+  });
 });
 
 describe("the merge/ticket events keep the table up to date", () => {
