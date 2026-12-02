@@ -295,17 +295,34 @@ describe("wake-held-long (criterion 6)", () => {
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
   });
 
-  it("an urgent ticket's held wake, or the owner's chat, is held 5 minutes at most", async () => {
+  it("an urgent ticket's held wake is held 5 minutes at most, not 15", async () => {
     const urgent = await ctx.ticket("Urgent one", "ready", { urgent: true });
-    await hold({ ticketId: urgent.id });
-    await hold({ reason: "owner_chat", statusReason: "update pending" });
+    await hold({ ticketId: urgent.id, statusReason: "budget check failed" });
     await ctx.built.ledger.pass();
-    ctx.advance(5);
+    ctx.advance(4);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(1);
     await ctx.built.ledger.pass();
     const cards = await ctx.faultCards();
-    expect(cards.length).toBeGreaterThanOrEqual(1);
-    const text = cards.map((c) => c.question).join("\n");
-    expect(text).toContain("owner_chat");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("budget check failed");
+  });
+
+  it("the owner's chat message held over 5 minutes: a fault, and a status line in that chat built from the fault's facts", async () => {
+    await hold({ reason: "owner_chat", statusReason: "budget check failed" });
+    await ctx.built.ledger.pass();
+    ctx.advance(4);
+    await ctx.built.ledger.pass();
+    expect(await ctx.db.select().from(ownerChatMessages)).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    const lines = await ctx.db.select().from(ownerChatMessages);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({ role: "system", agentId: ctx.dev.id });
+    expect(lines[0]!.text).toContain("your message to Developer has been held since 14:00 UTC (budget check failed)");
+    expect(lines[0]!.text).toContain("The CEO was alerted: raised at 14:05 UTC, nobody has picked it up yet.");
   });
 
   it("a held update wake joins the open update-wait fault for the same hold", async () => {

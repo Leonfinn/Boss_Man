@@ -236,6 +236,18 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     },
     ticketOf: async () => null,
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+    // The owner's own message held over 5 minutes: they read a status line in that chat, worded by actionClaim from the facts.
+    async afterRaise(db, row, _card, now) {
+      const ref = row.subjectRef as Partial<HeldRef>;
+      if (ref.wakeReason !== CHAT_WAKE || !ref.agentId) return;
+      const agent = await agentFacts(db, ref.agentId);
+      const fixerId = await RUN_RULES["wake-held-long"].fixer(db, row);
+      const fixer = await agentFacts(db, fixerId);
+      const [newest] = fixer ? await db.select({ startedAt: runs.startedAt }).from(runs).where(and(eq(runs.agentId, fixer.id), gte(runs.startedAt, row.startedAt))).orderBy(desc(runs.startedAt)).limit(1) : [];
+      const claim = actionClaim({ who: fixer?.name ?? "The CEO", raisedAt: now, run: newest && fixer ? { agent: fixer.name, startedAt: newest.startedAt } : null });
+      const text = `Boss Man: your message to ${agent?.name ?? "the agent"} has been held since ${hhmm(row.startedAt)} (${ref.statusReason ?? "no reason recorded"}), so it has not been read yet. ${claim.text}`;
+      await db.insert(ownerChatMessages).values({ companyId: row.companyId, agentId: ref.agentId, role: "system", text });
+    },
   },
   // Design 4 class E (B6, E1 to E6): the owner answered a card (or pressed its button) and 15 minutes later no run has started
   // for the agent the answer woke. The owner is the one waiting, so it may always reach them, as a backed status line in their
