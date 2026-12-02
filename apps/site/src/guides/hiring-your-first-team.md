@@ -16,6 +16,8 @@ Every new company has two agents:
 
 The CEO can do small tasks itself, but it is meant to hand work on. So hire at least one agent who does the work.
 
+A new company's setup guide offers a starter team on one card, right after you pick the company's purpose: a Scrum Master, a Product Manager, a second reviewer and a running Wiki Maintainer, plus the roles that purpose adds. See [Your starter team](/guides/first-company-and-ticket#your-starter-team). The roles below are for hiring on your own, or for a company that skipped the card.
+
 ## Who to hire
 
 Start small. You can hire more later, and the CEO suggests hires when the work grows.

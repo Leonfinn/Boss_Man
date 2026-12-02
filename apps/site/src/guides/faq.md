@@ -13,7 +13,7 @@ A web app on your own machine where a team of AI agents does your work. You coll
 
 ## Do I need to write code?
 
-No. Boss Man works for documents and research as well as code. When you set up a company, the wizard asks **What will your team work on?** Choose **Documents, research and writing**, and the agents write their results in your company's Wiki. For example: "Compare the three biggest garden centres near us and write a one-page summary", or "Draft this month's client report from these notes". Choose **Code in a git repository** if your agents will change software. See [Your first company and task](/guides/first-company-and-ticket#what-will-your-team-work-on).
+No. Boss Man works for documents and research as well as code. When you set up a company, the wizard asks **What will your team work on?** Choose **Documents and wiki**, and the agents write their results in your company's Wiki. For example: "Compare the three biggest garden centres near us and write a one-page summary", or "Draft this month's client report from these notes". Choose **Code on git** if your agents will change software. **Homelab and operations** and **Media (preview)** are the other two choices. See [Your first company and task](/guides/first-company-and-ticket#what-will-your-team-work-on).
 
 ## What does it cost?
 
