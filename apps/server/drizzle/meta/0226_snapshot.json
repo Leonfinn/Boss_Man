@@ -1,5 +1,5 @@
 {
-  "id": "7467f46d-5372-465d-bf7f-97ceed5e73a0",
+  "id": "7bae36f1-4190-4158-ab70-db54d655eab1",
   "prevId": "da2eb606-dd9b-4363-a2b4-35596e7fe263",
   "version": "7",
   "dialect": "postgresql",
@@ -99,28 +99,6 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'merge_line'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_run_cost_lost": {
-          "name": "activity_run_cost_lost",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "(\"detail\"->>'runId')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"activity\".\"kind\" = 'run_cost_lost'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -2625,6 +2603,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "caller": {
+          "name": "caller",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {

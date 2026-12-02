@@ -1,6 +1,6 @@
 // BOS-1866: the list-price table and the band a recorded cost must sit in.
 import { describe, expect, it } from "vitest";
-import { checkRunCost, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost, standardCostMicros } from "../src/list-price.js";
+import { checkRunCost, embeddingPriceFor, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost, standardCostMicros } from "../src/list-price.js";
 
 const M = 1_000_000;
 
@@ -119,5 +119,17 @@ describe("recordsPlanCost", () => {
     expect(recordsPlanCost(undefined, "qwen3:8b")).toBe(true);
     expect(recordsPlanCost("anthropic", null)).toBe(true);
     expect(recordsPlanCost(null, null)).toBe(true);
+  });
+});
+
+// BOS-3334: embedding models have their own input price, for the cost Boss Man's own meaning-search embeddings record.
+describe("embeddingPriceFor", () => {
+  it("prices the two embedding families Boss Man can be set up on, by model id after any provider prefix", () => {
+    expect(embeddingPriceFor("google/gemini-embedding-001")).toBe(0.15);
+    expect(embeddingPriceFor("text-embedding-3-small")).toBe(0.02);
+    expect(embeddingPriceFor("text-embedding-3-large")).toBe(0.13);
+    // A chat model or an unknown embedding model has no embedding price: its call is recorded with tokens and no cost.
+    expect(embeddingPriceFor("some/model")).toBeNull();
+    expect(embeddingPriceFor(null)).toBeNull();
   });
 });

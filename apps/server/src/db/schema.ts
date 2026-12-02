@@ -960,6 +960,8 @@ export const costEvents = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
+    /** What Boss Man itself spent on a call that is not an agent run (BOS-3334): "Wiki search embeddings", "Permission second opinion", and so on. Null for a run's cost. */
+    caller: text("caller"),
     engagementId: uuid("engagement_id").references(() => engagements.id, { onDelete: "set null" }),
     /** Charge-back (R26): engagement work is charged to the requester's company and project. */
     chargedCompanyId: uuid("charged_company_id").references(() => companies.id, { onDelete: "set null" }),
