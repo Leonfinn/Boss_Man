@@ -730,6 +730,8 @@ describe("after-merge criteria", () => {
     expect(closed).toContain("is now done");
     expect(closed).not.toMatch(/follow-up/i);
     expect(await countIn()).toBe(before);
+    const kept = await ctx.row(passing);
+    expect(readVerdicts(readCriteria(kept.acceptanceCriteria), kept.stateNote).map((r) => r.verdict)).toEqual(["pass"]);
 
     const failing = await opened(parent.id);
     const failed = textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId: failing, state: "done", summary: "1 fail: two GitHub runs failed a shell test the quick check passed" } }));
