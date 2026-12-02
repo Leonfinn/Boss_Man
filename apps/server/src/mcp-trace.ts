@@ -37,7 +37,7 @@ export const TRACED_TOOLS: ReadonlySet<string> = new Set([
   "update_instructions", "rename_agent", "set_agent_picture", "standing_rules", "propose_hire", "propose_team",
   "propose_model_change", "propose_rule", "attach_image", "ticket_reply", "notify_owner", "roadmap", "report_key_result",
   "schedule_check", "clear_check", "request_check", "request_engagement", "engagement", "handoff", "deploy", "submit_plan",
-  "review", "request_note", "feedback", "skills", "pa_verdict", "runs",
+  "review", "request_note", "feedback", "skills", "pa_verdict", "runs", "fault",
 ]);
 
 /**
@@ -122,6 +122,8 @@ async function changeTrace(name: string, input: Record<string, unknown>, ref: (i
       return "reported a key result";
     case "schedule_check":
       return "scheduled a check";
+    case "fault":
+      return "answered a stuck-work fault with a plan";
     case "clear_check":
       return "cleared a check";
     case "request_check":

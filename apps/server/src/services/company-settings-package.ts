@@ -50,6 +50,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   mail: "a portal rate counter, not a setting",
   portal: "a portal rate counter, not a setting",
   "spend-reconcile": "a card dedupe key, not a setting",
+  fault: "a stuck-work fault card's group key, not a setting",
+  "fault-cap": "a card dedupe key, not a setting",
 };
 
 /**
