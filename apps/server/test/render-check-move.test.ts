@@ -167,6 +167,34 @@ describe("BOS-2511: a screen change at the move to review", () => {
   });
 });
 
+// BOS-3283: a term the branch adds to owner-terms.ts is read from the branch's own copy of the file.
+describe("BOS-3283: New words at the move to review", () => {
+  const TERMS = "packages/shared/src/owner-terms.ts";
+  const ADDED = 'export const OWNER_TERMS = [\n  {\n    id: "velocity",\n    term: "Velocity",\n    meaning: "How many points a team finishes in a week.",\n    pattern: /\\bvelocity\\b/i,\n  },\n];';
+  const move = (id: string, words: string) => toReview(id, { summary: `Built it. New words: ${words}` });
+
+  it("takes a word the branch adds with a plain meaning, and refuses one in neither list", async () => {
+    ctx.runner.diff = { ...HANDLER, files: [...HANDLER.files, { path: TERMS, added: 6, removed: 0 }] };
+    ctx.runner.testText = ADDED;
+    const t = await ctx.ticket();
+    expect(await move(t.id, "gizmo")).toMatch(/"gizmo".*not in the owner terms list/);
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+    await move(t.id, "velocity");
+    expect((await stateOf(t.id)).systemState).toBe("review");
+  });
+
+  it("refuses the word when the branch leaves owner-terms.ts alone, or its copy can't be read", async () => {
+    ctx.runner.diff = HANDLER;
+    ctx.runner.testText = ADDED;
+    const t = await ctx.ticket();
+    expect(await move(t.id, "velocity")).toMatch(/not in the owner terms list/);
+    ctx.runner.diff = { ...HANDLER, files: [...HANDLER.files, { path: TERMS, added: 6, removed: 0 }] };
+    ctx.runner.testText = null;
+    expect(await move(t.id, "velocity")).toMatch(/not in the owner terms list/);
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+  });
+});
+
 describe("BOS-2733: a Surfaces line at the move to review", () => {
   it("refuses owner-facing code without surfaces, saying what to add", async () => {
     ctx.runner.diff = HANDLER;

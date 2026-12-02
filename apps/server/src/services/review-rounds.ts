@@ -24,6 +24,7 @@ import { ReviewError, ReviewHeldError, SignoffPendingError, when, type HoldInput
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
+import { termsOnBranch } from "./branch-owner-terms.js";
 
 /** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. */
 export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base"): Promise<WorkspaceDiff> {
@@ -200,7 +201,9 @@ export async function submit(
     if ((!rows.length || openKinds.some((k) => k === "code")) && touchesOwnerScreen(await this.diff(ticketId).then((d) => d.files.map((f) => f.path), () => [] as string[]))) throw new ReviewError(422, NEW_WORDS_REFUSAL);
   }
   if (ownRepo) {
-    const problem = newWordsLine(input.summary) ? newWordsProblem(input.summary) : null;
+    let problem = newWordsLine(input.summary) ? newWordsProblem(input.summary) : null;
+    // BOS-3283: a word the branch itself adds to owner-terms.ts is not in the live list yet: read the branch's copy before refusing.
+    if (problem) problem = newWordsProblem(input.summary, await termsOnBranch(this, ticketId));
     if (problem) throw new ReviewError(422, problem);
   }
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.
