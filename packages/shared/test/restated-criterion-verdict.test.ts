@@ -38,6 +38,11 @@ describe("a sentence restating a criterion: its own verdict words are not a verd
     expect(verdict("The banner is red until the check is done, done", c)).toBe("pass");
   });
 
+  it("restating a criterion with no fail word in it still reads as its pass", () => {
+    expect(verdict("The tests pass on main.", "Tests pass")).toBe("pass");
+    expect(verdict("The tests pass on main, but the lint failed.", "Tests pass")).toBe("fail");
+  });
+
   it("criteria with no verdict words read as before", () => {
     expect(verdict("Health check returns 200 pass", "Health check returns 200")).toBe("pass");
     expect(verdict("Health check returns 200 fail: 502", "Health check returns 200")).toBe("fail");

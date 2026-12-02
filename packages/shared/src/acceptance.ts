@@ -177,7 +177,10 @@ export function readVerdicts(criteria: readonly Criterion[], note: string | null
       }
       if (best >= 0) {
         const said = withoutOwnWords(raw[best]!, criterion);
-        verdict = FAIL.test(said) ? "fail" : PASS.test(said) ? "pass" : null;
+        // A criterion with no fail word in it ("Tests pass") restated as "The tests pass on main." still affirms it:
+        // with no fail word the criterion can only be restated in its passing sense, so that reads as pass, as it did
+        // before. Only a criterion that holds a fail word ("no run fails") makes a bare restatement not reported.
+        verdict = FAIL.test(said) ? "fail" : PASS.test(said) || (!FAIL.test(criterion) && PASS.test(raw[best]!)) ? "pass" : null;
         if (verdict) wordAt = best;
       }
     }
