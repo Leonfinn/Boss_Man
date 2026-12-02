@@ -112,6 +112,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - With a Documents, Homelab or Media purpose, a task in a project with no repository can't be closed until its review is approved. With any purpose picked, a feature's tasks that change no code also get the usability check: does it work in real use, on day 1 and a week on. Both are toggles in Settings → Company → Purpose and toggles.
 - Server health (Settings → Server and runner → Updates) now shows a Docker line: how much space images, rebuild leftovers, volumes and containers take, their change over 7 days, and how much can be freed. It is read once a day, on a server with the host deployer set up.
 - The daily disk warning now names the part that grew most, using the same names as Server health (for example "Rebuild leftovers +40.0 GB this week; 68.0 GB in all can be freed"). The figure that can be freed is for the whole part, not only this week's growth.
+- After you import a company, its dashboard shows one "Finish moving in" list instead of separate cards: the secrets to type in again, what pays for each agent, which agents to unpause, the network addresses its services need, and which parked tickets to release. Each step says where to go, ticks itself once it is done, and has a Skip; **Hide this list** puts the list away. A company imported before this change has no list.
 
 ## 1 December 2026
 
