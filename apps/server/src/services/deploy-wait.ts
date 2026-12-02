@@ -518,7 +518,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         await end("hand wait stopped by the owner", { level: "note", title: "Stopped making room for the update", body: `Merge checks and runs are back to normal. The to-do to apply the update to ${short(w.commit)} by hand is still on your queue.` });
         return { cancelled: true };
       }
-      await stampCardEnd(db, w.decisionId, { result: "cancelled", message: "Cancelled by the owner before it was sent" }, now());
+      await stampCardEnd(db, w.decisionId, { result: "cancelled", message: "Cancelled by the owner before it was sent", by: "owner" }, now());
       await end("cancelled by the owner", { level: "note", title: `Update to ${short(w.commit)} cancelled`, body: "Nothing was sent to the machine. Merge checks and runs are back to normal. The update is offered again in Settings → Server and runner → Updates." });
       return { cancelled: true };
     },

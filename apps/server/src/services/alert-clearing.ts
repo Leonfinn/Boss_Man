@@ -99,7 +99,13 @@ export type ClearWhen =
   /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
   | { kind: "expectationMet"; expectationId: string }
   /** DR-085 (BOS-3245): an overdue update wait's fault: that wait (kind and start) is no longer on. */
-  | { kind: "updateWaitGone"; waitKind: string; since: string };
+  | { kind: "updateWaitGone"; waitKind: string; since: string }
+  /**
+   * DR-085 (BOS-3246): a fault from one of the ledger's adapter kinds (an overdue job, a missed schedule, a worker that never
+   * connected, ...): the kind's own `met` is true again. `subject` and `ref` are what the kind's rule was raised with, so the
+   * check needs no stored row.
+   */
+  | { kind: "faultMet"; faultKind: string; subject: string; ref: Record<string, unknown> };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -199,6 +205,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "updateWaitGone":
         if (typeof c.waitKind === "string" && typeof c.since === "string") out.push({ kind: "updateWaitGone", waitKind: c.waitKind, since: c.since });
         break;
+      case "faultMet":
+        if (typeof c.faultKind === "string" && typeof c.subject === "string" && c.ref && typeof c.ref === "object" && !Array.isArray(c.ref)) out.push({ kind: "faultMet", faultKind: c.faultKind, subject: c.subject, ref: c.ref as Record<string, unknown> });
+        break;
       default:
         break;
     }
@@ -252,6 +261,8 @@ export type AlertClearingDeps = {
   liveCommit?: () => string | null;
   /** DR-085: the live update waits with the landing facts (app.ts currentUpdateWaits); absent: activeWaits(db) alone. */
   updateWaits?: () => Promise<ActiveWait[]>;
+  /** DR-085 (BOS-3246): why an adapter fault's wait is over (the ledger's `metReason`), or null while it is not. */
+  faultMet?: (faultKind: string, subject: string, ref: Record<string, unknown>, companyId: string) => Promise<string | null>;
   now?: () => Date;
 };
 
@@ -391,9 +402,12 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return h.status === "open" ? null : `the hold was ${h.status}${h.closedBy ? ` by ${h.closedBy}` : ""}`;
       }
       case "expectationMet":
-        return expectationMetReason(db, c.expectationId, now(), deps.updateWaits);
+        return expectationMetReason(db, c.expectationId, now(), deps.updateWaits, deps.liveCommit ? { liveCommit: deps.liveCommit } : {});
       case "updateWaitGone":
         return updateWaitGoneReason(db, c.waitKind, c.since, deps.updateWaits);
+      case "faultMet":
+        // Without the ledger's check wired in (a bare test), the card stays open rather than being closed on a guess.
+        return deps.faultMet ? deps.faultMet(c.faultKind, c.subject, c.ref, card.companyId) : null;
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
         return (await deps.landingTurnHeld(c.companyId, c.ticketId)) ? null : "that ticket no longer holds the landing turn";

@@ -233,8 +233,20 @@ services:
       BOSSMAN_DB_CONNECT_TIMEOUT_MS: ${BOSSMAN_DB_CONNECT_TIMEOUT_MS:-}
       BOSSMAN_DB_IDLE_TIMEOUT_MS: ${BOSSMAN_DB_IDLE_TIMEOUT_MS:-}
       BOSSMAN_DB_STATEMENT_TIMEOUT_MS: ${BOSSMAN_DB_STATEMENT_TIMEOUT_MS:-}
+      # BOS-3246: 0 stops /api/health answering 503 when the minute sweep has had no good pass for 5 minutes (the job ages stay in its body). Empty = on.
+      BOSSMAN_JOB_HEALTH_503: ${BOSSMAN_JOB_HEALTH_503:-}
     secrets:
       - master_key
+    # BOS-3246: the container shows unhealthy when the server leads and its minute sweep has had no good pass for 5 minutes
+    # (/api/health answers 503 then; a standby, and any server in its first 5 minutes, answer 200). The host report carries
+    # the unhealthy state to Settings → This host even when the server's own alarms are what stopped. The same command as
+    # apps/server/Dockerfile's HEALTHCHECK, written out here so this file shows it; nothing restarts a container for being unhealthy.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     # 0 = no cap (the server uses 10-13 GiB today, see BOS-405). Set BOSSMAN_SERVER_MEMORY to cap it.
     # CPU weight is left at Docker's default 1024 (BOS-412): runners get 512, so the server wins on a busy host.
     mem_limit: ${BOSSMAN_SERVER_MEMORY:-0}

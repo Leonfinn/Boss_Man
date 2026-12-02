@@ -44,8 +44,12 @@ x-server: &server
   oom_score_adj: -500
   networks: [default, launcher]
   # /api/ready: the database answers. Standby and leader are both ready; the role is in the body.
+  # BOS-3246: and /api/health, which answers 503 when this server leads and its minute sweep has had no good pass for 5
+  # minutes, so the container shows unhealthy then (the host report carries it to Settings → This host). A standby, and a
+  # server in its first 5 minutes, answer 200 on both, so a switch is never held up by it. Only the Docker label changes:
+  # Caddy and the deployer's switch still read /api/ready alone, and nothing restarts a container for being unhealthy.
   healthcheck:
-    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/api/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    test: ["CMD", "node", "-e", "Promise.all(['ready','health'].map(p=>fetch('http://127.0.0.1:3100/api/'+p).then(r=>r.ok))).then(a=>process.exit(a.every(Boolean)?0:1)).catch(()=>process.exit(1))"]
     interval: 10s
     timeout: 5s
     retries: 6
@@ -76,6 +80,8 @@ x-server-env: &server-env
   BOSSMAN_DB_CONNECT_TIMEOUT_MS: ${BOSSMAN_DB_CONNECT_TIMEOUT_MS:-}
   BOSSMAN_DB_IDLE_TIMEOUT_MS: ${BOSSMAN_DB_IDLE_TIMEOUT_MS:-}
   BOSSMAN_DB_STATEMENT_TIMEOUT_MS: ${BOSSMAN_DB_STATEMENT_TIMEOUT_MS:-}
+  # BOS-3246: 0 stops /api/health answering 503 when the minute sweep has had no good pass for 5 minutes. Empty = on.
+  BOSSMAN_JOB_HEALTH_503: ${BOSSMAN_JOB_HEALTH_503:-}
   BOSSMAN_DEPLOYER_DIR: /run/deployer
   # JS heap cap in MiB, as in docker-compose.yml (BOS-410).
   NODE_OPTIONS: --max-old-space-size=${BOSSMAN_SERVER_HEAP_MB:-1536}

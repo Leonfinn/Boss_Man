@@ -2681,3 +2681,18 @@ export const detectorTallies = pgTable(
   },
   (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
 );
+
+/**
+ * DR-085 (BOS-3246): one row per recurring job (the minute sweep, the watchdog, the GitHub watchers, ...), written at the end of
+ * each pass by the background runner. `finishedAt` is the last pass that ended at all; `okAt` the last that ended without a throw
+ * (a sweep that throws every minute still finishes, which is the stall this table exists to catch). `intervalMs` and `dueMs` are
+ * stored with the row so the watcher needs no list of its own and honours the env overrides of each interval.
+ */
+export const jobHeartbeats = pgTable("job_heartbeats", {
+  name: text("name").primaryKey(),
+  finishedAt: timestamp("finished_at", { withTimezone: true }).notNull(),
+  okAt: timestamp("ok_at", { withTimezone: true }),
+  result: text("result").notNull().default(""),
+  intervalMs: integer("interval_ms").notNull(),
+  dueMs: integer("due_ms").notNull(),
+});

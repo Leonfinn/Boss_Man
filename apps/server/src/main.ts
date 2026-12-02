@@ -3,7 +3,16 @@ import { databaseUrl } from "./database-url.js";
 import { openPglite, openPostgres } from "./db/client.js";
 import { buildApp } from "./app.js";
 import { createLeader } from "./leader.js";
-import { createBackground } from "./background.js";
+import { createBackground, type Loop } from "./background.js";
+import { HOST_REPORT_JOB } from "./services/job-heartbeats.js";
+import { HOST_REPORT_STALE_MS } from "./services/host-facts.js";
+
+/** One plain line for a heartbeat's `result`: how many steps of a pass failed when the pass says so, else "ok". */
+function describePass(result: unknown): string {
+  const failed = (result as { failedSteps?: unknown } | null)?.failedSteps;
+  const n = Array.isArray(failed) ? failed.length : typeof failed === "number" ? failed : 0;
+  return n > 0 ? `ended, ${n} step${n === 1 ? "" : "s"} failed` : "ok";
+}
 import { buildPortalApp } from "./portal.js";
 import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
@@ -43,7 +52,7 @@ const leader = createLeader({
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger, jobBeats } = await buildApp({
   db,
   master,
   liveValidator: providerLiveValidator,
@@ -75,8 +84,7 @@ const checkLimit = checkLimitReconciler({
   holdActive: async () => !!(await getHold(db)),
   startDrain: () => maintenance.start({ kind: "settings" }),
 });
-const bg = createBackground(
-  [
+const bgLoops: Loop[] = [
     // Scheduling passes; run ends and new wakes also prompt one.
     { name: "scheduler tick", everyMs: Number(env.BOSSMAN_TICK_MS ?? 5000), run: () => scheduler.tick() },
     // Watchers' reports, scheduled checks that are due and quota notices (BOS-414). Watch intervals are in
@@ -97,7 +105,8 @@ const bg = createBackground(
       }
     } },
     // Stale-blocker, stalled-run and missed-work sweeps.
-    { name: "sweep", everyMs: Number(env.BOSSMAN_SWEEP_MS ?? 60_000), run: () => sweeps.run() },
+    // BOS-3246: `beat` loops write a job heartbeat at the end of each pass (job-heartbeats.ts); /api/health answers 503 when this one has had no good pass for 5 minutes.
+    { name: "sweep", everyMs: Number(env.BOSSMAN_SWEEP_MS ?? 60_000), run: () => sweeps.run(), beat: {} },
     // Deploy tag moves (DR-033) that a restart or a leader change cut off: picked up again; the runner's lease makes a repeat harmless. // leader-only
     // BOS-1472: the host's staging lane: offers the staging target and records each staging deploy's result. // leader-only
     { name: "staging sync", everyMs: Number(env.BOSSMAN_STAGING_SYNC_MS ?? 30_000), run: async () => { await deploys.syncStaging(); await selfDeploy.stagingTick(); } },
@@ -109,7 +118,7 @@ const bg = createBackground(
     // BOS-2199: the one retry, a minute later, of an alert that failed to reach a Slack, Discord or webhook destination. Kept in the database, so a restart doesn't lose it.
     { name: "alert retries", everyMs: Number(env.BOSSMAN_ALERT_RETRY_MS ?? 30_000), run: async () => { await webhooks.sweepRetries(); } },
     // The Scrum Master watchdog's rule checks (BOS-58): no model; wakes the Scrum Master only when a rule trips. Off per company until the owner switches it on.
-    { name: "watchdog", everyMs: Number(env.BOSSMAN_WATCHDOG_MS ?? 5 * 60_000), run: () => watchdog.run() },
+    { name: "watchdog", everyMs: Number(env.BOSSMAN_WATCHDOG_MS ?? 5 * 60_000), run: () => watchdog.run(), beat: {} },
     // BOS-2195: the optional weekly email, Monday from 8 owner time; the last-sent time is stored, so a restart never repeats it. // leader-only
     { name: "weekly summary", everyMs: Number(env.BOSSMAN_WEEKLY_SUMMARY_MS ?? 10 * 60_000), run: () => weeklySummary.runAll() },
     // Workflow retros (docs/19): wakes the retro agent every 20 finished tickets or 7 days, whichever comes first. No model here.
@@ -117,17 +126,19 @@ const bg = createBackground(
     // Server health (BOS-640): rss against the memory the server may use, and freezes in the last 10 minutes; raises the memory card (CEO) and the freeze card (owner). // leader-only
     { name: "server health", everyMs: Number(env.BOSSMAN_SERVER_HEALTH_MS ?? 60_000), run: async () => { await serverHealth.check(); } },
     // The daily database backup (BOS-2176): one owner alert when the newest automatic backup is over 36 hours old. // leader-only
-    { name: "daily backup watch", everyMs: Number(env.BOSSMAN_DAILY_BACKUP_WATCH_MS ?? 15 * 60_000), run: async () => { await dailyBackup.check(); } },
+    { name: "daily backup watch", everyMs: Number(env.BOSSMAN_DAILY_BACKUP_WATCH_MS ?? 15 * 60_000), run: async () => { await dailyBackup.check(); }, beat: {} },
     // A host warning seen in 2 reports in a row tells the CEO (BOS-2674). // leader-only
     { name: "host warning watch", everyMs: Number(env.BOSSMAN_HOST_WARNING_WATCH_MS ?? 60_000), run: async () => { await hostWarnings.check(); } },
     // Token end dates (BOS-2825): one owner card per git or Claude token whose date is within a week, closed by a new value. // leader-only
     { name: "token expiry watch", everyMs: Number(env.BOSSMAN_TOKEN_EXPIRY_MS ?? 6 * 3_600_000), firstAfterMs: 5 * 60_000, run: async () => { await tokenExpiry.check(); } },
     // Boss Man's own alerts that sat on the Scrum Master or the CEO past the time limit move up a rung (BOS-64).
-    { name: "alert ladder", everyMs: Number(env.BOSSMAN_ALERT_LADDER_MS ?? 60_000), run: () => alerts.sweep() },
+    { name: "alert ladder", everyMs: Number(env.BOSSMAN_ALERT_LADDER_MS ?? 60_000), run: () => alerts.sweep(), beat: {} },
     // The stuck-work ledger (DR-085, BOS-3245): due deadlines raise one fault card each, and a fault card whose wake didn't start climbs. Stored rows only, no model. // leader-only
-    { name: "stuck ledger", everyMs: Number(env.BOSSMAN_STUCK_LEDGER_MS ?? 60_000), run: async () => { await ledger.pass(); } },
+    { name: "stuck ledger", everyMs: Number(env.BOSSMAN_STUCK_LEDGER_MS ?? 60_000), run: async () => { await ledger.pass(); }, beat: {} },
+    // BOS-3246: the watcher outside the sweep. Its own 30-second timer reads the job heartbeats and raises "job:<name>" for any job without a good pass inside its deadline; it is never a sweep step, so a dead sweep cannot silence it. It writes no heartbeat of its own (the container health covers the whole process).
+    { name: "job heartbeat watch", everyMs: Number(env.BOSSMAN_JOB_WATCH_MS ?? 30_000), run: async () => { await ledger.watchJobs(); } },
     // Main's GitHub CI (BOS-1072): one ticket per distinct failing step, later runs added to it, a note when green again. Quiet where there is no GitHub CI. // leader-only
-    { name: "main CI watch", everyMs: Number(env.BOSSMAN_MAIN_CI_MS ?? 10 * 60_000), run: async () => { await mainCi.run(); } },
+    { name: "main CI watch", everyMs: Number(env.BOSSMAN_MAIN_CI_MS ?? 10 * 60_000), run: async () => { await mainCi.run(); }, beat: {} },
     // The release window (BOS-3211): opens when main's docs-check record changes, closes when the next Release run ends (or 36 h); workflow-file merges wait in it. // leader-only
     { name: "release window", everyMs: Number(env.BOSSMAN_RELEASE_WINDOW_MS ?? 2 * 60_000), run: async () => { await releaseWindow.run(); } },
     // The whole-repo secrets pass (BOS-1932): each project's main once a day (the pass itself skips a project scanned in the last 20 h, so restarts don't repeat it); the first tick soon after start is the one-off pass after an update. Tickets go to the security reviewer. // leader-only
@@ -140,14 +151,14 @@ const bg = createBackground(
     { name: "brief upkeep", everyMs: Number(env.BOSSMAN_BRIEF_UPKEEP_MS ?? 30 * 60_000), run: briefUpkeep },
     // What the host deployer reports: raises "Deploy?" when main moves and tells the owner how a deploy went. // leader-only
     // The sync itself skips the pass when the deployer's files haven't changed (BOS-414), so polling this often costs a stat.
-    { name: "self-deploy sync", everyMs: Number(env.BOSSMAN_SELF_DEPLOY_MS ?? 30_000), run: () => selfDeploy.sync() },
+    { name: "self-deploy sync", everyMs: Number(env.BOSSMAN_SELF_DEPLOY_MS ?? 30_000), run: () => selfDeploy.sync(), beat: {} },
     // The runner update drain: starts when update-runner.sh asks, swaps each runner as its company goes idle, lifts the hold at the end. // leader-only
     // What each runner's add-ons say about their health (docs/12).
     { name: "add-on check", everyMs: Number(env.BOSSMAN_ADDON_CHECK_MS ?? 30 * 60_000), run: () => runners.checkAllAddons() },
     // BOS-1152: the runners follow "Checks at once" after any rebuild, swap or launcher restart, not only after the owner changes it. // leader-only
     { name: "check limit", everyMs: Number(env.BOSSMAN_CHECK_LIMIT_MS ?? 60_000), run: () => checkLimit.step() },
     // The GitHub watcher (BOS-1393): files new issues, discussions and comments into the feedback inbox. Each watch has its own interval (default 60 min, minimum 15); this tick only runs the ones that are due. Calls api.github.com. // leader-only
-    { name: "github watch", everyMs: Number(env.BOSSMAN_GITHUB_WATCH_MS ?? 60_000), run: () => githubWatch.runDue() },
+    { name: "github watch", everyMs: Number(env.BOSSMAN_GITHUB_WATCH_MS ?? 60_000), run: () => githubWatch.runDue(), beat: {} },
     { name: "drain step", everyMs: Number(env.BOSSMAN_DRAIN_MS ?? 5000), run: () => maintenance.step() },
     // A server update waiting for a quiet machine (BOS-420): sends it when quiet, asks the owner at 30 min, follows it through the standby window. // leader-only
     { name: "deploy wait", everyMs: Number(env.BOSSMAN_DEPLOY_WAIT_MS ?? 15_000), run: async () => { await deployWait.step(); } },
@@ -169,9 +180,24 @@ const bg = createBackground(
     { name: "failure signatures prune", everyMs: Number(env.BOSSMAN_FAILURE_SIGNATURES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneFailureSignatures(db, { days: failureSignaturesDays(env.BOSSMAN_FAILURE_SIGNATURES_DAYS), stop: () => leader.role() !== "leader" }) },
     // Deleted wiki pages are removed for good once they have waited 30 days in the Deleted pages list (BOS-2197). // leader-only
     { name: "deleted wiki pages purge", everyMs: Number(env.BOSSMAN_WIKI_PURGE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => wiki.purgeDeleted() },
-  ],
+];
+const bg = createBackground(
+  bgLoops,
   (err, name) => app.log.error({ err }, `${name} failed`),
+  // BOS-3246: the end of every pass of a `beat` loop is one heartbeat row (success or the error that ended it).
+  ({ loop, ok, result, error }) =>
+    jobBeats.record(loop.name, {
+      ok,
+      result: ok ? describePass(result) : `error: ${error instanceof Error ? error.message : String(error)}`,
+      intervalMs: loop.everyMs,
+      ...(loop.beat?.dueMs ? { dueMs: loop.beat.dueMs } : {}),
+    }),
 );
+// What the watcher judges: each `beat` loop, and the host report (written when a new report is folded in; judged only once one has arrived).
+jobBeats.setWatched([
+  ...bgLoops.filter((l) => l.beat).map((l) => ({ name: l.name, intervalMs: l.everyMs, ...(l.beat?.dueMs ? { dueMs: l.beat.dueMs } : {}) })),
+  { name: HOST_REPORT_JOB, intervalMs: 60_000, dueMs: HOST_REPORT_STALE_MS, rowOnly: true },
+]);
 // Background work follows leadership; runner sockets are closed by buildApp on demotion.
 // A server that takes charge holds no merges: it restarts every approved, unmerged one (DR-026). The loop below keeps asking until the update hold is off and the runners are connected.
 // shortcut: real cross-request state, but lost on restart harmlessly: a restarted leader promotes again and resets this to now, then resumes merges from then (BOS-907).
@@ -189,6 +215,7 @@ leader.onPromote(async () => {
   await closeOpenOnStart(db, processStartedAt).catch((err) => app.log.warn({ err }, "closing runner connection rows left open failed")); // BOS-2459
   // BOS-3111: the move of today's watches onto event subscriptions. Idempotent; only watches the old trigger path already wakes are mapped, so it changes no wake.
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
+  jobBeats.markBackgroundStarted(); // BOS-3246: every job's clock starts here (a new leader is never held to the previous one's last pass)
   bg.startBackground();
   void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
 });

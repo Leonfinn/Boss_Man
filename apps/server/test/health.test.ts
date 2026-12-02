@@ -22,7 +22,7 @@ it("health is public, cheap and shows build facts only", async () => {
   const { app } = await setup();
   const r = await app.inject({ method: "GET", url: "/api/health" });
   expect(r.statusCode).toBe(200);
-  expect(r.json()).toEqual({ ok: true, version: expect.any(String), commit: "dev", role: "single", colour: null, startedAt: expect.any(String) });
+  expect(r.json()).toEqual({ ok: true, version: expect.any(String), commit: "dev", role: "single", colour: null, startedAt: expect.any(String), jobs: {} });
 });
 
 it("ready pings the database and is 503 when it is gone", async () => {

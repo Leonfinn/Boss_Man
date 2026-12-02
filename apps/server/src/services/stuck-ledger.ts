@@ -16,21 +16,51 @@
 import { and, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { parkedOnPurpose } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, decisions, detectorTallies, expectations, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { agents, decisions, detectorTallies, expectations, jobHeartbeats, runs, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { activeWaits, type ActiveWait } from "./update-waits.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
+import { JOB_LABELS, type JobHeartbeats, type JobWatch } from "./job-heartbeats.js";
+import { ADAPTER_KINDS, type AdapterDetector, type AdapterKind, type Candidate } from "./ledger-types.js";
+import { startUpdateCardExpectations, updateEndMetReason } from "./update-cards.js";
+import { findReleaseManager } from "./release-log.js";
 
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue";
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue"];
+export type ExpectKind =
+  | "blocker-done-not-moved"
+  | "update-wait-overdue"
+  // BOS-3246 (class D and the update faults of design section 10):
+  | "job-overdue"
+  | "schedule-missed"
+  | "skipped-streak"
+  | "push-loopback"
+  | "worker-not-connected"
+  | "update-cancelled-unattended"
+  | "card-closed-not-live";
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "job-overdue", "schedule-missed", "skipped-streak", "push-loopback", "worker-not-connected", "update-cancelled-unattended", "card-closed-not-live"];
 
 /** One deadline as a rule sees it: a stored `expectations` row, or one an adapter builds from another table's rows. */
 export type ExpectRow = { id: string | null; companyId: string; kind: ExpectKind; subject: string; subjectRef: unknown; startedAt: Date; dueAt: Date };
-/** What a rule may read besides the database: the clock and the live update waits (with the landing facts app.ts adds). */
-export type RuleCtx = { now: Date; waits: () => Promise<ActiveWait[]> };
+/**
+ * What a rule may read besides the database: the clock and the live update waits (with the landing facts app.ts adds), and
+ * (BOS-3246) the live facts only the running server knows: its own commit, the heartbeat service and each adapter's
+ * detector. All optional: a rule asked without them (a guard test, a bare closer) reports its wait as "not checked here",
+ * which closes nothing wrongly and raises nothing.
+ */
+export type RuleCtx = {
+  now: Date;
+  waits: () => Promise<ActiveWait[]>;
+  liveCommit?: () => string | null;
+  jobs?: JobHeartbeats;
+  adapters?: Partial<Record<AdapterKind, AdapterDetector>>;
+};
+
+const NOT_CHECKED = "this check is not running here";
+const asRef = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+const str = (v: unknown, fallback = "") => (typeof v === "string" ? v : fallback);
+const short7 = (c: unknown) => (typeof c === "string" && c ? c.slice(0, 8) : "an unknown commit");
 
 export type ExpectRule = {
   /** Minutes from the start to the deadline. */
@@ -141,6 +171,155 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     },
     clearWhen: (row) => ({ kind: "updateWaitGone", waitKind: (row.subjectRef as WaitRef).waitKind, since: (row.subjectRef as WaitRef).since }),
   },
+
+  // ---- BOS-3246: class D (background jobs) and the update faults of design section 10 ----
+
+  // D1: a background job's last good pass is older than its deadline (job-heartbeats.ts). Raised by the watcher's own 30 s timer, not by a sweep.
+  "job-overdue": {
+    dueAfterMin: 0,
+    actByMin: 30,
+    source: "adapter",
+    async met(_db, row, ctx) {
+      const ref = asRef(row.subjectRef);
+      if (!ctx.jobs) return NOT_CHECKED;
+      const name = str(ref.name);
+      if (!name) return "no job is named on that fault";
+      const late = await ctx.jobs.overdue([{ name, intervalMs: Number(ref.intervalMs) || 60_000, ...(Number(ref.dueMs) ? { dueMs: Number(ref.dueMs) } : {}) }], ctx.now);
+      return late.length ? null : "that job has had a good pass again";
+    },
+    async fixer(db, row) {
+      return (await infraEngineer(db, row.companyId))?.id ?? null;
+    },
+    blocksOwner: async () => false,
+    faultKey: (row) => `job:${str(asRef(row.subjectRef).name, row.subject)}`,
+    async words(_db, row) {
+      const ref = asRef(row.subjectRef);
+      const name = str(ref.name, row.subject);
+      const mins = Math.max(1, Math.round(Number(ref.ageMs) / 60_000) || 0);
+      return `The background job "${JOB_LABELS[name] ?? name}" has had no good pass for ${mins} minutes (it should have one at least every ${Math.max(1, Math.round((Number(ref.dueMs) || 0) / 60_000))} minutes). Its last result: ${str(ref.result, "none recorded")}.`;
+    },
+    clearWhen: (row) => ({ kind: "faultMet", faultKind: "job-overdue", subject: row.subject, ref: asRef(row.subjectRef) }),
+  },
+  // D3: a workflow's cron time passed 30 minutes ago and GitHub started no scheduled run (schedule-missed.ts).
+  "schedule-missed": {
+    dueAfterMin: 30,
+    actByMin: 30,
+    source: "adapter",
+    met: async (_db, row, ctx) => (ctx.adapters?.["schedule-missed"] ? ctx.adapters["schedule-missed"].met(row.subject, asRef(row.subjectRef), row.companyId, ctx.now) : NOT_CHECKED),
+    async fixer(db, row) {
+      // The weekly Release belongs to the release manager; any other scheduled workflow to the infra engineer.
+      if (/^release\.ya?ml$/.test(str(asRef(row.subjectRef).file))) {
+        const rm = await findReleaseManager(db, row.companyId);
+        if (rm) return rm.id;
+      }
+      return (await infraEngineer(db, row.companyId))?.id ?? null;
+    },
+    blocksOwner: async () => false,
+    faultKey: (row) => `schedule-missed:${str(asRef(row.subjectRef).file, row.subject)}:${str(asRef(row.subjectRef).fireAt)}`,
+    async words(_db, row) {
+      const ref = asRef(row.subjectRef);
+      const at = typeof ref.fireAt === "string" ? hhmm(new Date(ref.fireAt)) : "its time";
+      return `The "${str(ref.file, "scheduled")}" workflow was due to start by itself at ${at} (cron "${str(ref.cron, "?")}") and GitHub has started no scheduled run since. GitHub switches scheduled workflows off on a repository with no activity for 60 days; if that is not it, look at the workflow's runs on GitHub.`;
+    },
+    clearWhen: (row) => ({ kind: "faultMet", faultKind: "schedule-missed", subject: row.subject, ref: asRef(row.subjectRef) }),
+  },
+  // D4: a watched step said "skipped" three times in a row (skipped-streak.ts). The step's owner is in the row, never a guess.
+  "skipped-streak": {
+    dueAfterMin: 0,
+    actByMin: 60,
+    source: "adapter",
+    met: async (_db, row, ctx) => (ctx.adapters?.["skipped-streak"] ? ctx.adapters["skipped-streak"].met(row.subject, asRef(row.subjectRef), row.companyId, ctx.now) : NOT_CHECKED),
+    async fixer(db, row) {
+      if (asRef(row.subjectRef).owner === "release-manager") {
+        const rm = await findReleaseManager(db, row.companyId);
+        if (rm) return rm.id;
+      }
+      return (await infraEngineer(db, row.companyId))?.id ?? null;
+    },
+    blocksOwner: async () => false,
+    faultKey: (row) => `skipped-streak:${str(asRef(row.subjectRef).step, row.subject)}`,
+    async words(_db, row) {
+      const ref = asRef(row.subjectRef);
+      return `The step "${str(ref.step, row.subject)}" has said "skipped" on its last ${Number(ref.runs) || 3} runs (since ${typeof ref.since === "string" ? ref.since.slice(0, 16).replace("T", " ") + " UTC" : "an earlier run"}), so it has checked nothing in that time. Find out why it skips (a missing setting or file, a condition that is always false) and make it run, or say it is meant to skip.`;
+    },
+    clearWhen: (row) => ({ kind: "faultMet", faultKind: "skipped-streak", subject: row.subject, ref: asRef(row.subjectRef) }),
+  },
+  // D5: two pushes in a row that the push service accepted but could not read back from the topic (push-loopback.ts).
+  "push-loopback": {
+    dueAfterMin: 0,
+    actByMin: 60,
+    source: "adapter",
+    met: async (_db, row, ctx) => (ctx.adapters?.["push-loopback"] ? ctx.adapters["push-loopback"].met(row.subject, asRef(row.subjectRef), row.companyId, ctx.now) : NOT_CHECKED),
+    async fixer(db, row) {
+      return (await infraEngineer(db, row.companyId))?.id ?? null;
+    },
+    blocksOwner: async () => false,
+    faultKey: () => "push-loopback",
+    async words() {
+      return "The phone-push server accepted the last 2 pushes, but neither could be read back from the same topic 2 minutes later, so it may not be keeping or serving them. This does not show whether the phone got them; it shows the push service is not storing them.";
+    },
+    clearWhen: (row) => ({ kind: "faultMet", faultKind: "push-loopback", subject: row.subject, ref: asRef(row.subjectRef) }),
+  },
+  // D6: an enabled check machine that never connected, or has been offline for 10 minutes (worker-watch.ts).
+  "worker-not-connected": {
+    dueAfterMin: 10,
+    actByMin: 60,
+    source: "adapter",
+    met: async (_db, row, ctx) => (ctx.adapters?.["worker-not-connected"] ? ctx.adapters["worker-not-connected"].met(row.subject, asRef(row.subjectRef), row.companyId, ctx.now) : NOT_CHECKED),
+    async fixer(db, row) {
+      return (await infraEngineer(db, row.companyId))?.id ?? null;
+    },
+    blocksOwner: async () => false,
+    faultKey: (row) => `worker-not-connected:${row.subject}`,
+    async words(_db, row) {
+      const ref = asRef(row.subjectRef);
+      const name = str(ref.name, "A check machine");
+      return ref.never === true
+        ? `The check machine "${name}" was added and turned on at ${hhmm(row.startedAt)} but has never connected.`
+        : `The check machine "${name}" is turned on but has been offline since ${hhmm(row.startedAt)}.`;
+    },
+    clearWhen: (row) => ({ kind: "faultMet", faultKind: "worker-not-connected", subject: row.subject, ref: asRef(row.subjectRef) }),
+  },
+  // C1 (design section 10, row 6b): an update that ended "cancelled" by anything but the owner's press (update-cards.ts). Table rows.
+  "update-cancelled-unattended": {
+    dueAfterMin: 0,
+    actByMin: 30,
+    source: "table",
+    async met(db, row, ctx) {
+      return updateEndMetReason(db, { companyId: row.companyId, cardId: row.subject, commit: asRef(row.subjectRef).commit, live: ctx.liveCommit?.() ?? null });
+    },
+    async fixer(db, row) {
+      return (await infraEngineer(db, row.companyId))?.id ?? null;
+    },
+    blocksOwner: async () => false,
+    faultKey: (row) => `update-cancelled:${str(asRef(row.subjectRef).commit, row.subject)}`,
+    async words(_db, row) {
+      const ref = asRef(row.subjectRef);
+      return `The server update to ${short7(ref.commit)} ended as "cancelled" at ${hhmm(row.startedAt)}, but not by the owner's press (it was ended by "${str(ref.by, "something unknown")}"${str(ref.message) ? `: ${str(ref.message)}` : ""}). Nobody asked for it to stop.`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+  },
+  // C2 (design section 10, row 6c): an update card closed as done while the running server is not on its commit (update-cards.ts).
+  // Ten minutes, not "at once": the old server keeps answering for a moment after the host says deployed.
+  "card-closed-not-live": {
+    dueAfterMin: 10,
+    actByMin: 30,
+    source: "table",
+    async met(db, row, ctx) {
+      return updateEndMetReason(db, { companyId: row.companyId, cardId: row.subject, commit: asRef(row.subjectRef).commit, live: ctx.liveCommit?.() ?? null });
+    },
+    async fixer(db, row) {
+      return (await infraEngineer(db, row.companyId))?.id ?? null;
+    },
+    // It was the owner's own card that closed, so they are told if the infra engineer and the CEO do not settle it.
+    blocksOwner: async () => true,
+    faultKey: (row) => `card-closed-not-live:${row.subject}`,
+    async words(_db, row) {
+      const ref = asRef(row.subjectRef);
+      return `The update card for ${short7(ref.commit)} was closed as deployed at ${hhmm(row.startedAt)}, but ten minutes later the server that is running is not on that version.`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+  },
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
@@ -200,12 +379,12 @@ const START_FAILED_OUTCOME = /never started|could not start|failed to start|star
 const SUPERSEDED = "replaced by a newer wake for the same ticket";
 
 /** alert-clearing.ts expectationMet: why the card can go (its rule's `met`), or null while the wait is still not over. */
-export async function expectationMetReason(db: Db, expectationId: string, now: Date, waits?: () => Promise<ActiveWait[]>): Promise<string | null> {
+export async function expectationMetReason(db: Db, expectationId: string, now: Date, waits?: () => Promise<ActiveWait[]>, extras: Pick<RuleCtx, "liveCommit" | "jobs" | "adapters"> = {}): Promise<string | null> {
   const [row] = await db.select().from(expectations).where(eq(expectations.id, expectationId));
   if (!row) return "the deadline is no longer on record";
   const rule = EXPECT_RULES[row.kind as ExpectKind];
   if (!rule) return "its kind of deadline is no longer checked";
-  return rule.met(db, { ...row, kind: row.kind as ExpectKind }, { now, waits: waits ?? (() => activeWaits(db)) });
+  return rule.met(db, { ...row, kind: row.kind as ExpectKind }, { now, waits: waits ?? (() => activeWaits(db)), ...extras });
 }
 
 /** alert-clearing.ts updateWaitGone: the wait (kind and start) is no longer on. */
@@ -239,12 +418,27 @@ export type LedgerDeps = {
   updateWaits?: () => Promise<ActiveWait[]>;
   /** The company that runs Boss Man itself: its CEO and infra engineer own update faults. */
   homeCompany: () => Promise<string | null>;
+  /** BOS-3246: the commit this server was built from (BOSSMAN_COMMIT), for the two update faults. */
+  liveCommit?: () => string | null;
+  /** BOS-3246: the job heartbeats, for the watcher (`watchJobs`) and the `job-overdue` closer. */
+  jobs?: JobHeartbeats;
+  /** BOS-3246: the jobs the watcher judges (main.ts: every loop with `beat`, and the host report). */
+  jobWatch?: () => JobWatch[];
+  /** BOS-3246: each adapter kind's detector (schedule-missed, skipped-streak, push-loopback, worker-not-connected). A kind without one is simply not checked. */
+  adapters?: Partial<Record<AdapterKind, AdapterDetector>>;
+  log?: (m: string) => void;
   now?: () => Date;
 };
+
+/** A card answered "Got it" or "Not a fault" is left alone this long before the same key may raise again while the cause is still there. */
+export const ADAPTER_REARM_MS = 24 * 3_600_000;
 
 export function stuckLedger(db: Db, deps: LedgerDeps) {
   const now = deps.now ?? (() => new Date());
   const waits = deps.updateWaits ?? (() => activeWaits(db));
+  const ruleCtx = (t: Date): RuleCtx => ({ now: t, waits, ...(deps.liveCommit ? { liveCommit: deps.liveCommit } : {}), ...(deps.jobs ? { jobs: deps.jobs } : {}), ...(deps.adapters ? { adapters: deps.adapters } : {}) });
+  // shortcut: when each adapter's detector last ran, to space the ones that read GitHub; lost on restart, harmless because a restart just runs them once.
+  const adapterRanAt = new Map<AdapterKind, number>();
 
   async function newFaultsLastHour(companyId: string, t: Date): Promise<number> {
     const [r] = await db
@@ -302,7 +496,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const rule = EXPECT_RULES[kind];
       if (!rule || rule.source !== "table") continue;
       const r: ExpectRow = { ...row, kind };
-      const why = await rule.met(db, r, { now: t, waits });
+      const why = await rule.met(db, r, ruleCtx(t));
       checked++;
       if (why) {
         await db.update(expectations).set({ metAt: t }).where(eq(expectations.id, row.id));
@@ -387,21 +581,103 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
     }
   }
 
+  /**
+   * BOS-3246: one fault for a wait an adapter kind found (no `expectations` row). The newest card with this key decides: one
+   * still open already says it (nothing is added every pass); one answered "Got it" or "Not a fault" is left alone for
+   * ADAPTER_REARM_MS; one the closer withdrew (the cause went) lets a new episode raise at once. Same cap and tallies as the table kinds.
+   */
+  async function raiseAdapterFault(kind: ExpectKind, c: Candidate, t: Date): Promise<boolean> {
+    const rule = EXPECT_RULES[kind];
+    const row: ExpectRow = { id: null, companyId: c.companyId, kind, subject: c.subject, subjectRef: c.ref, startedAt: c.startedAt, dueAt: c.dueAt };
+    const key = rule.faultKey(row);
+    const [last] = await db
+      .select({ status: decisions.status, answeredAt: decisions.answeredAt })
+      .from(decisions)
+      .where(and(eq(decisions.companyId, c.companyId), FAULT_KINDS_SQL, sql`${decisions.context}->'fault'->>'key' = ${key}`))
+      .orderBy(desc(decisions.createdAt))
+      .limit(1);
+    if (last?.status === "open") return false;
+    if (last?.status === "answered" && last.answeredAt && t.getTime() - last.answeredAt.getTime() < ADAPTER_REARM_MS) return false;
+    if (await capped(c.companyId, t)) return false;
+    const card = await raiseFault({ companyId: c.companyId, kind, key, ticketId: null, evidence: await rule.words(db, row), fixerAgentId: await rule.fixer(db, row), blocksOwner: await rule.blocksOwner(db, row), clearWhen: rule.clearWhen(row) });
+    await tally(db, c.companyId, kind, t, { found: 1, raised: card ? 1 : 0 });
+    return !!card;
+  }
+
+  /** Runs each adapter kind's detector, spaced by its `everyMs`; a detector that throws is logged and the others still run. */
+  async function watchAdapters(t: Date): Promise<number> {
+    const home = await deps.homeCompany();
+    if (!home) return 0;
+    let raised = 0;
+    for (const kind of ADAPTER_KINDS) {
+      const det = deps.adapters?.[kind];
+      if (!det) continue;
+      const last = adapterRanAt.get(kind);
+      if (det.everyMs && last !== undefined && t.getTime() - last < det.everyMs) continue;
+      adapterRanAt.set(kind, t.getTime());
+      try {
+        const found = await det.find(t, home);
+        await tally(db, home, kind, t, { checked: 1 });
+        for (const c of found) if (await raiseAdapterFault(kind, c, t)) raised++;
+      } catch (err) {
+        deps.log?.(`stuck-work check ${kind} failed: ${(err as Error).message}`);
+      }
+    }
+    return raised;
+  }
+
   return {
     raiseFault,
 
     /**
+     * BOS-3246: the watcher outside the sweep. main.ts calls it from its own 30-second timer; it reads the job heartbeats and
+     * raises `job:<name>` for each job without a good pass inside its deadline. Never part of `pass()`, so a stalled sweep or
+     * ledger pass cannot stop it.
+     */
+    async watchJobs(): Promise<{ late: number; raised: number }> {
+      if (!deps.jobs || !deps.jobWatch) return { late: 0, raised: 0 };
+      const home = await deps.homeCompany();
+      if (!home) return { late: 0, raised: 0 };
+      const t = now();
+      const watch = deps.jobWatch();
+      const late = await deps.jobs.overdue(watch, t);
+      await tally(db, home, "job-overdue", t, { checked: 1 });
+      let raised = 0;
+      for (const j of late) {
+        const spec = watch.find((w) => w.name === j.name);
+        const c: Candidate = { companyId: home, subject: j.name, ref: { name: j.name, intervalMs: spec?.intervalMs ?? 60_000, dueMs: j.dueMs, ageMs: j.ageMs, result: j.result }, startedAt: new Date(t.getTime() - j.ageMs), dueAt: new Date(t.getTime() - j.ageMs + j.dueMs) };
+        if (await raiseAdapterFault("job-overdue", c, t)) raised++;
+      }
+      return { late: late.length, raised };
+    },
+
+    /** alert-clearing.ts faultMet: why an adapter fault is over (its kind's `met`), or null while it is not. */
+    async metReason(kind: string, subject: string, ref: Record<string, unknown>, companyId: string): Promise<string | null> {
+      const rule = EXPECT_RULES[kind as ExpectKind];
+      if (!rule) return "that kind of fault is no longer checked";
+      const t = now();
+      return rule.met(db, { id: null, companyId, kind: kind as ExpectKind, subject, subjectRef: ref, startedAt: t, dueAt: t }, ruleCtx(t));
+    },
+
+    /**
      * One pass, every minute on the leader (main.ts). Stored rows only, so a restart or a takeover picks up exactly where
-     * the last pass was. Order: reconcile the starts, check what is due, the update waits, then the receipts.
+     * the last pass was. Order: reconcile the starts, check what is due, the update waits, the adapter kinds, then the receipts.
      */
     async pass(): Promise<{ started: number; checked: number; raised: number; climbed: number }> {
       const t = now();
       const started = await startForBlockers(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) });
+      // BOS-3246: the update cards' own ends start the two update faults. A failure here must not stop the kinds below.
+      try {
+        await startUpdateCardExpectations(db, t, (e) => startExpectation(db, { companyId: e.companyId, kind: e.kind, subject: e.subject, ref: e.ref, startedAt: e.startedAt }));
+      } catch (err) {
+        deps.log?.(`stuck-work update-card reconcile failed: ${(err as Error).message}`);
+      }
       const due = await dueRows(t);
       const waitFaults = await overdueWaits(t);
+      const adapterFaults = await watchAdapters(t);
       const climbed = await receipts(t);
       await notFaults();
-      return { started, checked: due.checked, raised: due.raised + waitFaults, climbed };
+      return { started, checked: due.checked, raised: due.raised + waitFaults + adapterFaults, climbed };
     },
   };
 }
@@ -462,5 +738,17 @@ export async function ledgerStatus(db: Db, companyId: string, at: Date) {
     .from(detectorTallies)
     .where(and(eq(detectorTallies.companyId, companyId), gte(detectorTallies.day, from)))
     .orderBy(detectorTallies.kind, detectorTallies.day);
-  return { open: faults, tallies };
+  // BOS-3246: each job's last pass and last good pass (the heartbeat table as stored; /api/health shows the ages), and whether the
+  // phone-push read-back is off because the push service refused the read.
+  const jobs = (await db.select().from(jobHeartbeats).orderBy(jobHeartbeats.name)).map((j) => ({
+    job: j.name,
+    lastPassAt: j.finishedAt.toISOString(),
+    lastGoodPassAt: j.okAt?.toISOString() ?? null,
+    result: j.result,
+    everyMinutes: Math.round((j.intervalMs / 60_000) * 10) / 10,
+    mustPassWithinMinutes: Math.round((j.dueMs / 60_000) * 10) / 10,
+  }));
+  const [loop] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "push_loopback"));
+  const cantRead = (loop?.value as { cantRead?: { at: string; status: number } } | undefined)?.cantRead ?? null;
+  return { open: faults, tallies, jobs, pushReadBack: cantRead ? { state: "can't read", since: cantRead.at, status: cantRead.status } : { state: "on" } };
 }

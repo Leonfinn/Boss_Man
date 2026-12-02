@@ -56,7 +56,7 @@ import { selfDeployService } from "./services/self-deploy.js";
 import { releaseWatchService } from "./services/release-watch.js";
 import { deployWaitService } from "./services/deploy-wait.js";
 import { readUpdateChain } from "./services/update-chain.js";
-import { hostFactsService, OWNER_FACTS } from "./services/host-facts.js";
+import { hostFactsService, HOST_REPORT_STALE_MS, OWNER_FACTS } from "./services/host-facts.js";
 import { gitTokenActionsProbe } from "./services/owner-record.js";
 import { netguardAllowReport } from "./services/netguard-allow.js";
 import { deviceProfilesService } from "./services/device-profiles.js";
@@ -65,6 +65,12 @@ import { releaseLogService } from "./services/release-log.js";
 import { ownerSetupFacts } from "./services/owner-setup-check.js";
 import { closeStallAlertForRun, sweepService, type SweepLimits } from "./services/sweeps.js";
 import { stuckLedger } from "./services/stuck-ledger.js";
+import { HOST_REPORT_JOB, jobHeartbeatService, SWEEP_STALE_MS } from "./services/job-heartbeats.js";
+import type { AdapterDetector, AdapterKind } from "./services/ledger-types.js";
+import { pushLoopbackService } from "./services/push-loopback.js";
+import { workerWatchService } from "./services/worker-watch.js";
+import { scheduleMissedService } from "./services/schedule-missed.js";
+import { skippedStreakService } from "./services/skipped-streak.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
@@ -142,7 +148,7 @@ import { PrivateDetailsRejected, privateDetailsService } from "./services/privat
 import { scanListReader, type ScanListWarning } from "./services/scan-list.js";
 import { SecretRejected, secretsService, type LiveValidator } from "./services/secrets.js";
 import { checkDispatcher } from "./services/check-dispatcher.js";
-import { checkWorkersService } from "./services/check-workers.js";
+import { checkWorkersService, isWorkerOnline } from "./services/check-workers.js";
 import { checkWorkerSocketRoutes } from "./routes/check-worker-socket.js";
 import { checkBundleRoutes } from "./routes/check-bundles.js";
 import { checkBundleStore } from "./services/check-bundles.js";
@@ -493,7 +499,8 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
   });
   // What each host says about itself (BOS-427), for the owner-card lint's R6 and the hand-apply cards' host line.
-  const hostFacts = hostFactsService({ dir: opts.deployerDir, db, now: opts.now, log: (m) => app.log.warn(m) });
+  // BOS-3246: each new host report is the `host-report` heartbeat (expected about once a minute; judged against HOST_REPORT_STALE_MS). `jobBeats` is built further down, before any report can arrive.
+  const hostFacts = hostFactsService({ dir: opts.deployerDir, db, now: opts.now, log: (m) => app.log.warn(m), onNewReport: () => jobBeats.record(HOST_REPORT_JOB, { ok: true, result: "a new host report arrived", intervalMs: 60_000, dueMs: HOST_REPORT_STALE_MS }) });
   // BOS-2336: Boss Man's own owner cards (raiseOwnerTodo) are checked against this host's reported facts before they go out.
   setOwnerTodoFacts(() => ownerSetupFacts(hostFacts));
   const deviceProfiles = deviceProfilesService(db);
@@ -950,6 +957,8 @@ export async function buildApp(opts: AppOptions) {
     liveCommit: () => process.env.BOSSMAN_COMMIT || null,
     // DR-085: an overdue update wait's fault closes when that wait is over; `currentUpdateWaits` is defined further down.
     updateWaits: () => currentUpdateWaits(),
+    // DR-085 (BOS-3246): an adapter fault closes when its kind's `met` is true; `ledger` is built further down.
+    faultMet: (kind, subject, ref, companyId) => ledger.metReason(kind, subject, ref, companyId),
     now: opts.now,
   });
   // A runner coming back clears "could not start … runner offline" cards at once, on any tier
@@ -1183,12 +1192,39 @@ export async function buildApp(opts: AppOptions) {
   });
   // The stuck-work ledger (DR-085, BOS-3245): deadlines from stored rows, one fault card per key on the ladder, the
   // delivering wake's receipt. main.ts runs its pass every minute on the leader.
+  // BOS-3246: each recurring job's last good pass (background.ts writes it, main.ts runs the watcher, /api/health shows it).
+  const jobBeats = jobHeartbeatService(db, {
+    now: opts.now,
+    log: (m) => app.log.warn(m),
+    staleMs: () => (Number(process.env.BOSSMAN_JOB_STALE_MS) > 0 ? Number(process.env.BOSSMAN_JOB_STALE_MS) : SWEEP_STALE_MS),
+  });
+  // The adapter kinds read other tables each pass. schedule-missed and skipped-streak need the git host client, which is built further down, so they are added to this object there.
+  const ledgerAdapters: Partial<Record<AdapterKind, AdapterDetector>> = {};
   const ledger = stuckLedger(db, {
     alerts,
     updateWaits: () => currentUpdateWaits(),
     homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    liveCommit: () => process.env.BOSSMAN_COMMIT || null,
+    jobs: jobBeats,
+    jobWatch: () => jobBeats.watched(),
+    adapters: ledgerAdapters,
+    log: (m) => app.log.warn(m),
     now: opts.now,
   });
+  // push-loopback (D5): each accepted push is read back from the same topic two minutes later.
+  const pushLoopback = pushLoopbackService(db, {
+    ntfy: async () => {
+      const s = await notes.getSettings();
+      if (!s.ntfy) return null;
+      return { url: s.ntfy.url, topic: s.ntfy.topic, token: s.ntfy.tokenSecretId ? await secretsSvc.reveal(s.ntfy.tokenSecretId) : null };
+    },
+    fetch: opts.fetch,
+    log: (m) => app.log.warn(m),
+  });
+  notes.setPushSentHook((id, at) => pushLoopback.recordSent(id, at));
+  ledgerAdapters["push-loopback"] = pushLoopback;
+  // worker-not-connected (D6): the live connection is the server's own (check-workers.ts), `last_seen_at` is only the time it went away.
+  ledgerAdapters["worker-not-connected"] = workerWatchService(db, { online: isWorkerOnline, sinceStart: () => jobBeats.startedAtOrPromoted() });
   // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert.
   runners.setCostAlertHook((a) => raiseCostAlert((input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]), a));
   // The GitHub watcher (BOS-1393): main.ts runs runDue() on the leader's timer; the owner's routes save the setting and check now.
@@ -1290,6 +1326,10 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
   });
   const gitHosts = gitHostService({ fetch: opts.fetch });
+  // BOS-3246: the two adapter kinds that read GitHub (a cron with no run, a step skipped three times in a row), added to the ledger's list now that the client exists.
+  const scheduleGitToken = async (companyId: string) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN;
+  ledgerAdapters["schedule-missed"] = scheduleMissedService(db, { gitHosts, gitToken: scheduleGitToken, log: (m) => app.log.warn(m) });
+  ledgerAdapters["skipped-streak"] = skippedStreakService(db, { gitHosts, gitToken: scheduleGitToken, log: (m) => app.log.warn(m) });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
   const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input) => agentsSvc.hire(companyId, input) });
   const review = reviewService(db, {
@@ -1747,7 +1787,16 @@ export async function buildApp(opts: AppOptions) {
 
   // Public and cheap: no DB. Build facts only, nothing secret. The image HEALTHCHECK and the deploy script read `ok`.
   const build = () => ({ version: SERVER_VERSION, commit: process.env.BOSSMAN_COMMIT || "dev", role: leader.role(), colour: colour(), startedAt: STARTED_AT });
-  app.get("/api/health", async () => ({ ok: true, ...build() }));
+  // BOS-3246: the job ages, and 503 (with the same body) when this server leads and its minute sweep has had no good pass for
+  // 5 minutes: the Docker healthcheck then shows the container unhealthy, which the host report carries to Settings → This host
+  // even when the server's own alarms are the thing that stopped. A standby, and any server in its first 5 minutes, answer 200
+  // (job-heartbeats.ts health). BOSSMAN_JOB_HEALTH_503=0 turns only the 503 off. /api/ready is untouched: the proxy routes on it.
+  app.get("/api/health", async (_req, reply) => {
+    const h = await jobBeats.health(leader.role());
+    const body = { ok: !h.unhealthy, ...build(), jobs: h.jobs, ...(h.why ? { why: h.why } : {}) };
+    if (h.unhealthy && process.env.BOSSMAN_JOB_HEALTH_503 !== "0") return reply.code(503).send(body);
+    return { ...body, ok: true };
+  });
   // Readiness: also proves the database answers.
   app.get("/api/ready", async (_req, reply) => {
     try {
@@ -3233,5 +3282,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, disk, rules, notes, chapters, feedback, wiki, semantic, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, disk, rules, notes, chapters, feedback, wiki, semantic, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, jobBeats, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }
