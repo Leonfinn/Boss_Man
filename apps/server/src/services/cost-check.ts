@@ -5,7 +5,7 @@
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { checkRunCost, COST_SKIP_TEXT, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, runs, tickets } from "../db/schema.js";
+import { agents, companies, costEvents, fundingSources, runs, tickets } from "../db/schema.js";
 
 /** How many of a company's latest checked runs must all be in band for its alert to close. */
 export const BACK_IN_BAND_RUNS = 5;
@@ -22,12 +22,15 @@ type Handle = Pick<Db, "select" | "update">;
 export async function checkEndedRun(tx: Handle, runId: string): Promise<{ companyId: string; question: string } | null> {
   try {
     const [run] = await tx
-      .select({ companyId: runs.companyId, model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
+      .select({ companyId: runs.companyId, model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens, fundingSourceId: runs.fundingSourceId })
       .from(runs)
       .where(eq(runs.id, runId));
     if (!run) return null;
+    // The model is priced by its provider: an Ollama Cloud run by ollama.com/pricing (BOS-3377), a Claude run by
+    // Anthropic's list price.
+    const [src] = run.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId)) : [];
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
-    const result = checkRunCost(run.model, { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 }, Number(spent?.micros ?? 0));
+    const result = checkRunCost(run.model, { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 }, Number(spent?.micros ?? 0), src?.provider ?? null);
     await tx.update(runs).set({ costCheck: result.status === "skipped" ? `skipped:${result.reason}` : result.status }).where(eq(runs.id, runId));
     if (result.status !== "out_of_band") return null;
     const usd = (m: number) => `$${(m / 1e6).toFixed(2)}`;
@@ -53,7 +56,7 @@ export async function checkEndedRun(tx: Handle, runId: string): Promise<{ compan
  * model with no price is never guessed. A price range (a bare "opus"/"sonnet" alias) is taken at its top, the current
  * rate of that family: the exact version may not be reported.
  */
-export async function reconcileRunCost(tx: Handle, runId: string): Promise<number | null> {
+export async function reconcileRunCost(tx: Handle, runId: string, provider: string | null = null): Promise<number | null> {
   try {
     const [run] = await tx
       .select({ model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
@@ -61,12 +64,12 @@ export async function reconcileRunCost(tx: Handle, runId: string): Promise<numbe
       .where(eq(runs.id, runId));
     if (!run) return null;
     const tokens = { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 };
-    const target = standardCostMicros(run.model, tokens);
+    const target = standardCostMicros(run.model, tokens, provider);
     if (target === null) return null;
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
     const recorded = Number(spent?.micros ?? 0);
     if (recorded === 0) return null;
-    if (checkRunCost(run.model, tokens, recorded).status !== "out_of_band") return null;
+    if (checkRunCost(run.model, tokens, recorded, provider).status !== "out_of_band") return null;
     const delta = target - recorded;
     return delta === 0 ? null : delta;
   } catch (err) {

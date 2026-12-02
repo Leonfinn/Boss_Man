@@ -504,6 +504,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now),
         whoUsedIt: await this.whoUsedIt(id, now),
+        unpricedRuns: await this.unpricedRuns(id, now),
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -519,6 +520,31 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
       if (!source) return null;
       return { source, ...(await quotaForecasts(source, now)) };
+    },
+
+    /**
+     * Runs this source paid for in the last `days` whose model has no price, so their cost is not counted (BOS-3377). The
+     * card says so ("78 runs, no price known for kimi-k3.1-pro: cost not counted") instead of a bare $0.00 and a full bar
+     * (BOS-3208 never guesses a price). A run is unpriced when its own end check says `skipped:no_list_price`; the source
+     * is the one its cost events name, or the agent's source for a run with no cost event (a tokens-only run).
+     */
+    async unpricedRuns(id: string, now = new Date(), days = 7) {
+      const since = new Date(now.getTime() - days * 86_400_000);
+      const rows = await db
+        .select({ model: runs.model, input: runs.inputTokens, output: runs.outputTokens })
+        .from(runs)
+        .leftJoin(agents, eq(agents.id, runs.agentId))
+        .where(
+          and(
+            gte(runs.startedAt, since),
+            lt(runs.startedAt, now),
+            eq(runs.costCheck, "skipped:no_list_price"),
+            sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null) or (${agents.fundingSourceId} = ${id} and ${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)))`,
+          ),
+        );
+      if (!rows.length) return { runs: 0, models: [] as string[], tokens: 0 };
+      const models = [...new Set(rows.map((r) => r.model ?? "unknown model"))].sort();
+      return { runs: rows.length, models, tokens: rows.reduce((n, r) => n + Number(r.input ?? 0) + Number(r.output ?? 0), 0) };
     },
 
     /**

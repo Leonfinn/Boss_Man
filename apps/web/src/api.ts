@@ -440,6 +440,11 @@ export type FundingStatus = {
     holds: Array<{ window: string; startedAt: string; endedAt: string | null; ms: number }>;
   }>;
   totalSpentMicros: number;
+  /**
+   * Runs this source paid for in the last 7 days whose model Boss Man has no price for, so their cost is not counted
+   * (BOS-3377, BOS-3208): the card says so instead of showing a bare $0.00. Empty when every run was priced.
+   */
+  unpricedRuns?: { runs: number; models: string[]; tokens: number };
   coverage: string;
 };
 export type BudgetRow = {

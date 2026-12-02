@@ -133,7 +133,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
     if (!run || !run.fundingSourceId) return;
     if (isInfiniteModel(run.model)) return;
-    const delta = await reconcileRunCost(tx, runId);
+    // The model is priced by its funding provider: an Ollama Cloud run by ollama.com/pricing (BOS-3377), a Claude run by
+    // Anthropic's list price. The provider is read here rather than stored on the run.
+    const [src] = await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
+    const delta = await reconcileRunCost(tx, runId, src?.provider ?? null);
     if (delta === null) return;
     const [eng] = run.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
     const ticketId = run.ticketId ?? run.runTicketId;

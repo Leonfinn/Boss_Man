@@ -39,7 +39,7 @@ async function setup() {
   const companyId = (await app.inject({ method: "POST", url: "/api/companies", headers: { cookie }, payload: { name: "App Co" } })).json().company.id as string;
   const fundingId = (await app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie }, payload: { name: "API credit", kind: "api_credit", provider: "anthropic", monthlyGrantUsd: 200, cycleAnchor: new Date(Date.now() - 86_400_000).toISOString() } })).json().id as string;
   const reg = (await app.inject({ method: "POST", url: `/api/companies/${companyId}/runner`, headers: { cookie } })).json() as { runnerId: string; token: string };
-  return { app, db, close, built, url: `ws://127.0.0.1:${port}/api/runner/connect`, companyId, fundingId, reg };
+  return { app, db, close, built, url: `ws://127.0.0.1:${port}/api/runner/connect`, companyId, fundingId, reg, cookie };
 }
 
 beforeEach(async () => {
@@ -167,6 +167,28 @@ describe("runner protocol (R31)", () => {
     conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage: { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 } });
     await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
 
+    const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
+    expect(costs.map((c) => c.costMicros)).toEqual([3_000_000]);
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(run!.costCheck).toBe("ok");
+    conn.stop();
+  });
+
+  // BOS-3377: an Ollama Cloud run's cost is checked and kept against Ollama's published prices, so its card shows real
+  // spend instead of a bare $0.00.
+  it("checks an Ollama Cloud run against Ollama's own prices, not Anthropic's", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const ollamaId = (await ctx.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: ctx.cookie }, payload: { name: "Ollama", kind: "subscription", provider: "ollama" } })).json().id as string;
+    const runId = randomUUID();
+    // kimi-k3.1-pro is $2.00 in and $10.00 out per million (ollama.com/pricing, read 2 Dec 2026): $3.00 for these tokens.
+    const usage = { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 };
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ollamaId, startedAt: new Date() });
+    conn.emit({ type: "run.started", runId, agentId: null, acpSessionId: "s-ollama", model: "ollama/kimi-k3.1-pro" });
+    conn.emit({ type: "run.cost", runId, fundingSourceId: ollamaId, costMicrosDelta: 3_000_000, model: "ollama/kimi-k3.1-pro" });
+    conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage });
+    await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
     const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
     expect(costs.map((c) => c.costMicros)).toEqual([3_000_000]);
     const [run] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
