@@ -787,7 +787,9 @@ details > summary { cursor: pointer; font-size: 14px; }
 .chat-form textarea { flex: 1; min-height: 64px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; resize: vertical; background: var(--field); color: var(--ink); }
 @media (max-width: 640px) {
   .chat-log { padding: 14px; }
-  .chat-form { padding: 0 14px 14px; }
+  .chat-form { padding: 0 14px 10px; }
+  .chat-form textarea { min-height: 44px; }
+  .messenger .chat-form { padding-top: 6px; }
 }
 
 /* Thinking trace (BOS-1368, design BOS-1367): the collapsible steps above an agent reply. */
@@ -2195,6 +2197,7 @@ details.pushes[open] > summary { margin-bottom: 8px; }
   /* Chat on a phone: the page heading goes, and the find bar and Go to date open from a search button. */
   .chat-page > .page-head { display: none; }
   .chat-page { gap: 8px; }
+  .app > main:has(> .chat-page) { gap: 6px; padding-top: 12px; }
   .chat-find-toggle { display: inline-block; min-height: 44px; min-width: 44px; padding: 0 8px; }
   .messenger .chat-find[data-open="no"] { display: none; }
 }
