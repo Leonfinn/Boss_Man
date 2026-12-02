@@ -1468,8 +1468,15 @@
     {
       "idx": 228,
       "version": "7",
-      "when": 1796245195393,
-      "tag": "0228_job_heartbeats",
+      "when": 1796234082048,
+      "tag": "0228_network_guard_extras",
+      "breakpoints": true
+    },
+    {
+      "idx": 229,
+      "version": "7",
+      "when": 1796253624101,
+      "tag": "0229_job_heartbeats",
       "breakpoints": true
     }
   ]

@@ -14,6 +14,7 @@ import { actionClaim, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, tickets, wakes } from "../db/schema.js";
 import { canStartNow } from "./agent-wip.js";
+import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
@@ -249,10 +250,12 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       await db.insert(ownerChatMessages).values({ companyId: row.companyId, agentId: ref.agentId, role: "system", text });
     },
   },
-  // Design 4 class E (B6, E1 to E6): the owner answered a card (or pressed its button) and 15 minutes later no run has started
-  // for the agent the answer woke. The owner is the one waiting, so it may always reach them, as a backed status line in their
-  // chat (afterRaise), not a second card. The 30-minute "result in chat" stage of the info-answer rule (owner-result.ts) keeps
-  // its own sweep for now; see the ticket's follow-up.
+  // Design 4 class E (B6, E1 to E6; the fold in BOS-3346): the owner answered a card (or pressed its button) and nothing came
+  // back. One rule keeps both stages: 15 minutes with no run for the agent the answer woke (stage "run"), and 30 minutes with
+  // no result in the owner's chat (stage "chat"). This folds the owner-result.ts 30-minute sweep and the owner hand-back's
+  // promise ladder into the ledger, so every stage is one stored row checked here and one fault key, and the old sweeps raise
+  // nothing for the same answer. The owner is the one waiting, so it always reaches them as a backed status line in their chat
+  // (afterRaise), never a second card.
   "owner-answer-no-result": {
     dueAfterMin: 15,
     actByMin: 30,
@@ -264,6 +267,12 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       if (!ref.agentId) return "no agent was woken by the answer";
       const t = await ticketOf(db, ref.ticketId);
       if (ref.ticketId && standing(t)) return standing(t)!;
+      // The chat stage waits on the result itself, not a run: a non-interim line from the raiser in the owner's chat since the
+      // answer (owner-result.ts reportedInChat) ends it, exactly as it cleared the old 30-minute sweep's deadline.
+      if (ref.stage === "chat") {
+        const since = ref.answeredAt ? new Date(ref.answeredAt) : row.startedAt;
+        return (await reportedInChat(db, d, since, ref.agentId)) ? "the result reached the owner's chat" : null;
+      }
       const [r] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.agentId, ref.agentId), gte(runs.startedAt, row.startedAt))).limit(1);
       return r ? "a run started for the agent the answer woke" : null;
     },
@@ -277,29 +286,48 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     async words(db, row) {
       const ref = row.subjectRef as Partial<AnswerRef>;
       const who = (await agentFacts(db, ref.agentId))?.name ?? "the agent it woke";
-      return `The owner answered "${short(ref.question ?? "a card")}" at ${hhmm(row.startedAt)}; 15 minutes later no run has started for ${who}.`;
+      const at = ref.answeredAt ? hhmm(new Date(ref.answeredAt)) : hhmm(row.startedAt);
+      return ref.stage === "chat"
+        ? `The owner answered "${short(ref.question ?? "a card")}" at ${at}; 30 minutes later no result has reached their chat from ${who}.`
+        : `The owner answered "${short(ref.question ?? "a card")}" at ${at}; 15 minutes later no run has started for ${who}.`;
     },
     ticketOf: async (_db, row) => (row.subjectRef as Partial<AnswerRef>).ticketId ?? null,
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     // The owner reads this in their chat, worded by actionClaim from facts only: who it went to, when, and whether a run began.
     async afterRaise(db, row, card, now) {
       const ref = row.subjectRef as Partial<AnswerRef>;
+      // One status line per answer: the 15-minute stage's line already tells the owner it is being chased, so the 30-minute
+      // stage (which folds into the same card) adds no second line (BOS-3346: one fault, one line). The line is keyed on the
+      // card (infoAskCardId), so a later card that happens to quote the same question is told separately, and it does not
+      // depend on how far back a text scan reaches.
+      const [alreadyLine] = await db
+        .select({ id: ownerChatMessages.id })
+        .from(ownerChatMessages)
+        .where(and(eq(ownerChatMessages.companyId, row.companyId), eq(ownerChatMessages.infoAskCardId, row.subject)))
+        .limit(1);
+      if (alreadyLine) return;
       const who = await agentFacts(db, ref.agentId);
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, row.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))).limit(1);
       if (!ceo) return;
       const [newest] = who ? await db.select({ startedAt: runs.startedAt }).from(runs).where(and(eq(runs.agentId, who.id), gte(runs.startedAt, row.startedAt))).orderBy(desc(runs.startedAt)).limit(1) : [];
       const claim = actionClaim({ who: who?.name ?? "The agent", raisedAt: now, run: newest && who ? { agent: who.name, startedAt: newest.startedAt } : null });
       const text = `Boss Man: your answer to "${short(ref.question ?? "a card", 120)}" has not come back with a result yet. ${claim.text}${ref.ticketId ? ` Ticket: #/tickets/${ref.ticketId}` : ""}`;
-      await db.insert(ownerChatMessages).values({ companyId: row.companyId, agentId: ceo.id, role: "system", text });
+      await db.insert(ownerChatMessages).values({ companyId: row.companyId, agentId: ceo.id, role: "system", text, infoAskCardId: row.subject });
       void card;
     },
   },
 };
 
-type AnswerRef = { agentId: string | null; ticketId: string | null; question: string };
+type AnswerRef = { agentId: string | null; ticketId: string | null; question: string; /** BOS-3346: which stage this row checks; "run" (default, 15 min) or "chat" (30 min). */ stage?: "run" | "chat"; /** BOS-3346: the owner's answer time, so the chat stage measures the result from the answer, not from its own start. */ answeredAt?: string };
 const short = (s: string, n = 120) => s.replace(/\s+/g, " ").trim().slice(0, n);
+/** BOS-3346: the chat stage starts when the run stage would have finished (15 min after the answer), so its row is distinct. */
+const CHAT_STAGE_GAP_MIN = 15;
 
-/** Owner-answered cards whose answer woke their raiser (the "decision answered" wake): the wait starts at the answer. */
+/**
+ * Owner-answered cards whose answer woke their raiser (the "decision answered" wake): the wait starts at the answer.
+ * BOS-3346: two rows per answer, one rule and one fault key: the 15-minute run stage and the 30-minute result-in-chat stage
+ * (started 15 minutes in so the two starts differ). The owner-result.ts sweep no longer raises for the same answer.
+ */
 async function answerStarts(db: Db, at: Date): Promise<RunStart[]> {
   const rows = await db
     .select({ d: decisions, wakeAgent: wakes.agentId })
@@ -313,7 +341,21 @@ async function answerStarts(db: Db, at: Date): Promise<RunStart[]> {
     if (seen.has(d.id)) continue;
     seen.add(d.id);
     const ticketId = typeof (d.context as { ticketId?: unknown })?.ticketId === "string" ? (d.context as { ticketId: string }).ticketId : null;
-    out.push({ companyId: d.companyId, kind: "owner-answer-no-result", subject: d.id, ref: { agentId: wakeAgent, ticketId, question: d.question } satisfies AnswerRef, startedAt: d.answeredAt! });
+    const answered = d.answeredAt!;
+    const base = { agentId: wakeAgent, ticketId, question: d.question };
+    out.push({ companyId: d.companyId, kind: "owner-answer-no-result", subject: d.id, ref: { ...base, stage: "run", answeredAt: answered.toISOString() } satisfies AnswerRef, startedAt: answered });
+    // Only a card that asks the owner for information (a pasted log, a screenshot, a value) owes them a result in chat.
+    // An ordinary decision is met by the agent acting on the ticket; before BOS-3346 only information asks had the
+    // 30-minute check (owner-result.ts infoAskOf), so the chat stage is written for those cards alone.
+    if (!infoAskOf(d)) continue;
+    out.push({
+      companyId: d.companyId,
+      kind: "owner-answer-no-result",
+      subject: d.id,
+      ref: { ...base, stage: "chat", answeredAt: answered.toISOString() } satisfies AnswerRef,
+      startedAt: new Date(answered.getTime() + CHAT_STAGE_GAP_MIN * 60_000),
+      dueAfterMin: 30 - CHAT_STAGE_GAP_MIN,
+    });
   }
   return out;
 }

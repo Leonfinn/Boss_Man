@@ -686,6 +686,27 @@ describe("model change cards (BOS-128)", () => {
     expect(JSON.parse(String((call[1] as { body: string }).body))).toEqual({ answer: "Edit", modelConfig: { harness: "opencode", provider: "ollama", model: "qwen3:14b", fundingSourceId: "f2" } });
   });
 
+  it("warns before approval when a dollar-measured source gets a model with no price (BOS-3384), and not on a subscription", async () => {
+    const sourceKind = { current: "api_payg" };
+    const fetch = vi.fn(async (url: string) => {
+      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
+        { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
+        { id: "f2", name: "Ollama Cloud", kind: sourceKind.current, provider: "ollama" },
+      ]), { status: 200, headers: { "content-type": "application/json" } });
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const warning = "Boss Man has no price for this model: its cost won't be counted.";
+    const card = modelChange({ context: { type: "model_change", before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1" }, proposed: { harness: "opencode", provider: "ollama", model: "kimi-k3.1-pro", fundingSourceId: "f2" } } });
+    render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    await waitFor(() => expect(screen.getByText(warning)).toBeTruthy());
+    // Editing onto the subscription source takes the warning away.
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(screen.getByLabelText("Harness")).toBeTruthy());
+    fireEvent.change(screen.getByLabelText("Paid from"), { target: { value: "f1" } });
+    expect(screen.queryByText(warning)).toBeNull();
+  });
+
   it("refuses an edited model the account can't serve before sending it (BOS-477)", async () => {
     const fetch = vi.fn(async (url: string) => {
       if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
