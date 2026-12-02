@@ -9,8 +9,9 @@
 # token service, so a bad minute there is retried here instead of ending the job. A genuine refusal (bad credentials, a
 # registry that answers 401/403 every time) still fails: the retries run out and the last error is shown.
 #
-# Up to 5 tries, 5 s apart, then a longer round: 30 then 60 s pauses, 6 tries each. DOCKER_LOGIN_PAUSE scales the long
-# pauses (tests set 0). Idempotent; safe to run twice for the same registry.
+# Up to 5 tries, 5 s apart, then a longer round: 30 then 60 s pauses, 6 tries each. DOCKER_LOGIN_DELAY is the short pause
+# between tries in a burst; DOCKER_LOGIN_PAUSE scales the long pauses (tests set both to 0). Idempotent; safe to run twice
+# for the same registry.
 set -euo pipefail
 
 registry="${DOCKER_LOGIN_REGISTRY:-}"
@@ -36,11 +37,12 @@ try_burst() {
   return 1
 }
 
+delay="${DOCKER_LOGIN_DELAY:-5}"
 pause="${DOCKER_LOGIN_PAUSE:-30}"
-try_burst 5 5 && { echo "docker-login.sh: logged in to ${registry:-Docker Hub}"; exit 0; }
+try_burst 5 "$delay" && { echo "docker-login.sh: logged in to ${registry:-Docker Hub}"; exit 0; }
 sleep $((pause))
-try_burst 6 5 && { echo "docker-login.sh: logged in to ${registry:-Docker Hub}"; exit 0; }
+try_burst 6 "$delay" && { echo "docker-login.sh: logged in to ${registry:-Docker Hub}"; exit 0; }
 sleep $((pause * 2))
-try_burst 6 5 && { echo "docker-login.sh: logged in to ${registry:-Docker Hub}"; exit 0; }
+try_burst 6 "$delay" && { echo "docker-login.sh: logged in to ${registry:-Docker Hub}"; exit 0; }
 echo "docker-login.sh: could not log in to ${registry:-Docker Hub} after every retry" >&2
 exit 1

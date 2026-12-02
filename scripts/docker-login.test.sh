@@ -30,7 +30,7 @@ SH
 }
 
 run() { # <registry> <expected shellcode>
-  ( PATH="$t/bin:$PATH" DOCKER_LOGIN_PAUSE=0 DOCKER_LOGIN_REGISTRY="$1" \
+  ( PATH="$t/bin:$PATH" DOCKER_LOGIN_DELAY=0 DOCKER_LOGIN_PAUSE=0 DOCKER_LOGIN_REGISTRY="$1" \
       DOCKER_LOGIN_USERNAME=octocat DOCKER_LOGIN_PASSWORD='s3cr3t' bash "$script" ) >"$t/out" 2>&1
 }
 
@@ -61,7 +61,7 @@ grep -q "could not log in to ghcr.io after every retry" "$t/out" || fail "the gi
 
 # Missing username or password is refused up front, without calling docker.
 mkstub 0
-( PATH="$t/bin:$PATH" DOCKER_LOGIN_PAUSE=0 DOCKER_LOGIN_REGISTRY=ghcr.io \
+( PATH="$t/bin:$PATH" DOCKER_LOGIN_DELAY=0 DOCKER_LOGIN_PAUSE=0 DOCKER_LOGIN_REGISTRY=ghcr.io \
     DOCKER_LOGIN_USERNAME='' DOCKER_LOGIN_PASSWORD=x bash "$script" ) >"$t/out" 2>&1 && fail "an empty username passed"
 [ -f "$t/count" ] && fail "docker was called with no username"
 
