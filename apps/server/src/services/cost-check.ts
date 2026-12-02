@@ -3,9 +3,9 @@
 // (`runs.costCheck`), the cost panel warns beside figures that include it, and the CEO (not the owner) gets one
 // alert per company that closes by itself (DR-016, clearWhen costBackInBand) once the recent checked runs are in band.
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
-import { checkRunCost, COST_SKIP_TEXT, standardCostMicros } from "@boss-man/shared";
+import { checkRunCost, COST_SKIP_TEXT, listPriceFor, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, runs, tickets } from "../db/schema.js";
+import { agents, companies, costEvents, fundingSources, runs, tickets } from "../db/schema.js";
 
 /** How many of a company's latest checked runs must all be in band for its alert to close. */
 export const BACK_IN_BAND_RUNS = 5;
@@ -73,6 +73,70 @@ export async function reconcileRunCost(tx: Handle, runId: string): Promise<numbe
     console.warn(`cost reconcile failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
+}
+
+/** The stuck-work fault key for one funding source and model (BOS-3383): the source's id, so a rename keeps the card. */
+export const unpricedModelKey = (fundingSourceId: string, model: string) => `unpriced_model:${fundingSourceId}:${model}`;
+
+export type UnpricedFinding = { companyId: string; fundingSourceId: string; sourceKind: string; model: string; question: string };
+
+/**
+ * BOS-3383: whether a just-checked run is one whose model has no list price on a dollar-measured funding source, so
+ * its cost is counted as nothing. Call after `checkEndedRun` (it reads the run's stored check). All of these must hold:
+ * the cost check marked the run `skipped:no_list_price`; it used tokens; no cost was recorded for it (a run whose tool
+ * recorded a real cost is counted right, and is not this fault); and its source is not a subscription (a plan is shown
+ * by its allowance, so "$0 spent" is not what the owner reads there). Never throws; null when it is none of that.
+ */
+export async function checkUnpricedRun(tx: Handle, runId: string): Promise<UnpricedFinding | null> {
+  try {
+    const [run] = await tx
+      .select({ companyId: runs.companyId, model: runs.model, check: runs.costCheck, tokens: sql<string>`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0)`, sourceId: runs.fundingSourceId, sourceName: fundingSources.name, sourceKind: fundingSources.kind, agent: agents.name })
+      .from(runs)
+      .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
+      .leftJoin(agents, eq(agents.id, runs.agentId))
+      .where(eq(runs.id, runId));
+    if (!run || run.check !== "skipped:no_list_price" || !run.model || !run.sourceId || !run.sourceName || !run.sourceKind) return null;
+    if (run.sourceKind === "subscription" || Number(run.tokens) <= 0) return null;
+    const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
+    if (Number(spent?.micros ?? 0) !== 0) return null;
+    return {
+      companyId: run.companyId,
+      fundingSourceId: run.sourceId,
+      sourceKind: run.sourceKind,
+      model: run.model,
+      question: `Boss Man has no price for the model ${run.model} on the funding source "${run.sourceName}", so its runs are counted as costing nothing: the Funding card, the spend figures and any spending cap for these agents show $0 for them. The first one was ${run.agent ? `a run by ${run.agent}` : "a run"} that used tokens and recorded no cost. Do one of two things: add a price for the model (ask for a ticket that adds it with the page it came from and the date it was read), or show this source by tokens or allowance instead of dollars. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, or the source changes kind.`,
+    };
+  } catch (err) {
+    console.warn(`unpriced model check failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/** Raises the one CEO fault per funding source and model (raises with the same key fold into the open card; it closes itself, DR-016). */
+export async function raiseUnpricedAlert(raise: (input: Record<string, unknown>) => Promise<unknown>, a: UnpricedFinding): Promise<void> {
+  try {
+    await raise({
+      companyId: a.companyId,
+      kind: "unpriced_model",
+      question: a.question,
+      from: "ceo",
+      why: "a model with no price makes every run on it look free, which the CEO fixes (adds the price or changes how the source is shown), not the owner",
+      dedupeKey: unpricedModelKey(a.fundingSourceId, a.model),
+      clearWhen: [{ kind: "unpricedModelGone", fundingSourceId: a.fundingSourceId, model: a.model, sourceKind: a.sourceKind }],
+      context: { type: "question" },
+    });
+  } catch (err) {
+    console.warn(`unpriced model alert failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Why the unpriced-model fault can close (BOS-3383), or null while it must stay: a price now exists, or the source is gone or has changed kind. */
+export async function unpricedGoneReason(db: Db, c: { fundingSourceId: string; model: string; sourceKind: string }): Promise<string | null> {
+  if (listPriceFor(c.model) !== null) return `Boss Man now has a price for ${c.model}`;
+  const [source] = await db.select({ kind: fundingSources.kind, name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.id, c.fundingSourceId));
+  if (!source) return "the funding source was removed";
+  if (source.kind !== c.sourceKind) return `"${source.name}" is now a ${source.kind.replace(/_/g, " ")} source`;
+  return null;
 }
 
 /** Why the company's alert can close, or null while it must stay: the latest checked runs are all in band, the newest after the card was raised. */

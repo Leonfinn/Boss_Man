@@ -29,7 +29,7 @@ import { RUN_KINDS, RUN_RULES, startRunKinds, type RunKind } from "./stuck-ledge
 import { READBACK_KINDS, READBACK_RULES, readbackStart, startForFeatures, startReadbackKinds, trendUp, trendUpReason, type ReadbackKind } from "./stuck-ledger-readback.js";
 
 /** A detector that keeps its own code but raises through the ledger's one writer (design 3.2, BOS-3249). */
-export type DetectorFaultKind = "cost_out_of_band" | "spend_reconcile" | "host_warning" | "daily_backup_stale";
+export type DetectorFaultKind = "cost_out_of_band" | "unpriced_model" | "spend_reconcile" | "host_warning" | "daily_backup_stale";
 /** The longest a readback wait may be: the agent's date, at most 3 days (the standing rule "Outside services"). */
 export const READBACK_MAX_MS = 3 * 86_400_000;
 
