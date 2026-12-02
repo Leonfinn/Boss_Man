@@ -176,7 +176,7 @@ describe("semantic wiki search", () => {
     s.fetchFn.mockImplementation((async (_url: unknown, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { input: string[] };
       return Response.json({ data: body.input.map((text, index) => ({ index, embedding: fakeVector(text) })), usage: { prompt_tokens: 1000, cost: 0.00025 } });
-    }) as unknown as typeof fetch);
+    }) as unknown as typeof s.fetchFn);
     await s.settings();
     await s.write("Security", "## Login\nlogin steps");
     await s.bossCosts.flush();

@@ -65,8 +65,8 @@ export function bossCostService(db: Db, deps: { log?: (m: string) => void; flush
   // shortcut: the batch lives in this process; lost on restart, harmless because a few cents of a burst is not worth a job table.
   let buffer: Pending[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
-  // The funding source for a key's secret or provider, cached for the life of the process (a source or its key
-  // rarely changes, and a change is only a label on future rows). Null is cached too: "no source holds this key".
+  // shortcut: the funding source for a key is cached for the life of the process; lost on restart, harmless because it is
+  // only a label on future rows and the lookup is cheap.
   const sourceCache = new Map<string, string | null>();
 
   /** The id of the funding source that holds the key: by its secret, then the provider, then the company's grant. */
