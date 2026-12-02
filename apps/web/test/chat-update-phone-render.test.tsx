@@ -6,7 +6,8 @@ import { API, launch, startVite, stubApi, type Browser, type Server } from "./re
 // heading and the find bar took more. This mounts the real app with an update pending (overdue and
 // unknown, the longest wording) at a phone, 360x640 and the owner's screenshot width, and checks the banner
 // is a short block with a single copy, the heading is gone, find sits behind the search button, and the
-// message list gets most of the height. Skipped, not failed, where no browser is installed.
+// message list gets most of the height. It loads the real styles.css through the dev server in playwright's
+// chromium and measures box heights and overflow. Skipped, not failed, where no browser is installed.
 
 const browser: Browser | null = await launch();
 const server: Server | null = browser ? await startVite() : null;
