@@ -74,7 +74,7 @@ function eventRule(o: { actByMin: number; fixer: "infra" | "ceo"; key: (row: Exp
     source: "adapter",
     met: async () => stray,
     fixer: async (db, row) => (o.fixer === "infra" ? ((await infraEngineer(db, row.companyId))?.id ?? null) : null),
-    blocksOwner: async (_db, row, ctx) => (o.owner ? o.owner(row, refOf(row), ctx) : false),
+    blocksOwner: async (_db, row, _now, ctx) => (o.owner ? o.owner(row, refOf(row), ctx) : false),
     faultKey: (row) => o.key(row, refOf(row)),
     words: async (_db, row) => str(refOf(row).words) ?? o.fallback,
     clearWhen: (row) => o.clearWhen(row, refOf(row)),
@@ -120,7 +120,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       return `${await ticketTitle(db, row.subject)} has held a merge-train seat since ${hhmm(row.startedAt)} and no merge check has started for it (a seat should have a check within ${SEAT_NO_CHECK_MIN} minutes).`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
-    ticketOf: (row) => row.subject,
+    ticketOf: async (_db, row) => row.subject,
   },
 
   // Design A: a running check past its scope's limit plus 10 minutes. The runner stops a check at its limit, restarting the clock
@@ -144,7 +144,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       return `The ${str(ref.scope) ?? "full"} ${str(ref.kind) === "merge" ? "merge " : ""}check for ${who} has been running since ${hhmm(row.startedAt)}${limit ? `, past its ${limit}-minute limit by more than ${OVER_LIMIT_GRACE_MIN} minutes (the runner stops a check at twice the limit at most)` : ""}.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
-    ticketOf: (row) => (str(refOf(row).ticketId) ?? null),
+    ticketOf: async (_db, row) => str(refOf(row).ticketId) ?? null,
   },
 
   // Design A: tickets wait in a project's merge line and nothing has landed for 45 minutes. The clock is a stored row (A2: the old
@@ -171,7 +171,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       return merged ? "a ticket merged" : null;
     },
     fixer: async () => null,
-    blocksOwner: async (_db, row, ctx) => (ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, row.subject) : false),
+    blocksOwner: async (_db, row, _now, ctx) => (ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, row.subject) : false),
     faultKey: (row) => `no-landing:${row.subject}`,
     async words(db, row) {
       const [p] = await db.select({ name: projects.name }).from(projects).where(eq(projects.id, row.subject));
@@ -193,7 +193,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       return queueGrowthOverReason(db, row.companyId, now);
     },
     fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
-    blocksOwner: async (_db, row, ctx) => (refOf(row).updateWait ? false : ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, null) : false),
+    blocksOwner: async (_db, row, _now, ctx) => (refOf(row).updateWait ? false : ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, null) : false),
     faultKey: (row) => {
       const w = refOf(row).updateWait as { waitKind?: string; since?: string } | undefined;
       return w?.waitKind && w.since ? `update-wait:${w.waitKind}:${w.since}` : `queue-growing:${row.companyId}`;

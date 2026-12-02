@@ -1,0 +1,356 @@
+// DR-085 (BOS-3248): the run and wake kinds of the stuck-work ledger. Injected clock. Boss Man starts the work itself first
+// (criterion 2): a fault reaches the CEO only when that start is refused, or does not happen, and it names which.
+import { randomBytes } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { buildApp } from "../src/app.js";
+import { signedInOwner } from "./helpers/owner-session.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, checkJobs, decisions, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import type { Ladder } from "../src/services/alert-ladder.js";
+import { APPROVED_PLAN_LINE } from "../src/services/scheduler.js";
+import { PLAN_APPROVED_NOTE } from "../src/services/stuck-ledger-runs.js";
+
+let ctx: Awaited<ReturnType<typeof setup>>;
+let clock: Date;
+
+async function setup() {
+  clock = new Date("2026-12-01T14:00:00Z");
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
+  const cookie = await signedInOwner(db);
+  const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const companyId = ((await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } }).company.id;
+  const dev = (await req("POST", `/api/companies/${companyId}/agents`, { name: "Developer" })).json() as { id: string };
+  const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+  const project = (await req("POST", `/api/companies/${companyId}/projects`, { name: "Site" })).json() as { id: string };
+  await db.delete(wakes);
+  const before = new Date(clock.getTime() - 24 * 3_600_000);
+  const advance = (minutes: number) => (clock = new Date(clock.getTime() + minutes * 60_000));
+  const ticket = async (title: string, state: typeof tickets.$inferInsert.systemState, extra: Partial<typeof tickets.$inferInsert> = {}) => {
+    const [t] = await db.insert(tickets).values({ companyId, projectId: project.id, title, systemState: state, assigneeAgentId: dev.id, stateChangedAt: before, lastActivityAt: before, ...extra }).returning();
+    return t!;
+  };
+  const faultCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`));
+  const wakesFor = (ticketId: string, reason: string) => db.select().from(wakes).where(and(eq(wakes.ticketId, ticketId), eq(wakes.reason, reason)));
+  const ladderOf = async (id: string) => ((await db.select().from(decisions).where(eq(decisions.id, id)))[0]!.context as { ladder: Ladder }).ladder;
+  const endedRun = (ticketId: string, outcome: string, agentId = dev.id) => db.insert(runs).values({ companyId, agentId, ticketId, startedAt: new Date(clock.getTime() - 600_000), endedAt: clock, outcome }).returning();
+  return { db, close, built, companyId, dev, ceo: ceo!, advance, ticket, faultCards, wakesFor, ladderOf, endedRun };
+}
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+afterEach(async () => {
+  await ctx.built.app.close();
+  await ctx.close();
+});
+
+it("the plan-approved note is the scheduler's own line", () => {
+  expect(PLAN_APPROVED_NOTE).toBe(APPROVED_PLAN_LINE);
+});
+
+describe("plan-approved-no-run (criteria 1 and 2)", () => {
+  async function approved(extra: Partial<typeof tickets.$inferInsert> = {}) {
+    const t = await ctx.ticket("Approved plan", "ready", { planFirst: true, plan: "Do it", planApprovedAt: clock, ...extra });
+    await ctx.built.ledger.pass();
+    return t;
+  }
+
+  it("Boss Man starts the run itself at 15 minutes and raises no fault when it starts", async () => {
+    const t = await approved();
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    expect(await ctx.wakesFor(t.id, "missed work")).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    const w = await ctx.wakesFor(t.id, "missed work");
+    expect(w).toHaveLength(1);
+    expect(w[0]!).toMatchObject({ agentId: ctx.dev.id, status: "queued" });
+    expect(w[0]!.note).toContain(APPROVED_PLAN_LINE);
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The run starts inside the grace: still no fault, ever.
+    ctx.advance(2);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: clock });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("the start does not happen within 5 minutes: one fault to the CEO that says Boss Man tried", async () => {
+    await approved();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+    expect(cards[0]!.question).toContain('"Approved plan"');
+    expect(cards[0]!.question).toContain("woke the assignee to start the approved plan (Developer)");
+    expect(cards[0]!.question).toContain("still has not happened");
+  });
+
+  it("the start is refused (the assignee is paused): one fault to the CEO at once, naming the refusal", async () => {
+    await approved();
+    await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("was refused: Developer is paused");
+    expect((cards[0]!.context as { decisionsKind: string }).decisionsKind).toBe("alert:fault");
+  });
+
+  it("a fault that has waited 2 hours may reach the owner", async () => {
+    await approved();
+    await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
+    ctx.advance(125);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    expect((card!.context as { decisionsKind: string }).decisionsKind).toBe("alert:fault_owner");
+  });
+
+  it("a ticket in Watching, one that waits on another ticket, or one that already ran meets it", async () => {
+    const a = await approved({ systemState: "watching" });
+    const b = await ctx.ticket("Ran", "ready", { planFirst: true, plan: "x", planApprovedAt: clock });
+    await ctx.built.ledger.pass();
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: b.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    expect(a.id).toBeTruthy();
+    ctx.advance(25);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect(await ctx.wakesFor(b.id, "missed work")).toHaveLength(0);
+  });
+});
+
+describe("run-ended-nothing-next (criterion 5)", () => {
+  it("a run ends on an In progress ticket with nothing booked: at 15 minutes Boss Man re-wakes the assignee; only if that does not happen, one fault to the CEO with the end reason", async () => {
+    const t = await ctx.ticket("Cut off", "in_progress");
+    await ctx.endedRun(t.id, "error: usage limit reached");
+    await ctx.built.ledger.pass();
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    expect(await ctx.wakesFor(t.id, "missed work")).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    const w = await ctx.wakesFor(t.id, "missed work");
+    expect(w).toHaveLength(1);
+    expect(w[0]!.agentId).toBe(ctx.dev.id);
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+    expect(cards[0]!.question).toContain("error: usage limit reached");
+    expect(cards[0]!.question).toContain("woke the assignee again (Developer)");
+  });
+
+  it("if the assignee's start is refused, the fault comes at once with the refusal and the end reason", async () => {
+    const t = await ctx.ticket("Refused", "in_progress");
+    await ctx.endedRun(t.id, "lost: runner restarted");
+    await ctx.built.ledger.pass();
+    await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    expect(card!.question).toContain("lost: runner restarted");
+    expect(card!.question).toContain("was refused: Developer is paused");
+  });
+
+  it("a new run, a queued or held wake, a schedule_check, a queued check or a state move each meets it; a ticket with none of them does not", async () => {
+    const newRun = await ctx.ticket("New run", "in_progress");
+    const held = await ctx.ticket("Held wake", "in_progress");
+    const booked = await ctx.ticket("Booked check", "in_progress", { monitorAt: new Date(clock.getTime() + 3_600_000), monitorNote: "re-check" });
+    const queuedCheck = await ctx.ticket("Queued check", "in_progress");
+    const moved = await ctx.ticket("Moved", "in_progress");
+    const bare = await ctx.ticket("Nothing booked", "in_progress");
+    for (const t of [newRun, held, booked, queuedCheck, moved, bare]) await ctx.endedRun(t.id, "done");
+    await ctx.built.ledger.pass();
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: newRun.id, startedAt: clock });
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: held.id, reason: "missed work", status: "deferred", statusReason: "working hours", notBefore: new Date(clock.getTime() + 3_600_000), createdAt: clock });
+    await ctx.db.insert(checkJobs).values({ companyId: ctx.companyId, projectId: queuedCheck.projectId, ticketId: queuedCheck.id, kind: "quick", state: "queued", commit: "abc1234", tree: "def5678" });
+    await ctx.db.update(tickets).set({ systemState: "review", stateChangedAt: clock }).where(eq(tickets.id, moved.id));
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards.map((c) => c.question)).toHaveLength(1);
+    expect(cards[0]!.question).toContain('"Nothing booked"');
+  });
+});
+
+describe("slot-free-work-startable (criterion 2)", () => {
+  it("a free slot and a startable Ready ticket with no start in 2 minutes: Boss Man starts it, no fault; if that does not happen, one fault to the CEO", async () => {
+    const t = await ctx.ticket("Startable", "ready");
+    await ctx.built.ledger.pass();
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.wakesFor(t.id, "idle slot")).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.wakesFor(t.id, "idle slot")).toHaveLength(1);
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(3);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("woke the assignee to start it (Developer)");
+  });
+
+  it("a run that starts, a ticket that is already queued, or no free slot raises nothing and starts nothing", async () => {
+    const ran = await ctx.ticket("Ran", "ready");
+    const queued = await ctx.ticket("Queued", "ready");
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: queued.id, reason: "assigned", status: "queued", createdAt: clock });
+    await ctx.built.ledger.pass();
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: ran.id, startedAt: clock });
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect(await ctx.wakesFor(ran.id, "idle slot")).toHaveLength(0);
+    expect(await ctx.wakesFor(queued.id, "idle slot")).toHaveLength(0);
+  });
+});
+
+describe("owner-answer-no-result (criterion 4)", () => {
+  async function answered(ticketId: string | null = null) {
+    const [d] = await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.companyId, kind: "question", question: "Which colour should the button be?", recommendedOption: "Blue", tier: "owner", status: "answered", answer: "Green", answeredAt: clock, raisedByAgentId: ctx.dev.id, context: ticketId ? { ticketId } : {} })
+      .returning();
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId, reason: "decision answered", status: "queued", createdAt: clock });
+    await ctx.built.ledger.pass();
+    return d!;
+  }
+  const chatLines = () => ctx.db.select().from(ownerChatMessages);
+
+  it("an owner answer with no run in 15 minutes raises one fault to the card's raiser, and the owner reads a status line built from the fault's facts", async () => {
+    await answered();
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect(await chatLines()).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!).toMatchObject({ forAgentId: ctx.dev.id });
+    expect((cards[0]!.context as { decisionsKind: string }).decisionsKind).toBe("alert:fault_owner");
+    expect(cards[0]!.question).toContain("Which colour should the button be?");
+    // The line is the owner's, in their chat with the CEO, and says only what the record shows: who, when, and that no run began.
+    const lines = await chatLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({ role: "system", agentId: ctx.ceo.id });
+    expect(lines[0]!.text).toContain("Which colour should the button be?");
+    expect(lines[0]!.text).toContain("Developer was alerted: raised at 14:15 UTC, nobody has picked it up yet.");
+    // A later pass adds neither a card nor a line.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    expect(await chatLines()).toHaveLength(1);
+  });
+
+  it("a run for the agent the answer woke meets it: no fault and no line", async () => {
+    await answered();
+    ctx.advance(5);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    expect(await chatLines()).toHaveLength(0);
+  });
+
+  it("a card answered by the CEO, or one that woke nobody, raises nothing", async () => {
+    await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "CEO-level", recommendedOption: "x", tier: "ceo", status: "answered", answer: "x", answeredAt: clock, raisedByAgentId: ctx.dev.id });
+    await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "No wake", recommendedOption: "x", tier: "owner", status: "answered", answer: "x", answeredAt: clock, raisedByAgentId: ctx.dev.id });
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, reason: "decision answered", status: "queued", createdAt: clock });
+    await ctx.built.ledger.pass();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+});
+
+describe("wake-held-long (criterion 6)", () => {
+  const hold = (extra: Partial<typeof wakes.$inferInsert> = {}) =>
+    ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, reason: "missed work", status: "queued", statusReason: "at a concurrency limit: this agent is busy", createdAt: clock, ...extra }).returning();
+
+  it("wakes held 15 minutes raise one fault keyed on the cause, however many are held", async () => {
+    await hold();
+    await hold({ reason: "idle slot" });
+    await ctx.built.ledger.pass();
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("this agent is busy");
+    expect((cards[0]!.context as { items?: unknown[] }).items).toHaveLength(2);
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+  });
+
+  it("an urgent ticket's held wake is held 5 minutes at most, not 15", async () => {
+    const urgent = await ctx.ticket("Urgent one", "ready", { urgent: true });
+    await hold({ ticketId: urgent.id, statusReason: "budget check failed" });
+    await ctx.built.ledger.pass();
+    ctx.advance(4);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("budget check failed");
+  });
+
+  it("the owner's chat message held over 5 minutes: a fault, and a status line in that chat built from the fault's facts", async () => {
+    await hold({ reason: "owner_chat", statusReason: "budget check failed" });
+    await ctx.built.ledger.pass();
+    ctx.advance(4);
+    await ctx.built.ledger.pass();
+    expect(await ctx.db.select().from(ownerChatMessages)).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    const lines = await ctx.db.select().from(ownerChatMessages);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!).toMatchObject({ role: "system", agentId: ctx.dev.id });
+    expect(lines[0]!.text).toContain("your message to Developer has been held since 14:00 UTC (budget check failed)");
+    expect(lines[0]!.text).toContain("The CEO was alerted: raised at 14:05 UTC, nobody has picked it up yet.");
+  });
+
+  it("a held update wake joins the open update-wait fault for the same hold", async () => {
+    await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: clock.toISOString(), forUpdate: "none" } });
+    await hold({ statusReason: "wrap-up pending" });
+    await ctx.built.ledger.pass();
+    // At 15 minutes the update's own deadline (30) still covers the held wake: nothing is raised for it alone.
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    // One card, with both the update wait and the held wake on it (the second find folds in: "found 2 times").
+    expect(cards[0]!.question).toContain("found 2 times");
+    const items = ((cards[0]!.context as { items?: Array<{ question: string }> }).items ?? []).map((i) => i.question).join("\n");
+    expect(items).toContain("agents to wrap up their work");
+    expect(items).toContain("has been held since 14:00 UTC");
+  });
+
+  it("a wake held for quiet or working hours, or one that started, raises nothing", async () => {
+    await hold({ status: "deferred", statusReason: "working hours", notBefore: new Date(clock.getTime() + 3_600_000) });
+    const [started] = await hold();
+    await ctx.built.ledger.pass();
+    await ctx.db.update(wakes).set({ status: "launched" }).where(eq(wakes.id, started!.id));
+    ctx.advance(20);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+});

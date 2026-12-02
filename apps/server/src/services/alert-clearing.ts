@@ -7,7 +7,8 @@
 import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
-import { decisions, features, reviewHolds, reviewRequests, runners, runs, secrets, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { decisions, features, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { signoffClearedReason } from "./signoff.js";
 import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
@@ -84,6 +85,8 @@ export type ClearWhen =
   | { kind: "costBackInBand"; companyId: string }
   /** The monthly spend reconciliation's card (BOS-3207): the month is back in band, or it is over (a month after it). */
   | { kind: "spendReconcileClosed"; companyId: string; month: string }
+  /** The held-cost-repair card (BOS-3206): the owner applied the correction anyway, so the held marker is gone. */
+  | { kind: "costRepairReleased"; companyId: string }
   /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
   | { kind: "idleSlotsGone"; companyId: string }
   /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
@@ -183,6 +186,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "spendReconcileClosed":
         if (typeof c.companyId === "string" && typeof c.month === "string") out.push({ kind: "spendReconcileClosed", companyId: c.companyId, month: c.month });
+        break;
+      case "costRepairReleased":
+        if (typeof c.companyId === "string") out.push({ kind: "costRepairReleased", companyId: c.companyId });
         break;
       case "idleSlotsGone":
         if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
@@ -403,6 +409,11 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backInBandReason(db, c.companyId, card.createdAt);
       case "spendReconcileClosed":
         return reconcileClosedReason(db, c.companyId, c.month, now());
+      case "costRepairReleased": {
+        // The correction applies (the held marker is gone), so nothing is waiting on the figure any more.
+        const [held] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, COST_REPAIR_HELD));
+        return held ? null : "the held cost correction was applied";
+      }
       case "idleSlotsGone":
         return idleSlotsGoneReason(db, c.companyId, (deps.now ?? (() => new Date()))());
       case "sweepStepOk":

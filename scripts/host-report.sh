@@ -27,6 +27,9 @@
 #     `BOSSMAN_REPORT_DOCKER_DIR` (a root 700 folder of the exact text each `docker` call printed). With none of them
 #     (run by hand) this probes and reads docker itself, as it always did, into its own temporary folder that it
 #     removes; it never opens the deployer's state folder.
+#   - On a checkout root owns, this runs as `nobody` and cannot open a private .env (BOS-3347), so root also hands over the
+#     network guard's allow lines as `BOSSMAN_REPORT_NETGUARD_ENV` (found) and `BOSSMAN_REPORT_NETGUARD_LINES` (one
+#     `BOSSMAN_NETGUARD_ALLOW=...` line per line in the file). They go through the same host:port filter as a file read here.
 #   - It asks for no privilege and runs no deploy, build or check script.
 # Run it by hand with:
 #   bash scripts/host-report.sh
@@ -52,7 +55,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
       REPO | BOSSMAN_BACKUP_DIR | BOSSMAN_DATA | DOCKER_HOST | NTFY_BASE_URL | REPO_PROBE_SECONDS | COMPOSE_FILE | \
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
-        BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE)
+        BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -98,7 +101,7 @@ if [[ -f "$REPO/.env" ]]; then
     _k="${_k#"${_k%%[![:space:]]*}"}"; _k="${_k%"${_k##*[![:space:]]}"}"
     _k="${_k#export }"
     case $_k in REPO | BOSSMAN_BACKUP_DIR | BOSSMAN_DATA) [[ -n ${!_k:-} ]] || export "$_k=$_v" ;; esac
-  done < <(grep -E '^[[:space:]]*(export[[:space:]]+)?(REPO|BOSSMAN_BACKUP_DIR|BOSSMAN_DATA)[[:space:]]*=' "$REPO/.env" || true)
+  done < <(grep -sE '^[[:space:]]*(export[[:space:]]+)?(REPO|BOSSMAN_BACKUP_DIR|BOSSMAN_DATA)[[:space:]]*=' "$REPO/.env" || true) # -s: a private .env (root-owned checkout, run as nobody) is not an error
 fi
 REPO="${REPO:-$_here/..}" REPO="$(cd "$REPO" 2>/dev/null && pwd)" || { echo "host-report: no checkout at $REPO." >&2; exit 1; }
 # BOS-2890: this reporter never makes a folder of its own under the deployer's state folder (root 700, and the whole
@@ -125,7 +128,16 @@ export BOSSMAN_REPORT_DEPLOYER_SHA
 # a readable mode (the chmod below sets 644), and never one only its writer could read.
 umask 022
 
-g() { (umask 022; git -C "$REPO" "$@"); }
+# The deployer hands over the repo probe's result (BOSSMAN_REPORT_PROBE) when it runs this as root. On a checkout root
+# owns, root runs this as an unprivileged account that does not own it, and git refuses such a repo ("dubious
+# ownership"), so the one read this makes of it (`remote get-url`, to say how origin is reached) would show "no origin".
+# In that one case, and only then, name the checkout as safe: nothing here runs what the checkout's config names (the
+# ssh command is used only when no probe was handed over, below), and a by-hand run never takes this branch.
+if [[ -n ${BOSSMAN_REPORT_PROBE:-} ]]; then
+  g() { (umask 022; git -c safe.directory="$REPO" -C "$REPO" "$@"); }
+else
+  g() { (umask 022; git -C "$REPO" "$@"); }
+fi
 jstr() {
   local s=$1
   s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
@@ -390,7 +402,17 @@ host_extra_facts() {
   # (any token that isn't host:port is dropped), and no other key is read.
   local nlines="" nlsep="" nl tok toks tsep nc=0 envfound=false
   local -a ntoks
-  [[ -r $REPO/.env ]] && envfound=true
+  # BOS-3347: on a checkout root owns this runs as `nobody`, which cannot open a private .env. Root then read the file itself
+  # and handed over only the allow lines (BOSSMAN_REPORT_NETGUARD_ENV=found, BOSSMAN_REPORT_NETGUARD_LINES: one
+  # `BOSSMAN_NETGUARD_ALLOW=...` line per line in the file); they go through the same host:port filter below, so the file and
+  # every other key stay root's. With nothing handed over (an ordinary owner, or a by-hand run) the file is read here.
+  if [[ ${BOSSMAN_REPORT_NETGUARD_ENV:-} == found ]]; then
+    envfound=true
+    netguard_source() { printf '%s\n' "${BOSSMAN_REPORT_NETGUARD_LINES:-}" | grep -E '^BOSSMAN_NETGUARD_ALLOW=' || true; }
+  else
+    [[ -r $REPO/.env ]] && envfound=true
+    netguard_source() { grep -sE '^[[:space:]]*(export[[:space:]]+)?BOSSMAN_NETGUARD_ALLOW[[:space:]]*=' "$REPO/.env" || true; }
+  fi
   while IFS= read -r nl; do
     ((nc < 16)) || break
     nl="${nl#*=}"; nl="${nl%%[[:space:]]#*}"; nl="${nl//[\"\']/}"
@@ -398,7 +420,7 @@ host_extra_facts() {
     toks="" tsep=""
     for tok in "${ntoks[@]}"; do [[ $tok =~ ^[A-Za-z0-9.-]{1,253}:[0-9]{1,5}$ ]] && { toks+="$tsep$(jstr "$tok")"; tsep=", "; }; done
     nlines+="${nlsep}[$toks]"; nlsep=", "; nc=$((nc + 1))
-  done < <(grep -sE '^[[:space:]]*(export[[:space:]]+)?BOSSMAN_NETGUARD_ALLOW[[:space:]]*=' "$REPO/.env" || true)
+  done < <(netguard_source)
   out+="$sep\"netguardEnv\": {\"envFound\": $envfound, \"lines\": [$nlines]}"
   # --- memory, in kB, from /proc/meminfo
   local mt ma

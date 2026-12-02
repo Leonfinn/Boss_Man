@@ -46,6 +46,9 @@ finish() { # finish <exit code>: put this run's whole output into the kept log, 
 }
 
 main() {
+# BOS-3241: name this machine's awk in the log (the shell tests need GNU Awk; test-shell.sh stops with a machine-fault line when it
+# is not). The heavy phase runs inside check-all.sh, which prints it itself.
+if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then scripts/check-awk.sh || true; fi
 changed="$(git diff --name-only "$base"...HEAD)" || { echo "FAIL  diff against $base"; return 1; }
 if [ -z "$changed" ]; then echo "PASS  nothing changed against $base"; return 0; fi
 

@@ -115,7 +115,7 @@ unset BOSSMAN_SCRATCH_TMP_DIR
 # The result store: a pass is kept and reused on identical content, the merge gate never reuses it, failures are not reused.
 # Needs a clean git checkout, so test in a scratch repo holding a copy of the script.
 if command -v git >/dev/null; then
-  repo="$t/repo"; mkdir -p "$repo/scripts"; cp "$here/check-all.sh" "$here/check-slot.sh" "$here/install-packages.sh" "$repo/scripts/"
+  repo="$t/repo"; mkdir -p "$repo/scripts"; cp "$here/check-all.sh" "$here/check-slot.sh" "$here/install-packages.sh" "$here/check-awk.sh" "$repo/scripts/"
   git -C "$repo" init -q; git -C "$repo" add -A
   git -C "$repo" -c user.name=t -c user.email=t@t commit -q -m init
   store="$t/store"
