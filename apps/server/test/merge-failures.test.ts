@@ -7,6 +7,8 @@ import { activity } from "../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { failedSince, failuresForStatus, recordFailedAttempt } from "../src/services/merge-failures.js";
+import { EXPECT_RULES } from "../src/services/stuck-ledger.js";
+import type { LineFound } from "../src/services/stuck-line-rules.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
@@ -38,24 +40,30 @@ describe("failed merge attempts", () => {
     expect(await failuresForStatus(db, t.companyId, now)).toEqual({ lastHour: 2, byReason: { conflict: 1, restart: 1 } });
   });
 
-  it("raises one alert on the third failure of a reason, with a cleared-when condition", async () => {
-    const raised: Array<Record<string, unknown>> = [];
-    const alert = async (i: Record<string, unknown>) => void raised.push(i);
+  it("raises one fault (kind merge-failures, key merge:<reason>) on the third failure of a reason (BOS-3247: it was a CEO alert card)", async () => {
+    const raised: Array<{ kind: string; f: Record<string, unknown> }> = [];
+    const fault: LineFound = async (kind, f) => (raised.push({ kind, f }), { id: "f1" });
     const now = new Date("2026-11-14T12:00:00Z");
-    for (const mins of [20, 10]) await recordFailedAttempt(db, { alert, now: () => new Date(now.getTime() - mins * 60_000) }, t, "main_moved");
-    await recordFailedAttempt(db, { alert, now: () => new Date(now.getTime() - 5 * 60_000) }, t, "conflict");
+    for (const mins of [20, 10]) await recordFailedAttempt(db, { fault, now: () => new Date(now.getTime() - mins * 60_000) }, t, "main_moved");
+    await recordFailedAttempt(db, { fault, now: () => new Date(now.getTime() - 5 * 60_000) }, t, "conflict");
     expect(raised).toHaveLength(0);
-    await recordFailedAttempt(db, { alert, now: () => now }, t, "main_moved");
+    await recordFailedAttempt(db, { fault, now: () => now }, t, "main_moved");
     expect(raised).toHaveLength(1);
-    expect(raised[0]).toMatchObject({ kind: "merge_failures", from: "ceo", dedupeKey: `merge-failures:${t.companyId}:main_moved`, clearWhen: [{ kind: "mergeFailuresCalm", reason: "main_moved" }] });
-    expect(clearWhenOf({ clearWhen: raised[0]!.clearWhen })).toHaveLength(1);
+    expect(raised[0]!.kind).toBe("merge-failures");
+    expect(raised[0]!.f).toMatchObject({ companyId: t.companyId, subject: "main_moved", ticketId: t.id });
+    expect(String((raised[0]!.f.ref as { words: string }).words)).toContain("3 failed attempts in the last 30 minutes");
+    // The rule turns that into the key and the closer the old card carried.
+    const row = { id: null, companyId: t.companyId, kind: "merge-failures" as const, subject: "main_moved", subjectRef: raised[0]!.f.ref, startedAt: now, dueAt: now };
+    expect(EXPECT_RULES["merge-failures"].faultKey(row)).toBe("merge:main_moved");
+    expect(EXPECT_RULES["merge-failures"].clearWhen(row)).toEqual({ kind: "mergeFailuresCalm", companyId: t.companyId, reason: "main_moved" });
+    expect(clearWhenOf({ clearWhen: [EXPECT_RULES["merge-failures"].clearWhen(row)] })).toHaveLength(1);
   });
 
-  it("does not alert when the three are more than 30 minutes apart", async () => {
+  it("does not raise when the three are more than 30 minutes apart", async () => {
     const raised: unknown[] = [];
-    const alert = async (i: Record<string, unknown>) => void raised.push(i);
+    const fault: LineFound = async (...a) => (raised.push(a), { id: "f1" });
     const now = new Date("2026-11-14T12:00:00Z");
-    for (const mins of [100, 60, 0]) await recordFailedAttempt(db, { alert, now: () => new Date(now.getTime() - mins * 60_000) }, t, "gate_fault");
+    for (const mins of [100, 60, 0]) await recordFailedAttempt(db, { fault, now: () => new Date(now.getTime() - mins * 60_000) }, t, "gate_fault");
     expect(raised).toHaveLength(0);
   });
 
