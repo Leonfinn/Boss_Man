@@ -1,5 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { currentReportSamples, isMadeUpReading, normaliseUtilization, parseClaudeRateLimit, parseCodexRateLimits, windowHasReset, toDate, windowLabel } from "../src/quota.js";
+import { currentReportSamples, isMadeUpReading, normaliseUtilization, parseClaudeRateLimit, parseCodexRateLimits, parseOpenRouterCredits, parseOpenRouterKeyUsage, windowHasReset, toDate, windowLabel } from "../src/quota.js";
+
+describe("OpenRouter's own usage (BOS-3337)", () => {
+  it("reads the key endpoint's all-time usage and the limit only when the key has one", () => {
+    expect(parseOpenRouterKeyUsage({ data: { usage: 2.75, limit: 50, limit_remaining: 47.25 } })).toEqual({ scope: "key", usedMicros: 2_750_000, limitMicros: 50_000_000 });
+    expect(parseOpenRouterKeyUsage({ data: { usage: 0.4, limit: null } })).toEqual({ scope: "key", usedMicros: 400_000, limitMicros: null });
+  });
+
+  it("is null, never 0, when the response has no usage number it recognises", () => {
+    expect(parseOpenRouterKeyUsage({ data: { usage: "2.75" } })).toBeNull();
+    expect(parseOpenRouterKeyUsage({ data: {} })).toBeNull();
+    expect(parseOpenRouterKeyUsage(null)).toBeNull();
+    expect(parseOpenRouterKeyUsage({ usage: 1 })).toBeNull();
+  });
+
+  it("reads the account-wide credits endpoint as the account scope", () => {
+    expect(parseOpenRouterCredits({ data: { total_credits: 60, total_usage: 2.75 } })).toEqual({ scope: "account", usedMicros: 2_750_000, limitMicros: null });
+    expect(parseOpenRouterCredits({ data: { total_usage: "2.75" } })).toBeNull();
+    expect(parseOpenRouterCredits({})).toBeNull();
+  });
+});
 
 describe("windowHasReset (BOS-1409)", () => {
   const reset = new Date("2026-11-12T10:00:00.000Z");
