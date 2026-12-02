@@ -506,6 +506,28 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   }
 
   /**
+   * The runs this account served (BOS-3385): the account the scheduler started the run on, else the account its own
+   * cost rows were booked to. Never the agent's configured "Paid from": after a switch to another account that would
+   * show the other account's runs here. A run with neither record is on no account's list (see `notRecordedRuns`).
+   */
+  function servedBy(id: string): SQL {
+    return sql`(${runs.fundingSourceId} = ${id} or (${runs.fundingSourceId} is null and ${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null)))`;
+  }
+
+  /**
+   * Runs of the last `days` days with no record of which account served them (no account on the run, no cost row)
+   * whose agent is set to pay from this source: the card says so rather than counting them on the agent's setting.
+   */
+  async function notRecordedRuns(id: string, since: Date) {
+    const [row] = await db
+      .select({ runs: count(), tokens: sql<number>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)::float8` })
+      .from(runs)
+      .innerJoin(agents, eq(agents.id, runs.agentId))
+      .where(and(gte(runs.startedAt, since), isNull(runs.fundingSourceId), eq(agents.fundingSourceId, id), sql`${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)`));
+    return { runs: Number(row?.runs ?? 0), tokens: Number(row?.tokens ?? 0) };
+  }
+
+  /**
    * How far back a forecast must read a window's samples to see the whole window so far: a day
    * (FORECAST_WINDOW_MS), or longer when the window has more of it left than that (a week's reset).
    */
@@ -597,6 +619,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         /** The provider's own read-only usage figure beside Boss Man's count (BOS-3337); null when it has no endpoint or key. */
         providerUsage: await providerUsage(source),
         daily: await this.daily(id, now, timeZone),
+        /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
+        timeZone,
+        /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
+        notRecorded: await notRecordedRuns(id, new Date(now.getTime() - 7 * 86_400_000)),
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now),
         whoUsedIt: await this.whoUsedIt(id, now),
@@ -630,8 +656,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const runsHere = await db
         .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens })
         .from(runs)
-        .leftJoin(agents, eq(agents.id, runs.agentId))
-        .where(and(gte(runs.startedAt, since), sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null) or ${agents.fundingSourceId} = ${id})`));
+        .where(and(gte(runs.startedAt, since), servedBy(id)));
       const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since)));
       // One pass per row, not one per row per day (BOS-643: a week of runs froze the server).
       const byDay = new Map(dates.map((d) => [d, { day: d, runs: 0, inputTokens: 0, outputTokens: 0, costMicros: 0 }]));
@@ -658,8 +683,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const used = await db
         .select({ companyId: runs.companyId, runs: count(), input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)`, output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)` })
         .from(runs)
-        .leftJoin(agents, eq(agents.id, runs.agentId))
-        .where(and(gte(runs.startedAt, since), sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null) or ${agents.fundingSourceId} = ${id})`))
+        .where(and(gte(runs.startedAt, since), servedBy(id)))
         .groupBy(runs.companyId);
       const money = await db
         .select({ companyId: costEvents.companyId, micros: sql<number>`coalesce(sum(${costEvents.costMicros}), 0)` })

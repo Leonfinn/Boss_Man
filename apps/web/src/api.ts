@@ -424,8 +424,12 @@ export type FundingStatus = {
     /** Seconds since the reading was taken from the provider. */
     ageSeconds: number;
   } | null;
-  /** The last 7 days, oldest first (UTC days). */
+  /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). */
   daily: Array<{ day: string; runs: number; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** The zone the days are cut in: the server's own. */
+  timeZone?: string;
+  /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
+  notRecorded?: { runs: number; tokens: number };
   /** The last 7 days per company, biggest first. */
   byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: number; costMicros: number }>;
   /** The last 7 days by agent and by project: plan tokens, pay-as-you-go spend and share of the source's total. */
