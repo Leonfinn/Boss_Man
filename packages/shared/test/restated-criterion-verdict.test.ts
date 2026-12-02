@@ -1,0 +1,46 @@
+import { describe, expect, it } from "vitest";
+import { failedAfterMerge, missingVerdicts, readVerdicts } from "../src/acceptance.js";
+
+// BOS-3344: BOS-2659 closed its 3-day watch with this note. The criterion's own "fails" outvoted the stated pass,
+// so the close read as a fail and opened BOS-3343 for a check that had passed.
+const WATCH = { text: "Over the next 3 days, no GitHub run fails on a guard, compose or shell test that the queued quick check passed (GitHub failed-runs list)", after: "merge" as const };
+const CLOSE = 'No GitHub run fails on a guard, compose or shell test that the quick check passed: pass "35 reds, 0 misses" https://github.com/example/repo/actions?query=is%3Afailure';
+
+const verdict = (note: string, c: Parameters<typeof readVerdicts>[0][number] = WATCH) => readVerdicts([c], note)[0]!.verdict;
+
+describe("a sentence restating a criterion: its own verdict words are not a verdict (BOS-3344)", () => {
+  it("reads BOS-2659's close as the pass it stated, so no follow-up is opened", () => {
+    expect(verdict(CLOSE)).toBe("pass");
+    expect(failedAfterMerge([WATCH], CLOSE)).toEqual([]);
+  });
+
+  it("still reads a fail the author adds to the restated criterion", () => {
+    const failed = "No GitHub run fails on a guard, compose or shell test that the quick check passed: fail, 2 misses";
+    expect(verdict(failed)).toBe("fail");
+    expect(failedAfterMerge([WATCH], failed)).toEqual([WATCH.text]);
+    // A fail word the criterion doesn't use counts too ("failing"; the criterion has "fails" and "failed").
+    expect(verdict("Over the 3 days two GitHub runs were failing on a guard, compose or shell test that the queued quick check passed (GitHub failed-runs list)")).toBe("fail");
+    // The limit: an author's "failed" is the criterion's own "failed" (failed-runs), so it is not reported.
+    // That refuses the close and asks for a verdict; it never reads as a pass.
+    expect(verdict("Over the 3 days two GitHub runs failed on a guard, compose or shell test that the queued quick check passed, from the list")).toBeNull();
+  });
+
+  it("a bare restatement is not reported, never a pass or a fail", () => {
+    const bare = "No GitHub run fails on a guard, compose or shell test that the queued quick check passed";
+    expect(verdict(bare)).toBeNull();
+    expect(missingVerdicts([WATCH], bare)).toEqual([WATCH.text]);
+  });
+
+  it("takes each own word out once: a second copy is the author's", () => {
+    const c = "The banner is red until the check is done";
+    expect(verdict("The banner is red until the check is done", c)).toBeNull();
+    expect(verdict("The banner is red until the check is done: red, it never turned", c)).toBe("fail");
+    expect(verdict("The banner is red until the check is done, done", c)).toBe("pass");
+  });
+
+  it("criteria with no verdict words read as before", () => {
+    expect(verdict("Health check returns 200 pass", "Health check returns 200")).toBe("pass");
+    expect(verdict("Health check returns 200 fail: 502", "Health check returns 200")).toBe("fail");
+    expect(verdict("1 pass", WATCH)).toBe("pass");
+  });
+});

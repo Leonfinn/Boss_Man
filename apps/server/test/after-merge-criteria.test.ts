@@ -707,6 +707,37 @@ describe("after-merge criteria", () => {
     expect(ceoNote).toContain("Tailscale name");
   });
 
+  // BOS-3344: BOS-2659 (opened by Boss Man for BOS-2286's failed watch) closed on a pass that restated its criterion,
+  // the criterion's own "fails" read as a fail, and Boss Man opened BOS-3343 for a check that had passed.
+  it("an auto-opened follow-up starts not reported, closes on a pass that restates it, and a real fail still opens the next one", async () => {
+    const WATCH = { text: "Over the next 3 days, no GitHub run fails on a guard, compose or shell test that the queued quick check passed (GitHub failed-runs list)", after: "merge" as const };
+    const parent = await ctx.ticket({ title: "Guard gaps", assigneeAgentId: ctx.dev.id, acceptanceCriteria: [WATCH], mergeCommit: "e".repeat(40) });
+    const opened = async (from: string) => {
+      const f = await ctx.review.followUpFailedChecks(from, [WATCH.text], `${WATCH.text} fail: 2 misses`, null);
+      const row = await ctx.row(f!.id);
+      // The carried check starts with no verdict: the new ticket has to show it, it isn't born failed.
+      expect(row.stateNote ?? null).toBeNull();
+      expect(readVerdicts(readCriteria(row.acceptanceCriteria), row.stateNote).map((r) => r.verdict)).toEqual([null]);
+      await ctx.db.update(tickets).set({ mergeCommit: "f".repeat(40), noCode: true }).where(eq(tickets.id, f!.id));
+      return f!.id;
+    };
+    const countIn = async () => (await ctx.db.select().from(tickets).where(eq(tickets.projectId, ctx.project.id))).length;
+    const c = await ctx.agent(ctx.dev.id);
+
+    const passing = await opened(parent.id);
+    const before = await countIn();
+    const closed = textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId: passing, state: "done", summary: 'No GitHub run fails on a guard, compose or shell test that the quick check passed: pass "35 reds, 0 misses"' } }));
+    expect(closed).toContain("is now done");
+    expect(closed).not.toMatch(/follow-up/i);
+    expect(await countIn()).toBe(before);
+
+    const failing = await opened(parent.id);
+    const failed = textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId: failing, state: "done", summary: "1 fail: two GitHub runs failed a shell test the quick check passed" } }));
+    expect(failed).toContain("is now done");
+    expect(failed).toMatch(/opened the follow-up/);
+    expect(await countIn()).toBe(before + 2);
+  });
+
   it("a cancel makes no follow-up, and a follow-up for an unassigned ticket goes to the CEO, never to nobody", async () => {
     const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, LIVE], mergeCommit: "c".repeat(40), stateNote: "Health check returns 200 pass" });
     // Cancelling is a manager's call; the CEO drops the check.
