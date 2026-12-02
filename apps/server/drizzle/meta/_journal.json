@@ -1471,6 +1471,13 @@
       "when": 1796234082048,
       "tag": "0228_network_guard_extras",
       "breakpoints": true
+    },
+    {
+      "idx": 229,
+      "version": "7",
+      "when": 1796242590492,
+      "tag": "0229_worried_blizzard",
+      "breakpoints": true
     }
   ]
 }
