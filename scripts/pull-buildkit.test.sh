@@ -44,6 +44,19 @@ grep -q "buildx-stable-1 is ready" "$t/out" || fail "no success after retry: $(c
 [ "$(wc -l <"$t/args")" -eq 3 ] || fail "expected 3 pull attempts, got $(wc -l <"$t/args")"
 grep -q -- "pull moby/buildkit:buildx-stable-1" "$t/args" || fail "wrong docker args: $(cat "$t/args")"
 
+# A pull that succeeds only in the second burst (after 5 failures) still succeeds: a failure from the first
+# burst must not stick and make a later success look like a failure.
+mkstub 5
+run || fail "a success in the second burst failed: $(cat "$t/out")"
+grep -q "buildx-stable-1 is ready" "$t/out" || fail "no success after second burst: $(cat "$t/out")"
+[ "$(wc -l <"$t/args")" -eq 6 ] || fail "expected 5+1 = 6 pull attempts, got $(wc -l <"$t/args")"
+
+# A pull that succeeds only in the third burst (after 5+6 failures) still succeeds.
+mkstub 11
+run || fail "a success in the third burst failed: $(cat "$t/out")"
+grep -q "buildx-stable-1 is ready" "$t/out" || fail "no success after third burst: $(cat "$t/out")"
+[ "$(wc -l <"$t/args")" -eq 12 ] || fail "expected 5+6+1 = 12 pull attempts, got $(wc -l <"$t/args")"
+
 # A single success needs no retry.
 mkstub 0
 run || fail "a clean pull failed: $(cat "$t/out")"

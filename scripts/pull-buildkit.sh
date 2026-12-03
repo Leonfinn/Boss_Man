@@ -49,15 +49,19 @@ try_burst() {
 
 pause="${PULL_BUILDKIT_PAUSE:-30}"
 gap="${PULL_BUILDKIT_GAP:-5}"
+# Reset rc before each burst: on success try_burst leaves rc alone, so a failure from an earlier burst must not
+# stick and mistake a later success for a failure.
 rc=0
 try_burst 5 "$gap" || rc=$?
 [[ $rc == 0 ]] && { echo "pull-buildkit.sh: ${image} is ready"; exit 0; }
 [[ $rc == 2 ]] && exit 1
 sleep $((pause))
+rc=0
 try_burst 6 "$gap" || rc=$?
 [[ $rc == 0 ]] && { echo "pull-buildkit.sh: ${image} is ready"; exit 0; }
 [[ $rc == 2 ]] && exit 1
 sleep $((pause * 2))
+rc=0
 try_burst 6 "$gap" || rc=$?
 [[ $rc == 0 ]] && { echo "pull-buildkit.sh: ${image} is ready"; exit 0; }
 echo "pull-buildkit.sh: could not pull ${image} after every retry" >&2
