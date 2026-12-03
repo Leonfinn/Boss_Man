@@ -62,9 +62,11 @@ describe("project page: star and spend", () => {
     await t.db.insert(runs).values({ companyId: co.company.id, ticketId: big.id, fundingSourceId: synth.id });
     await t.db.insert(runs).values({ companyId: co.company.id, ticketId: small.id, fundingSourceId: synth.id, startedAt: longAgo });
     await t.db.insert(runs).values({ companyId: co.company.id, ticketId: elsewhere.id, fundingSourceId: synth.id });
+    // Each provider also carries pricedCoverage (BOS-3381): these runs have no cost check yet, so every count is 0.
+    const noCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
     expect((await req("GET", `/api/projects/${p.id}/spend`)).json().plan).toEqual([
-      { provider: "synthetic", monthRuns: 1, totalRuns: 2, monthMicros: 0, totalMicros: 0 },
-      { provider: "anthropic", monthRuns: 1, totalRuns: 1, monthMicros: 9_000_000, totalMicros: 9_000_000 },
+      { provider: "synthetic", monthRuns: 1, totalRuns: 2, monthMicros: 0, totalMicros: 0, coverage: { ...noCoverage, runs: 2 } },
+      { provider: "anthropic", monthRuns: 1, totalRuns: 1, monthMicros: 9_000_000, totalMicros: 9_000_000, coverage: { ...noCoverage, runs: 1 } },
     ]);
     expect((await req("GET", `/api/projects/${crypto.randomUUID()}/spend`)).statusCode).toBe(404);
 
