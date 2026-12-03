@@ -98,7 +98,6 @@ export function listPriceFor(model: string | null | undefined): ListPrice | null
  * is not proof.
  */
 const OLLAMA_PREFIX = /^ollama(?:-cloud)?\//;
-const OLLAMA_CLOUD_PREFIX = /^ollama-cloud\//;
 
 /**
  * The price of a model on an Ollama Cloud run (BOS-3377), or null when this table has no Ollama row for it.
