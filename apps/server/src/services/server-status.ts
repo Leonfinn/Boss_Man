@@ -22,6 +22,7 @@ import { ownerSetupFacts } from "./owner-record.js";
 import { companyReleaseWindows } from "./release-window.js";
 import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
+import type { SlowOwnerRoutesSummary } from "./owner-route-timing.js";
 
 export type ServerStatusDeps = {
   /** "leader", "standby" or "single" (leader.ts). */
@@ -45,6 +46,8 @@ export type ServerStatusDeps = {
   errors: ErrorBuffer;
   /** Event-loop stalls, GC pauses and memory (stall-monitor.ts, BOS-432). Server-wide; route patterns only, no ids. */
   stalls?: () => StallSummary;
+  /** Owner GETs over 5 s and ones stopped by their time limit (owner-route-timing.ts, BOS-3416). Route patterns only, no ids. */
+  slowOwnerRoutes?: () => SlowOwnerRoutesSummary;
   /** Whether runners keep a core back for the server, database and proxy, and which threads (launcher GET /cpu, BOS-586). Absent or null: no launcher. */
   cpuReserve?: () => Promise<unknown>;
   /** The owner's network-guard allow entries from .env and which ones Boss Man already allows (netguard-allow.ts, BOS-770). Absent or null: nothing to report. */
@@ -246,6 +249,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         },
         // Freezes over 1 s with memory, GC and requests in flight (BOS-432), plus the memory reading now.
         stalls: deps.stalls?.() ?? null,
+        // BOS-3416: owner GETs over 5 s since start, and how many hit the 60 s limit, by route pattern.
+        slowOwnerRoutes: deps.slowOwnerRoutes?.() ?? null,
         // BOS-3111: the trial run of the one-watch-per-event move: which open watches map to an event and which match none (read-only).
         eventWatches: await dryRunEventWatches(db, companyId).catch(() => null),
         // Reserved CPU threads (BOS-586): on or off, which threads, and why.
