@@ -7,6 +7,7 @@ import { isFailingCheck } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import { HOST_FACTS_KEY, HOST_REPORT_FRESH_MS, type HostFactsRecord } from "./host-facts.js";
+import { ownerFollowUp } from "./owner-follow-up.js";
 
 const STREAK_KEY = "host_warning_streaks";
 /** Reports in a row that show the same warning before the CEO is told. */
@@ -16,7 +17,12 @@ export const hostWarningOwnerKey = (key: string) => `alert:host-warning-owner:${
 /** How long the CEO's card may stay unanswered before the owner gets a notice (BOS-2721). */
 export const HOST_WARNING_OWNER_AFTER_MS = 30 * 60_000;
 
-type Streaks = Record<string, { reports: number; since: string }>;
+/**
+ * `cardId` (BOS-3369): the CEO's card raised for this run of reports. A streak gets one card: answering an `alert:` card frees
+ * its dedupe key (decisions.ts), so the key alone let every later report raise a new card. The entry goes when the warning
+ * does, so a warning that comes back starts a new streak, a new card, and a panel line without the old answer.
+ */
+type Streaks = Record<string, { reports: number; since: string; cardId?: string }>;
 type Streak = { lastReportedAt: string | null; warnings: Streaks };
 
 /** The reported facts that are a warning now: a failing check, or an add-on that is not running. */
@@ -51,12 +57,27 @@ export type HostWarningDeps = {
   homeCompany: () => Promise<string | null>;
   isOpen: (dedupeKey: string) => Promise<boolean>;
   /** The newest card with this dedupe key, open or answered (BOS-2721): when it was raised and what the CEO answered. */
-  card?: (dedupeKey: string) => Promise<{ status: string; createdAt: Date; answer: string | null } | null>;
-  /** The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737). */
-  ticketFor?: (key: string) => Promise<WarningTicket | null>;
+  card?: (dedupeKey: string) => Promise<Card | null>;
+  /** BOS-3369: the card by id, answered or not (an answered card's dedupe key is freed, so `card` no longer finds it). */
+  cardById?: (id: string) => Promise<Card | null>;
+  /**
+   * The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737).
+   * With `companyId` only that company's tickets count: the owner notice is gated on it, so another company's ticket must not
+   * suppress or withdraw it. Without one, the panel's display-only view across the install.
+   */
+  ticketFor?: (key: string, companyId?: string) => Promise<WarningTicket | null>;
   raise: (input: Record<string, unknown>) => Promise<unknown>;
+  /** BOS-3369, the receipt: whether a CEO run with the host-warning wake reason started at or after `since`. */
+  ceoRanSince?: (companyId: string, since: Date) => Promise<boolean>;
+  /** BOS-3369: wakes the CEO again about an open card (the scheduler's notify, with HOST_WARNING_REASON). */
+  wakeCeo?: (companyId: string, note: string) => Promise<unknown>;
   log?: (m: string) => void;
 };
+
+type Card = { id?: string; status: string; createdAt: Date; answer: string | null };
+
+/** BOS-3369: how long after the CEO's card is raised, with no host-warning run started, the CEO is woken again. */
+export const HOST_WARNING_REWAKE_MS = 5 * 60_000;
 
 /** `ticket` is the open ticket that names this warning's key in its title or body (the card asks the CEO to put it there). */
 export type WarningHandling = {
@@ -90,18 +111,30 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
         const old = prev.warnings[k];
         next[k] = old ? { ...old, reports: old.reports + (fresh ? 1 : 0) } : { reports: 1, since: rec.reportedAt };
       }
-      if (fresh || JSON.stringify(next) !== JSON.stringify(prev.warnings)) {
+      const save = async () => {
         const value: Streak = { lastReportedAt: rec.reportedAt, warnings: next };
         await db.insert(settings).values({ key: STREAK_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-      }
+      };
+      if (fresh || JSON.stringify(next) !== JSON.stringify(prev.warnings)) await save();
       const raised: string[] = [];
       const lasting = keys.filter((k) => next[k]!.reports >= WARNING_REPORTS);
       if (!lasting.length) return raised;
       const companyId = await deps.homeCompany();
       if (!companyId) return raised;
+      let tagged = false;
       for (const k of lasting) {
         if (await deps.isOpen(hostWarningAlertKey(k))) {
-          await this.escalate(companyId, k, rec.facts[k]!.value.trim(), raised);
+          // A streak saved before BOS-3369 has no card id: adopt the open card, so answering it doesn't raise another.
+          const id = next[k]!.cardId ? undefined : (await deps.card?.(hostWarningAlertKey(k)))?.id;
+          if (id) (next[k]!.cardId = id), (tagged = true);
+          await this.rewake(companyId, k);
+          await this.escalate(companyId, k, rec.facts[k]!.value.trim(), raised, next[k]!.cardId);
+          continue;
+        }
+        if (next[k]!.cardId) {
+          // The CEO answered this streak's card: it stays the one until the warning goes. A notice already out closes by its
+          // ceoCardAnswered condition; one whose ticket now exists is withdrawn here (BOS-3397).
+          await this.escalate(companyId, k, rec.facts[k]!.value.trim(), raised, next[k]!.cardId);
           continue;
         }
         const value = rec.facts[k]!.value.trim();
@@ -116,34 +149,57 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
           context: { hostWarning: { key: k, value, since: next[k]!.since } },
         });
         if (card) {
+          const id = (card as { id?: unknown }).id;
+          if (typeof id === "string") (next[k]!.cardId = id), (tagged = true);
           raised.push(k);
           deps.log?.(`host warning: told the CEO about ${k}`);
         }
       }
+      if (tagged) await save();
       return raised;
+    },
+
+    /**
+     * BOS-3369, the receipt: the card is open, 5 minutes have passed and no CEO run with the host-warning reason has started
+     * since it was raised (its wake was held, dropped or lost), so the CEO is woken again. Checked on every pass until a run
+     * starts or the card closes; a repeat joins the wake still waiting (scheduler notify), so it never starts a second run.
+     */
+    async rewake(companyId: string, k: string): Promise<void> {
+      if (!deps.ceoRanSince || !deps.wakeCeo) return;
+      const card = await deps.card?.(hostWarningAlertKey(k));
+      if (!card || card.status !== "open") return;
+      if (deps.now().getTime() - card.createdAt.getTime() < HOST_WARNING_REWAKE_MS) return;
+      if (await deps.ceoRanSince(companyId, card.createdAt)) return;
+      await deps.wakeCeo(
+        companyId,
+        `A host-warning alert is waiting on you${card.id ? ` (decision ${card.id})` : ""}: Settings → This host still shows "${k}", the alert was raised ${Math.round((deps.now().getTime() - card.createdAt.getTime()) / 60_000)} minutes ago, and no run of yours has started on it yet. Read it with the decisions tool, then answer it with a note (whether it matters) or open a ticket with the exact key "${k}" in it.`,
+      );
+      deps.log?.(`host warning: no CEO run on ${k} yet, woke the CEO again`);
     },
 
     /**
      * BOS-2721: the CEO's card has sat open and unanswered for 30 minutes. The ceiling of the card is the CEO, so it
      * never climbs by itself; one info notice goes to the owner's queue instead, and closes with the warning.
      */
-    async escalate(companyId: string, k: string, value: string, raised: string[]): Promise<void> {
-      const card = await deps.card?.(hostWarningAlertKey(k));
-      if (!card || card.status !== "open") return;
-      const waited = deps.now().getTime() - card.createdAt.getTime();
-      if (waited < HOST_WARNING_OWNER_AFTER_MS) return;
-      if (await deps.isOpen(hostWarningOwnerKey(k))) return;
-      const sent = await deps.raise({
+    async escalate(companyId: string, k: string, value: string, raised: string[], cardId?: string): Promise<void> {
+      // BOS-3397: the streak's own card by id, so an answered card is seen as answered (its key is freed); else the open card by key.
+      const card = (cardId && deps.cardById ? await deps.cardById(cardId).catch(() => null) : null) ?? (await deps.card?.(hostWarningAlertKey(k)));
+      const id = card?.id ?? cardId;
+      if (!card || !id) return;
+      const result = await ownerFollowUp(db, { now: deps.now, raise: deps.raise })({
         companyId,
-        kind: "host_warning_owner",
-        question: `Settings → This host still shows "${k}" = "${value}", and the CEO has not answered the alert raised ${Math.round(waited / 60_000)} minutes ago. Nothing for you to do unless you want to look: this closes by itself when the host stops reporting it.`,
-        from: "owner",
-        why: "the CEO has not answered a host warning in 30 minutes, so the owner should know",
-        dedupeKey: hostWarningOwnerKey(k),
-        clearWhen: [{ kind: "hostWarningGone", key: k }],
-        context: { hostWarning: { key: k, value } },
+        ceoCard: { id, status: card.status, createdAt: card.createdAt, answer: card.answer },
+        afterMs: HOST_WARNING_OWNER_AFTER_MS,
+        ownerKey: hostWarningOwnerKey(k),
+        // An open ticket that names the key means the CEO has already dealt with it, even when the card is not answered.
+        // Only this company's tickets: the notice is gated on it (a ticket in another company that quotes the key must not hide it).
+        ticket: (await deps.ticketFor?.(k, companyId).catch(() => null)) ?? null,
+        ceoRan: card.status === "open" ? await deps.ceoRanSince?.(companyId, card.createdAt).catch(() => undefined) : undefined,
+        question: (handling) =>
+          `Settings → This host still shows "${k}" = "${value}", and the CEO's alert (raised ${card.createdAt.toISOString().slice(11, 16)} UTC) has been open for over 30 minutes. ${handling} Nothing for you to do unless you want to look: this closes by itself when the CEO answers the alert, a ticket for it is opened, or the host stops reporting it.`,
+        alert: { kind: "host_warning_owner", why: "the CEO has not answered a host warning in 30 minutes, so the owner should know", clearWhen: [{ kind: "hostWarningGone", key: k }], context: { hostWarning: { key: k, value } } },
       });
-      if (sent) {
+      if (result === "raised") {
         raised.push(`${k} (owner)`);
         deps.log?.(`host warning: ${k} unanswered for 30 minutes, told the owner`);
       }
@@ -155,7 +211,9 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
       const out: Record<string, WarningHandling> = {};
       for (const [k, w] of Object.entries(s.warnings)) {
         const ticket = (await deps.ticketFor?.(k).catch(() => null)) ?? undefined;
-        const card = (await deps.card?.(hostWarningAlertKey(k)).catch(() => null)) ?? ((await deps.isOpen(hostWarningAlertKey(k))) ? { status: "open", createdAt: null, answer: null } : null);
+        // BOS-3369: this streak's own card by id (an answered card's key is freed); without one, the open card by key.
+        const own = w.cardId && deps.cardById ? await deps.cardById(w.cardId).catch(() => null) : null;
+        const card = own ?? (await deps.card?.(hostWarningAlertKey(k)).catch(() => null)) ?? ((await deps.isOpen(hostWarningAlertKey(k))) ? { status: "open", createdAt: null, answer: null } : null);
         const alertedAt = card?.createdAt ? { alertedAt: card.createdAt.toISOString() } : {};
         if (!card) out[k] = { state: "watching", reports: w.reports, since: w.since };
         else if (card.status === "open") out[k] = { state: "ceo_told", reports: w.reports, since: w.since, ...alertedAt };

@@ -114,6 +114,10 @@ describe("the exact words the owner and the CEO read", () => {
     expect(line).toContain(question);
     expect(line).toContain(`Ticket: #/tickets/${ticketId}`);
     expect(answerReceivedLine("Dougal", question, null)).not.toContain("#/tickets/");
+    // BOS-3243 (settled fact who-is-acting): the answer is with the raiser; no run backs "is looking at it" yet.
+    expect(line).toContain("It is with Dougal, and the result");
+    expect(answerReceivedFlag("Dougal", question, null).body).toContain("It is with Dougal, and the result");
+    expect(`${line} ${answerReceivedFlag("Dougal", question, null).body}`).not.toMatch(/looking at/);
   });
 
   it("answerReceivedLine squashes a long question with newlines and repeated spaces to one 120-character line", () => {
@@ -280,7 +284,10 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     expect((await c.chatLines()).length).toBe(lines);
   });
 
-  it("after 30 minutes with no result, the CEO is woken and the owner is told who is on it", async () => {
+  // BOS-3346: the 30-minute result-in-chat stage now lives in the stuck-work ledger's owner-answer-no-result rule
+  // (stuck-ledger-runs.test.ts proves it raises). The old owner-result sweep raises nothing for the same answer, and its
+  // answer path still records the result and keeps the follow-up loop open (proven below and in the "loop stays open" block).
+  it("after 30 minutes with no result, the old owner-result sweep raises nothing: the ledger's rule chases it", async () => {
     const c = await setup();
     const t = await c.ticket("Find the deploy failure");
     const d = await c.card(t, "Please paste the deploy log from the failed update.");
@@ -289,86 +296,13 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     const before = (await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).map((w) => w.id);
     await c.sweeps.run();
     const ceoWakes = (await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).filter((w) => !before.includes(w.id));
-    expect(ceoWakes.some((w) => w.reason === "a result for the owner" && w.ticketId === t.id && (w.note ?? "").includes("Post the result"))).toBe(true);
+    expect(ceoWakes.some((w) => w.reason === "a result for the owner")).toBe(false);
     const chat = await c.chatLines();
-    expect(chat.some((l) => l.text.includes("hasn't reported the result") && l.text.includes("asked"))).toBe(true);
-    expect((await c.flags()).some((n) => n.level === "flag" && n.title.includes("No result yet"))).toBe(true);
-    expect(await c.dueCount(d.id)).toBeNull();
-    // A second sweep asks nobody again.
-    const ids = (await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).length;
-    await c.sweeps.run();
-    expect((await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).length).toBe(ids);
-  });
-
-  it("no CEO wake when the result was posted in time, and none for a card still inside its window", async () => {
-    const c = await setup();
-    const t = await c.ticket("Find the deploy failure");
-    const d = await c.card(t, "Please paste the deploy log from the failed update.");
-    await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it" });
-    await noteResultReported(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "The fix is a redeploy; nothing for you to do." }, { notify: c.notify });
-    await c.sweeps.run();
-    expect((await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).some((w) => w.reason === "a result for the owner")).toBe(false);
-    const t2 = await c.ticket("Second failure");
-    const d2 = await c.card(t2, "Paste the second log too.");
-    await c.req("POST", `/api/decisions/${d2.id}/answer`, { answer: "Sent it" });
-    expect(INFO_ASK_MINUTES).toBe(30);
-    await c.sweeps.run();
-    expect((await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).some((w) => w.reason === "a result for the owner" && w.ticketId === t2.id)).toBe(false);
-  });
-
-  it("a result said only in the owner's chat clears the deadline, so nobody is woken", async () => {
-    const c = await setup();
-    const t = await c.ticket("Find the deploy failure");
-    const d = await c.card(t, "Please paste the deploy log from the failed update.");
-    await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it" });
-    // The raiser says the result in the owner's chat instead of on the ticket (the note allows either).
-    await c.db.insert(ownerChatMessages).values({ companyId: c.company.id, agentId: c.dev.id, role: "assistant", text: `Your answer showed a stale runner image. The result: it was rebuilt and the update went through, nothing to do. (ticket ${t.title})` });
-    await c.db.update(decisions).set({ infoAskDueAt: new Date(Date.now() - 60_000) }).where(eq(decisions.id, d.id));
-    await c.sweeps.run();
-    expect((await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).some((w) => w.reason === "a result for the owner")).toBe(false);
-    expect(await c.dueCount(d.id)).toBeNull();
-  });
-
-  it("an interim 'checking now' reply clears nothing: the deadline stays, and the CEO is still woken", async () => {
-    const c = await setup();
-    const t = await c.ticket("Find the deploy failure");
-    const d = await c.card(t, "Please paste the deploy log from the failed update.");
-    await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it" });
-    const posted = await noteResultReported(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "Thanks, checking now, back shortly." }, { notify: c.notify });
-    expect(posted).toBe(false);
-    expect(await c.dueCount(d.id)).not.toBeNull();
-    expect((await c.chatLines()).some((l) => l.text.includes("Dougal checked what you sent"))).toBe(false);
-    await c.db.update(decisions).set({ infoAskDueAt: new Date(Date.now() - 60_000) }).where(eq(decisions.id, d.id));
-    await c.sweeps.run();
-    expect((await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).some((w) => w.reason === "a result for the owner")).toBe(true);
-  });
-
-  it("a card with no ticket of its own still wakes the CEO, with no dead ticket link, and a reply on a ticket fills it", async () => {
-    const c = await setup();
-    // A card raised about no ticket at all (context has no ticketId).
-    const [d] = await c.db
-      .insert(decisions)
-      .values({ companyId: c.company.id, kind: "question", question: "Please paste the error you see on the login page.", options: ["Sent it"], recommendedOption: "Sent it", raisedByAgentId: c.dev.id, tier: "owner", context: { type: "question" } })
-      .returning();
-    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Sent it" });
-    await c.db.update(decisions).set({ infoAskDueAt: new Date(Date.now() - 60_000) }).where(eq(decisions.id, d!.id));
-    await c.sweeps.run();
-    const wake = (await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id))).find((w) => w.reason === "a result for the owner");
-    expect(wake).toBeTruthy();
-    expect(wake!.ticketId ?? null).toBeNull();
-    expect(wake!.note ?? "").not.toContain("#/tickets/undefined");
-    expect(wake!.note ?? "").toContain("Post the result");
-  });
-
-  it("with no CEO, the deadline is kept rather than the result lost silently", async () => {
-    const c = await setup();
-    const t = await c.ticket("Find the deploy failure");
-    const d = await c.card(t, "Please paste the deploy log from the failed update.");
-    await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it" });
-    await c.db.update(agents).set({ role: "manager" }).where(eq(agents.id, c.ceo.id));
-    await c.db.update(decisions).set({ infoAskDueAt: new Date(Date.now() - 60_000) }).where(eq(decisions.id, d.id));
-    await c.sweeps.run();
-    expect(await c.dueCount(d.id)).not.toBeNull();
+    expect(chat.some((l) => l.text.includes("hasn't reported the result"))).toBe(false);
+    expect((await c.flags()).some((n) => n.level === "flag" && n.title.includes("No result yet"))).toBe(false);
+    // The answer-received line is still the only line, and the result path still works.
+    expect(chat.filter((l) => l.text.includes("your answer to")).length).toBe(1);
+    INFO_ASK_MINUTES;
   });
 });
 
@@ -447,17 +381,18 @@ describe("BOS-2594: the loop stays open after the first result", () => {
     expect((await laterLines()).length).toBe(1);
   });
 
-  it("after the 30-minute escalation, the CEO's reply on the ticket reaches the owner", async () => {
+  it("after the first result, the CEO's later reply on the ticket reaches the owner", async () => {
     const c = await setup();
     const t = await c.ticket("Release beta.2");
     const d = await c.card(t, "Please paste the Release log.");
     await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it" });
     // Before any result there is no window: a CEO reply is not mirrored yet.
     expect(await mirrorLaterReply(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.ceo.id, text: "Looking at your log." }, { notify: c.notify })).toBe(false);
-    await c.db.update(decisions).set({ infoAskDueAt: new Date(Date.now() - 60_000) }).where(eq(decisions.id, d.id));
-    await c.sweeps.run();
+    // The first result (the raiser's, on the ticket) opens the follow window (BOS-2594); the ledger's fault chase is
+    // covered by stuck-ledger-runs.test.ts, and the old owner-result sweep no longer escalates.
+    expect(await noteResultReported(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "Your log shows Release ran 45 s early; nothing for you to do." }, { notify: c.notify })).toBe(true);
     expect(await followUntilOf(c, d.id)).not.toBeNull();
-    expect(await mirrorLaterReply(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.ceo.id, text: "Your log shows Release ran 45 s early; nothing for you to do." }, { notify: c.notify })).toBe(true);
+    expect(await mirrorLaterReply(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.ceo.id, text: "Correction: it was 30 s early, still nothing for you to do." }, { notify: c.notify })).toBe(true);
   });
 
   it("over ticket_reply: the first result goes once, a later correction follows it, and closesOwnerLoop ends it", async () => {

@@ -206,7 +206,7 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     const c = (ctx = await setup());
     const a = await c.company("App Co", "app-co");
     const [p] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
-    const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: a.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: a.ceo, systemState: "blocked", mergeCommit: "a".repeat(40), watchingFor, watchTrigger }).returning();
+    const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: a.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: a.ceo, systemState: "watching", mergeCommit: "a".repeat(40), watchingFor, watchTrigger }).returning();
     const [byTrigger] = await watch(901, "the next runner update", "runner_update");
     const [byWords] = await watch(902, "the next real runner update ends by itself", null);
     await watch(903, "a server update", "server_update");
@@ -1615,6 +1615,32 @@ describe("Ask agents to wrap up while an update waits (BOS-988)", () => {
     expect(await getHold(c.db)).toBeNull();
     const resumes = (await c.db.select().from(wakes)).filter((w) => w.reason === "resume" && w.ticketId === t.id);
     expect(resumes).toHaveLength(1);
+  });
+
+  // BOS-3133: the same timeline, but the run was stopped at the wrap-up's deadline, so it ends "cancelled", not by itself.
+  // Old code skipped cancelled runs, so this agent got no resume wake. It was told to wrap up (it is in wrapTold).
+  it("an update that takes over a wrap-up resumes (once) a run the wrap-up told and then stopped (BOS-3133)", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    const project = (await c.req("POST", `/api/companies/${a.id}/projects`, { name: "Site" })).json() as { id: string };
+    const mk = async (title: string) => {
+      const t = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title })).json() as { id: string };
+      await c.db.update(tickets).set({ assigneeAgentId: a.ceo, systemState: "in_progress" }).where(eq(tickets.id, t.id));
+      return t.id;
+    };
+    const stoppedFor = await mk("Cut off by the wrap-up");
+    await c.scheduler.wake({ agentId: a.ceo, reason: "woken by owner", ticketId: stoppedFor });
+    await c.scheduler.tick();
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    expect(Object.keys((await getHold(c.db))!.wrapTold ?? {})).toHaveLength(1);
+    await c.finish(a);
+    await c.db.update(runs).set({ outcome: "cancelled" }).where(eq(runs.ticketId, stoppedFor));
+    await new Promise((r) => setTimeout(r, 5)); // test-lines-ok: the takeover's time must be after the run's end
+    await c.maintenance.start();
+    await c.maintenance.step();
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect((await c.db.select().from(wakes)).filter((w) => w.reason === "resume" && w.ticketId === stoppedFor)).toHaveLength(1);
   });
 
   it("a run that ended before the wrap-up began is not resumed by the update (BOS-3047)", async () => {

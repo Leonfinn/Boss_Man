@@ -1,7 +1,7 @@
 // BOS-2709: the owner terms list, the glossary that must carry it, and the "New words:" line.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { glossaryLine, newWordsLine, newWordsProblem, ownerTerm, OWNER_TERMS, OWNER_TERM_MIN_CHARS, ownerTermsIn, touchesOwnerScreen } from "../src/owner-terms.js";
+import { authorNewWordsRefusal, branchOwnerTerms, glossaryLine, newWordsLine, newWordsProblem, ownerTerm, OWNER_TERMS, OWNER_TERM_MIN_CHARS, ownerTermsIn, touchesOwnerScreen } from "../src/owner-terms.js";
 
 describe("the list", () => {
   it("gives every term a plain meaning, a unique id and a pattern that finds its own word", () => {
@@ -43,5 +43,43 @@ describe("New words line", () => {
     expect(touchesOwnerScreen(["apps/web/src/pages/Roadmap.tsx"])).toBe(true);
     expect(touchesOwnerScreen(["apps/web/src/components/Term.tsx"])).toBe(true);
     expect(touchesOwnerScreen(["apps/web/src/api.ts", "apps/web/test/a.test.tsx", "apps/server/src/a.ts"])).toBe(false);
+  });
+});
+
+describe("BOS-3283: terms a branch's copy of the list defines", () => {
+  const entry = (id: string, term: string, meaning: string) => `  {\n    // note\n    id: "${id}",\n    term: "${term}",\n    meaning: "${meaning}",\n    pattern: /x/i,\n  },\n`;
+  const file = `export const OWNER_TERMS = [\n${entry("velocity", "Velocity", "How many points a team finishes in a week.")}${entry("short", "Short", "Too short.")}];`;
+  it("reads each entry with plain string literals and a long enough meaning", () => {
+    expect(branchOwnerTerms(file)).toEqual([{ id: "velocity", term: "Velocity", meaning: "How many points a team finishes in a week." }]);
+    expect(branchOwnerTerms(null)).toEqual([]);
+  });
+  it("reads the live file itself as the live list", () => {
+    const live = branchOwnerTerms(readFileSync(new URL("../src/owner-terms.ts", import.meta.url), "utf8"));
+    expect(live.map((t) => t.id)).toEqual(OWNER_TERMS.map((t) => t.id));
+  });
+  it("accepts a branch word with a meaning, and still refuses a word in neither list", () => {
+    const branch = branchOwnerTerms(file);
+    expect(newWordsProblem("New words: velocity")).toMatch(/not in the owner terms list/);
+    expect(newWordsProblem("New words: velocity", branch)).toBeNull();
+    expect(newWordsProblem("New words: Velocity, points", branch)).toBeNull();
+    expect(newWordsProblem("New words: velocity, gizmo", branch)).toMatch(/"gizmo"/);
+    expect(newWordsProblem("New words: short", branch)).toMatch(/"short"/);
+    const screen = ["apps/web/src/pages/Ticket.tsx"];
+    expect(authorNewWordsRefusal(screen, "New words: velocity", branch)).toBeNull();
+    expect(authorNewWordsRefusal(screen, "New words: gizmo", branch)).toMatch(/"gizmo"/);
+  });
+});
+
+describe("BOS-3144: the author's move to review", () => {
+  const screen = ["apps/web/src/pages/Ticket.tsx"];
+  it("needs no line when no owner screen changed", () => {
+    expect(authorNewWordsRefusal(["apps/server/src/a.ts"], "done")).toBeNull();
+  });
+  it("asks for the line when an owner screen changed", () => {
+    expect(authorNewWordsRefusal(screen, "done")).toMatch(/move to review needs a "New words:" line/);
+  });
+  it("takes none, and refuses an unlisted word by name", () => {
+    expect(authorNewWordsRefusal(screen, "done\nNew words: none")).toBeNull();
+    expect(authorNewWordsRefusal(screen, "done\nNew words: velocity")).toMatch(/"velocity".*not in the owner terms list/);
   });
 });

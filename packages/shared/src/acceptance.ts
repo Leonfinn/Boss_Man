@@ -45,6 +45,26 @@ const tokens = (s: string) => norm(s).split(/[^a-z0-9]+/).filter((w) => w.length
 
 const PASS = /\b(pass|passed|passes|passing|ok|done|yes|green|✓|✔)\b/i;
 const FAIL = /\b(fail|failed|fails|failing|broken|red|✗|✘)\b/i;
+const VERDICT_WORDS = /\b(?:pass|passed|passes|passing|ok|done|yes|green|fail|failed|fails|failing|broken|red)\b/gi;
+
+/**
+ * BOS-3344: a sentence that restates a criterion carries the criterion's own verdict words, which are not a verdict.
+ * BOS-2659's criterion "no GitHub run fails on a guard ... that the quick check passed" was closed with that sentence
+ * plus ": pass", the "fails" it restated outvoted the pass, and Boss Man opened a follow-up for a check that passed.
+ * So each verdict word the criterion holds is taken out of the sentence once (same word, any case) before the sentence
+ * is read; a bare restatement then reads as not reported, and the author's own pass or fail still counts.
+ */
+function withoutOwnWords(sentence: string, criterion: string): string {
+  const own = new Map<string, number>();
+  for (const w of criterion.match(VERDICT_WORDS) ?? []) own.set(w.toLowerCase(), (own.get(w.toLowerCase()) ?? 0) + 1);
+  if (!own.size) return sentence;
+  return sentence.replace(VERDICT_WORDS, (w) => {
+    const left = own.get(w.toLowerCase()) ?? 0;
+    if (!left) return w;
+    own.set(w.toLowerCase(), left - 1);
+    return " ";
+  });
+}
 
 /** "1 pass", "C2 fail: why", "3: ok": a criterion's number (in criteria order) then its verdict word. */
 const NUMBERED = /^(?:criterion\s+|c)?(\d{1,2})\s*[:=)-]?\s*(pass(?:ed|es|ing)?|ok|done|yes|green|✓|✔|fail(?:ed|s|ing)?|broken|red|✗|✘)(?!\w)/i;
@@ -156,7 +176,11 @@ export function readVerdicts(criteria: readonly Criterion[], note: string | null
         if (hit >= need && hit > (best < 0 ? 0 : want.filter((w) => bag[best]!.has(w)).length)) best = i;
       }
       if (best >= 0) {
-        verdict = FAIL.test(raw[best]!) ? "fail" : PASS.test(raw[best]!) ? "pass" : null;
+        const said = withoutOwnWords(raw[best]!, criterion);
+        // A criterion with no fail word in it ("Tests pass") restated as "The tests pass on main." still affirms it:
+        // with no fail word the criterion can only be restated in its passing sense, so that reads as pass, as it did
+        // before. Only a criterion that holds a fail word ("no run fails") makes a bare restatement not reported.
+        verdict = FAIL.test(said) ? "fail" : PASS.test(said) || (!FAIL.test(criterion) && PASS.test(raw[best]!)) ? "pass" : null;
         if (verdict) wordAt = best;
       }
     }
@@ -277,6 +301,25 @@ export const failedAfterMerge = (criteria: readonly Criterion[], note: string | 
     .map((r) => r.criterion);
 
 /**
+ * BOS-3389: the after-merge fails a close opens a follow-up for, read by each criterion's latest verdict. The done gate
+ * reads the note already on the ticket and the closing summary together, where a fail from either wins, so an older
+ * fail (an owner's card, an earlier note) outvoted a pass the closing summary gave (BOS-3343). Here the summary's own
+ * verdict counts when it gives one; only a criterion it says nothing about falls back to the combined reading.
+ * `failed` gets a follow-up; `passedSince` were at fail earlier and are pass now, so they get none.
+ */
+export function latestAfterMergeFails(criteria: readonly Criterion[], earlier: string | null | undefined, latest: string | null | undefined): { failed: string[]; passedSince: string[] } {
+  const now = readVerdicts(criteria, latest);
+  const combined = readVerdicts(criteria, `${earlier ?? ""}\n${latest ?? ""}`);
+  const failed: string[] = [];
+  const passedSince: string[] = [];
+  combined.forEach((r, i) => {
+    if (!isAfterMerge(criteria[i]!) || r.verdict !== "fail") return;
+    (now[i]!.verdict === "pass" ? passedSince : failed).push(r.criterion);
+  });
+  return { failed, passedSince };
+}
+
+/**
  * BOS-2599 (cock-ups G1): the criteria a hand-on (followUps) must carry into the follow-up ticket, unchanged. It is
  * every criterion still without a verdict (failed, or never reported: the outcome was lost when it was handed on, not
  * shown), as the stored form, so an after-merge mark goes with its text. `carry` lists the 1-based numbers a follow-up
@@ -337,6 +380,24 @@ export function longWatchPhrase(text: string): string | null {
     return m[0].trim();
   }
   return null;
+}
+
+/**
+ * DR-080 (BOS-3108): the length in days of the longest watch phrase in a criterion's text (as longWatchPhrase reads them;
+ * hours rounded up to whole days), or null when it names none. A duration watch ends this many days after go-live,
+ * plus a day, so its assignee always has the whole length to report.
+ */
+export function longWatchDays(text: string): number | null {
+  let most: number | null = null;
+  for (const m of text.matchAll(LONG_WATCH)) {
+    if (!m[1] && !m[4]) continue;
+    const n = WORD_NUMBERS[m[2]!.toLowerCase()] ?? Number(m[2]);
+    const unit = m[3]!.toLowerCase();
+    if ((unit === "hour" && n < 24) || n < 1) continue;
+    const days = unit === "week" ? n * 7 : unit === "hour" ? Math.ceil(n / 24) : n;
+    most = most === null ? days : Math.max(most, days);
+  }
+  return most;
 }
 
 /**

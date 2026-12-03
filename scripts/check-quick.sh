@@ -10,7 +10,7 @@
 # Typecheck and vitest are heavy (1-1.5 GB, up to an hour), so they run only while holding the merge gate's one-slot check lock
 # (scripts/check-all.sh does the waiting and prints "waiting for a free check slot (place N ...)"); the gate keeps priority.
 # BOSSMAN_FULL_CHECK_NEXT (set by the merge gate when check-all.sh runs next): only the merge check, migration lint and script tests run.
-# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, or app.ts/main.ts/mcp.ts) is skipped unless CHECK_QUICK_FORCE_RELATED=1.
+# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 base="${BASE:-origin/main}"
@@ -46,6 +46,9 @@ finish() { # finish <exit code>: put this run's whole output into the kept log, 
 }
 
 main() {
+# BOS-3241: name this machine's awk in the log (the shell tests need GNU Awk; test-shell.sh stops with a machine-fault line when it
+# is not). The heavy phase runs inside check-all.sh, which prints it itself.
+if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then scripts/check-awk.sh || true; fi
 changed="$(git diff --name-only "$base"...HEAD)" || { echo "FAIL  diff against $base"; return 1; }
 if [ -z "$changed" ]; then echo "PASS  nothing changed against $base"; return 0; fi
 
@@ -119,6 +122,8 @@ env_fault=0
 # inventory) failed 25 quick checks in 3 days, each only after 9 to 13 minutes. They run in the first minute, each only when a
 # file it reads changed, and a failure names the file to edit and the line to add (scripts/check-guards.sh). Each still fails
 # for a screen, control or wake reason changed without its record: only the order changed, nothing was loosened.
+# Before review an author runs every guard at once with scripts/check-guards.sh all (BOS-3095): these list guards plus the
+# test-lines ratchet and the R43/R60 wording lints, which this script runs later (the ratchet, and the wording test among the tests).
 if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   if has '^apps/server/src/|^scripts/check-in-memory-state'; then step "in-memory-state lint" node scripts/check-in-memory-state.mjs apps/server/src; fi
   g_wake=0 g_owner=0 g_screen=0
@@ -156,12 +161,18 @@ fi
 # BOS-1732: the hand list that stood here (about 10 tests) is gone. At the merge gate every "whole-repo" test of each package
 # the branch touches runs, found by what the test contains, so a new test of either kind is picked up with nothing to add:
 #   - it reads repo files by path: a read call (readFileSync, readdirSync, ...) and a way to find the repo (import.meta.url,
-#     __dirname, process.cwd()) in the same file: ratchets, inventories, lints;
+#     __dirname, process.cwd(), or a read of a literal relative path, see below) in the same file: ratchets, inventories, lints;
 #   - it renders the built app in a browser (apps/web only): the file uses real-page, playwright or chromium.
 # Without that, main went red at our gate five times (BOS-1733) on tests that reach the code without importing it.
 # A hand run does not run them (up to about 100 files); CHECK_QUICK_WHOLE_REPO=1 runs them anyway.
 whole_repo_read='readFileSync|readdirSync|readFile\(|readdir\(|statSync|existsSync|git ls-files'
-whole_repo_locate='import\.meta\.(url|dirname)|__dirname|process\.cwd\(\)'
+# BOS-3360: vitest runs from the package folder, so a read of a literal relative path ("src", "./x", "../web/src") finds the repo
+# too. The server's phone-approve-writers.test.ts (the decision-card writers guard) reads "src" that way and was never picked, so
+# GitHub was the first to fail it, after approval (BOS-3245, BOS-3206). An absolute ("/proc/...") or built (`${p}.br`) path is
+# not a repo read and stays out.
+# shellcheck disable=SC2016  # the backtick is a literal quote character in the pattern
+whole_repo_relread='(readFileSync|readdirSync|readFile|readdir|statSync|existsSync)\([[:space:]]*["'"'"'`](\.\.?/|[A-Za-z_])'
+whole_repo_locate="import\\.meta\\.(url|dirname)|__dirname|process\\.cwd\\(\\)|$whole_repo_relread"
 whole_repo_browser='real-page|playwright|chromium'
 whole_repo_on() { [ -n "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${CHECK_QUICK_WHOLE_REPO:-}" ]; }
 # BOS-1789: a whole-repo test also reads files of another package (the server's owner-control-list.test.ts reads apps/web, the
@@ -424,13 +435,26 @@ shared_consumer_tests() { # shared_consumer_tests <package dir>: its test files 
 related_list() { # related_list <dir>
   { related_files "$1"; shared_consumer_tests "$1"; } | { grep . || true; } | sort -u
 }
-broad() { # broad <files>: too many files, or one that most of the suite imports
+broad() { # broad <files> <package dir>: too many files, or ones that most of the suite imports
   # The merge gate runs this script as its check (BOSSMAN_MERGE_CHECK=1): it must never skip tests, or merges go in untested.
   # BOS-2977: the runner sets BOSSMAN_MERGE_CHECK on every queued check; a pre-review one also has BOSSMAN_PRE_REVIEW_CHECK=1
   # and skips like a hand run, since its pass never stands in for the merge job, which runs them (with 90 minutes, not 30).
   [ -z "${CHECK_QUICK_FORCE_RELATED:-}" ] || return 1
   [ -z "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || return 1
-  [ "$(grep -c . <<<"$1")" -gt "${CHECK_QUICK_BROAD_FILES:-15}" ] || grep -Eq '(^|/)(app|main|mcp)\.ts$' <<<"$1"
+  [ "$(grep -c . <<<"$1")" -gt "${CHECK_QUICK_BROAD_FILES:-15}" ] || grep -Eq '(^|/)(app|main|mcp)\.ts$' <<<"$1" && return 0
+  # BOS-3145: `vitest related` follows imports, so a short list can still run most of the suite: db/schema.ts reaches 587 of
+  # the server's 655 test files, and nearly any service app.ts imports reaches 350 or more (13 to 21 minutes on a check
+  # worker). Five pre-review checks of 2 to 9 files ran out of their 30 minutes in one day that way. So count what the list
+  # really reaches. The script reads the package's import graph in about 0.1 s; if it fails the count is empty and the list
+  # is judged as before.
+  local n
+  # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+  n="$(node scripts/related-tests-count.mjs "$2" $1 2>/dev/null)" || n=""
+  [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt "${CHECK_QUICK_BROAD_TESTS:-100}" ]
+}
+near_tests() { # near_tests <files> <package dir>: what a broad list runs instead; prints "<count before the cap>" then the files
+  # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+  node scripts/related-tests-count.mjs --near "$2" $1 2>/dev/null || true
 }
 
 # BOS-2386: tests in any package that still name a string the branch removed or renamed. BOS-2326 renamed the Ctrl+K box
@@ -486,7 +510,7 @@ removed_pick() { # sets removed_tests ("<file>\t<string>" per line, repo paths) 
   for d in $removed_test_pkgs; do
     rel="$(related_list "$d")"
     [ -n "$rel" ] || continue
-    ! broad "$rel" || continue
+    ! broad "$rel" "$d" || continue
     skip="$skip$d/${rel//$'\n'/$'\n'$d/}"$'\n'
   done
   # One line per file: how many removed strings it names, the file, the first of them; most first, then by path.
@@ -517,8 +541,15 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   for d in "${pkgs[@]}" apps/site; do
     files="$(related_list "$d")"
     [ -n "$files" ] || continue
-    ! broad "$files" || continue
     name="$(node -p "require('./$d/package.json').name")"
+    if broad "$files" "$d"; then
+      # BOS-3145: a broad list still runs its nearest tests (the branch's own and the direct importers of what it changed),
+      # so a pre-review pass means the change's own tests passed; the merge gate runs the whole list.
+      near="$(near_tests "$files" "$d" | tail -n +2)"
+      # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+      [ -z "$near" ] || step "tests near $name changes ($(grep -c . <<<"$near") files)" pnpm --filter "$name" exec vitest run $near
+      continue
+    fi
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
   done
@@ -566,7 +597,14 @@ need_slot=0
 for d in "${pkgs[@]}" apps/site; do
   files="$(related_list "$d")"
   [ -n "$files" ] || continue
-  if broad "$files"; then echo "SKIP related tests: too broad for a hand run$([ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || echo " or a pre-review check"), the merge gate runs them ($d; CHECK_QUICK_FORCE_RELATED=1 runs them anyway)"; partial=1
+  if broad "$files" "$d"; then
+    echo "SKIP related tests: too broad for a hand run$([ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] || echo " or a pre-review check"), the merge gate runs them ($d; CHECK_QUICK_FORCE_RELATED=1 runs them anyway)"; partial=1
+    near="$(near_tests "$files" "$d")"
+    near_n="$(head -n 1 <<<"$near")" near="$(tail -n +2 <<<"$near")"
+    if [ -n "$near" ]; then
+      echo "INFO  the nearest tests run instead: $(grep -c . <<<"$near")$([ "${near_n:-0}" -le "$(grep -c . <<<"$near")" ] || echo " of $near_n (CHECK_QUICK_NEAR_MAX)") (the branch's own tests and those importing a changed file directly)"
+      need_slot=1
+    fi
   else need_slot=1; fi
 done
 # BOS-2386: name each test picked for a removed string, and the string that picked it; they run in the slot.

@@ -89,4 +89,12 @@ describe("overlapReleasedLine", () => {
       '- APP-1, "B" and APP-3 are on main. Merge main if it clashes, then move this ticket to review: its reviews open on that head.',
     );
   });
+
+  it("BOS-3327: a branch Boss Man renumbered says the old and new number in one line, not to merge main", () => {
+    const line = overlapReleasedLine([ticket("APP-9", "Cost columns")], [{ from: "0220_cost", to: "0222_cost" }]);
+    expect(line).toBe(
+      "- APP-9 is on main. Boss Man merged main into your branch and renumbered your database update (0220 to 0222); the SQL is unchanged. Run your checks, then move this ticket to review.",
+    );
+    expect(line).not.toContain("Merge main if it clashes");
+  });
 });

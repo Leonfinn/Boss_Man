@@ -1,6 +1,7 @@
 // BOS-1171: Blocked is for every kind of wait. set_ticket_state blocked accepts a waits-on ticket, an open card (plan
-// cards too), a blocked_until date and a merged ticket with after-merge checks left; a plan card moves its ticket to
-// Blocked by itself; and blocked tickets never count toward the in-progress limits.
+// cards too) and a blocked_until date (DR-080: at most 3 days); a plan card moves its ticket to Blocked by itself; and
+// blocked tickets never count toward the in-progress limits. DR-080 (BOS-3108): a merged ticket with after-merge checks
+// left is refused Blocked and watches in Watching instead.
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq, isNull } from "drizzle-orm";
@@ -54,7 +55,10 @@ async function setup() {
   };
   const block = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
     textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "blocked", summary: "Waiting.", ...extra } }));
-  return { ...built, db, req, company, ceo, worker, project, sent, emit, ticket, put, row, mcp, block };
+  // DR-080 (BOS-3108): a merged ticket's watch is recorded with state watching, never blocked.
+  const watch = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
+    textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "watching", summary: "Watching.", ...extra } }));
+  return { ...built, db, req, company, ceo, worker, project, sent, emit, ticket, put, row, mcp, block, watch };
 }
 
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
@@ -69,7 +73,9 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     expect(msg).toMatch(/waits on another ticket/);
     expect(msg).toMatch(/plan card included/);
     expect(msg).toMatch(/blocked_until/);
-    expect(msg).toMatch(/after-merge/);
+    // DR-080: a date at most 3 days ahead, and merged work is never Blocked (it is in Watching).
+    expect(msg).toMatch(/at most 3 days away/);
+    expect(msg).toMatch(/Watching/);
     expect((await c.row(t.id)).systemState).toBe("in_progress");
   });
 
@@ -81,6 +87,20 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     const r = await c.row(t.id);
     expect(r.systemState).toBe("blocked");
     expect(r.blockedUntilReason).toBe("72h of data");
+  });
+
+  // DR-080: a date holds a ticket in Blocked for at most 3 days; a longer wait is refused and pointed at Backlog's re-check date.
+  it("refuses a Blocked date more than 3 days ahead and points at Backlog, which still takes it", async () => {
+    const c = await setup();
+    const agent = await c.mcp(c.worker.id);
+    const t = await c.ticket();
+    await c.put(t.id, { systemState: "in_progress" });
+    const far = new Date(Date.now() + 5 * 86_400_000).toISOString();
+    expect(await c.block(agent, t.id, { blocked_until: far, blocked_reason: "five days of data" })).toMatch(/at most 3 days ahead.*backlog/);
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
+    const parked = textOf(await agent.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "backlog", summary: "Re-check when the data is in.", blocked_until: far, blocked_reason: "five days of data" } }));
+    expect(parked).toContain("is now backlog");
+    expect((await c.row(t.id)).blockedUntil?.toISOString()).toBe(far);
   });
 
   it("accepts an open card on the ticket, a plan card included, even when it is not linked", async () => {
@@ -100,25 +120,28 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     const t = await c.ticket();
     await c.put(t.id, { systemState: "in_progress", mergeCommit: "d".repeat(40), mergedAt: new Date(), acceptanceCriteria: crit });
     const until = new Date(Date.now() + 7 * 86_400_000).toISOString();
-    expect(await c.block(agent, t.id, { watching_for: "a week with no new stuck alerts", watch_until: until })).toContain("is now blocked");
+    // DR-080: Blocked is refused for merged work; the watch goes with state watching.
+    expect(await c.block(agent, t.id, { blocked_until: tomorrow(), blocked_reason: "y" })).toMatch(/never waits in Blocked/);
+    expect(await c.watch(agent, t.id, { watching_for: "a week with no new stuck alerts", watch_until: until })).toContain("is now watching");
     const r = await c.row(t.id);
-    expect(r.systemState).toBe("blocked");
+    expect(r.systemState).toBe("watching");
     expect(r.watchingFor).toBe("a week with no new stuck alerts");
     expect(r.watchUntil?.toISOString()).toBe(until);
-    // Already Blocked: a new line replaces the watch.
-    expect(await c.block(agent, t.id, { watching_for: "two weeks, not one", watch_until: until })).toContain("is now blocked");
+    // Already Watching: a new line replaces the watch.
+    expect(await c.watch(agent, t.id, { watching_for: "two weeks, not one", watch_until: until })).toContain("is now watching");
     expect((await c.row(t.id)).watchingFor).toBe("two weeks, not one");
     // Open-ended: only the line; the end date stays empty and the 14-day default applies (shared watchEndsAt).
     const open = await c.ticket();
     await c.put(open.id, { systemState: "in_progress", mergeCommit: "e".repeat(40), mergedAt: new Date(), acceptanceCriteria: crit });
-    expect(await c.block(agent, open.id, { watching_for: "the nightly job" })).toContain("is now blocked");
+    expect(await c.watch(agent, open.id, { watching_for: "the nightly job" })).toContain("is now watching");
     expect((await c.row(open.id)).watchUntil).toBeNull();
-    // Refused: not merged, a past date, a date without a line.
+    // Refused: not merged (Watching is Boss Man's state for merged work), a watch with Blocked, a past date, a date without a line.
     const plain = await c.ticket();
-    expect(await c.block(agent, plain.id, { watching_for: "x", blocked_until: tomorrow(), blocked_reason: "y" })).toMatch(/has not merged/);
+    expect(await c.watch(agent, plain.id, { watching_for: "x" })).toMatch(/Only Boss Man puts a ticket in Watching/);
+    expect(await c.block(agent, plain.id, { watching_for: "x", blocked_until: tomorrow(), blocked_reason: "y" })).toMatch(/only go with state watching/);
     // test-lines-ok: a date one second in the past is refused however slow the machine is
-    expect(await c.block(agent, t.id, { watching_for: "x", watch_until: new Date(Date.now() - 1000).toISOString() })).toMatch(/must be in the future/);
-    expect(await c.block(agent, t.id, { watch_until: until })).toMatch(/goes with watching_for/);
+    expect(await c.watch(agent, t.id, { watching_for: "x", watch_until: new Date(Date.now() - 1000).toISOString() })).toMatch(/must be in the future/);
+    expect(await c.watch(agent, t.id, { watch_until: until })).toMatch(/goes with watching_for/);
   });
 
   // BOS-2863: a watch on an event ends 7 days after go-live; later needs a reason, earlier is fine, a duration watch keeps 14 days.
@@ -130,23 +153,23 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     const merged = { systemState: "in_progress" as const, mergeCommit: "d".repeat(40), mergedAt: liveAt, liveAt, acceptanceCriteria: [{ text: "On the next real server update the card closes", after: "merge" as const }] };
     const t = await c.ticket();
     await c.put(t.id, merged);
-    const reply = await c.block(agent, t.id, { watching_for: "the next real server update", watch_trigger: "server_update" });
+    const reply = await c.watch(agent, t.id, { watching_for: "the next real server update", watch_trigger: "server_update" });
     expect(reply).toContain("ends 7 days after go-live");
     expect((await c.row(t.id)).watchUntil?.getTime()).toBe(liveAt.getTime() + 7 * day);
     const later = new Date(Date.now() + 20 * day).toISOString();
     const t2 = await c.ticket();
     await c.put(t2.id, merged);
-    expect(await c.block(agent, t2.id, { watching_for: "the next real server update", watch_trigger: "server_update", watch_until: later })).toMatch(/watch_until_reason/);
-    expect(await c.block(agent, t2.id, { watching_for: "the next real server update", watch_trigger: "server_update", watch_until: later, watch_until_reason: "updates only ship monthly" })).toContain("is now blocked");
+    expect(await c.watch(agent, t2.id, { watching_for: "the next real server update", watch_trigger: "server_update", watch_until: later })).toMatch(/watch_until_reason/);
+    expect(await c.watch(agent, t2.id, { watching_for: "the next real server update", watch_trigger: "server_update", watch_until: later, watch_until_reason: "updates only ship monthly" })).toContain("is now watching");
     expect((await c.row(t2.id)).watchUntil?.toISOString()).toBe(later);
     const earlier = new Date(Date.now() + 2 * day).toISOString();
     const t3 = await c.ticket();
     await c.put(t3.id, merged);
-    expect(await c.block(agent, t3.id, { watching_for: "the next real server update", watch_trigger: "server_update", watch_until: earlier })).toContain("is now blocked");
+    expect(await c.watch(agent, t3.id, { watching_for: "the next real server update", watch_trigger: "server_update", watch_until: earlier })).toContain("is now watching");
     // A duration watch keeps the 14-day default (no date stored).
     const t4 = await c.ticket();
     await c.put(t4.id, merged);
-    expect(await c.block(agent, t4.id, { watching_for: "a week of real use with no new stuck alerts" })).toContain("is now blocked");
+    expect(await c.watch(agent, t4.id, { watching_for: "a week of real use with no new stuck alerts" })).toContain("is now watching");
     expect((await c.row(t4.id)).watchUntil).toBeNull();
   });
 
@@ -166,19 +189,19 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     // Not a check ticket and not merged: still refused.
     const plain = await c.ticket();
     await c.put(plain.id, { systemState: "in_progress" });
-    expect(await c.block(agent, plain.id, watch)).toMatch(/This ticket has not merged/);
-    // The build not merged yet, or merged and waiting for go-live: refused with the reason.
+    expect(await c.watch(agent, plain.id, watch)).toMatch(/Only Boss Man puts a ticket in Watching/);
+    // The build not merged yet (not a watch: DR-080 refuses Watching), or merged and waiting for go-live: refused with the reason.
     await c.put(build.id, { mergeCommit: null });
-    expect(await c.block(agent, check.id, watch)).toMatch(/has not merged yet/);
+    expect(await c.watch(agent, check.id, watch)).toMatch(/Only Boss Man puts a ticket in Watching/);
     await c.put(build.id, { mergeCommit: "e".repeat(40), liveAt: null, goLiveWait: "server" });
-    expect(await c.block(agent, check.id, watch)).toMatch(/not live yet/);
+    expect(await c.watch(agent, check.id, watch)).toMatch(/not live yet/);
     await c.put(build.id, { liveAt, goLiveWait: null });
 
-    const reply = await c.block(agent, check.id, watch);
-    expect(reply).toContain("is now blocked");
+    const reply = await c.watch(agent, check.id, watch);
+    expect(reply).toContain("is now watching");
     expect(reply).toContain("ends 7 days after go-live");
     const r = await c.row(check.id);
-    expect(r.systemState).toBe("blocked");
+    expect(r.systemState).toBe("watching");
     expect(r.watchTrigger).toBe("server_update");
     expect(r.watchUntil?.getTime()).toBe(liveAt.getTime() + 7 * day);
 
@@ -187,10 +210,10 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     expect(await wakeWatchers(c.db, notify, "server_update", "update")).toBe(1);
     expect(woken).toEqual([check.id]);
 
-    // Parked again and again with the watch and a date: the watch is its hold, so no "parked by date" count builds up.
+    // DR-080: a check of a merged build is never parked in Blocked by date (it watches), so no "parked by date" count builds up.
     for (let i = 0; i < 3; i++) {
       await c.put(check.id, { systemState: "in_progress" });
-      expect(await c.block(agent, check.id, { blocked_until: tomorrow(), blocked_reason: "re-read tomorrow" })).toContain("is now blocked");
+      expect(await c.block(agent, check.id, { blocked_until: tomorrow(), blocked_reason: "re-read tomorrow" })).toMatch(/never waits in Blocked/);
     }
     const kinds = (await c.db.select({ kind: activity.kind }).from(activity).where(eq(activity.ticketId, check.id))).map((a) => a.kind);
     expect(kinds).not.toContain("date_park");
@@ -204,7 +227,7 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     const merged = { systemState: "in_progress" as const, mergeCommit: "d".repeat(40), mergedAt: new Date(), acceptanceCriteria: [{ text: "A week of real use shows no new alerts", after: "merge" as const }] };
     const none = await c.ticket();
     await c.put(none.id, merged);
-    const reply = await c.block(agent, none.id, { watching_for: "a week of real use" });
+    const reply = await c.watch(agent, none.id, { watching_for: "a week of real use" });
     expect(reply).toMatch(/booked a re-read of this watch once a day/);
     const r = await c.row(none.id);
     expect(r.watchTrigger).toBeNull();
@@ -217,16 +240,16 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
 
     const ci = await c.ticket();
     await c.put(ci.id, merged);
-    const reply2 = await c.block(agent, ci.id, { watching_for: "no failed GitHub runs", watch_trigger: "gate_ci_failed" });
+    const reply2 = await c.watch(agent, ci.id, { watching_for: "no failed GitHub runs", watch_trigger: "gate_ci_failed" });
     expect(reply2).toMatch(/Watch trigger: gate_ci_failed/);
     expect(reply2).not.toMatch(/booked a re-read/);
     expect((await c.row(ci.id)).watchTrigger).toBe("gate_ci_failed");
     expect((await c.row(ci.id)).monitorAt).toBeNull();
-    expect(await c.block(agent, ci.id, { watch_trigger: "gate_ci_failed" })).toMatch(/goes with watching_for/);
+    expect(await c.watch(agent, ci.id, { watch_trigger: "gate_ci_failed" })).toMatch(/goes with watching_for/);
 
     const main = await c.ticket();
     await c.put(main.id, merged);
-    await c.block(agent, main.id, { watching_for: "main stays green", watch_trigger: "github_main_failed" });
+    await c.watch(agent, main.id, { watching_for: "main stays green", watch_trigger: "github_main_failed" });
 
     const woken: Array<{ agentId: string; ticketId: string; reason: string }> = [];
     const notify = async (agentId: string, input: { ticketId: string; reason: string; note: string }) => (woken.push({ agentId, ticketId: input.ticketId, reason: input.reason }), { status: "queued" });
@@ -238,25 +261,28 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     expect(woken[0]!.ticketId).toBe(main.id);
   });
 
-  it("accepts a merged ticket waiting to go live, but not a live one whose after-merge checks are all that is left (R36)", async () => {
+  // DR-080 (BOS-3108): merged work, waiting for go-live or live, is Watching and never Blocked; Watching only while a check is left.
+  it("puts a merged ticket waiting to go live, or live with checks left, in Watching and refuses Blocked; nothing left refuses both", async () => {
     const c = await setup();
     const t = await c.ticket();
     const crit = [{ text: "Panel shows the host", after: "merge" as const }];
     await c.put(t.id, { systemState: "in_progress", mergeCommit: "a".repeat(40), goLiveWait: "server", acceptanceCriteria: crit });
     const agent = await c.mcp(c.worker.id);
-    expect(await c.block(agent, t.id)).toContain("is now blocked");
-    expect((await c.row(t.id)).systemState).toBe("blocked");
+    expect(await c.block(agent, t.id)).toMatch(/never waits in Blocked/);
+    expect(await c.watch(agent, t.id)).toContain("is now watching");
+    expect((await c.row(t.id)).systemState).toBe("watching");
 
-    // BOS-1907 (criterion 3): live now, with the checks unreported and no date, link or card: accepted ("Merged, watching").
     const live = await c.ticket();
     await c.put(live.id, { systemState: "in_progress", mergeCommit: "c".repeat(40), goLiveWait: null, acceptanceCriteria: crit });
-    expect(await c.block(agent, live.id)).toContain("is now blocked");
-    expect((await c.row(live.id)).systemState).toBe("blocked");
+    expect(await c.block(agent, live.id)).toMatch(/never waits in Blocked/);
+    expect(await c.watch(agent, live.id)).toContain("is now watching");
+    expect((await c.row(live.id)).systemState).toBe("watching");
 
-    // Every after-merge check already reported: nothing is left to watch, so the hold is gone and Blocked refuses it.
+    // Every after-merge check already reported: nothing is left to watch, so Watching refuses it too.
     const u = await c.ticket();
     await c.put(u.id, { systemState: "in_progress", mergeCommit: "b".repeat(40), acceptanceCriteria: crit, stateNote: "1 pass" });
-    expect(await c.block(agent, u.id)).toMatch(/Blocked is for a ticket that only waits/);
+    expect(await c.block(agent, u.id)).toMatch(/never waits in Blocked/);
+    expect(await c.watch(agent, u.id)).toMatch(/Only Boss Man puts a ticket in Watching/);
   });
 
   it("a plan card moves its ticket to Blocked by itself, and answering it releases the ticket", async () => {
@@ -267,7 +293,7 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     await c.scheduler.tick();
     const start = c.sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start")!;
     expect((await c.row(t.id)).systemState).toBe("in_progress");
-    await c.emit({ type: "run.permission_request", runId: start.runId, requestId: "p1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "allow_always", "reject_once"], detail: "1. Do it." });
+    await c.emit({ type: "run.permission_request", runId: start.runId, requestId: "p1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "allow_always", "reject_once"], detail: "For the owner: This change finishes the work you asked for. You will see it on the board when it is done.\n\n1. Do it." });
     expect((await c.row(t.id)).systemState).toBe("blocked");
     const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Approve plan" });
@@ -399,13 +425,15 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     await plan(c, withCard.id);
     await c.put(withDate.id, { systemState: "blocked", stateChangedAt: old, blockedUntil: new Date(Date.now() + 86_400_000) });
     await c.put(merged.id, { systemState: "blocked", stateChangedAt: old, mergeCommit: "a".repeat(40), goLiveWait: "server", acceptanceCriteria: [{ text: "Panel shows the host", after: "merge" as const }] });
-    // BOS-1907: live, with after-merge checks unreported and nothing else holding it: stays in Blocked ("Merged, watching"; R36 used to free it).
+    // BOS-1907: live, with after-merge checks unreported and nothing else holding it: never freed to Ready.
     const live = await c.ticket();
     await c.put(live.id, { systemState: "blocked", stateChangedAt: old, mergeCommit: "b".repeat(40), goLiveWait: null, acceptanceCriteria: [{ text: "Panel shows the host", after: "merge" as const }] });
     await c.sweeps.run();
     expect((await c.row(stranded.id)).systemState).toBe("ready");
     expect((await c.row(stranded.id)).stateNote).toMatch(/^Ready: nothing is holding it any more/);
-    for (const id of [withCard.id, withDate.id, merged.id, live.id]) expect((await c.row(id)).systemState).toBe("blocked");
+    for (const id of [withCard.id, withDate.id]) expect((await c.row(id)).systemState).toBe("blocked");
+    // DR-080: the two merged watches left in Blocked from before move to Watching on the same pass.
+    for (const id of [merged.id, live.id]) expect((await c.row(id)).systemState).toBe("watching");
   });
 
   it("BOS-2871: an unassigned stranded ticket is freed and the rest of the pass still runs", async () => {
@@ -449,10 +477,10 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     await c.put(t.id, { systemState: "in_progress" });
     expect(await c.block(agent, t.id, note)).toMatch(/waits on BOS-2078, but nothing links it/);
     expect((await c.row(t.id)).systemState).toBe("in_progress");
-    // Merged, watching (after-merge criterion unreported, live).
+    // Merged, watching (after-merge criterion unreported, live): DR-080, the watch note in Watching is held the same way.
     const m = await c.ticket();
     await c.put(m.id, { systemState: "in_progress", mergeCommit: "c".repeat(40), goLiveWait: null, acceptanceCriteria: [{ text: "Panel shows the host", after: "merge" as const }] });
-    expect(await c.block(agent, m.id, note)).toMatch(/waits on BOS-2078, but nothing links it/);
+    expect(await c.watch(agent, m.id, { summary: note.summary })).toMatch(/waits on BOS-2078, but nothing links it/);
     // A ticket named in passing, not waited on, and a date alone, are fine.
     const u = await c.ticket();
     await c.put(u.id, { systemState: "in_progress" });
@@ -470,16 +498,16 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     const agent = await c.mcp(c.worker.id);
     const t = await c.ticket();
     await c.put(t.id, { systemState: "in_progress", mergeCommit: "d".repeat(40), goLiveWait: null, acceptanceCriteria: crit });
-    expect(await c.block(agent, t.id, { summary: "Waiting on Brian's check." })).toMatch(/waits on Brian/);
+    expect(await c.watch(agent, t.id, { summary: "Waiting on Brian's check." })).toMatch(/waits on Brian/);
     expect((await c.row(t.id)).systemState).toBe("in_progress");
-    // No name, no date: still "Merged, watching" (BOS-1907).
-    expect(await c.block(agent, t.id, { summary: "Watching for a week of real use." })).toContain("is now blocked");
+    // No name, no date: Watching (DR-080; BOS-1907 had it in Blocked).
+    expect(await c.watch(agent, t.id, { summary: "Watching for a week of real use." })).toContain("is now watching");
     // Named and linked: accepted.
     const u = await c.ticket();
     await c.put(u.id, { systemState: "in_progress", mergeCommit: "e".repeat(40), goLiveWait: null, acceptanceCriteria: crit });
     const theirs = await c.ticket({ assigneeAgentId: other.id });
     await c.db.insert(ticketDependencies).values({ blockedTicketId: u.id, blockerTicketId: theirs.id, until: "done" });
-    expect(await c.block(agent, u.id, { summary: "Waiting on Brian's check." })).toContain("is now blocked");
+    expect(await c.watch(agent, u.id, { summary: "Waiting on Brian's check." })).toContain("is now watching");
   });
 
   it("BOS-2141: a merged ticket in its watch is refused a note that waits on a ticket number without a link", async () => {
@@ -488,16 +516,16 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     const agent = await c.mcp(c.worker.id);
     const t = await c.ticket();
     await c.put(t.id, { systemState: "in_progress", mergeCommit: "f".repeat(40), goLiveWait: null, acceptanceCriteria: crit });
-    expect(await c.block(agent, t.id, { summary: "Waiting on the check in BOS-2078." })).toMatch(/waits on BOS-2078/);
+    expect(await c.watch(agent, t.id, { summary: "Waiting on the check in BOS-2078." })).toMatch(/waits on BOS-2078/);
     expect((await c.row(t.id)).systemState).toBe("in_progress");
     // A ticket number that is only history, not a wait: still a quiet watch.
-    expect(await c.block(agent, t.id, { summary: "Merged as BOS-2078's follow-up; watching a week of real use." })).toContain("is now blocked");
+    expect(await c.watch(agent, t.id, { summary: "Merged as BOS-2078's follow-up; watching a week of real use." })).toContain("is now watching");
     // Waits on it and links it: accepted.
     const u = await c.ticket();
     await c.put(u.id, { systemState: "in_progress", mergeCommit: "1".repeat(40), goLiveWait: null, acceptanceCriteria: crit });
     const theirs = await c.ticket();
     await c.db.insert(ticketDependencies).values({ blockedTicketId: u.id, blockerTicketId: theirs.id, until: "done" });
-    expect(await c.block(agent, u.id, { summary: "Waiting on the check in BOS-2078." })).toContain("is now blocked");
+    expect(await c.watch(agent, u.id, { summary: "Waiting on the check in BOS-2078." })).toContain("is now watching");
   });
 
   it("wakes the CEO once on the third date-only park in a row (R36)", async () => {
@@ -560,11 +588,12 @@ describe("one 'held in Blocked' rule on the way in and the way out (BOS-1532, DR
     expect((await c.row(live.id)).systemState).toBe("blocked");
   });
 
-  it("Blocked accepts a go-live wait, as the sweep keeps it", async () => {
+  // DR-080 (BOS-3108): a go-live wait is a merged ticket's, so it is never Blocked by an agent (Boss Man keeps it in Watching).
+  it("Blocked refuses a merged ticket's go-live wait (the sweep still keeps an old row)", async () => {
     const c = await setup();
     const t = await c.ticket();
     await c.put(t.id, { systemState: "in_progress", mergeCommit: "a".repeat(40), goLiveWait: "own" });
-    expect(await c.block(await c.mcp(c.worker.id), t.id)).toContain("is now blocked");
+    expect(await c.block(await c.mcp(c.worker.id), t.id)).toMatch(/never waits in Blocked/);
   });
 });
 

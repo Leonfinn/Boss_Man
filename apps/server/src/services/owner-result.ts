@@ -12,15 +12,16 @@
 //   3. the raiser's status-only reply on the card's ticket is accepted (`ticket_reply` with notAnAsk on that ticket), and the
 //      reply is posted into the owner's chat too, so the result arrives even if no run starts; an interim "still working"
 //      reply does not count, and a line the raiser posts in the owner's chat counts too (Rex's review of BOS-2555);
-//   4. if nothing has reached the owner 30 minutes after the answer, the CEO is woken to post the result, and the owner gets
-//      a line and a flag saying who is on it. The sweep reads the card's own row, so a restart loses nothing. A card with no
-//      ticket of its own is matched on the raiser alone, and its wake carries no empty ticket id (Rex's review of BOS-2555).
+//   4. (BOS-3346) the 30-minute "no result in chat" stage is no longer a sweep here: it is folded into the stuck-work ledger's
+//      owner-answer-no-result rule (stuck-ledger-runs.ts), which raises one fault and one owner status line per answer, whether
+//      the run or the result is what is missing. The reportDueInfoAnswers sweep is kept as a no-op so the old call site is
+//      unchanged and one answer is never chased twice. A card with no ticket of its own is matched on the raiser alone.
 //   5. (BOS-2594) the loop stays open after the first result: for FOLLOW_HOURS, every later non-interim reply from the raiser
 //      or the CEO on the card's ticket (or the ticket it blocks) is mirrored into the owner's chat, so a correction travels
 //      the same road as the first answer (25 Nov: "press again", then "don't press", were written only on tickets). The
 //      window opens wherever the first result is settled (the raiser's reply, a line in chat, or the CEO's escalation) and
 //      closes early when the raiser or the CEO sends a reply with closesOwnerLoop.
-import { and, desc, eq, gt, inArray, isNotNull, isNull, lte } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerChatMessages, tickets } from "../db/schema.js";
@@ -99,16 +100,20 @@ export function ownContentOf(
 
 const short = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
 
-/** What the owner reads the moment their answer goes in: who has it, and that a result follows. */
+/**
+ * What the owner reads the moment their answer goes in: who has it, and that a result follows. It says the answer is
+ * with the raiser (the answer path wakes them in the same step), never that they are looking at it: no run backs that
+ * yet (settled fact who-is-acting, BOS-3243).
+ */
 export function answerReceivedLine(raiser: string, question: string, ticketId: string | null): string {
-  return `Boss Man: your answer to "${short(question, 120)}" is in. ${raiser} is looking at it, and the result and the next step will come to you here, without you asking.${ticketId ? ` Ticket: #/tickets/${ticketId}` : ""}`;
+  return `Boss Man: your answer to "${short(question, 120)}" is in. It is with ${raiser}, and the result and the next step will come to you here, without you asking.${ticketId ? ` Ticket: #/tickets/${ticketId}` : ""}`;
 }
 
 /** The owner's feed flag at the same moment. */
 export function answerReceivedFlag(raiser: string, question: string, ticketId: string | null): { title: string; body: string; link: string } {
   return {
     title: `Your answer is with ${raiser}`,
-    body: `You sent what "${short(question, 120)}" needed. ${raiser} is looking at it, and the result and the next step will come to you here, without you asking.`,
+    body: `You sent what "${short(question, 120)}" needed. It is with ${raiser}, and the result and the next step will come to you here, without you asking.`,
     link: ticketId ? `#/tickets/${ticketId}` : "#/notifications",
   };
 }
@@ -182,14 +187,6 @@ async function postOwnerLine(db: Db, input: { companyId: string; cardId: string;
   return true;
 }
 
-/** A further line after the first (the result, or who is on it): the chat marks one line per card, so this one carries no id. */
-async function postFollowerLine(db: Db, input: { companyId: string; cardId: string; agentId?: string; text: string }): Promise<boolean> {
-  const agentId = input.agentId ?? (await ceoOf(db, input.companyId))?.id;
-  if (!agentId) return false;
-  await db.insert(ownerChatMessages).values({ companyId: input.companyId, agentId, role: "system", text: input.text });
-  return true;
-}
-
 /**
  * After a card is answered: mark it as one the owner must hear back about, and put the line and flag in front of them at once.
  * The answer path wakes the raiser itself, with `reportBackNote`. Never throws: the answer is already saved.
@@ -255,64 +252,14 @@ type SweepDeps = {
 };
 
 /**
- * BOS-2555 step 3: an information card whose answer has had no outcome for INFO_ASK_MINUTES wakes the CEO to post it, and
- * puts a line and a flag in front of the owner saying so. Cleared before the wake, so a pass and a restart never double-post.
+ * BOS-3346: the 30-minute result-in-chat stage now lives in the stuck-work ledger's `owner-answer-no-result` rule
+ * (stuck-ledger-runs.ts), which folds the owner-result sweep, the owner hand-back and the chat promise ladder into one
+ * rule and one fault key. This sweep raises nothing: it is kept as a no-op so the old call site does not have to change,
+ * and so the same answer is never chased twice. The answer path (`startedInfoAnswer`, `noteResultReported`, `mirrorLaterReply`)
+ * still posts the owner's "answer received" line, records the result and keeps the follow-up loop open.
  */
-export async function reportDueInfoAnswers(db: Db, now: Date, deps: SweepDeps): Promise<{ woken: number }> {
-  const due = await db
-    .select()
-    .from(decisions)
-    .where(and(isNotNull(decisions.infoAskDueAt), lte(decisions.infoAskDueAt, now), eq(decisions.status, "answered")))
-    .limit(20);
-  let woken = 0;
-  for (const d of due) {
-    // A result already posted in the owner's chat (the raiser was told to say one line there) means nobody needs waking.
-    if (await reportedInChat(db, d, d.answeredAt ?? d.infoAskDueAt!, d.raisedByAgentId)) {
-      await db.update(decisions).set({ infoAskDueAt: null, infoAskFollowUntil: followUntil(now) }).where(and(eq(decisions.id, d.id), eq(decisions.infoAskDueAt, d.infoAskDueAt!)));
-      continue;
-    }
-    // The CEO is now on it: its later replies on the ticket (and the raiser's late ones) reach the owner too (BOS-2594).
-    const [claimed] = await db
-      .update(decisions)
-      .set({ infoAskDueAt: null, infoAskNaggedAt: now, infoAskFollowUntil: followUntil(now) })
-      .where(and(eq(decisions.id, d.id), eq(decisions.infoAskDueAt, d.infoAskDueAt!)))
-      .returning({ id: decisions.id });
-    if (!claimed) continue;
-    try {
-      if (await escalateToCeo(db, d, now, deps)) woken++;
-    } catch (err) {
-      deps.log?.(`reporting the result of card ${d.id} failed: ${(err as Error).message}`);
-      // Put the deadline back, an hour out, so a broken wake doesn't spin on every pass.
-      await db.update(decisions).set({ infoAskDueAt: new Date(now.getTime() + 60 * 60_000), infoAskNaggedAt: null, infoAskFollowUntil: null }).where(eq(decisions.id, d.id));
-    }
-  }
-  return { woken };
-}
-
-async function escalateToCeo(db: Db, d: Decision, now: Date, deps: SweepDeps): Promise<boolean> {
-  const ceo = await ceoOf(db, d.companyId);
-  if (!ceo) {
-    // No CEO to hand it to: keep the deadline, a day out, and log it, rather than losing the result silently (Rex's review).
-    deps.log?.(`card ${d.id} asked the owner for information and no result came, but this company has no CEO to post it.`);
-    await db.update(decisions).set({ infoAskDueAt: new Date(now.getTime() + 24 * 60 * 60_000), infoAskNaggedAt: null, infoAskFollowUntil: null }).where(eq(decisions.id, d.id));
-    return false;
-  }
-  const [raiser] = d.raisedByAgentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, d.raisedByAgentId)) : [];
-  const name = raiser?.name ?? "the team";
-  const ticketId = (await aboutTickets(db, d))[0] ?? null;
-  const ref = await refOf(db, d.companyId, ticketId);
-  // Written before the wake, so the owner hears from the facts even if no run starts; one line per card.
-  try {
-    await postFollowerLine(db, { companyId: d.companyId, cardId: d.id, text: resultWaitingLine(name, ceo.name, d.question, ticketId) });
-  } catch (err) {
-    deps.log?.(`telling the owner no result arrived on card ${d.id} failed: ${(err as Error).message}`);
-  }
-  const flag = resultWaitingFlag(name, ceo.name, d.question, ticketId);
-  await deps.notify({ companyId: d.companyId, agentId: null, level: "flag", ...flag });
-  // The CEO is woken on the ticket, so its run opens with the conversation (what the owner sent) in front of it. A card with
-  // no ticket of its own wakes on the raiser alone, and the note says where to read the answer instead of a dead ticket link.
-  await deps.wake({ agentId: ceo.id, reason: INFO_RESULT_REASON, ticketId, priority: 4, note: ceoResultNote({ ownerVoice: "The owner", raiser: name, question: d.question, answer: d.answer ?? "", ticketId, ref, received: true }) });
-  return true;
+export async function reportDueInfoAnswers(_db: Db, _now: Date, _deps: SweepDeps): Promise<{ woken: number }> {
+  return { woken: 0 };
 }
 
 /**

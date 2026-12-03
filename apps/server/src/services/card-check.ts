@@ -1,7 +1,7 @@
 // The owner-card checker (R19–R49): the pure functions that decide whether an agent's card, its text, steps and
 // routing, may go to the owner. Moved out of decisions.ts unchanged (BOS-1842) so card-rule fixes stop clashing in
 // that file; decisions.ts re-exports everything here, so callers and tests import it from either place.
-import { splitOwnerSteps, type StepSource } from "@boss-man/shared";
+import { settledFactRefusal, splitOwnerSteps, type StepSource } from "@boss-man/shared";
 import { type LintOverrideInput, cleanOverride, overrideTooShort, resolveOverride } from "./lint-override.js";
 import { composeFactsFrom } from "./compose-steps.js";
 import { type CardLint, type HostFacts, type SelfDeployFacts, NOT_OVERRIDABLE, fillHostTokens, fillHostTokensIn, fillServerHost, lintLines, placeFindings, placeMissingText, unfilledTokens, lintOwnerSteps, parseProof } from "./steps.js";
@@ -71,7 +71,7 @@ export function fillCardText(f: { question?: string; options?: string[]; triedFi
  * `proof` says how host commands were proven (R11, DR-024); a malformed one is refused before the lint runs,
  * and a good one is kept on the card for its banner.
  */
-export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string; /** BOS-1660: the owner-visible text, filled and checked like the steps. */ question?: string; /** BOS-1660: one line on what the owner gets, or what breaks if they skip it; required with steps. */ why?: string; /** BOS-1660: a whole number of minutes; required with steps. */ minutes?: number; ownerMustDo?: boolean; steps?: string[]; options?: string[]; lintOverride?: LintOverrideInput; byCeo?: boolean; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; hostValues?: Record<string, string>; addons?: AddonFacts; setsUp?: Addon; selfDeploy?: SelfDeployFacts; proof?: string; company?: CompanyFacts; images?: Record<string, string>; mismatchedSites?: Record<string, string> }): { error: string; lint?: undefined; steps?: undefined; stepSources?: undefined; question?: undefined; options?: undefined; triedFirst?: undefined; opening?: undefined } | { error: null; lint?: CardLint; steps?: string[]; stepSources?: Array<StepSource | null>; /** The text as the owner reads it, host tokens filled (BOS-1660). */ question?: string; options?: string[]; triedFirst?: string; /** The card's opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening } {
+export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string; /** BOS-1660: the owner-visible text, filled and checked like the steps. */ question?: string; /** BOS-1660: one line on what the owner gets, or what breaks if they skip it; required with steps. */ why?: string; /** BOS-1660: a whole number of minutes; required with steps. */ minutes?: number; ownerMustDo?: boolean; steps?: string[]; options?: string[]; lintOverride?: LintOverrideInput; byCeo?: boolean; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; hostValues?: Record<string, string>; addons?: AddonFacts; setsUp?: Addon; selfDeploy?: SelfDeployFacts; proof?: string; company?: CompanyFacts; images?: Record<string, string>; mismatchedSites?: Record<string, string>; /** BOS-3262: another company's product names (otherProducts). */ products?: readonly string[] }): { error: string; lint?: undefined; steps?: undefined; stepSources?: undefined; question?: undefined; options?: undefined; triedFirst?: undefined; opening?: undefined } | { error: null; lint?: CardLint; steps?: string[]; stepSources?: Array<StepSource | null>; /** The text as the owner reads it, host tokens filled (BOS-1660). */ question?: string; options?: string[]; triedFirst?: string; /** The card's opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening } {
   const t = a.triedFirst.trim();
   if (t.length < 20 || t.split(/\s+/).length < 4 || /^(n\/?a|none|nothing|no|nil|-+)\W*$/i.test(t)) {
     return { error: "triedFirst is too thin. Say what you tried yourself and why an agent can't do this (no host access, a secret only the owner can grant, owner sign-off). Try again once you have, or do it yourself." };
@@ -87,6 +87,10 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   const text = fillCardText({ question: a.question, options: a.options, triedFirst: a.triedFirst.trim() }, a.hostValues);
   if ("error" in text) return { error: text.error };
   const shown = { question: text.question, options: text.options, triedFirst: text.triedFirst };
+  // BOS-3243: wording the owner has ruled out (packages/shared/src/settled-facts.ts, entries with cardLint) is refused
+  // on every card, the CEO's included, and quoted back with the ruling. Not overridable: the owner has already ruled.
+  const settled = settledFactRefusal([shown.question, ...(shown.options ?? []), shown.triedFirst, ...(a.steps ?? [])]);
+  if (settled) return { error: settled };
   if (!a.steps?.length) return { error: null, ...shown };
   const proof = a.proof?.trim() ? parseProof(a.proof) : undefined;
   if (typeof proof === "string") return { error: `The ${proof}.` };
@@ -128,7 +132,7 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   }
   steps = fillServerHost(steps, a.serverHost);
   const compose = composeFactsFrom(a.hostValues);
-  const lint0 = lintOwnerSteps(steps, { ...(compose ? { compose } : {}), ...(a.options ? { options: a.options } : {}), ...(a.hosts ? { hosts: a.hosts } : {}), ...(a.serverHost ? { serverHost: a.serverHost } : {}), ...(newHost ? { newHost } : {}), ...(a.addons ? { addons: a.addons, setsUp: a.setsUp } : {}), ...(a.selfDeploy ? { selfDeploy: a.selfDeploy } : {}), ...(a.images ? { images: a.images } : {}), ...(a.mismatchedSites ? { mismatchedSites: a.mismatchedSites } : {}) }, proof);
+  const lint0 = lintOwnerSteps(steps, { ...(compose ? { compose } : {}), ...(a.options ? { options: a.options } : {}), ...(a.hosts ? { hosts: a.hosts } : {}), ...(a.serverHost ? { serverHost: a.serverHost } : {}), ...(newHost ? { newHost } : {}), ...(a.addons ? { addons: a.addons, setsUp: a.setsUp } : {}), ...(a.selfDeploy ? { selfDeploy: a.selfDeploy } : {}), ...(a.images ? { images: a.images } : {}), ...(a.mismatchedSites ? { mismatchedSites: a.mismatchedSites } : {}), ...(a.products?.length ? { products: a.products } : {}) }, proof);
   const refuse = [...company.findings, ...lint0.refuse];
   const warn = lint0.warn;
   const hard = refuse.filter((f) => NOT_OVERRIDABLE.has(f.rule));

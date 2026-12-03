@@ -3,7 +3,7 @@
 // Nothing here knows about tickets or the database: callers pass what to ask the runner and where to say what happens.
 import type { MergeResult } from "@boss-man/shared";
 import type { SlowJob } from "./ci-flake.js";
-import { GitHostError, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
+import { GitHostError, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
 
 /** BOS-1070: how the gate waits for CI. Tests pass shorter ones through deps.ciTiming. */
 export const CI_TIMING = {
@@ -44,9 +44,18 @@ export type CiOutcome =
   /** GitHub cancelled this commit's run because a newer run on the same branch replaced it: nothing failed, the attempt starts again. */
   | { kind: "superseded"; newerSha: string }
   /** GitHub cancelled the run with no newer run behind it, and one re-run didn't help (or wasn't allowed). Not a test failure. */
-  | { kind: "cancelled"; runs: string[]; rerunTried: boolean };
+  | { kind: "cancelled"; runs: string[]; rerunTried: boolean }
+  /**
+   * BOS-3114: a job ran out of its timeout-minutes on GitHub (GitHub calls it "cancelled"), and one re-run didn't help (or
+   * wasn't allowed). `jobs` carry each job's name, page and limit. Not a test failure: the run was slower than its limit.
+   */
+  | { kind: "timed_out"; jobs: CiRun[]; rerunTried: boolean };
 /** Outcomes that end a merge attempt without merging: the other side (the gate's own check) need not finish. */
-export const ciStops = (o: CiOutcome) => o.kind === "failed" || o.kind === "refused" || o.kind === "error" || o.kind === "timeout" || o.kind === "superseded" || o.kind === "cancelled";
+export const ciStops = (o: CiOutcome) =>
+  o.kind === "failed" || o.kind === "refused" || o.kind === "error" || o.kind === "timeout" || o.kind === "superseded" || o.kind === "cancelled" || o.kind === "timed_out";
+/** BOS-3114: the cut-off jobs in words, e.g. "check (its 50-minute limit), web-browser (its 45-minute limit)". */
+export const timedOutJobs = (jobs: CiRun[]) =>
+  [...new Map(jobs.map((j) => [`${j.name}:${j.limitMinutes ?? ""}`, j])).values()].map((j) => `${j.name} (${j.limitMinutes ? `its ${j.limitMinutes}-minute limit` : "its time limit"})`).join(", ") || "a job";
 /**
  * Shared by the gate's own check and the CI wait running beside it: `stopped` is set by whichever ends the attempt first.
  * BOS-2301: `undecided` is set by the CI wait from its first sight of a failure until the wait ends (the gate's re-run of
@@ -127,8 +136,8 @@ export type PublishDeps = {
   publish: (commit: string) => Promise<MergeResult>;
   /** Says in the ticket's activity that the push happened. */
   announce: (branch: string) => Promise<void>;
-  /** Says in the ticket's activity that GitHub was asked to re-run a cancelled run. */
-  announceRerun?: (commit: string) => Promise<void>;
+  /** Says in the ticket's activity that GitHub was asked to re-run a cancelled run; `timedOut` (BOS-3114): jobs that ran out of time. */
+  announceRerun?: (commit: string, timedOut?: CiRun[]) => Promise<void>;
   /** Told when the wait starts (`waiting` empty), each poll, and `null` when it ends. */
   onWait?: (state: { since: number; waiting: string[] } | null) => void;
   /** Called every poll, to keep the caller's own activity beat alive. */
@@ -147,6 +156,21 @@ export type PublishDeps = {
 /** BOS-1733: the token couldn't re-run the failed jobs. */
 export const RERUN_REFUSED = "the git token can't re-run GitHub jobs (it needs Actions: Read and write)";
 
+/**
+ * BOS-3114: re-runs the runs whose jobs ran out of time: their failed and cancelled jobs only where GitHub allows it (less
+ * GitHub time than the whole run), else the whole run. True when GitHub accepted every one.
+ */
+async function rerunTimedOut(deps: PublishDeps, jobs: CiRun[]): Promise<boolean> {
+  const runIds = [...new Set(jobs.map((j) => j.runId).filter((id): id is number => !!id))];
+  if (!runIds.length) return false;
+  for (const id of runIds) {
+    const failedOnly = deps.hosts.rerunFailedJobs ? (await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id)).ok : false;
+    if (failedOnly) continue;
+    if (!(await withActionsToken(deps.target, (token) => deps.hosts.rerunRun(deps.target.cfg, token, id), Boolean)).got) return false;
+  }
+  return true;
+}
+
 /** Pushes the commit for CI and waits for the run to end. The merge gate and the pre-flight both call it. */
 export async function publishAndWait(deps: PublishDeps, prep: { commit: string; tree: string; targetSha: string }, stop: CiStop): Promise<CiOutcome> {
   if (deps.passedTrees?.has(prep.tree)) return { kind: "passed", reused: true };
@@ -164,6 +188,8 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
   // A cancelled run is never a failure (nothing was tested). One re-run is tried when no newer run replaced it; the
   // run's state is read as still pending for a few polls after, as GitHub takes a moment to show it queued again.
   let rerunAt: number | null = null;
+  // BOS-3114: when the run with a job cut off at its time limit was asked to run again.
+  let timeoutAt: number | null = null;
   // BOS-1733: the one retry of failed jobs for a flaky test: when it was asked for, and the test files it was for.
   let flakeAt: number | null = null;
   let flaky: string[] | null = null;
@@ -213,10 +239,20 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         rerunAt = Date.now();
         await deps.announceRerun?.(pushed);
       }
+      // BOS-3114: a job ran out of its timeout-minutes (no newer push did this: GitHub's annotation says so). One re-run on
+      // a fresh machine, as for a slow one (BOS-2082); a second time-out ends the wait naming each job and its limit.
+      if (s.state === "timed_out" && !(timeoutAt !== null && Date.now() - timeoutAt < deps.timing.pollMs * 3)) {
+        const jobs = s.timedOut ?? [];
+        if (timeoutAt !== null) return { kind: "timed_out", jobs, rerunTried: true };
+        if (!(await rerunTimedOut(deps, jobs))) return { kind: "timed_out", jobs, rerunTried: false };
+        timeoutAt = Date.now();
+        await deps.announceRerun?.(pushed, jobs);
+      }
       const waited = Date.now() - since;
       if (s.state === "none" && waited >= deps.timing.graceMs) return { kind: "none" };
-      // After the flaky retry the ceiling counts from the retry: the retried jobs get the same time the first run had.
-      if (Date.now() - (flakeAt ?? since) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
+      // After the flaky retry or a time-out's re-run the ceiling counts from that retry: the re-run jobs get the same time
+      // the first run had (BOS-3114: before, a 50-minute cut-off plus its re-run passed the 90-minute ceiling).
+      if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
       deps.onWait?.({ since, waiting: s.waiting });
       await deps.touch?.();
       await sleep(deps.timing.pollMs);

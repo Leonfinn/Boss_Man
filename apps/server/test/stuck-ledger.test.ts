@@ -1,0 +1,530 @@
+// DR-085 (BOS-3245): the stuck-work ledger core. A deadline from a stored event time, one fault card per key on the alert
+// ladder, the delivering wake's receipt, the act-by climb, and the owner only for an urgent ticket. Injected clock throughout.
+import { randomBytes, randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { buildApp } from "../src/app.js";
+import { issueRunToken } from "../src/mcp.js";
+import { signedInOwner } from "./helpers/owner-session.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import type { Ladder } from "../src/services/alert-ladder.js";
+import { READBACK_MAX_MS, recordFaultPlan, startForFeatures, startReadback } from "../src/services/stuck-ledger.js";
+import { HOLD_REASON, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
+import { submitReply } from "../src/services/host-fact-gate.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+type Db = Awaited<ReturnType<typeof openPglite>>["db"];
+let ctx: Awaited<ReturnType<typeof setup>>;
+let clock: Date;
+
+async function build(db: Db) {
+  return buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
+}
+
+async function setup() {
+  clock = new Date("2026-12-01T14:00:00Z");
+  const { db, close } = await openPglite();
+  let built = await build(db);
+  const cookie = await signedInOwner(db);
+  const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  // A real MCP agent connection, so a test can drive set_ticket_state (the readback wiring lives there, not in the ledger).
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
+  const clients: Client[] = [];
+  const companyId = ((await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } }).company.id;
+  const dev = (await req("POST", `/api/companies/${companyId}/agents`, { name: "Developer" })).json() as { id: string };
+  const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+  const project = (await req("POST", `/api/companies/${companyId}/projects`, { name: "Site" })).json() as { id: string };
+  const [blocker] = await db.insert(tickets).values({ companyId, projectId: project.id, title: "Add the export button", systemState: "review", assigneeAgentId: ceo!.id }).returning();
+  const [waiting] = await db.insert(tickets).values({ companyId, projectId: project.id, title: "Export the designs", systemState: "blocked", assigneeAgentId: dev.id }).returning();
+  await db.insert(ticketDependencies).values({ blockedTicketId: waiting!.id, blockerTicketId: blocker!.id, until: "merged" });
+  await db.delete(wakes);
+  const advance = (minutes: number) => (clock = new Date(clock.getTime() + minutes * 60_000));
+  /** The blocker merges now, and the scheduler hears of it (the event-time write). */
+  const merge = async (opts: { event?: boolean } = {}) => {
+    await db.update(tickets).set({ mergedAt: clock, mergeCommit: "abc1234" }).where(eq(tickets.id, blocker!.id));
+    if (opts.event !== false) await built.scheduler.onTicketMerged(blocker!.id);
+  };
+  const faultCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`));
+  const faultWakes = () => db.select().from(wakes).where(eq(wakes.reason, "fault"));
+  const ladderOf = async (id: string) => ((await db.select().from(decisions).where(eq(decisions.id, id)))[0]!.context as { ladder: Ladder; items?: unknown[] }).ladder;
+  const restart = async () => {
+    await built.app.close();
+    built = await build(db);
+    await built.app.listen({ host: "127.0.0.1", port: 0 });
+  };
+  const mcp = async () => {
+    const token = await issueRunToken(db, { companyId, agentId: dev.id, runId: randomUUID() });
+    const c = new Client({ name: "test", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    clients.push(c);
+    return c;
+  };
+  const call = async (c: Client, name: string, args: Record<string, unknown>) => ((await c.callTool({ name, arguments: args })) as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+  return { db, close: async () => (await Promise.all(clients.map((c) => c.close().catch(() => undefined))), await built.app.close(), await close()), get built() { return built; }, restart, companyId, dev, ceo: ceo!, blocker: blocker!, waiting: waiting!, project: project.id, advance, merge, faultCards, faultWakes, ladderOf, mcp, call };
+}
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+afterEach(async () => {
+  await ctx.close();
+});
+
+describe("blocker-done-not-moved (criterion 1)", () => {
+  it("a blocker merges and the waiting ticket gets no run for 30 minutes: exactly one fault card, to its assignee, naming the blocker", async () => {
+    await ctx.merge();
+    // Boss Man's own release (Ready + an "unblocked" wake) is not a run, so it does not meet the deadline.
+    expect((await ctx.db.select().from(tickets).where(eq(tickets.id, ctx.waiting.id)))[0]!.systemState).toBe("ready");
+    ctx.advance(29);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!).toMatchObject({ forAgentId: ctx.dev.id, status: "open" });
+    expect(cards[0]!.question).toContain('"Add the export button"');
+    expect(cards[0]!.question).toContain("merged at 14:00 UTC");
+    const fw = await ctx.faultWakes();
+    expect(fw).toHaveLength(1);
+    expect(fw[0]!).toMatchObject({ agentId: ctx.dev.id, ticketId: ctx.waiting.id, status: "queued" });
+    expect(fw[0]!.note).toContain(cards[0]!.id);
+    // Later passes raise nothing new.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    expect(await ctx.faultWakes()).toHaveLength(1);
+  });
+
+  it("a run on the waiting ticket before the deadline meets it: no card, and the row is stamped met", async () => {
+    await ctx.merge();
+    ctx.advance(20);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: ctx.waiting.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const [row] = await ctx.db.select().from(expectations);
+    expect(row!.metAt).not.toBeNull();
+  });
+
+  it("the fixer's run on the ticket closes the open card by itself (the closer re-runs the rule)", async () => {
+    await ctx.merge();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    ctx.advance(2);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: ctx.waiting.id, startedAt: clock });
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id)))[0]!.status).toBe("withdrawn");
+  });
+});
+
+describe("restart safety (criterion 2)", () => {
+  it("the service restarts between the start and the due time, and the fault is still raised on time", async () => {
+    await ctx.merge();
+    ctx.advance(10);
+    await ctx.restart();
+    ctx.advance(20);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+  });
+
+  it("with no event-time write at all (a crash right after the merge), the reconcile alone starts and raises it", async () => {
+    await ctx.merge({ event: false });
+    await ctx.restart();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const [row] = await ctx.db.select().from(expectations);
+    expect(row!.startedAt.toISOString()).toBe("2026-12-01T14:00:00.000Z");
+    expect(await ctx.faultCards()).toHaveLength(1);
+  });
+});
+
+describe("one card per key (criterion 3)", () => {
+  it("a second raise with the same key adds evidence and a count to the open card and starts no new wake", async () => {
+    const raise = (evidence: string) => ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: `blocker-done-not-moved:${ctx.waiting.id}`, ticketId: ctx.waiting.id, evidence, fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+    const first = await raise("First blocker merged; no run since.");
+    const before = (await ctx.db.select().from(wakes)).length;
+    const second = await raise("Second blocker merged; no run since.");
+    expect(second!.id).toBe(first!.id);
+    expect(await ctx.faultCards()).toHaveLength(1);
+    const [card] = await ctx.faultCards();
+    expect(((card!.context as { items: unknown[] }).items)).toHaveLength(2);
+    expect(card!.question).toContain("found 2 times");
+    expect((await ctx.db.select().from(wakes)).length).toBe(before);
+  });
+});
+
+describe("receipts and climbs (criterion 4)", () => {
+  async function raised() {
+    await ctx.merge();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    return card!;
+  }
+
+  it("a delivering wake held (other than by an update hold) climbs to the CEO in the same pass", async () => {
+    const card = await raised();
+    const [w] = await ctx.faultWakes();
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
+    await ctx.built.ledger.pass();
+    const l = await ctx.ladderOf(card.id);
+    expect(l.rung).toBe("ceo");
+    expect(l.hops.at(-1)!.why).toContain("held (budget check failed)");
+    const ceoWakes = (await ctx.faultWakes()).filter((x) => x.agentId === ctx.ceo.id);
+    expect(ceoWakes).toHaveLength(1);
+  });
+
+  it("BOS-3363: a wake an update hold keeps queued is not a failed delivery; it gets its 10 minutes once the hold lifts", async () => {
+    const card = await raised();
+    const [w] = await ctx.faultWakes();
+    // What scheduler.ts writes on a wake a runner update (or a wrap-up) holds.
+    await ctx.db.update(wakes).set({ status: "queued", statusReason: HOLD_REASON }).where(eq(wakes.id, w!.id));
+    for (let i = 0; i < 4; i++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+      expect((await ctx.ladderOf(card.id)).rung).toBe("fixer");
+    }
+    await ctx.db.update(wakes).set({ statusReason: WRAPUP_HOLD_REASON }).where(eq(wakes.id, w!.id));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("fixer");
+    // The hold lifts; the wake still sits queued (its agent busy, say): the usual 10 minutes, counted from the lift.
+    await ctx.db.update(wakes).set({ statusReason: null }).where(eq(wakes.id, w!.id));
+    ctx.advance(9);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("fixer");
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("ceo");
+  });
+
+  it("a dropped wake climbs at once", async () => {
+    const card = await raised();
+    const [w] = await ctx.faultWakes();
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "chain too deep" }).where(eq(wakes.id, w!.id));
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("ceo");
+  });
+
+  it("a refused fixer (paused) is skipped at the raise: the card goes straight to the CEO", async () => {
+    // Raised directly: the blocker rule itself counts a paused assignee as met (nothing to chase), but another rule's fixer
+    // may be paused when its card is placed.
+    await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
+    const card = await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-paused", ticketId: ctx.waiting.id, evidence: "Stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+    expect(card!.rung).toBe("ceo");
+    expect((await ctx.ladderOf(card!.id)).hops[0]!.why).toContain("Developer is paused");
+    expect((await ctx.faultWakes()).map((w) => w.agentId)).toEqual([ctx.ceo.id]);
+  });
+
+  it("a run that never started climbs at once; a queued wake climbs after 10 minutes", async () => {
+    const card = await raised();
+    const [w] = await ctx.faultWakes();
+    const [r] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock, endedAt: clock, outcome: "lost: never started" }).returning();
+    await ctx.db.update(wakes).set({ status: "launched", runId: r!.id }).where(eq(wakes.id, w!.id));
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("ceo");
+
+    // A second card: its wake just sits queued.
+    const [t2] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Other", systemState: "ready", assigneeAgentId: ctx.dev.id }).returning();
+    const c2 = await ctx.built.ledger.raiseFault({ companyId: ctx.companyId, kind: "blocker-done-not-moved", key: "k-queued", ticketId: t2!.id, evidence: "Stuck.", fixerAgentId: ctx.dev.id, blocksOwner: false, clearWhen: { kind: "expectationMet", expectationId: "00000000-0000-0000-0000-000000000000" } });
+    ctx.advance(9);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("fixer");
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(c2!.id)).rung).toBe("ceo");
+  });
+
+  it("not acted on by actBy: climbs once to the CEO, parks there, and never reaches the owner", async () => {
+    const card = await raised();
+    ctx.advance(31);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("ceo");
+    const ceoWakes = async () => (await ctx.faultWakes()).filter((x) => x.agentId === ctx.ceo.id).length;
+    expect(await ceoWakes()).toBe(1);
+    for (let i = 0; i < 6; i++) {
+      ctx.advance(30);
+      await ctx.built.alerts.sweep();
+      await ctx.built.ledger.pass();
+    }
+    expect((await ctx.ladderOf(card.id)).rung).toBe("ceo");
+    expect(await ceoWakes()).toBe(1);
+  });
+
+  it("an urgent ticket (blocksOwner) reaches the owner, through the CEO", async () => {
+    await ctx.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, ctx.waiting.id));
+    const card = await raised();
+    expect((card.context as { decisionsKind: string }).decisionsKind).toBe("alert:fault_owner");
+    ctx.advance(31);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("ceo");
+    ctx.advance(31);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("owner");
+  });
+
+  it("a plan with a time from the fixer becomes the new deadline", async () => {
+    const card = await raised();
+    expect(await recordFaultPlan(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, decisionId: card.id, plan: "x", by: new Date(clock.getTime() + 3_600_000), now: clock })).toContain("Only the agent");
+    expect(await recordFaultPlan(ctx.db, { companyId: ctx.companyId, agentId: ctx.dev.id, decisionId: card.id, plan: "x", by: new Date(clock.getTime() + 25 * 3_600_000), now: clock })).toContain("within 24 hours");
+    expect(await recordFaultPlan(ctx.db, { companyId: ctx.companyId, agentId: ctx.dev.id, decisionId: card.id, plan: "Starting after the review I'm on", by: new Date(clock.getTime() + 2 * 3_600_000), now: clock })).toBeNull();
+    ctx.advance(60);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("fixer");
+    ctx.advance(61);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("ceo");
+  });
+});
+
+describe("update-wait-overdue (the adapter)", () => {
+  it("a wait past its expected end raises once, to the CEO when there is no infra engineer, and closes when the wait ends", async () => {
+    const since = clock.toISOString();
+    await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since, forUpdate: "none" } });
+    ctx.advance(29);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+    expect(cards[0]!.question).toContain("agents to wrap up their work");
+    // BOS-3363: a fault about the update itself wakes under "update fault", the one fault reason an update hold passes.
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).map((w) => w.reason)).toEqual(["update fault"]);
+    expect(await ctx.faultWakes()).toHaveLength(0);
+    await ctx.db.delete(settings).where(eq(settings.key, "maintenance"));
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
+  });
+});
+
+describe("tallies and server_status (criterion 5)", () => {
+  it("server_status shows the open fault (key, fixer, since, next climb) and the day's tallies", async () => {
+    await ctx.merge();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const status = (await ctx.built.serverStatus.status(ctx.companyId)) as { faults: { open: Array<Record<string, unknown>>; tallies: Array<Record<string, unknown>> } };
+    expect(status.faults.open).toHaveLength(1);
+    expect(status.faults.open[0]!).toMatchObject({ key: `blocker-done-not-moved:${ctx.waiting.id}`, fixer: "Developer", rung: "fixer", nextClimbAt: "2026-12-01T15:00:00.000Z" });
+    const [t] = await ctx.db.select().from(detectorTallies);
+    expect(t).toMatchObject({ kind: "blocker-done-not-moved", day: "2026-12-01", checked: 1, found: 1, raised: 1 });
+  });
+
+  it("the CEO's \"Not a fault\" is counted once in closed_not_fault", async () => {
+    await ctx.merge();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Not a fault", answeredAt: clock }).where(eq(decisions.id, card!.id));
+    await ctx.built.ledger.pass();
+    await ctx.built.ledger.pass();
+    const [t] = await ctx.db.select().from(detectorTallies);
+    expect(t!.closedNotFault).toBe(1);
+  });
+});
+
+describe("readback-due (BOS-3249 criterion 1)", () => {
+  // Detect a submit reply: a sentence that names an outside service and reports a receipt, not the outcome.
+  it("submitReply sees a receipt and not a reading", () => {
+    expect(submitReply("Google Search Console accepted the sitemap; submitted, pending")).toBe(true);
+    expect(submitReply("Stripe returned 204 for the webhook")).toBe(true);
+    expect(submitReply("Google Search Console shows \"Sitemap read on 1 Dec, 12 pages, no errors\"")).toBe(false);
+    expect(submitReply("The check is queued; merge pending")).toBe(false);
+  });
+
+  it("a ticket closed on a submit reply raises one fault to its assignee when the date passes with no result, and none once a result is recorded", async () => {
+    // A second ticket, closed on a receipt, with a readback due in 2 days.
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap", systemState: "blocked", assigneeAgentId: ctx.dev.id, stateNote: "Google Search Console accepted the sitemap; submitted, pending", stateNoteAt: clock }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "blocked", what: "Search Console shows the sitemap read with no errors", startedAt: clock, dueAt: new Date(clock.getTime() + 2 * 86_400_000) });
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, t!.id));
+    expect(row!.dueAt.toISOString()).toBe("2026-12-03T14:00:00.000Z");
+    // Before the date: nothing.
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The date passes with no result: one fault to the assignee, naming what was due.
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.forAgentId).toBe(ctx.dev.id);
+    expect(cards[0]!.status).toBe("open");
+    expect((await ctx.ladderOf(cards[0]!.id)).ticketId).toBe(t!.id);
+    expect(cards[0]!.question).toContain("Search Console shows the sitemap read with no errors");
+    // A second pass raises nothing new.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+  });
+
+  it("an agent reply on the ticket counts as the result being recorded: no fault", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap 2", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "blocked", what: "the readback", startedAt: clock, dueAt: new Date(clock.getTime() + 86_400_000) });
+    ctx.advance(60);
+    await ctx.db.insert(ticketMessages).values({ companyId: ctx.companyId, ticketId: t!.id, author: "agent", agentId: ctx.dev.id, text: "Search Console shows the sitemap read on 1 Dec, no errors." });
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, t!.id));
+    expect(row!.metAt).not.toBeNull();
+  });
+
+  it("another agent's run on the ticket does not count as the assignee's reading: the fault still comes", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap 3", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "blocked", what: "the readback", startedAt: clock, dueAt: new Date(clock.getTime() + 86_400_000) });
+    ctx.advance(60);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.ceo.id, ticketId: t!.id, startedAt: clock, endedAt: clock, outcome: "done" });
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.forAgentId).toBe(ctx.dev.id);
+  });
+
+  it("the date is clamped to 3 days", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Long readback", systemState: "watching", assigneeAgentId: ctx.dev.id }).returning();
+    await startReadback(ctx.db, { companyId: ctx.companyId, ticketId: t!.id, state: "watching", what: "x", startedAt: clock, dueAt: new Date(clock.getTime() + 10 * 86_400_000) });
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, t!.id));
+    expect(row!.dueAt.getTime() - clock.getTime()).toBe(READBACK_MAX_MS);
+  });
+});
+
+describe("trend-up (BOS-3249 criterion 2)", () => {
+  it("a Blocked count 30% higher than 7 days earlier raises one CEO fault; a second day still high adds evidence, not a new wake", async () => {
+    // A week ago: 10 blocked. Today: 14 blocked (40% up).
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "blocked", day: "2026-11-24", value: 10 });
+    for (let i = 0; i < 14; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Blocked ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("blocked pile grew from 10");
+    expect(cards[0]!.question).toContain("to 15");
+    expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
+    const [w] = await ctx.faultWakes();
+    // The next day is still high: the same key folds, no new card and no new wake.
+    const before = (await ctx.db.select().from(wakes)).length;
+    ctx.advance(60 * 24);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    expect((await ctx.db.select().from(wakes)).length).toBe(before);
+  });
+
+  it("a pile that fell back is never 'up'", async () => {
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "watching", day: "2026-11-24", value: 20 });
+    for (let i = 0; i < 3; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Watched ${i}`, systemState: "watching", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("a week-ago reading older than 10 days is a stale baseline: no trend is reported", async () => {
+    // The last reading before the 7-day cutoff is 20 days old, well past the 10-day bound.
+    await ctx.db.insert(stuckCounts).values({ companyId: ctx.companyId, kind: "blocked", day: "2026-11-11", value: 5 });
+    for (let i = 0; i < 20; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `Stale ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("a fresh install with no week-ago reading is never 'up'", async () => {
+    for (let i = 0; i < 20; i++) await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: `New ${i}`, systemState: "blocked", assigneeAgentId: ctx.dev.id });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+});
+
+describe("feature-all-done-not-released (BOS-3249 criterion 3)", () => {
+  async function pm() {
+    const [p] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Product Manager", template: "product-manager", role: "worker", agentKind: "claude" }).returning();
+    return p!;
+  }
+
+  it("the last ticket of a feature closes and the feature is not released a day later: one fault to the product manager", async () => {
+    const product = await pm();
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Export the board", status: "in_progress" }).returning();
+    const [t1] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Build export", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock }).returning();
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    // A day later, still not released: the fault goes to the PM.
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!).toMatchObject({ forAgentId: product.id, status: "open" });
+    expect(cards[0]!.question).toContain("Export the board");
+    // Marking the feature released closes it by itself.
+    await ctx.db.update(features).set({ status: "released", releasedAt: clock }).where(eq(features.id, f!.id));
+    await ctx.built.alerts.sweep();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
+  });
+
+  it("a feature with an open ticket raises nothing", async () => {
+    await pm();
+    const [f] = await ctx.db.insert(features).values({ companyId: ctx.companyId, title: "Half done", status: "in_progress" }).returning();
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Done part", systemState: "done", assigneeAgentId: ctx.dev.id, featureId: f!.id, mergedAt: clock, stateChangedAt: clock });
+    await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Open part", systemState: "in_progress", assigneeAgentId: ctx.dev.id, featureId: f!.id });
+    await startForFeatures(ctx.db, { featureIds: [f!.id] });
+    ctx.advance(60 * 24 + 1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+});
+
+describe("the four old detectors raise through raiseFault (BOS-3249 criterion 3)", () => {
+  const src = (f: string) => readFileSync(join(import.meta.dirname, "..", "src", f), "utf8");
+
+  it("cost_out_of_band, spend_reconcile, host_warning and daily_backup_stale are wired into the ledger's raiseFault", () => {
+    const app = src("app.ts");
+    expect(app).toContain('ledger.raiseFault({ kind: "cost_out_of_band"');
+    expect(app).toContain('ledger.raiseFault({ kind: "unpriced_model"');
+    expect(app).toContain('ledger.raiseFault({ kind: "daily_backup_stale"');
+    expect(app).toContain('ledger.raiseFault({ kind: "host_warning"');
+    expect(app).toContain('ledger.raiseFault({ kind: kind as "spend_reconcile"');
+  });
+
+  it("a detector fault carries the cause's fault key on the card", async () => {
+    const card = await ctx.built.ledger.raiseFault({
+      kind: "cost_out_of_band",
+      input: { companyId: ctx.companyId, kind: "cost_out_of_band", question: "Cost out of band.", from: "ceo", dedupeKey: "cost-check:co", clearWhen: [{ kind: "costBackInBand", companyId: ctx.companyId }] },
+    });
+    const [d] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect((d!.context as { fault: { kind: string; key: string } }).fault).toMatchObject({ kind: "cost_out_of_band", key: "cost-check:co" });
+  });
+});
+
+describe("set_ticket_state books the readback (BOS-3249 criterion 1, the entry point)", () => {
+  const due = "2026-12-04T14:00:00.000Z";
+  const readbackRows = (ticketId: string) => ctx.db.select().from(expectations).where(and(eq(expectations.subject, ticketId), eq(expectations.kind, "readback-due")));
+
+  it("a move to Blocked with a receipt summary and a blocked_until books one readback-due row, due at that date", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
+    const c = await ctx.mcp();
+    const reply = await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Google Search Console accepted the sitemap; submitted, pending", blocked_until: due, blocked_reason: "Search Console shows the sitemap read with no errors" });
+    expect(reply).not.toMatch(/refus/i);
+    expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t!.id)))[0]!.systemState).toBe("blocked");
+    const rows = await readbackRows(t!.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.dueAt.toISOString()).toBe(due);
+    expect((rows[0]!.subjectRef as { state: string }).state).toBe("blocked");
+  });
+
+  it("a move to Blocked with a plain summary books no readback", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Plain wait", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
+    const c = await ctx.mcp();
+    await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Waiting on the vendor's answer", blocked_until: due, blocked_reason: "the vendor replies" });
+    expect(await readbackRows(t!.id)).toHaveLength(0);
+  });
+
+  it("a move that changes nothing (already Blocked) books no readback", async () => {
+    const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Already blocked", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
+    const c = await ctx.mcp();
+    await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Google Search Console accepted the sitemap; submitted, pending", blocked_until: due, blocked_reason: "the sitemap read" });
+    expect(await readbackRows(t!.id)).toHaveLength(0);
+  });
+});

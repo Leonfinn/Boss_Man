@@ -93,4 +93,21 @@ describe("Deployer script line in Settings → This host", () => {
     await screen.findByText("This host");
     expect(screen.queryByTestId("deployer-script")).toBeNull();
   });
+
+  // BOS-2890 review, item 5: a report that has stopped coming is said plainly, and absent while it is fresh.
+  it("says the report has gone quiet when it is stale, and shows nothing when it is fresh", async () => {
+    const stale = { ...view({ state: "current" }), reportAge: { ageMs: 42 * 60_000, stale: true, reportedAt: "2026-11-10T09:00:00Z" } };
+    vi.stubGlobal("fetch", vi.fn(async () => json(stale)));
+    render(<ThisHost />);
+    const line = await screen.findByTestId("host-report-stale");
+    expect(line.textContent).toContain("The host stopped updating this report 42 minutes ago");
+    expect(screen.getByTestId("host-report-stale-tag").textContent).toBe("Not updating");
+    cleanup();
+    const fresh = { ...view({ state: "current" }), reportAge: { ageMs: 60_000, stale: false, reportedAt: "2026-11-10T09:00:00Z" } };
+    vi.stubGlobal("fetch", vi.fn(async () => json(fresh)));
+    render(<ThisHost />);
+    await screen.findByTestId("deployer-script");
+    expect(screen.queryByTestId("host-report-stale")).toBeNull();
+    expect(screen.queryByTestId("host-report-stale-tag")).toBeNull();
+  });
 });

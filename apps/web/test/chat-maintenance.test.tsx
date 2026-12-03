@@ -66,9 +66,9 @@ describe("chat while a runner update waits (BOS-349, BOS-2404)", () => {
       }),
     );
     render(<ChatPage companies={[company]} companyId="c1" agentId="a1" maintenance={{ on: true, runs: 0, chatOpen: true }} go={() => {}} onChanged={() => {}} />);
-    // The loader is a status too while the first load runs, so find the banner by its words.
-    expect(await screen.findByText("Update about to swap the runners. Chat stays open until the swap itself, which usually takes under a minute.")).toBeTruthy();
     const box = (await screen.findByLabelText("Message to Radagast")) as HTMLTextAreaElement;
+    // BOS-3365: the site-wide banner says it; the panel does not repeat it while chat is open.
+    expect(screen.queryByText(/Update about to swap the runners/)).toBeNull();
     fireEvent.change(box, { target: { value: "wind up please" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(posts).toEqual([{ text: "wind up please", agentId: "a1" }]));

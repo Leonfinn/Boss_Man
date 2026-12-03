@@ -12,7 +12,7 @@ const ROWS: { row: string; v: WrapTieView; banner: string; say: string; more: st
   {
     row: "A: nothing approved, going in, on trial or queued",
     v: { since, liftsAt: T("12:29") },
-    banner: "You asked agents to wrap up at 11:29. No update was approved, going in or queued, so this lifts by itself at 12:29, or press Cancel wrap-up on Settings → Server and runner. Waiting for 2 runs to finish.",
+    banner: "You asked agents to wrap up at 11:29. No update was approved, going in or queued, so this lifts by itself at 12:29, or press Cancel wrap-up on Settings → Server and runner → Updates. Waiting for 2 runs to finish.",
     say: "No update was waiting when you asked at 11:29. 2 agents are still finishing the step they are on.",
     more: "Lifts by itself at 12:29, or press Cancel wrap-up to restart work now.",
   },
@@ -77,8 +77,27 @@ const ROWS: { row: string; v: WrapTieView; banner: string; say: string; more: st
 describe("wrapUpWords: one wording for the banner and the status box (BOS-2672)", () => {
   for (const r of ROWS)
     it(r.row, () => {
-      expect(wrapUpWords(r.v, 2, at)).toEqual({ banner: r.banner, say: r.say, more: r.more });
+      const w = wrapUpWords(r.v, 2, at);
+      expect({ banner: w.banner, say: w.say, more: w.more }).toEqual({ banner: r.banner, say: r.say, more: r.more });
     });
+
+  // BOS-3139: the no-update banner names the Updates page, where Cancel wrap-up is, and marks the page name as a link to
+  // it; every other row is plain words. The banner string always reads as the pieces joined, so the record matches.
+  it("links the Updates page in the no-update banner only (BOS-3139)", () => {
+    for (const r of ROWS) {
+      const w = wrapUpWords(r.v, 2, at);
+      const parts = w.bannerParts ?? [w.banner];
+      expect(parts.map((p) => (typeof p === "string" ? p : p.text)).join(""), r.row).toBe(w.banner);
+      const links = parts.filter((p) => typeof p !== "string");
+      if (r.v.server || r.v.runner) {
+        expect(links.length, r.row).toBe(0);
+      } else {
+        expect(links, r.row).toEqual([{ link: "#/settings/updates", text: "Settings → Server and runner → Updates" }]);
+        expect(w.banner).toContain("or press Cancel wrap-up on Settings → Server and runner → Updates. ");
+        expect(w.banner).not.toMatch(/or press Cancel wrap-up on Settings → Server and runner\. /);
+      }
+    }
+  });
 
   it("says no update was waiting only when nothing is tied, and then names no update step", () => {
     for (const r of ROWS) {

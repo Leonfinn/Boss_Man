@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { mergedLaneCounts } from "@boss-man/shared";
 import { watchingWords } from "../src/ticket-wait-line";
 
-const merged = { systemState: "blocked", mergeCommit: "a".repeat(40) };
+const merged = { systemState: "watching", mergeCommit: "a".repeat(40) };
 
 describe("Merged lane counts (BOS-3119)", () => {
   it("counts waiting for go-live and watching apart, never one combined total", () => {
@@ -17,7 +17,7 @@ describe("Merged lane counts (BOS-3119)", () => {
   });
 
   it("counts a check ticket with its build while the build is in the lane too, and alone once the build has left", () => {
-    const check = { systemState: "blocked", checksParentMerged: true, countedWithParent: true };
+    const check = { systemState: "watching", checksParentMerged: true, countedWithParent: true };
     expect(mergedLaneCounts([{ ...merged }, check])).toEqual({ goLive: 0, watching: 1 });
     expect(mergedLaneCounts([check])).toEqual({ goLive: 0, watching: 0 });
     expect(mergedLaneCounts([{ ...merged }, { ...check, countedWithParent: false }])).toEqual({ goLive: 0, watching: 2 });

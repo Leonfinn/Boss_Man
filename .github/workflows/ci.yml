@@ -159,7 +159,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.check == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 35 # longest green run 22.0 min (20 Nov 2026)
+    # Longest green run 34.0 min (main, 30 Nov 2026); green runs that day took 21 to 34 min for the same work, as GitHub's
+    # machines vary. The old 35 cut off 9 of 23 runs on 30 Nov, and the gate re-ran each one (BOS-3113). 50 is about 1.5x
+    # the 34.0. With changes (10) ahead of it the chain is 60, under the gate's 90-minute wait (CI_TIMING.ceilingMs). That
+    # wait is not restarted by the gate's re-run of a cancelled run, so a run cut off at 50 leaves its re-run too little time.
+    timeout-minutes: 50
     # A real Postgres for the leader-lock, migrate-lock and db-restart tests (PGlite cannot share locks across connections).
     # Same image as docker-compose.yml: the migrations need pgvector (0036_semantic_wiki.sql).
     services:

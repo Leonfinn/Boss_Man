@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
+import { FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
@@ -72,7 +72,7 @@ export type SessionManagerOptions = {
   adapterBins?: Partial<Record<string, string>>;
   /** Where active runs are recorded, so a restart can report them as interrupted (R42). */
   stateFile?: string;
-  /** Git worktrees per ticket (R38). Without it, runs use the cwd they're given. */
+  /** Git copies per ticket (R38). Without it, runs use the cwd they're given. */
   workspaces?: Workspaces;
   /** BOS-1436: streams a check job's bundle to the server (PUT /api/check-bundles/<jobId>, runner token). */
   uploadCheckBundle?: (jobId: string, file: string, meta: { bytes: number; sha256: string }) => Promise<void>;
@@ -297,8 +297,8 @@ export const BASE_ENV_KEYS = ["PATH", "HOME", "LANG", "TZ", "HTTPS_PROXY", "HTTP
 
 /**
  * Claude Code keeps a project's auto-memory under its config folder, keyed by the git repo's
- * root. A worktree's root is the shared repo, so a project's tickets share one memory; a
- * ticket's own clone (BOS-323) is its own root, so its memory folder is linked to the shared one.
+ * root. A ticket's own clone (BOS-323) is its own root, so a project's tickets would each have one;
+ * each clone's memory folder is linked to the project's shared one.
  * A real folder already there is left alone.
  */
 export function linkSharedMemory(configDir: string, cwd: string, bare: string) {
@@ -672,6 +672,20 @@ export class SessionManager {
         );
         return;
       }
+      case "workspace.head": {
+        // BOS-3150: one rev-parse, no fetch or diff, for sweeps that only need the branch head.
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        ws.head({ projectId: command.projectId, ticketId: command.ticketId }).then(
+          (head) => reply(command.requestId, { ok: true, data: { head } }),
+          (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+        );
+        return;
+      }
       case "workspace.carried": {
         const reply = this.opts.reply ?? (() => {});
         const ws = this.opts.workspaces;
@@ -766,6 +780,7 @@ export class SessionManager {
       case "workspace.merge":
       case "workspace.push":
       case "workspace.migrations":
+      case "workspace.adoptMerge":
       case "workspace.detect": {
         const reply = this.opts.reply ?? (() => {});
         const ws = this.opts.workspaces;
@@ -781,11 +796,13 @@ export class SessionManager {
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)
                   : command.type === "workspace.push"
                     ? ws.pushForReview({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets, command.pin)
-                    : command.type === "workspace.migrations"
-                      ? ws.migrations({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.others, secrets)
-                      : mergePhaseOf(command) === "invalid"
-                        ? Promise.reject(new Error(`The "${command.phase}" merge step needs its commit${command.phase === "finish" ? " and tree" : ""}; nothing was merged.`))
-                        : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, command.checks?.length ? { commands: command.checks } : null, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
+                    : command.type === "workspace.adoptMerge"
+                      ? ws.adoptMerge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, secrets)
+                      : command.type === "workspace.migrations"
+                        ? ws.migrations({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.others, secrets)
+                        : mergePhaseOf(command) === "invalid"
+                          ? Promise.reject(new Error(`The "${command.phase}" merge step needs its commit${command.phase === "finish" ? " and tree" : ""}; nothing was merged.`))
+                          : ws.merge({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.message, secrets, command.checks?.length ? { commands: command.checks } : null, mergePhaseOf(command) as MergePhase | null, command.pin, command.expectTree, command.scanList),
               );
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
@@ -921,8 +938,8 @@ export class SessionManager {
     // scripts/vitest-guard.mjs refuse a hand-run full check or whole-suite run when they see it. CLAUDECODE only
     // covers Claude Code. Set last so a granted secret can't override it.
     env.BOSSMAN_AGENT_SESSION = "1";
-    // Commits say who made them (BOS-255). The worktrees share the repo's config, where a user.name an earlier
-    // run set would otherwise be used; env beats config. Set last so a secret can't override it.
+    // Commits say who made them (BOS-255). A user.name an earlier run set in the copy's config would otherwise
+    // be used; env beats config. Set last so a secret can't override it.
     if (cmd.agentName) Object.assign(env, gitAuthorEnv(cmd.agentName));
     if (cmd.workspace && typeof this.opts.workspaces?.scratchDir === "function") {
       const dir = this.opts.workspaces.scratchDir(cmd.workspace.ticketId);
@@ -989,14 +1006,14 @@ export class SessionManager {
     }
     let repo: ReturnType<typeof repoGrant> | undefined;
     if (cmd.workspace && this.opts.workspaces) {
-      repo = repoGrant(this.opts.workspaces.repoDir(cmd.workspace.projectId), cmd.cwd);
+      repo = repoGrant(this.opts.workspaces.repoDir(cmd.workspace.projectId));
       // Claude Code keeps a project's auto-memory under its config folder, keyed by the git root: the
-      // shared repo for a worktree, the clone itself for a clone. Agents share the project's, so the
+      // ticket's clone itself. Agents share the project's, so the
       // agent's own folder links that key to the shared one, granted alone.
       const shared = base.CLAUDE_CONFIG_DIR;
       if (shared && cmd.agentKind === "claude") {
         const memory = path.join(shared, "projects", claudeProjectSlug(repo.bare), "memory");
-        const link = path.join(dirs.CLAUDE_CONFIG_DIR, "projects", claudeProjectSlug(repo.clone ? cmd.cwd : repo.bare), "memory");
+        const link = path.join(dirs.CLAUDE_CONFIG_DIR, "projects", claudeProjectSlug(cmd.cwd), "memory");
         mkdirSync(memory, { recursive: true });
         // The agent owns its folder and could swap a parent for a link elsewhere, so the runner
         // makes folders and its link only through real folders. The grant is the shared folder either way.
@@ -1040,6 +1057,13 @@ export class SessionManager {
     // `synthetic/infinite:...`. Rewritten here, before the session opens and run.started is emitted, so the launch
     // model and the reported one agree (BOS-279).
     if (cmd.agentKind === "opencode" && isInfiniteModel(cmd.model)) cmd = { ...cmd, model: infiniteLaunchModel(cmd.model!) };
+
+    // The OpenCode adapter reports a list-price *guess* for the providers Boss Man has no first-party price for
+    // (Synthetic DeepSeek, Ollama Cloud's Kimi): a 0-token Kimi run recorded $0.32, about 3% of the spend page that
+    // nobody spent (BOS-3208). Such a figure is not sent, so no cost event is written and plan use for that run is
+    // tokens-only. A Claude model, or a Codex plan run on a gpt-* model, keeps its figure (the model is judged by its
+    // provider prefix, not by whether this table happens to price it: the table is Anthropic's).
+    const recordsCost = recordsPlanCost(null, cmd.model);
 
     // Fail closed (BOS-373, DR-047): a run asked to be fenced never starts unfenced on its own. Unfenced, it runs as the
     // runner's own user and can read the runner's key and the git login of a daemon fetch. Only the owner's choice (fence
@@ -1361,7 +1385,7 @@ export class SessionManager {
             costBaselineNeeded = false;
             lastCostMicros = cost.costMicros;
             if (state.sessionId) this.rememberSessionCost(state.sessionId, cost.costMicros);
-            if (delta > 0) emit({ type: "run.cost", runId: cmd.runId, fundingSourceId: cmd.fundingSourceId, costMicrosDelta: delta, model: cost.model });
+            if (delta > 0 && recordsCost) emit({ type: "run.cost", runId: cmd.runId, fundingSourceId: cmd.fundingSourceId, costMicrosDelta: delta, model: cost.model });
           }
           const meta = u._meta as Record<string, unknown> | undefined;
           const rl = meta?.["_claude/rateLimit"];

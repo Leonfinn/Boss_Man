@@ -226,12 +226,23 @@ describe("Synthetic Infinite mode (BOS-279)", () => {
     const paidRun = ctx.commands.find((c) => c.agentId === normal.id)!;
     // The infinite run's cost event is dropped...
     await ctx.emit({ type: "run.cost", runId: freeRun.runId, fundingSourceId: p.id, costMicrosDelta: 12_345, model: INF });
-    await new Promise((r) => setTimeout(r, 50));
     expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, freeRun.runId))).toEqual([]);
-    // ...while the normal run's is still recorded, so the guard is specific to infinite mode.
+    // ...and so is a normal run's whose model has no first-party list price (BOS-3208: a DeepSeek guess is not plan use).
     await ctx.emit({ type: "run.cost", runId: paidRun.runId, fundingSourceId: p.id, costMicrosDelta: 12_345, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" });
-    await new Promise((r) => setTimeout(r, 50));
-    expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, paidRun.runId))).toHaveLength(1);
+    expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, paidRun.runId))).toEqual([]);
+  });
+
+  it("records a Codex plan run's cost on a gpt-* model, so the guard is specific to unpriced providers (BOS-3208)", async () => {
+    ctx = await setup();
+    // An OpenAI (ChatGPT/Codex) plan: the table prices only Claude models, but a Codex run's figure is real cost.
+    const codex = (await ctx.req("POST", "/api/funding-sources", { name: "ChatGPT Plus", kind: "subscription", provider: "openai" })).json() as { id: string };
+    const agent = await ctx.worker("Codie");
+    await ctx.req("PATCH", `/api/agents/${agent.id}`, { fundingSourceId: codex.id, model: "gpt-5" });
+    await ctx.req("POST", `/api/agents/${agent.id}/wake`, { reason: "woken by owner" });
+    await ctx.req("POST", "/api/scheduler/tick");
+    const run = ctx.commands.find((c) => c.agentId === agent.id)!;
+    await ctx.emit({ type: "run.cost", runId: run.runId, fundingSourceId: codex.id, costMicrosDelta: 12_345, model: "gpt-5" });
+    expect(await ctx.db.select().from(costEvents).where(eq(costEvents.runId, run.runId))).toHaveLength(1);
   });
 
   it("waits far longer before flagging an infinite run as stalled, but still flags a normal one on time", async () => {

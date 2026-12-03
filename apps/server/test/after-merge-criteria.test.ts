@@ -298,8 +298,8 @@ describe("after-merge criteria", () => {
     expect(refused).toEqual([]);
     expect((r.detail as { afterMerge?: string[] }).afterMerge).toEqual([LIVE.text]);
     const after = await ctx.row(t.id);
-    // Back with its assignee, with its working copy kept so the live check can be shown where it was.
-    expect(after.systemState).toBe("in_progress");
+    // Back with its assignee, with its working copy kept so the live check can be shown where it was. DR-080: in Watching.
+    expect(after.systemState).toBe("watching");
     expect(after.mergeCommit).toBe("c".repeat(40));
     expect(after.noCode).toBe(true);
     const note = (await db.select().from(wakes)).filter((w) => w.agentId === dev.id && w.reason === "after merge").at(-1)?.note ?? "";
@@ -324,7 +324,7 @@ describe("after-merge criteria", () => {
     expect(r.outcome).toBe("merged");
     expect(refused).toEqual([]);
     const checks = await db.select().from(tickets).where(eq(tickets.checksTicketId, t.id));
-    expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.assigneeAgentId, x.systemState])).toEqual([[2, [WATCH], dev.id, "blocked"]]);
+    expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.assigneeAgentId, x.systemState])).toEqual([[2, [WATCH], dev.id, "watching"]]);
     const deps = await db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, checks[0]!.id));
     expect(deps.map((d) => [d.blockerTicketId, d.until])).toEqual([[t.id, "done"]]);
   });
@@ -339,7 +339,7 @@ describe("after-merge criteria", () => {
     await db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
     expect((await ctx.review.landVisible(t.id, "the owner")).outcome).toBe("merged");
     expect(refused).toEqual([]);
-    expect((await ctx.row(t.id)).systemState).toBe("in_progress");
+    expect((await ctx.row(t.id)).systemState).toBe("watching");
 
     // The assignee puts the live check in front of the owner; the owner answers the card.
     const c = await ctx.agent(dev.id);
@@ -512,7 +512,7 @@ describe("after-merge criteria", () => {
     const [card] = await ctx.db.select().from(decisions).where(and(eq(decisions.question, "Is BOS-373 answered on the real host?"), eq(decisions.companyId, ctx.co.company.id)));
     expect((card!.context as { criterionIndexes?: number[] }).criterionIndexes).toEqual([1]);
     // Case and runs of spacing don't stop it matching either.
-    const loose = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "And now, on the host?", options: ["Pass", "Fail"], recommended: "Pass", triedFirst: "Asked the host myself and it refused; only the owner's tailnet reaches it here.", blocksTicketId: t.id, criterion: `  ${LIVE.text.toUpperCase().replace(/ /g, "   ")}  `, optionVerdicts: { Pass: "pass", Fail: "fail" } } }));
+    const loose = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "And now, on the host?", options: ["Pass", "Fail"], recommended: "Pass", triedFirst: "Asked the host myself and it refused; only the owner's tailnet reaches it here.", blocksTicketId: t.id, alsoOpen: "A second raise on one ticket, to test how a spaced-out criterion matches (BOS-3181).", criterion: `  ${LIVE.text.toUpperCase().replace(/ /g, "   ")}  `, optionVerdicts: { Pass: "pass", Fail: "fail" } } }));
     expect(loose).not.toMatch(/No criterion/);
     const [second] = await ctx.db.select().from(decisions).where(and(eq(decisions.question, "And now, on the host?"), eq(decisions.companyId, ctx.co.company.id)));
     expect((second!.context as { criterionIndexes?: number[] }).criterionIndexes).toEqual([1]);
@@ -665,7 +665,7 @@ describe("after-merge criteria", () => {
     expect(refused).toEqual([]);
     expect((r.detail as { afterMerge?: string[] }).afterMerge).toEqual([SLOTS[2]]);
     const after = await ctx.row(t.id);
-    expect(after.systemState).toBe("in_progress");
+    expect(after.systemState).toBe("watching");
     expect(after.assigneeAgentId).toBe(dev.id);
     expect(readCriteria(after.acceptanceCriteria)[2]).toEqual({ text: SLOTS[2], after: "merge" });
     const all = await db.select().from(wakes);
@@ -705,6 +705,117 @@ describe("after-merge criteria", () => {
     expect(closed.stateNote).toContain(`#/tickets/${made.id}`);
     const ceoNote = (await ctx.db.select().from(wakes)).filter((w) => w.agentId === ctx.co.ceo.id && w.reason === "follow-up created").at(-1)?.note ?? "";
     expect(ceoNote).toContain("Tailscale name");
+  });
+
+  // BOS-3344: BOS-2659 (opened by Boss Man for BOS-2286's failed watch) closed on a pass that restated its criterion,
+  // the criterion's own "fails" read as a fail, and Boss Man opened BOS-3343 for a check that had passed.
+  it("an auto-opened follow-up starts not reported, closes on a pass that restates it, and a real fail still opens the next one", async () => {
+    const WATCH = { text: "Over the next 3 days, no GitHub run fails on a guard, compose or shell test that the queued quick check passed (GitHub failed-runs list)", after: "merge" as const };
+    const parent = await ctx.ticket({ title: "Guard gaps", assigneeAgentId: ctx.dev.id, acceptanceCriteria: [WATCH], mergeCommit: "e".repeat(40) });
+    const opened = async (from: string) => {
+      const f = await ctx.review.followUpFailedChecks(from, [WATCH.text], `${WATCH.text} fail: 2 misses`, null);
+      const row = await ctx.row(f!.id);
+      // The carried check starts with no verdict: the new ticket has to show it, it isn't born failed.
+      expect(row.stateNote ?? null).toBeNull();
+      expect(readVerdicts(readCriteria(row.acceptanceCriteria), row.stateNote).map((r) => r.verdict)).toEqual([null]);
+      await ctx.db.update(tickets).set({ mergeCommit: "f".repeat(40), noCode: true }).where(eq(tickets.id, f!.id));
+      return f!.id;
+    };
+    const countIn = async () => (await ctx.db.select().from(tickets).where(eq(tickets.projectId, ctx.project.id))).length;
+    const c = await ctx.agent(ctx.dev.id);
+
+    const passing = await opened(parent.id);
+    const before = await countIn();
+    const closed = textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId: passing, state: "done", summary: 'No GitHub run fails on a guard, compose or shell test that the quick check passed: pass "35 reds, 0 misses"' } }));
+    expect(closed).toContain("is now done");
+    expect(closed).not.toMatch(/follow-up/i);
+    expect(await countIn()).toBe(before);
+    const kept = await ctx.row(passing);
+    expect(readVerdicts(readCriteria(kept.acceptanceCriteria), kept.stateNote).map((r) => r.verdict)).toEqual(["pass"]);
+
+    const failing = await opened(parent.id);
+    const failed = textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId: failing, state: "done", summary: "1 fail: two GitHub runs failed a shell test the quick check passed" } }));
+    expect(failed).toContain("is now done");
+    expect(failed).toMatch(/opened the follow-up/);
+    expect(await countIn()).toBe(before + 2);
+  });
+
+  // BOS-3389: BOS-3343 (stale fail mark), BOS-3340 and BOS-3380 (a ticket already carried the check) were each opened
+  // by Boss Man and cancelled within a minute.
+  describe("a failed after-merge check opens a follow-up only when its latest verdict fails and nothing open checks it", () => {
+    const inProject = async () => ctx.db.select().from(tickets).where(eq(tickets.projectId, ctx.project.id));
+    const refOf = async (id: string) => {
+      const [co] = await ctx.db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, ctx.co.company.id));
+      return `${co!.prefix}-${(await ctx.row(id)).number}`;
+    };
+    const source = () => ctx.ticket({ title: "Tailscale name", assigneeAgentId: ctx.dev.id, acceptanceCriteria: [LIVE], mergeCommit: "a".repeat(40) });
+    const close = async (id: string, summary: string, extra: Record<string, unknown> = {}) => textOf(await (await ctx.agent(ctx.dev.id)).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "done", summary, ...extra } }));
+
+    it("an older fail mark from another ticket, then a pass in the closing summary: no follow-up, and a line says why", async () => {
+      const t = await ctx.ticket({ title: "Tailscale name", assigneeAgentId: ctx.dev.id, acceptanceCriteria: [LIVE], mergeCommit: "a".repeat(40), stateNote: `Carried from the earlier ticket: ${LIVE.text} fail` });
+      const r = await close(t.id, "1 pass: the name resolves from the owner's phone");
+      expect(r).toContain("is now done");
+      expect(r).toContain("No follow-up opened for criterion 1: the closing summary's own verdict on it replaces the older mark");
+      expect(r).not.toMatch(/opened the follow-up/);
+      expect(await inProject()).toHaveLength(1);
+      const row = await ctx.row(t.id);
+      expect(row.stateNote).toContain("No follow-up opened for criterion 1");
+      // The line holds no verdict word, so the stored verdict stays the summary's pass.
+      expect(readVerdicts(readCriteria(row.acceptanceCriteria), row.stateNote).map((v) => v.verdict)).toEqual(["pass"]);
+    });
+
+    it("a fail that an open check ticket (checksCriterion) already checks opens nothing, and the line names that ticket", async () => {
+      const t = await source();
+      const check = await ctx.ticket({ title: "Check: Tailscale name live", systemState: "backlog", checksTicketId: t.id, checksCriterion: 1, acceptanceCriteria: [{ text: "The name answers on a real host for a week", after: "merge" }] });
+      const r = await close(t.id, "1 fail: the name doesn't resolve from the owner's phone");
+      expect(r).toContain("is now done");
+      expect(r).toContain(`open ticket ${await refOf(check.id)} (#/tickets/${check.id}) already checks it, the check ticket for criterion 1`);
+      expect(r).not.toMatch(/opened the follow-up/);
+      expect(await inProject()).toHaveLength(2);
+      expect((await ctx.row(t.id)).stateNote).toContain(`open ticket ${await refOf(check.id)}`);
+    });
+
+    it("a fail that an open ticket waiting on the source carries opens nothing; one that only waits for the code still gets its follow-up", async () => {
+      const t = await source();
+      const waits = await ctx.ticket({ title: "Wake fix", systemState: "review", acceptanceCriteria: ["A test covers it", LIVE] });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: waits.id, blockerTicketId: t.id, until: "merged" });
+      const r = await close(t.id, "1 fail: the name doesn't resolve from the owner's phone");
+      expect(r).toContain(`open ticket ${await refOf(waits.id)} (#/tickets/${waits.id}) already checks it, it waits on this ticket and carries the criterion`);
+      expect(await inProject()).toHaveLength(2);
+
+      // A ticket that waits on the source for its code only doesn't check the live result: the fail isn't lost.
+      const t2 = await source();
+      const codeOnly = await ctx.ticket({ title: "Unrelated build", systemState: "review", acceptanceCriteria: ["The settings page lists the hosts"] });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: codeOnly.id, blockerTicketId: t2.id, until: "merged" });
+      const r2 = await close(t2.id, "1 fail: the name doesn't resolve from the owner's phone");
+      expect(r2).toMatch(/opened the follow-up/);
+      expect(await inProject()).toHaveLength(5);
+    });
+
+    it("a hand-on in the same close that carries the failed criterion is the checker, so Boss Man opens no second one", async () => {
+      const t = await source();
+      const r = await close(t.id, "1 fail: the name doesn't resolve from the owner's phone", { followUps: [{ title: "Make the Tailscale name resolve", assignee: "CEO", why: "The live check failed: the name doesn't resolve.", criterion: 1, size: 2 }] });
+      expect(r).toContain("is now done");
+      // The hand-on, plus the check ticket that carries its long watch (BOS-2417); no "Follow-up to" ticket.
+      const made = (await inProject()).filter((x) => x.id !== t.id);
+      const handOn = made.find((x) => x.title === "Make the Tailscale name resolve")!;
+      expect(made.map((x) => x.checksTicketId ?? x.id)).toEqual([handOn.id, handOn.id]);
+      expect(made.some((x) => x.title.startsWith("Follow-up to"))).toBe(false);
+      expect(r).toContain(`open ticket ${await refOf(handOn.id)} (#/tickets/${handOn.id}) already checks it, a follow-up of this ticket that carries the criterion`);
+      expect(r).not.toMatch(/An after-merge check failed/);
+    });
+
+    it("a fail with no open checker still opens exactly one follow-up, as before", async () => {
+      const t = await source();
+      // A done ticket that carried the criterion is not open, so it doesn't count.
+      const old = await ctx.ticket({ title: `Follow-up to ${await refOf(t.id)}: earlier`, systemState: "done", acceptanceCriteria: [LIVE] });
+      const r = await close(t.id, "1 fail: the name doesn't resolve from the owner's phone");
+      expect(r).toMatch(/opened the follow-up/);
+      expect(r).not.toContain("No follow-up opened");
+      const made = (await inProject()).filter((x) => x.id !== t.id && x.id !== old.id);
+      expect(made).toHaveLength(1);
+      expect(made[0]!.title).toBe(`Follow-up to ${await refOf(t.id)}: ${LIVE.text}`);
+    });
   });
 
   it("a cancel makes no follow-up, and a follow-up for an unassigned ticket goes to the CEO, never to nobody", async () => {

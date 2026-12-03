@@ -5,11 +5,15 @@
 import { and, desc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
 import { deploysNothing, ticketRef, touchesRunnerCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, checkJobs, companies, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
+import { agents, checkJobs, checkResults, companies, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { CI_TIMING } from "./ci-publish.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mainCiFailures } from "./main-ci.js";
+import { releaseWindowHold } from "./release-window.js";
 import { openSignoffCard } from "./signoff.js";
+import { reviewHoldKey, type DetectedFault } from "./stuck-ledger-detectors.js";
 import { openHoldingCard, ticketBlockerFinished } from "./ticket-links.js";
 
 export type ReviewHold = typeof reviewHolds.$inferSelect;
@@ -116,8 +120,9 @@ export async function holdView(db: Db, ticketId: string, now: Date = new Date())
   const [reviewer] = h.reviewerAgentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, h.reviewerAgentId)) : [];
   const open = waits.filter((w) => !w.closed).map((w) => w.label);
   const system = !h.reviewerAgentId && !h.reviewRequestId;
-  const checking = system && (await pendingQuickCheck(db, ticketId));
-  const parts = [checking ? CHECK_WAIT_LABEL : "", open.length ? `waits on ${open.join(", ")}` : "", h.releaseAt ? `until ${shortDate(h.releaseAt)}` : ""].filter(Boolean);
+  const checking = system ? await pendingOwnCheck(db, ticketId) : null;
+  const window = system ? await releaseWindowHold(db, ticketId, now) : null;
+  const parts = [checking ? (checking.github ? GITHUB_WAIT_LABEL : CHECK_WAIT_LABEL) : "", window?.label ?? "", open.length ? `waits on ${open.join(", ")}` : "", h.releaseAt ? `until ${shortDate(h.releaseAt)}` : ""].filter(Boolean);
   return {
     id: h.id,
     ticketId,
@@ -231,6 +236,40 @@ export async function pendingQuickCheck(db: Db, ticketId: string): Promise<{ id:
   return passed ? null : last;
 }
 
+/** The wording a hold on the ticket's own GitHub CI before review shows (BOS-3118). */
+export const GITHUB_WAIT_LABEL = "waits for its GitHub CI before review";
+
+/**
+ * A started pre-review run with no result after this long was lost (a restart whose recovery found no runner): it no longer
+ * holds a merge. The run's own wait gives up at CI_TIMING.ceilingMs; the rest covers the prepare, the push and the queue.
+ */
+export const PREFLIGHT_HOLD_MAX_MS = CI_TIMING.ceilingMs + 30 * 60_000;
+
+/**
+ * BOS-3118: the ticket's GitHub CI before review (ci-preflight) has started and not yet ended. Both it and the merge's CI
+ * push to the one bossman-ci/<ticket> branch, and ci.yml cancels the older run on a branch when a newer one starts: a merge
+ * started now would cancel this run (read as a failure, which sent the ticket back and dropped its approval on BOS-3113),
+ * and this run's clean-up would then delete the merge's branch. An approval that comes now waits for the run to end.
+ * BOS-3118 option (c), DR-081: holding the merge (as for the quick check, BOS-2303) keeps one writer on the branch with
+ * server code only. Not (a) "superseded by our own push isn't a failure": the clean-up would still delete the merge's
+ * branch. Not (b) separate branch names: that is the runner's ciBranchFor, so an un-rebuilt runner keeps the clash.
+ */
+export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string } | null> {
+  const [started] = await db.select({ id: checkResults.id, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_STARTED_KIND))).orderBy(desc(checkResults.at)).limit(1);
+  if (!started?.sha || now.getTime() - started.at.getTime() > PREFLIGHT_HOLD_MAX_MS) return null;
+  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_KIND), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
+  if (ended && ended.at >= started.at) return null;
+  return { id: started.id, commit: started.sha };
+}
+
+/** The ticket's own check an approval waits for (BOS-2303, BOS-3118): its quick check first, then its GitHub CI before review. */
+export async function pendingOwnCheck(db: Db, ticketId: string): Promise<{ id: string; commit: string; github: boolean } | null> {
+  const quick = await pendingQuickCheck(db, ticketId);
+  if (quick) return { id: quick.id, commit: quick.commit, github: false };
+  const gh = await pendingPreflight(db, ticketId);
+  return gh ? { ...gh, github: true } : null;
+}
+
 /**
  * BOS-2303: the ticket's newest quick check of `head` failed, and no quick check of that commit passed. The merge sends
  * the ticket back instead of building a merge copy. Only for the branch head: a failure on code the author has since
@@ -247,8 +286,11 @@ export type MergeHold =
   | { kind: "signoff"; id: string }
   | { kind: "hold"; id: string }
   | { kind: "card"; id: string }
-  | { kind: "check"; id: string; commit: string }
-  | { kind: "waits"; ids: string[] };
+  /** `github` (BOS-3118): the check still going is the GitHub CI before review, not the quick check. */
+  | { kind: "check"; id: string; commit: string; github?: boolean }
+  | { kind: "waits"; ids: string[] }
+  /** BOS-3211: the project's release window is open and the ticket changes workflow files. */
+  | { kind: "release_window"; label: string; closesBy: string };
 
 /**
  * Everything that holds this ticket's merge, in the order the merge paths refuse it (DR-061 Q2b): the owner's open
@@ -264,13 +306,15 @@ export async function mergeHolds(db: Db, ticketId: string): Promise<MergeHold[]>
   if (hold) out.push({ kind: "hold", id: hold.id });
   const card = await openHoldingCard(db, ticketId);
   if (card) out.push({ kind: "card", id: card });
-  const check = await pendingQuickCheck(db, ticketId);
-  if (check) out.push({ kind: "check", id: check.id, commit: check.commit });
+  const check = await pendingOwnCheck(db, ticketId);
+  if (check) out.push({ kind: "check", id: check.id, commit: check.commit, ...(check.github ? { github: true } : {}) });
   const [t] = await db.select({ id: tickets.id, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
   if (t) {
     const ids = await mergeWaits(db, t);
     if (ids.length) out.push({ kind: "waits", ids });
   }
+  const window = await releaseWindowHold(db, ticketId);
+  if (window) out.push({ kind: "release_window", label: window.label, closesBy: window.closesBy });
   return out;
 }
 
@@ -351,7 +395,10 @@ export async function releaseReadyHolds(db: Db, start: (ticketId: string) => Pro
     // on exactly what the reviewer named, so its stored list decides.
     const system = !h.reviewerAgentId && !h.reviewRequestId;
     // BOS-2303: Boss Man's hold for the ticket's own quick check stays until that check has ended; its end starts this again.
-    if (system && (await pendingQuickCheck(db, h.ticketId))) continue;
+    // BOS-3118: the same for its GitHub CI before review (ci-preflight starts this again when the run ends).
+    if (system && (await pendingOwnCheck(db, h.ticketId))) continue;
+    // BOS-3211: Boss Man's hold for the release window stays while the window is open; the window's close runs this again.
+    if (system && (await releaseWindowHold(db, h.ticketId))) continue;
     let ready = true;
     if (!system) for (const id of a.ticketWaits) if (!(await ticketInForce(db, id))) ready = false;
     if (!ready) continue;
@@ -423,7 +470,8 @@ const hoursSince = (from: Date, now: Date) => {
   return h < 1 ? `${Math.max(1, Math.round(h * 60))} minutes` : `${Math.floor(h)} hour${Math.floor(h) === 1 ? "" : "s"}`;
 };
 
-export type HoldAlert = { companyId: string; kind: "review_hold_unreleased" | "review_hold_unreleased_owner"; question: string; ticketId: string; about: string[]; from: "ceo" | "owner"; why: string; dedupeKey: string; clearWhen: Array<{ kind: "holdClosed"; holdId: string }> };
+/** BOS-3345: the card goes through the stuck-work ledger (stuck-ledger.ts raiseDetected), keyed by the hold. */
+export type HoldFault = DetectedFault & { kind: "review-hold-unreleased"; ticketId: string; clearWhen: { kind: "holdClosed"; holdId: string } };
 
 /**
  * The safety net under wakeReadyHolds (BOS-2870). BOS-2713 sat held for 22 hours after what it waited on had merged:
@@ -437,7 +485,7 @@ export type HoldAlert = { companyId: string; kind: "review_hold_unreleased" | "r
 export async function chaseReadyHolds(
   db: Db,
   now: Date,
-  deps: { wake: (input: { agentId: string; reason: string; ticketId: string; note: string; priority: number }) => Promise<unknown>; alert: (input: HoldAlert) => Promise<unknown> },
+  deps: { wake: (input: { agentId: string; reason: string; ticketId: string; note: string; priority: number }) => Promise<unknown>; fault: (input: HoldFault) => Promise<unknown> },
 ): Promise<{ reminded: number; escalated: number }> {
   const open = await db.select().from(reviewHolds).where(and(eq(reviewHolds.status, "open"), isNotNull(reviewHolds.wokenAt), isNull(reviewHolds.escalatedAt)));
   const out = { reminded: 0, escalated: 0 };
@@ -463,7 +511,8 @@ export async function chaseReadyHolds(
         ? `Open the task and press Release hold to let it merge, or Cancel hold and review again.`
         : `Release it (review tool, action release_hold) or cancel it (action cancel_hold), or ask ${holderName} why it is still held.`;
       const question = `${ref} "${t.title}" has been held by ${holderName} for ${hoursSince(since, now)} after what it waited on (${what}) was done. ${holderName} was asked to re-check and release it at ${hhmm(since)}${reminded}, and hasn't. Its reviews passed, so nothing else is in the way of its merge. ${act} This card closes by itself once the hold is released or cancelled.`;
-      await deps.alert({ companyId: t.companyId, kind: toOwner ? "review_hold_unreleased_owner" : "review_hold_unreleased", question, ticketId: t.id, about: holder ? [holder.id] : [], from: toOwner ? "owner" : "ceo", why: toOwner ? "the CEO holds it, so only the owner is above it" : "the CEO can release any hold", dedupeKey: `review-hold-unreleased:${h.id}`, clearWhen: [{ kind: "holdClosed", holdId: h.id }] });
+      // BOS-3345: one fault key per hold (the hold's own id); the CEO gets the card, or the owner when the CEO holds it.
+      await deps.fault({ companyId: t.companyId, kind: "review-hold-unreleased", key: reviewHoldKey(h.id), evidence: question, ticketId: t.id, about: holder ? [holder.id] : [], toOwner, why: toOwner ? "the CEO holds it, so only the owner is above it" : "the CEO can release any hold", clearWhen: { kind: "holdClosed", holdId: h.id } });
       await record(db, { companyId: t.companyId, ticketId: t.id, agentId: h.reviewerAgentId, kind: "review_hold_escalated", summary: `The hold was still not released ${hoursSince(since, now)} after its wait was done, so a card went to ${toOwner ? "the owner" : "the CEO"}.` });
       out.escalated++;
       continue;

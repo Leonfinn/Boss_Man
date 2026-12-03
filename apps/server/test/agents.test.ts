@@ -5,7 +5,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { AGENT_TEMPLATES } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { teamCostLine } from "../src/services/agents.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -61,6 +61,38 @@ describe("the Agents tab (R62)", () => {
     expect(start.prompt).toContain("You report; you do not do the work");
     // The model comes from the agent's setting, which wins over any model its instructions name.
     expect(start.prompt).toContain("Your model is set in Boss Man: deepseek/deepseek-4.1-flash, with low thinking. If anything in your instructions names a different model, this setting is the right one.");
+  });
+
+  it("a Scrum Master hired from the template becomes the watchdog's when none is picked; a second keeps the first; the owner can still change it (BOS-3257)", async () => {
+    const c = (ctx = await setup());
+    const hire = async (name: string, template: string) => (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name, template })).json() as { id: string; duty: string | null };
+    const picked = async () => ((await c.req("GET", `/api/companies/${c.company.id}/watchdog`)).json() as { scrumMaster: { id: string } | null }).scrumMaster?.id ?? null;
+    expect(await picked()).toBeNull();
+    // Another template doesn't pick anybody.
+    expect((await hire("Eve", "engineer")).duty).toBeNull();
+    expect(await picked()).toBeNull();
+    // The first Scrum Master becomes the watchdog's, and the change is in the activity log.
+    const sam = await hire("Sam", "scrum-master");
+    expect(sam.duty).toBe("scrum_master");
+    expect(await picked()).toBe(sam.id);
+    const log = await c.db.select().from(activity).where(eq(activity.companyId, c.company.id));
+    expect(log.some((r) => r.kind === "settings" && r.summary.includes("Sam") && r.summary.includes("Scrum Master"))).toBe(true);
+    // A second one is hired but the company keeps the one it has.
+    const dee = await hire("Dee", "scrum-master");
+    expect(dee.duty).toBeNull();
+    expect(await picked()).toBe(sam.id);
+    // The owner can still pick somebody else in Settings.
+    expect((await c.req("PATCH", `/api/companies/${c.company.id}/watchdog`, { scrumMasterAgentId: dee.id })).statusCode).toBe(200);
+    expect(await picked()).toBe(dee.id);
+  });
+
+  it("a company whose owner removed the Scrum Master pick gets the next template hire picked (BOS-3257)", async () => {
+    const c = (ctx = await setup());
+    const sam = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Sam", template: "scrum-master" })).json() as { id: string };
+    await c.req("PATCH", `/api/companies/${c.company.id}/watchdog`, { scrumMasterAgentId: null });
+    const dee = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Dee", template: "scrum-master" })).json() as { id: string; duty: string | null };
+    expect(sam.id).not.toBe(dee.id);
+    expect(dee.duty).toBe("scrum_master");
   });
 
   it("clears stored resume sessions when the harness or provider changes", async () => {
@@ -130,6 +162,49 @@ describe("the Agents tab (R62)", () => {
     const model = history.find((h) => h.c.field === "model")!;
     await c.req("PATCH", `/api/agents/${eng.id}`, { model: "claude-sonnet-5-5" });
     expect((await c.req("POST", `/api/agent-changes/${model.c.id}/undo`)).statusCode).toBe(409);
+  });
+
+  it("undoing a plan-to-payg funding change goes back to the plan without a dead end (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [plan] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    const [payg] = await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_payg", provider: "anthropic" }).returning();
+    // It starts on the plan, then the owner moves it to pay-as-you-go with the second press.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: plan!.id }).where(eq(agents.id, eng.id));
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { fundingSourceId: payg!.id })).statusCode).toBe(409);
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { fundingSourceId: payg!.id, confirmFunding: true })).statusCode).toBe(200);
+    // Undoing that change is the owner's own act, so it goes straight back to the plan, not a raw 409.
+    const funding = ((await c.req("GET", `/api/agents/${eng.id}/history`)).json() as Array<{ c: { id: string; field: string; before: unknown; after: unknown } }>).find((h) => h.c.field === "funding")!;
+    expect(funding.c).toMatchObject({ before: plan!.id, after: payg!.id });
+    expect((await c.req("POST", `/api/agent-changes/${funding.c.id}/undo`)).statusCode).toBeLessThan(300);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ fundingSourceId: plan!.id });
+  });
+
+  it("refuses a pick when no source can pay for the model, instead of returning a source that cannot (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    // Only an OpenAI source: a Claude model can't be paid for by it, so a save that would need one is refused plainly.
+    await c.db.insert(fundingSources).values({ name: "OpenAI API", kind: "api_credit", provider: "openai" });
+    const [synthetic] = await c.db.insert(fundingSources).values({ name: "Synthetic", kind: "subscription", provider: "synthetic" }).returning();
+    await c.db.update(agents).set({ agentKind: "opencode", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic!.id }).where(eq(agents.id, eng.id));
+    // The model moves to a Claude one no source can pay for: the re-pick refuses instead of leaving the wrong source.
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { model: "claude-opus-4-5", agentKind: "claude" });
+    expect(r.statusCode).toBe(422);
+    expect(r.json().message).toContain("Settings → Funding");
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic!.id });
+  });
+
+  it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [fund] = await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_payg", provider: "anthropic" }).returning();
+    // Stored on a pay-as-you-go source; a model-only change keeps it (no subscription to move off), and undo must not re-pick it.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: fund!.id }).where(eq(agents.id, eng.id));
+    await c.req("PATCH", `/api/agents/${eng.id}`, { model: "claude-sonnet-4-5" });
+    const history = (await c.req("GET", `/api/agents/${eng.id}/history`)).json() as Array<{ c: { id: string; field: string } }>;
+    const model = history.find((h) => h.c.field === "model")!;
+    expect((await c.req("POST", `/api/agent-changes/${model.c.id}/undo`)).statusCode).toBeLessThan(300);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "claude-opus-4-5", fundingSourceId: fund!.id });
   });
 
   it("retires an agent: its open tickets and watches are freed, it can't get new work, and undo rehires it", async () => {

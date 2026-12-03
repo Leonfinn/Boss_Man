@@ -78,7 +78,7 @@ async function agent() {
   return c;
 }
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
-const toReview = async (id: string, extra: Record<string, unknown> = {}) => textOf(await (await agent()).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "review", summary: "Built it.", surfaces: "Board lane header", ...extra } }));
+const toReview = async (id: string, extra: Record<string, unknown> = {}) => textOf(await (await agent()).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "review", summary: "Built it. New words: none", surfaces: "Board lane header", ...extra } }));
 const stateOf = async (id: string) => (await ctx.db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
 
 describe("BOS-2511: a screen change at the move to review", () => {
@@ -140,11 +140,11 @@ describe("BOS-2511: a screen change at the move to review", () => {
   it("BOS-3094: refuses noVisualChange while a criterion asking for before and after screenshots isn't marked pass", async () => {
     const t = await ctx.ticket();
     await ctx.db.update(tickets).set({ acceptanceCriteria: ["Before and after screenshots of the board are attached"] }).where(eq(tickets.id, t.id));
-    const out = await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 fail: no shots yet." });
+    const out = await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 fail: no shots yet. New words: none" });
     expect(out).toContain("acceptance criteria ask for before and after screenshots");
     expect(out).toContain("screenshot.mjs --api (and --before");
     expect((await stateOf(t.id)).systemState).toBe("in_progress");
-    await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 pass: shots attached." });
+    await toReview(t.id, { noVisualChange: "only the aria-label wording changed", summary: "1 pass: shots attached. New words: none" });
     expect((await stateOf(t.id)).systemState).toBe("review");
   });
 
@@ -164,6 +164,34 @@ describe("BOS-2511: a screen change at the move to review", () => {
     const out = await toReview(c.id);
     expect((await stateOf(c.id)).systemState).toBe("review");
     expect(out).toContain("screen-change check (BOS-2511) was skipped");
+  });
+});
+
+// BOS-3283: a term the branch adds to owner-terms.ts is read from the branch's own copy of the file.
+describe("BOS-3283: New words at the move to review", () => {
+  const TERMS = "packages/shared/src/owner-terms.ts";
+  const ADDED = 'export const OWNER_TERMS = [\n  {\n    id: "velocity",\n    term: "Velocity",\n    meaning: "How many points a team finishes in a week.",\n    pattern: /\\bvelocity\\b/i,\n  },\n];';
+  const move = (id: string, words: string) => toReview(id, { summary: `Built it. New words: ${words}` });
+
+  it("takes a word the branch adds with a plain meaning, and refuses one in neither list", async () => {
+    ctx.runner.diff = { ...HANDLER, files: [...HANDLER.files, { path: TERMS, added: 6, removed: 0 }] };
+    ctx.runner.testText = ADDED;
+    const t = await ctx.ticket();
+    expect(await move(t.id, "gizmo")).toMatch(/"gizmo".*not in the owner terms list/);
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+    await move(t.id, "velocity");
+    expect((await stateOf(t.id)).systemState).toBe("review");
+  });
+
+  it("refuses the word when the branch leaves owner-terms.ts alone, or its copy can't be read", async () => {
+    ctx.runner.diff = HANDLER;
+    ctx.runner.testText = ADDED;
+    const t = await ctx.ticket();
+    expect(await move(t.id, "velocity")).toMatch(/not in the owner terms list/);
+    ctx.runner.diff = { ...HANDLER, files: [...HANDLER.files, { path: TERMS, added: 6, removed: 0 }] };
+    ctx.runner.testText = null;
+    expect(await move(t.id, "velocity")).toMatch(/not in the owner terms list/);
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
   });
 });
 

@@ -7,7 +7,8 @@ import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { checkJobs, checkResults, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiTarget, type CiTiming } from "./ci-publish.js";
+import { serverIsGoLive } from "./go-live-wait.js";
+import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, timedOutJobs, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiTarget, type CiTiming } from "./ci-publish.js";
 import { SAFE_TEST_PATH, repoRelative } from "./ci-flake.js";
 import type { CiRun, gitHostService } from "./git-hosts.js";
 
@@ -45,7 +46,21 @@ export type PreflightDeps = {
   log?: (line: string) => void;
   /** BOS-2880: settles a ticket held as "Being checked" once a run has ended (check-hold's settle); without it the agent is woken as before. */
   settleHold?: (ticketId: string) => PromiseLike<"released" | "bounced" | "waiting" | "none"> | "released" | "bounced" | "waiting" | "none";
+  /**
+   * BOS-3118: starts the merge of a ticket approved while this run went (review-holds pendingPreflight held it, since the
+   * merge's own push to the same bossman-ci branch would cancel this run). Without it the release sweep does it a little later.
+   */
+  releaseHolds?: (ticketId: string) => PromiseLike<unknown> | unknown;
 };
+
+/**
+ * BOS-3262: GitHub's CI before review only for the company whose merges this server deploys. Which files need it
+ * (touchesGithubOnlyJobs) is a list of Boss Man's own folders and images; another company's repo has its own CI, which
+ * its merge gate already waits for. Another company gets no context, so its project can't run the early jobs.
+ */
+export function homeCompanyOnly<T>(db: Db, context: (t: { id: string; companyId: string; projectId: string }) => Promise<T | null>) {
+  return async (t: { id: string; companyId: string; projectId: string }): Promise<T | null> => ((await serverIsGoLive(db, t.companyId)) ? context(t) : null);
+}
 
 /** BOS-2880: where GitHub's CI before review stands for a commit, as the "Being checked" hold reads it. */
 export type PreflightHoldState = { state: "none" | "passed" | "waiting" } | { state: "failed"; detail: string };
@@ -97,6 +112,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         return { passed: false, text: `GitHub replaced this CI run with a newer one on the same branch (${short(o.newerSha)}), so no test failed. Ask again with request_check.` };
       case "cancelled":
         return { passed: false, text: `GitHub cancelled the CI run${o.runs.length ? ` (${o.runs.join(", ")})` : ""}${o.rerunTried ? " again after one re-run" : ""}, so no test failed. Ask again with request_check; if it keeps happening, tell the CEO.` };
+      case "timed_out":
+        return { passed: false, text: `GitHub CI ran out of time: ${timedOutJobs(o.jobs)} was reached on GitHub's machine${o.rerunTried ? ", on the first run and again on its one re-run" : ", and Boss Man's token couldn't re-run it"}. No test failed. Ask again with request_check; if it keeps happening, tell the CEO (the job's timeout-minutes in the GitHub workflow file may be too short).` };
       case "failed": {
         const found = await deps.hosts.failures(ctx.target.cfg, ctx.target.token, o.status.failed).catch(() => []);
         const listed = found.length ? found : o.status.failed.map((run) => ({ run, lines: [] as string[] }));
@@ -193,6 +210,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       .finally(async () => {
         await ctx.unpublish().catch(() => undefined);
         if (running.get(t.id)?.done === done) running.delete(t.id);
+        // BOS-3118: only now, with the result recorded and the branch removed, may a merge held for this run push its own.
+        await Promise.resolve(deps.releaseHolds?.(t.id)).catch(() => undefined);
       });
     running.set(t.id, { head, done });
     return true;
@@ -227,10 +246,15 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   async function settleWaiting(ticketId: string): Promise<"started" | "skipped" | "waiting" | "none"> {
     const w = await latest(ticketId, PREFLIGHT_WAITING_KIND);
     if (!w?.sha || !w.detail) return "none";
-    for (const k of [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_SKIPPED_KIND]) {
+    for (const k of [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND]) {
       const r = await latest(ticketId, k, w.sha);
       if (r && r.at >= w.at) return "none"; // already dealt with
     }
+    // BOS-3141: a skip is not final. A quick check that timed out (or failed) on this commit skips GitHub's run, but a later
+    // pass on the same commit or tree (quick or full, both pre_review jobs) starts it; without this the only way out was a new
+    // commit, which resets the reviews. Still no pass: the skip stands and is not recorded again.
+    const skipped = await latest(ticketId, PREFLIGHT_SKIPPED_KIND, w.sha);
+    const wasSkipped = !!skipped && skipped.at >= w.at;
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     if (!t || (t.systemState !== "in_progress" && t.systemState !== "review")) return "none";
     const { agentId, tree, needsMain } = parseWaiting(w.detail);
@@ -240,13 +264,14 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       const ctx = await deps.context(t).catch(() => null);
       if (!ctx) return "waiting"; // no runner yet: the recovery sweep tries again
       if (!launch(t, agentId, w.sha, ctx, needsMain)) return "waiting"; // runner without main's workflows: the recovery sweep tries again
-      await record(db, { companyId: t.companyId, ticketId, kind: PREFLIGHT_ACTIVITY, summary: `The quick check passed on ${short(w.sha)}, so GitHub's CI jobs were started for it.` }).catch(() => undefined);
+      await record(db, { companyId: t.companyId, ticketId, kind: PREFLIGHT_ACTIVITY, summary: `${wasSkipped ? "A later check" : "The quick check"} passed on ${short(w.sha)}, so GitHub's CI jobs were started for it.` }).catch(() => undefined);
       return "started";
     }
+    if (wasSkipped) return "none";
     const last = jobs[0];
     if (!last || last.state === "queued" || last.state === "running") return "waiting";
     await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: w.sha, kind: PREFLIGHT_SKIPPED_KIND, passed: false, detail: `quick check ${last.state}` });
-    await record(db, { companyId: t.companyId, ticketId, kind: PREFLIGHT_ACTIVITY, summary: `GitHub's CI jobs before review were NOT started for ${short(w.sha)}: the quick check on that commit ${last.state === "failed" ? "failed" : `did not pass (${last.state})`}. Fix it and commit; GitHub's run starts once the quick check passes on the new commit (ask again with request_check).` }).catch(() => undefined);
+    await record(db, { companyId: t.companyId, ticketId, kind: PREFLIGHT_ACTIVITY, summary: `GitHub's CI jobs before review were NOT started for ${short(w.sha)}: the quick check on that commit ${last.state === "failed" ? "failed" : `did not pass (${last.state})`}. Fix it and commit, or if it only ran out of time, ask again with request_check: GitHub's run starts once a check passes on the commit.` }).catch(() => undefined);
     return "skipped";
   }
 
@@ -388,7 +413,10 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       const tree = d.tree;
       if (!(await quickJobs(t, d.head, tree)).some((j) => j.state === "passed")) {
         const w = await latest(t.id, PREFLIGHT_WAITING_KIND, d.head);
-        if (!w) await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: d.head, kind: PREFLIGHT_WAITING_KIND, passed: false, detail: touchesWorkflows(paths) ? `${agentId}|${tree ?? ""}|${WORKFLOW_MARK}` : tree ? `${agentId}|${tree}` : agentId });
+        // BOS-3141: a commit whose run was skipped (its quick check timed out or failed) and is checked again waits afresh, so the
+        // "Being checked" hold and the move to review read "waiting" for the new check instead of the old skip.
+        const skipped = w ? await latest(t.id, PREFLIGHT_SKIPPED_KIND, d.head) : undefined;
+        if (!w || (skipped && skipped.at >= w.at)) await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: d.head, kind: PREFLIGHT_WAITING_KIND, passed: false, detail: touchesWorkflows(paths) ? `${agentId}|${tree ?? ""}|${WORKFLOW_MARK}` : tree ? `${agentId}|${tree}` : agentId });
         return "This branch changes CI or image files, so GitHub's own CI jobs run on it too, but only after your quick check passes on this exact commit (a red GitHub run on unfinished work only sends the owner a failure notice). If the quick check fails, GitHub's run is skipped and the ticket says so. If your code is finished, move the ticket to review now: it waits there as \"Being checked\" and the reviews open when both pass. You are woken only if one fails; do not poll. If GitHub's jobs truly don't apply, ask again with ciNotApplicable and a reason.";
       }
       launch(t, agentId, d.head, ctx, touchesWorkflows(paths));
@@ -417,8 +445,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       const w = await latest(t.id, PREFLIGHT_WAITING_KIND, d.head);
       if (w && !r) {
         const skipped = await latest(t.id, PREFLIGHT_SKIPPED_KIND, d.head);
-        return skipped
-          ? "GitHub's CI jobs were not started because the quick check on this commit did not pass. Fix it, commit, and run request_check again."
+        return skipped && skipped.at >= w.at
+          ? "GitHub's CI jobs were not started because the quick check on this commit did not pass. Fix it and commit, or if it only ran out of time, run request_check again: a pass on this commit starts them."
           : "GitHub's CI jobs start as soon as the quick check passes on this commit. Wait to be woken, then move it to review.";
       }
       return r

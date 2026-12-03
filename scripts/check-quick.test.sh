@@ -10,7 +10,7 @@ t="$(mktemp -d)"; holder=""; trap '[ -z "$holder" ] || kill "$holder" 2>/dev/nul
 fail() { echo "FAIL: $*"; exit 1; }
 
 repo="$t/repo"; mkdir -p "$repo/scripts" "$t/bin"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/shell-tests-for-changes.sh" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$repo/scripts/"
 cat >"$repo/scripts/check-shell.sh" <<'S'
 #!/usr/bin/env bash
 echo "check-shell" >>"$LOG"
@@ -38,6 +38,8 @@ if [ "$1" = "-p" ]; then
   case "$2" in *apps/web*) echo @boss-man/web;; *apps/server*) echo @boss-man/server;; *apps/site*) echo @boss-man/site;; *packages/shared*) echo @boss-man/shared;; *) echo @boss-man/other;; esac
   exit 0
 fi
+# BOS-3145: broad() counts the related tests through the import graph; that script always runs for real, unlogged.
+if [[ "${1:-}" == *related-tests-count.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
@@ -80,6 +82,8 @@ logged "pnpm --filter @boss-man/web exec vitest related --run src/a.ts" "web"
 logged "pnpm --filter @boss-man/web build" "web"
 notlogged "@boss-man/server" "web"
 notlogged "check-shell" "web"
+# BOS-3241: the log names this machine's awk, so a stale check machine can be told from broken code.
+grep -q "^check machine: awk is " "$t/out" || fail "awk header line: $(cat "$t/out")"
 # BOS-2732: every branch checks its added proof files, and a failure names the step.
 logged "node scripts/check-proof-files.mjs origin/main" "proof files step"
 grep -q "^PASS  no added proof files" "$t/out" || fail "proof files PASS line: $(cat "$t/out")"
@@ -236,6 +240,10 @@ wr() { mkdir -p "$repo/$(dirname "$1")"; printf '%s\n' "$2" >"$repo/$1"; }
 wr apps/server/test/ratchet.test.ts 'import { readFileSync } from "node:fs"; const root = new URL(".", import.meta.url); readFileSync(root);'
 wr apps/server/test/plain.test.ts 'import { readFileSync } from "node:fs"; readFileSync("/tmp/fixture-made-by-the-test");'
 wr apps/server/test/locate-only.test.ts 'const here = __dirname; it("x", () => here);'
+# BOS-3360: vitest runs from the package folder, so a literal relative path is a repo read (the decision-card writers guard).
+wr apps/server/test/writers.test.ts 'import { readFileSync } from "node:fs"; readFileSync("src/services/decisions.ts", "utf8");'
+# shellcheck disable=SC2016  # the ${p} is TypeScript, written into the file as it stands
+wr apps/server/test/built-path.test.ts 'import { readFileSync } from "node:fs"; const p = "/tmp/x"; readFileSync(`${p}.br`);'
 wr apps/web/test/scan.ts 'import { readdirSync } from "node:fs"; export const SRC = new URL("..", import.meta.url); readdirSync(SRC);'
 wr apps/web/test/inventory.test.ts 'import { SRC } from "./scan"; it("x", () => SRC);'
 wr apps/web/test/shell-layout.test.ts 'import { launch } from "./real-page"; await launch();'
@@ -258,15 +266,16 @@ notlogged "ratchet.test.ts" "hand run whole-repo"
 # At the gate: the server's reading tests run, as one named-file run from the package; a test that reads only its own fixture
 # and a test that only finds its folder do not.
 run 0 "the gate runs the whole-repo tests of a touched package" env BOSSMAN_MERGE_CHECK=1
-logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate server"
+logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts" "gate server"
 notlogged "plain.test.ts" "gate server plain"
+notlogged "built-path.test.ts" "gate server built path"
 notlogged "locate-only.test.ts" "gate server locate-only"
 notlogged "@boss-man/web exec vitest run" "gate untouched web package"
 # BOS-1789 criterion 2: the test that imports a reading helper through an alias, two folders down and through a second helper is picked up.
 logged "test/aliased.test.ts" "aliased nested helper"
 # Criterion 1 (the other side): a server change does not run the runner test whose helper reads apps/web.
 notlogged "via-helper.test.ts" "gate server change, runner test reads web"
-wrt "PASS  whole-repo tests (apps/server, 3 files)" "gate PASS line"
+wrt "PASS  whole-repo tests (apps/server, 4 files)" "gate PASS line"
 # CHECK_QUICK_WHOLE_REPO=1 asks for them in a hand run.
 run 0 "a hand run can ask for them" env CHECK_QUICK_WHOLE_REPO=1
 logged "pnpm --filter @boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "asked for"
@@ -539,6 +548,31 @@ g checkout -q -B few origin/main
 many=(); for i in $(seq 1 15); do many+=("apps/server/src/m$i.ts"); done; commit "${many[@]}"
 run 0 "15 files is not broad" env
 logged "vitest related" "15 files"
+# BOS-3145: a short list is broad when what it reaches through imports is over CHECK_QUICK_BROAD_TESTS tests (db/schema.ts
+# reached 587 server tests, and five pre-review checks ran out of time on it). Its nearest tests run instead; the gate runs all.
+g checkout -q -B fanout origin/main
+wr apps/server/src/db/schema.ts 'export const t = 1;'
+wr apps/server/src/svc.ts 'import { t } from "./db/schema.js"; export const s = t;'
+for i in 1 2 3 4; do wr "apps/server/test/s$i.test.ts" 'import { t } from "../src/db/schema.js";'; done
+wr apps/server/test/svc.test.ts 'import { s } from "../src/svc.js";'
+g add -A; g commit -q -m base; g update-ref refs/remotes/origin/main HEAD
+commit apps/server/src/db/schema.ts apps/server/src/svc.ts
+run 0 "under the limit: not broad" env
+logged "vitest related --run src/db/schema.ts src/svc.ts" "fan-out under the limit"
+run 0 "fan-out over the limit, hand run" env CHECK_QUICK_BROAD_TESTS=4 CHECK_QUICK_HUB_TESTS=3
+grep -qF "SKIP related tests: too broad for a hand run, the merge gate runs them (apps/server;" "$t/out" || fail "fan-out: no SKIP line: $(cat "$t/out")"
+grep -qF "INFO  the nearest tests run instead: 1 (" "$t/out" || fail "fan-out: no near line: $(cat "$t/out")"
+notlogged "vitest related" "fan-out over the limit"
+logged "pnpm --filter @boss-man/server exec vitest run test/svc.test.ts" "near tests: schema.ts is a hub, svc.ts's direct test runs"
+run 0 "fan-out, pre-review check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_BROAD_TESTS=4 CHECK_QUICK_HUB_TESTS=3
+grep -q "^PASS  tests near @boss-man/server changes (1 files)" "$t/out" || fail "pre-review fan-out: no near step: $(cat "$t/out")"
+notlogged "vitest related" "pre-review fan-out"
+run 0 "fan-out, merge gate" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_BROAD_TESTS=4
+logged "vitest related --run src/db/schema.ts src/svc.ts" "merge gate runs the whole related list"
+notlogged "exec vitest run test/svc.test.ts" "merge gate: no near run"
+run 0 "fan-out, cap" env CHECK_QUICK_BROAD_TESTS=4 CHECK_QUICK_NEAR_MAX=2
+grep -qF "INFO  the nearest tests run instead: 2 of 5 (CHECK_QUICK_NEAR_MAX)" "$t/out" || fail "fan-out cap: $(cat "$t/out")"
+logged "exec vitest run test/s1.test.ts test/s2.test.ts" "cap keeps the first by path"
 
 # A fresh tree with no node_modules (BOS-952: the server-owned check queue runs check-quick in a new worktree) installs the
 # packages first, before typecheck, the related tests and the web build; a tree that has node_modules does not.
@@ -776,7 +810,7 @@ grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "conflict: mer
 
 # BOS-2484: the report-only squeeze. A fresh repo with a stub scripts/squeeze-test.sh that logs its file and answers by name.
 repo="$t/sq"; mkdir -p "$repo/scripts"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/shell-tests-for-changes.sh" "$here/squeeze-skip.txt" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/squeeze-skip.txt" "$repo/scripts/"
 cp "$t/repo/scripts/check-shell.sh" "$repo/scripts/"
 cat >"$repo/scripts/squeeze-test.sh" <<'S'
 #!/usr/bin/env bash

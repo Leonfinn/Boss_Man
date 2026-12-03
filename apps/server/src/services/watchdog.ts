@@ -4,7 +4,7 @@
 // allowed actions run here too, so the hourly cap, the log and undo hold whichever way they're
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, or, sql } from "drizzle-orm";
-import { GO_LIVE_WAIT_MAX_MS, currentReportSamples, handOverRefusal, watchEndsAt, splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { GO_LIVE_WAIT_MAX_MS, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import type { AlertInput } from "./alert-ladder.js";
@@ -22,6 +22,7 @@ import type { Embedder } from "./wiki-semantic.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
 import { busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
 import { heldTicketIds } from "./review-holds.js";
+import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
@@ -344,12 +345,29 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const holdEnds = new Map<string, number>();
     for (const h of await db.select({ ticketId: reviewHolds.ticketId, closedAt: reviewHolds.closedAt }).from(reviewHolds).where(and(inArray(reviewHolds.ticketId, ids), isNotNull(reviewHolds.closedAt))))
       holdEnds.set(h.ticketId, Math.max(holdEnds.get(h.ticketId) ?? 0, h.closedAt!.getTime()));
+    // BOS-3154: a review-loop escalation the CEO has taken up (the Scrum Master's escalate, or Boss Man's after two snoozes) or a
+    // review-loop card that was answered settles the loop: only send-backs after it count, so it does not fire again on the same ones.
+    const settledAt = new Map<string, number>();
+    const settle = (ticketId: string | null, at: Date | null) => {
+      if (ticketId && at) settledAt.set(ticketId, Math.max(settledAt.get(ticketId) ?? 0, at.getTime()));
+    };
+    for (const a of await db
+      .select({ ticketId: watchdogActions.ticketId, createdAt: watchdogActions.createdAt })
+      .from(watchdogActions)
+      .innerJoin(watchdogFlags, eq(watchdogFlags.id, watchdogActions.flagId))
+      .where(and(inArray(watchdogActions.ticketId, ids), eq(watchdogFlags.rule, "review_loop"), inArray(watchdogActions.kind, ["escalate", "auto_escalate"]), isNull(watchdogActions.undoneAt), notRecorded)))
+      settle(a.ticketId, a.createdAt);
+    for (const d of await db
+      .select({ context: decisions.context, answeredAt: decisions.answeredAt })
+      .from(decisions)
+      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), sql`${decisions.context}->>'type' = 'review_loop'`, isNotNull(decisions.answeredAt))))
+      settle((d.context as { ticketId?: string }).ticketId ?? null, d.answeredAt);
     const bounces = new Map<string, number>();
     for (const r of await db
       .select({ ticketId: ticketReviews.ticketId, createdAt: ticketReviews.createdAt })
       .from(ticketReviews)
       .where(and(inArray(ticketReviews.ticketId, ids), eq(ticketReviews.verdict, "changes_requested"))))
-      if (r.createdAt.getTime() > (holdEnds.get(r.ticketId) ?? 0)) bounces.set(r.ticketId, (bounces.get(r.ticketId) ?? 0) + 1);
+      if (r.createdAt.getTime() > Math.max(holdEnds.get(r.ticketId) ?? 0, settledAt.get(r.ticketId) ?? 0)) bounces.set(r.ticketId, (bounces.get(r.ticketId) ?? 0) + 1);
     const runRows = await db
       .select({ id: runs.id, ticketId: runs.ticketId, agentId: runs.agentId, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome })
       .from(runs)
@@ -459,8 +477,21 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     // BOS-2875: a ready ticket whose assignee is at their in-progress limit is queued behind the tickets that fill it (the WIP
     // counting rule: in progress and able to move). Computed only for the ready tickets the "unstarted" rule can look at.
     const queuedBehind = await queuedBehindByTicket(db, rows.filter((r) => r.systemState === "ready" && r.assigneeAgentId && releasedAt(r)), c?.prefix, (await readWipLimits(db)).agent);
+    // BOS-3143: a ticket held before review by the same-file hold is held for the tickets whose merge it waits on, not stalled.
+    const heldBehind = new Map<string, string[]>();
+    for (const r of rows) {
+      if (r.systemState !== "ready" && r.systemState !== "blocked") continue;
+      const mine = depRows.filter((d) => d.dep.blockedTicketId === r.id && d.dep.blockerTicketId && !ticketBlockerFinished({ ticketState: d.holderState, mergeCommit: d.holderMergeCommit, until: d.dep.until }));
+      if (!mine.length) continue;
+      const overlap = await overlapHoldBlockers(db, r.id);
+      const ids = mine.map((d) => d.dep.blockerTicketId!).filter((id) => overlap.has(id));
+      if (!ids.length) continue;
+      const nums = await db.select({ number: tickets.number }).from(tickets).where(inArray(tickets.id, ids));
+      heldBehind.set(r.id, nums.map((n) => ticketRef(c?.prefix, n.number) ?? `#${n.number}`));
+    }
     const snapTickets: SnapTicket[] = rows.map((r) => ({
       queuedBehind: queuedBehind.get(r.id),
+      heldBehind: heldBehind.get(r.id),
       id: r.id,
       state: r.systemState,
       assigneeAgentId: r.assigneeAgentId,
@@ -468,8 +499,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       stateChangedAt: r.stateChangedAt,
       blockedUntil: r.blockedUntil,
       // Waiting for go-live (BOS-1021) is a plan, not a stall; after GO_LIVE_WAIT_MAX_MS nobody may have deployed, so it counts again.
-      // BOS-1907: a merged ticket is quiet until its watch ends (the agent's date, else 14 days after go-live); then the usual hand-offs apply.
-      watching: !!r.mergeCommit && (watchEndsAt(r)?.getTime() ?? 0) > now().getTime(),
+      // DR-080 step B: a watching ticket is skipped by state in watchdog-rules; no derived "watching" flag is sent.
       scheduled: !!r.monitorAt || (!!r.goLiveWait && !!r.goLiveWaitSince && Date.now() - r.goLiveWaitSince.getTime() < GO_LIVE_WAIT_MAX_MS) || (!!r.assigneeAgentId && waiting.has(`${r.assigneeAgentId}:${r.id}`)),
       awaitingPlan: r.planFirst && !r.planApprovedAt,
       withOwner: withOwner.has(r.id),
@@ -739,6 +769,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         .where(
           and(
             eq(tickets.companyId, c.id),
+            // watching: no (DR-080): the watchdog skips a watching ticket entirely.
             inArray(tickets.systemState, ["in_progress", "blocked", "review"]),
             isNotNull(tickets.assigneeAgentId),
             or(isNotNull(tickets.monitorAt), isNotNull(tickets.blockedUntil)),

@@ -2,8 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, costEvents, fundingSources, runs } from "../src/db/schema.js";
-import { backInBandReason, BACK_IN_BAND_RUNS, checkEndedRun, costCheckKey, raiseCostAlert, summarizeCostChecks } from "../src/services/cost-check.js";
+import { agents, companies, costEvents, fundingSources, projects, runs, tickets } from "../src/db/schema.js";
+import { backInBandReason, BACK_IN_BAND_RUNS, checkEndedRun, costCheckKey, listFlaggedRuns, raiseCostAlert, summarizeCostChecks } from "../src/services/cost-check.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
@@ -103,5 +103,26 @@ describe("costCheckKey: one alert key per company", () => {
     expect(costCheckKey("example-co")).toBe("cost-out-of-band:example-co");
     expect(costCheckKey("")).toBe("cost-out-of-band:");
     expect(costCheckKey("example-co")).not.toBe(costCheckKey("example-co-2"));
+  });
+});
+
+// BOS-3208: the flagged runs could not be read before; they are now listable with agent, ticket, model and cost.
+describe("listFlaggedRuns", () => {
+  it("lists only out-of-band runs, newest first, with agent, ticket, model and recorded cost", async () => {
+    const [agent] = await db.insert(agents).values({ companyId, name: "Moony", role: "worker", agentKind: "claude" }).returning();
+    const [project] = await db.insert(projects).values({ companyId, name: "Site" }).returning();
+    const [ticket] = await db.insert(tickets).values({ companyId, projectId: project!.id, title: "Work", number: 42 }).returning();
+    await db.update(companies).set({ ticketPrefix: "DEV" }).where(eq(companies.id, companyId));
+    const flagged = await endedRun(24_000_000, "claude-sonnet-5-5", new Date("2026-11-20T10:00:00Z"));
+    await db.update(runs).set({ agentId: agent!.id, ticketId: ticket!.id }).where(eq(runs.id, flagged));
+    await checkEndedRun(db, flagged); // out of band
+    const ok = await endedRun(3_000_000, "claude-sonnet-5-5", new Date("2026-11-21T10:00:00Z"));
+    await checkEndedRun(db, ok); // in band: left out
+    const skim = await endedRun(24_000_000, "qwen3:8b", new Date("2026-11-22T10:00:00Z"));
+    await checkEndedRun(db, skim); // skipped: no list price, left out
+
+    const rows = await listFlaggedRuns(db, eq(runs.companyId, companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: flagged, agent: "Moony", ticket: "DEV-42", model: "claude-sonnet-5-5", recordedMicros: 24_000_000 });
   });
 });

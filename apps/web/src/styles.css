@@ -352,7 +352,18 @@ p { margin: 0; }
 .lane-title .mono { font-size: 12px; color: var(--muted); white-space: nowrap; flex: none; }.lane-title .count-badge { color: var(--side); }
 .lane-empty { margin: 0; font-size: 13px; color: var(--muted); }
 .lane-hint { font-size: 12px; color: var(--muted); }
+/* BOS-3159: the Merged lane's hint is one line; the meanings open behind "What's this?" The shared details rule makes
+   a summary 14 px and 44 px tall on touch; here it is the hint line it replaces (12 px, the arrow beside it), so the
+   closed hint stays one small line and the lane's first card shows on a phone. */
+.lane-watch-help > summary { cursor: pointer; display: block; min-height: 0; padding: 0; font-size: 12px; line-height: 18px; color: var(--muted); }
+.lane-watch-help > summary::before { content: "▸"; flex: none; width: 1.1em; }
+.lane-watch-help[open] > summary::before { content: "▾"; }
+.lane-watch-help-body { display: block; margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+/* The phone 44 px tap-target rule (details > summary, ~line 1391) does not apply to this one-line hint. */
+@media (pointer: coarse), (max-width: 640px) { .lane-watch-help > summary { min-height: 0; } }
 .lane-head .lane-oldest { white-space: nowrap; }
+/* BOS-3164: a strip link puts the lane's heading at the top of the screen, so its first card shows below it. */
+.lane, .lane-head h2 { scroll-margin-top: 12px; }
 /* BOS-2934: "N waiting for go-live · M watching": each count stays whole on a narrow lane. */
 /* A wrapping flex row, not inline text: Chrome took no line break at the space beside a nowrap count, so with a wider
    fallback font (GitHub's runners) the whole line ran past the lane. Here each count is its own item and wraps whole. */
@@ -363,6 +374,11 @@ p { margin: 0; }
 .lane.parked { background: transparent; border: 1px dashed var(--line-strong); }
 .lane.parked h2 { color: var(--muted); }
 .lane.parked .ticket, .ticket.quietcard { box-shadow: none; background: transparent; border-style: dashed; }
+/* BOS-3106: the Blocked lane's groups ("7 wait on BOS-2890 (in review)"). The heading wraps on a narrow lane; cards keep the lane's gap. */
+.block-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.block-group + .block-group { margin-top: 6px; }
+.block-group-head { margin: 0; font-size: 12px; font-weight: 600; color: var(--muted); overflow-wrap: anywhere; }
+.block-group.fault .block-group-head { color: var(--red-ink, var(--head)); }
 .lane h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .lane .show-more { align-self: stretch; min-height: 40px; }
 @media (pointer: coarse) { .lane .show-more { min-height: 44px; } }
@@ -467,6 +483,17 @@ table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 600p
 th, td { padding: 12px 16px; text-align: left; }
 thead th { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; font-weight: 500; color: var(--muted); text-transform: uppercase; }
 tbody tr { border-top: 1px solid var(--line); }
+/* A table that, on a phone, stacks each row as label/value lines instead of scrolling sideways past the screen
+   edge with nothing to say so (BOS-3137: the ticket page's Checks and State history). Each td carries data-label;
+   a cell with nothing in it (.stack-empty) is left out rather than shown as a bare label. */
+@media (max-width: 640px) {
+  table.stack-table { min-width: 0; }
+  table.stack-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  table.stack-table tbody tr { display: block; padding: 8px 0; }
+  table.stack-table td { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 8px; padding: 2px 0; min-width: 0; overflow-wrap: anywhere; }
+  table.stack-table td::before { content: attr(data-label); color: var(--muted); font-size: 13px; }
+  table.stack-table td.stack-empty { display: none; }
+}
 
 /* On a phone the sidebar becomes a compact bar above the page. */
 @media (max-width: 640px) {
@@ -760,7 +787,9 @@ details > summary { cursor: pointer; font-size: 14px; }
 .chat-form textarea { flex: 1; min-height: 64px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; resize: vertical; background: var(--field); color: var(--ink); }
 @media (max-width: 640px) {
   .chat-log { padding: 14px; }
-  .chat-form { padding: 0 14px 14px; }
+  .chat-form { padding: 0 14px 10px; }
+  .chat-form textarea { min-height: 44px; }
+  .messenger .chat-form { padding-top: 6px; }
 }
 
 /* Thinking trace (BOS-1368, design BOS-1367): the collapsible steps above an agent reply. */
@@ -899,10 +928,13 @@ button.preset-card { cursor: pointer; }
   .set-nav { gap: 10px; }
 }
 @media (min-width: 1200px) {
-  /* (BOS-1492) The front page: the three groups side by side, so all 14 pages are in view without scrolling. */
+  /* (BOS-1492) The front page: the three groups side by side, so all 14 pages are in view without scrolling.
+     (BOS-3256) Company (Purpose and toggles) is one page: it takes its own row under the three groups rather than
+     stretching a fourth column and squeezing the other three. */
   .set-nav-index { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px 24px; align-items: start; }
-  .set-nav-index .set-wizard, .set-nav-index .set-find { grid-column: 1 / -1; }
+  .set-nav-index .set-wizard, .set-nav-index .set-find, .set-nav-index .set-group-lead { grid-column: 1 / -1; }
   .set-nav-index ul { grid-template-columns: minmax(0, 1fr); }
+  .set-nav-index .set-group-lead ul { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 /* A touch screen gets 44 px rows even on a wide screen (BOS-1018 §5: 40 px rows, 44 px on touch). */
 @media (pointer: coarse) {
@@ -1383,6 +1415,11 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .ticket-props dd { margin: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; padding-top: 4px; }
 .ticket-props dd select { align-self: stretch; }
 .ticket-props select { width: 100%; min-height: 40px; }
+/* The Blocked form (BOS-3165): its box, date field and hint take the column's width instead of their own
+   229px, which ran past the panel's edge on a desktop and scrolled the page sideways. A text or date field
+   keeps its intrinsic width by default; `box-sizing` keeps the padding inside the width. */
+.ticket-props dd > div { min-width: 0; max-width: 100%; }
+.ticket-props dd > div > input { box-sizing: border-box; width: 100%; max-width: 100%; }
 .props-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .props-head .section-label { margin: 0; }
 #ticket-props-body { display: flex; flex-direction: column; gap: 8px; }
@@ -2137,3 +2174,38 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 /* The line's two parts on a phone are its own tap targets, as every other button is on touch (BOS-2811's bar). */
 .banner .linkish { align-self: center; }
 @media (max-width: 640px) { .connect-pick { min-height: 84px; } .connect-detail { padding: 12px; } .banner { flex-wrap: wrap; } .banner .linkish { min-height: 44px; padding: 4px 6px; } }
+
+/* BOS-3365: the site-wide update banner is one block of text (its link is inline, not a flex column),
+   and on a phone it is cut to two lines with a More button, so a waiting update never eats the page. */
+.update-banner { margin: 0 0 16px; }
+.update-banner > .banner { display: block; margin: 0 !important; }
+.update-banner-toggle { display: none; }
+.chat-find-toggle { display: none; }
+@media (max-width: 760px) {
+  /* Two lines, cut cleanly: no vertical padding (a clamp shows its next line inside padding), so the
+     amber box is drawn out by a spread shadow over a margin of the same size. */
+  .update-banner[data-open="no"] > .banner { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; padding-top: 0; padding-bottom: 0; margin: 10px 0 !important; box-shadow: 0 0 0 10px var(--amber-soft); }
+  .update-banner-toggle { display: block; min-height: 32px; padding: 0 6px; }
+  .update-banner { margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
+  .update-banner > .banner { flex: 1 1 auto; min-width: 0; }
+  .update-banner[data-open="no"] > .banner { -webkit-line-clamp: 1; margin: 8px 0 !important; box-shadow: 0 0 0 8px var(--amber-soft); }
+  .update-banner[data-open="yes"] { flex-wrap: wrap; }
+  .update-banner-toggle { flex: none; }
+  /* The message box is one line with Attach and Send beside it, so the list keeps the height. */
+  .messenger .chat-form { flex-wrap: nowrap; align-items: center; gap: 6px; padding-top: 6px; padding-bottom: 6px; }
+  .messenger .chat-form textarea { flex: 1 1 0; min-width: 0; min-height: 44px; height: 44px; resize: none; }
+  .messenger .chat-form .btn { padding-left: 10px; padding-right: 10px; min-height: 44px; flex: none; }
+  .messenger-chat { min-width: 0; }
+  .messenger-head > div { min-width: 0; flex: 1 1 auto; }
+  .messenger-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .messenger-head { gap: 6px; padding: 6px 10px; }
+  .messenger-head > div small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .messenger-head .btn { padding-left: 10px; padding-right: 10px; flex: none; }
+  .messenger-head .back { min-width: 36px; padding: 0; }
+  /* Chat on a phone: the page heading goes, and the find bar and Go to date open from a search button. */
+  .chat-page > .page-head { display: none; }
+  .chat-page { gap: 8px; }
+  .app > main:has(> .chat-page) { gap: 6px; padding-top: 12px; }
+  .chat-find-toggle { display: inline-block; min-height: 44px; min-width: 44px; padding: 0 8px; }
+  .messenger .chat-find[data-open="no"] { display: none; }
+}

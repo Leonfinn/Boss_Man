@@ -32,13 +32,14 @@ Release step: adding to this file is part of every release (Release Manager, on 
 6. The install guide's "Last tested on ..." line comes from the release's Install test, which starts when the Release
    workflow ends and takes 10 minutes or more, so the publish in step 5 shows the previous result. Before you finish the
    wake, check the new release (`gh release view v<version>`, or the releases page): it has an `install-result.json` file
-   once the test is done. Wait for it (schedule_check, do not poll). Since BOS-2787 the Install test's "site" job then
-   republishes the site by itself (scripts/republish-site-after-install.sh); check the live guide shows the new date,
-   version and minutes. Also read the release notes (`gh release view v<version>`) and the job (`gh run list
-   --workflow install-test.yml --limit 3`, then `gh run view <id>`): a failed or skipped republish shows there, as a
-   "Website republish FAILED" or "Website NOT republished" line and a red `site` job (a workflow cannot message Boss Man).
-   On either line, run `scripts/publish-site.sh` a second time yourself and, for "NOT republished", raise a ticket for
-   the Infrastructure Engineer to set up the "site" environment (docs/18-website.md). If the release title ends "(install test FAILED)", also raise a ticket for the CEO with
+   once the test is done. Wait for it (schedule_check, do not poll). Then republish the site yourself from the release's
+   commit with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:
+   publishes from this release's commit once its install test finishes (Boss Man), not from GitHub", and GitHub's own
+   "site" job runs only where the repository variable SITE_PUBLISH_IN_GITHUB is true); check the live guide shows the
+   new date, version and minutes. Where that variable is true, also read the release notes (`gh release view
+   v<version>`) and the job (`gh run list --workflow install-test.yml --limit 3`, then `gh run view <id>`): a failed
+   republish shows there as a "Website republish FAILED" line and a red `site` job (a workflow cannot message Boss Man);
+   run `scripts/publish-site.sh` a second time yourself. If the release title ends "(install test FAILED)", also raise a ticket for the CEO with
    `create_ticket` (project Development, risk high, size 1), saying which release failed. In the log entry say what the
    test gave (pass or fail, minutes) and whether the site was republished.
 7. Record the docs check, on every Monday docs-vs-code check (BOS-2667) as well as on a release wake: the Release
@@ -60,7 +61,21 @@ Release step: adding to this file is part of every release (Release Manager, on 
    the closing arrows. Replace the sha each time; never add a second line. The Release workflow (the weekly one and the
    button) refuses any commit that is after that sha and touched anything but docs (scripts/release-docs-paths.txt), has
    an older stage word in the docs, or has no new "What's new" entry, and it stops with a one-line reason.
-   The weekly run is Tuesday 10:00 UTC: record the check before then, or that week's release is refused.
+   The weekly run is Tuesday 10:23 UTC: record the check before then, or that week's release is refused.
+   Since BOS-3203 the line is read from main's newest commit, not from the commit being released, so it does not matter
+   what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
+   one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
+   that already holds them, and record that commit's sha. A sha from before the labels landed releases a commit with no
+   labels, and the label gate refuses it. Record only a commit whose GitHub CI passed and whose images are published
+   (the release ships that commit's images; a commit with none yet stops at the publish step). A pressed Release with
+   the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
+   when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
+   One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
+   commit whose workflow files differ from main's, so the run then stops and asks for a newer check. So on the evening
+   before the weekly run, and again just before anyone is told to press Release, run
+   scripts/release-docs-gate.sh newest-covered on an up-to-date main. A sha means the release will take it; a refusal
+   means record the check again on a newer commit (it names the reason). The check is good however many other merges
+   come after it.
 
 8. Label the week's entries, so the What's new page says which weekly version has each group of entries (BOS-2840, with the
    label format from 2/3 and the gate from BOS-2841). On every Monday docs-vs-code check (BOS-2667), work out the next
@@ -85,17 +100,43 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 688f2bc5a6c5f50810649a7cfa7af9e4bcec5d37 -->
+<!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
+
+## 2 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Each company now has a purpose: Code on git, Documents and wiki, Homelab and operations, or Media (preview). A new company picks it in the setup guide's second step. Choosing one fills in a list of toggles, such as whether the setup guide shows the git and checks steps and which roles the Hire form lists first. You can change each toggle on its own in Settings → Company → Purpose and toggles. Changing the purpose there first lists the toggles it would change, and nothing changes until you confirm. An existing company reads "Purpose: not set" and works exactly as before until you pick one.
+- Right after you pick a purpose, the setup guide offers a starter team on one card: a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer that is already running, plus the roles your purpose adds. Untick anyone you don't want, then choose **Hire the starter team**. The second reviewer reads medium-risk work, so it no longer waits for the CEO.
+- A company with a purpose now starts with a few regular jobs on its board, each made when the role that does it is on the team: the CEO's monthly spend check, a weekly cock-ups review on Mondays (the Senior Developer's once you hire one) with a "Cock-ups log" page in the Wiki, and the Product Manager's feature review every 48 hours, with a "Feature review log" page, and milestone review every 72 hours. Each waits in Backlog until it is first due. A job you delete does not come back, and a company with no purpose gets none until you pick one.
+- Reviews now fit the company's purpose. A Documents company's reviewer checks the facts, the brief and plain words, not tests. A Homelab company's reviewer checks the rollback, what else the change touches and whether it was checked on the real service. A Media company's reviewer checks the brief, rights and sources, and the hand-over link.
+- With a Documents, Homelab or Media purpose, a task in a project with no repository can't be closed until its review is approved. With any purpose picked, a feature's tasks that change no code also get the usability check: does it work in real use, on day 1 and a week on. Both are toggles in Settings → Company → Purpose and toggles.
+- Server health (Settings → Server and runner → Updates) now shows a Docker line: how much space images, rebuild leftovers, volumes and containers take, their change over 7 days, and how much can be freed. It is read once a day, on a server with the host deployer set up.
+- The daily disk warning now names the part that grew most, using the same names as Server health (for example "Rebuild leftovers +40.0 GB this week; 68.0 GB in all can be freed"). The figure that can be freed is for the whole part, not only this week's growth.
+- After you import a company, its dashboard shows one "Finish moving in" list instead of separate cards: the secrets to type in again, what pays for each agent, which agents to unpause, the network addresses its services need, and which parked tickets to release. Each step says where to go, ticks itself once it is done, and has a Skip; **Hide this list** puts the list away. A company imported before this change has no list.
+- Settings → Funding now counts what Boss Man itself spends on a paid API key, such as an OpenRouter key: the meaning search over the wiki, tickets and past answers, and the optional second opinion on permission cards. On the key's card these calls show under **Who used it, last 7 days** in their own group, **Boss Man itself (not an agent run)**, apart from your agents and projects. They also count in the card's total and in **Last 8 weeks**. A key whose card showed $0.00 while search was in use now shows that spend. Counting starts with this update; earlier calls are not added.
+
+## 1 December 2026
+
+**In image 0.1.0-beta.4**
+
+- On the Board, the Blocked lane now groups tickets by what they wait on (for example "7 wait on the database change", "11 wait on the next release"). A ticket waiting only to see a live result sits in a new "Watching" lane instead of Blocked, and leaves by itself when the result is read.
+- On a ticket's Status menu, only moves the server will accept are listed, and a refusal says why in plain words. A blocked task says at the top what it waits on (a task or an event), and a task parked until a date says "Parked until <date>".
+- On a phone, choosing a lane from the Board's strip brings that lane's heading to the top of the screen.
+- On Decisions, the "Merges are stuck" alarm sits above the cards, a withdrawn card is not listed under Answered, and a team alert that needs you is no longer folded under "Being handled by the team".
+- On Settings → Server and runner → Updates, the wrap-up banner names the Updates page and links to it.
+- On the Merge queue, a change waiting on GitHub's own checks says so beside "merge checks running", so it no longer looks idle.
+- A plan card's note now takes a pasted picture or an attached file, like a to-do card's.
 
 ## 28 November 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.4**
 
 - If you installed with the ready-made Docker images, Boss Man now backs up its database every day by itself, and keeps the newest 14. The "backup overdue" card closes on its own once the first backup is made. A copy stays on this machine, so copy it off now and then; the install guide now has copy-and-paste commands to copy the backups and the keys off, and to restore onto a fresh install. An install made before this change gets it by downloading the new `docker-compose.images.yml` from the release page and running the start command again.
 
 ## 27 November 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.4**
 
 - The first time you move around Boss Man with the keyboard on a computer (pressing Tab outside a text box, or Ctrl K), a small tip at the bottom left says "Boss Man has keyboard shortcuts. Press ? any time to see them." Press Show shortcuts to open the list, or Got it (or Escape) to close it. It shows once per login, in any browser. It never shows on a phone, or if you have unticked "Use single-letter keys" in Settings → Account → Keyboard shortcuts.
 - Pin the pages you open most. Press **Add to shortcuts** beside the title of any page inside Product, Team, Activity or Settings (for example Settings → Server and runner → Updates). The page then appears in a Shortcuts section at the top of the menu, on every device you sign in from. You can have up to 6. Press the button again, or Undo, to take it out. The menu is unchanged until you add one.
@@ -104,7 +145,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 26 November 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.4**
 
 - Keyboard shortcuts are easier to find. On a computer, press the keyboard button at the bottom of the menu, between Settings and Log out (or press ?), to see them, starting with the keys for the page you're on. Hover over a menu item to see its key, for example "Decisions (g then i)". Don't want single-letter keys, for example because you use voice control? Untick "Use single-letter keys" in Settings → Account → Keyboard shortcuts. The choice follows your login to every browser, and Ctrl K for search always works.
 - A new beta release now goes out by itself every Tuesday morning (10:00 UTC), with that week's changes in its notes, as long as the newest code has passed its checks and its images are ready. If there is nothing new or nothing ready, it skips that week. You don't need to press anything.
@@ -127,6 +168,9 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Opening a milestone on the Roadmap shows a "What's left" list: every unfinished ticket in it, grouped as Waiting for you, Held up, Needs a look, Running or Being built, with who has it and what it waits on. A ticket held only by one of your cards has an Open card button.
 - Each milestone on the Roadmap has a "CEO manages At risk" button, off by default. Turn it on and, when that milestone turns At risk or Late, the CEO is woken once to plan a remedy. It is not woken again while the status stays the same. A milestone with it off never wakes the CEO. "CEO manages At risk for all" turns it on for every milestone at once, and tells you first that each remedy costs a CEO run.
 - The milestone's "CEO manages At risk" buttons read plainly: "Turn it on" where it said "Take it on", and "Turn it off" where it said "Turning it off".
+
+**In image 0.1.0-beta.4**
+
 - When the CEO manages a milestone that is At risk or Late, the CEO's plan for it now shows on the Roadmap, just under the line that says why the milestone is at risk. The plan goes away by itself once the milestone is back on track.
 - After you answer a card and get its result, later corrections and updates about it also reach your chat, flagged, for 24 hours or until the matter is closed. A "still checking" note stays on the ticket.
 - On the Merge queue page, a change whose own check has passed and that is now waiting for GitHub's tests shows a blue "On GitHub" tag instead of a grey "Waiting", with how long it has been there. Its line says what time its check passed.

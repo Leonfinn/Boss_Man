@@ -7,7 +7,7 @@ import { LoadError } from "./LoadError";
 export type StateChange = { from: string | null; to: string; at: string };
 export type StateHistory = { state: string; complete: boolean; transitions: StateChange[] };
 
-const LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", review: "Review", done: "Done" };
+const LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "Review", done: "Done" };
 export const stateLabel = (s: string | null) => (s === null ? "New" : (LABEL[s] ?? s));
 
 /** "3 d 4 h", "2 h 5 min", "7 min", "40 s": two units at most. */
@@ -33,6 +33,7 @@ export function totals(list: StateChange[], now = Date.now()) {
     waiting: sum("backlog", "ready"),
     inProgress: sum("in_progress"),
     review: sum("review"),
+    watching: sum("watching"),
     blocked: sum("blocked"),
     sentBack: list.filter((c) => c.from === "review" && c.to === "in_progress").length,
     started: list.find((c) => c.to === "in_progress")?.at ?? null,
@@ -65,6 +66,7 @@ export function TicketStateHistory({ ticketId }: { ticketId: string }) {
               ["Backlog / Ready", spanText(t.waiting)],
               ["In progress", spanText(t.inProgress)],
               ["Review", spanText(t.review)],
+              ["Watching", spanText(t.watching)],
               ["Blocked", spanText(t.blocked)],
               ["Sent back", `${t.sentBack} time${t.sentBack === 1 ? "" : "s"}`],
               ["First started", t.started ? when(t.started) : "not yet"],
@@ -85,27 +87,35 @@ export function TicketStateHistory({ ticketId }: { ticketId: string }) {
         </p>
       )}
       <div style={{ overflowX: "auto" }}>
-        <table className="table" style={{ width: "100%" }}>
-          <thead>
-            <tr>
-              <th>When</th>
-              <th>Change</th>
-              <th>Stayed</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r, i) => (
-              <tr key={i} data-testid="state-history-row">
-                <td>{when(r.at)}</td>
-                <td>
-                  {stateLabel(r.from)} → {stateLabel(r.to)}
-                </td>
-                <td>{r.last ? `${spanText(r.ms)} so far` : spanText(r.ms)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <StateHistoryTable rows={rows} />
       </div>
     </details>
+  );
+}
+
+/** The fold's table; exported for the phone-width render test (ticket-tables-render.test.tsx). */
+export function StateHistoryTable({ rows }: { rows: ReturnType<typeof stays> }) {
+  // stack-table: on a phone each row stacks as label/value lines (BOS-3137).
+  return (
+    <table className="table stack-table" style={{ width: "100%" }}>
+      <thead>
+        <tr>
+          <th>When</th>
+          <th>Change</th>
+          <th>Stayed</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r, i) => (
+          <tr key={i} data-testid="state-history-row">
+            <td data-label="When">{when(r.at)}</td>
+            <td data-label="Change">
+              {stateLabel(r.from)} → {stateLabel(r.to)}
+            </td>
+            <td data-label="Stayed">{r.last ? `${spanText(r.ms)} so far` : spanText(r.ms)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }

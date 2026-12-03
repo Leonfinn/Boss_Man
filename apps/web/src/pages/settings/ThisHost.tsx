@@ -80,6 +80,13 @@ export function deployerScriptLine(s: { state: string; since?: string }): string
   return "unknown: this host's deployer is too old to report its version. A card in your queue has the copy steps.";
 }
 
+/** A report that has gone quiet, in plain words (BOS-2890): the owner should know the panel is no longer changing. */
+export function reportStaleLine(r: { ageMs: number; reportedAt: string }): string {
+  const mins = Math.max(0, Math.floor(r.ageMs / 60_000));
+  const age = mins < 120 ? `${mins} minutes` : `${Math.floor(mins / 60)} hours`;
+  return `The host stopped updating this report ${age} ago (last at ${when(r.reportedAt)}). It should update every minute, so the panel may be out of date. A server update that is running pauses it until it finishes; if none is running, Check for updates now usually wakes it, and otherwise the update service on the host needs looking at.`;
+}
+
 /** Settings → This host (BOS-419): what the host deployer reported, and the facts only the owner can confirm. */
 export function ThisHost() {
   const facts = usePoll((signal) => api<HostFactsView>("/api/host-facts", { signal }), 30_000, "host-facts");
@@ -118,6 +125,11 @@ export function ThisHost() {
           ? `What the host${d.hostName ? ` ${d.hostName}` : ""} last told Boss Man about itself, ${when(d.reportedAt)}. Agents' cards use these facts, so a card can't be raised while one it needs is missing.`
           : "The host hasn't reported yet. Once its deployer runs, its facts show up here."}
       </p>
+      {d.reportAge?.stale && (
+        <p className="muted" data-testid="host-report-stale" role="status" style={{ fontSize: 14 }}>
+          <strong>Worth a look:</strong> {reportStaleLine(d.reportAge)}
+        </p>
+      )}
       {d.deployerScript && d.deployerScript.state !== "none" && (
         <p data-testid="deployer-script" style={{ fontSize: 14 }}>
           <strong>Deployer script:</strong> {deployerScriptLine(d.deployerScript)}
@@ -138,6 +150,11 @@ export function ThisHost() {
             {trouble && (
               <span className="tag amber" data-testid="host-facts-problems">
                 {trouble}
+              </span>
+            )}
+            {d.reportAge?.stale && (
+              <span className="tag amber" data-testid="host-report-stale-tag">
+                Not updating
               </span>
             )}
           </button>
@@ -240,7 +257,7 @@ export function NetguardAllow() {
   return (
     <Section id="netguard-allow-h" title="Network guard">
       <p className="muted" style={{ fontSize: 14 }}>
-        Two lists: the addresses Boss Man opens for your runners by itself, and any extra addresses you added in your .env. This page only reports; it never changes .env.
+        The addresses Boss Man opens for your runners by itself, any extra addresses you added in your .env, and the extra addresses you open for one company at the bottom. The first two only report; this page never changes .env.
       </p>
       {r.mode === "off" && <p>The network guard is turned off (BOSSMAN_NETGUARD=off), so these lists aren't used.</p>}
       <h3 style={{ fontSize: 15, fontWeight: 600 }}>Allowed automatically</h3>
@@ -307,7 +324,117 @@ export function NetguardAllow() {
           {w}
         </p>
       ))}
+      <NetguardExtras />
     </Section>
+  );
+}
+
+export type ExtraView = { id: string; companyId: string; company: string; address: string; note: string; trusted: boolean; notAllowed: string | null };
+export type ExtrasView = { extras: ExtraView[]; companies: { id: string; name: string }[]; limits: { perCompany: number; noteLength: number } };
+type ExtraAnswer = { added?: string[]; removed?: string; sync: "sent" | "later" | "off" };
+
+/** What the owner is told once the server has saved a change, by what the launcher said (BOS-3267). */
+function extraSyncLine(what: string, sync: ExtraAnswer["sync"]): string {
+  if (sync === "sent") return `${what}. The runner reads it within about 15 seconds; nothing to rebuild or restart.`;
+  if (sync === "later") return `${what}. It is saved, but the runner couldn't be reached just now: it gets the list the next time it starts.`;
+  return `${what}. It is saved, but this server has no runner launcher, so nothing is sent.`;
+}
+
+/**
+ * Settings → Network guard → Extra addresses for a company (BOS-3267). The owner opens one home-network address (a NAS, Home
+ * Assistant, a router) for one company's runners only, with no .env edit and no runner rebuild. Only the owner can use it:
+ * agents ask on a card. The server refuses web addresses, ranges, wildcards, Boss Man's own services and public addresses.
+ */
+function NetguardExtras() {
+  const q = usePoll((signal) => api<ExtrasView>("/api/netguard-extras", { signal }), 60_000, "netguard-extras");
+  return q.data ? <NetguardExtrasPanel d={q.data} reload={q.reload} /> : null;
+}
+
+/** The list and the form, from what the server sent (exported so a browser test can lay out the real thing). */
+export function NetguardExtrasPanel({ d, reload }: { d: ExtrasView; reload: () => void }) {
+  const [companyId, setCompanyId] = useState("");
+  const [address, setAddress] = useState("");
+  const [note, setNote] = useState("");
+  const [dockerTick, setDockerTick] = useState(false);
+  const [needsTick, setNeedsTick] = useState(false);
+  const act = useAction();
+  const picked = companyId || d.companies[0]?.id || "";
+  const add = () =>
+    act.run(async () => {
+      try {
+        const r = await api<ExtraAnswer>(`/api/companies/${picked}/netguard-extras`, { method: "POST", body: { address, note, confirmDockerRange: dockerTick } });
+        setAddress("");
+        setNote("");
+        setDockerTick(false);
+        setNeedsTick(false);
+        reload();
+        return extraSyncLine(`Opened ${(r.added ?? []).join(", ")} for this company`, r.sync);
+      } catch (err) {
+        if ((err as { status?: number }).status === 409 && (err as Error).message.includes("Tick the box")) setNeedsTick(true);
+        throw err;
+      }
+    });
+  const remove = (x: ExtraView) =>
+    act.run(async () => {
+      const r = await api<ExtraAnswer>(`/api/netguard-extras/${x.id}`, { method: "DELETE" });
+      reload();
+      return extraSyncLine(`Closed ${r.removed ?? x.address} for ${x.company}`, r.sync);
+    });
+  return (
+    <div data-testid="netguard-extras">
+      <h3 id="netguard-extra-h" style={{ fontSize: 15, fontWeight: 600 }}>Extra addresses for a company</h3>
+      <p className="muted" style={{ fontSize: 14 }}>
+        Open one more address on your home network (a NAS, Home Assistant, a router) for one company's runners only. Type the address and port, like 192.168.1.50:8443, or several ports of one address, like 192.168.1.50:80,443. Web addresses, ranges, wildcards, Boss Man's own services and public addresses are refused. Agents can't add these: they ask on a card and you add it here.
+      </p>
+      {d.extras.length === 0 ? (
+        <p data-testid="netguard-extras-empty">No extra addresses yet.</p>
+      ) : (
+        <ul data-testid="netguard-extras-list" style={{ fontSize: 14, display: "flex", flexDirection: "column", gap: 6 }}>
+          {d.extras.map((x) => (
+            <li key={x.id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <span className="mono">{x.address}</span>
+              <span className="muted">· for {x.company}</span>
+              {x.note && <span className="muted">· {x.note}</span>}
+              {x.notAllowed && <span className="error" data-testid="netguard-extra-not-allowed">· {x.notAllowed}</span>}
+              <button type="button" className="btn" disabled={act.busy} aria-label={`Remove ${x.address} for ${x.company}`} onClick={() => void remove(x)}>
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {d.companies.length > 0 && (
+        <form
+          style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void add();
+          }}
+        >
+          <label htmlFor="netguard-extra-company">Company</label>
+          <select id="netguard-extra-company" value={picked} onChange={(e) => setCompanyId(e.target.value)}>
+            {d.companies.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+          <label htmlFor="netguard-extra-address">Address and port</label>
+          <input id="netguard-extra-address" className="mono" value={address} placeholder="192.168.1.50:8443" maxLength={300} onChange={(e) => setAddress(e.target.value)} />
+          <label htmlFor="netguard-extra-note">Note (optional)</label>
+          <input id="netguard-extra-note" value={note} maxLength={d.limits.noteLength} placeholder="NAS API" onChange={(e) => setNote(e.target.value)} />
+          {needsTick && (
+            <label style={{ flexBasis: "100%" }}>
+              <input type="checkbox" checked={dockerTick} onChange={(e) => setDockerTick(e.target.checked)} /> This is a real device on my network, not part of Boss Man.
+            </label>
+          )}
+          <button type="submit" className="btn primary" disabled={act.busy || !address.trim() || !picked}>
+            Add address
+          </button>
+        </form>
+      )}
+      {act.view}
+    </div>
   );
 }
 

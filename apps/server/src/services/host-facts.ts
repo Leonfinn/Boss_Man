@@ -15,6 +15,7 @@ import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import type { HostFacts, Ownership } from "./steps.js";
 import { FOLDER_ROLES } from "./steps.js";
+import type { DockerDf } from "./data-health.js";
 
 /** One folder's ownership as the host recorded it. Read with `stat` only: owner and group are names, mode is octal.
  * `roles` says what the host uses the folder for (BOS-541); folded to a single `role` below, which is what R6
@@ -80,6 +81,18 @@ const HostRecord = z.object({
     .catch(undefined),
   /** BOS-770: each BOSSMAN_NETGUARD_ALLOW line in .env, in file order, as its host:port entries (Compose uses only the last). */
   netguardEnv: z.object({ envFound: z.boolean().default(true), lines: z.array(z.array(z.string().regex(/^[A-Za-z0-9.-]{1,253}:\d{1,5}$/)).max(100)).max(16) }).optional().catch(undefined),
+  /** BOS-2919: Docker's disk use from `docker system df`, once a day. Each category has its size and reclaimable bytes;
+   * `probeWhy` says why it is missing. A record in another shape reads as absent, never as no record at all. */
+  docker: z
+    .object({
+      images: z.object({ size: z.number().int().nonnegative(), reclaimable: z.number().int().nonnegative() }).optional().catch(undefined),
+      buildCache: z.object({ size: z.number().int().nonnegative(), reclaimable: z.number().int().nonnegative() }).optional().catch(undefined),
+      volumes: z.object({ size: z.number().int().nonnegative(), reclaimable: z.number().int().nonnegative() }).optional().catch(undefined),
+      containers: z.object({ size: z.number().int().nonnegative(), reclaimable: z.number().int().nonnegative() }).optional().catch(undefined),
+      probeWhy: z.string().default("").optional(),
+    })
+    .optional()
+    .catch(undefined),
 });
 export type HostRecord = z.infer<typeof HostRecord>;
 
@@ -100,6 +113,10 @@ export const HOST_FACTS_KEY = "host_facts";
 export const OWNER_FACTS = ["network.publicAddress", "repo.deployKeyAdded"] as const;
 /** A report older than this is not used to merge add-on states (the deployer ticks every minute). */
 export const HOST_REPORT_FRESH_MS = 30 * 60_000;
+/** BOS-2890 review, item 5: the "This host" panel says the report has gone quiet once it is older than this. It is far
+ * under HOST_REPORT_FRESH_MS (the deployer ticks every minute) so the owner hears it while the facts are still used,
+ * and long enough that a deploy (which holds the deployer's lock, so its ticks stop until it ends) never trips it. */
+export const HOST_REPORT_STALE_MS = 15 * 60_000;
 
 const csv = (a: string[]) => a.join(",");
 /** One stopped container as the host reported it (BOS-986): its name, the state it is in, its exit code and since. */
@@ -148,6 +165,16 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
   if (r.phoneLogin) o["phoneLogin.openssl"] = String(r.phoneLogin.openssl);
   if (r.ntfy?.serverReach !== undefined) o["ntfy.serverReach"] = String(r.ntfy.serverReach);
   if (r.memory) { o["memory.totalKb"] = String(r.memory.totalKb); o["memory.availableKb"] = String(r.memory.availableKb); }
+  // BOS-2919: Docker's disk use per category (size and reclaimable bytes). Empty when a category wasn't reported.
+  if (r.docker) {
+    for (const [cat, v] of Object.entries({ images: r.docker.images, buildCache: r.docker.buildCache, volumes: r.docker.volumes, containers: r.docker.containers })) {
+      if (!v) continue;
+      o[`docker.${cat}.size`] = String(v.size);
+      o[`docker.${cat}.reclaimable`] = String(v.reclaimable);
+    }
+    // BOS-2919: why Docker's disk use is missing, the way repo.probeWhy works: empty when it was read.
+    if (r.docker.probeWhy) o["docker.probeWhy"] = r.docker.probeWhy;
+  }
   for (const [k, v] of Object.entries(r.addons ?? {})) o[`addon.${k}`] = v;
   for (const [check, fields] of Object.entries(r.checks ?? {}))
     for (const [k, v] of Object.entries(fields)) {
@@ -288,5 +315,32 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return { scriptSha: rec.facts["deployer.scriptSha"]?.value ?? "", repoSha: rec.facts["deployer.repoSha"]?.value ?? "", reportedAt: rec.reportedAt };
   }
 
-  return { read, hosts, serverHost, deployerScript, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv };
+  /** BOS-2890 review, item 5: is the "This host" report older than HOST_REPORT_STALE_MS? Read from the live file (not
+   * the kept record, which outlives a report that stops coming), so a stuck report is noticed on the panel rather than
+   * only when a card happens to want a fact. null when there is no report at all (the panel says that already) or it
+   * can't be read. `ageMs` is how old it is; the panel words it. */
+  async function reportAge(): Promise<{ ageMs: number; stale: boolean; reportedAt: string } | null> {
+    const r = await read();
+    if (!r?.writtenAt) return null;
+    const at = Date.parse(r.writtenAt);
+    if (!Number.isFinite(at)) return null;
+    const ageMs = Math.max(0, now().getTime() - at);
+    return { ageMs, stale: ageMs > HOST_REPORT_STALE_MS, reportedAt: r.writtenAt };
+  }
+
+  /** BOS-2919: Docker's disk use as the host last reported it (from `docker system df`), for the daily reading and the
+   * disk-trend warning. null when the report has no docker section (an older reporter, or Docker absent). */
+  async function dockerDf(): Promise<DockerDf | null> {
+    const r = await read();
+    if (!r?.docker) return null;
+    const { images, buildCache, volumes, containers } = r.docker;
+    const out: DockerDf = {};
+    if (images) out.images = images;
+    if (buildCache) out.buildCache = buildCache;
+    if (volumes) out.volumes = volumes;
+    if (containers) out.containers = containers;
+    return Object.keys(out).length ? out : null;
+  }
+
+  return { read, hosts, serverHost, deployerScript, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf };
 }

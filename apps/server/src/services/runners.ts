@@ -2,15 +2,15 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, recordsPlanCost, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
-import { checkEndedRun } from "./cost-check.js";
+import { checkEndedRun, checkUnpricedRun, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { redact } from "./error-buffer.js";
-import { costEvents, decisions, engagements, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
+import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
 
 /** How many times one event may fail with an unexplained (uncoded) error before it is stored, marked and acked (BOS-606). */
@@ -43,6 +43,7 @@ export const RUNNER_SETTLE_MS = 10 * 60_000;
 export function runnersService(db: Db, funding: ReturnType<typeof fundingService>) {
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
+  let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -120,6 +121,53 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       .where(and(isNull(notifications.readAt), sql`${notifications.decisionId} in (select ${decisions.id} from ${decisions} where coalesce(${decisions.context}->>'runId', '') = ${runId} and ${decisions.status} <> 'open')`));
     if (ended && ended.purpose !== "chat") await record(tx, { companyId: ended.companyId, agentId: ended.agentId, ticketId: ended.ticketId, kind: "run_ended", summary: `Run ended: ${ended.outcome ?? "ended"}`, at });
     return ended;
+  }
+
+  /**
+   * Adds one cost row to an ended run so its total matches list price when the agent tool's own counter priced the
+   * model at out-of-date rates (BOS-3312). Runs after `markEnded`, so the run's token counts are already stored. The
+   * per-turn `run.cost` rows are left as recorded. Same skips as the per-turn path: an infinite-model run spends no
+   * plan credits, and an unpriced provider's figure is not kept — but here the adjustment only ever applies to a run
+   * whose model has a list price, so `reconcileRunCost` itself returns null for those.
+   */
+  async function reconcileEndedRunCost(tx: Tx, runId: string, companyId: string, at: Date) {
+    const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
+    if (!run || !run.fundingSourceId) return;
+    if (isInfiniteModel(run.model)) return;
+    const delta = await reconcileRunCost(tx, runId);
+    if (delta === null) return;
+    const [eng] = run.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
+    const ticketId = run.ticketId ?? run.runTicketId;
+    const [ticketRow] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
+    // Engagement work is charged to the requester up to its cap, as the per-turn path does; a negative delta is
+    // shared the same way (a correction that lowers the total reduces the requester's charge first).
+    const base = {
+      fundingSourceId: run.fundingSourceId,
+      companyId,
+      projectId: ticketRow?.projectId ?? null,
+      runId,
+      agentId: run.agentId ?? null,
+      engagementId: run.engagementId ?? null,
+      model: run.model,
+      basis: "list_estimate" as const,
+      occurredAt: at,
+    };
+    if (!eng || eng.budgetCapMicros == null) {
+      await funding.recordCost({ ...base, costMicros: delta }, tx);
+      return;
+    }
+    // Keep the requester's share within the cap on both an increase and a decrease: only the part already charged to
+    // them can be given back, and only the room left can be moved to them.
+    const [sum] = await tx
+      .select({ total: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` })
+      .from(costEvents)
+      .where(and(eq(costEvents.engagementId, eng.id), isNotNull(costEvents.chargedCompanyId)));
+    const chargedSoFar = Number(sum?.total ?? 0);
+    const left = Math.max(0, eng.budgetCapMicros - chargedSoFar);
+    const toRequester = delta > 0 ? Math.min(delta, left) : Math.max(delta, -chargedSoFar);
+    if (toRequester !== 0) await funding.recordCost({ ...base, costMicros: toRequester, chargedCompanyId: eng.requesterCompanyId, chargedProjectId: eng.requesterProjectId }, tx);
+    const rest = delta - toRequester;
+    if (rest !== 0) await funding.recordCost({ ...base, costMicros: rest }, tx);
   }
 
   /** The first SQLSTATE five-character code found on the error or the errors it wraps, if any. */
@@ -249,15 +297,27 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         return [];
       case "run.ended":
         await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        // Bring a Claude run's cost to list price when the agent tool's counter priced it at out-of-date rates
+        // (BOS-3312). The per-turn run.cost rows stay as recorded; one final adjustment makes the run's total match
+        // its tokens at the current price. Only an out-of-band run with a priced model is touched.
+        await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
         // The cost sanity check (BOS-1866): stored with the run's end; the CEO alert goes out after the commit.
         const costAlert = await checkEndedRun(tx, event.runId);
-        return costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : [];
+        // A model with no price on a dollar-measured source (BOS-3383): the first such run raises one fault per source and model.
+        const unpriced = await checkUnpricedRun(tx, event.runId);
+        return [...(costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : []), ...(unpriced && onUnpricedAlert ? [async () => onUnpricedAlert?.(unpriced)] : [])];
       case "run.cost": {
         if (event.costMicrosDelta === 0) return [];
         const [run] = await tx.select().from(runs).where(eq(runs.id, event.runId));
         // Infinite mode (BOS-279) doesn't spend the plan's credits, so its runs add nothing to any usage or budget
         // reading. The adapter's figure for a free model is a list-price guess, not money spent.
         if (isInfiniteModel(run?.model) || isInfiniteModel(event.model)) return [];
+        // The agent tool's guess for a provider Boss Man prices nobody first-party (Synthetic, Ollama Cloud) is not
+        // money spent: one 0-token Kimi run recorded $0.32, about 3% of the plan figure (BOS-3208). Drop it here too,
+        // for a runner image that still sends it. A Claude model, or a Codex plan run on a gpt-* model, is kept: the
+        // model's provider decides, not whether this table happens to price it (the table is Anthropic's prices only).
+        const [provider] = event.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, event.fundingSourceId)) : [];
+        if (!recordsPlanCost(provider?.provider, run?.model ?? event.model)) return [];
         const [eng] = run?.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
         // The project the run worked on (BOS-1564), so a project spending limit counts it.
         const ticketId = run?.ticketId ?? run?.runTicketId;
@@ -641,6 +701,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** Where the cost sanity check's CEO alert goes (BOS-1866); app.ts gives it the alert ladder. */
     setCostAlertHook(hook: (alert: { companyId: string; question: string }) => Promise<unknown>) {
       onCostAlert = hook;
+    },
+    /** Where the unpriced-model fault goes (BOS-3383); app.ts gives it the stuck-work ledger's fault writer. */
+    setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
+      onUnpricedAlert = hook;
     },
     setPermissionHook(hook: PermissionHook) {
       onPermission = hook;

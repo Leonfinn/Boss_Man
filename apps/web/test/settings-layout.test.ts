@@ -99,7 +99,7 @@ afterAll(async () => {
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 // Wait until the Settings menu has drawn all its links (the event the old fixed sleeps stood in for).
-async function menuReady(page: any, links = 16): Promise<void> {
+async function menuReady(page: any, links = 17): Promise<void> {
   await page.waitForFunction((n: number) => document.querySelectorAll("nav[aria-label='Settings'] a").length >= n, links, { timeout: 15_000 });
 }
 async function launchChromium(): Promise<any | null> {
@@ -150,7 +150,7 @@ describe.skipIf(!built)("BOS-1019 Settings menu at the owner's sizes", () => {
         expect(JSON.stringify(errors), `${vp.name} page errors`).toBe("[]");
         const navHtml = await page.locator("nav[aria-label='Settings']").evaluate((el: Element) => el.outerHTML.slice(0, 400));
         // (BOS-1655: the one-row fold links for the other groups are not pages, so they are not counted.)
-        expect(await page.locator("nav[aria-label='Settings'] a:not(.set-group-fold)").count(), `${vp.name}: 16 menu links ${navHtml}`).toBe(16);
+        expect(await page.locator("nav[aria-label='Settings'] a:not(.set-group-fold)").count(), `${vp.name}: 17 menu links ${navHtml}`).toBe(17);
         expect(await page.locator("[role='tablist']").count(), `${vp.name}: no tab row`).toBe(0);
         // The current page is marked, and shown by weight and a bar as well as colour.
         const cur = page.locator("nav[aria-label='Settings'] a[aria-current='page']");
@@ -212,7 +212,7 @@ describe.skipIf(!built)("BOS-1019 Settings menu at the owner's sizes", () => {
       const phone = await browser.newPage({ viewport: { width: 380, height: 800 }, deviceScaleFactor: 1, hasTouch: true });
       await phone.goto(`${base}/#/settings`);
       await menuReady(phone);
-      expect(await phone.locator("nav[aria-label='Settings'] a").count(), "phone menu: 16 rows").toBe(16);
+      expect(await phone.locator("nav[aria-label='Settings'] a").count(), "phone menu: 17 rows").toBe(17);
       expect(await phone.locator("nav[aria-label='Settings'] .set-item-hint").first().isVisible(), "phone menu: hints show").toBe(true);
       expect(await phone.getByText("Run the setup wizard").count(), "phone menu: the wizard button").toBeGreaterThanOrEqual(1);
       expect(await phone.locator(".set-page").count(), "phone menu: no page shown yet").toBe(0);
@@ -238,7 +238,7 @@ describe.skipIf(!built)("BOS-1019 Settings menu at the owner's sizes", () => {
       expect(await cur.locator(".set-group-label").innerText()).toMatch(/server and runner/i);
       expect(await cur.locator("a:visible").count(), "every page of the current group shows").toBe(await cur.locator("a").count());
       const folds = nav.locator("a.set-group-fold:visible");
-      expect(await folds.count(), "the two other groups are one row each").toBe(2);
+      expect(await folds.count(), "the three other groups are one row each").toBe(3);
       expect(await nav.locator(".set-group-other ul").first().isVisible(), "folded group's pages are hidden").toBe(false);
       const box = await nav.boundingBox();
       expect(await nav.evaluate((el: Element) => el.scrollHeight - el.clientHeight), "side list needs no scrolling").toBeLessThanOrEqual(1);
@@ -275,13 +275,16 @@ describe.skipIf(!built)("BOS-1019 Settings menu at the owner's sizes", () => {
         expect(await hint.isVisible(), `${vp.name}: hint shows`).toBe(true);
         // BOS-1492: from 1200 px the 14 pages are three groups side by side (one column each), so the first page
         // of the second group sits to the right of the first page of the first group, on the same row.
+        // BOS-3256: Company (Purpose and toggles) is one page and takes its own full-width row under the three groups.
         const links = page.locator("nav[aria-label='Settings'] ul").locator("a");
         const lists = page.locator("nav[aria-label='Settings'] ul");
-        expect(await lists.count(), `${vp.name}: three groups`).toBe(3);
+        expect(await lists.count(), `${vp.name}: three columns plus the Company row`).toBe(4);
         const a = await lists.nth(0).locator("a").first().boundingBox();
         const b = await lists.nth(1).locator("a").first().boundingBox();
         const c = await lists.nth(2).locator("a").first().boundingBox();
-        expect(await links.count(), `${vp.name}: all 16 pages are in the menu`).toBe(16);
+        const lead = await lists.nth(3).locator("a").first().boundingBox();
+        expect(await links.count(), `${vp.name}: all 17 pages are in the menu`).toBe(17);
+        expect(lead!.y, `${vp.name}: the Company row sits under the three columns`).toBeGreaterThan(a!.y + a!.height - 1);
         expect(b!.x, `${vp.name}: second group sits in a second column`).toBeGreaterThan(a!.x + a!.width - 1);
         expect(c!.x, `${vp.name}: third group sits in a third column`).toBeGreaterThan(b!.x + b!.width - 1);
         expect(Math.abs(b!.y - a!.y), `${vp.name}: same row`).toBeLessThan(2);

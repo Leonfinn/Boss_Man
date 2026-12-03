@@ -8,7 +8,7 @@ import { fullLogPointer, HEARTBEAT_MS, type CheckBundleInfo, type CheckLimits, t
 import type { Db } from "../db/client.js";
 import { checkJobs, runners, tickets } from "../db/schema.js";
 import type { CheckBundleStore } from "./check-bundles.js";
-import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView } from "./check-queue.js";
+import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type OtherMachine } from "./check-queue.js";
 
 /** R46: one machine with a free check slot that is not taking a queued job it could take. */
 export type IdleSlot = CheckDecline & { companyId: string; machineKey: string; machine: string; since: Date; minutes: number };
@@ -186,13 +186,19 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     // BOS-1043: only the merge gate's job carries the list. An agent-requested check reports its scan result back to the
     // agent, so a listed value named by file and line would let it test guesses against the owner's list.
     const sendList = !!list && job.kind === "merge";
+    const command = job.command ?? deps.defaultCommand?.(job) ?? (job.scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh");
     return {
       type: "check.run" as const,
       jobId: job.id,
       projectId: job.projectId,
       ticketId: job.ticketId,
       commit: job.commit,
-      command: job.command ?? deps.defaultCommand?.(job) ?? (job.scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh"),
+      // BOS-3145: the pre-review mark also goes in the command itself. The runner sets it from `kind` (kindEnv, BOS-2977),
+      // but only a runner or worker built after BOS-2977 does, and a check worker is never updated by a runner update (its
+      // code isn't compared, docs/34-check-workers.md): the Truenas worker kept running pre-review checks without it and
+      // five ran out of their 30 minutes in a day. The command runs under `sh -c`, so the export reaches the script on any
+      // runner or worker version. Sent only, never stored: the queue still compares the job's own command.
+      command: job.kind === "pre_review" ? `export BOSSMAN_PRE_REVIEW_CHECK=1; ${command}` : command,
       timeoutMs: deps.timeoutMs ?? (job.scope === "full" ? FULL_TIMEOUT : DEFAULT_TIMEOUT),
       ...(sendList ? { scanList: list } : {}),
       ...(limits ? { limits } : {}),
@@ -267,11 +273,17 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         if (thisKey !== MACHINE_RUNNER && runnerUp && (!long || runnerPolicy!.takes !== "checks")) return true;
         return workers.some((w) => w.id !== thisKey && w.limit > 0 && (!long || (!workerQuickOnly && w.policy?.takes !== "checks")) && !noCodeOn.get(job.id)?.has(w.id));
       };
+      // BOS-3191: one quick-check reserve for the company, not one per machine. Each machine's claim counts the slots the
+      // company's other machines still hold for quick checks: the runner when it is up, and each ready worker that serves
+      // only this company (a shared worker's free slot can be taken by another company's merge, so nothing counts on it).
+      const runnerMachine: OtherMachine | null = runnerUp ? { workerId: null, limit: Math.min(await queue.slots(), runnerSlots.get(runner!.id) ?? Infinity), policy: runnerPolicy! } : null;
+      const workerMachines = workers.filter((w) => !w.shared).map((w): OtherMachine => ({ workerId: w.id, limit: w.limit, policy: w.policy ?? DEFAULT_SLOT_POLICY, quickOnly: workerQuickOnly }));
+      const othersOf = (key: string | null): OtherMachine[] => [...(runnerMachine && key !== null ? [runnerMachine] : []), ...workerMachines.filter((m) => m.workerId !== key)];
       for (const dedicatedOnly of split ? [true, false] : [false]) {
         // The company runner first, so a worker only gets what the runner has no free slot for. BOS-1471: the runner's
         // limit is also capped by the slots it reported in hello.
         if (runnerUp) {
-          const r = await queue.claimNextWhy(runner!.id, new Date(), companyId, runnerSlots.get(runner!.id), { dedicatedOnly, othersUp: otherTakes });
+          const r = await queue.claimNextWhy(runner!.id, new Date(), companyId, runnerSlots.get(runner!.id), { dedicatedOnly, othersUp: otherTakes, others: othersOf(null) });
           if (!dedicatedOnly) declined.set(`runner:${runner!.id}`, { machine: "the company runner", why: r.declined });
           for (const job of r.jobs) {
             const sent = deps.send(runner!.id, runCommand(job, list));
@@ -283,7 +295,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         // BOS-1436: the job starts on the worker once the runner has packed its code (not awaited, so a 190 MB first bundle
         // never holds up the line); a job this worker couldn't get the code for is left to the others.
         for (const w of workers) {
-          const r = await queue.claimOnWhy({ workerId: w.id }, w.limit, new Date(), companyId, (id) => !!noCodeOn.get(id)?.has(w.id), { policy: w.policy, dedicatedOnly, quickOnly: workerQuickOnly, othersUp: otherTakes });
+          const r = await queue.claimOnWhy({ workerId: w.id }, w.limit, new Date(), companyId, (id) => !!noCodeOn.get(id)?.has(w.id), { policy: w.policy, dedicatedOnly, quickOnly: workerQuickOnly, othersUp: otherTakes, others: othersOf(w.id) });
           if (!dedicatedOnly) declined.set(`worker:${w.id}`, { machine: `check worker "${w.name}"`, why: r.declined });
           for (const job of r.jobs) track(codeFor(job, w, list, packer!, false));
         }

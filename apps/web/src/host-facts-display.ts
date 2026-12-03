@@ -9,6 +9,8 @@ export type HostFactsView = {
   ownerFacts: string[];
   /** BOS-990: whether the host's deployer script is the live version. Absent from an older server. */
   deployerScript?: { state: "current" | "behind" | "unknown" | "none"; since?: string };
+  /** BOS-2890 review: how old the host's last report is, and whether it has gone quiet. Absent from an older server. */
+  reportAge?: { ageMs: number; stale: boolean; reportedAt: string } | null;
   /** BOS-2674: what Boss Man knows about runners and runs, and what it is doing about each warning. Absent from an older server. */
   impact?: HostImpact;
   handling?: Record<string, WarningHandling>;
@@ -42,7 +44,7 @@ export { CHECK_OK, CHECK_TROUBLE, isFailingCheck } from "@boss-man/shared";
  * BOS-2481: facts a host reports as empty when all is well, so an empty value is not "missing": the reason the
  * code-host read failed (empty when it worked) and the live blue/green colour (empty on a host without blue/green).
  */
-export const NORMALLY_EMPTY_FACTS: ReadonlySet<string> = new Set(["repo.probeWhy", "compose.liveColour"]);
+export const NORMALLY_EMPTY_FACTS: ReadonlySet<string> = new Set(["repo.probeWhy", "compose.liveColour", "docker.probeWhy"]);
 
 /** The service names of unhealthy or restarting containers, "; "-joined (BOS-2481; the host writes it). */
 export const UNHEALTHY_CONTAINERS_KEY = "check.container_status.unhealthyNames";

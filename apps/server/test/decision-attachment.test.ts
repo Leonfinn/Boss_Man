@@ -92,6 +92,19 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
     expect(note).toContain("open_attachment");
   });
 
+  it.each(["Keep planning", "Send it back"])("a picture sent with '%s' is stored on the card's ticket and named in the wake (BOS-3140)", async (option) => {
+    const c = (ctx = await setup());
+    const d = await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: "Here is the plan.", options: ["Approve", option], recommended: "Approve", blocksTicketId: c.ticket.id, triedFirst: "Only the owner can pick." });
+    const sketch = await c.upload(c.company.id, c.ticket.id);
+    const r = await c.answer(d.id, { answer: option, note: `Like this.\n${sketch.markdown}` });
+    expect(r.statusCode).toBe(200);
+    expect((await c.req("GET", `/api/tickets/${c.ticket.id}/images`)).json().map((i: { id: string }) => i.id)).toContain(sketch.id);
+    const woken = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, "decision answered")));
+    const note = woken.map((w) => w.note ?? "").join("\n");
+    expect(note).toContain(sketch.id);
+    expect(note).toContain("open_attachment");
+  });
+
   it("raise_decision refuses an option promising a screenshot that isn't flagged needsAttachment (DR-078)", async () => {
     const c = (ctx = await setup());
     const m = await c.mcp(c.worker.id);

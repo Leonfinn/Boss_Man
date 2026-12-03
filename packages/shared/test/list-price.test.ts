@@ -1,6 +1,6 @@
 // BOS-1866: the list-price table and the band a recorded cost must sit in.
 import { describe, expect, it } from "vitest";
-import { checkRunCost, expectedCostMicros, listPriceFor } from "../src/list-price.js";
+import { checkRunCost, embeddingPriceFor, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost, standardCostMicros, unpricedModelWarning } from "../src/list-price.js";
 
 const M = 1_000_000;
 
@@ -11,6 +11,21 @@ describe("listPriceFor", () => {
     expect(listPriceFor("claude-opus-4-1")?.input).toEqual({ lo: 15, hi: 15 });
     expect(listPriceFor("claude-opus-4-8")?.input).toEqual({ lo: 5, hi: 5 });
     expect(listPriceFor("claude-fable-5-1")?.output).toEqual({ lo: 50, hi: 50 });
+  });
+  // BOS-3208: Fable 5.2 is $8/$40 and Fable 5.1 is $10/$50 (Anthropic's pricing page, read 1 Dec 2026).
+  it("prices Fable 5.2 at $8/$40, Fable 5.1 at $10/$50, and the bare alias as the range", () => {
+    expect(listPriceFor("claude-fable-5-2")).toEqual({ input: { lo: 8, hi: 8 }, output: { lo: 40, hi: 40 } });
+    expect(listPriceFor("claude-fable-5-1")).toEqual({ input: { lo: 10, hi: 10 }, output: { lo: 50, hi: 50 } });
+    expect(listPriceFor("fable")).toEqual({ input: { lo: 8, hi: 10 }, output: { lo: 40, hi: 50 } });
+  });
+  // BOS-3286: the rows the flagged Opus and Sonnet runs price against, checked against the same page. If any of these
+  // drifts, a run costed correctly at the provider's price would be flagged (or a wrong one would pass).
+  it("prices the current Opus and Sonnet rows as the page does", () => {
+    expect(listPriceFor("claude-opus-5-5")).toEqual({ input: { lo: 4, hi: 4 }, output: { lo: 20, hi: 20 } });
+    expect(listPriceFor("claude-opus-5")).toEqual({ input: { lo: 5, hi: 5 }, output: { lo: 25, hi: 25 } });
+    expect(listPriceFor("claude-sonnet-5")).toEqual({ input: { lo: 2, hi: 2 }, output: { lo: 10, hi: 10 } });
+    expect(listPriceFor("claude-sonnet-5-5")).toEqual({ input: { lo: 2, hi: 2 }, output: { lo: 10, hi: 10 } });
+    expect(listPriceFor("claude-sonnet-4-6")).toEqual({ input: { lo: 3, hi: 3 }, output: { lo: 15, hi: 15 } });
   });
   it("gives a bare alias the range of the family", () => {
     expect(listPriceFor("opus")?.input).toEqual({ lo: 4, hi: 5 });
@@ -39,10 +54,96 @@ describe("checkRunCost", () => {
     expect(e.hi).toBeGreaterThan(e.lo);
     expect(checkRunCost("claude-sonnet-5-5", heavy, e.hi).status).toBe("ok");
   });
+  // BOS-3286: a long, cache-heavy agent run (most input is cache reads) costed correctly at the provider's own price
+  // must sit inside the band. If the table or the cache multipliers were wrong, these would flag — and that is exactly
+  // the false flag the flagged Fable/Opus rows were checked against.
+  it("does not flag a long cache-heavy run costed correctly at Fable 5.2 or Opus 5.5 list price", () => {
+    const long = { input: 50_000, output: 30_000, cacheRead: 2 * M, cacheWrite: 200_000 };
+    // Fable 5.2 at $8/$40, cache read 0.025x, 5-minute cache write 1.25x: $4.00.
+    expect(checkRunCost("claude-fable-5-2", long, 4 * M).status).toBe("ok");
+    // Opus 5.5 at $4/$20, cache read 0.05x: $2.20.
+    expect(checkRunCost("claude-opus-5-5", long, 2_200_000).status).toBe("ok");
+  });
   it("skips, with a reason, what it cannot judge", () => {
     expect(checkRunCost("qwen3:8b", tokens, 24 * M)).toEqual({ status: "skipped", reason: "no_list_price" });
     expect(checkRunCost("claude-sonnet-5-5", tokens, 0)).toEqual({ status: "skipped", reason: "no_recorded_cost" });
     expect(checkRunCost("claude-sonnet-5-5", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 5 * M)).toEqual({ status: "skipped", reason: "no_tokens" });
     expect(checkRunCost("claude-sonnet-5-5", { input: 100, output: 100, cacheRead: 0, cacheWrite: 0 }, 10_000)).toEqual({ status: "skipped", reason: "too_small" });
+  });
+});
+
+describe("standardCostMicros (BOS-3312)", () => {
+  const M = 1_000_000;
+  it("prices a run at the standard cache rates (read 0.1x, 5-minute write 1.25x), one figure", () => {
+    // Opus 4.5 $5/$25: 38 in, 6252 out, 905,101 read, 62,144 written = about $1.00 (the BOS-3290 run).
+    expect(standardCostMicros("claude-opus-4-5", { input: 38, output: 6_252, cacheRead: 905_101, cacheWrite: 62_144 })).toBe(997_441);
+    // Sonnet 5.5 $2/$10 with 1M in and 100k out, no cache: $3.00.
+    expect(standardCostMicros("claude-sonnet-5-5", { input: M, output: 100_000, cacheRead: 0, cacheWrite: 0 })).toBe(3 * M);
+  });
+  it("takes a bare alias range at its top, the current rate of the family", () => {
+    // Bare "opus": $4/$20 to $5/$25, taken at $5/$25.
+    expect(standardCostMicros("opus", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBe(5 * M);
+  });
+  it("is null for a model with no list price", () => {
+    expect(standardCostMicros("qwen3:8b", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+    expect(standardCostMicros(null, { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+  });
+});
+
+// BOS-3208: only a model this table prices may have its recorded figure counted as plan use.
+describe("hasListPrice", () => {
+  it("is true for Claude models and false for other providers'", () => {
+    expect(hasListPrice("claude-sonnet-5-5")).toBe(true);
+    expect(hasListPrice("anthropic/claude-opus-5-5")).toBe(true);
+    expect(hasListPrice("claude-fable-5-2")).toBe(true);
+    expect(hasListPrice("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    expect(hasListPrice("kimi-k2-thinking")).toBe(false);
+    expect(hasListPrice("ollama/moonshotai/Kimi-K2")).toBe(false);
+    expect(hasListPrice(null)).toBe(false);
+  });
+});
+
+// BOS-3208 review: whether to drop a run's cost is decided by its provider, not by whether the (Anthropic-only) table
+// prices the model — else a Codex plan run on gpt-* would record nothing. only the Synthetic and Ollama Cloud guesses go.
+describe("recordsPlanCost", () => {
+  it("drops only Synthetic and Ollama Cloud figures; Claude, Codex/OpenAI and unknown providers keep theirs", () => {
+    expect(recordsPlanCost("synthetic", "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    expect(recordsPlanCost("synthetic", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    expect(recordsPlanCost(null, "ollama/moonshotai/Kimi-K2")).toBe(false);
+    expect(recordsPlanCost("ollama", "Kimi-K2-Thinking")).toBe(false);
+    // Claude: its figure is kept.
+    expect(recordsPlanCost("anthropic", "claude-sonnet-5-5")).toBe(true);
+    // A Codex plan run on a gpt-* model, which the table does not price, is still real cost.
+    expect(recordsPlanCost("openai", "gpt-5")).toBe(true);
+    // An unknown provider or a null model keeps its figure (agreeing with the runner, which still sends it).
+    expect(recordsPlanCost(undefined, "qwen3:8b")).toBe(true);
+    expect(recordsPlanCost("anthropic", null)).toBe(true);
+    expect(recordsPlanCost(null, null)).toBe(true);
+  });
+});
+
+// BOS-3334: embedding models have their own input price, for the cost Boss Man's own meaning-search embeddings record.
+describe("embeddingPriceFor", () => {
+  it("prices the two embedding families Boss Man can be set up on, by model id after any provider prefix", () => {
+    expect(embeddingPriceFor("google/gemini-embedding-001")).toBe(0.15);
+    expect(embeddingPriceFor("text-embedding-3-small")).toBe(0.02);
+    expect(embeddingPriceFor("text-embedding-3-large")).toBe(0.13);
+    // A chat model or an unknown embedding model has no embedding price: its call is recorded with tokens and no cost.
+    expect(embeddingPriceFor("some/model")).toBeNull();
+    expect(embeddingPriceFor(null)).toBeNull();
+  });
+});
+
+describe("unpricedModelWarning (BOS-3384)", () => {
+  const line = "Boss Man has no price for this model: its cost won't be counted.";
+  it("warns for an unpriced model on a source measured in dollars", () => {
+    for (const kind of ["api_credit", "api_payg", "usage_credits"]) expect(unpricedModelWarning(kind, "ollama/kimi-k3.1-pro")).toBe(line);
+  });
+  it("stays quiet on a subscription, no source, no model, or a priced model", () => {
+    expect(unpricedModelWarning("subscription", "kimi-k3.1-pro")).toBeNull();
+    expect(unpricedModelWarning(undefined, "kimi-k3.1-pro")).toBeNull();
+    expect(unpricedModelWarning("api_payg", "")).toBeNull();
+    expect(unpricedModelWarning("api_payg", "default")).toBeNull();
+    expect(unpricedModelWarning("api_payg", "claude-opus-4-5")).toBeNull();
   });
 });

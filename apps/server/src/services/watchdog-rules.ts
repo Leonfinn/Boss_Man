@@ -4,15 +4,13 @@ import type { WatchdogRule, WatchdogSettings } from "@boss-man/shared";
 
 export type SnapTicket = {
   id: string;
-  state: "backlog" | "ready" | "in_progress" | "blocked" | "review" | "done";
+  state: "backlog" | "ready" | "in_progress" | "blocked" | "watching" | "review" | "done";
   assigneeAgentId: string | null;
   assignedToOwner: boolean;
   stateChangedAt: Date;
   blockedUntil: Date | null;
   /** Something is set to wake the assignee and will happen: a scheduled check or a wake that is not parked behind a paused agent. */
   scheduled: boolean;
-  /** BOS-1907: merged, and its watch (the agent's date, else 14 days after go-live) has not ended: no stall rule applies. */
-  watching?: boolean;
   /** Plan-first and its plan isn't approved yet: it waits on the approver, not the assignee. */
   awaitingPlan: boolean;
   /** Already in the owner's queue through another sweep (missed work, merge stuck, review stall). */
@@ -25,6 +23,8 @@ export type SnapTicket = {
   unblockedAt?: Date | null;
   /** BOS-2875: refs of the in-progress tickets that fill the assignee's in-progress limit (set only while they are at it): this ready ticket is queued behind them. */
   queuedBehind?: string[];
+  /** BOS-3143: refs of the tickets whose merge holds this one before review (the same-file overlap hold, BOS-2968) while that merge is still ahead: it is held, not stalled. */
+  heldBehind?: string[];
   /** Send-backs so far. */
   bounces: number;
   /**
@@ -103,7 +103,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
 
   const trips: Trip[] = [];
   for (const x of snap.tickets) {
-    if (x.state === "done" || x.state === "backlog") continue;
+    // DR-080: Watching is Boss Man's own state for merged work; its end sweep closes or hands it back, so no rule applies.
+    if (x.state === "done" || x.state === "backlog" || x.state === "watching") continue;
     const add = (rule: WatchdogRule, detail: Trip["detail"] = {}) => trips.push({ ticketId: x.id, rule, detail: { ...detail, ...(holding.get(x.id) ? { holds: holding.get(x.id) } : {}) } });
     const since = x.stateChangedAt.getTime();
     const runs = (runsBy.get(x.id) ?? []).filter((r) => r.startedAt.getTime() <= t);
@@ -123,10 +124,6 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
     // Rule 1: held by another ticket or an engagement. The holder is judged on its own.
     if (holds.length) continue;
     if (x.withOwner || x.assignedToOwner) continue;
-
-    // BOS-1907: a merged ticket in its watch ("Merged, watching") is quiet until the watch date, in Blocked or In progress.
-    // BOS-2141: unless the agent set its own blocked-until date; that date wins over the default watch (BOS-2070 sat parked for 15 hours).
-    if (x.watching && (x.state === "blocked" || x.state === "in_progress") && !(x.state === "blocked" && x.blockedUntil)) continue;
 
     if (x.state === "ready" || x.state === "in_progress") {
       if (!x.assigneeAgentId) {
@@ -189,6 +186,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
       // the short limit. Handed straight to the Scrum Master: the slots are free and this work could have
       // started. The short grace lets the scheduler start it first; a ticket made ready with no blocker was
       // never waiting to be started, so it is left to the missed-work sweep.
+      // BOS-3143: held before review behind another ticket's merge (same files): it waits for that merge, so "no run started" is false news.
+      if (x.heldBehind?.length) continue;
       if (!runs.length && x.unblockedAt) {
         const idle = t - Math.max(since, x.unblockedAt.getTime());
         // BOS-2875: an assignee at their in-progress limit cannot start it: it is queued behind the tickets that fill their limit,

@@ -32,7 +32,7 @@ describe("roadmap badge and reason (BOS-2579)", () => {
     const m = await milestone(c, "2026-10-10");
     const a = await c.ticket("Built and live", { milestoneId: m.id, state: "blocked" });
     await c.ticket("Done work", { milestoneId: m.id, state: "done" });
-    await c.db.update(tickets).set({ mergeCommit: "abc123", goLiveWait: null }).where(eq(tickets.id, a.id));
+    await c.db.update(tickets).set({ systemState: "watching", mergeCommit: "abc123", goLiveWait: null }).where(eq(tickets.id, a.id));
     const got = await read(c);
     expect(got).toMatchObject({ status: "live_checked", blocked: 0 });
     expect(got.reason).toContain("1 final check running");
@@ -42,7 +42,7 @@ describe("roadmap badge and reason (BOS-2579)", () => {
     const c = await setup();
     const m = await milestone(c, "2026-10-10");
     const a = await c.ticket("Merged, not live", { milestoneId: m.id, state: "blocked" });
-    await c.db.update(tickets).set({ mergeCommit: "abc123", goLiveWait: "server" }).where(eq(tickets.id, a.id));
+    await c.db.update(tickets).set({ systemState: "watching", mergeCommit: "abc123", goLiveWait: "server" }).where(eq(tickets.id, a.id));
     expect(await read(c)).toMatchObject({ status: "late" });
   });
 
@@ -75,8 +75,8 @@ describe("milestone What's left (BOS-2580)", () => {
       { blockedTicketId: held.id, blockerTicketId: building.id },
     ]);
     const old = new Date(Date.now() - 10 * 86_400_000);
-    await c.db.update(tickets).set({ mergeCommit: "abc123", goLiveWait: null, stateChangedAt: old }).where(eq(tickets.id, quiet.id));
-    await c.db.update(tickets).set({ mergeCommit: "def456", goLiveWait: null, watchUntil: new Date(Date.now() + 5 * 86_400_000) }).where(eq(tickets.id, running.id));
+    await c.db.update(tickets).set({ systemState: "watching", mergeCommit: "abc123", goLiveWait: null, stateChangedAt: old }).where(eq(tickets.id, quiet.id));
+    await c.db.update(tickets).set({ systemState: "watching", mergeCommit: "def456", goLiveWait: null, watchUntil: new Date(Date.now() + 5 * 86_400_000) }).where(eq(tickets.id, running.id));
     const got = (await c.req("GET", `/api/milestones/${m.id}/tickets`)).json() as Array<{ id: string; group: string | null; cardId: string | null; waits: Array<{ kind: string; text: string }> }>;
     const by = (id: string) => got.find((r) => r.id === id)!;
     expect(by(card.id)).toMatchObject({ group: "owner", cardId: d!.id });
@@ -111,7 +111,7 @@ describe("milestone badge, reason and What's left agree (BOS-2580)", () => {
     const live = await mkMs("Live one");
     const check = await c.ticket("Final check", { milestoneId: live.id, state: "blocked" });
     await c.ticket("Done work", { milestoneId: live.id, state: "done" });
-    await c.db.update(tickets).set({ mergeCommit: "abc123", goLiveWait: null }).where(eq(tickets.id, check.id));
+    await c.db.update(tickets).set({ systemState: "watching", mergeCommit: "abc123", goLiveWait: null }).where(eq(tickets.id, check.id));
 
     const ms = (await c.req("GET", "/api/roadmap?today=2026-10-16")).json()[0].objectives[0].milestones as Array<{ id: string; status: string; reason: string | null; reasonTickets: Array<{ id: string }> }>;
     for (const m of ms) {
@@ -207,7 +207,8 @@ describe("plan", () => {
     expect(node(d!.id)).toMatchObject({ kind: "decision", ref: null, open: true, title: "Which payment provider?" });
 
     const links = (await c.req("GET", `/api/tickets/${api.id}/links`)).json();
-    expect(links.waitsOn).toEqual([expect.objectContaining({ kind: "ticket", id: design.id, open: true, dependencyId: dep1.id })]);
+    // number: the ticket page's top line names the blocker by reference (BOS-3163).
+    expect(links.waitsOn).toEqual([expect.objectContaining({ kind: "ticket", id: design.id, number: Number(node(design.id).ref.split("-")[1]), open: true, dependencyId: dep1.id })]);
     expect(links.blocks).toEqual([expect.objectContaining({ id: ui.id, title: "Build the UI" })]);
 
     // A decision blocker goes by answering the decision.

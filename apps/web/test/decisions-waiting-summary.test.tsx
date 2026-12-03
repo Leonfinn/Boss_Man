@@ -56,7 +56,7 @@ describe("waiting summary (BOS-2434)", () => {
     show();
     const box = screen.getByTestId("waiting-summary");
     expect(box.textContent).toContain("3 waiting for you");
-    expect(within(box).getByText("2 permission")).toBeTruthy();
+    expect(within(box).getByText("2 permissions")).toBeTruthy();
     expect(box.textContent).toContain("oldest: Permission, waiting 3d");
     expect(order()).toEqual(["decision-a", "decision-b", "decision-c"]);
   });
@@ -87,5 +87,13 @@ describe("waiting summary (BOS-2434)", () => {
   it("round-trips the address", () => {
     expect(readQueueView(new URLSearchParams("kind=signoff&order=oldest"))).toEqual({ kind: "signoff", oldestFirst: true });
     expect(queueViewHref({ kind: null, oldestFirst: false })).toBe("#/decisions");
+  });
+
+  // BOS-3168: the summary said "4 question". Each kind now carries its plural, and a single card keeps the singular.
+  it("uses the right plural for each kind (BOS-3168)", () => {
+    const four = [1, 2, 3, 4].map((n) => decision({ id: `q${n}` }));
+    expect(waitingSummary(four).kinds).toEqual([{ key: "question", label: "Question", many: "Questions", count: 4 }]);
+    expect(waitingSummary([decision({ id: "q1" })]).kinds[0]).toMatchObject({ label: "Question", many: "Questions", count: 1 });
+    expect(waitingSummary([decision({ id: "p1", kind: "signoff" })]).kinds[0]).toMatchObject({ label: "Sign-off", many: "Sign-offs", count: 1 });
   });
 });

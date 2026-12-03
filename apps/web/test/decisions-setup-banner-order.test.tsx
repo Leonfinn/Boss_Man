@@ -28,6 +28,8 @@ const card: Decision = {
   context: null,
 } as unknown as Decision;
 
+const ALARM = <div data-banner="alarm">Merges are stuck: A has waited 16 h 25 min to merge</div>;
+
 const render = (decisions: Decision[]) =>
   renderToStaticMarkup(
     <Decisions
@@ -36,7 +38,20 @@ const render = (decisions: Decision[]) =>
       loaded
       agentsWorking={0}
       onAnswered={() => {}}
-      banner={(folded: boolean) => <div data-banner={folded ? "folded" : "open"}>BANNER</div>}
+      // (BOS-3136) The wiring App.tsx uses, and what the old duplicate bug did NOT do:
+      //  - the "alarm" slot (top, cards open) draws the alarm alone: no in-place banner, no checklist;
+      //  - the bottom slot draws the calm banner (part="calm", which never draws the stuck line) and the checklist;
+      //  - the bottom slot also carries the alarm only when it was not drawn at the top (no cards), so it is shown once.
+      banner={(place: boolean | "alarm") =>
+        place === "alarm" ? (
+          ALARM
+        ) : (
+          <>
+            {place ? null : ALARM}
+            <div data-banner={place ? "folded" : "open"}>BANNER</div>
+          </>
+        )
+      }
     />,
   );
 
@@ -52,5 +67,24 @@ describe("Decisions: setup banner position (BOS-1497)", () => {
     const html = render([]);
     expect(html).toContain('data-banner="open"');
     expect(html).not.toContain('data-banner="folded"');
+  });
+});
+
+// (BOS-3136) The "Merges are stuck" alarm leads the page: it sits above the cards the owner has to answer, and
+// the setup checklist keeps its place below them (folded), so the one alarm is the first thing they read.
+describe("Decisions: the merges-stuck alarm leads the page (BOS-3136)", () => {
+  const alarms = (html: string) => html.split('data-banner="alarm"').length - 1;
+
+  it("with cards to answer, the alarm is at the top, above the cards, and is drawn once", () => {
+    const html = render([card]);
+    expect(alarms(html)).toBe(1);
+    expect(html.indexOf('data-banner="alarm"')).toBeLessThan(html.indexOf("Which colour should the button be?"));
+  });
+
+  it("with no cards, the alarm is shown once, then the setup checklist unfolded below it", () => {
+    const html = render([]);
+    expect(alarms(html)).toBe(1);
+    expect(html).toContain('data-banner="open"');
+    expect(html.indexOf('data-banner="alarm"')).toBeLessThan(html.indexOf('data-banner="open"'));
   });
 });

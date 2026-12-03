@@ -23,7 +23,22 @@ type CarriedHold = { ticketId: string | null; ref: string | null; title: string 
 type HoldingCard = { id: string; kind: "sign_off" | "hold" | "merge"; question: string; raisedBy: string | null; raisedAt: string; staleHint: string | null };
 type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; statusLine?: StatusLine };
 type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string; stageLine?: string };
-type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait };
+type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[] };
+/** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). */
+export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
+
+/** BOS-3211: one line per open release window: what waits, why, and when it closes. Nothing when none is open. */
+export function ReleaseWindowLines({ windows }: { windows: ReleaseWindow[] }) {
+  return (
+    <>
+      {windows.map((w) => (
+        <p key={w.projectId} className="mq-held-fix" role="status" data-release-window="true">
+          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files wait.</strong> {w.why} It {w.closes}.
+        </p>
+      ))}
+    </>
+  );
+}
 
 /**
  * BOS-2861: while an update drains, the server's own list of which running checks that update waits for (the drain's
@@ -215,11 +230,13 @@ function SectionHead({ title, fact }: { title: string; fact: string }) {
   );
 }
 
-export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait }: { rows: RunningNow[]; slots: number; paused?: PausedSummary | null; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; updateWait?: UpdateWait }) {
+export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait, ciWaiting }: { rows: RunningNow[]; slots: number; paused?: PausedSummary | null; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; updateWait?: UpdateWait; ciWaiting?: number }) {
   const split = slotSplitText(slotSplit, serverHost);
+  // BOS-3116: merges waiting on GitHub CI use no slot, so they are named beside the running checks rather than left looking idle.
+  const ciPart = ciWaiting ? ` · ${ciWaiting} waiting for GitHub CI` : "";
   return (
     <section>
-      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
+      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running${ciPart} · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
       {!rows.length ? (
         <p className="muted">Nothing is checking or merging right now.</p>
       ) : (
@@ -644,10 +661,11 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
               {pausedLine && (
                 <p className="mq-held-fix" role="status" data-merge-paused="true"><strong>{pausedText(pausedLine)}</strong> {pausedWaitText(pausedLine)}</p>
               )}
+              <ReleaseWindowLines windows={data.releaseWindows ?? []} />
               {(data.landingTurns ?? []).map((t) => (
                 <p key={t.projectId} className="mq-held-fix" role="status" data-landing-turn="true">{landingTurnText(t)}</p>
               ))}
-              <Running rows={data.running} slots={data.slots} paused={pausedLine} serverHost={data.serverHost} slotSplit={data.slotSplit} updateWait={data.updateWait} />
+              <Running rows={data.running} slots={data.slots} paused={pausedLine} serverHost={data.serverHost} slotSplit={data.slotSplit} updateWait={data.updateWait} ciWaiting={data.waiting.filter((w) => w.state === "waiting_for_ci").length} />
               <Waiting serverHost={data.serverHost} firstNumber={data.running.length + 1} rows={data.waiting} companyId={companyId} onMoved={() => { mq.reload(); cqPoll.reload(); }} />
               <Recent rows={data.recent} />
             </>

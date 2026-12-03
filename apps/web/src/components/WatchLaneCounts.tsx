@@ -6,19 +6,25 @@
 import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, watchGroup } from "@boss-man/shared";
 import type { BoardTicket } from "../api";
 
-type LaneTicket = Pick<BoardTicket, "systemState" | "mergeCommit" | "checksParentMerged" | "goLiveWaiting" | "countedWithParent">;
+type LaneTicket = Pick<BoardTicket, "systemState" | "goLiveWaiting" | "countedWithParent">;
 
 const counts = (tickets: ReadonlyArray<LaneTicket>) => ({
   goLive: tickets.filter((t) => watchGroup(t) === "go-live").length,
   watching: tickets.filter((t) => watchGroup(t) === "watching").length,
 });
 
-/** The lane's hint under the counts. It says what "waiting for go-live" and "watching" mean (owner terms list, BOS-2709). */
+/**
+ * The lane's hint under the counts. BOS-3159: one line, so the first card shows without scrolling on a phone; the rest
+ * (what "waiting for go-live" and "watching" mean, owner terms list BOS-2709) opens behind "What's this?".
+ */
 export function WatchLaneHint() {
   return (
-    <span className="lane-hint" data-testid="lane-watch-hint">
-      Already merged. Waiting for go-live: {GO_LIVE_EXPLAINED} Watching: {WATCHING_EXPLAINED} Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.
-    </span>
+    <details className="lane-hint lane-watch-help" data-testid="lane-watch-hint">
+      <summary>What's this?</summary>
+      <span className="lane-watch-help-body">
+        Waiting for go-live: {GO_LIVE_EXPLAINED} Checking live: {WATCHING_EXPLAINED} Each card says what it waits for. Nothing is stuck and none of these count as blocked. A check ticket counts with its build while both are here.
+      </span>
+    </details>
   );
 }
 
@@ -44,7 +50,7 @@ export function WatchLaneHead({ tickets }: { tickets: ReadonlyArray<LaneTicket> 
   return (
     <header className="lane-head">
       <div className="lane-title">
-        <h2 id="lane-live-check" tabIndex={-1}>Merged</h2>
+        <h2 id="lane-live-check" tabIndex={-1}>Watching</h2>
         <span className="mono" data-testid="lane-merged-total">{c.goLive + c.watching}</span>
       </div>
       <WatchLaneCounts tickets={tickets} />

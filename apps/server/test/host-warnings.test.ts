@@ -1,7 +1,7 @@
 // BOS-2674: a host warning seen in 2 different host reports tells the CEO once; it closes when the host stops reporting it.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
-import { settings } from "../src/db/schema.js";
+import { companies, decisions, settings } from "../src/db/schema.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { kindCeiling } from "../src/services/alert-kinds.js";
 import { HOST_FACTS_KEY, type HostFactsRecord } from "../src/services/host-facts.js";
@@ -62,13 +62,15 @@ describe("host warning watch", () => {
     let status = "open";
     const cardAt = new Date(NOW.getTime() - 31 * 60_000);
     let reportAt = "2026-11-26T11:58:00Z";
+    const [co] = await db.insert(companies).values({ name: "Co" }).returning();
     const svc = hostWarningService(db, {
       now: () => NOW,
       facts: async () => rec(reportAt, { "addon.ntfy": "stopped" }),
-      homeCompany: async () => "co-1",
+      homeCompany: async () => co!.id,
       isOpen: async (k) => (k.includes("owner") ? raised.length > 0 : status === "open"),
-      card: async () => ({ status, createdAt: cardAt, answer: status === "open" ? null : "On it: restarted ntfy." }),
-      raise: async (i) => (raised.push(i), { id: "n" }),
+      card: async () => ({ id: "00000000-0000-4000-8000-000000000001", status, createdAt: cardAt, answer: status === "open" ? null : "On it: restarted ntfy." }),
+      // The raise stands in for the ladder: the notice becomes an open card, so the next pass sees it and raises no second one.
+      raise: async (i) => (raised.push(i), await db.insert(decisions).values({ companyId: co!.id, kind: "question", question: String(i.question), options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: String(i.dedupeKey) }), { id: "n" }),
     });
     await svc.check();
     reportAt = "2026-11-26T11:59:00Z"; // a second host report: the warning has lasted
@@ -89,7 +91,7 @@ describe("host warning watch", () => {
       facts: async () => rec(reportAt, { "addon.ntfy": "stopped" }),
       homeCompany: async () => "co-1",
       isOpen: async () => true,
-      card: async () => ({ status: "open", createdAt: new Date(NOW.getTime() - 20 * 60_000), answer: null }),
+      card: async () => ({ id: "00000000-0000-4000-8000-000000000001", status: "open", createdAt: new Date(NOW.getTime() - 20 * 60_000), answer: null }),
       raise: async (i) => (raised.push(i), { id: "n" }),
     });
     await svc.check();

@@ -336,7 +336,7 @@ export type MaintenanceDeps = {
   /** Wakes one company's CEO; the note only ever holds that company's own work (BOS-1954, security round 1). */
   wakeCeo?: (companyId: string, note: string) => Promise<unknown>;
   /** The hold has lifted: wake the agents who ended their runs for it, as WRAP_UP promised (BOS-574). */
-  afterHold?: (since: Date) => Promise<unknown>;
+  afterHold?: (since: Date, toldRunIds?: string[]) => Promise<unknown>;
   /** BOS-2755: wakes one agent on a ticket; a runner update's end wakes the tickets watching for one. */
   wake?: WatchNotify;
   /** The deployer folder; update-runner.sh drops inbox/drain.json there to ask for a drain. */
@@ -390,6 +390,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)));
       // BOS-2933: a wrap-up pressed during a runner update joins that hold with no tie of its own; it is tied to the swap.
       await history.event(h.since, h.kind !== "wrapup" && !h.tie ? "Wrap-up tied to: the runner update (swapping)" : wrapTieWords(h.tie));
+      // BOS-3139: the record keeps the words the owner reads, linked pieces and all.
       await history.event(h.since, `Wrap-up banner said: ${words.banner}`);
     } catch (err) {
       deps.log?.(`wrap-up record failed: ${(err as Error).message}`);
@@ -557,7 +558,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       await wakeUpdateWatchers(db, deps.wake, { what: "runner", commit, result: update, started: h ? new Date(h.since) : null, ended: now(), ...(h?.wrapSince ? { wrapUpAt: new Date(h.wrapSince) } : {}) }, deps.log);
     }
     // The agents that wrapped up for the update are woken again, as they were told they would be (BOS-574).
-    if (h && deps.afterHold) await deps.afterHold(new Date(h.wrapSince ?? h.since)).catch((err) => deps.log?.(`waking agents after the update failed: ${(err as Error).message}`));
+    if (h && deps.afterHold) await deps.afterHold(new Date(h.wrapSince ?? h.since), Object.keys({ ...h.startTold, ...h.wrapTold })).catch((err) => deps.log?.(`waking agents after the update failed: ${(err as Error).message}`));
     // Held wakes were only waiting; one pass starts them.
     await deps.tick();
   }

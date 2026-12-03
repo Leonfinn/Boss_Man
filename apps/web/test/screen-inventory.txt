@@ -5,6 +5,7 @@
 sections: 
   - Agents
   - Dashboard
+  - Finish moving in: …
   - Needs you Checking…
   - Needs you …
   - Recent tasks
@@ -12,6 +13,7 @@ sections:
   - Weekly summary
 reads: 
   - /api/companies/:id/dashboard
+  - /api/companies/:id/import-checklist
   - /api/companies/:id/merge-queue
   - /api/companies/:id/start-block
   - /api/companies/:id/weekly-summary/view
@@ -39,14 +41,15 @@ sections:
   - Being checked
   - Costliest tasks
   - Filter tasks
-  - Merged
   - Month by month
   - On your subscriptions
+  - Parked until
   - Passed, held
   - Pay-as-you-go spend
   - Project brief
   - Spending limit
   - Tokens
+  - Watching
   - Your review
 reads: 
   - /api/companies/:id/features
@@ -72,15 +75,19 @@ sections:
   - Agents
   - Dashboard
   - Decisions
+  - Finish moving in: …
   - Left your list recently
   - Needs you Checking…
   - Needs you …
+  - Needs you, and the team has it too
   - Recent tasks
   - Right now …
   - Weekly summary
 reads: 
   - /api/companies/:id/dashboard
+  - /api/companies/:id/import-checklist
   - /api/companies/:id/merge-queue
+  - /api/companies/:id/models
   - /api/companies/:id/setup-checklist
   - /api/companies/:id/skill-proposals/:id
   - /api/companies/:id/start-block
@@ -221,6 +228,12 @@ sections:
   - Sign out other devices
 reads: (none)
 
+## #/settings/<company>/company
+sections: 
+  - Purpose
+  - Toggles
+reads: (none)
+
 ## #/settings/<company>/devices
 sections: 
   - Private details to block
@@ -339,6 +352,7 @@ reads:
 ## #/settings/<company>/server
 sections: 
   - Allowed automatically
+  - Extra addresses for a company
   - Extra lines from your.env
   - Facts only you can give
   - Network guard
@@ -350,6 +364,7 @@ reads:
   - /api/health
   - /api/host-facts
   - /api/netguard-allow
+  - /api/netguard-extras
 
 ## #/settings/<company>/team
 sections: 
@@ -423,6 +438,7 @@ sections:
   - Ready
   - Still stops agents starting
   - When an agent needs your OK
+  - Your starter team
 reads: 
   - /api/companies/:id/grants
   - /api/companies/:id/projects
@@ -430,6 +446,7 @@ reads:
   - /api/companies/:id/runner
   - /api/companies/:id/setup-checklist
   - /api/companies/:id/start-block
+  - /api/companies/:id/starter-team
   - /api/funding-sources
   - /api/setup-progress
 

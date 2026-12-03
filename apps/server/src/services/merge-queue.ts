@@ -10,13 +10,14 @@ import { stageLine } from "./check-stage-line.js";
 import { agents, checkJobs, checkResults, checkWorkers, companies, decisions, reviewRequests, runs, ticketDependencies, tickets } from "../db/schema.js";
 import { evaluate } from "./review-kinds.js";
 import { softHold, softHoldReason } from "./deploy-wait-hold.js";
-import { holdView, mergeHolds } from "./review-holds.js";
+import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
 import { holdsMergeSql } from "./ticket-links.js";
 import { clashWords } from "./merge-line.js";
 import { mergeLineHealth, startBrakeOff, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { goLiveWaitWords } from "@boss-man/shared";
 import { landingEtas, lineClearAt, turnOverdue } from "./landing-turn-eta.js";
+import { companyReleaseWindows } from "./release-window.js";
 
 /** BOS-1942: the place a check job's record names: a check worker by its name, or the company runner (the server's own machine). */
 const placeOf = (workerId: string | null, worker: string | null) => (workerId ? (worker ?? "a check worker") : "company runner");
@@ -325,6 +326,8 @@ export type MergeQueueView = {
   startBrakeOff?: StartBrakeOff | null;
   /** BOS-2359: each project's landing turn in this company, with the estimates; empty when no turn is held. */
   landingTurns?: LandingTurnView[];
+  /** BOS-3211: each project whose release window is open: workflow-file changes wait until the next Release run ends. Absent when none is. */
+  releaseWindows?: Array<{ projectId: string; project: string; label: string; closes: string; why: string; closesBy: string }>;
 };
 
 /** One plain line from a check's last output: the first error-looking line, or the last line. */
@@ -875,10 +878,18 @@ export function mergeQueueService(
         // R28: what holds this row is only waits on other tickets (Boss Man's own hold, or none yet): note them for the line's one verdict.
         const waitIds = holds.find((h): h is Extract<typeof h, { kind: "waits" }> => h.kind === "waits")?.ids ?? [];
         if (waitIds.length && holds.every((h) => h.kind === "waits" || (h.kind === "hold" && hold?.system))) heldWaits.set(r.id, { ids: waitIds, since: hold?.createdAt ?? r.lastActivityAt.toISOString() });
-        const checking = holds.some((h) => h.kind === "check");
+        const checking = holds.find((h): h is Extract<typeof h, { kind: "check" }> => h.kind === "check");
         // BOS-2303: approved while its own quick check runs; with or without Boss Man's hold yet, it is not next in line.
+        // BOS-3118: or while its GitHub CI before review runs (the merge's own run would cancel it).
         if (checking && (!hold || hold.system)) {
-          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${hold?.label ?? "waits for its quick check"}`, stuck: false, next: "It merges by itself once its quick check passes; a failure sends it back to its agent.", actor: "system", decisionId: null });
+          const next = checking.github ? "It merges by itself once its GitHub CI before review ends." : "It merges by itself once its quick check passes; a failure sends it back to its agent.";
+          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${hold?.label ?? (checking.github ? GITHUB_WAIT_LABEL : "waits for its quick check")}`, stuck: false, next, actor: "system", decisionId: null });
+          continue;
+        }
+        // BOS-3211: the release window holds a workflow-file change (Boss Man's own hold, or none placed yet).
+        const window = holds.find((h): h is Extract<typeof h, { kind: "release_window" }> => h.kind === "release_window");
+        if (window && (!hold || (hold.system && !waitIds.length))) {
+          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${window.label}`, stuck: false, next: "It changes workflow files, so it merges by itself when the release window closes. Nobody needs to review it again.", actor: "system", decisionId: null });
           continue;
         }
         if (hold) {
@@ -1128,6 +1139,10 @@ export function mergeQueueService(
         /** BOS-2505: when the last ticket of the line is expected to land (ISO); the figure the banner gives too. Null when it can't be told or the line is empty. */
         clearAt: clearAt === null ? null : new Date(clearAt).toISOString(),
         ...(landingTurns.length ? { landingTurns } : {}),
+        ...(await (async () => {
+          const windows = await companyReleaseWindows(db, companyId, t).catch(() => []);
+          return windows.length ? { releaseWindows: windows.map((w) => ({ projectId: w.projectId, project: w.project, label: w.label, closes: w.closes, why: w.why, closesBy: w.closesBy })) } : {};
+        })()),
       };
     },
     /** BOS-1517: a ticket's status line for its page: from the same live view as the queue, or null when it isn't in the merge pipeline. */

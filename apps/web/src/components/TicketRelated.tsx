@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, FEATURE_STATUS_LABEL, type FeatureStatus, type RelatedTicket, type TicketRelated as Related } from "../api";
 import { usePoll } from "../hooks";
 
-const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", review: "Review", done: "Done" };
+const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "Review", done: "Done" };
 const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
 const SHOWN = 5;
 

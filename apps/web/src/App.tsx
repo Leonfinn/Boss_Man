@@ -13,7 +13,7 @@ import { lazyPage, PageSuspense } from "./lazy-page";
 import { settingsRedirect } from "./pages/settings-redirect";
 import { wrapUpWords, type WrapTieView } from "@boss-man/shared";
 import { atTime, drainTiming, updateWaitExtras, waitingFor, wrapUpBannerText, type RunnerCheckView, type WorkerCheckView } from "./pages/settings/updates";
-import { inLineOf, MergesStuckBannerFor } from "./components/MergesStuckBanner";
+import { inLineOf, MergesStuckAlarmFor, MergesStuckBannerFor } from "./components/MergesStuckBanner";
 import { useStartBlock } from "./components/StartBlock";
 import { SearchPalette } from "./components/SearchPalette";
 import { Shortcuts } from "./components/Shortcuts";
@@ -119,6 +119,21 @@ type Maintenance = { on: false } | { on: true; kind?: "update" | "settings" | "w
 
 /** On every page while a runner update is draining (docs/09-self-deploy.md): nothing new starts until the runs below finish. */
 function UpdateBanner({ m }: { m: Maintenance | null }) {
+  // BOS-3365: on a phone the text is cut to two lines with a More/Less button, and runs as one block
+  // (the link used to become its own flex column, squeezed to one word per line).
+  const [open, setOpen] = useState(false);
+  if (!m?.on) return null;
+  return (
+    <div className="update-banner" data-open={open ? "yes" : "no"}>
+      <UpdateBannerText m={m} />
+      <button type="button" className="linkish update-banner-toggle" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {open ? "Less" : "More"}
+      </button>
+    </div>
+  );
+}
+
+function UpdateBannerText({ m }: { m: Maintenance | null }) {
   if (!m?.on) return null;
   if (m.kind === "wrapup")
     return (
@@ -506,7 +521,7 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
         ) : page === "setup" ? (
           <Setup companies={list} go={go} onChanged={companies.reload} />
         ) : page === "decisions" ? (
-          <Decisions decisions={(decisions.data ?? []).filter((d) => !current || d.companyId === current.id)} elsewhere={list.filter((c) => c.id !== current?.id).map((c) => ({ id: c.id, name: c.name, count: companyTallies.data?.[c.id]?.open ?? (decisions.data ?? []).filter((d) => d.companyId === c.id && !d.waiting).length })).filter((c) => c.count)} onPickCompany={pick} companies={mine} loaded={decisions.data !== null} loadError={decisions.error !== null} agentsWorking={runs.data?.length ?? 0} advised={(advised.data ?? []).filter((a) => !current || a.companyId === current.id)} withTeam={(teamAlerts.data ?? []).filter((a) => !current || a.companyId === current.id)} closedNotices={(closedNotices.data ?? []).filter((a) => !current || a.companyId === current.id)} onAnswered={() => { decisions.reload(); decisionsTally.reload(); }} tally={decisionsTally.data} startBlock={startBlock} banner={(folded: boolean) => <><MergesStuckBannerFor companyId={current?.id} /><PageSuspense fallback={null}><SetupChecklist companyId={current?.id} go={go} folded={folded} /></PageSuspense></>} />
+          <Decisions decisions={(decisions.data ?? []).filter((d) => !current || d.companyId === current.id)} elsewhere={list.filter((c) => c.id !== current?.id).map((c) => ({ id: c.id, name: c.name, count: companyTallies.data?.[c.id]?.open ?? (decisions.data ?? []).filter((d) => d.companyId === c.id && !d.waiting).length })).filter((c) => c.count)} onPickCompany={pick} companies={mine} loaded={decisions.data !== null} loadError={decisions.error !== null} agentsWorking={runs.data?.length ?? 0} advised={(advised.data ?? []).filter((a) => !current || a.companyId === current.id)} withTeam={(teamAlerts.data ?? []).filter((a) => !current || a.companyId === current.id)} closedNotices={(closedNotices.data ?? []).filter((a) => !current || a.companyId === current.id)} onAnswered={() => { decisions.reload(); decisionsTally.reload(); }} tally={decisionsTally.data} startBlock={startBlock} banner={(place: boolean | "alarm") => (place === "alarm" ? <MergesStuckAlarmFor companyId={current?.id} /> : <>{place ? null : <MergesStuckAlarmFor companyId={current?.id} />}<MergesStuckBannerFor companyId={current?.id} /><PageSuspense fallback={null}><SetupChecklist companyId={current?.id} go={go} folded={place} /></PageSuspense></>)} />
         ) : (
           <Dashboard company={current} onChanged={companies.reload}decisions={decisions.data === null ? null : decisions.data.filter((d) => !current || d.companyId === current.id)} tally={decisionsTally.data} />
         )}

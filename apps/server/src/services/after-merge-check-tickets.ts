@@ -6,9 +6,9 @@
 // BOS-2417: a merged parent whose only unreported criteria are tied to open check tickets may close at go-live (the
 // tie is not a reason to sit Blocked for a week); its watch moves to the check tickets, and the result still lands here.
 import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, failedAfterMerge, isAfterMerge, longWatchIndexes, longWatchPhrase, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, watchPhrase, type Criterion } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, failedAfterMerge, isAfterMerge, longWatchIndexes, longWatchPhrase, mentionsCriterion, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, watchPhrase, type Criterion } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, agents, checkTicketLinks, companies, tickets } from "../db/schema.js";
+import { activity, agents, checkTicketLinks, companies, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { openCardIds, WorkError } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
@@ -211,13 +211,14 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
       ...(opts.suggested ? [`**Suggested assignee:** ${opts.suggested} (named by the closing agent; the CEO decides).`, ""] : []),
       `**Done when:** ${text}`,
       "",
-      `${merged ? `This ticket waits until ${ref} is live and closed (Boss Man closes it once only its check tickets are left)` : `This ticket waits on ${ref}'s merge`} and starts by itself then. Once ${ref} is live, move this ticket to Blocked with blocked_until the end of the watch (for an event, when you expect it). When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})).`,
+      `${merged ? `${ref} has merged, so Boss Man keeps this ticket in Watching` : `This ticket waits on ${ref}'s merge; Boss Man then moves it to Watching by itself`} (DR-080). The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
     ].join("\n");
     const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text] });
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     // BOS-3016: on a merged build "until merged" is already over, so the check would start before go-live; wait for its close.
     await work.addDependency(c.id, { ticketId: t.id, until: merged ? "done" : "merged" }, opts.byAgentId);
-    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: "blocked", reason: merged ? `Boss Man: waits until ${ref} is live and closed (BOS-3016)` : `Boss Man: waits on ${ref}'s merge (BOS-2643)`, now: new Date() });
+    // DR-080: a build not merged yet is a real blocker (Blocked, with the waits-on link); a merged one makes this a watch.
+    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: merged ? "watching" : "blocked", reason: merged ? `Boss Man: ${ref} has merged, so this check is watching (BOS-3016, DR-080)` : `Boss Man: waits on ${ref}'s merge (BOS-2643)`, now: new Date() });
     // BOS-2934: never opened with no assignee: the one named, else the build's own (BOS-2886 and BOS-2888 had nobody).
     const assignee = opts.assigneeAgentId ?? t.assigneeAgentId;
     if (assignee) await db.update(tickets).set({ assigneeAgentId: assignee }).where(eq(tickets.id, c.id));
@@ -385,6 +386,79 @@ export async function foldFollowUpIntoCheck(db: Db, closing: { id: string; proje
     return { id: target.id, ref: checkRef };
   }
   return null;
+}
+
+/** BOS-3389: an open ticket that already checks one failed after-merge criterion of a closing ticket. */
+export type OpenChecker = { criterion: string; id: string; ref: string; how: string };
+
+/**
+ * BOS-3389: for each failed after-merge criterion of `sourceId`, the open ticket that already checks it, if any. Boss Man
+ * opened BOS-3340 and BOS-3380 next to tickets that already carried the same check, and both were cancelled within a
+ * minute. Three ties count, oldest ticket first:
+ * - a check ticket tied to that criterion (checksCriterion, or a folded check_ticket_links row: openTies);
+ * - a ticket that waits on the source and has the criterion among its own criteria;
+ * - a ticket that links the source in its body or is titled "Follow-up to <ref>:", and has the criterion among its own:
+ *   the followUps the closing agent handed on in the same move (BOS-1361 writes that link), or an earlier follow-up.
+ * A waiting or linked ticket must carry the criterion (mentionsCriterion, so a reworded copy counts): a ticket that waits
+ * on the source for its code only (BOS-3370 waiting on BOS-3369's merge) does not check its live result, and skipping the
+ * follow-up for it would lose the fail.
+ */
+export async function openCheckersOf(db: Db, sourceId: string, failed: readonly string[]): Promise<OpenChecker[]> {
+  if (!failed.length) return [];
+  const [src] = await db.select({ t: tickets, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, sourceId));
+  if (!src) return [];
+  const criteria = readCriteria(src.t.acceptanceCriteria);
+  const sourceRef = ticketRef(src.prefix, src.t.number);
+  const cols = { id: tickets.id, number: tickets.number, title: tickets.title, criteria: tickets.acceptanceCriteria };
+  const ties = await openTies(db, sourceId);
+  const checks = ties.length ? await db.select(cols).from(tickets).where(inArray(tickets.id, [...new Set(ties.map((t) => t.checkId))])) : [];
+  const waiting = await db
+    .select(cols)
+    .from(ticketDependencies)
+    .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockedTicketId))
+    .where(and(eq(ticketDependencies.blockerTicketId, sourceId), ne(tickets.systemState, "done")))
+    .orderBy(asc(tickets.createdAt));
+  const linksSource = [sql`${tickets.body} like ${`%#/tickets/${sourceId}%`}`, ...(sourceRef ? [sql`${tickets.title} like ${`Follow-up to ${sourceRef}:%`}`] : [])];
+  const linked = await db
+    .select(cols)
+    .from(tickets)
+    .where(and(eq(tickets.companyId, src.t.companyId), ne(tickets.id, sourceId), ne(tickets.systemState, "done"), or(...linksSource)))
+    .orderBy(asc(tickets.createdAt));
+  const refOf = (r: { number: number | null; title: string }) => ticketRef(src.prefix, r.number) ?? `"${r.title}"`;
+  const carries = (raw: unknown, text: string) => readCriteria(raw).some((c) => mentionsCriterion(text, criterionText(c)));
+  const out: OpenChecker[] = [];
+  for (const text of failed) {
+    const n = criteria.findIndex((c) => criterionText(c) === text) + 1;
+    const tie = n ? checks.find((c) => ties.some((t) => t.checkId === c.id && t.criterion === n)) : undefined;
+    const wait = tie ? undefined : waiting.find((w) => w.id !== sourceId && carries(w.criteria, text));
+    const link = tie || wait ? undefined : linked.find((l) => carries(l.criteria, text));
+    const hit = tie ? { r: tie, how: `the check ticket for criterion ${n}` } : wait ? { r: wait, how: "it waits on this ticket and carries the criterion" } : link ? { r: link, how: "a follow-up of this ticket that carries the criterion" } : null;
+    if (hit) out.push({ criterion: text, id: hit.r.id, ref: refOf(hit.r), how: hit.how });
+  }
+  return out;
+}
+
+/**
+ * BOS-3389: one line on the closing ticket for each failed-looking after-merge criterion that got no follow-up: one
+ * whose latest verdict is pass (`passedSince`) or one an open ticket already checks (`covered`). Each goes on the state
+ * note, where the old follow-up link went, and into the ticket history. The note line names the criterion by number and
+ * holds no pass or fail word, so it can't change how the note's verdicts read. Returns the lines for the closer's reply.
+ */
+export async function noteSkippedFollowUps(db: Db, sourceId: string, byAgentId: string | null, x: { passedSince: readonly string[]; covered: readonly OpenChecker[] }): Promise<string[]> {
+  if (!x.passedSince.length && !x.covered.length) return [];
+  const [t] = await db.select({ companyId: tickets.companyId, criteria: tickets.acceptanceCriteria, note: tickets.stateNote }).from(tickets).where(eq(tickets.id, sourceId));
+  if (!t) return [];
+  const criteria = readCriteria(t.criteria);
+  const num = (text: string) => criteria.findIndex((c) => criterionText(c) === text) + 1;
+  const lines = [
+    ...x.passedSince.map((text) => ({ text, line: `No follow-up opened for criterion ${num(text)}: the closing summary's own verdict on it replaces the older mark` })),
+    ...x.covered.map((c) => ({ text: c.criterion, line: `No follow-up opened for criterion ${num(c.criterion)}: open ticket ${c.ref} (#/tickets/${c.id}) already checks it, ${c.how}`, checkerId: c.id })),
+  ];
+  let note = t.note;
+  for (const l of lines) note = appendLine(note, l.line);
+  await db.update(tickets).set({ stateNote: note }).where(eq(tickets.id, sourceId));
+  for (const l of lines) await record(db, { companyId: t.companyId, ticketId: sourceId, agentId: byAgentId, kind: "after_merge_check", summary: `${l.line} ("${l.text}").`, detail: { criterion: num(l.text), ...("checkerId" in l ? { checkerTicketId: l.checkerId } : {}) } });
+  return lines.map((l) => `${l.line} ("${l.text}").`);
 }
 
 /** The wake reason; "waiting" class in wake-classes.ts, so it is never dropped. */

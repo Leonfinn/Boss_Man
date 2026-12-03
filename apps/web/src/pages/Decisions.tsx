@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ATTACH_FIRST, figureText, HARNESSES, harnessLabel, modelFitProblem, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, type AlwaysTtl, type StepPiece, type StepSource } from "@boss-man/shared";
+import { ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
+/** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
+type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
 import { art } from "../brand";
 import { copyText } from "../clipboard";
 import { CommandBlock } from "../components/CommandBlock";
@@ -56,23 +58,23 @@ async function uploadText(companyId: string, ticketId: string | undefined, text:
   return r.markdown;
 }
 
-const KIND: Record<string, { label: string; tone: string }> = {
-  permission: { label: "Permission", tone: "" },
-  budget: { label: "Budget", tone: "blue" },
-  engagement: { label: "Engagement", tone: "green" },
-  approval: { label: "Approval", tone: "blue" },
-  signoff: { label: "Sign-off", tone: "blue" },
-  plan: { label: "Plan", tone: "blue" },
-  stale_blocker: { label: "Stale blocker", tone: "amber" },
-  stalled_run: { label: "Stalled run", tone: "amber" },
-  review_stall: { label: "Stalled review", tone: "amber" },
-  question: { label: "Question", tone: "" },
-  deploy: { label: "Production deploy", tone: "red" },
-  self_deploy: { label: "Boss Man update", tone: "blue" },
-  owner_todo: { label: "Waiting for you", tone: "amber" },
-  owner_setup: { label: "Ready to use", tone: "green" },
-  rule_proposal: { label: "Proposed rule", tone: "blue" },
-  skill: { label: "Skill", tone: "blue" },
+const KIND: Record<string, { label: string; many: string; tone: string }> = {
+  permission: { label: "Permission", many: "Permissions", tone: "" },
+  budget: { label: "Budget", many: "Budgets", tone: "blue" },
+  engagement: { label: "Engagement", many: "Engagements", tone: "green" },
+  approval: { label: "Approval", many: "Approvals", tone: "blue" },
+  signoff: { label: "Sign-off", many: "Sign-offs", tone: "blue" },
+  plan: { label: "Plan", many: "Plans", tone: "blue" },
+  stale_blocker: { label: "Stale blocker", many: "Stale blockers", tone: "amber" },
+  stalled_run: { label: "Stalled run", many: "Stalled runs", tone: "amber" },
+  review_stall: { label: "Stalled review", many: "Stalled reviews", tone: "amber" },
+  question: { label: "Question", many: "Questions", tone: "" },
+  deploy: { label: "Production deploy", many: "Production deploys", tone: "red" },
+  self_deploy: { label: "Boss Man update", many: "Boss Man updates", tone: "blue" },
+  owner_todo: { label: "Waiting for you", many: "Waiting for you", tone: "amber" },
+  owner_setup: { label: "Ready to use", many: "Ready to use", tone: "green" },
+  rule_proposal: { label: "Proposed rule", many: "Proposed rules", tone: "blue" },
+  skill: { label: "Skill", many: "Skills", tone: "blue" },
 };
 
 const EFFECT = {
@@ -450,10 +452,14 @@ function oldestTitle(d: Decision): string {
 }
 
 /** (BOS-2434) The "Waiting for you" summary: how many cards by kind (biggest group first), and the oldest card. */
-export function waitingSummary(cards: Decision[], now = Date.now()): { total: number; kinds: Array<{ key: string; label: string; count: number }>; oldest: { id: string; title: string; waited: string } | null } {
+export function waitingSummary(cards: Decision[], now = Date.now()): { total: number; kinds: Array<{ key: string; label: string; many: string; count: number }>; oldest: { id: string; title: string; waited: string } | null } {
   const counts = new Map<string, number>();
   for (const d of cards) counts.set(kindKeyOf(d), (counts.get(kindKeyOf(d)) ?? 0) + 1);
-  const kinds = [...counts].map(([key, count]) => ({ key, label: KIND[key]?.label ?? key.replace(/_/g, " "), count })).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  const kinds = [...counts].map(([key, count]) => {
+    const kind = KIND[key];
+    const label = kind?.label ?? key.replace(/_/g, " ");
+    return { key, label, many: kind?.many ?? `${label}s`, count };
+  }).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
   let oldest: Decision | null = null;
   for (const d of cards) if (!oldest || new Date(d.createdAt).getTime() < new Date(oldest.createdAt).getTime()) oldest = d;
   return { total: cards.length, kinds, oldest: oldest ? { id: oldest.id, title: oldestTitle(oldest), waited: ageLabel(now - new Date(oldest.createdAt).getTime()).replace(/ ago$/, "") } : null };
@@ -489,9 +495,35 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   // Once answered, show what actually landed (the owner's Edit values), not the CEO's proposal.
   const proposed = d.context?.applied?.config ?? d.context?.proposed;
   const [form, setForm] = useState<ModelConfigView>(proposed ?? { harness: "claude", provider: "anthropic", model: "", fundingSourceId: "" });
+  // A move from a plan to pay as you go asks for one more press before it saves (BOS-3335).
+  const [confirmPayg, setConfirmPayg] = useState(false);
+  // The sources' model lists, so a source on a gateway or an API key can be judged by what it serves (BOS-3335).
+  const listed = usePoll((signal) => (d.companyId ? api<ModelLists>(`/api/companies/${d.companyId}/models`, { signal }).catch(() => ({ runner: {}, api: [] })) : Promise.resolve({ runner: {}, api: [] })), 300_000, `model-change-models-${d.id}`);
   if (!before || !proposed) return null;
   const fitProblem = modelFitProblem(form.harness, form.provider, form.model);
+  // BOS-3384: the proposed (or, while editing, the edited) setup, checked for a price before the owner approves.
+  const checked = editing ? form : proposed;
+  const unpriced = unpricedModelWarning(checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.kind : undefined, checked.model);
   const paidFrom = (c: ModelConfigView) => c.fundingSourceName ?? sources.data?.find((s) => s.id === c.fundingSourceId)?.name ?? c.fundingSourceId;
+  // The same automatic pick as the Agents page (BOS-3335): the model lists the sources that can pay for it, one is set, several
+  // are a short list, none says so and blocks saving.
+  const fits: FundingFit[] = (sources.data ?? []).map((s) => {
+    const models = listed.data?.api?.find((a) => a.fundingSourceId === s.id)?.models.map((m) => m.value) ?? [];
+    return { id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank ?? null, ...(s.kind === "subscription" ? { accountsForModels: true } : {}), ...(models.length ? { models } : {}) };
+  });
+  const nowFits = fitsFundingSources(form.harness, form.model, fits, form.fundingSourceId || null);
+  const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
+  const beforeFit = fits.find((s) => s.id === before.fundingSourceId) ?? null;
+  // No source can pay: only when there are sources to judge by (BOS-3335).
+  const noSource = fits.length > 0 && !!form.model.trim() && !picked;
+  const pickLine = fundingPickLine(nowFits, picked, beforeFit, form.model);
+  const needsPayg = movesToPayAsYouGo(beforeFit, picked);
+  const moveTo = (next: Partial<ModelConfigView>) => {
+    const merged = { ...form, ...next };
+    const pick = fitsFundingSources(merged.harness, merged.model, fits, merged.fundingSourceId || null)[0];
+    setForm({ ...merged, ...(pick ? { fundingSourceId: pick.id, provider: pick.provider } : {}) });
+    setConfirmPayg(false);
+  };
   const rows: Array<[string, string, string]> = [
     ["Harness", harnessLabel(before.harness), harnessLabel(proposed.harness)],
     ["Provider", providerLabel(before.provider), providerLabel(proposed.provider)],
@@ -500,6 +532,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   ];
   return (
     <div style={{ marginTop: 8 }}>
+      {unpriced && <p className="error" role="status">{unpriced}</p>}
       <table className="table" aria-label="Current and proposed model setup">
         <thead>
           <tr>
@@ -528,14 +561,19 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
           style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}
           onSubmit={(e) => {
             e.preventDefault();
-            if (fitProblem) return;
-            onSubmit({ harness: form.harness, provider: form.provider, model: form.model, fundingSourceId: form.fundingSourceId });
+            if (fitProblem || noSource) return;
+            // Never move from a plan to pay as you go without a second press (BOS-3335).
+            if (needsPayg && !confirmPayg) {
+              setConfirmPayg(true);
+              return;
+            }
+            onSubmit({ harness: form.harness, provider: form.provider, model: form.model, fundingSourceId: picked?.id ?? form.fundingSourceId });
           }}
         >
           <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))" }}>
             <div className="field">
               <label htmlFor={`mc-harness-${d.id}`}>Harness</label>
-              <select id={`mc-harness-${d.id}`} value={form.harness} onChange={(e) => setForm({ ...form, harness: e.target.value, model: "" })}>
+              <select id={`mc-harness-${d.id}`} value={form.harness} onChange={(e) => moveTo({ harness: e.target.value, model: "" })}>
                 {HARNESSES.map((h) => (
                   <option key={h.value} value={h.value}>{h.label}</option>
                 ))}
@@ -543,7 +581,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             </div>
             <div className="field">
               <label htmlFor={`mc-provider-${d.id}`}>Provider</label>
-              <select id={`mc-provider-${d.id}`} value={form.provider} onChange={(e) => setForm({ ...form, provider: e.target.value })}>
+              <select id={`mc-provider-${d.id}`} value={form.provider} onChange={(e) => moveTo({ provider: e.target.value })}>
                 {(sources.data ?? []).map((s) => s.provider).filter((p, i, all) => all.indexOf(p) === i).map((p) => (
                   <option key={p} value={p}>{providerLabel(p)}</option>
                 ))}
@@ -551,24 +589,34 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             </div>
             <div className="field">
               <label htmlFor={`mc-model-${d.id}`}>Model</label>
-              <input id={`mc-model-${d.id}`} className="mono" required value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} />
+              <input id={`mc-model-${d.id}`} className="mono" required value={form.model} onChange={(e) => moveTo({ model: e.target.value })} />
             </div>
             <div className="field">
               <label htmlFor={`mc-funding-${d.id}`}>Paid from</label>
-              <select
-                id={`mc-funding-${d.id}`}
-                required
-                value={form.fundingSourceId}
-                onChange={(e) => {
-                  const source = sources.data?.find((s) => s.id === e.target.value);
-                  setForm({ ...form, fundingSourceId: e.target.value, ...(source ? { provider: source.provider } : {}) });
-                }}
-              >
-                <option value="">Choose a funding source</option>
-                {(sources.data ?? []).map((s) => (
-                  <option key={s.id} value={s.id}>{s.name} ({providerLabel(s.provider)})</option>
-                ))}
-              </select>
+              {nowFits.length > 1 ? (
+                <select
+                  id={`mc-funding-${d.id}`}
+                  required
+                  value={picked?.id ?? ""}
+                  onChange={(e) => {
+                    const source = sources.data?.find((s) => s.id === e.target.value);
+                    setForm({ ...form, fundingSourceId: e.target.value, ...(source ? { provider: source.provider } : {}) });
+                    setConfirmPayg(false);
+                  }}
+                >
+                  {nowFits.map((s) => (
+                    <option key={s.id} value={s.id}>{s.name} ({providerLabel(s.provider)})</option>
+                  ))}
+                </select>
+              ) : (
+                <p id={`mc-funding-${d.id}`} style={{ margin: 0 }}>{picked?.name ?? "No funding source"}</p>
+              )}
+              {pickLine && (
+                <small className={nowFits.length ? "muted" : "error"} role="status">
+                  {pickLine}
+                  {needsPayg && !confirmPayg && ` This moves from ${beforeFit?.name} to ${picked?.name}, pay as you go: you pay for the time they work. Press Save again to confirm.`}
+                </small>
+              )}
             </div>
           </div>
           {/* The same check the server makes, shown before saving so a model this account can't serve is clear (BOS-477). */}
@@ -576,7 +624,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             <p className="error" role="alert">{fitProblem}</p>
           )}
           <div className="actions">
-            <button type="submit" className="btn primary" disabled={busy || !form.model || !form.fundingSourceId || !!fitProblem}>Save and approve</button>
+            <button type="submit" className="btn primary" disabled={busy || !form.model || noSource || !!fitProblem}>Save and approve</button>
             <button type="button" className="btn" onClick={onCancel}>Cancel</button>
           </div>
           <small className="muted">The same checks apply as when the CEO proposed it. The change takes effect between runs.</small>
@@ -607,7 +655,7 @@ function useLinkedCard(): string | null {
   return id;
 }
 
-export function Decisions({ decisions, companies, loaded, loadError = false, agentsWorking, onAnswered, banner, elsewhere = [], onPickCompany, withTeam = [], advised = [], closedNotices = [], tally, startBlock = null }: { /** BOS-2814: what keeps agents from starting; the red bar and the empty state read it. */ startBlock?: StartBlock | null; decisions: Decision[]; companies: Company[]; loaded: boolean; loadError?: boolean; agentsWorking: number; onAnswered: () => void; banner?: ReactNode | ((folded: boolean) => ReactNode); elsewhere?: Array<{ id: string; name: string; count: number }>; onPickCompany?: (id: string) => void; withTeam?: TeamAlert[]; advised?: AdvisedDecision[]; closedNotices?: ClosedNoticeCard[]; tally?: DecisionTally | null }) {
+export function Decisions({ decisions, companies, loaded, loadError = false, agentsWorking, onAnswered, banner, elsewhere = [], onPickCompany, withTeam = [], advised = [], closedNotices = [], tally, startBlock = null }: { /** BOS-2814: what keeps agents from starting; the red bar and the empty state read it. */ startBlock?: StartBlock | null; decisions: Decision[]; companies: Company[]; loaded: boolean; loadError?: boolean; agentsWorking: number; onAnswered: () => void; banner?: ReactNode | ((place: boolean | "alarm") => ReactNode); elsewhere?: Array<{ id: string; name: string; count: number }>; onPickCompany?: (id: string) => void; withTeam?: TeamAlert[]; advised?: AdvisedDecision[]; closedNotices?: ClosedNoticeCard[]; tally?: DecisionTally | null }) {
   const hasCode = useHasCode();
   const [filter, setFilter] = useState<string | null>(null);
   const [savedProject, setSavedProject] = useState<string | null>(readProjectFilter);
@@ -953,13 +1001,29 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       </header>
       <StartBlockBar block={startBlock} />
       {loaded && <FilterHiddenLine count={hiddenByFilter} filterName={filterName} onShowAll={showAllCards} />}
-      {typeof banner === "function" ? (queueCards.length > 0 ? null : banner(false)) : banner}
-      {withTeam.length > 0 && (
+      {/* (BOS-3136) An alarm that needs the owner ("Merges are stuck") leads the page, above the cards and the setup
+          checklist; only the plain setup banner waits below when a card needs an answer. */}
+      {typeof banner === "function" ? banner(queueCards.length > 0 ? "alarm" : false) : banner}
+      {withTeam.some(teamAlertNeedsOwner) && (
+        // (BOS-3167) A team alert whose line tells the owner to act is not folded away under "Being handled by the team".
+        <section data-testid="team-alerts-for-owner">
+          <h3>Needs you, and the team has it too</h3>
+          <ul>
+            {withTeam.filter(teamAlertNeedsOwner).map((a) => (
+              <li key={a.id} data-testid="with-team-row-owner">
+                {teamAlertLine(a)}{" "}
+                <span className="muted">· with {a.holder} since {when(a.since)}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {withTeam.some((a) => !teamAlertNeedsOwner(a)) && (
         // Alerts the Scrum Master or CEO still hold: listed so nothing is hidden, but not the owner's to answer yet.
         <details className="sub">
-          <summary>Being handled by the team ({withTeam.length})</summary>
+          <summary>Being handled by the team ({withTeam.filter((a) => !teamAlertNeedsOwner(a)).length})</summary>
           <ul>
-            {withTeam.map((a) => (
+            {withTeam.filter((a) => !teamAlertNeedsOwner(a)).map((a) => (
               <li key={a.id} data-testid="with-team-row">
                 {teamAlertLine(a)}{" "}
                 <span className="muted">· with {a.holder} since {when(a.since)}</span>
@@ -1003,7 +1067,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                 {summary.kinds.map((k, i) => (
                   <span key={k.key}>
                     {i > 0 && ", "}
-                    <a href={queueViewHref({ kind: k.key, oldestFirst: queueView.oldestFirst })} aria-current={kindChoice === k.key ? "true" : undefined} style={kindChoice === k.key ? { fontWeight: 600 } : undefined}>{k.count} {k.label.toLowerCase()}</a>
+                    <a href={queueViewHref({ kind: k.key, oldestFirst: queueView.oldestFirst })} aria-current={kindChoice === k.key ? "true" : undefined} style={kindChoice === k.key ? { fontWeight: 600 } : undefined}>{k.count} {(k.count === 1 ? k.label : k.many).toLowerCase()}</a>
                   </span>
                 ))}
               </span>
@@ -1090,6 +1154,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         <div><dt style={{ display: "inline", fontWeight: 600 }}>Where: </dt><dd style={{ display: "inline", margin: 0 }}>{d.context.opening.where.join(" · ")}</dd></div>
                         <div><dt style={{ display: "inline", fontWeight: 600 }}>How long: </dt><dd style={{ display: "inline", margin: 0 }}>About {d.context.opening.minutes} minute{d.context.opening.minutes === 1 ? "" : "s"}</dd></div>
                       </dl>
+                    )}
+                    {/* BOS-3339 (DR-086): a plan card opens with the planner's own plain words, above the question and the raw plan. */}
+                    {d.context?.ownerSummary && (
+                      <div data-testid="plan-owner-summary" className="plan-owner-summary" style={{ margin: "0 0 8px", padding: "8px 12px", borderRadius: 8, background: "var(--surface-2, rgba(127,127,127,0.1))", fontSize: 15 }}>
+                        <p style={{ margin: 0, fontWeight: 600 }}>What it does for you</p>
+                        <p style={{ margin: "2px 0 0", whiteSpace: "pre-wrap" }}>{d.context.ownerSummary}</p>
+                      </div>
                     )}
                     {d.context?.type === "self_deploy" && d.context.urgent ? (
                       // The question's first paragraph is the heading shown just above; the rest is the usual deploy question.
@@ -1226,7 +1297,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     )}
                     {asking && (
                       <p role="status" style={{ fontWeight: 600 }}>
-                        CEO is looking at this{advice.note ? <span className="muted" style={{ fontWeight: 400 }}> · you asked: {advice.note}</span> : null}. You can still answer it yourself.
+                        Sent to the CEO for advice{advice.note ? <span className="muted" style={{ fontWeight: 400 }}> · you asked: {advice.note}</span> : null}. You can still answer it yourself.
                       </p>
                     )}
                     {advice?.state === "clarified" && (
@@ -1248,11 +1319,14 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         {advice.what && <p>What it's for: {advice.what}</p>}
                         {advice.denyStops && <p>If you deny it, this won't get done: {advice.denyStops}</p>}
                         {advice.needed && !advice.denyStops && <p>Does this ticket need it? {advice.needed}</p>}
-                        {advice.recommendation && (
+                        {advice.recommendation ? (
                           <p>
                             <span className={`tag ${advice.recommendation === "allow" ? "green" : "red"}`}>{advice.recommendation === "allow" ? "Recommend Allow" : "Recommend Deny"}</span>{" "}
                             {advice.why}
                           </p>
+                        ) : (
+                          // Plans, approvals and questions carry no Allow/Deny: print the CEO's reasoning as plain text.
+                          (advice.why || advice.summary) && <p>{advice.why ?? advice.summary}</p>
                         )}
                         <p className="muted" style={{ fontSize: 13 }}>The card is still yours to answer.</p>
                       </div>
@@ -1360,7 +1434,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       <div>
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>{d.context.quiet.ready ? "Ready: the machine is quiet" : "Making room on the machine"}</p>
                         <p style={{ fontSize: 14 }}>
-                          {d.context.quiet.ready ? "You can apply the update now." : `Not yet: ${d.context.quiet.why.join("; ")}.`} {d.context.quiet.runs} runs going, {d.context.quiet.checks} merge checks running
+                          {d.context.quiet.ready ? "You can apply the update now." : `Not yet: ${d.context.quiet.why.join("; ")}.`} {d.context.quiet.runs} runs going, {d.context.quiet.checks} merge checks running{d.context.quiet.ciWaiting ? `, ${d.context.quiet.ciWaiting} waiting for GitHub CI` : ""}
                           {d.context.quiet.freeMb != null && d.context.quiet.needMb != null ? `, ${(d.context.quiet.freeMb / 1024).toFixed(1)} GB of memory free (the update needs ${(d.context.quiet.needMb / 1024).toFixed(1)} GB)` : ""}.
                         </p>
                         <p className="muted" style={{ fontSize: 12 }}>Checked {when(d.context.quiet.at)}</p>
@@ -1438,6 +1512,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     {role ? <span className="muted"> · {role}</span> : null}
                                     {h.reason ? <span style={{ display: "block" }}>{h.reason}</span> : null}
                                     {h.fundingSourceKind === "subscription" && h.fundingSourceName ? <span className="muted" style={{ display: "block" }}>On your {h.fundingSourceName}: no extra cost</span> : payg ? <span className="muted" style={{ display: "block" }}>Pay as you go: you pay for the time they work</span> : null}
+                                    {unpricedModelWarning(h.fundingSourceKind, h.model) && <span className="error" style={{ display: "block" }}>{unpricedModelWarning(h.fundingSourceKind, h.model)}</span>}
                                     {h.skills?.length ? <span className="muted" style={{ display: "block" }}>Gets from the start: {h.skills.join(", ")}</span> : null}
                                     {(h.harness || h.provider || h.model || h.fundingSourceName) && (
                                       <details style={{ marginTop: 2 }}>
@@ -1562,7 +1637,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                             // disabled until the note has text, so the card can't close with its answer missing.
                             const noted = d.options.some((o) => o === "Keep planning" || o === "Send it back" || o === "A step failed" || (o === "Edit" && d.options.includes("Add")));
                             const shotFor = d.options.filter((o) => optionNeeds(o, d.context) === "attachment");
-                            const attachable = shotFor.length > 0 || d.context?.type === "owner_todo";
+                            // BOS-3140: a plan card's note ("Keep planning") takes a picture or file too, like a to-do's.
+                            const attachable = shotFor.length > 0 || d.context?.type === "owner_todo" || d.options.includes("Keep planning");
                             const noteFor = d.options.filter((o) => optionNeeds(o, d.context) === "note");
                             const noteEmpty = !notes[d.id]?.trim() && !attachedTo(d.id).length;
                             const hasBase = noted || d.context?.type === "owner_todo";
@@ -1738,7 +1814,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
               );
             })}
           </ol>
-          {/* (BOS-1497) With cards to answer, the setup checklist comes after them, folded to one line. */}
+          {/* (BOS-1497) With cards to answer, the setup checklist comes after them, folded to one line. The alarm is
+              asked for only by the top slot (BOS-3136), so this second call never draws it again. */}
           {typeof banner === "function" ? banner(true) : null}
           </>
           )}
@@ -2074,6 +2151,13 @@ function RolledTitle({ text }: { text: string }) {
  * sentence end) and that the owner need not act. A first sentence that itself speaks of the owner is not shown.
  * Who holds it and since when is the muted text after it.
  */
+export function teamAlertNeedsOwner(a: Pick<TeamAlert, "ownerLine">): boolean {
+  const line = a.ownerLine?.replace(/\s+/g, " ").trim();
+  if (!line) return false;
+  if (/nothing (for|to do for) you|you (need|have) (not|nothing)|no action/i.test(line)) return false;
+  return /\buntil you\b|\byou (should|must|need to|can|open|click|press)\b|\bplease\b/i.test(line);
+}
+
 export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): string {
   if (a.ownerLine?.trim()) return a.ownerLine.trim();
   const first = a.question.replace(/\s+/g, " ").trim();

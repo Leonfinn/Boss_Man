@@ -62,6 +62,27 @@ describe("dashboard (R74)", () => {
     expect(data.ticketsByDay.at(-1)).toMatchObject({ in_progress: 1, blocked: 1, backlog: 1 });
     expect(data.recentTickets.map((t: { id: string }) => t.id)).toContain(a.id);
   });
+  // BOS-3162: Recent tasks tags a repeating job parked to a date with that date, not "Blocked"; a real block or a past date stays plain.
+  it("recent tasks carry the parked-until date only for a repeating job parked to a date still ahead", async () => {
+    const c = (ctx = await setup());
+    const make = async (title: string) => ((await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title })).json() as { id: string }).id;
+    const ahead = new Date(Date.now() + 5 * 86_400_000);
+    const past = new Date(Date.now() - 86_400_000);
+    const parked = await make("Weekly sweep");
+    const notRecurring = await make("One-off with a date");
+    const pastDate = await make("Weekly sweep, date passed");
+    const plain = await make("Really blocked");
+    await c.db.update(tickets).set({ systemState: "blocked", recurring: true, blockedUntil: ahead }).where(eq(tickets.id, parked));
+    await c.db.update(tickets).set({ systemState: "blocked", recurring: false, blockedUntil: ahead }).where(eq(tickets.id, notRecurring));
+    await c.db.update(tickets).set({ systemState: "blocked", recurring: true, blockedUntil: past }).where(eq(tickets.id, pastDate));
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, plain));
+    const data = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json() as { recentTickets: Array<{ id: string; state: string; parkedUntil?: string }> };
+    const row = (id: string) => data.recentTickets.find((t) => t.id === id)!;
+    expect(row(parked)).toMatchObject({ state: "blocked", parkedUntil: ahead.toISOString() });
+    expect(row(notRecurring).parkedUntil).toBeUndefined();
+    expect(row(pastDate).parkedUntil).toBeUndefined();
+    expect(row(plain).parkedUntil).toBeUndefined();
+  });
   it("counts subscription use in tokens, and only API use as money spent", async () => {
     const c = (ctx = await setup());
     const sub = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
@@ -76,8 +97,8 @@ describe("dashboard (R74)", () => {
     let stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats;
     expect(stats).toMatchObject({ monthCostMicros: 0, monthSubscriptionTokens: { input: 1200, output: 300 }, monthSubscriptionRuns: 1, monthSubscriptionUnrecorded: 0 });
 
-    // A pay-as-you-go run is money.
-    await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id });
+    // A pay-as-you-go run is money. Moving off the plan is the owner's confirmed second press (BOS-3335).
+    await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id, confirmFunding: true });
     await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Another", assigneeAgentId: c.worker.id });
     await c.scheduler.tick();
     const second = c.starts().at(-1)!;
@@ -111,7 +132,7 @@ describe("dashboard (R74)", () => {
     const mk = async (title: string) => ((await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title, assigneeAgentId: c.worker.id })).json() as { id: string }).id;
     const [work, merged, next, checking] = [await mk("Working"), await mk("Merged"), await mk("Next"), await mk("Checking")];
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, work));
-    await c.db.update(tickets).set({ systemState: "blocked", mergedAt: new Date(), mergeCommit: "abc1234" }).where(eq(tickets.id, merged));
+    await c.db.update(tickets).set({ systemState: "watching", mergedAt: new Date(), mergeCommit: "abc1234" }).where(eq(tickets.id, merged));
     await c.db.update(tickets).set({ systemState: "ready", nextUpAt: new Date() }).where(eq(tickets.id, next));
     await c.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, checking));
     const stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats;

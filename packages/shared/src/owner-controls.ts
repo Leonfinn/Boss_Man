@@ -24,6 +24,8 @@ export const OWNER_CONTROLS = {
     "Add to shortcuts", "In shortcuts", "Undo", "Remove this shortcut",
     // BOS-2669 ticket 3: the menu's Edit button and the full toast's link (the dialog's row buttons are named by page).
     "Edit", "Edit shortcuts",
+    // BOS-3365: the update banner's fold button on a phone.
+    "More", "Less",
     "Switch company", "Create", "Creating", "New company", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
     "Save", "Saving", "Saved", "Attach file", "Attaching", "Remove", "Try again", "OK", "Cancel",
     // The error line a page shows when its first load fails (Features, Chat).
@@ -49,6 +51,8 @@ export const OWNER_CONTROLS = {
     "Turn them on", "Turn off single-letter keys",
     // The one-time keyboard tip (BOS-2690, part 3e), on any screen it shows on.
     "Show shortcuts", "Got it",
+    // The "Finish moving in" list on the Dashboard (BOS-3269): leave one step, or hide the list once done.
+    "Skip", "Hide this list",
   ],
   "Log in": ["Create owner account", "Log in"],
   Setup: [
@@ -64,6 +68,8 @@ export const OWNER_CONTROLS = {
     // A plan row's one click that makes its funding source and pays for the CEO (the rest is the plan's name), and
     // its busy label (BOS-2815).
     "Pay for the CEO with", "Setting up",
+    // The starter-team card's one hire button and its busy label (BOS-3258).
+    "Hire the starter team", "Hiring",
     "Save", "Edit", "Delete", "Add funding source", "Cancel", "Re-detect",
   ],
   Decisions: [
@@ -98,6 +104,8 @@ export const OWNER_CONTROLS = {
     "Download CSV",
   ],
   Ticket: [
+    // BOS-3263: a regular job's schedule panel.
+    "Save schedule", "Pause schedule", "Resume schedule", "Remove schedule",
     "Save criteria", "Done", "Add a line", "Edit criteria", "Send it back", "Cancel", "Approve",
     "Release hold", "Cancel hold and review again", "Removing",
     "Approve and open a pull request", "Approve and merge", "Request changes", "Run now", "Description", "Edit",
@@ -195,16 +203,21 @@ export const OWNER_CONTROLS = {
   // Settings itself: the tabs along the top (each tab is a screen of its own below, BOS-442).
   Settings: [
     // "Server and runner" is the name of the last group, not a page (BOS-1492); its pages are Updates … Devices and privacy.
+    "Purpose and toggles",
     "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
     "Server and runner",
     "Run the setup wizard", "Clear",
+    // Purpose and toggles (BOS-3256): confirm a purpose, or back out of picking one.
+    "Use", "Cancel",
   ],
   "Server and runner": [
     "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner",
     "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners (finish runs first)",
     // The update wait (BOS-420): the same button reads by phase.
     "Stop making room", "Lift the hold now",
+    // Settings → Server and runner → This server → Network guard → Extra addresses for a company (BOS-3267).
+    "Add address",
     // The server-wide hold (BOS-836); Resume is on the banner every screen shows while it is on.
     "Stop all work",
     // The safety cards under the runner (BOS-938).
@@ -322,7 +335,7 @@ export const OWNER_FIELDS = {
     "Filter", "Undone only", "To", "Feature", "Milestone", "Make it wait on", "Acceptance criteria, one per line",
     "What you have to do, one step per line", "Why it matters (opens the card)", "If you skip it", "What should the agent change",
     "Lesson learned (optional) — the CEO decides whether to add it to the project brief, and you are told the outcome", "Doesn't need code changes",
-    "Priority 1", "Recurring", "Blocked until (optional)", "Why (one line)", "Written by", "Assigned to", "Risk", "Size", "Watcher",
+    "Priority 1", "Recurring", "Repeats", "Every (hours)", "On", "Day of the month", "At (server time, 24-hour)", "Blocked until (optional)", "Why (one line)", "Written by", "Assigned to", "Risk", "Size", "Watcher",
     // Shown by "Copy link" when copying fails, so the address can be copied by hand (BOS-2233).
     "Page address",
     // Under a message's "Copy link" when copying fails here (BOS-2456).
@@ -388,6 +401,8 @@ export const OWNER_FIELDS = {
     // Settings → Server and runner → Private details to block (BOS-979).
     "New list (replaces the saved one; leave empty and save to clear it)",
     // Settings → Server and runner → Agents at once (BOS-1029).
+    // Settings → Server and runner → This server → Network guard → Extra addresses for a company (BOS-3267).
+    "Company", "Address and port", "Note (optional)", "This is a real device on my network, not part of Boss Man",
     "Tickets in progress per agent (leave empty for no limit)",
     "Tickets in progress, whole company (leave empty for no limit)",
     // Settings → Server and runner → Main's CI (BOS-1072).
@@ -446,6 +461,8 @@ export const OWNER_FIELDS = {
   Account: ["Current password", "New password", "New password again", "Use single-letter keys"],
   "Import and export": [
     "Include the wiki", "Tickets", "Package", "Company name", "Funding for every agent",
+    // BOS-3268: the role picker beside each agent that came from another tool.
+    "Boss Man role",
     // The import preview's opt-in for a tool server that reaches the stack or the private network (BOS-335 follow-up).
     "I understand this gives the runner a direct path to Boss Man's own services or your private network, and I want it anyway",
   ],
@@ -473,6 +490,7 @@ export const OWNER_TABS = {
   Settings: [
     "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
+    "Purpose and toggles",
   ],
   Board: ["Kanban", "Budget", "Config"],
 } as const;
@@ -498,8 +516,9 @@ export const OWNER_SECTIONS = {
   "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],
-  "This server": ["Server", "This host", "Facts only you can give", "Network guard", "Allowed automatically", "Extra lines from your .env"],
+  "This server": ["Server", "This host", "Facts only you can give", "Network guard", "Allowed automatically", "Extra lines from your .env", "Extra addresses for a company"],
   "Devices and privacy": ["Your devices", "Private details to block"],
+  "Purpose and toggles": ["Purpose", "Toggles"],
   "Import and export": ["Import a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
   Budget: ["Spending limit", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],

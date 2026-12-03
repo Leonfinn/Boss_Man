@@ -78,6 +78,17 @@ const OUTSIDE_SERVICE = /\b(google|bing|search console|webmaster tools?|indexnow
 export const namesOutsideService = (text: string): boolean => OUTSIDE_SERVICE.test(text);
 
 /**
+ * BOS-3249 (design 4F): does this text report an outside service's receipt as the result, rather than its outcome? The
+ * standing rule "Outside services" says a submit reply ("204", "accepted", "pending", "submitted") only shows the service
+ * took the request. A ticket moving on one of these gets a readback deadline. One sentence that names a service and carries
+ * a receipt word is enough; CI, check, merge and review talk is excluded, as ownerTextReceiptRefusal does.
+ */
+export function submitReply(text: string): boolean {
+  const parts = text.split(/(?<=[.!?])\s+|[\n;]+/).map((s) => s.trim()).filter(Boolean);
+  return parts.some((p) => OUTSIDE_SERVICE.test(p) && RECEIPT.test(p) && !ENGINEERING_TALK.test(p));
+}
+
+/**
  * BOS-2076: the refusal for a done move whose "pass" on an outside-service criterion carries no evidence, or null.
  * Evidence is a link, a screenshot of this ticket attached since go-live (its id in the note) or a quoted reading
  * ("..." with at least 6 characters). Criteria with a page or host-fact clause have their own gates. Like R37, one
@@ -133,7 +144,7 @@ export function outsideServiceEvidenceRefusal(
 
 /** Words of a service's receipt: it took the request, nothing more (BOS-2598, BOS-2073). */
 const RECEIPT = /\b(pending|submitted|accepted|queued|processing|202|204)\b/i;
-export const RECEIPT_REFUSAL = `That's a receipt, not the outcome. Move to Blocked with a dated re-check (schedule_check), or report fail. Use set_ticket_state blocked with blocked_until at the service's normal turnaround (a sitemap read: 48 hours) and watching_for one line saying what the service must show, then schedule_check at that time; on the re-check, quote what the service now shows. A ticket with no merge can wait in Blocked on blocked_until alone.`;
+export const RECEIPT_REFUSAL = `That's a receipt, not the outcome. Move to Blocked with a dated re-check (schedule_check), or report fail. A ticket with no merge uses set_ticket_state blocked with blocked_until at the service's normal turnaround (a sitemap read: 48 hours; at most 3 days) and blocked_reason one line saying what the service must show; a merged ticket uses state watching with watching_for that line and watch_until that time (DR-080). Then schedule_check at that time; on the re-check, quote what the service now shows.`;
 
 export const ZERO_ERRORS_REFUSAL = `"0 errors" or "no errors" with no read date is not a reading: the count only covers a file the service has read, so it is also what an unread file shows. Quote the date the service read it (for the Search Console sitemap: lastDownloaded, with isPending false and submitted above 0), or move to Blocked with a dated re-check. The readings per service are in the wiki page "Outside-service readings" (packages/shared/src/outside-service-readings.ts).`;
 

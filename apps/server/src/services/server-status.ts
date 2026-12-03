@@ -17,7 +17,10 @@ import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
 import { lastRestart } from "./runner-restarts.js";
+import { dryRunEventWatches } from "./event-subscriptions.js";
 import { ownerSetupFacts } from "./owner-record.js";
+import { companyReleaseWindows } from "./release-window.js";
+import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
 
 export type ServerStatusDeps = {
@@ -66,6 +69,11 @@ export type ServerStatusDeps = {
   holdRecords?: () => Promise<unknown>;
   /** The merge train per project on this server: seats, who is seated and waits, tickets held to land alone, stall clocks (merge-stall.ts, BOS-1515). Absent: null. */
   mergeTrain?: (companyId: string) => Promise<unknown>;
+  /**
+   * BOS-3116: how many merges are running a check and how many wait on the git host's CI, server-wide. The owner's update
+   * line gives the same two figures, so a line waiting on GitHub does not read as "0 merge checks running". Absent: null.
+   */
+  mergeChecks?: () => { running: number; waitingForGithub: number } | Promise<{ running: number; waitingForGithub: number }>;
   /** BOS-2119: each project's landing turn on this server: holder, cap, the line in order, and what each waiter shows (merge-status.ts). Absent: null. */
   landingTurns?: (companyId: string) => Promise<unknown>;
   /** R46: free check slots not taking a queued job, each with its reason ("free, not taking X because …"). */
@@ -238,6 +246,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         },
         // Freezes over 1 s with memory, GC and requests in flight (BOS-432), plus the memory reading now.
         stalls: deps.stalls?.() ?? null,
+        // BOS-3111: the trial run of the one-watch-per-event move: which open watches map to an event and which match none (read-only).
+        eventWatches: await dryRunEventWatches(db, companyId).catch(() => null),
         // Reserved CPU threads (BOS-586): on or off, which threads, and why.
         cpuReserve: (await deps.cpuReserve?.()) ?? null,
         // The owner's BOSSMAN_NETGUARD_ALLOW entries (BOS-770): what the launcher uses, what .env holds, which ones Boss Man covers anyway.
@@ -261,15 +271,21 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // A wake held "at a concurrency limit: all companies" waits for the first; "this company" for the second.
         runLimits: deps.runLimits ? await deps.runLimits(companyId).catch(() => null) : null,
         mergeFailures: deps.mergeFailures ? await deps.mergeFailures(companyId).catch(() => null) : null,
+        // BOS-3116: merges running a check beside those waiting on GitHub CI, so "0 running" is never read as "nothing is being checked".
+        mergeChecks: deps.mergeChecks ? await Promise.resolve(deps.mergeChecks()).catch(() => null) : null,
         mergeTrain: deps.mergeTrain ? await deps.mergeTrain(companyId).catch(() => null) : null,
         // BOS-2360: the owner's merge train switch (Settings → Checks), so "is the train on?" is read, not inferred from the records.
         mergeTrainOn: await checkQueue(db).train().catch(() => null),
         landingTurns: deps.landingTurns ? await deps.landingTurns(companyId).catch(() => null) : null,
+        // BOS-3211: each project's open release window (why, and when it closes at the latest): workflow-file merges wait in it.
+        releaseWindows: await companyReleaseWindows(db, companyId, at).catch(() => null),
         maintenance: await deps.hold(),
         // BOS-2811: past holds, so "what did the banner say" is read, not worked out. Server-wide update facts, no error text.
         holdRecords: deps.holdRecords ? await deps.holdRecords().catch(() => null) : null,
         // BOS-2058: every update wait that is on (what it waits on, since when, when it ends): the owner's screens read the same list.
         updateWaits: deps.updateWaits ? await deps.updateWaits().catch(() => null) : null,
+        // DR-085 (BOS-3245): the stuck-work ledger's open faults (key, fixer, since, next climb) and 7 days of tallies per kind.
+        faults: await ledgerStatus(db, companyId, at).catch(() => null),
         // The check queue (DR-003): what runs, who waits and at which place, the last results, and whether main is red.
         checks: { ...(await checkQueue(db).status(companyId, at)), idleSlots: (await deps.idleCheckSlots?.(companyId)) ?? [] },
         migration: await latestMigration(db),

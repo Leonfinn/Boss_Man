@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus } from "../api";
 import { usePoll } from "../hooks";
-import { isMadeUpReading, windowHasReset, windowLabel } from "@boss-man/shared";
+import { isMadeUpReading, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -45,8 +45,11 @@ function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][strin
 
 /** Use per day over the last week (R78): tokens on a subscription, money otherwise. */
 function Daily({ s }: { s: FundingStatus }) {
-  if (!s.daily.some((d) => d.runs > 0 || d.costMicros > 0)) return null;
   const sub = s.source.kind === "subscription";
+  const lost = s.notRecorded && s.notRecorded.runs > 0 ? s.notRecorded : null;
+  if (!s.daily.some((d) => d.runs > 0 || d.costMicros > 0)) {
+    return lost ? <NotRecorded lost={lost} sub={sub} /> : null;
+  }
   const value = (d: FundingStatus["daily"][number]) => (sub ? d.inputTokens + d.outputTokens : d.costMicros);
   const top = Math.max(1, ...s.daily.map(value));
   return (
@@ -70,7 +73,21 @@ function Daily({ s }: { s: FundingStatus }) {
           );
         })}
       </ul>
+      <span className="muted" style={{ fontSize: 12 }}>
+        Counts the runs this account served. Days follow the server's time zone{s.timeZone ? ` (${s.timeZone})` : ""}.
+      </span>
+      {lost && <NotRecorded lost={lost} sub={sub} />}
     </figure>
+  );
+}
+
+/** Runs no record ties to an account: kept out of the bars and totals, never counted on the agent's setting (BOS-3385). */
+function NotRecorded({ lost, sub }: { lost: { runs: number; tokens: number }; sub: boolean }) {
+  return (
+    <span className="muted" style={{ fontSize: 12 }}>
+      Account not recorded: {lost.runs} run{lost.runs === 1 ? "" : "s"}
+      {sub && lost.tokens > 0 ? `, ${compact(lost.tokens)} tokens` : ""} in the last 7 days, set to pay from this account but not counted above.
+    </span>
   );
 }
 
@@ -199,6 +216,24 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
       ) : (
         <>
           <span className="muted">Shares are of {w.totalMicros > 0 ? "spend" : "tokens"}.</span>
+          {(w.bossCalls?.length ?? 0) > 0 && (
+            <div>
+              <span className="muted">Boss Man itself (not an agent run)</span>
+              <span className="muted" style={{ display: "block", fontSize: 12 }}>
+                {ownerTerm("boss-man-itself")?.meaning}
+              </span>
+              <ul>
+                {w.bossCalls!.map((r) => (
+                  <li key={r.caller}>
+                    <span>{r.label}</span>
+                    <span className="mono nowrap">
+                      {[w.totalTokens > 0 ? `${compact(r.tokens)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {list("Top agents", w.agents, w.agentsOthers)}
           {list("By project", w.projects, w.projectsOthers)}
         </>
@@ -479,11 +514,16 @@ function SourceCard({ s }: { s: FundingStatus }) {
       <Weeks s={s} />
       {s.coverage === "boss_man_runs_only" && s.source.kind !== "subscription" && (
         <span className="muted" style={{ fontSize: 12 }}>
-          Counted from Boss Man's own runs. Spend outside Boss Man isn't included: see the{" "}
+          Counted from what Boss Man spent: its agents' runs, and its own calls for wiki and meaning search and the permission second opinion. Spend outside Boss Man isn't included: see the{" "}
           <a href="https://console.anthropic.com/settings/cost" target="_blank" rel="noreferrer">
             Console cost page
           </a>
           .
+        </span>
+      )}
+      {(s.whoUsedIt?.bossCalls?.length ?? 0) > 0 && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          {ownerTerm("wiki-search-embeddings")?.meaning} {ownerTerm("permission-second-opinion")?.meaning}
         </span>
       )}
     </section>
@@ -495,8 +535,8 @@ export function FundingCards() {
   const sources = usePoll(
     async (signal) => {
       const list = await api<FundingSource[]>("/api/funding-sources", { signal });
-      const tz = encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone);
-      return Promise.all(list.map((s) => api<FundingStatus>(`/api/funding-sources/${s.id}/status?tz=${tz}`, { signal })));
+      // No zone sent: the server cuts the days in its own zone and says which (BOS-3385).
+      return Promise.all(list.map((s) => api<FundingStatus>(`/api/funding-sources/${s.id}/status`, { signal })));
     },
     30_000,
     "sources-status",

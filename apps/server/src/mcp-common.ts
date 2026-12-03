@@ -10,7 +10,8 @@ import { agents, companies, deployTargets, projects, tickets, wakes } from "./db
 export const TREE_REASON = "tree stopped";
 export const TREE_ROOT_LINE = /^Tree of ticket ([0-9a-f-]{36})$/gm;
 
-export const STATES = ["backlog", "ready", "in_progress", "blocked", "review", "done"] as const;
+// DR-080 (BOS-3108): "watching" too (set_ticket_state accepts it only for merged work; the tickets tool filters by it).
+export const STATES = ["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"] as const;
 /** Shared wording for every tool that takes the "fixes live" marker (BOS-639). */
 export const FIXES_LIVE_HELP =
   "Only for a ticket that fixes a problem on the live server now: one sentence naming the symptom the owner sees, e.g. \"server freezes as memory climbs\". When it merges the CEO is woken, and the deploy card is headed \"Urgent: contains the fix for <symptom> (BOS-n)\", pages the owner once and sorts first. Set it by hand; never because the ticket is high priority or urgent.";

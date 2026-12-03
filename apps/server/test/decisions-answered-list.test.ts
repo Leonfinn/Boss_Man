@@ -4,7 +4,8 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions } from "../src/db/schema.js";
 
-// BOS-2187: GET /api/decisions/answered pages through settled and withdrawn cards, newest first.
+// BOS-2187: GET /api/decisions/answered pages through settled cards, newest first, and reaches a withdrawn one.
+// BOS-3136: a withdrawn card is not answered, so it is left out of the list (Decisions shows it as closed).
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   await ctx?.app.close();
@@ -44,16 +45,19 @@ describe("answered cards list (BOS-2187)", () => {
       mk(8, { context: { settled: { agentId: "00000000-0000-0000-0000-000000000000", name: "Ceo Person", note: null, at: "x" } } }),
     ]);
     const first = (await ctx.get("/api/decisions/answered?limit=3")).json() as { items: Array<{ question: string; by: string; byName: string | null; status: string; answer: string | null }>; next: string | null };
-    expect(first.items.map((i) => i.question.split("\n")[0])).toEqual(["Question number 8", "Question number 6", "Question number 5"]);
+    // Question 6 was withdrawn by the team and was never answered (BOS-3136), so the list skips it and never counts on it.
+    expect(first.items.map((i) => i.question.split("\n")[0])).toEqual(["Question number 8", "Question number 5", "Question number 4"]);
     expect(first.items[0]).toMatchObject({ by: "ceo", byName: "Ceo Person", answer: "Yes" });
-    expect(first.items[1]).toMatchObject({ by: "withdrawn", status: "withdrawn", answer: null });
+    expect(first.items.every((i) => i.status === "answered")).toBe(true);
     expect(first.next).toBeTruthy();
     const second = (await ctx.get(`/api/decisions/answered?limit=3&cursor=${encodeURIComponent(first.next!)}`)).json() as { items: Array<{ question: string; by: string }>; next: string | null };
-    expect(second.items.map((i) => i.question.split("\n")[0])).toEqual(["Question number 4", "Question number 3", "Question number 2"]);
+    expect(second.items.map((i) => i.question.split("\n")[0])).toEqual(["Question number 3", "Question number 2", "Question number 1"]);
     expect(second.items[0]!.by).toBe("owner");
-    const third = (await ctx.get(`/api/decisions/answered?limit=3&cursor=${encodeURIComponent(second.next!)}`)).json() as { items: unknown[]; next: string | null };
-    expect(third.items).toHaveLength(1);
-    expect(third.next).toBeNull();
+    expect(second.next).toBeNull();
+    // The Withdrawn filter still reaches the withdrawn card.
+    const withdrawn = (await ctx.get("/api/decisions/answered?by=withdrawn")).json() as { items: Array<{ question: string; by: string; status: string; answer: string | null }> };
+    expect(withdrawn.items.map((i) => i.question.split("\n")[0])).toEqual(["Question number 6"]);
+    expect(withdrawn.items[0]).toMatchObject({ by: "withdrawn", status: "withdrawn", answer: null });
   });
 
   it("returns when the card was raised next to when it was answered (BOS-2488)", async () => {
@@ -66,7 +70,7 @@ describe("answered cards list (BOS-2187)", () => {
     expect(r.items[0]).toMatchObject({ askedAt: "2026-11-03T10:00:00.000Z", at: "2026-11-03T13:00:00.000Z" });
   });
 
-  it("returns the company name and the owner's note (BOS-2312), and no note on a withdrawn card", async () => {
+  it("returns the company name and the owner's note (BOS-2312), and no note on a withdrawn card (BOS-3136)", async () => {
     ctx = await setup();
     const at = new Date("2026-11-03T09:00:00.000Z");
     const base = { companyId: ctx.companyId, kind: "question" as const, options: [], recommendedOption: "a" };
@@ -76,11 +80,14 @@ describe("answered cards list (BOS-2187)", () => {
       { ...base, question: "Gone", status: "withdrawn", answer: null, answeredAt: new Date(at.getTime() - 2000), context: { answerNote: "stale" } },
     ]);
     const r = (await ctx.get("/api/decisions/answered")).json() as { items: Array<{ question: string; companyName: string; note: string | null }> };
+    // BOS-3136: a withdrawn card is not an answered one, so it is left out of the list...
     expect(r.items.map((i) => [i.question, i.companyName, i.note])).toEqual([
       ["Noted", "App Co", "Because of cost"],
       ["CEO noted", "App Co", "CEO says so"],
-      ["Gone", "App Co", null],
     ]);
+    // ...but the Withdrawn filter reaches it, and it still carries no note.
+    const w = (await ctx.get("/api/decisions/answered?by=withdrawn")).json() as { items: Array<{ question: string; companyName: string; note: string | null }> };
+    expect(w.items.map((i) => [i.question, i.companyName, i.note])).toEqual([["Gone", "App Co", null]]);
   });
 
   it("filters by text in the question, and a malformed cursor is ignored rather than failing", async () => {
@@ -132,16 +139,20 @@ describe("answered cards list (BOS-2187)", () => {
   it("filters by who answered, kind and weeks, and sums the CEO's last 7 days by kind (BOS-2382)", async () => {
     ctx = await setup();
     const day = 86_400_000;
-    const ago = (d: number) => new Date(Date.now() - d * day);
-    const base = { companyId: ctx.companyId, options: [], recommendedOption: "a", status: "answered" as const, answer: "a" };
+    // BOS-3136: the ages are counted from the database's own now(), the clock answeredList reads; a copy of a database
+    // can start its clock from the template file's last commit, which is not this process's clock.
+    const dbNow = ((await ctx.db.execute("select now()::text as now")) as unknown as { rows: Array<{ now: string }> }).rows[0]!.now;
+    const origin = Date.parse(dbNow);
+    const ago = (d: number) => new Date(origin - d * day);
+    const row = { companyId: ctx.companyId, options: [], recommendedOption: "a", status: "answered" as const, answer: "a" };
     const ceo = { settled: { name: "Casey", note: "Looked safe", at: "x" } };
     await ctx.db.insert(decisions).values([
-      { ...base, kind: "approval", question: "Merge it", answeredAt: ago(1), context: { type: "risk_review", ...ceo } },
-      { ...base, kind: "question", question: "Plan it", answeredAt: ago(2), context: { type: "question", plan: true, ...ceo } },
-      { ...base, kind: "question", question: "Old CEO merge", answeredAt: ago(20), context: { type: "risk_review", ...ceo } },
-      { ...base, kind: "question", question: "Owner one", answeredAt: ago(1), context: { type: "question" } },
-      { ...base, kind: "permission", question: "Auto one", answeredAt: ago(1), context: { type: "permission", settledByRepeat: { sameAs: "x", at: "x" } } },
-      { ...base, kind: "question", question: "Ancient", answeredAt: ago(80), context: { type: "question" } },
+      { ...row, kind: "approval", question: "Merge it", answeredAt: ago(1), context: { type: "risk_review", ...ceo } },
+      { ...row, kind: "question", question: "Plan it", answeredAt: ago(2), context: { type: "question", plan: true, ...ceo } },
+      { ...row, kind: "question", question: "Old CEO merge", answeredAt: ago(20), context: { type: "risk_review", ...ceo } },
+      { ...row, kind: "question", question: "Owner one", answeredAt: ago(1), context: { type: "question" } },
+      { ...row, kind: "permission", question: "Auto one", answeredAt: ago(1), context: { type: "permission", settledByRepeat: { sameAs: "x", at: "x" } } },
+      { ...row, kind: "question", question: "Ancient", answeredAt: ago(80), context: { type: "question" } },
     ]);
     type R = { items: Array<{ question: string; kind: string }>; ceoWeek?: { total: number; byKind: Array<{ kind: string; count: number }> } };
     const q = async (s: string) => ((await ctx!.get(`/api/decisions/answered?${s}`)).json() as R);

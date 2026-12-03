@@ -52,12 +52,12 @@
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
 import { and, desc, eq, gte, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, companies, settings } from "../db/schema.js";
+import { activity, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 
 export const MERGE_LINE_KIND = "merge_line";
 
-export type HoldReason = "carried" | "sign_off" | "card" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check";
+export type HoldReason = "carried" | "sign_off" | "card" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
 export type CheckWay = "gate" | "merged" | "queue";
 
 export type MergeLineEvent =
@@ -243,7 +243,25 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
   return !!row;
 }
 
-const sameHold = (a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>
+/** How far back lastLandingAt looks: a line quiet for longer than a day is seeded from its busy time alone. */
+export const LAST_LANDING_LOOKBACK_MS = 24 * 60 * 60_000;
+
+/**
+ * BOS-3192: when this project's newest landing was (its newest "merged" merge-line row, within LAST_LANDING_LOOKBACK_MS), or
+ * null. Seeds the merge train's no-landing clock after a server start. Bounded by time on the company's activity index.
+ */
+export async function lastLandingAt(db: Db, companyId: string, projectId: string, now = new Date()): Promise<Date | null> {
+  const [row] = await db
+    .select({ at: activity.at })
+    .from(activity)
+    .innerJoin(tickets, eq(tickets.id, activity.ticketId))
+    .where(and(eq(activity.companyId, companyId), gte(activity.at, new Date(now.getTime() - LAST_LANDING_LOOKBACK_MS)), eq(activity.kind, MERGE_LINE_KIND), eq(tickets.projectId, projectId), sql`${activity.detail}->>'event' = 'merged'`))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  return row?.at ?? null;
+}
+
+const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>
   a.hold === b.hold &&
   (a.carried ?? []).map((c) => c.ticketId).sort().join(",") === (b.carried ?? []).map((c) => c.ticketId).sort().join(",");
 

@@ -43,6 +43,8 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/opencode-vacuum.ts", kind: "opencode_vacuum_cut", why: "the OpenCode prune's VACUUM killed at its cap" },
   { file: "services/merge-failures.ts", kind: "merge_failures", why: "the same merge failure, repeatedly (BOS-1461)" },
   { file: "services/cost-check.ts", kind: "cost_out_of_band", why: "a run's cost far from its tokens at list price (BOS-1866)" },
+  { file: "services/cost-check.ts", kind: "unpriced_model", why: "the first run on a funding source whose model has no list price (BOS-3383)" },
+  { file: "services/cost-repair.ts", kind: "cost_repair_held", why: "the one-time cost correction held back by its bounds check (BOS-3206)" },
   { file: "services/server-health.ts", kind: "server_memory", why: "the server's memory running high or climbing" },
   { file: "services/server-health.ts", kind: "server_freezes", why: "the server freezing again and again" },
   { file: "services/github-watch.ts", kind: "github_watch", why: "the GitHub watcher unable to read the repo (BOS-1393)" },
@@ -110,11 +112,11 @@ describe("the alert kinds table (DR-017 A, BOS-469)", () => {
   it("every alert raise in the source names a kind, so none ships without a row", () => {
     // Every call into the ladder, and the scheduler's alert helper, must name a kind. The ladder's own
     // tests and the one place that raises a plain "alert" are the only exceptions, and both say so.
-    // app.ts only wires the ladder into the services: it passes on whatever the caller already named, so
-    // it is not a raise site. Every raise is in a service, and each of those names its kind.
+    // app.ts and main.ts only wire the ladder into the services: they pass on whatever the caller already
+    // named, so they are not raise sites. Every raise is in a service, and each of those names its kind.
     const PROBLEMS: string[] = [];
     for (const file of files(SRC)) {
-      if (file.endsWith(`${join("src", "app.ts")}`)) continue;
+      if (file.endsWith(`${join("src", "app.ts")}`) || file.endsWith(`${join("src", "main.ts")}`)) continue;
       const text = readFileSync(file, "utf8");
       const call = /(?:alerts\.raise|opts\.alert|deps\.alert)\(/g;
       let m: RegExpExecArray | null;

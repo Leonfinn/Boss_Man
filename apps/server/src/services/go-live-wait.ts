@@ -5,7 +5,7 @@
 import { asc, eq } from "drizzle-orm";
 import type { GoLiveWait } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { companies, settings } from "../db/schema.js";
+import { companies, projects, settings } from "../db/schema.js";
 import { imageContains, runnerImageCommit } from "./runner-image.js";
 import { companyMerges } from "./ticket-merges.js";
 
@@ -120,6 +120,17 @@ export type GoLiveTicket = { companyId: string; mergeCommit: string | null; touc
 export async function serverIsGoLive(db: Db, companyId: string): Promise<boolean> {
   const [home] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
   return home?.id === companyId;
+}
+
+/**
+ * BOS-3262: the names another company's own product goes by (the company's and its projects'), for the owner-card
+ * lint (steps.ts namesOtherProduct). Empty for the home company: its cards are about Boss Man's own screens.
+ */
+export async function otherProducts(db: Db, companyId: string): Promise<string[]> {
+  if (await serverIsGoLive(db, companyId)) return [];
+  const [c] = await db.select({ name: companies.name }).from(companies).where(eq(companies.id, companyId));
+  const ps = await db.select({ name: projects.name }).from(projects).where(eq(projects.companyId, companyId));
+  return [...new Set([c?.name, ...ps.map((p) => p.name)].filter((n): n is string => !!n?.trim()))];
 }
 
 /**

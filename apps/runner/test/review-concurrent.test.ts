@@ -1,16 +1,14 @@
 // BOS-1476: several reviewers of one ticket start together and each prepares the same review copy.
 // Needs Landlock (the fenced git), like clone-fence.test.ts.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { Workspaces } from "../src/workspace.js";
 
 const live = levelFor(probeLandlock().abi).level !== "unavailable";
-vi.stubEnv("BOSSMAN_TICKET_COPIES", "clone");
-afterAll(() => vi.unstubAllEnvs());
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: ENV }).trim();
@@ -95,12 +93,14 @@ describe.skipIf(!live)("four reviewers prepare one review copy at once (BOS-1476
   }, 120_000);
 
   // 15 Nov: a review copy that is a worktree keeps its admin folder in the read-only shared repo, so the fenced checkout died
-  // with "Unable to create '<repo>/worktrees/<id>/index.lock': Permission denied". It is replaced by a clone.
+  // with "Unable to create '<repo>/worktrees/<id>/index.lock': Permission denied". It is replaced by a clone (BOS-344: the
+  // runner can't make worktrees any more, so the old-style copy is stood in by a folder with a one-line .git file).
   it("replaces a review copy that is a worktree of the shared repo with a clone", async () => {
     const { ws, spec } = await setup();
     const repo = ws.repoDir(spec.projectId);
     const rev = ws.reviewDir(spec.ticketId);
-    git(repo, "worktree", "add", "--quiet", "--detach", rev, "main");
+    mkdirSync(rev, { recursive: true });
+    writeFileSync(path.join(rev, ".git"), `gitdir: ${path.join(repo, "worktrees", "old")}\n`);
     expect(existsSync(path.join(rev, ".git", "HEAD"))).toBe(false); // a .git file, not a folder
     await expect(ws.ensureReview(spec)).resolves.toMatchObject({ path: rev });
     expect(existsSync(path.join(rev, ".git", "HEAD"))).toBe(true);

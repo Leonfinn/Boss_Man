@@ -26,12 +26,36 @@ export type CiRun = {
   /** BOS-2082: the workflow the run belongs to, and how long the failed step ran, for the slow-machine row. */
   workflowId?: number;
   stepSeconds?: number;
+  /** BOS-3114: a job GitHub cut off at its timeout-minutes: the limit in minutes, from GitHub's own annotation. */
+  limitMinutes?: number;
 };
 /**
  * What the merge gate reads before it merges (BOS-1070). `waiting`: jobs not finished yet. `billing`: a job didn't start
  * because of the account's spending limit or payments, which isn't the agent's to fix.
  */
-export type CiStatus = { state: "passed" | "failed" | "pending" | "none" | "cancelled"; failed: CiRun[]; waiting: string[]; billing: boolean; cancelled?: CiRun[] };
+export type CiStatus = {
+  state: "passed" | "failed" | "pending" | "none" | "cancelled" | "timed_out";
+  failed: CiRun[];
+  waiting: string[];
+  billing: boolean;
+  cancelled?: CiRun[];
+  /** BOS-3114: jobs GitHub cut off at their timeout-minutes (it reports them "cancelled"), each with its limit. */
+  timedOut?: CiRun[];
+};
+/**
+ * BOS-3114: GitHub's own annotation on a job cut off at its timeout-minutes, e.g. "The job running on runner GitHub Actions 2
+ * has exceeded the maximum execution time of 35 minutes." The job's conclusion is "cancelled", the same as a run a newer
+ * push replaced or someone stopped, so this line is what tells them apart.
+ */
+const JOB_TIME_LIMIT = /has exceeded the maximum execution time of (\d+) minutes?/i;
+/** The limit in minutes when a job's annotations say it was cut off at its timeout-minutes, else null. */
+export function jobTimeLimit(annotations: unknown[]): number | null {
+  for (const a of annotations) {
+    const m = JOB_TIME_LIMIT.exec(String((a as Record<string, unknown> | null)?.message ?? ""));
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
 const FAILED_CONCLUSIONS = ["failure", "timed_out", "cancelled", "startup_failure", "action_required", "stale"];
 const BILLING_TEXT = /spending limit|billing|account payments|payment (?:has )?failed/i;
 /**
@@ -350,13 +374,22 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       const waiting = runs.filter((r) => r.status !== "completed").map(nameOf);
       const failed: CiRun[] = [];
       const cancelled: CiRun[] = [];
+      const timedOut: CiRun[] = [];
       for (const r of runs.filter((x) => x.status === "completed" && FAILED_CONCLUSIONS.includes(String(x.conclusion)))) {
         const jobs = await this.runJobs(cfg, token, Number(r.id));
         const bad = jobs.filter((j) => FAILED_CONCLUSIONS.includes(String(j.conclusion)));
         // A run GitHub cancelled (a newer run replaced it, or someone stopped it) tested nothing: it's no failure unless a
         // job in it really failed. The gate decides what a cancelled run means (it knows the branch's other runs).
         if (r.conclusion === "cancelled" && !bad.some((j) => j.conclusion !== "cancelled")) {
-          cancelled.push({ id: Number(r.id), name: nameOf(r), url: String(r.html_url ?? "") });
+          // BOS-3114: unless a job in it ran out of its timeout-minutes, which GitHub also calls "cancelled". Only a job that
+          // started (it has a runner) can have run out of time, so a run cancelled while queued costs no extra read.
+          const cut: CiRun[] = [];
+          for (const j of bad.filter((x) => x.runner)) {
+            const limit = jobTimeLimit(await this.jobAnnotations(cfg, token, j.id));
+            if (limit !== null) cut.push({ id: j.id, name: j.name, url: j.url, runId: Number(r.id), limitMinutes: limit });
+          }
+          if (cut.length) timedOut.push(...cut);
+          else cancelled.push({ id: Number(r.id), name: nameOf(r), url: String(r.html_url ?? "") });
           continue;
         }
         // A run that failed before any job (a broken workflow file) is named by the run itself.
@@ -376,8 +409,20 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
           });
         }
       }
-      const state = failed.length ? "failed" : !runs.length ? "none" : waiting.length ? "pending" : cancelled.length ? "cancelled" : "passed";
-      return { state, failed, waiting, billing: false, ...(cancelled.length ? { cancelled } : {}) };
+      // A time-out outranks a plain cancel: a run of another workflow cancelled beside it doesn't hide that a job ran out of time.
+      const state = failed.length ? "failed" : !runs.length ? "none" : waiting.length ? "pending" : timedOut.length ? "timed_out" : cancelled.length ? "cancelled" : "passed";
+      return { state, failed, waiting, billing: false, ...(cancelled.length ? { cancelled } : {}), ...(timedOut.length ? { timedOut } : {}) };
+    },
+
+    /**
+     * BOS-3114: one job's annotations (a job's check run has the job's id). A fine-grained token has no Checks permission
+     * (BOS-1630), so a refused read is asked once more without a token, which a public repo answers. [] when unreadable.
+     */
+    async jobAnnotations(cfg: GitHostConfig, token: string, jobId: number): Promise<unknown[]> {
+      if (cfg.kind !== "github" || !jobId) return [];
+      let res = await call(cfg, token, "GET", `/check-runs/${jobId}/annotations?per_page=50`).catch(() => null);
+      if (res?.status === 401 || res?.status === 403) res = await anonymousGet(cfg, `/check-runs/${jobId}/annotations?per_page=50`).catch(() => null);
+      return res?.ok && Array.isArray(res.json) ? res.json : [];
     },
 
     /** Ask GitHub to run a workflow run again (needs Actions: Write). False when it refuses, which the caller reports plainly. */
@@ -563,6 +608,18 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
         out.push(...rows.map(toWorkflowRun));
       }
       return out;
+    },
+
+    /**
+     * BOS-3211: the newest runs of one workflow, named by its file (e.g. release.yml, which GitHub accepts in place of the
+     * workflow's id), on a branch, newest first. GitHub only: [] elsewhere.
+     */
+    async runsOfWorkflow(cfg: GitHostConfig, token: string, file: string, branch: string, limit = 10): Promise<WorkflowRun[]> {
+      if (cfg.kind !== "github") return [];
+      const res = await call(cfg, token, "GET", `/actions/workflows/${encodeURIComponent(file)}/runs?branch=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(100, limit))}`);
+      const rows = (res.json && !Array.isArray(res.json) ? res.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
+      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the runs of ${file}: ${messageOf(res.json, res.status)}`);
+      return rows.map(toWorkflowRun);
     },
 
     /** The jobs and their steps in one Actions run, so a failure can name the job and step. */

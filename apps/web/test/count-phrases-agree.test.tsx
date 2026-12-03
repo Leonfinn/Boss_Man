@@ -39,15 +39,15 @@ const board = {
     { id: "col2", name: "In progress", systemState: "in_progress", wipLimit: null, tickets: [card({ id: "i1", title: "Build A", systemState: "in_progress" }), card({ id: "i2", title: "Build B", systemState: "in_progress" })] },
     {
       id: "col4",
-      name: "Blocked",
-      systemState: "blocked",
+      name: "Watching",
+      systemState: "watching",
       wipLimit: null,
       tickets: [
-        card({ id: "g1", title: "Held one", systemState: "blocked", mergeCommit: sha, goLiveWaiting: true }),
-        card({ id: "g2", title: "Held two", systemState: "blocked", mergeCommit: sha, goLiveWaiting: true }),
-        card({ id: "w1", title: "Watch one", systemState: "blocked", mergeCommit: sha, goLiveWaiting: false }),
-        card({ id: "w2", title: "Watch two", systemState: "blocked", mergeCommit: sha, goLiveWaiting: false }),
-        card({ id: "w3", title: "Watch three", systemState: "blocked", mergeCommit: sha, goLiveWaiting: false }),
+        card({ id: "g1", title: "Held one", systemState: "watching", mergeCommit: sha, goLiveWaiting: true }),
+        card({ id: "g2", title: "Held two", systemState: "watching", mergeCommit: sha, goLiveWaiting: true }),
+        card({ id: "w1", title: "Watch one", systemState: "watching", mergeCommit: sha, goLiveWaiting: false }),
+        card({ id: "w2", title: "Watch two", systemState: "watching", mergeCommit: sha, goLiveWaiting: false }),
+        card({ id: "w3", title: "Watch three", systemState: "watching", mergeCommit: sha, goLiveWaiting: false }),
       ],
     },
   ],
@@ -70,7 +70,7 @@ describe("one count phrase, one number (BOS-3043)", () => {
     const total = Number(totalEl.textContent);
     expect(total).toBe(5);
     // The fixture really shows the phrases, so a pass is not an empty page.
-    expect(screen.getByTestId("standing-watching").textContent).toContain("3 watching");
+    expect(screen.getByTestId("standing-watching").textContent).toContain("3 checking live");
     expect(screen.getByTestId("standing-waitingGoLive").textContent).toContain("2 waiting for go-live");
     const text = pageText();
     // A heading like "Merged, watching" names each of its comma parts with the heading's number.
@@ -90,10 +90,12 @@ describe("one count phrase, one number (BOS-3043)", () => {
       },
       "/api/companies/c1/merge-queue": { waitingCount: 0, stuckCount: 0 },
       "/api/companies/c1/start-block": { items: [], noFunding: [] },
+      // BOS-3269: this company wasn't imported, so there is no "Finish moving in" list.
+      "/api/companies/c1/import-checklist": () => new Response(JSON.stringify({ error: "not_found" }), { status: 404 }),
     });
     render(<Dashboard company={company} />);
     await screen.findByTestId("standing-watching");
-    expect(screen.getByTestId("standing-watching").textContent).toContain("3 watching");
+    expect(screen.getByTestId("standing-watching").textContent).toContain("3 checking live");
     expect(screen.getByTestId("standing-waitingGoLive").textContent).toContain("2 waiting for go-live");
     expect(phrasesWithTwoNumbers(pageText())).toEqual([]);
   });

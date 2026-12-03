@@ -2,10 +2,10 @@ name: Release
 
 # The owner's "beta" button (BOS-973, plan: BOS-935, DR-050): Actions > Release > Run workflow, branch main, type a
 # version such as 0.1.0-beta.1. It builds nothing. It takes the images the Publish workflow already built and signed
-# for the newest commit on main (or, when the optional "commit" box holds the full 40-character sha of an older green
-# main commit whose images are published, for that commit: main moves every few minutes while the merge line is busy),
-# gives them the version tag and the moving "beta" tag in every registry, and signs and
-# publishes release.json, the list of exact image digests per architecture that the updater (BOS-941) trusts.
+# for the newest commit on main whose docs were checked (BOS-3203, scripts/release-docs-gate.sh newest-covered; main's
+# newest commit or a little older), or, when the optional "commit" box holds the full 40-character sha of an older green
+# main commit whose images are published, for that commit (main moves every few minutes while the merge line is busy),
+# gives them the version tag and the moving "beta" tag in every registry, and signs and publishes release.json, the list of exact image digests per architecture that the updater (BOS-941) trusts.
 # Settings are the same as publish.yml (docs/25-published-images.md).
 #
 # The weekly beta (BOS-2662): GitHub starts this workflow by itself once a week (the cron line below), with no one pressing
@@ -16,9 +16,11 @@ name: Release
 # run is picked up by Boss Man's main-CI watcher, which tells the CEO. A pressed (manual) run works exactly as before.
 on:
   schedule:
-    # THE WEEKLY TIME: minute hour day-of-month month day-of-week, in UTC. "0 10 * * 2" is Tuesday 10:00 UTC. Change this one
-    # line to move it (or delete the two lines of this schedule to switch the weekly release off).
-    - cron: "0 10 * * 2"
+    # THE WEEKLY TIME: minute hour day-of-month month day-of-week, in UTC. "23 10 * * 2" is Tuesday 10:23 UTC. The minute is
+    # not 0 on purpose (BOS-3198): GitHub delays or drops scheduled runs at the top of the hour, when its queue is busiest,
+    # and the first "0 10 * * 2" run (1 Dec 2026, 10:00 UTC) never started. Keep it off :00 and :30 if you move it. Change this
+    # one line to move it (or delete the two lines of this schedule to switch the weekly release off).
+    - cron: "23 10 * * 2"
   workflow_dispatch:
     inputs:
       version:
@@ -26,7 +28,7 @@ on:
         required: true
         type: string
       commit:
-        description: "Optional: full 40-character sha of a commit on main whose images are published. Blank = main's newest commit"
+        description: "Optional: full 40-character sha of a commit on main whose images are published. Blank = the newest commit on main whose docs were checked"
         required: false
         default: ""
         type: string
@@ -175,6 +177,18 @@ jobs:
             input="$held"
             echo "::notice title=Resuming $VERSION::Its images were already tagged from commit $held, so this run finishes that release (the commit box was blank)."
           fi
+          # BOS-3203: run #8 released main's newest commit for a blank box, and the docs gate refused it: code merges after
+          # every docs check, so main's newest commit is almost never covered. A blank box now takes the newest commit whose
+          # docs were checked, as the weekly run does (release-pick.sh). None: refuse here, saying who acts and what to press.
+          if [ -z "$input" ]; then
+            if ! input="$(scripts/release-docs-gate.sh newest-covered 2> "$RUNNER_TEMP/err")"; then
+              echo "::error title=Release blocked: no commit with checked docs::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600)"; exit 1
+            fi
+            newest="$(git rev-parse origin/main)"
+            if [ "$input" != "$newest" ]; then
+              echo "::notice title=Releasing ${input:0:12}::The commit box was blank, so this run releases ${input:0:12}, the newest commit on main whose docs were checked (main's newest, ${newest:0:12}, has changes after that check)."
+            fi
+          fi
           # Refuses a commit that is not 40 hex or not on main, before anything is tagged.
           if ! SHA="$(scripts/publish-images.sh resolve-commit "$input" "$GITHUB_SHA" 2> "$RUNNER_TEMP/err")"; then
             echo "::error title=Commit refused::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-400)"; exit 1
@@ -207,7 +221,8 @@ jobs:
           if ! out="$(scripts/release-docs-gate.sh check "$VERSION" "$SHA" 2>&1)"; then
             echo "$out"
             # The last line is the one-line reason; the lines above it are file:line. Annotations are readable without the log.
-            echo "::error title=Release blocked by the docs gate::$(printf '%s\n' "$out" | tail -n 1 | cut -c1-400)"
+            # 800: the reason ends with what to press instead (BOS-3203); 400 cut it off.
+            echo "::error title=Release blocked by the docs gate::$(printf '%s\n' "$out" | tail -n 1 | cut -c1-800)"
             exit 1
           fi
           echo "$out"
@@ -222,7 +237,7 @@ jobs:
           # have no image to tag. Here the label is only proven to have reached the commit that is tagged; before any tag.
           if ! out="$(scripts/changelog-label.sh check "$VERSION" "${RELEASE_PREV_SHA:-}" "$SHA" 2>&1)"; then
             echo "$out"
-            echo "::error title=Release blocked: What's new is not labelled for this image::$(printf '%s\n' "$out" | tail -n 1 | cut -c1-400)"
+            echo "::error title=Release blocked: What's new is not labelled for this image::$(printf '%s\n' "$out" | tail -n 1 | cut -c1-800)"
             exit 1
           fi
           echo "What's new entries of $VERSION carry their image label at ${SHA:0:12}."
@@ -343,6 +358,16 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: The workflow files still match main's (checked again after the add-ons build, before any version tag)
+        env:
+          SHA: ${{ env.RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          # BOS-3203 (RCA-012 L2): `resolve` checked this, but the add-ons build can take an hour, and a workflow change that
+          # merges meanwhile makes GitHub refuse the release (HTTP 403) after the version tags are on the images (BOS-2602).
+          if ! scripts/publish-images.sh workflows-match "$SHA" 2> "$RUNNER_TEMP/err"; then
+            echo "::error title=Main's workflow files changed during this run::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged. The release must be of a commit from after that change: once the Release Manager has recorded its docs check, run Release again with the same version and the commit box blank."; exit 1
+          fi
       - name: Say plainly when the release has no add-ons runner image
         if: ${{ needs.addons.result != 'success' }}
         run: echo "::warning title=No add-ons runner image in this release::The add-ons runner image build ended '${{ needs.addons.result }}', so release.json does not list it. Installs with runner add-ons on keep the plain runner and are told so."
@@ -396,9 +421,10 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # A scheduled run may release a commit older than main's head, which is what is checked out: take the compose
-          # file as it was at the released commit, so it matches that release's images. (A pressed run is unchanged.)
-          if [ "$GITHUB_EVENT_NAME" = schedule ]; then git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml deploy/penpot.yml; fi
+          # Any run may release a commit older than main's head, which is what is checked out: take the compose files as
+          # they were at the released commit, so they match that release's images. BOS-3203: a pressed run with a blank box
+          # now takes the newest checked commit, often older than the head, so this is no longer for the weekly run only.
+          git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml deploy/penpot.yml
           # The image install needs all four images. Until the runner image is published (BOS-972) a release has no images.env;
           # say so and carry on, so the existing beta release is not held up.
           # BOS-1227: the updater is in the default stack, so the install files need it too.

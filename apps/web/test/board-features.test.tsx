@@ -187,8 +187,9 @@ describe("board lanes", () => {
     columns.pop();
   });
 
-  // BOS-1636: merged work in Blocked that only waits for its live check has its own lane and says what it waits for.
-  it("puts merged tickets waiting for a live check in their own Blocked sub-lane", async () => {
+  // BOS-1636, DR-080 step B: merged work that only waits for its live check is in the stored Watching state; its column is the
+  // "Merged" lane, and says what each card waits for. Blocked holds only the real block.
+  it("shows the Watching column as the Merged lane, from the stored state alone", async () => {
     columns.push({
       id: "c4",
       name: "Blocked",
@@ -196,29 +197,40 @@ describe("board lanes", () => {
       wipLimit: null,
       tickets: [
         card({ id: "t20", title: "Really stuck", systemState: "blocked" }),
-        card({ id: "t21", title: "Waits for server", systemState: "blocked", mergeCommit: "a".repeat(40), goLiveNote: { text: "Merged. Waiting to go live: the server update.", cardId: "d1" } }),
-        card({ id: "t22", title: "Waits for report", systemState: "blocked", mergeCommit: "b".repeat(40) }),
-        card({ id: "t23", title: "Waits for owner", systemState: "blocked", mergeCommit: "c".repeat(40), ownerQuestionId: "d9" }),
-        // BOS-1907: a split-out check ticket joins through its parent; a recorded watch shows its line and end date.
-        card({ id: "t24", title: "Check ticket", systemState: "blocked", checksParentMerged: true }),
-        card({ id: "t25", title: "Watches a week", systemState: "blocked", mergeCommit: "d".repeat(40), watchingFor: "a week of real use", watchEndsAt: "2026-12-03T00:00:00.000Z", watchUntil: "2026-12-03T00:00:00.000Z" }),
+        // A merge commit alone no longer puts a Blocked ticket in the lane (the sweep moves such a row to Watching).
+        card({ id: "t22", title: "Merged but left in Blocked", systemState: "blocked", mergeCommit: "b".repeat(40) }),
       ],
     });
-    // An older merged ticket still in In progress shows in the same lane, not in In progress (criterion 7).
+    columns.push({
+      id: "c5",
+      name: "Watching",
+      systemState: "watching",
+      wipLimit: null,
+      tickets: [
+        card({ id: "t21", title: "Waits for server", systemState: "watching", mergeCommit: "a".repeat(40), goLiveNote: { text: "Merged. Waiting to go live: the server update.", cardId: "d1" } }),
+        card({ id: "t27", title: "Waits for report", systemState: "watching", mergeCommit: "b".repeat(40) }),
+        card({ id: "t23", title: "Waits for owner", systemState: "watching", mergeCommit: "c".repeat(40), ownerQuestionId: "d9" }),
+        // BOS-1907: a split-out check ticket is Watching too; a recorded watch shows its line and end date.
+        card({ id: "t24", title: "Check ticket", systemState: "watching" }),
+        card({ id: "t25", title: "Watches a week", systemState: "watching", mergeCommit: "d".repeat(40), watchingFor: "a week of real use", watchEndsAt: "2026-12-03T00:00:00.000Z", watchUntil: "2026-12-03T00:00:00.000Z" }),
+      ],
+    });
+    // A merged ticket in In progress is real work again (a failed reading): it stays in In progress.
     columns.push({ id: "c2", name: "In progress", systemState: "in_progress", wipLimit: null, tickets: [card({ id: "t26", title: "Old merged row", systemState: "in_progress", mergeCommit: "e".repeat(40), watchEndsAt: "2026-12-03T00:00:00.000Z" })] });
     withColumns([]);
     render(<Board companies={[{ ...company, agents: [dev] } as unknown as Company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
     // BOS-2965: the lane is "Merged", its number the two counts under it added up.
-    const lane = await screen.findByRole("region", { name: "Merged" });
-    expect(within(lane).getByTestId("lane-merged-total").textContent).toBe("6");
-    expect(within(lane).getByTestId("lane-watch-counts").textContent).toBe("0 waiting for go-live · 6 watching");
+    const lane = await screen.findByRole("region", { name: "Watching" });
+    expect(within(lane).getByTestId("lane-merged-total").textContent).toBe("5");
+    expect(within(lane).getByTestId("lane-watch-counts").textContent).toBe("0 waiting for go-live · 5 checking live");
     // The strip at the top counts the same lane: one phrase, one number on the page.
-    expect(screen.getByTestId("standing-watching").textContent).toBe("👁6 watching");
-    expect(phrasesWithTwoNumbers(document.body.textContent ?? "", [{ phrase: within(lane).getByRole("heading", { level: 2 }).textContent ?? "", n: 6 }])).toEqual([]);
-    // BOS-1909: a parked lane shows 4 cards, then "Show N more" (6 cards here).
-    fireEvent.click(within(lane).getByRole("button", { name: "Show 2 more" }));
+    expect(screen.getByTestId("standing-watching").textContent).toBe("👁5 checking live");
+    expect(phrasesWithTwoNumbers(document.body.textContent ?? "", [{ phrase: within(lane).getByRole("heading", { level: 2 }).textContent ?? "", n: 5 }])).toEqual([]);
+    // BOS-1909: a parked lane shows 4 cards, then "Show N more" (5 cards here).
+    fireEvent.click(within(lane).getByRole("button", { name: "Show 1 more" }));
     expect(within(lane).getByText("Check ticket")).toBeTruthy();
-    expect(within(lane).getByText("Old merged row")).toBeTruthy();
+    expect(within(lane).queryByText("Old merged row")).toBeNull();
+    expect(screen.getByText("Old merged row")).toBeTruthy();
     expect(within(lane).getByText(/Watching for: a week of real use · until /)).toBeTruthy();
     expect(within(lane).getByText("Waits for server")).toBeTruthy();
     expect(within(lane).getByText("Merged. Waiting to go live: the server update.")).toBeTruthy();
@@ -228,6 +240,9 @@ describe("board lanes", () => {
     const blocked = screen.getByRole("region", { name: "Blocked" });
     expect(within(blocked).getByText("Really stuck")).toBeTruthy();
     expect(within(blocked).queryByText("Waits for report")).toBeNull();
+    expect(within(lane).queryByText("Merged but left in Blocked")).toBeNull();
+    expect(within(blocked).getByText("Merged but left in Blocked")).toBeTruthy();
+    columns.pop();
     columns.pop();
     columns.pop();
   });

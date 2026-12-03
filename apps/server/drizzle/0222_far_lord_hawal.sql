@@ -1,0 +1,1 @@
+ALTER TABLE "skill_proposals" ADD COLUMN "review_by" text DEFAULT 'reviewer' NOT NULL;

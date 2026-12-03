@@ -14,6 +14,36 @@ while IFS= read -r f; do
   tests+=("$f")
 done < <(git ls-files '*.test.sh')
 [ "$#" -eq 0 ] || tests=("$@")
+# BOS-3241: the tests are written for GNU Awk. On a machine whose awk is mawk (a stale check-worker or runner image) some
+# fail for that reason alone, and it looks like broken code on every branch. Say which awk this is, and when it is not GNU
+# Awk stop with a machine-fault line before any test runs (scripts/check-awk.sh). TEST_SHELL_ANY_AWK=1 lets a person run anyway.
+if [ "${#tests[@]}" -gt 0 ]; then
+  awk_rc=0
+  scripts/check-awk.sh --require || awk_rc=$?
+  if [ "$awk_rc" -eq 3 ]; then
+    echo "test-shell: FAILED: machine fault, no shell test ran (see the line above); this is not a test failure" >&2
+    exit 3
+  fi
+  [ "$awk_rc" -eq 0 ] || exit "$awk_rc"
+fi
+# BOS-2890: tests with root-only cases (the reporter's drop of privileges, the deploy lock and the fds). On GitHub, where
+# the runner has password-free sudo, each of these runs a second time as root with SHELL_TEST_AS_ROOT=1; elsewhere (a
+# laptop, our runners, the merge gate) only the ordinary run happens and those cases print "skipped: not root". The
+# switch lives here, not in a workflow step, because GitHub's run before review uses main's workflows but this branch's
+# scripts: a new step would first run on the merge copy, after sign-off. TEST_SHELL_ROOT_TESTS overrides the list for
+# test-shell.test.sh.
+read -r -a root_tests <<<"${TEST_SHELL_ROOT_TESTS:-scripts/host-deployer.test.sh scripts/host-deployer-sweep.test.sh}"
+as_root=0
+if [ -n "${GITHUB_ACTIONS:-}" ] && [ "$EUID" -ne 0 ] && [ -z "${SHELL_TEST_AS_ROOT:-}" ]; then
+  for t in "${tests[@]}"; do
+    for r in "${root_tests[@]}"; do [ "$t" != "$r" ] || as_root=1; done
+  done
+  # A root-only case that quietly skips on GitHub would prove nothing, so no sudo there is a failure, not a skip.
+  if [ "$as_root" = 1 ] && ! sudo -n true; then
+    echo "test-shell: FAILED: GitHub has no password-free sudo, so the root-only cases of ${root_tests[*]} cannot run" >&2
+    exit 1
+  fi
+fi
 for t in "${tests[@]}"; do
   # CADDY is the one named opt-in: caddy-edge.test.sh skips without it, and CI points it at the caddy binary.
   extra=()
@@ -23,9 +53,21 @@ for t in "${tests[@]}"; do
   [ -z "${INSTALL_REGISTRY:-}" ] || extra+=("INSTALL_REGISTRY=$INSTALL_REGISTRY")
   # BOS-2528: also run the helper move (launcher recreated, failing guard check) on the live stack.
   [ -z "${INSTALL_HELPER_MOVE:-}" ] || extra+=("INSTALL_HELPER_MOVE=$INSTALL_HELPER_MOVE")
+  # BOS-2890: a caller already running as root (by hand: sudo with this set) passes the marker on.
+  [ -z "${SHELL_TEST_AS_ROOT:-}" ] || extra+=("SHELL_TEST_AS_ROOT=$SHELL_TEST_AS_ROOT")
   began=$SECONDS; rc=0
   out=$(mktemp)
   env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 "${extra[@]}" "$t" >"$out" 2>&1 || rc=$?
+  # The root run of a test with root-only cases, after its ordinary run passed, under the same name (see root_tests above).
+  if [ "$rc" -eq 0 ] && [ "$as_root" = 1 ]; then
+    for r in "${root_tests[@]}"; do
+      [ "$t" = "$r" ] || continue
+      # Same scrubbed environment as the ordinary run (env -i), so root sees no GITHUB_* or token either.
+      echo "test-shell: $t again as root (SHELL_TEST_AS_ROOT=1)" >>"$out"
+      # shellcheck disable=SC2024  # the log is this user's file on purpose: only the test runs as root
+      sudo -n env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG=C.UTF-8 "${extra[@]}" SHELL_TEST_AS_ROOT=1 "$t" >>"$out" 2>&1 || rc=$?
+    done
+  fi
   cat "$out"
   # BOSSMAN_SHELL_TIMES_FILE (set by check-all.sh): one "<script>\t<seconds>\t<exit>" line per test, for the result store (BOS-654).
   [ -z "${BOSSMAN_SHELL_TIMES_FILE:-}" ] || printf '%s\t%s\t%s\n' "$t" "$((SECONDS - began))" "$rc" >>"$BOSSMAN_SHELL_TIMES_FILE" 2>/dev/null || true

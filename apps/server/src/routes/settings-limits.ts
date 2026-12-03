@@ -16,7 +16,7 @@ import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, m
 import type { checkDispatcher } from "../services/check-dispatcher.js";
 import type { mainCiService } from "../services/main-ci.js";
 import { MEMORY_MB_MAX, MEMORY_MB_MIN, THREADS_MAX, type CheckWorkersService } from "../services/check-workers.js";
-import { dataHealthService } from "../services/data-health.js";
+import { dataHealthService, type DockerDf } from "../services/data-health.js";
 import { checkMachineStats } from "../services/check-machine-stats.js";
 import { checkLineStats } from "../services/check-line-stats.js";
 import { runnerImageCommit } from "../services/runner-image.js";
@@ -45,9 +45,11 @@ export function settingsLimitsRoutes(
     mainCi: ReturnType<typeof mainCiService>;
     /** BOS-1435: check workers; absent in older test set-ups, then the panel lists none and the worker routes say so. */
     checkWorkers?: CheckWorkersService;
+    /** BOS-2919: Docker's disk use as the host last reported it, for the server health box's Docker line. */
+    dockerDf?: () => Promise<DockerDf | null>;
   },
 ) {
-  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers } = deps;
+  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf } = deps;
 
   /** What each risk tier means, in the server's own words, for the help next to every risk picker (R61). */
   // With ?companyId the reviewer and sign-off come from that company's review policy.
@@ -265,8 +267,8 @@ export function settingsLimitsRoutes(
     w.disconnect(id, WORKER_OFF_CLOSE, "worker removed");
     return { ok: true };
   });
-  // BOS-2380: server health for the server health box, read on demand.
-  const dataHealth = dataHealthService(db);
+  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use.
+  const dataHealth = dataHealthService(db, { dockerDf });
   owner.get("/api/data-health", async () => dataHealth.read());
   // BOS-2373: each machine's last 7 days of checks (read-only; its own block).
   owner.get("/api/settings/check-workers/stats", async (req) => checkMachineStats(db, new Date(), z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));

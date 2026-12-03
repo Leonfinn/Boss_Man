@@ -6,6 +6,7 @@ import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
 import { NoCompany } from "../components/NoCompany";
 import { raisedAgo } from "../age";
+import { dayWords } from "../dates";
 import { useHasCode, usePoll } from "../hooks";
 import { away } from "../server-watch";
 import { Avatar } from "../components/Avatar";
@@ -16,6 +17,7 @@ import { NeedsYou, RightNow, healthLines, type HealthData } from "../components/
 import { MergesStuckBanner, brakeOffSummary, pausedSummary, slowSummary, stuckSummary, type MergeHealthView } from "../components/MergesStuckBanner";
 import { RunLabelLink } from "./Runs";
 import { StartBlockBar, useStartBlock } from "../components/StartBlock";
+import { ImportChecklist } from "../components/ImportChecklist";
 
 type Result = "running" | "succeeded" | "failed" | "other";
 type AgentCard = {
@@ -29,18 +31,19 @@ type AgentCard = {
 type Day = { day: string } & Record<string, number | string>;
 type DashboardData = {
   agents: AgentCard[];
-  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
+  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
   runsByDay: Day[];
   ticketsByDay: Day[];
-  recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string }>;
+  recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string; /** BOS-3162: the date a repeating job is parked until (so it is not tagged Blocked); missing otherwise and from an older server. */ parkedUntil?: string | null }>;
   /** The "Right now" lines the server reads (BOS-1507); absent on an older server, so those lines say "not known". */
   health?: HealthData;
 };
 
 /** "just now", "5 min ago", "3h ago", "2d ago": age.ts's words, so every page agrees. */
-/** The "Tasks in progress" small line: what moves by itself. BOS-2965: the words come from WATCH_WORDS, as on the Board. */
+/** The "Tasks in progress" small line: what moves by itself. BOS-2965: the words come from WATCH_WORDS, as on the Board. BOS-3168: say what "not counted" means, or say nothing when the list is empty. */
 export function uncountedLine(s: { nextUp?: number; beingChecked?: number; waitingGoLive?: number; watching?: number }): string {
-  return [s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.waitingGoLive ? `${s.waitingGoLive} ${WATCH_WORDS.goLive}` : "", s.watching ? `${s.watching} ${WATCH_WORDS.watching}` : ""].filter(Boolean).join(" · ") || "Nothing else is waiting";
+  const line = [s.nextUp ? `${s.nextUp} next up` : "", s.beingChecked ? `${s.beingChecked} being checked` : "", s.waitingGoLive ? `${s.waitingGoLive} ${WATCH_WORDS.goLive}` : "", s.watching ? `${s.watching} ${WATCH_WORDS.watching}` : ""].filter(Boolean).join(" · ");
+  return line ? `${line} (not counted as in progress)` : "Nothing else is waiting";
 }
 
 export function ago(iso: string, now = Date.now()) {
@@ -214,10 +217,12 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
 
       <StartBlockBar block={startBlock} />
 
+      <ImportChecklist companyId={company.id} />
+
       {hasCode && <MergesStuckBanner stuck={stuck} slow={slow} paused={paused} brakeOff={merges.data && !company.paused ? brakeOffSummary(merges.data) : null} companyId={company.id} />}
 
 
-      {s.inProgressCounted != null && <WorkStands counts={{ inProgress: s.inProgressCounted, nextUp: s.nextUp ?? 0, beingChecked: s.beingChecked ?? 0, waitingGoLive: s.waitingGoLive ?? 0, watching: s.watching ?? 0 }} hrefFor="#/board" working={s.running} />}
+      {s.inProgressCounted != null && <WorkStands counts={{ inProgress: s.inProgressCounted, nextUp: s.nextUp ?? 0, beingChecked: s.beingChecked ?? 0, waitingGoLive: s.waitingGoLive ?? 0, watching: s.watching ?? 0, blocked: s.blocked, parkedUntil: s.parkedUntil ?? 0 }} hrefFor="#/board" working={s.running} />}
 
       <div className="dash-lead">
         <RightNow lines={lines} paused={company.paused} companyId={company.id} onResume={onChanged ? async () => { await setCompanyPause(company.id, false); onChanged(); } : undefined} />
@@ -277,11 +282,10 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
           {s.inProgressCounted != null && (
             <small className="muted" data-testid="dash-uncounted" title={[s.waitingGoLive ? `Waiting for go-live: ${GO_LIVE_EXPLAINED}` : "", s.watching ? `Watching: ${WATCHING_EXPLAINED}` : ""].filter(Boolean).join(" ") || undefined}>
               {uncountedLine(s)}
-              {" · none counted"}
             </small>
           )}
           <small className="muted">
-            {s.awaitingReview != null && s.approvedToMerge != null ? `${s.awaitingReview} awaiting review, ${s.approvedToMerge} approved${hasCode ? ", waiting to merge" : ""}` : `${s.inReview} in review`}, {s.open} open, {s.blocked} blocked{s.waitingLiveCheck ? `, ${s.waitingLiveCheck} merged, waiting for a live check` : ""}
+            {s.awaitingReview != null && s.approvedToMerge != null ? `${s.awaitingReview} awaiting review, ${s.approvedToMerge} approved${hasCode ? ", waiting to merge" : ""}` : `${s.inReview} in review`}, {s.open} open, {s.blocked} blocked{s.waitingLiveCheck ? `, ${s.waitingLiveCheck} merged, waiting for a live check` : ""}{s.parkedUntil ? `, ${s.parkedUntil} parked until a date` : ""}
           </small>
         </a>
         {s.blocked > 0 && <OldestBlocked oldest={s.oldestBlocked} />}
@@ -350,7 +354,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
             {d.recentTickets.length === 0 && <li className="muted">No tasks yet.</li>}
             {d.recentTickets.map((t) => (
               <li key={t.id}>
-                <span className={`tag ${STATE_TONE[t.state] ?? ""}`}>{t.state === "done" && t.outcome === "cancelled" ? "Cancelled" : t.state.charAt(0).toUpperCase() + t.state.slice(1).replace(/_/g, " ")}</span>
+                <span className={`tag ${t.parkedUntil ? "" : (STATE_TONE[t.state] ?? "")}`}>{t.parkedUntil ? `Parked until ${dayWords(t.parkedUntil)}` : t.state === "done" && t.outcome === "cancelled" ? "Cancelled" : t.state.charAt(0).toUpperCase() + t.state.slice(1).replace(/_/g, " ")}</span>
                 <a href={`#/tickets/${t.id}`}>{t.title}</a>
                 <span className="muted">{t.assignee ?? "Unassigned"}</span>
                 <time className="muted">{ago(t.lastActivityAt)}</time>

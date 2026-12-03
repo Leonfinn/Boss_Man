@@ -50,18 +50,90 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bwaiting for go-live\b/i,
   },
   {
-    // BOS-2965: "watching" is only the live half of the Board's "Merged" lane, never the lane's total.
+    // BOS-3160: "Watching" is the Board lane (and stored state) for merged work still waiting on go-live or its live check.
     id: "watching",
     term: "Watching",
-    meaning: "Merged and live, and its after-merge check is still being made. It moves on by itself.",
+    meaning: "Merged work that is waiting for its update to go live or for its after-merge check. It moves on by itself.",
     pattern: /\bwatching\b/i,
+  },
+  {
+    // BOS-2919: the Docker build cache on the Server health panel (the deployer's `docker system df` reading).
+    id: "rebuild-leftovers",
+    term: "Rebuild leftovers",
+    meaning: "Pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.",
+    pattern: /\brebuild leftovers\b/i,
+  },
+  {
+    // BOS-2965, BOS-3160: the live half of the Watching lane, never the lane's total.
+    id: "checking-live",
+    term: "Checking live",
+    meaning: "Merged and live, and its after-merge check is still being made. It moves on by itself.",
+    pattern: /\bchecking live\b/i,
+  },
+  {
+    // BOS-3211: the Merges tab's line and a held row's label while workflow-file changes wait for the next Release.
+    id: "release-window",
+    term: "Release window",
+    meaning: "The time from the docs check reaching main until the next Release run ends (36 hours at most). Changes to the workflow files wait in it, so the Release can use that docs check. They merge by themselves when it closes.",
+    pattern: /\brelease window\b/i,
+  },
+  {
+    // BOS-3256: the Company settings page. A purpose is only a starting point the owner can change.
+    id: "purpose",
+    term: "Purpose",
+    meaning: "What a company mostly works on: code in a git repository, documents and the wiki, the machines and services you run, or media. It is only a starting point: picking one fills in the toggles below it, and you can change any of them.",
+    pattern: /\bpurpose\b/i,
+  },
+  {
+    id: "toggle",
+    term: "Toggle",
+    meaning: "One setting on a screen that turns a feature of the company on or off. A purpose sets some toggles for you, and each one can then be changed on its own and stays as you left it.",
+    pattern: /\btoggles?\b/i,
+  },
+  {
+    id: "preset",
+    term: "Preset",
+    meaning: "A set of starting values a choice fills in for you, such as the toggles a purpose sets. A preset is never final: you can change any value it set, and your change stays.",
+    pattern: /\bpresets?\b/i,
+  },
+  {
+    // BOS-3258: the setup guide's one-card offer of the team a new company needs.
+    id: "starter-team",
+    term: "Starter team",
+    meaning: "The people a new company is offered in one go right after you pick what it is for: a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer, plus the roles your purpose adds. They are all ticked, and you can untick anyone before hiring them together.",
+    pattern: /\bstarter team\b/i,
+  },
+  {
+    id: "second-reviewer",
+    term: "Second reviewer",
+    meaning: "The person who reads medium-sized work before it goes in, so it no longer waits for you. For a company that works on code it is the Senior Developer; for the others it is a plain reviewer who follows the purpose's own review.",
+    pattern: /\bsecond review(er)?\b/i,
+  },
+  {
+    // BOS-3334: the Funding card lists what Boss Man spends on its own calls, not only its agents' runs.
+    id: "boss-man-itself",
+    term: "Boss Man itself (not an agent run)",
+    meaning: "Spending Boss Man makes on its own rather than through one of your agents: the search that finds wiki pages and past answers by meaning, and the optional second opinion on a permission card. It is counted on the funding source whose key those calls use.",
+    pattern: /\bboss man itself\b/i,
+  },
+  {
+    id: "wiki-search-embeddings",
+    term: "Wiki search embeddings",
+    meaning: "The paid calls behind the wiki's meaning search: each page and piece of text is turned into a list of numbers (an embedding) once, by the company's chosen provider, so search can find close matches even when the words differ.",
+    pattern: /\bwiki search embeddings\b/i,
+  },
+  {
+    id: "permission-second-opinion",
+    term: "Permission second opinion",
+    meaning: "An optional paid call to a model that reads each permission card and gives its own allow-or-deny view before the card reaches you. Off unless you turn it on.",
+    pattern: /\bpermission second opinion\b/i,
   },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
 export const GO_LIVE_EXPLAINED = OWNER_TERMS.find((t) => t.id === "waiting-for-go-live")!.meaning;
 /** BOS-2965: the meaning of "watching", for the screens that show the word. */
-export const WATCHING_EXPLAINED = OWNER_TERMS.find((t) => t.id === "watching")!.meaning;
+export const WATCHING_EXPLAINED = OWNER_TERMS.find((t) => t.id === "checking-live")!.meaning;
 
 /**
  * BOS-2965: the words for the merged-work counts, one phrase per count. The owner read "Merged, watching 60" on the
@@ -70,9 +142,10 @@ export const WATCHING_EXPLAINED = OWNER_TERMS.find((t) => t.id === "watching")!.
  */
 export const WATCH_WORDS = {
   /** The lane heading; its number is goLive + watching. */
-  lane: "Merged",
+  lane: "Watching",
   goLive: "waiting for go-live",
-  watching: "watching",
+  // BOS-3160: the lane is headed "Watching" (its number is the total), so the live half cannot also be "N watching".
+  watching: "checking live",
 } as const;
 
 const norm = (s: string): string => s.trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -81,6 +154,45 @@ const norm = (s: string): string => s.trim().toLowerCase().replace(/[\s_]+/g, "-
 export const ownerTerm = (idOrName: string): OwnerTerm | undefined => {
   const k = norm(idOrName);
   return OWNER_TERMS.find((t) => t.id === k || norm(t.term) === k);
+};
+
+/** BOS-3283: where the list lives in the repo, so a move or an approval can read a branch's own copy of it. */
+export const OWNER_TERMS_PATH = "packages/shared/src/owner-terms.ts";
+
+/** A term as a branch's own copy of the list defines it (the id, the words and the meaning; the pattern is not read). */
+export interface BranchOwnerTerm {
+  id: string;
+  term: string;
+  meaning: string;
+}
+
+/**
+ * BOS-3283: the terms a branch's copy of this file defines, read from its text. The running server's OWNER_TERMS can't
+ * hold a term the branch adds, so the "New words:" check also reads this. Only an entry written as plain string literals
+ * for `id`, `term` and `meaning` is read, and its meaning must be at least OWNER_TERM_MIN_CHARS long; anything else
+ * (a meaning built from a variable, a too-short one) is left out, so the word is refused as before.
+ */
+export function branchOwnerTerms(fileText: string | null | undefined): BranchOwnerTerm[] {
+  const str = String.raw`"((?:[^"\\\n]|\\.)*)"`;
+  const gap = String.raw`,\s*(?:\/\/[^\n]*\n\s*)*`;
+  const re = new RegExp(String.raw`\bid:\s*${str}${gap}term:\s*${str}${gap}meaning:\s*${str}`, "g");
+  const out: BranchOwnerTerm[] = [];
+  for (const m of (fileText ?? "").matchAll(re)) {
+    try {
+      const [id, term, meaning] = [m[1]!, m[2]!, m[3]!].map((s) => JSON.parse(`"${s}"`) as string) as [string, string, string];
+      if (id.trim() && term.trim() && meaning.trim().length >= OWNER_TERM_MIN_CHARS) out.push({ id, term, meaning });
+    } catch {
+      // an escape JSON can't read: leave the entry out
+    }
+  }
+  return out;
+}
+
+/** True when the word is in the live list or in the terms a branch defines (BOS-3283). */
+const knownWord = (w: string, branch: readonly BranchOwnerTerm[]): boolean => {
+  if (ownerTerm(w)) return true;
+  const k = norm(w);
+  return branch.some((t) => t.id === k || norm(t.term) === k);
 };
 
 /** The terms whose word appears in a screen's text. */
@@ -115,12 +227,26 @@ export function newWordsLine(text: string | null | undefined): { none: boolean; 
 }
 
 /** Why a "New words:" line is refused, or null when it is fine. Named words must each be in OWNER_TERMS. */
-export function newWordsProblem(text: string | null | undefined): string | null {
+export function newWordsProblem(text: string | null | undefined, branch: readonly BranchOwnerTerm[] = []): string | null {
   const l = newWordsLine(text);
   if (!l) return NEW_WORDS_REFUSAL;
-  const unknown = l.words.filter((w) => !ownerTerm(w));
+  const unknown = l.words.filter((w) => !knownWord(w, branch));
   if (unknown.length) return `Your "${NEW_WORDS_LABEL}" line names ${unknown.map((w) => `"${w}"`).join(", ")}, which ${unknown.length === 1 ? "is" : "are"} not in the owner terms list (packages/shared/src/owner-terms.ts). Add each word there with its plain meaning, show the meaning on the screen, and approve again.`;
   return null;
 }
 
-export const NEW_WORDS_REFUSAL = `This change touches an owner screen, so the approval needs a "${NEW_WORDS_LABEL}" line in your summary: "${NEW_WORDS_LABEL} none" when no screen shows a Boss Man word the owner has not met before, or "${NEW_WORDS_LABEL} word one, word two" naming each new word. Every named word must have its plain meaning in packages/shared/src/owner-terms.ts and be explained on the screen where it first appears. Walk it as a new owner.`;
+/**
+ * BOS-3144: the author's move to review faces the same check as the reviewer's approval (BOS-2709). A change to an owner
+ * screen needs a "New words:" line in the move's summary; a named word that is not in OWNER_TERMS is refused by name.
+ * Null when the change touches no owner screen or the line is fine.
+ */
+export function authorNewWordsRefusal(paths: readonly string[], summary: string | null | undefined, branch: readonly BranchOwnerTerm[] = []): string | null {
+  if (!touchesOwnerScreen(paths)) return null;
+  const l = newWordsLine(summary);
+  if (!l) return `${NEW_WORDS_REFUSAL.replace("the approval needs a", "your move to review needs a").replace("in your summary", "in the summary you give with it")}`;
+  const unknown = l.words.filter((w) => !knownWord(w, branch));
+  if (!unknown.length) return null;
+  return `Your "${NEW_WORDS_LABEL}" line names ${unknown.map((w) => `"${w}"`).join(", ")}, which ${unknown.length === 1 ? "is" : "are"} not in the owner terms list (packages/shared/src/owner-terms.ts). Add each word there with its plain meaning, show the meaning on the screen, and move to review again.`;
+}
+
+export const NEW_WORDS_REFUSAL =`This change touches an owner screen, so the approval needs a "${NEW_WORDS_LABEL}" line in your summary: "${NEW_WORDS_LABEL} none" when no screen shows a Boss Man word the owner has not met before, or "${NEW_WORDS_LABEL} word one, word two" naming each new word. Every named word must have its plain meaning in packages/shared/src/owner-terms.ts and be explained on the screen where it first appears. Walk it as a new owner.`;

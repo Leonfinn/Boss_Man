@@ -3,7 +3,7 @@ import {
   deploysNothing,
   GO_LIVE_WAIT_MAX_MS,
   goLiveWaitWords,
-  isLiveCheckWait,
+  watchGroup,
   ownerApprovedFiles,
   touchesRunnerCode,
   touchesRunnerUpdate,
@@ -101,21 +101,18 @@ describe("ownerApprovedFiles (BOS-1094)", () => {
   });
 });
 
-describe("isLiveCheckWait (BOS-1636, BOS-1907)", () => {
-  it("is true for a blocked or in-progress ticket with a merge commit", () => {
-    expect(isLiveCheckWait({ systemState: "blocked", mergeCommit: "abc123" })).toBe(true);
-    expect(isLiveCheckWait({ systemState: "in_progress", mergeCommit: "abc123" })).toBe(true);
+// DR-080 step B (BOS-3110): the lane is the stored state; watchGroup reads only it (isLiveCheckWait is gone).
+describe("watchGroup", () => {
+  it("is null outside the Watching state, whatever the ticket's merge facts", () => {
+    expect(watchGroup({ systemState: "blocked" })).toBeNull();
+    expect(watchGroup({ systemState: "in_progress" })).toBeNull();
+    expect(watchGroup({ systemState: "review" })).toBeNull();
   });
 
-  it("is true for a blocked ticket whose checks' parent has merged", () => {
-    expect(isLiveCheckWait({ systemState: "blocked", checksParentMerged: true })).toBe(true);
-    expect(isLiveCheckWait({ systemState: "in_progress", mergeCommit: null, checksParentMerged: true })).toBe(true);
-  });
-
-  it("is false in review, or with no merge and no merged parent", () => {
-    expect(isLiveCheckWait({ systemState: "review", mergeCommit: "abc123" })).toBe(false);
-    expect(isLiveCheckWait({ systemState: "blocked" })).toBe(false);
-    expect(isLiveCheckWait({ systemState: "in_progress", mergeCommit: null, checksParentMerged: null })).toBe(false);
+  it("splits a Watching ticket into go-live and watching, and counts a check with its build once", () => {
+    expect(watchGroup({ systemState: "watching" })).toBe("watching");
+    expect(watchGroup({ systemState: "watching", goLiveWaiting: true })).toBe("go-live");
+    expect(watchGroup({ systemState: "watching", countedWithParent: true })).toBeNull();
   });
 });
 

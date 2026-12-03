@@ -156,10 +156,25 @@ describe("updateStatus: one row per state, first match wins", () => {
     const none = updateStatus(base(), mk({ wrapForUpdate: "none" }), null, NOW);
     expect(none.more).toContain("no update was waiting");
     expect(none.more).not.toContain("Nothing new starts until you press");
-    expect(wrapUpBannerText({ runs: 1, wrapSince: iso(-20), wrapForUpdate: "none" })).toMatch(/^You asked agents to wrap up at .+ \(no update was waiting\)\./);
+    expect(renderToStaticMarkup(createElement("span", null, wrapUpBannerText({ runs: 1, wrapSince: iso(-20), wrapForUpdate: "none" })))).toMatch(/^<span>You asked agents to wrap up at .+ \(no update was waiting\)\./);
     expect(wrapUpBannerText({ runs: 0, wrapSince: iso(-20), wrapForUpdate: "server" })).toContain("Wrapping up for the server update");
     // BOS-2610: a wrap-up tied to the runner update's build names it, never "no update was waiting".
-    expect(wrapUpBannerText({ runs: 0, wrapSince: iso(-20), wrapForUpdate: "runner" })).toMatch(/^Wrapping up for the runner update/);
+    expect(renderToStaticMarkup(createElement("span", null, wrapUpBannerText({ runs: 0, wrapSince: iso(-20), wrapForUpdate: "runner" })))).toMatch(/^<span>Wrapping up for the runner update/);
+  });
+
+  // BOS-3139: the standalone wrap-up's banner names the Updates page (not just the "Server and runner" menu group) and its
+  // words link there, where the Cancel wrap-up button is. The server and runner banners are worded as before.
+  it("2c1. BOS-3139: the no-update wrap-up banner names and links the Updates page", () => {
+    const html = renderToStaticMarkup(createElement("p", null, wrapUpBannerText({ runs: 1, wrapSince: iso(-20), wrapForUpdate: "none" })));
+    expect(html).toContain("Settings → Server and runner → Updates");
+    expect(html).toContain('<a href="#/settings/updates">Settings → Server and runner → Updates</a>');
+    expect(html).not.toMatch(/cancel it on Settings → Server and runner\./);
+    for (const forUpdate of ["server", "runner"] as const) {
+      const plain = String(wrapUpBannerText({ runs: 0, wrapSince: iso(-20), wrapForUpdate: forUpdate }));
+      expect(typeof plain).toBe("string");
+      expect(plain).not.toContain("<a");
+      expect(plain).toContain(`Wrapping up for the ${forUpdate} update`);
+    }
   });
 
   // BOS-2672 (RCA-011): the banner and the box are worded from the one tie record, so they agree in every state; "no update
@@ -168,14 +183,44 @@ describe("updateStatus: one row per state, first match wins", () => {
     const mk = (wrapTie: Record<string, unknown>, n = 1) => ({ on: true, kind: "wrapup", deadline: iso(5), runs: n, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: Array.from({ length: n }, () => run()), wrapSince: iso(-16), wrapForUpdate: "runner", wrapTie }) as unknown as MaintenanceView;
     const e = mk({ since: iso(-16), server: { approvedAt: iso(-17), stage: "live-trial", liveAt: iso(-13), trialEndsAt: iso(2) }, runner: { queuedAt: iso(-5), stage: "queued", startsAt: iso(2) } });
     const box = updateStatus(base({ trial: { endsAt: iso(2), seconds: 900 }, runnerQueue: { pressedAt: iso(-5), startsAt: iso(2), why: "the trial" } }), e, null, NOW);
-    const banner = wrapUpBannerText(e as unknown as Parameters<typeof wrapUpBannerText>[0]);
+    const banner = renderToStaticMarkup(createElement("span", null, wrapUpBannerText(e as unknown as Parameters<typeof wrapUpBannerText>[0]))).replace(/^<span>|<\/span>$/g, "");
     expect(box.tag).toBe("Wrapping up");
     expect(box.say).toMatch(/^Wrapping up for the runner update at .+, after the server update you approved at .+ \(live since .+\)\. 1 agent is still finishing/);
     expect(banner.startsWith(box.say.split(". 1 agent")[0]!)).toBe(true);
     expect(`${box.say} ${box.more}`).not.toMatch(/no update was waiting/i);
     const a = mk({ since: iso(-16), liftsAt: iso(44) }, 0);
     expect(updateStatus(base(), a, null, NOW).say).toMatch(/^No update was waiting when you asked at .+\. Every agent has finished\.$/);
-    expect(wrapUpBannerText(a as unknown as Parameters<typeof wrapUpBannerText>[0])).toMatch(/^You asked agents to wrap up at .+\. No update was approved, going in or queued, so this lifts by itself at /);
+    expect(renderToStaticMarkup(createElement("span", null, wrapUpBannerText(a as unknown as Parameters<typeof wrapUpBannerText>[0])))).toMatch(/^(<span>)+You asked agents to wrap up at .+\. No update was approved, going in or queued, so this lifts by itself at /);
+  });
+
+  // BOS-3135 (Morph's walk row P24): an owner pressed "Ask agents to wrap up" so the update could go in, and the button to
+  // update with vanished from the box (it lifted by itself an hour later, as a wrap-up with no update behind it).
+  it("2c3. BOS-3135: an owner wrap-up with a server update ready keeps Review and deploy", () => {
+    const plain = { on: true, kind: "wrapup", deadline: iso(5), runs: 1, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [run()], wrapSince: iso(-5), wrapForUpdate: "none" } as unknown as MaintenanceView;
+    const s = updateStatus(offered(), plain, null, NOW);
+    expect(s.tag).toBe("Wrapping up");
+    expect(s.primary).toMatchObject({ id: "review-deploy", label: "Review and deploy", blue: true });
+    expect(s.more).toContain("still lifts by itself");
+    expect(s.normal.map((b) => b.id)).toEqual([]);
+    // The tied one too: a wrap-up the box places beside a ready update (its own tie is only the lifts-at time).
+    const standaloneTie = { on: true, kind: "wrapup", deadline: iso(5), runs: 0, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [], wrapSince: iso(-5), wrapForUpdate: "none", wrapTie: { since: iso(-5), liftsAt: iso(55) } } as unknown as MaintenanceView;
+    expect(updateStatus(offered(), standaloneTie, null, NOW).primary).toMatchObject({ id: "review-deploy" });
+    // Nothing ready: no button, as before.
+    expect(updateStatus(base(), plain, null, NOW).primary).toBeNull();
+    // A wrap-up tied to the update it was asked for keeps its words and gets no second button.
+    const tiedToServer = { on: true, kind: "wrapup", deadline: iso(5), runs: 0, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [], wrapSince: iso(-5), wrapForUpdate: "server", wrapTie: { since: iso(-5), server: { approvedAt: iso(-6), stage: "approved" } } } as unknown as MaintenanceView;
+    expect(updateStatus(offered(), tiedToServer, null, NOW).primary).toBeNull();
+    // BOS-2786: Boss Man's own wrap-up says there is nothing to press, even when a newer server update is ready.
+    const auto = { on: true, kind: "wrapup", deadline: iso(5), runs: 1, companies: 1, wrapAsked: true, notRespondingAfter: 10, runsList: [run()], wrapSince: iso(-5), wrapForUpdate: "runner", wrapTie: { since: iso(-5), by: "boss-man", tellAt: iso(-1), server: { approvedAt: iso(-6), stage: "live-trial" }, runner: { queuedAt: iso(-5), stage: "queued" } } } as unknown as MaintenanceView;
+    const a = updateStatus(offered({ runnerQueue: { pressedAt: iso(-5), startsAt: iso(5), why: "the server update's 15-minute trial" } } as never), auto, null, NOW);
+    expect(a.primary).toBeNull();
+    expect(a.normal).toEqual([]);
+    expect(a.more).not.toContain("still lifts by itself");
+    // BOS-3079: a hold that says to wait keeps Review and deploy off the main spot, as on the ready box.
+    const held = offered({ failureHolds: [{ subject: "server_deploy", words: "Wait for now.", notNow: true }] } as never);
+    const h = updateStatus(held, plain, null, NOW);
+    expect(h.primary).toBeNull();
+    expect(h.normal.map((b) => b.id)).toContain("review-deploy-normal");
   });
 
   it("2d. BOS-2056: every Waiting row in Recent updates says what it waits on", () => {

@@ -25,7 +25,8 @@ import { record } from "./activity.js";
 import { wakeWatchers, type WatchNotify } from "./watch-triggers.js";
 import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
-import { CHECK_WAIT_LABEL, createHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
+import { CHECK_WAIT_LABEL, GITHUB_WAIT_LABEL, createHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
+import { releaseWindowHold } from "./release-window.js";
 import { CARRIED_NOTE_PREFIX, type TurnWait } from "./merge-queue.js";
 import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
@@ -104,6 +105,11 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   // until the landing ends (land()'s `finally`), so a merged one is held until its record is written (BOS-1645).
   // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends every merge (DR-014).
   const pushing = new Map<string, number>();
+  // BOS-3192: tickets whose landing has used its one retry after a push/fetch failure to the git host (BOS-1860), shared by
+  // land() and the merge train's in-place retry (merge-rounds.ts gitOnce), so a landing retries once in all, not once each.
+  // land() clears it when the landing ends.
+  // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends every merge (DR-014).
+  const gitRetried = new Set<string>();
   // BOS-2361: a turn promoted from the line, or released by server_status past its cap, writes its merge-line row here.
   // The ticket is looked up in this server's database; a ticket it doesn't hold (another ctx's) is skipped.
   landingTurns.onEvent = (e) => {
@@ -414,9 +420,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     // BOS-2686: a ticket going live is one of the events the feature's release rule answers to.
     await deps.onLive?.(t.id).catch(() => undefined);
     const text = `${t.mergeCommit ? `Merged as ${t.mergeCommit.slice(0, 12)}, and it is live now` : "It is live now"}${marked ? ` (the CEO marked it live: ${marked})` : runners ? ", with the runners rebuilt" : ""}. These checks can only be made now: ${quoted}. Report pass or fail for each and move the ticket to done. If only the owner can check one, put a card in front of them (raise_decision with blocksTicketId): answering it records their answer as that check's pass or fail, so you can close the ticket once they have. If a check fails on the live work, report it as fail and move the ticket to done: Boss Man opens the follow-up ticket for it, assigned to you, so don't make one by hand.`;
-    // BOS-1907: the ticket stays in Blocked, in the "Merged, watching" lane, where it counts toward no limit: the agent is
-    // woken to report what it can now see, and records a watch for a check that needs a later event (BOS-1171 used to move it to In progress).
-    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state blocked, watching_for (one line: what you wait to see) and watch_until (an end date; 14 days from now if you give none): the ticket stays in the Merged, watching lane and nothing alerts before that date.";
+    // DR-080: the ticket stays in Watching, where it counts toward no limit: the agent is woken to report what it can now
+    // see, and records a watch for a check that needs a later event (BOS-1171 used to move it to In progress).
+    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state watching, watching_for (one line: what you wait to see) and watch_until (an end date; 14 days from now if you give none): the ticket stays in Watching and nothing alerts before that date. If you report nothing, Boss Man closes the check at the watch end as not observed, which is not a fail.";
     return !!(await tellAgent({ ...t, systemState: "in_progress" }, text + watch, "after merge").catch(() => null));
   }
 
@@ -435,9 +441,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     // BOS-1021: the merge is not running yet (server not updated, or runner code the runners lack): the checks
     // can't pass, so nobody is woken and no owner card is asked for. Boss Man wakes the assignee at go-live.
     const waitsFor = commit ? await goLiveWaitOf(db, { companyId: t.companyId, mergeCommit: commit, touchesRunner: files ? touchesRunnerCode(files) : true, liveMarkedAt: null, deploysNothing: files ? deploysNothing(files) : null }) : null;
-    // BOS-1171: while the checks only wait for go-live the ticket sits in Blocked, so it holds no in-progress slot;
-    // at go-live (releaseGoLive) it stays there and the assignee is woken (BOS-1907).
-    if (repoUrl?.repoUrl) await deps.work.updateTicket(t.id, { state: waitsFor ? "blocked" : "in_progress", overLimit: true, internal: true, noCode: true });
+    // DR-080 (BOS-3108): merged with after-merge checks unreported is Watching, live or not (was Blocked while waiting for
+    // go-live, In progress once live). It holds no slot; the end sweep closes it or hands a failed check back.
+    if (repoUrl?.repoUrl) await deps.work.updateTicket(t.id, { state: "watching", overLimit: true, internal: true, noCode: true });
     const carried = r.detail.carried ?? [];
     const quoted = (list: string[]) => list.map((c) => `"${c}"`).join(", ");
     if (waitsFor) {
@@ -667,14 +673,44 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * Boss Man's own hold, with no waits, puts it in "Passed, held" with the approvals kept; the check's end starts the
    * merge again (checkHold.onEnded, or the release sweep after a restart), and a failure there sends it back.
    */
-  async function holdForCheck(ticketId: string, commit: string): Promise<ReviewHeldError> {
+  async function holdForCheck(ticketId: string, commit: string, github = false): Promise<ReviewHeldError> {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
-    const text = `Its quick check of ${commit.slice(0, 8)} hasn't finished, so nothing was merged and no merge copy went to GitHub. It stays approved in "Passed, held": a pass starts the merge by itself, and a failure sends it back to its agent. Leave it in review.`;
+    // BOS-3118: GitHub's CI before review uses the same bossman-ci branch as the merge's CI, so a merge now would cancel it.
+    const what = github ? `GitHub's CI before review (on ${commit.slice(0, 8)})` : `Its quick check of ${commit.slice(0, 8)}`;
+    const text = github
+      ? `${what} is still running, so nothing was merged and no merge copy went to GitHub (it would cancel that run). It stays approved in "Passed, held": the merge starts by itself when the run ends. Leave it in review.`
+      : `${what} hasn't finished, so nothing was merged and no merge copy went to GitHub. It stays approved in "Passed, held": a pass starts the merge by itself, and a failure sends it back to its agent. Leave it in review.`;
     if (!t) return new ReviewHeldError(text);
-    const { added } = await ensureSystemHold(db, t.id, [], `Approved while its quick check of ${commit.slice(0, 8)} was running: it merges by itself once that check passes.`);
+    const { added } = await ensureSystemHold(db, t.id, [], github ? `Approved while its GitHub CI before review was running: it merges by itself once that run ends.` : `Approved while its quick check of ${commit.slice(0, 8)} was running: it merges by itself once that check passes.`);
     if (added) {
-      await lineEvent(db, t, { event: "hold_started", hold: "quick_check", note: `${CHECK_WAIT_LABEL} (${commit.slice(0, 8)})` });
-      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: its quick check of ${commit.slice(0, 8)} is still running, so nothing was merged yet. A pass starts the merge by itself; a failure sends it back to its agent. The reviews and any sign-off stand.` });
+      await lineEvent(db, t, { event: "hold_started", hold: "quick_check", note: `${github ? GITHUB_WAIT_LABEL : CHECK_WAIT_LABEL} (${commit.slice(0, 8)})` });
+      await record(db, {
+        companyId: t.companyId,
+        ticketId: t.id,
+        kind: "review_hold_started",
+        summary: github
+          ? `Approved and held: GitHub's CI before review is still running on ${commit.slice(0, 8)}, and the merge's own GitHub run would cancel it, so nothing was merged yet. The merge starts by itself when that run ends. The reviews and any sign-off stand.`
+          : `Approved and held: its quick check of ${commit.slice(0, 8)} is still running, so nothing was merged yet. A pass starts the merge by itself; a failure sends it back to its agent. The reviews and any sign-off stand.`,
+      });
+    }
+    return new ReviewHeldError(text);
+  }
+
+  /**
+   * BOS-3211: the project's release window is open and this ticket changes workflow files. Boss Man's own hold, with no
+   * waits, puts it in "Passed, held: release window (…)" with the approvals kept; releaseReadyHolds leaves it while the
+   * window is open, and the window's close starts the merge again. Null when the window doesn't hold it.
+   */
+  async function holdForWindow(ticketId: string): Promise<ReviewHeldError | null> {
+    const w = await releaseWindowHold(db, ticketId);
+    if (!w) return null;
+    const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+    const text = `Passed, held: ${w.label}. The Release Manager's docs check is on main, and a Release can't use it if main's workflow files change before the Release runs, so this change to the workflow files waits. It stays approved and merges by itself when the window closes; leave it in review.`;
+    if (!t) return new ReviewHeldError(text);
+    const { added } = await ensureSystemHold(db, t.id, [], `Release window: it changes workflow files, so it merges by itself once the next Release run ends.`);
+    if (added) {
+      await lineEvent(db, t, { event: "hold_started", hold: "release_window", note: w.label.slice(0, 200) });
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: ${w.label}. It changes workflow files, which would stop the next Release from using the docs check now on main. It merges by itself when the window closes; the reviews and any sign-off stand. Nothing to do.` });
     }
     return new ReviewHeldError(text);
   }
@@ -697,13 +733,23 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     const check = holds.find((h): h is Extract<typeof h, { kind: "check" }> => h.kind === "check");
     if (first.kind === "hold" && check) {
       const h = await openHold(db, ticketId);
-      if (h && !h.reviewerAgentId && !h.reviewRequestId) throw await holdForCheck(ticketId, check.commit);
+      if (h && !h.reviewerAgentId && !h.reviewRequestId) throw await holdForCheck(ticketId, check.commit, !!check.github);
+    }
+    // BOS-3211: Boss Man's own hold placed for the release window says so too.
+    if (first.kind === "hold" && holds.some((h) => h.kind === "release_window")) {
+      const h = await openHold(db, ticketId);
+      if (h && !h.reviewerAgentId && !h.reviewRequestId && !holds.some((x) => x.kind === "waits")) {
+        const w = await holdForWindow(ticketId);
+        if (w) throw w;
+      }
     }
     if (first.kind === "hold") throw new ReviewHeldError();
     if (first.kind === "card") throw cardHeld(first.id);
-    if (first.kind === "check") throw await holdForCheck(ticketId, first.commit);
+    if (first.kind === "check") throw await holdForCheck(ticketId, first.commit, !!first.github);
     const waiting = await holdForWaits(ticketId);
     if (waiting) throw waiting;
+    const window = await holdForWindow(ticketId);
+    if (window) throw window;
   }
 
   return {
@@ -719,6 +765,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     ciWaits,
     turnWaits,
     pushing,
+    gitRetried,
     ciPassedTrees,
     ciCardWaiting,
     ciTiming,
@@ -757,6 +804,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     startHold,
     refsOf,
     holdForWaits,
+    holdForWindow,
     ownerSignoffOpen,
     refuseIfHeld,
   };

@@ -11,10 +11,11 @@ export const BOARD_DONE_LIMIT = 50;
  * columnId stays: the server places each card in its column with it.
  */
 export function boardCardFields(t: typeof tickets.$inferSelect) {
-  const { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit } = t;
-  return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit };
+  const { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, blockedUntil, watchTrigger, recurSchedule, recurNextAt, recurPaused } = t;
+  // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
+  return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}), ...(recurSchedule ? { recurSchedule: recurSchedule as RecurSchedule, recurNextAt: recurNextAt?.toISOString() ?? null, recurPaused } : {}) };
 }
-import { addsUsabilityCriterion, isLiveCheckWait, watchEndsAt, withUsabilityCriterion,columnProblems, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, watchEndsAt, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -36,6 +37,7 @@ import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
 import { checkQueue } from "./check-queue.js";
 import { workingHoursNotes } from "./working-hours-note.js";
+import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
 
 export { WorkError };
@@ -114,6 +116,10 @@ type TicketPatch = {
   urgent?: boolean;
   /** BOS-2485: a standing, repeated job; shown as a "Recurring" label. */
   recurring?: boolean;
+  /** BOS-3263: a regular job's schedule (already checked with parseRecurSchedule); setting one marks the ticket recurring and starts the clock now; null clears it. */
+  recurSchedule?: RecurSchedule | null;
+  /** BOS-3263: pause (true) or resume (false) the schedule. Resuming counts the next time from now, so the paused time is not caught up. */
+  recurPaused?: boolean;
   /** BOS-1516: the urgent mark was set by the owner ("Priority 1"). Only the owner's routes pass it; clearing urgent clears it too. */
   urgentByOwner?: boolean;
   /** Move past a full column anyway. */
@@ -208,6 +214,8 @@ export type WorkHooks = {
   onFeature?: (featureId: string) => Promise<unknown>;
   /** The merges this process is running, with their phase (the review service's markers), so an approved card can say where it is. */
   runningMerges?: () => Array<{ ticketId: string; phase?: MergePhase }>;
+  /** BOS-3264: a project was added to a company, so a starter regular job that was waiting for a project can be created. A failure here never undoes the project. */
+  onProject?: (companyId: string) => Promise<unknown>;
   now?: () => Date;
 };
 
@@ -292,19 +300,25 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
   }
 
   return {
-    async createProject(companyId: string, name: string, columns: ColumnSpec[] = DEFAULT_COLUMNS) {
+    async createProject(companyId: string, name: string, given: ColumnSpec[] = DEFAULT_COLUMNS) {
+      // DR-080: a column list from before the Watching state (an old client, the API) gets one, as import does.
+      const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
-      return db.transaction(async (tx) => {
+      const created = await db.transaction(async (tx) => {
         const [p] = await tx.insert(projects).values({ companyId, name }).returning();
         await tx.insert(workflowColumns).values(columns.map((c, i) => ({ projectId: p!.id, name: c.name.trim(), systemState: c.systemState, wipLimit: c.wipLimit ?? null, position: i })));
         return p!;
       });
+      await Promise.resolve(hooks.onProject?.(companyId)).catch(() => undefined);
+      return created;
     },
 
     /** Replaces the board's columns. Tickets keep their state and move to the first column showing it. */
-    async setColumns(projectId: string, columns: ColumnSpec[]) {
+    async setColumns(projectId: string, given: ColumnSpec[]) {
       await project(projectId);
+      // DR-080: the board editor may send a list without Watching; Boss Man fills that state, so add its column.
+      const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
       await db.transaction(async (tx) => {
@@ -411,6 +425,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
             .where(and(eq(agents.companyId, p.companyId), eq(agents.duty, SCRUM_MASTER_DUTY), sql`${runs.startedAt} >= ${new Date(Math.min(...handedAt)).toISOString()}`, sql`${runs.purpose} is distinct from 'chat'`))
             .orderBy(asc(runs.startedAt))
         : [];
+      // BOS-3104: the Scrum Master is woken with the whole list, not per ticket, so its line alone read as if it owned the
+      // ticket; an assigned ticket's line names its assignee instead.
+      const stuckAssigneeIds = [...new Set(rows.flatMap((r) => (stuckFlags.has(r.t.id) && r.t.assigneeAgentId ? [r.t.assigneeAgentId] : [])))];
+      const stuckAssignees = new Map((stuckAssigneeIds.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, stuckAssigneeIds)) : []).map((a) => [a.id, a.name]));
       const smRunAfter = (f: StuckFlag | undefined) => (f?.lastFlaggedAt ? (smRuns.find((r) => r.startedAt.getTime() >= f.lastFlaggedAt!.getTime()) ?? null) : null);
       // Where each one stands in the check line, in the words a check's owner hears ("queued at no. 3", "running now").
       const checkLines = new Map<string, string>();
@@ -561,7 +579,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // When the earliest of those runs began, so the card can say how long the work has been going.
         workingSince: everyLive.filter((l) => about(l).has(t.id)).map((l) => l.startedAt).sort((a, b) => a.getTime() - b.getTime())[0]?.toISOString() ?? null,
         // A blocker task already done no longer holds the card up.
-        blockedBy: deps.filter((d) => d.blockedTicketId === t.id && !(d.blockerTicketId && (doneIds.has(d.blockerTicketId) || (d.until === "merged" && !!blocker(d.blockerTicketId)?.mergeCommit)))).map((d) => ({ ticketId: d.blockerTicketId, until: d.blockerTicketId ? d.until : null, ticketTitle: blocker(d.blockerTicketId)?.title ?? null, ticketNumber: blocker(d.blockerTicketId)?.number ?? null, engagementId: d.blockerEngagementId, decisionId: d.blockerDecisionId })),
+        blockedBy: deps.filter((d) => d.blockedTicketId === t.id && !(d.blockerTicketId && (doneIds.has(d.blockerTicketId) || (d.until === "merged" && !!blocker(d.blockerTicketId)?.mergeCommit)))).map((d) => ({ ticketId: d.blockerTicketId, until: d.blockerTicketId ? d.until : null, ticketTitle: blocker(d.blockerTicketId)?.title ?? null, ticketNumber: blocker(d.blockerTicketId)?.number ?? null, ticketState: blocker(d.blockerTicketId)?.systemState ?? null, engagementId: d.blockerEngagementId, decisionId: d.blockerDecisionId })),
         // Why an in-progress ticket doesn't count towards a WIP limit (BOS-1172); null when it counts.
         wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && !!d.blockerTicketId && !doneIds.has(d.blockerTicketId) && !(d.until === "merged" && !!blocker(d.blockerTicketId)?.mergeCommit)), busyOn(t)?.id ?? null) : null,
         // BOS-1908: the ticket this one's agent is running instead ("Agent busy on BOS-N"), and the one marked Next up in Ready.
@@ -577,19 +595,13 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         workingHoursNote: t.systemState === "backlog" || t.systemState === "ready" || t.systemState === "in_progress" ? (hoursNotes.get(t.id) ?? null) : null,
         // BOS-1546: a merged ticket that only waits to go live says so, so it doesn't look stuck in Blocked.
         goLiveNote: t.systemState !== "done" ? goLiveNote(t.goLiveWait as GoLiveWait | null, updateCards) : null,
-        // BOS-1907: a split-out check ticket joins the "Merged, watching" lane through its parent's merge; the card shows the watch.
-        checksParentMerged: (() => {
-          const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
-          // BOS-2417: a parent closed at go-live leaves its check here; a cancelled parent takes it out.
-          return !!parent?.mergeCommit && !(parent.systemState === "done" && parent.outcome === "cancelled");
-        })(),
         // BOS-2934: the lane's two counts. Waiting for go-live: merged, and it or (for a check ticket) its build still
         // waits for the update. A check whose build is itself still in the lane counts with the build, not again.
         // Sent only when true: false on every card would push the 10 s refresh past its size budget (board-card-fields test).
         ...(t.mergeCommit ? t.goLiveWait : t.checksTicketId && byId.get(t.checksTicketId)?.mergeCommit && byId.get(t.checksTicketId)?.goLiveWait) ? { goLiveWaiting: true as const } : {},
         ...(() => {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
-          return parent && isLiveCheckWait(parent) ? { countedWithParent: true as const } : {};
+          return parent?.systemState === "watching" ? { countedWithParent: true as const } : {};
         })(),
         // BOS-3119: also on a split-out check ticket, so its card names its watch end beside what it waits for.
         watchEndsAt: (() => {
@@ -600,7 +612,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),
-          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: !!t.mergeCommit && (watchEndsAt(t)?.getTime() ?? 0) > now().getTime(), smRun: smRunAfter(stuckFlags.get(t.id)) },
+          { beingChecked: beingChecked.has(t.id), nextUp: t.systemState === "ready" && !!t.nextUpAt, watching: t.systemState === "watching", smRun: smRunAfter(stuckFlags.get(t.id)), assignee: t.assigneeAgentId ? (stuckAssignees.get(t.assigneeAgentId) ?? null) : null },
           now(),
         ),
         };
@@ -642,7 +654,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const featureP1 = featureId ? !!(await db.select({ p: features.priorityOne }).from(features).where(eq(features.id, featureId)))[0]?.p : false;
       const col = await placement(projectId, { columnId: input.columnId, state: input.state }, { overLimit: input.overLimit });
       // BOS-1571: a feature's ticket, or one with owner setup steps, carries the usability gate from the start.
-      const criteria = withUsabilityCriterion(input.acceptanceCriteria ?? [], { featureId, ownerSetup: input.ownerSetup, noCode: input.noCode });
+      const criteria = withUsabilityCriterion(input.acceptanceCriteria ?? [], { featureId, ownerSetup: input.ownerSetup, noCode: input.noCode, gateNoCode: input.noCode ? await purposeToggleOn(db, p.companyId, "usabilityGateNoCode") : false });
       const [t] = await db
         .insert(tickets)
         .values({
@@ -693,7 +705,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         blockerTicketId: childId,
         actor: { type: "agent", agentId: byAgentId },
       });
-      if (parent.systemState === "ready" || parent.systemState === "in_progress") await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
+      // DR-080: merged work never waits in Blocked; the link is still recorded above.
+      if ((parent.systemState === "ready" || parent.systemState === "in_progress") && !parent.mergeCommit) await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
     },
 
     /** Checks a parent for a new sub-task before it is created. */
@@ -732,7 +745,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (Number.isNaN(input.at.getTime())) throw new WorkError(422, "That isn't a valid time.");
       if (input.maxChecks !== undefined && (!Number.isInteger(input.maxChecks) || input.maxChecks < 1 || input.maxChecks > 20)) throw new WorkError(422, "maxChecks is 1 to 20.");
       // Blocked too (BOS-1171): a ticket that only waits should sit in Blocked and still be re-checked later.
-      if (t.systemState !== "in_progress" && t.systemState !== "review" && t.systemState !== "blocked") throw new WorkError(422, `A check can only be scheduled on a ticket that is in progress, in review or blocked; this one is ${t.systemState}.`);
+      // DR-080: Watching too (a watch's daily re-read).
+      if (t.systemState !== "in_progress" && t.systemState !== "review" && t.systemState !== "blocked" && t.systemState !== "watching") throw new WorkError(422, `A check can only be scheduled on a ticket that is in progress, in review, blocked or watching; this one is ${t.systemState}.`);
       if (!t.assigneeAgentId) throw new WorkError(422, "The ticket has no agent to wake.");
       if (input.by) {
         if (t.assigneeAgentId !== input.by.agentId) throw new WorkError(403, "Only the agent the ticket is assigned to can schedule a check.");
@@ -845,6 +859,19 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const featureExceptionReason = patch.featureId && patch.featureId !== t.featureId ? await featureJoinCheck(patch.featureId, exceptionGiven, t.companyId) : null;
       // BOS-1516: switching urgent off (by anyone) drops the owner's mark too; turning it on keeps whatever the caller said (agents never set it).
       if (patch.urgent === false) fields.urgentByOwner = false;
+      // BOS-3263: a regular job's schedule. Setting one marks the ticket recurring and starts its clock now; clearing the
+      // label clears the schedule; resuming counts the next time from now (paused time is not caught up).
+      if (patch.recurSchedule !== undefined || patch.recurPaused !== undefined || patch.recurring === false) {
+        const at = now();
+        const schedule = patch.recurring === false || patch.recurSchedule === null ? null : (patch.recurSchedule ?? (t.recurSchedule as RecurSchedule | null));
+        if (patch.recurPaused === true && !schedule) throw new WorkError(422, "It has no schedule to pause. Give it one first.");
+        if (!schedule) Object.assign(fields, { recurSchedule: null, recurNextAt: null, recurPaused: false });
+        else {
+          const paused = patch.recurPaused ?? (patch.recurSchedule !== undefined ? false : t.recurPaused);
+          const restart = patch.recurSchedule !== undefined || (patch.recurPaused === false && t.recurPaused);
+          Object.assign(fields, { recurring: true, recurSchedule: schedule, recurPaused: paused, ...(restart || !t.recurNextAt ? { recurNextAt: nextRecurDue(schedule, at) } : {}) });
+        }
+      }
       if (dest && t.parentTicketId && newParent === undefined) {
         const [old] = await db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, t.parentTicketId));
         if (old?.projectId !== dest.id) throw new WorkError(422, "It is a sub-task: move its parent task (sub-tasks go with it), or take it out of the parent first.");
@@ -884,7 +911,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // usability gate; the write that makes it due adds it, so nobody has to remember it.
       if (!t.mergeCommit && (fields.featureId !== undefined || fields.ownerSetup !== undefined || fields.acceptanceCriteria !== undefined || fields.noCode !== undefined)) {
         const criteria = fields.acceptanceCriteria ?? readCriteria(t.acceptanceCriteria);
-        const gate = { featureId: fields.featureId !== undefined ? fields.featureId : t.featureId, ownerSetup: fields.ownerSetup !== undefined ? fields.ownerSetup : t.ownerSetup, noCode: fields.noCode ?? t.noCode };
+        const gate = { featureId: fields.featureId !== undefined ? fields.featureId : t.featureId, ownerSetup: fields.ownerSetup !== undefined ? fields.ownerSetup : t.ownerSetup, noCode: fields.noCode ?? t.noCode, gateNoCode: (fields.noCode ?? t.noCode) ? await purposeToggleOn(db, t.companyId, "usabilityGateNoCode") : false };
         if (addsUsabilityCriterion(criteria, gate)) fields.acceptanceCriteria = withUsabilityCriterion(criteria, gate);
       }
       if (dest) Object.assign(fields, { projectId: dest.id });

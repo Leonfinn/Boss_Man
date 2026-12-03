@@ -50,6 +50,10 @@ cp "$G/CHANGELOG.md" "$S/before.md"
 if out="$(cd "$G" && "$L" check 0.1.0-beta.4 "$prev" "$cur" 2>&1)"; then fail "the gate passed an unlabelled commit"; fi
 echo "$out" | grep -q 'CHANGELOG.md:.*Not in an image yet' || fail "the refusal does not name the file and line: $out"
 echo "$out" | tail -n 1 | grep -q 'label 0.1.0-beta.4' || fail "the last line does not say how to fix it: $out"
+# BOS-3203 (RCA-012 G2): a blank commit box releases the newest checked commit, so the last line (the run page's annotation)
+# also says the docs check must be recorded on a commit that holds the labels.
+echo "$out" | tail -n 1 | grep -q 'record the docs check ("Docs checked up to") on a commit that holds the labels' \
+  || fail "the last line does not say to record the docs check on a labelled commit: $out"
 
 # 2. A release labels only its own lines.
 (cd "$G" && "$L" label 0.1.0-beta.4 > "$S/label.out")

@@ -87,6 +87,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // BOS-2669 ticket 3: the Edit shortcuts dialog, opened from the menu on any screen.
   "shortcuts-editor.tsx": "Any screen",
   "components/ImageAttach.tsx": "Any screen",
+  // The "Finish moving in" list an import leaves on the Dashboard: its per-step Skip and "Hide this list" (BOS-3269).
+  "components/ImportChecklist.tsx": "Any screen",
   // The Dashboard's "Company paused" notice has a Resume button: the same "Resume" the stop-all banner lists.
   "components/DashboardPanels.tsx": "Any screen",
   // Opened from a picture in any Markdown text.
@@ -121,6 +123,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "components/TicketLinks.tsx": "Ticket",
   "components/TicketOutputs.tsx": "Ticket",
   "components/TicketRelated.tsx": "Ticket",
+  "components/RegularJob.tsx": "Ticket",
   "components/TicketReviews.tsx": "Ticket",
   // The Board's filters panel, opened by its Filter button (BOS-1194).
   "components/FilterPanel.tsx": "Board",
@@ -182,6 +185,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // The single-letter-key switch on Settings → Account (BOS-2689, BOS-2671 part 3d).
   "pages/settings/KeyboardShortcuts.tsx": "Account",
   "pages/settings/Watchdog.tsx": "Watchdog",
+  "pages/settings/Purpose.tsx": "Settings",
   "pages/settings/shared.tsx": "Any screen",
   "pages/Setup.tsx": "Setup",
   "pages/SetupClaude.tsx": "Setup",
@@ -248,6 +252,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>FenceSetting": "Permissions",
   "pages/Settings.tsx>SecondOpinionSetting": "Permissions",
   "pages/Settings.tsx>Watchdog": "Watchdog",
+  "pages/Settings.tsx>PurposeSetting": "Settings",
   "pages/Settings.tsx>WorkflowRetros": "Team and CEO",
   "pages/Settings.tsx>Chapters": "Team and CEO",
 };

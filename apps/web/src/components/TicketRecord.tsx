@@ -1,14 +1,34 @@
 import { api, usd } from "../api";
 import { useHasCode, usePoll } from "../hooks";
 import { ago } from "../pages/Dashboard";
+import { CHECK_WHAT, type TicketCheck } from "./TicketChecks";
 
 type Record_ = {
   runs: { total: number; errored: number };
   spendMicros: number;
   capMicros: number | null;
-  lastCheck: { result: "pass" | "fail"; scope: string; at: string | null } | null;
+  lastCheck: { result: "pass" | "fail" | "stuck"; what?: TicketCheck["what"]; scope: string; at: string | null } | null;
+  /** The newest queued or running check (BOS-3137); absent from a server older than that. */
+  currentCheck?: { state: string; what: TicketCheck["what"] } | null;
   filesChanged: number | null;
+  /** BOS-3123: set when the branch changes GitHub workflows: their new CI steps have not run yet. */
+  workflowWarning?: string | null;
 };
+
+const RESULT = { pass: "passed", fail: "failed", stuck: "stuck" } as const;
+
+/**
+ * The "Last check" line, worded to agree with the Checks table below it (BOS-3137): the same names for the kind
+ * of check, and a check that is queued or running is said, so the line never reads "none yet" above a listed check.
+ */
+export function lastCheckText(r: Pick<Record_, "lastCheck" | "currentCheck">) {
+  const l = r.lastCheck;
+  const done = l ? `${RESULT[l.result] ?? l.result} (${l.what ? (CHECK_WHAT[l.what] ?? l.what).toLowerCase() : l.scope})${l.at ? `, ${ago(l.at)}` : ""}` : null;
+  const c = r.currentCheck;
+  if (!c) return done ?? "none yet";
+  const now = `${CHECK_WHAT[c.what] ?? c.what} ${c.state === "running" ? "running" : "queued"} now`;
+  return done ? `${done}. ${now}` : `none finished yet. ${now}`;
+}
 
 /** Opens the page's "Changes" row, which holds the file list, and scrolls to it. */
 function showChanges() {
@@ -40,7 +60,7 @@ export function TicketRecord({ ticketId }: { ticketId: string }) {
           {r.capMicros != null ? ` of ${usd(r.capMicros)}${over ? " (cap reached)" : ""}` : " (no cap set)"}
         </li>
         <li data-testid="record-check">
-          Last check: {r.lastCheck ? `${r.lastCheck.result === "pass" ? "passed" : "failed"} (${r.lastCheck.scope})${r.lastCheck.at ? `, ${ago(r.lastCheck.at)}` : ""}` : "none yet"}
+          Last check: {lastCheckText(r)}
         </li>
         {hasCode && (
         <li data-testid="record-files">
@@ -53,6 +73,11 @@ export function TicketRecord({ ticketId }: { ticketId: string }) {
           ) : null}
         </li>
         )}
+        {hasCode && r.workflowWarning ? (
+          <li data-testid="record-workflow-warning" style={{ color: "var(--amber-ink, var(--red-ink))" }}>
+            {r.workflowWarning}
+          </li>
+        ) : null}
       </ul>
     </section>
   );

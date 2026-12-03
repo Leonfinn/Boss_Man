@@ -1144,6 +1144,26 @@ describe("scheduler", () => {
     expect(launched).toHaveLength(1);
   });
 
+  // BOS-3133: after an update lifts, two cut-off runs and one fresh assignment compete for 2 slots: the resumes go first,
+  // even though the assignment queued earlier and has aged. (Old code: the aged "assigned" wake took a slot.)
+  it("two slots, two resume wakes and one older newly assigned ticket: both resumes start, the assignment waits (BOS-3133)", async () => {
+    ctx = await setup({ company: 2 });
+    const mk = async (name: string) => (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name })).json() as { id: string };
+    const [a, b, c] = [await mk("Ann"), await mk("Bo"), await mk("Cy")];
+    const ticket = async (title: string, agentId: string) => (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title, assigneeAgentId: agentId })).json() as { id: string };
+    const ta = await ticket("Cut off A", a.id);
+    const tb = await ticket("Cut off B", b.id);
+    const tc = await ticket("Fresh C", c.id);
+    // Drop the wakes creating the tickets queued, then queue the three we care about.
+    await ctx.db.update(wakes).set({ status: "dropped", statusReason: "test setup" });
+    const fresh = await ctx.scheduler.wake({ agentId: c.id, ticketId: tc.id, reason: "assigned" });
+    await ctx.db.update(wakes).set({ createdAt: new Date(Date.now() - 3 * 3_600_000) }).where(eq(wakes.id, fresh.id));
+    await ctx.scheduler.wake({ agentId: a.id, ticketId: ta.id, reason: "resume", priority: 3 });
+    await ctx.scheduler.wake({ agentId: b.id, ticketId: tb.id, reason: "resume", priority: 3 });
+    await ctx.scheduler.tick();
+    expect(ctx.commands.map((x) => x.agentId).sort()).toEqual([a.id, b.id].sort());
+  });
+
   it("Start now launches a held wake at once when a slot is free, logging the owner's reason (BOS-2328)", async () => {
     ctx = await setup({ company: 1 });
     const w = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "x" });
@@ -1347,6 +1367,17 @@ describe("scheduler", () => {
       await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
       expect(await ctx.tick()).toMatchObject({ launched: 1 });
       expect((await lastRun()).fundingSourceId).toBe(a.id);
+    });
+
+    // BOS-3385: an agent on an account with no order (or on an infinite model) isn't placed by the scheduler, yet it runs
+    // on the agent's account; the run records it, so the Funding page counts it there instead of "not recorded".
+    it("records the agent's own account on a run the scheduler did not place", async () => {
+      ctx = await setup({ agent: 5 });
+      const own = (await ctx.req("POST", "/api/funding-sources", { name: "Unranked Max", kind: "subscription", provider: "anthropic" })).json();
+      await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { fundingSourceId: own.id });
+      await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+      expect(await ctx.tick()).toMatchObject({ launched: 1 });
+      expect((await lastRun()).fundingSourceId).toBe(own.id);
     });
 
     it("moves new runs to the second account when the first is full, and tells the owner once", async () => {

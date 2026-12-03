@@ -199,3 +199,21 @@ describe("{{host.…}} tokens in card steps", () => {
     expect(await svc.valuesFor(["{{host.x}}"])).toEqual({});
   });
 });
+
+// BOS-2890 review, item 5: the panel can say the report has gone quiet, from the live file (not the kept record, which
+// outlives a report that stops coming), so a stuck report is noticed without someone watching it.
+describe("reportAge (BOS-2890)", () => {
+  it("is not stale just after a report and stale once it is older than the threshold; null with no report", async () => {
+    const dir = await withHost({ version: 1, name: "nas01", writtenAt: "2026-11-05T00:00:00Z", ownership: [] });
+    const fresh = hostFactsService({ dir, now: () => new Date("2026-11-05T00:05:00Z") });
+    expect(await fresh.reportAge()).toEqual({ ageMs: 5 * 60_000, stale: false, reportedAt: "2026-11-05T00:00:00Z" });
+    const quiet = hostFactsService({ dir, now: () => new Date("2026-11-05T00:20:00Z") });
+    expect(await quiet.reportAge()).toEqual({ ageMs: 20 * 60_000, stale: true, reportedAt: "2026-11-05T00:00:00Z" });
+    expect(await hostFactsService({}).reportAge()).toBeNull();
+  });
+
+  it("is not stale while a deploy holds the deployer's lock (up to 15 minutes with no report)", async () => {
+    const dir = await withHost({ version: 1, name: "nas01", writtenAt: "2026-11-05T00:00:00Z", ownership: [] });
+    expect((await hostFactsService({ dir, now: () => new Date("2026-11-05T00:14:59Z") }).reportAge())?.stale).toBe(false);
+  });
+});

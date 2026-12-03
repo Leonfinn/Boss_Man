@@ -129,8 +129,8 @@ export const GO_LIVE_WAIT_MAX_MS = 3 * 24 * 60 * 60 * 1000;
  * parent is merged and not cancelled (`checksParentMerged`, set by the server from the parent link; BOS-2417: a parent
  * closed at go-live leaves its check in the lane).
  */
-export const isLiveCheckWait = (t: { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null }): boolean =>
-  (t.systemState === "blocked" || t.systemState === "in_progress") && (!!t.mergeCommit || !!t.checksParentMerged);
+// DR-080 step B (BOS-3110): the lane is the stored "watching" state, read directly. The derived copies (isLiveCheckWait,
+// inWatch, the SQL twin liveCheckWaitSql) are gone: Boss Man puts a ticket in Watching and takes it out.
 
 /**
  * BOS-2934: which count of the "Merged, watching" lane a card is in. "go-live": merged, and it (or, for a check ticket,
@@ -139,8 +139,8 @@ export const isLiveCheckWait = (t: { systemState: string; mergeCommit?: string |
  * lane (`countedWithParent`): the build's card counts that watch, so one watch is one entry.
  */
 export type WatchGroup = "go-live" | "watching";
-export const watchGroup = (t: { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null; goLiveWaiting?: boolean | null; countedWithParent?: boolean | null }): WatchGroup | null =>
-  !isLiveCheckWait(t) || t.countedWithParent ? null : t.goLiveWaiting ? "go-live" : "watching";
+export const watchGroup = (t: { systemState: string; goLiveWaiting?: boolean | null; countedWithParent?: boolean | null }): WatchGroup | null =>
+  t.systemState !== "watching" || t.countedWithParent ? null : t.goLiveWaiting ? "go-live" : "watching";
 
 /** BOS-1907: days a merged ticket is watched when the agent gave no end date for an open-ended event. */
 export const WATCH_DEFAULT_DAYS = 14;
@@ -157,6 +157,20 @@ export function eventWatchEndsAt(t: { watchUntil?: Date | string | null; liveAt?
   return from ? new Date(new Date(from).getTime() + EVENT_WATCH_DAYS * 24 * 60 * 60 * 1000) : null;
 }
 /**
+ * DR-080 (BOS-3108): when a duration watch ("over 3 days live", "a week on") ends, so it no longer watches for ever: the
+ * latest of the date the agent set, go-live + its length + a day, and go-live + WATCH_DEFAULT_DAYS. Null before go-live
+ * (or the merge, when no go-live was recorded).
+ */
+export function durationWatchEndsAt(t: { watchUntil?: Date | string | null; liveAt?: Date | string | null; mergedAt?: Date | string | null }, days: number): Date | null {
+  const from = t.liveAt ?? t.mergedAt;
+  if (!from) return null;
+  const at = new Date(from).getTime();
+  const ends = Math.max(at + (days + 1) * 24 * 60 * 60 * 1000, at + WATCH_DEFAULT_DAYS * 24 * 60 * 60 * 1000, t.watchUntil ? new Date(t.watchUntil).getTime() : 0);
+  return new Date(ends);
+}
+/** DR-080: the result Boss Man writes on a duration watch that ended with nothing reported. Not a fail. No . ; or , (one verdict). */
+export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the watch and covered by the merged tests (DR-080)";
+/**
  * BOS-3119: the Merged lane's two counts, from the lane's own cards and the Board's rule (watchGroup), so a reported count
  * matches the lane the owner reads. One watch is one entry: a check ticket whose build is itself in the lane counts with the
  * build. `passes` is the Board's filter (search, feature), so the figure follows what is shown; omitted, every card counts.
@@ -166,10 +180,29 @@ export function mergedLaneCounts<T extends MergedLaneCard>(tickets: readonly T[]
   return { goLive: counted.filter((t) => watchGroup(t) === "go-live").length, watching: counted.filter((t) => watchGroup(t) === "watching").length };
 }
 export type MergedLaneCard = { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null; goLiveWaiting?: boolean | null; countedWithParent?: boolean | null };
-
 /** BOS-2288: events Boss Man knows that can wake a ticket in "Merged, watching" (set_ticket_state watch_trigger). */
 export const WATCH_TRIGGERS = ["gate_ci_failed", "github_main_failed", "host_script_live", "server_update", "runner_update"] as const;
 export type WatchTrigger = (typeof WATCH_TRIGGERS)[number];
+
+/**
+ * BOS-3111 (DR-080 C): which event key (`eventKey` of a watch's words) is fired by which existing trigger. An update here
+ * is a server update unless the words say runner. Keys with no entry ("release", "install", "beta release", "stuck
+ * alert") have no firing point yet: they are listed as unmapped, never guessed.
+ */
+const EVENT_KEY_TRIGGER: Record<string, WatchTrigger> = {
+  update: "server_update",
+  "next update": "server_update",
+  "runner update": "runner_update",
+  "next runner update": "runner_update",
+  "runner rebuild": "runner_update",
+  "next runner rebuild": "runner_update",
+};
+
+/** The trigger that fires `key`: a trigger's own name, a known event key, or null (no source). */
+export function triggerForEventKey(key: string): WatchTrigger | null {
+  if ((WATCH_TRIGGERS as readonly string[]).includes(key)) return key as WatchTrigger;
+  return EVENT_KEY_TRIGGER[key] ?? null;
+}
 /** BOS-2288: a watch that names no trigger is re-read once a day (schedule_check, this many times at most). */
 export const WATCH_DAILY_CHECKS = 14;
 /** BOS-1907: the furthest ahead an agent may set a watch's end date. */

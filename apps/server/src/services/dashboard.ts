@@ -6,7 +6,7 @@ import { agents, costEvents, decisions, fundingSources, notifications, runners a
 import { liveRuns, runOriginQuery } from "./runs.js";
 import { cantMoveSql, isWorkingRun, waitsOnCheckFor } from "./agent-wip.js";
 import { passedReviewTickets } from "./review-kinds.js";
-import { blockedSplit, watchCounts } from "./go-live-note.js";
+import { blockedSplit, parkedByDateSql, watchCounts } from "./go-live-note.js";
 import type { LimitInForce } from "./deploy-wait-hold.js";
 
 export const DAYS = 14;
@@ -205,13 +205,15 @@ export function dashboardService(
       const runsByDay = days.map((d) => ({ day: d, ...runTally.get(d)! }));
       const ticketsByDay = days.map((d) => ({ day: d, ...ticketTally.get(d)! }));
 
-      const recentTickets = await db
-        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, lastActivityAt: tickets.lastActivityAt })
+      // BOS-3162: a repeating job parked until its date carries that date (the same rule as the Board's "Parked until" lane), so the list does not tag it Blocked.
+      const recentRows = await db
+        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, lastActivityAt: tickets.lastActivityAt, parked: parkedByDateSql, blockedUntil: tickets.blockedUntil })
         .from(tickets)
         .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
         .where(eq(tickets.companyId, companyId))
         .orderBy(desc(tickets.lastActivityAt))
         .limit(10);
+      const recentTickets = recentRows.map(({ parked, blockedUntil, ...t }) => (parked && blockedUntil ? { ...t, parkedUntil: blockedUntil.toISOString() } : t));
       const recentActivity = await db
         .select({ id: notifications.id, title: notifications.title, body: notifications.body, link: notifications.link, level: notifications.level, agent: agents.name, createdAt: notifications.createdAt })
         .from(notifications)
@@ -241,6 +243,8 @@ export function dashboardService(
           // BOS-1636: only real blocks; merged work waiting for its live check is counted apart.
           blocked: blockedCounts.blocked,
           waitingLiveCheck: blockedCounts.liveCheck,
+          // BOS-3106: recurring jobs parked until a date; not counted in blocked.
+          ...(blockedCounts.parked ? { parkedUntil: blockedCounts.parked } : {}),
           // BOS-2467: how long the longest real block has lasted, and which ticket it is.
           oldestBlocked: blockedCounts.oldest ? { at: blockedCounts.oldest.at.toISOString(), ticketId: blockedCounts.oldest.ticketId, ref: blockedCounts.oldest.ref } : null,
           decisionsWaiting,

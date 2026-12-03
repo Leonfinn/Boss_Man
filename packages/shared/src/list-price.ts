@@ -6,6 +6,10 @@
 // Prices are US dollars per million tokens, Anthropic's first-party list prices. A bare alias ("opus") could be any
 // recent version of that family, so it carries a range, and the check only flags a figure outside the whole range.
 // Update this table when a model's price changes; a model missing from it is skipped (never flagged) and named.
+//
+// Fable (BOS-3208): Fable 5.2 is $8/$40 and Fable 5.1 is $10/$50 (platform.claude.com/docs/en/about-claude/pricing,
+// read 1 Dec 2026). The family alias carries both as a range, so a run that really ran 5.1 is not flagged, while a
+// recorded figure of 0.2x to 0.5x of the $10/$50 row is still caught.
 
 export type PriceRange = { lo: number; hi: number };
 export type ListPrice = { input: PriceRange; output: PriceRange };
@@ -14,7 +18,9 @@ const p = (lo: number, hi = lo): PriceRange => ({ lo, hi });
 
 /** First match wins, so specific versions come before the family's alias. Matched on the model id after any "provider/" prefix. */
 const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
-  { match: /fable/, price: { input: p(10), output: p(50) } },
+  { match: /fable-5-1/, price: { input: p(10), output: p(50) } },
+  { match: /fable-5-2|fable-5(?![0-9.-])/, price: { input: p(8), output: p(40) } },
+  { match: /fable/, price: { input: p(8, 10), output: p(40, 50) } },
   { match: /opus-5-5|opus-5\.5/, price: { input: p(4), output: p(20) } },
   { match: /opus-(5|4-[5-9]|4\.[5-9])(?![0-9])/, price: { input: p(5), output: p(25) } },
   { match: /opus-4(-1)?(?![0-9.-])|opus-4-1|opus-4\.1|opus-4-20/, price: { input: p(15), output: p(75) } },
@@ -36,12 +42,43 @@ export const COST_BAND_FACTOR = 2;
 /** Below this the two figures are not compared: a few cents of rounding or short-run overhead is not a wrong figure. */
 export const COST_BAND_MIN_MICROS = 50_000;
 
+/** The monthly reconciliation's band (BOS-3207): recorded over token-priced outside 0.4 to 1.5 is flagged. */
+export const RECONCILE_BAND = { lo: 0.4, hi: 1.5 } as const;
+
 export function listPriceFor(model: string | null | undefined): ListPrice | null {
   if (!model) return null;
   const id = model.trim().toLowerCase();
   const bare = id.slice(id.lastIndexOf("/") + 1).replace(/^claude[-.]/, "").replace(/\[.*\]$/, "");
   for (const row of PRICES) if (row.match.test(bare)) return row.price;
   return null;
+}
+
+/**
+ * Whether this table knows the model's price. These are Anthropic's first-party list prices, so only a Claude model has
+ * a figure here (another provider's model, under any prefix, does not).
+ */
+export const hasListPrice = (model: string | null | undefined): boolean => listPriceFor(model) !== null;
+
+/**
+ * Whether a run on this funding provider should leave the agent tool's cost out of the plan-use figure (BOS-3208).
+ *
+ * The table prices only Claude models, but "no list price for the model" alone must not decide this: a Codex plan run
+ * on a gpt-* model or an opencode run on a provider this table doesn't know still records a real cost the page needs
+ * (the reviewer's point on BOS-3208: dropping every unpriced model would zero the Codex plan figure). The fault was
+ * narrower: the OpenCode adapter reports a list-price *guess* for Synthetic and Ollama Cloud models (a 0-token Kimi run
+ * recorded $0.32), so only those two providers' guesses are dropped. Claude (any adapter) and Codex/OpenAI keep theirs.
+ */
+const UNPRICED_PROVIDER_PREFIX = /^(synthetic|ollama)\b|\b(synthetic|ollama)\//;
+
+export function recordsPlanCost(provider: string | null | undefined, model: string | null | undefined): boolean {
+  // A known provider decides on its own: Synthetic and Ollama Cloud's figures are guesses, everything else (Claude,
+  // Codex/OpenAI, ...) is kept.
+  if (provider === "synthetic" || provider === "ollama") return false;
+  if (provider === "anthropic" || provider === "openai") return true;
+  // An unknown provider (the runner has only the agent kind): fall back to the model's provider prefix, as OpenCode
+  // launches it ("synthetic/…", "ollama/…"). A model with neither prefix, or no model, keeps its figure.
+  if (!model) return true;
+  return !UNPRICED_PROVIDER_PREFIX.test(model.trim().toLowerCase());
 }
 
 export type RunTokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
@@ -56,6 +93,45 @@ export function expectedCostMicros(model: string | null | undefined, t: RunToken
   };
   // Prices are dollars per million tokens, so tokens x price is already micro-dollars.
   return { lo: Math.round(at("lo")), hi: Math.round(at("hi")) };
+}
+
+/**
+ * What the run's tokens should cost at list price at the *standard* cache rates (read 0.1x input, a 5-minute cache
+ * write at 1.25x input), as one figure, or null with no price for the model (BOS-3312).
+ *
+ * The band above (expectedCostMicros) deliberately spans the cache multipliers so a real bill at either rate still
+ * passes. When correcting a recorded figure to list price, the standard rates give the one figure to correct to: a
+ * range row (a bare "opus"/"sonnet" alias) is taken at its top, the current rate of that family.
+ */
+export function standardCostMicros(model: string | null | undefined, t: RunTokens): number | null {
+  const price = listPriceFor(model);
+  if (!price) return null;
+  const inPrice = price.input.hi;
+  const micros = t.input * inPrice + t.output * price.output.hi + t.cacheRead * inPrice * 0.1 + t.cacheWrite * inPrice * 1.25;
+  return Math.round(micros);
+}
+
+/**
+ * Embedding models' published input price, in US dollars per million tokens (BOS-3334), for the two embedding
+ * families Boss Man itself can be set up on (the wiki meaning search's default is google/gemini-embedding-001 on
+ * OpenRouter; OpenAI's text-embedding-3 is the common alternative). Read 2 Dec 2026 from OpenRouter's model page
+ * (openrouter.ai/google/gemini-embedding-001, $0.15 per million) and OpenAI's pricing (platform.openai.com/docs/
+ * pricing: text-embedding-3-small $0.02, text-embedding-3-large $0.13 per million). A model not here gets no
+ * guessed price: its call is recorded with its tokens and no cost, the BOS-3208 rule.
+ */
+const EMBEDDING_PRICES: Array<{ match: RegExp; perMillion: number }> = [
+  { match: /gemini-embedding-001/, perMillion: 0.15 },
+  { match: /text-embedding-3-small/, perMillion: 0.02 },
+  { match: /text-embedding-3-large/, perMillion: 0.13 },
+  { match: /text-embedding-ada-002/, perMillion: 0.1 },
+];
+
+/** The embedding model's published input price per million tokens, or null when Boss Man has no figure for it. */
+export function embeddingPriceFor(model: string | null | undefined): number | null {
+  if (!model) return null;
+  const id = model.trim().toLowerCase();
+  for (const row of EMBEDDING_PRICES) if (row.match.test(id)) return row.perMillion;
+  return null;
 }
 
 export type CostCheck =
@@ -83,3 +159,17 @@ export const COST_SKIP_TEXT: Record<string, string> = {
   no_tokens: "no tokens recorded",
   too_small: "too small to compare",
 };
+
+/** Funding kinds measured in dollars: API credit, pay-as-you-go and credits bought on top of a plan. A subscription is measured in plan use. */
+const DOLLAR_KINDS: readonly string[] = ["api_credit", "api_payg", "usage_credits"];
+
+/**
+ * BOS-3384: the line shown before the owner approves (or saves) a model on a funding source measured in dollars when
+ * Boss Man has no list price for that model, so its cost would not be counted. Null when there is nothing to warn
+ * about: no model chosen (the agent's default), a subscription, no source, or a model the table prices.
+ */
+export function unpricedModelWarning(kind: string | null | undefined, model: string | null | undefined): string | null {
+  if (!kind || !DOLLAR_KINDS.includes(kind)) return null;
+  if (!model || !model.trim() || model.trim().toLowerCase() === "default") return null;
+  return hasListPrice(model) ? null : "Boss Man has no price for this model: its cost won't be counted.";
+}

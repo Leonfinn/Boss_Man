@@ -12,10 +12,10 @@ import type { NotifyHook } from "./review-common.js";
 import { reviewContext, type ReviewDeps, type Rest } from "./review-ctx.js";
 import { cancelHold, holdActorCheck, markLive, moveAfterMerge, releaseGoLiveWaiters, releaseHold } from "./review-hold-actions.js";
 import { landOnce, mergePullRequest } from "./merge-attempt.js";
-import { approve, diff, keptRound, landApproved, migrations, needsChanges, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
+import { approve, diff, head, keptRound, landApproved, migrations, needsChanges, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
-import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
+import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
 
 /**
  * The assembled review service: the `this` a moved part (review-hold-actions.ts, merge-attempt.ts and later moves) calls other methods on.
@@ -45,6 +45,8 @@ export function reviewService(
     // BOS-1904: review rounds and verdicts live in review-rounds.ts, the landing start and retry loop in merge-land.ts, and
     // merge status and upkeep in merge-status.ts; each delegate passes the service as `this`.
     diff(...a: Rest<typeof diff>) { return diff.call(this, ctx, ...a); },
+    /** BOS-3150: the branch head alone, cheaply where the runner can. */
+    head(...a: Rest<typeof head>) { return head.call(this, ctx, ...a); },
     /** BOS-2179: on a move to review, record the branch's files and post any overlap notes owed. Never throws; a runner that can't answer records nothing. */
     async recordFiles(ticketId: string): Promise<void> {
       const d = await this.diff(ticketId).catch(() => null);
@@ -81,6 +83,11 @@ export function reviewService(
 
     /** The in-memory merge gate's checks: running and waiting (BOS-420 counts them before a server update). */
     gateState: () => gate.state(),
+    /**
+     * BOS-3116: merges waiting on the git host's CI now (no slot, no machine): the figure beside "merge checks running".
+     * A plain count: the Merges tab's rule (through mergeState) is only for a read that can afford it.
+     */
+    ciWaitCount() { return ciWaitCount.call(this, ctx); },
     /** Looks at the gate's queue again now: a server update's soft hold lifted (BOS-420). */
     gatePump: () => gate.pump(),
 

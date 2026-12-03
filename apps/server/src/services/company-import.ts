@@ -5,10 +5,10 @@
 import { eq } from "drizzle-orm";
 import { strFromU8, unzipSync } from "fflate";
 import { z } from "zod";
-import { ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
+import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
-import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns } from "../db/schema.js";
+import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
 import { EXPORT_FORMAT } from "./company-export.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
 import { MAX_BODY, slugify } from "./wiki.js";
@@ -17,6 +17,7 @@ import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./
 import { normalizeStandingRules, standingRulesError } from "./standing-rules.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
+import { oldToolLines, resolveChoice, rewriteTicket, suggestTemplate, templateChoices, templateInstructions } from "./import-role-templates.js";
 
 export class ImportError extends Error {
   constructor(
@@ -39,6 +40,8 @@ const Agent = z.object({
   role: z.enum(["ceo", "manager", "worker"]),
   title: opt(120),
   template: opt(64),
+  /** BOS-3268: set by the Paperclip adapter. Its instructions were written for another tool, so the import offers a role template. */
+  imported: z.literal("paperclip").nullable().optional().catch(null),
   duty: opt(32),
   reviewKind: opt(32),
   agentKind: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/).default("claude"),
@@ -48,7 +51,7 @@ const Agent = z.object({
   instructions: opt(100_000),
 });
 const SkillMeta = z.object({ name: z.string().max(64), source: z.enum(["written", "link", "upload", "retro"]).catch("upload").optional(), sourceUrl: opt(2000), sourceRef: opt(200), pack: opt(200), packUrl: opt(2000), requiresAddons: z.array(str(64)).max(20).nullable().optional(), agents: z.array(str(120)).max(500).default([]) });
-const Column = z.object({ name: z.string().trim().min(1).max(60), systemState: z.enum(["backlog", "ready", "in_progress", "blocked", "review", "done"]), wipLimit: z.number().int().positive().nullable().optional() });
+const Column = z.object({ name: z.string().trim().min(1).max(60), systemState: z.enum(SYSTEM_STATES), wipLimit: z.number().int().positive().nullable().optional() });
 const Project = z.object({
   name: z.string().trim().min(1).max(80),
   repoUrl: str(500).refine(repoUrlAllowed, "a repo address Boss Man doesn't accept").refine((u) => !findCredential(u), "a repo address with a credential in it").nullable().optional(),
@@ -61,7 +64,13 @@ const Project = z.object({
   ticketCostCapMicros: z.number().int().nonnegative().nullable().optional(),
   monthlyCapMicros: z.number().int().nonnegative().nullable().optional(),
   reviewPolicy: z.unknown().optional(),
-  columns: z.array(Column).min(1).max(30).superRefine((cols, ctx) => columnProblems(cols).forEach((message) => ctx.addIssue({ code: "custom", message }))),
+  // DR-080 (BOS-3108): a package saved before the Watching state has no Watching column; it gets one, so it still loads.
+  columns: z
+    .array(Column)
+    .min(1)
+    .max(30)
+    .transform((cols) => withWatchingColumn(cols))
+    .superRefine((cols, ctx) => columnProblems(cols).forEach((message) => ctx.addIssue({ code: "custom", message }))),
 });
 const Plan = z.object({
   objectives: z
@@ -406,7 +415,19 @@ export async function previewPackage(db: Db, pkg: Package, name = pkg.company.na
     settings: [...companySettings.lines, ...companySettings.todo],
     company: { name, nameTaken: !!taken },
     counts: { agents: pkg.agents.length, skills: pkg.skills.length, projects: pkg.projects.length, objectives: pkg.plan.objectives.length, features: pkg.plan.features.length, toolServers: pkg.toolServers.length, wikiPages: pkg.wiki.length, tickets: pkg.tickets.length, deployTargets: extras.targets.length, permissionRules: extras.rules.length },
-    agents: pkg.agents.map((a) => ({ name: a.name, role: a.role, title: a.title ?? null, agentKind: a.agentKind, model: a.model ?? null, instructions: a.instructions ?? null })),
+    agents: pkg.agents.map((a) => ({
+      name: a.name,
+      role: a.role,
+      title: a.title ?? null,
+      agentKind: a.agentKind,
+      model: a.model ?? null,
+      instructions: a.instructions ?? null,
+      // BOS-3268: for an agent from another tool, the template that fits it (null: none) and the old-tool lines in its instructions.
+      imported: a.imported === "paperclip",
+      suggestedTemplate: a.imported === "paperclip" ? suggestTemplate(a) : null,
+      oldToolLines: a.imported === "paperclip" ? oldToolLines(a.instructions) : [],
+    })),
+    templates: templateChoices(),
     skills: pkg.skills.map((s) => ({ name: s.name, renamedFrom: s.name !== s.folder ? s.folder : null, description: s.description, scripts: s.files.map((f) => f.path).filter((p) => SCRIPT.test(p)) })),
     secrets: pkg.secrets.map((s) => ({ name: s.name, envName: s.envName, agents: s.agents })),
     // Each tool server and the host:port the runner's network guard would let through for it (null: none it can allow).
@@ -444,8 +465,16 @@ function remapPolicy(policy: unknown, ids: Map<string, string>, marks: Partial<R
 }
 
 /** Creates the package as a new company in one transaction. Every agent starts paused. */
-export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; fundingSourceId?: string | null; allowStackServices?: boolean } = {}) {
+export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; fundingSourceId?: string | null; allowStackServices?: boolean; /** BOS-3268: agent name → template id or "keep", for agents from another tool; no entry takes the suggestion. */ templates?: Record<string, string> } = {}) {
   const name = opts.name?.trim() || pkg.company.name;
+  // BOS-3268: each agent from another tool gets a template's instructions (its own kept on a wiki page) or, kept as is, a ticket for the CEO.
+  const plans = pkg.agents.map((a) => {
+    if (a.imported !== "paperclip" || !a.instructions) return { a, templateId: null as string | null, rewrite: false };
+    const templateId = resolveChoice(a, opts.templates?.[a.name]).templateId;
+    // Kept as is: a ticket only when its instructions name the old tool, so a CEO with plain instructions isn't given busywork.
+    return { a, templateId, rewrite: !templateId && oldToolLines(a.instructions, 1).length > 0 };
+  });
+  const rewrites = plans.filter((p) => p.rewrite);
   const ticked = opts.allowStackServices === true;
   const flags = await Promise.all(pkg.toolServers.map((t) => reachesStack(t.url)));
   // The tick says the owner allows private addresses for the servers the preview flagged, and only those: a public name
@@ -506,7 +535,9 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     };
     const [c] = await tx
       .insert(companies)
-      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 })
+      // BOS-3269: importedAt marks this as an import after the "Finish moving in" list existed, so the list shows and no
+      // separate card is raised. importWishes is written below, once the parked tickets have their new ids.
+      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0), importedAt: new Date() })
       .returning();
     // companies.id is the database's own default (gen_random_uuid), so a missing row means the insert did not
     // take at all, not that the id was blank. Say so plainly instead of dereferencing undefined and letting
@@ -514,10 +545,10 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     if (!c) throw new ImportError(500, "The import could not create the company: the database returned no row for it, so nothing was saved. Try the import again.");
     const companyId = c.id;
 
-    for (const a of pkg.agents) {
+    for (const { a, templateId } of plans) {
       const [row] = await tx
         .insert(agents)
-        .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: a.instructions ?? null, fundingSourceId: opts.fundingSourceId ?? null, paused: true, avatarAt: a.avatar ? new Date() : null })
+        .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: templateId ?? a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: (templateId && templateInstructions(templateId)) || (a.instructions ?? null), fundingSourceId: opts.fundingSourceId ?? null, paused: true, avatarAt: a.avatar ? new Date() : null })
         .returning();
       agentId.set(a.slug, row!.id);
       if (a.ref) agentRef.set(a.ref, row!.id);
@@ -595,9 +626,20 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
 
     await applySettings(tx as unknown as Db, companyId, companySettings, (slug) => agentId.get(slug));
 
+    const packageRefs = new Set(pkg.tickets.map((x) => x.ref));
+    let parkedCount = 0;
+    const parkedRows: Array<{ id: string; title: string; ref: string | null }> = [];
     for (const t of pkg.tickets) {
       const project = projectId.get(t.project);
       if (!project) throw new ImportError(400, `Ticket "${t.title}" is in project "${t.project}", which isn't in the package.`);
+      // BOS-3254: an imported ticket must not start or raise cards by itself. Blocked is kept only when every blocker came
+      // over as a link: otherwise nothing holds it, and the "nothing holds it any more" sweep (releaseStrandedBlocked) moves
+      // it to Ready ten minutes later. Review is parked too: a Review ticket opens its reviews and the owner's "Approve and
+      // merge" card, and an imported branch is not on this server. Both wait in Backlog with a note for the CEO to place.
+      const unplacedBlock = t.state === "blocked" && (t.waitsOn.length === 0 || t.waitsOn.some((r) => !packageRefs.has(r) || r === t.ref));
+      const parkWhy = unplacedBlock ? "It was Blocked in the old system, and what it waited on did not come over." : t.state === "review" ? "It was In review in the old system." : null;
+      const state = parkWhy ? "backlog" : t.state;
+      if (parkWhy) parkedCount++;
       // A ref like HOL-228 stays searchable; Boss Man's own ids mean nothing on another server.
       const body = UUID.test(t.ref) ? (t.body ?? null) : `${t.body ? `${t.body}\n\n` : ""}Imported from ${t.ref}`;
       const assignee = t.assignee && t.assignee !== "owner" ? (agentId.get(t.assignee) ?? null) : null;
@@ -610,10 +652,11 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
           title: t.title,
           number: numberOf.get(t.ref) ?? null,
           body,
-          systemState: t.state,
+          systemState: state,
+          ...(parkWhy ? { stateNote: `Parked in Backlog by the import: ${parkWhy} Check it, then move it to where it belongs.`, stateNoteAt: new Date() } : {}),
           outcome: t.outcome ?? null,
           risk: t.risk ?? null,
-          columnId: columnsOf.get(project)!.find((col) => col.systemState === t.state)?.id ?? null,
+          columnId: columnsOf.get(project)!.find((col) => col.systemState === state)?.id ?? null,
           featureId: (t.feature && featureId.get(t.feature)) || null,
           milestoneId: (t.milestone && milestoneId.get(t.milestone)) || null,
           assigneeAgentId: assignee,
@@ -624,6 +667,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
         })
         .returning();
       ticketId.set(t.ref, row!.id);
+      if (parkWhy) parkedRows.push({ id: row!.id, title: t.title, ref: UUID.test(t.ref) ? null : t.ref });
     }
     for (const t of pkg.tickets) {
       const id = ticketId.get(t.ref)!;
@@ -636,10 +680,38 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
         );
     }
 
-    const pages = pkg.wiki.length
+    // BOS-3268: an agent kept as is gets one ticket for the CEO, in the package's first project, numbered after the others.
+    const noTicket: string[] = [];
+    const firstProject = pkg.projects[0] ? projectId.get(pkg.projects[0].slug) : undefined;
+    const ceoId = pkg.agents.find((x) => x.role === "ceo" && agentId.has(x.slug));
+    let nextNumber = Math.max(0, ...seen) + 1;
+    for (const { a } of rewrites) {
+      if (!firstProject) {
+        noTicket.push(a.name);
+        continue;
+      }
+      const t = rewriteTicket(a.name, oldToolLines(a.instructions));
+      await tx.insert(tickets).values({
+        companyId,
+        projectId: firstProject,
+        title: t.title,
+        number: nextNumber++,
+        body: t.body,
+        systemState: "backlog",
+        columnId: columnsOf.get(firstProject)!.find((col) => col.systemState === "backlog")?.id ?? null,
+        assigneeAgentId: ceoId ? agentId.get(ceoId.slug)! : null,
+        assignedToOwner: false,
+        acceptanceCriteria: [],
+      });
+    }
+    // The old instructions of an agent that got a template stay on a wiki page, for reference.
+    const oldPages = plans
+      .filter((p) => p.templateId && p.a.instructions)
+      .map((p) => ({ slug: `imported/${p.a.slug}-imported-instructions`, folder: "Imported", title: `Imported instructions: ${p.a.name}`, body: `The instructions ${p.a.name} came with, kept for reference. ${p.a.name} now works from the ${p.templateId} role template.\n\n${p.a.instructions}`.slice(0, MAX_BODY), ticket: null }));
+    const pages = pkg.wiki.length + oldPages.length
       ? await tx
           .insert(wikiPages)
-          .values(pkg.wiki.map((w) => ({ companyId, slug: w.slug.split("/").map(slugify).join("/"), folder: w.folder, title: w.title, body: w.body, ticketId: (w.ticket && ticketId.get(w.ticket)) || null })))
+          .values([...pkg.wiki, ...oldPages].map((w) => ({ companyId, slug: w.slug.split("/").map(slugify).join("/"), folder: w.folder, title: w.title, body: w.body, ticketId: (w.ticket && ticketId.get(w.ticket)) || null })))
           .onConflictDoNothing()
           .returning({ id: wikiPages.id, title: wikiPages.title, body: wikiPages.body })
       : [];
@@ -647,8 +719,27 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     // doesn't make the original the one version nobody can get back.
     if (pages.length) await tx.insert(wikiRevisions).values(pages.map((p) => ({ pageId: p.id, title: p.title, body: p.body })));
 
-    // What the owner still has to do, for the checklist decision.
+    // BOS-3269: what the "Finish moving in" list will tick from live facts. Secrets by name and env name only. The
+    // network step names the private or stack services the package brought (their rows are trusted when they came in
+    // past the tick, so the step shows done), and the tickets step names every parked ticket with its new id.
     const slugName = (slug: string) => pkg.agents.find((a) => a.slug === slug)?.name ?? slug;
+    const privateServices = [
+      ...pkg.toolServers.filter((_, i) => flags[i]).map((t) => ({ name: t.name, address: sendableAddress(t.url) ?? t.url })),
+      ...pkg.projects.filter((_, i) => gitFlags[i]).map((p) => ({ name: p.name, address: gitHostAddress(p.repoUrl!) ?? p.repoUrl! })),
+    ];
+    // Agents are matched by id, so renaming one doesn't lose its step (BOS-3269 review); the name is kept for the lines.
+    const wishedAgents = plans.map((p) => ({ id: agentId.get(p.a.slug)!, name: p.a.name }));
+    const wishes: ImportWishes = {
+      secrets: pkg.secrets.map((s) => ({ name: s.name, envName: s.envName, agents: s.agents.map(slugName) })),
+      funding: { agents: wishedAgents },
+      unpause: { agents: wishedAgents },
+      network: privateServices,
+      parkedTickets: parkedRows,
+    };
+    await tx.update(companies).set({ importWishes: wishes }).where(eq(companies.id, companyId));
+
+    // What the owner still has to do, for the company page's import summary. The "Finish moving in" list is raised
+    // from importWishes above, not from this summary.
     const checklist = [
       ...(pkg.company.standingRules ? [`Standing rules came in as plain notes every run reads (they grant no permissions). Read them in Settings and change what doesn't fit:\n${pkg.company.standingRules}`] : []),
       ...pkg.secrets.map((s) => `Add the secret "${s.name}" and grant it as ${s.envName}${s.agents.length ? ` to ${s.agents.map(slugName).join(", ")}` : ""}.`),
@@ -657,6 +748,10 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       ...companySettings.todo,
       ...(opts.fundingSourceId ? [] : ["Give each agent a funding source."]),
       ...pkg.skills.filter((s) => s.files.some((f) => SCRIPT.test(f.path))).map((s) => `Read the scripts in the skill ${s.name} before agents use it.`),
+      ...(parkedCount ? [`${parkedCount} imported ticket${parkedCount === 1 ? " was" : "s were"} parked in Backlog (they were Blocked with blockers that did not come over, or In review). Each has a note; move them on when you are ready.`] : []),
+      ...(plans.some((p) => p.templateId) ? [`${plans.filter((p) => p.templateId).map((p) => p.a.name).join(", ")} now work from a Boss Man role template; the instructions they came with are on wiki pages under Imported.`] : []),
+      ...(rewrites.length && firstProject ? [`${rewrites.map((p) => p.a.name).join(", ")} kept the instructions they came with. There is a ticket for the CEO to rewrite each one for Boss Man.`] : []),
+      ...(noTicket.length ? [`${noTicket.join(", ")} kept the instructions they came with, and the package has no project to hold a ticket: ask the CEO to rewrite them.`] : []),
       "Every imported agent is paused: check its model and instructions, then unpause it.",
       ...tightened,
     ];
