@@ -118,17 +118,20 @@ jobs:
             fi
             echo "VERSION=$VERSION_INPUT" >> "$GITHUB_ENV"
           fi
-      - uses: docker/login-action@v3
+      # Through the shared retry script, as in publish.yml: one EOF from the registry's token service fails a bare login (BOS-3366, BOS-3412).
+      - name: Log in to ghcr.io
         if: ${{ steps.s.outputs.ghcr == 'true' }}
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@v3
+        env:
+          DOCKER_LOGIN_REGISTRY: ghcr.io
+          DOCKER_LOGIN_USERNAME: ${{ github.actor }}
+          DOCKER_LOGIN_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/docker-login.sh
+      - name: Log in to Docker Hub
         if: ${{ steps.s.outputs.hub == 'true' }}
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+        env:
+          DOCKER_LOGIN_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_LOGIN_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: scripts/docker-login.sh
       - name: Pick the commit and the version (scheduled runs only; a skip ends the run green with its reason)
         if: ${{ github.event_name == 'schedule' }}
         env:
@@ -359,17 +362,20 @@ jobs:
             echo "ghcr=$(if echo "$prefixes" | grep -q '^ghcr.io/'; then echo true; else echo false; fi)"
             echo "hub=$(if echo "$prefixes" | grep -q '^docker.io/'; then echo true; else echo false; fi)"
           } >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@v3
+      # Through the shared retry script, as in publish.yml: one EOF from the registry's token service fails a bare login (BOS-3366, BOS-3412).
+      - name: Log in to ghcr.io
         if: ${{ steps.s.outputs.ghcr == 'true' }}
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@v3
+        env:
+          DOCKER_LOGIN_REGISTRY: ghcr.io
+          DOCKER_LOGIN_USERNAME: ${{ github.actor }}
+          DOCKER_LOGIN_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/docker-login.sh
+      - name: Log in to Docker Hub
         if: ${{ steps.s.outputs.hub == 'true' }}
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+        env:
+          DOCKER_LOGIN_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_LOGIN_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: scripts/docker-login.sh
       - name: The workflow files still match main's (checked again after the add-ons build, before any version tag)
         env:
           SHA: ${{ env.RELEASE_SHA }}

@@ -6,11 +6,12 @@
 # their authors had run the typecheck and their own test files: the test-lines ratchet, the owner-figures wording list (R43)
 # and the "someone is on it" wording lint (R60). `all` runs every guard (under a minute), so an author runs it before review.
 # BOS-3243 adds settled-facts: one guard per owner ruling on wording in packages/shared/src/settled-facts.ts.
-# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|test-lines|owner-figures|claim-wording|settled-facts>
+# BOS-3390 adds served-account: no run-usage query reads the agent's set account (it must read the run's own, services/served-account.ts).
+# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts>
 # On failure it prints the file to edit and what to add, after the test's own output (whose "add to ..." lines are the exact edits).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
-guards="wake-classes owner-controls screen-inventory update-waits test-lines owner-figures claim-wording settled-facts"
+guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts"
 guard="${1:-}"
 if [ "$guard" = all ]; then
   # Every guard runs even after one fails, so one pass shows every list to fix; the exit is 1 if any failed.
@@ -30,6 +31,7 @@ case "$guard" in
   owner-controls) pkg=@boss-man/server file=test/owner-control-list.test.ts ;;
   screen-inventory) pkg=@boss-man/web file=test/screen-inventory.test.ts ;;
   update-waits) pkg=@boss-man/server file=test/update-waits-guard.test.ts ;;
+  served-account) pkg=@boss-man/server file=test/served-account-guard.test.ts ;;
   test-lines) pkg="" file="" ;;
   owner-figures) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R43, BOS-2583)" ;;
   claim-wording) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R60, BOS-2737)" ;;
@@ -73,6 +75,10 @@ case "$guard" in
     echo "guard: an update wait has no rule, or a new file reads an update hold (BOS-2058). Every wait needs a kind in WAIT_RULES" >&2
     echo "       (apps/server/src/services/update-waits.ts) with its own end, CEO wake and screen words; the failure above names the file." >&2
     echo "       Only then add that file to READERS in apps/server/test/update-waits-guard.test.ts." >&2 ;;
+  served-account)
+    echo "guard: a server file reads the agent's set account (agents.fundingSourceId) (BOS-3390). If the query adds up or labels runs by account," >&2
+    echo "       read the run's own account through apps/server/src/services/served-account.ts (servedBy, servedByKind, servedAccounts);" >&2
+    echo "       if it is about where the agent's NEXT run goes, add the file with why to ABOUT_THE_AGENT in apps/server/test/served-account-guard.test.ts." >&2 ;;
   test-lines)
     echo "guard: the test-lines ratchet (scripts/check-test-lines.mjs) found a new slow-machine shape at the file and line above." >&2
     echo "       Change that test line as its \"Fix:\" says, or, if it is safe, put // test-lines-ok: <why> on or above it." >&2

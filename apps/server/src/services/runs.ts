@@ -1,10 +1,11 @@
 // Steering and stopping agents (R37). The owner, or a CEO for its own company, can send a
 // message into a running agent's session or stop it. A message for a run that has already
 // ended wakes the agent again on the same ticket with the message instead.
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
+import { activity, agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
+import { servedAccounts } from "./served-account.js";
 import type { runnersService } from "./runners.js";
 
 /**
@@ -52,6 +53,16 @@ export function resultWhere(result: RunResult) {
   if (result === "interrupted") return eq(runs.outcome, "interrupted");
   // Finished is every other end (the tag's fallback), so a null outcome counts as finished too.
   return sql`not (coalesce(${runs.outcome}, '') like 'error%' or coalesce(${runs.outcome}, '') in ('interrupted', 'cancelled') or coalesce(${runs.outcome}, '') like 'stopped%' or coalesce(${runs.outcome}, '') like 'lost%')`;
+}
+
+/**
+ * Whether a stored event's json runId names this run (BOS-3313). The same uuid written another way is still this
+ * run: upper case, trimmed, braces, or hex only. A different id is not, even one whose hex ends in this one's hex,
+ * so the whole of the id must be this run after normalising, never just its tail.
+ */
+export function costRunIdMatches(stored: string, runId: string): boolean {
+  const text = stored.trim().toLowerCase();
+  return text.replace(/[{}-]/g, "") === runId.toLowerCase().replace(/-/g, "");
 }
 
 export class RunError extends Error {
@@ -181,13 +192,11 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
           ? sql`${tickets.number} = ${Number(ref[2])} and upper(coalesce((select ${companies.ticketPrefix} from ${companies} where ${companies.id} = ${tickets.companyId}), 'T')) = ${ref[1]!.toUpperCase()}`
           : sql`${tickets.title} ilike ${`%${text.replace(/[\\%_]/g, "\\$&")}%`}`;
       const rows = await db
-        .select({ id: runs.id, companyId: runs.companyId, agent: agents.name, agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, model: runs.model, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome , purpose: runs.purpose, reason: wakes.reason, note: wakes.note, ...runOriginQuery("runs"), inputTokens: runs.inputTokens, outputTokens: runs.outputTokens, cachedReadTokens: runs.cachedReadTokens, cachedWriteTokens: runs.cachedWriteTokens, fundingKind: fundingSources.kind })
+        .select({ id: runs.id, companyId: runs.companyId, agent: agents.name, agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, model: runs.model, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome , purpose: runs.purpose, reason: wakes.reason, note: wakes.note, ...runOriginQuery("runs"), inputTokens: runs.inputTokens, outputTokens: runs.outputTokens, cachedReadTokens: runs.cachedReadTokens, cachedWriteTokens: runs.cachedWriteTokens, fundingSourceId: runs.fundingSourceId })
         .from(runs)
         .leftJoin(agents, eq(agents.id, runs.agentId))
         .leftJoin(tickets, eq(tickets.id, runs.ticketId))
         .leftJoin(wakes, eq(wakes.runId, runs.id))
-        // How the agent is paid for decides whether the page shows tokens or money (R67).
-        .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
         .where(
           and(
             isNotNull(runs.endedAt),
@@ -209,7 +218,10 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
             .groupBy(costEvents.runId)
         : [];
       const byRun = new Map(costs.map((c) => [c.runId, Number(c.micros)]));
-      return rows.map((r) => ({ ...r, costMicros: byRun.get(r.id) ?? 0 }));
+      // How the account that SERVED the run is paid for decides whether the page shows tokens or money (R67), BOS-3390:
+      // not the agent's setting, which after a move to another account says nothing about the runs before it.
+      const served = await servedAccounts(db, rows);
+      return rows.map(({ fundingSourceId: _own, ...r }) => ({ ...r, costMicros: byRun.get(r.id) ?? 0, fundingKind: served.get(r.id)?.kind ?? null }));
     },
 
     /**
@@ -218,14 +230,11 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
      */
     async transcript(runId: string, opts: { after?: number; limit?: number } = {}) {
       const { run } = await load(runId);
-      const [agent] = run.agentId
-        ? await db.select({ name: agents.name, fundingKind: fundingSources.kind }).from(agents).leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.id, run.agentId))
-        : [];
+      const [agent] = run.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, run.agentId)) : [];
       const [ticket] = run.ticketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, run.ticketId)) : [];
-      // The account the run was paid from (BOS-1943): the one picked at launch, else the agent's own.
-      const [launchAccount] = run.fundingSourceId ? await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId)) : [];
-      const [agentAccount] = !launchAccount && run.agentId ? await db.select({ name: fundingSources.name }).from(agents).innerJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.id, run.agentId)) : [];
-      const account = launchAccount ?? agentAccount;
+      // The account that served the run (BOS-1943, BOS-3390): the one stored on it, else the one its costs were booked
+      // to; a run with neither shows no account ("not recorded"), never the agent's setting.
+      const account = (await servedAccounts(db, [run])).get(run.id);
       const limit = Math.min(Math.max(opts.limit ?? 500, 1), 1000);
       const rows = await db
         .select({ id: runnerEvents.id, seq: runnerEvents.seq, type: runnerEvents.type, payload: runnerEvents.payload, at: runnerEvents.occurredAt })
@@ -241,7 +250,7 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
         .limit(limit);
       const [spent] = await db.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
       return {
-        run: { id: run.id, companyId: run.companyId, agent: agent?.name ?? null, account: account?.name ?? null, ticketId: run.ticketId, ticket: ticket?.title ?? null, model: run.model, startedAt: run.startedAt, endedAt: run.endedAt, outcome: run.outcome, costMicros: Number(spent?.micros ?? 0), inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens, fundingKind: agent?.fundingKind ?? null },
+        run: { id: run.id, companyId: run.companyId, agent: agent?.name ?? null, account: account?.name ?? null, ticketId: run.ticketId, ticket: ticket?.title ?? null, model: run.model, startedAt: run.startedAt, endedAt: run.endedAt, outcome: run.outcome, costMicros: Number(spent?.micros ?? 0), inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens, fundingKind: account?.kind ?? null },
         items: rows.map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload })),
         next: rows.at(-1)?.seq ?? opts.after ?? 0,
         more: rows.length === limit,
@@ -257,14 +266,56 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
      */
     async costEvents(runId: string) {
       const { run } = await load(runId);
+      // BOS-3313: a run's cost rows are read here, scoped to this run so the query stays small as the table grows.
+      // The run id lives in the json payload, so the SQL filter compares it as text. A row stored by an older server
+      // (or a re-sent batch) can name the id another way; it must still be found, by the same normalised text, and a
+      // row that names a different run must not be pulled in even when its hex ends in this one's.
+      const runEvents = sql`lower(${runnerEvents.payload}->>'runId')`;
+      const bare = runId.toLowerCase().replace(/-/g, "");
+      // The type filter keeps this to cost rows, and the text filter narrows them to the ones that can name this run.
+      // The exact match is `costRunIdMatches` in code: it keeps a trimmed or upper-case id while dropping another run
+      // whose hex only ends in this one's, so the SQL only has to narrow, never to decide.
       const rows = await db
         .select({ seq: runnerEvents.seq, type: runnerEvents.type, payload: runnerEvents.payload, at: runnerEvents.occurredAt })
         .from(runnerEvents)
-        .where(and(sql`(${runnerEvents.payload}->>'runId') = ${runId}`, inArray(runnerEvents.type, ["run.cost", "run.ended"])))
+        .where(and(inArray(runnerEvents.type, ["run.cost", "run.ended"]), or(sql`${runEvents} like ${`%${bare}`}`, sql`replace(${runEvents}, '-', '') = ${bare}`)))
         .orderBy(asc(runnerEvents.seq));
+      const items = rows
+        .filter((r) => {
+          // PGlite and node-postgres can differ on whether jsonb comes back parsed; accept both.
+          let payload = r.payload as unknown;
+          if (typeof payload === "string") {
+            try {
+              payload = JSON.parse(payload);
+            } catch {
+              return false;
+            }
+          }
+          const id = payload && (payload as { runId?: unknown }).runId;
+          if (typeof id !== "string") return false;
+          return costRunIdMatches(id, runId);
+        })
+        .map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload }));
+      // BOS-3313, why a per-turn row can be missing: say so on the read itself rather than showing a short list
+      // as if the run never reported that turn. Scoped to this company, to this run. Kept to the type and the event's
+      // position, never the error text.
+      const lost = await db
+        .select({ detail: activity.detail })
+        .from(activity)
+        .where(
+          and(
+            eq(activity.companyId, run.companyId),
+            eq(activity.kind, "run_cost_lost"),
+            sql`${activity.detail}->>'runId' = ${runId}`,
+          ),
+        )
+        .orderBy(asc(activity.at));
       return {
         run: { id: run.id, companyId: run.companyId, model: run.model, inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens },
-        items: rows.map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload })),
+        items,
+        lostEvents: lost
+          .filter((l) => (l.detail as { runId?: unknown } | null)?.runId === runId)
+          .map((l) => ({ type: (l.detail as { type?: string })?.type ?? null, seq: (l.detail as { seq?: number })?.seq ?? null })),
       };
     },
 

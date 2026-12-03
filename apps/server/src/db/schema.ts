@@ -1021,6 +1021,27 @@ export const providerQuotaReadings = pgTable(
   (t) => [index("provider_quota_readings_source_time").on(t.fundingSourceId, t.takenAt)],
 );
 
+/**
+ * One read of a provider's own usage endpoint with the key from Secrets (BOS-3337), per funding source:
+ * the newest row is the figure shown beside Boss Man's own count on the Funding card. The key is never
+ * stored; only the provider's numbers are. Pruned after 30 days like Synthetic's readings.
+ */
+export const providerUsageReadings = pgTable(
+  "provider_usage_readings",
+  {
+    id: id(),
+    fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** What the figure measures: "key" (one API key, all time) or "account" (whole account, all time). */
+    scope: text("scope").notNull(),
+    usedMicros: bigint("used_micros", { mode: "number" }).notNull(),
+    /** The key's spending limit, only when the provider reported one. */
+    limitMicros: bigint("limit_micros", { mode: "number" }),
+    /** When the reading was taken from the provider (not when it was read from this table). */
+    takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("provider_usage_readings_source_time").on(t.fundingSourceId, t.takenAt)],
+);
+
 /** A warning the owner already had about a provider's quota, so the same one isn't repeated (BOS-239). */
 export const providerQuotaWarnings = pgTable(
   "provider_quota_warnings",
@@ -2266,6 +2287,8 @@ export const activity = pgTable(
     index("activity_company_at").on(t.companyId, t.at),
     // A ticket's merge-line timeline (BOS-769): each event reads the ticket's last row to close an open hold.
     index("activity_merge_line").on(t.ticketId, t.at).where(sql`${t.kind} = 'merge_line'`),
+    // A run's cost read asks whether a cost event was lost (BOS-3313), by the run id inside the detail.
+    index("activity_run_cost_lost").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_cost_lost'`),
   ],
 );
 

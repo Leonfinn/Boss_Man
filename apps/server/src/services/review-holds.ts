@@ -254,12 +254,12 @@ export const PREFLIGHT_HOLD_MAX_MS = CI_TIMING.ceilingMs + 30 * 60_000;
  * server code only. Not (a) "superseded by our own push isn't a failure": the clean-up would still delete the merge's
  * branch. Not (b) separate branch names: that is the runner's ciBranchFor, so an un-rebuilt runner keeps the clash.
  */
-export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string } | null> {
+export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string; at: Date } | null> {
   const [started] = await db.select({ id: checkResults.id, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_STARTED_KIND))).orderBy(desc(checkResults.at)).limit(1);
   if (!started?.sha || now.getTime() - started.at.getTime() > PREFLIGHT_HOLD_MAX_MS) return null;
   const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_KIND), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
   if (ended && ended.at >= started.at) return null;
-  return { id: started.id, commit: started.sha };
+  return { id: started.id, commit: started.sha, at: started.at };
 }
 
 /** The ticket's own check an approval waits for (BOS-2303, BOS-3118): its quick check first, then its GitHub CI before review. */
