@@ -142,6 +142,57 @@ export function parseSyntheticQuota(resp: unknown): SyntheticQuota | null {
   return { weekly, requests };
 }
 
+/**
+ * The secret each provider's usage probe reads (BOS-3337): the env name the connect step grants, so the
+ * probe finds the same key the runs use. Only providers with a read-only usage endpoint a plain key may
+ * read are here; every other provider gets no figure rather than a guessed one.
+ */
+export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY" };
+
+/**
+ * A provider's own read-only spend figure, beside Boss Man's own count (BOS-3337). It is never the same
+ * period as Boss Man's: OpenRouter's key endpoint reports a key's all-time usage, so `scope` says which
+ * figure it is and the card must show that, not read it as the same period. `usedMicros` is null when
+ * the provider didn't send a number it recognises, never 0.
+ */
+export type ProviderUsage = {
+  /** What the figure measures: one API key's all-time usage, or the whole account's all-time usage. */
+  scope: "key" | "account";
+  usedMicros: number | null;
+  /** The key's spending limit, only when the key has one set; null otherwise. */
+  limitMicros: number | null;
+};
+
+/**
+ * OpenRouter's own usage for this key: `GET https://openrouter.ai/api/v1/key` sends
+ * `{data: {limit, usage, limit_remaining, ...}}` where `usage` is the key's credits used, all time,
+ * and `limit` is only there when the key has a spending limit set (else null). There is no per-day
+ * figure, so this never pretends to be one. An unreadable response is null.
+ */
+export function parseOpenRouterKeyUsage(resp: unknown): ProviderUsage | null {
+  if (!isRecord(resp) || !isRecord(resp["data"])) return null;
+  const data = resp["data"];
+  const money = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? usdToMicros(v) : null);
+  const used = money(data["usage"]) ?? money(resp["usage"]);
+  if (used === null) return null;
+  const limit = money(data["limit"]) ?? money(resp["limit"]);
+  return { scope: "key", usedMicros: used, limitMicros: limit };
+}
+
+/**
+ * OpenRouter's account-level credits: `GET https://openrouter.ai/api/v1/credits` sends
+ * `{data: {total_credits, total_usage}}`, both all-time and account-wide (not per key). Used when the
+ * key endpoint answers without a usage figure. An unreadable response is null.
+ */
+export function parseOpenRouterCredits(resp: unknown): ProviderUsage | null {
+  if (!isRecord(resp) || !isRecord(resp["data"])) return null;
+  const data = resp["data"];
+  const money = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? usdToMicros(v) : null);
+  const used = money(data["total_usage"]) ?? money(resp["total_usage"]);
+  if (used === null) return null;
+  return { scope: "account", usedMicros: used, limitMicros: null };
+}
+
 export type UsageCost = { costMicros: number; currency: string; model: string | null; contextUsed: number | null };
 
 /**
