@@ -34,7 +34,7 @@ SH
 }
 
 run() {
-  ( PATH="$t/bin:$PATH" PULL_BUILDKIT_PAUSE=0 STUB_REFUSE="${STUB_REFUSE:-}" bash "$script" ) >"$t/out" 2>&1
+  ( PATH="$t/bin:$PATH" PULL_BUILDKIT_PAUSE=0 PULL_BUILDKIT_GAP=0 STUB_REFUSE="${STUB_REFUSE:-}" bash "$script" ) >"$t/out" 2>&1
 }
 
 # A transient failure is retried and the pull then succeeds.

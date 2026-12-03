@@ -13,8 +13,9 @@
 # Pinned by tag, not digest: buildx-stable-1 is the moving tag setup-buildx uses by default, and pinning the same
 # tag here keeps the two in step. A genuine "not found" (a wrong tag) still fails, because a retry cannot heal it.
 #
-# Up to 5 tries, 5 s apart, then a longer round: 30 then 60 s pauses, 6 tries each. PULL_BUILDKIT_PAUSE scales the
-# long pauses (tests set 0). Idempotent; a second run is a no-op when the image is already present.
+# Up to 5 tries, 5 s apart, then a longer round: 30 then 60 s pauses, 6 tries each. PULL_BUILDKIT_PAUSE sets the
+# long-pause length (default 30); PULL_BUILDKIT_GAP sets the gap between tries (default 5). Tests set both to 0 so
+# even the give-up case runs at once. Idempotent; a second run is a no-op when the image is already present.
 set -euo pipefail
 
 image="${PULL_BUILDKIT_IMAGE:-moby/buildkit:buildx-stable-1}"
@@ -47,16 +48,17 @@ try_burst() {
 }
 
 pause="${PULL_BUILDKIT_PAUSE:-30}"
+gap="${PULL_BUILDKIT_GAP:-5}"
 rc=0
-try_burst 5 5 || rc=$?
+try_burst 5 "$gap" || rc=$?
 [[ $rc == 0 ]] && { echo "pull-buildkit.sh: ${image} is ready"; exit 0; }
 [[ $rc == 2 ]] && exit 1
 sleep $((pause))
-try_burst 6 5 || rc=$?
+try_burst 6 "$gap" || rc=$?
 [[ $rc == 0 ]] && { echo "pull-buildkit.sh: ${image} is ready"; exit 0; }
 [[ $rc == 2 ]] && exit 1
 sleep $((pause * 2))
-try_burst 6 5 || rc=$?
+try_burst 6 "$gap" || rc=$?
 [[ $rc == 0 ]] && { echo "pull-buildkit.sh: ${image} is ready"; exit 0; }
 echo "pull-buildkit.sh: could not pull ${image} after every retry" >&2
 exit 1
