@@ -8,6 +8,7 @@ import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { checkEndedRun, checkUnpricedRun, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
+import { recordRunChange } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
@@ -94,6 +95,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       })
       .where(eq(runs.id, runId))
       .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome });
+    // Whether the run changed anything, from its own records (BOS-3441): the evidence for which wake reasons only look.
+    // Set once: a repeated end event (a runner's resend) leaves the first reading, so records made after the run don't change it.
+    if (ended) await recordRunChange(tx, runId);
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A
     // real reading from the account replaces this as soon as one arrives.

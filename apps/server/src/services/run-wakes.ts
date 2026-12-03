@@ -1,0 +1,90 @@
+// "runs wakes" (BOS-3441, design BOS-3438 section 9.1): why agents were woken, and which wakes led to a run that
+// changed something. A wake reason whose runs change nothing 9 times in 10 is a check, and moves into code.
+import { and, desc, eq, sql } from "drizzle-orm";
+import type { Db } from "../db/client.js";
+import { agents, runs, tickets, wakes } from "../db/schema.js";
+
+/** The run's wake reason: what the scheduler stored on the run, else the reason on the wake row that started it (`wakes.run_id`). */
+export const wakeReasonOf = () => sql<string | null>`coalesce(${runs.origin}, (select w."reason" from "wakes" w where w."run_id" = ${runs.id} limit 1))`;
+
+/** A reason is called a check when it has at least this many runs with a reading and this share of them changed nothing. */
+export const CHECK_MIN_RUNS = 10;
+export const CHECK_SHARE = 0.9;
+
+export type WakeLine = {
+  id: string;
+  reason: string;
+  status: string;
+  statusReason: string | null;
+  agent: string | null;
+  ticketNumber: number | null;
+  createdAt: Date;
+  runId: string | null;
+};
+
+/** Wake rows created in [from, to), newest first. */
+export async function wakeLines(db: Db, companyId: string, from: Date, to: Date, limit: number, offset: number): Promise<WakeLine[]> {
+  return db
+    .select({ id: wakes.id, reason: wakes.reason, status: wakes.status, statusReason: wakes.statusReason, agent: agents.name, ticketNumber: tickets.number, createdAt: wakes.createdAt, runId: wakes.runId })
+    .from(wakes)
+    .leftJoin(agents, eq(agents.id, wakes.agentId))
+    .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
+    .where(and(eq(wakes.companyId, companyId), sql`${wakes.createdAt} >= ${from}`, sql`${wakes.createdAt} < ${to}`))
+    .orderBy(desc(wakes.createdAt), desc(wakes.id))
+    .limit(limit)
+    .offset(offset);
+}
+
+export type WakeSummaryLine = {
+  agent: string | null;
+  reason: string;
+  /** Runs that started in the window and have ended. */
+  runs: number;
+  changed: number;
+  /** Runs that ended with nothing changed: they only looked. */
+  changedNothing: number;
+  /** Ended runs with no reading (they ended before BOS-3441 kept one). Not counted in the share. */
+  unread: number;
+  costMicros: number;
+  /** changedNothing over the runs that have a reading; null when none has. */
+  nothingShare: number | null;
+  /** Enough readings, and nearly all changed nothing: by the design's rule this wake is a check, and moves into code. */
+  looksLikeCheck: boolean;
+};
+
+/** Ended runs that started in [from, to), grouped by agent and wake reason, most expensive first. */
+export async function wakeSummary(db: Db, companyId: string, from: Date, to: Date): Promise<WakeSummaryLine[]> {
+  const reason = sql<string>`coalesce(${wakeReasonOf()}, 'unknown')`;
+  const rows = await db
+    .select({
+      agentId: runs.agentId,
+      agent: agents.name,
+      reason,
+      runs: sql<number>`count(*)::int`,
+      changed: sql<number>`(count(*) filter (where ${runs.changedAnything} is true))::int`,
+      changedNothing: sql<number>`(count(*) filter (where ${runs.changedAnything} is false))::int`,
+      unread: sql<number>`(count(*) filter (where ${runs.changedAnything} is null))::int`,
+      costMicros: sql<string>`coalesce(sum((select sum(ce."cost_micros") from "cost_events" ce where ce."run_id" = ${runs.id})), 0)`,
+    })
+    .from(runs)
+    .leftJoin(agents, eq(agents.id, runs.agentId))
+    .where(and(eq(runs.companyId, companyId), sql`${runs.endedAt} is not null`, sql`${runs.startedAt} >= ${from}`, sql`${runs.startedAt} < ${to}`))
+    .groupBy(runs.agentId, agents.name, reason);
+  return rows
+    .map((r): WakeSummaryLine => {
+      const read = r.changed + r.changedNothing;
+      const share = read > 0 ? r.changedNothing / read : null;
+      return {
+        agent: r.agent,
+        reason: r.reason,
+        runs: r.runs,
+        changed: r.changed,
+        changedNothing: r.changedNothing,
+        unread: r.unread,
+        costMicros: Number(r.costMicros),
+        nothingShare: share === null ? null : Math.round(share * 1000) / 1000,
+        looksLikeCheck: read >= CHECK_MIN_RUNS && share !== null && share >= CHECK_SHARE,
+      };
+    })
+    .sort((a, b) => b.costMicros - a.costMicros || b.runs - a.runs || (a.agent ?? "").localeCompare(b.agent ?? "") || a.reason.localeCompare(b.reason));
+}

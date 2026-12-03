@@ -884,8 +884,16 @@ export const runs = pgTable("runs", {
    * What started the run, in plain words, for runs with no ticket: "nudge", "wiki upkeep",
    * "owner_chat" and so on (the wake's reason). It may name a ticket the run was about
    * without being on it (a nudge that passed one); that link is `runTicketId`.
+   * The scheduler stores it for every run it launches, ticket runs included (BOS-118); only the run list hid it for runs on a
+   * ticket until BOS-3441. `runs wakes` reads it, falling back to the reason on the run's wake row (`wakes.run_id`).
    */
   origin: text("origin"),
+  /**
+   * BOS-3441: whether the run changed anything, worked out when it ended from its own records (run-changes.ts): a ticket move,
+   * a reply, a nudge, a card raised or answered, a commit, a wiki write, a check request, a review. Null: the run has not
+   * ended, ended before this was kept, or its end was never recorded. False is a run that only looked.
+   */
+  changedAnything: boolean("changed_anything"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
