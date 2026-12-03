@@ -1,0 +1,395 @@
+// BOS-3441: every run keeps why it was woken and whether it changed anything, and "runs wakes" reads both.
+// Before this the run history blanked the wake reason of a run on a ticket, and nothing said whether a run only looked.
+import { randomBytes } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import {
+  activity, agents, checkJobs, costEvents, decisions, fundingSources, nudges, ownerChatMessages, reviewRequests, runners, runs, ticketArtifacts, ticketMessages, tickets, wakes, watchdogActions, wikiPages, wikiRevisions,
+} from "../src/db/schema.js";
+import { issueRunToken } from "../src/mcp.js";
+import { runChange, recordRunChange, type RunChange } from "../src/services/run-changes.js";
+import { wakeSummary } from "../src/services/run-wakes.js";
+
+let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+/** The server's clock for a test that needs to move time (the stuck-work ledger waits minutes); null is the real clock. */
+let clock: Date | null = null;
+afterEach(async () => {
+  clock = null;
+  await ctx?.app.close();
+  await ctx?.close();
+  ctx = undefined;
+});
+
+/** Every statement the database was sent, for the test that reads the summary's SQL. */
+const sentSql: string[] = [];
+
+async function setup() {
+  const { db, close } = await openPglite(undefined, { logQuery: (q) => void sentSql.push(q) });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, wikiBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock ?? new Date() });
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+  const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
+  const other = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Designer" })).json() as { id: string };
+  const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
+  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
+  const sent: RunnerCommand[] = [];
+  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
+  let seq = 0;
+  const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
+  const mcp = async (agentId: string) => {
+    // A token dies with its run, so the caller's own run is a live row that stays open.
+    const [live] = await db.insert(runs).values({ companyId: company.id, agentId, startedAt: new Date() }).returning();
+    const token = await issueRunToken(db, { companyId: company.id, agentId, runId: live!.id });
+    const c = new Client({ name: "t", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    return c;
+  };
+  return { ...built, db, close, req, company, ceo, worker, other, project, sent, emit, mcp };
+}
+
+const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+const startsOf = (c: NonNullable<typeof ctx>) => c.sent.filter((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start");
+
+/** The ticket is the Engineer's and ready to start, and the Engineer is woken on it, as when the CEO assigns it. */
+async function assignAndWake(c: NonNullable<typeof ctx>, ticketId: string) {
+  await c.db.update(tickets).set({ assigneeAgentId: c.worker.id, systemState: "ready" }).where(eq(tickets.id, ticketId));
+  await c.db.delete(wakes);
+  await c.scheduler.wake({ agentId: c.worker.id, ticketId, reason: "assigned" });
+}
+
+describe("every run keeps its wake reason, ticket runs included", () => {
+  it("shows the wake reason of a run on a ticket in the run history, and sets changedAnything false for a run that only looked", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
+    await assignAndWake(c, t.id);
+    await c.scheduler.tick();
+    const start = startsOf(c).at(-1)!;
+    const [row] = await c.db.select().from(runs).where(eq(runs.id, start.runId));
+    // The run is on the ticket and the scheduler stored why it started.
+    expect(row).toMatchObject({ ticketId: t.id, origin: "assigned", changedAnything: null });
+    expect((await c.db.select().from(wakes).where(eq(wakes.runId, start.runId)))[0]).toMatchObject({ reason: "assigned" });
+
+    await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ endedAt: expect.any(Date), changedAnything: false });
+
+    const ceo = await c.mcp(c.ceo.id);
+    const hist = JSON.parse(textOf(await ceo.callTool({ name: "runs", arguments: { action: "history" } }))) as Array<{ id: string; origin: string | null; wakeReason: string | null; changedAnything: boolean | null; ticket: string | null }>;
+    // The run history already blanked `origin` for a run on a ticket; the wake reason is its own field.
+    expect(hist.find((r) => r.id === start.runId)).toMatchObject({ wakeReason: "assigned", changedAnything: false, origin: null, ticket: expect.stringMatching(/\d+$/) });
+    await ceo.close();
+  });
+
+  it("stores the wake reason of runs started by a nudge, a booked check and a stuck-work start, and the history shows each", async () => {
+    clock = new Date("2026-12-01T14:00:00Z");
+    const c = (ctx = await setup());
+    const before = new Date(clock.getTime() - 24 * 3_600_000);
+    const mk = async (title: string, state: "ready" | "in_progress", extra: Partial<typeof tickets.$inferInsert> = {}) =>
+      (await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title, systemState: state, assigneeAgentId: c.worker.id, stateChangedAt: before, lastActivityAt: before, ...extra }).returning())[0]!;
+    const finish = async () => {
+      const start = startsOf(c).at(-1)!;
+      await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+      return start.runId;
+    };
+    await c.db.delete(wakes);
+
+    // 1. A nudge from the CEO about the ticket.
+    const nudged = await mk("Nudged work", "in_progress");
+    const ceo = await c.mcp(c.ceo.id);
+    expect(textOf(await ceo.callTool({ name: "nudge", arguments: { agent: "Engineer", ticketId: nudged.id, why: "look at this" } }))).toMatch(/^Nudged/);
+    await ceo.close();
+    // The CEO's own run (the row its tool token needed) is over, so it holds no slot against the ledger's start below.
+    await c.db.update(runs).set({ endedAt: new Date() }).where(and(eq(runs.agentId, c.ceo.id), isNull(runs.endedAt)));
+    await c.scheduler.tick();
+    const byNudge = await finish();
+
+    // 2. A check the agent booked on its ticket (schedule_check) coming due.
+    const booked = await mk("Booked work", "in_progress", { monitorAt: new Date(clock.getTime() - 60_000), monitorNote: "re-read the build", monitorMax: 3 });
+    await c.scheduler.slow();
+    await c.scheduler.tick();
+    const byCheck = await finish();
+
+    // 3. The stuck-work ledger starts a Ready ticket nobody started (it waits 2 minutes before it acts).
+    // The first two are finished, so the Engineer has nothing else in progress to hold a new start back.
+    await c.db.update(tickets).set({ systemState: "done" }).where(inArray(tickets.id, [nudged.id, booked.id]));
+    const idle = await mk("Idle ready work", "ready");
+    await c.ledger.pass();
+    clock = new Date(clock.getTime() + 2 * 60_000);
+    await c.ledger.pass();
+    await c.scheduler.tick();
+    const byLedger = await finish();
+
+    const reasons = await c.db.select({ id: runs.id, ticketId: runs.ticketId, origin: runs.origin }).from(runs);
+    expect(reasons.find((r) => r.id === byNudge)).toMatchObject({ ticketId: nudged.id, origin: "nudge" });
+    expect(reasons.find((r) => r.id === byCheck)).toMatchObject({ ticketId: booked.id, origin: "check due" });
+    expect(reasons.find((r) => r.id === byLedger)).toMatchObject({ ticketId: idle.id, origin: "idle slot" });
+
+    // The history says it for runs on a ticket too, and the wake row is the same reason.
+    const reader = await c.mcp(c.ceo.id);
+    clock = null;
+    const hist = JSON.parse(textOf(await reader.callTool({ name: "runs", arguments: { action: "history", from: "2026-11-30", to: "2026-12-02" } }))) as Array<{ id: string; wakeReason: string | null; ticket: string | null }>;
+    for (const [id, reason] of [[byNudge, "nudge"], [byCheck, "check due"], [byLedger, "idle slot"]] as const) expect(hist.find((r) => r.id === id)).toMatchObject({ wakeReason: reason, ticket: expect.stringMatching(/\d+$/) });
+    const wakeRows = JSON.parse(textOf(await reader.callTool({ name: "runs", arguments: { action: "wakes", from: "2026-11-30" } }))).wakes as Array<{ reason: string; runId: string | null }>;
+    for (const [id, reason] of [[byNudge, "nudge"], [byCheck, "check due"], [byLedger, "idle slot"]] as const) expect(wakeRows.find((w) => w.runId === id)).toMatchObject({ reason });
+    await reader.close();
+  });
+
+  it("sets changedAnything true, true, true and false for a run that moves its ticket, one that only replies, one that only writes the wiki and one that does none of these", async () => {
+    const c = (ctx = await setup());
+    const asRun = async (agentId: string, runId: string) => {
+      const token = await issueRunToken(c.db, { companyId: c.company.id, agentId, runId });
+      const client = new Client({ name: "t", version: "0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(c.app.server.address() as { port: number }).port}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+      return client;
+    };
+    // Each run is the Engineer's on its own ticket, started the way the CEO's assignment starts it.
+    const runOnNewTicket = async (title: string, act: (m: Client, ticketId: string) => Promise<unknown>) => {
+      const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title })).json() as { id: string };
+      await assignAndWake(c, t.id);
+      await c.scheduler.tick();
+      const start = startsOf(c).at(-1)!;
+      const m = await asRun(c.worker.id, start.runId);
+      await act(m, t.id);
+      await m.close();
+      await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+      return (await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]!;
+    };
+    const ok = (r: unknown) => expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
+
+    const none = await runOnNewTicket("Only looks", async () => undefined);
+    const replies = await runOnNewTicket("Only replies", async (m, id) => ok(await m.callTool({ name: "ticket_reply", arguments: { ticketId: id, text: "Looked at it; nothing to do yet." } })));
+    const wiki = await runOnNewTicket("Only writes the wiki", async (m, id) => ok(await m.callTool({ name: "wiki", arguments: { action: "write", slug: "notes/bos-3441", title: "Notes", body: "A note.", ticketId: id } })));
+    const moves = await runOnNewTicket("Moves its ticket", async (m, id) => ok(await m.callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "blocked", summary: "Waiting for the nightly build.",blocked_until: new Date(Date.now() + 3_600_000).toISOString(), blocked_reason: "owner answer" } })));
+    expect([moves.changedAnything, replies.changedAnything, wiki.changedAnything, none.changedAnything]).toEqual([true, true, true, false]);
+  });
+
+  it("sets changedAnything true when the run replied on its ticket before it ended", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
+    await assignAndWake(c, t.id);
+    await c.scheduler.tick();
+    const start = startsOf(c).at(-1)!;
+    await c.db.insert(ticketMessages).values({ companyId: c.company.id, ticketId: t.id, author: "agent", agentId: c.worker.id, runId: start.runId, text: "Started." });
+    await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ changedAnything: true });
+  });
+
+  it("keeps the first reading when the runner sends the end of a run twice", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
+    await assignAndWake(c, t.id);
+    await c.scheduler.tick();
+    const start = startsOf(c).at(-1)!;
+    await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+    // A reply that lands after the run has ended is not the run's work.
+    await c.db.insert(ticketMessages).values({ companyId: c.company.id, ticketId: t.id, author: "agent", agentId: c.worker.id, runId: start.runId, text: "Late." });
+    await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ changedAnything: false });
+  });
+
+  it("ends the run as before when the reading itself fails: the run keeps its outcome and has no reading", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
+    await assignAndWake(c, t.id);
+    await c.scheduler.tick();
+    const start = startsOf(c).at(-1)!;
+    // The reading looks at the wiki revisions; with that table gone it throws (as a lock wait or a statement timeout would).
+    await c.db.execute(sql`alter table "wiki_revisions" rename to "wiki_revisions_gone"`);
+    await expect(c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null })).resolves.toBe(true);
+    await c.db.execute(sql`alter table "wiki_revisions_gone" rename to "wiki_revisions"`);
+    // The end is stored (outcome, time, the run_ended row); only the statistic is missing, and the summary counts it as unread.
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ endedAt: expect.any(Date), outcome: "end_turn", changedAnything: null });
+    expect((await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "run_ended")))).length).toBe(1);
+    // A later end event does not redo it (the event is a duplicate), and a read now fills it in.
+    await recordRunChange(c.db, start.runId);
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ changedAnything: false });
+  });
+
+  it("ends a run the server closes itself with the same reading, and a failing reading does not stop that end either", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
+    await assignAndWake(c, t.id);
+    await c.scheduler.tick();
+    const start = startsOf(c).at(-1)!;
+    await c.db.execute(sql`alter table "wiki_revisions" rename to "wiki_revisions_gone"`);
+    await expect(c.runners.endRun(start.runId, "lost")).resolves.toBe(true);
+    await c.db.execute(sql`alter table "wiki_revisions_gone" rename to "wiki_revisions"`);
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ endedAt: expect.any(Date), outcome: "lost", changedAnything: null });
+  });
+});
+
+describe("what counts as a run having changed something", () => {
+  const hourAgo = () => new Date(Date.now() - 3_600_000);
+  const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000);
+
+  /** A run for the worker that started an hour ago on a ticket, with nothing recorded yet. */
+  async function seed(c: NonNullable<typeof ctx>, withTicket = true) {
+    const [t] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: "Work", number: 900 }).returning();
+    const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: withTicket ? t!.id : null, startedAt: hourAgo(), origin: "assigned" }).returning();
+    return { t: t!, run: run! };
+  }
+
+  type Case = { name: string; expected: RunChange; add: (c: NonNullable<typeof ctx>, s: Awaited<ReturnType<typeof seed>>) => Promise<unknown> };
+  const cases: Case[] = [
+    { name: "a reply on a ticket", expected: "reply", add: (c, s) => c.db.insert(ticketMessages).values({ companyId: c.company.id, ticketId: s.t.id, author: "agent", agentId: c.worker.id, runId: s.run.id, text: "Done." }) },
+    { name: "an owner chat answer", expected: "chat_reply", add: (c, s) => c.db.insert(ownerChatMessages).values({ companyId: c.company.id, agentId: c.worker.id, role: "assistant", text: "Hello", runId: s.run.id }) },
+    {
+      name: "a wiki write",
+      expected: "wiki_write",
+      add: async (c, s) => {
+        const [p] = await c.db.insert(wikiPages).values({ companyId: c.company.id, slug: "notes", title: "Notes", body: "x" }).returning();
+        await c.db.insert(wikiRevisions).values({ pageId: p!.id, title: "Notes", body: "x", agentId: c.worker.id, runId: s.run.id });
+      },
+    },
+    { name: "a file or link attached to the ticket", expected: "artifact", add: (c, s) => c.db.insert(ticketArtifacts).values({ companyId: c.company.id, ticketId: s.t.id, kind: "url", title: "Doc", url: "https://example.com/doc", agentId: c.worker.id, runId: s.run.id }) },
+    { name: "a Scrum Master action", expected: "scrum_master_action", add: (c, s) => c.db.insert(watchdogActions).values({ companyId: c.company.id, ticketId: s.t.id, actorAgentId: c.worker.id, actorRunId: s.run.id, kind: "nudge", reason: "stale" }) },
+    { name: "a ticket move", expected: "ticket_move", add: (c, s) => c.db.insert(activity).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: s.t.id, kind: "state", summary: "in_progress -> review", at: minutesAgo(5) }) },
+    { name: "a ticket created", expected: "ticket_created", add: (c, s) => c.db.insert(activity).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: s.t.id, kind: "ticket_created", summary: "Created", at: minutesAgo(5) }) },
+    { name: "a nudge", expected: "nudge", add: (c, s) => c.db.insert(nudges).values({ companyId: c.company.id, fromAgentId: c.worker.id, toAgentId: c.other.id, ticketId: s.t.id, why: "look" }) },
+    { name: "a card raised", expected: "card_raised", add: (c) => c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which one?", recommendedOption: "A", options: ["A", "B"], raisedByAgentId: c.worker.id }) },
+    {
+      name: "a card answered",
+      expected: "card_answered",
+      add: (c) => c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which one?", recommendedOption: "A", options: ["A", "B"], status: "answered", answer: "A", answeredAt: new Date(), context: { settled: { agentId: c.worker.id, name: "Engineer", note: null, at: new Date().toISOString() } } }),
+    },
+    { name: "a check request", expected: "check_request", add: (c, s) => c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: s.t.id, kind: "pre_review", commit: "a".repeat(40), tree: "b".repeat(40), requestedBy: c.worker.id }) },
+    { name: "a review verdict", expected: "review", add: (c, s) => c.db.insert(reviewRequests).values({ ticketId: s.t.id, kind: "code", reviewerAgentId: c.worker.id, round: 1, status: "approved", decidedAt: new Date() }) },
+    { name: "a commit the sweep saw", expected: "commit", add: (c, s) => c.db.update(tickets).set({ progressHead: "c".repeat(40), progressAt: minutesAgo(10) }).where(eq(tickets.id, s.t.id)) },
+  ];
+
+  for (const k of cases) {
+    it(`counts ${k.name}`, async () => {
+      const c = (ctx = await setup());
+      const s = await seed(c);
+      // Control: with nothing recorded the run changed nothing, so the record below is what flips it.
+      expect(await runChange(c.db, s.run.id)).toBeNull();
+      await k.add(c, s);
+      expect(await runChange(c.db, s.run.id)).toBe(k.expected);
+    });
+  }
+
+  it("does not count what the owner wrote, a permission card, a dropped nudge, another agent's work or anything from before the run", async () => {
+    const c = (ctx = await setup());
+    const s = await seed(c);
+    await c.db.insert(ticketMessages).values({ companyId: c.company.id, ticketId: s.t.id, author: "owner", runId: s.run.id, text: "Please look." });
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "permission", question: "Run git push?", recommendedOption: "Allow", options: ["Allow", "Deny"], raisedByAgentId: c.worker.id });
+    await c.db.insert(nudges).values({ companyId: c.company.id, fromAgentId: c.worker.id, toAgentId: c.other.id, ticketId: s.t.id, why: "ping-pong", dropped: true });
+    // Another agent's move and nudge, and the worker's own move from before this run began.
+    await c.db.insert(activity).values({ companyId: c.company.id, agentId: c.other.id, ticketId: s.t.id, kind: "state", summary: "x -> y", at: minutesAgo(5) });
+    await c.db.insert(nudges).values({ companyId: c.company.id, fromAgentId: c.other.id, toAgentId: c.worker.id, ticketId: s.t.id, why: "hi" });
+    await c.db.insert(activity).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: s.t.id, kind: "state", summary: "old", at: new Date(Date.now() - 2 * 3_600_000) });
+    await c.db.update(tickets).set({ progressHead: "c".repeat(40), progressAt: new Date(Date.now() - 2 * 3_600_000) }).where(eq(tickets.id, s.t.id));
+    expect(await runChange(c.db, s.run.id)).toBeNull();
+    await recordRunChange(c.db, s.run.id);
+    expect((await c.db.select().from(runs).where(eq(runs.id, s.run.id)))[0]!.changedAnything).toBe(false);
+  });
+
+  it("gives a run with no agent or no ticket no reading from the parts it lacks, and does not fail", async () => {
+    const c = (ctx = await setup());
+    const [orphan] = await c.db.insert(runs).values({ companyId: c.company.id, startedAt: hourAgo() }).returning();
+    expect(await runChange(c.db, orphan!.id)).toBeNull();
+    expect(await runChange(c.db, "00000000-0000-4000-8000-000000000000")).toBeNull();
+  });
+});
+
+describe("runs wakes", () => {
+  it("lists the wake rows and sums runs, cost and the share that changed nothing per agent and wake reason, for the CEO and the analyst only", async () => {
+    const c = (ctx = await setup());
+    const [analyst] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Moony", role: "worker", agentKind: "claude", template: "data-analytics" }).returning();
+    const [src] = await c.db.insert(fundingSources).values({ name: "Test source", kind: "api_payg", provider: "anthropic" }).returning();
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
+    const at = new Date(Date.now() - 3_600_000);
+    // The CEO: 10 "hourly" runs that changed nothing (a check) and 2 that did; the Engineer: 1 "assigned" run that changed something.
+    const add = async (agentId: string, reason: string | null, changed: boolean | null, cost: number, withWake = true) => {
+      const [r] = await c.db.insert(runs).values({ companyId: c.company.id, agentId, ticketId: agentId === c.worker.id ? t.id : null, startedAt: at, endedAt: new Date(at.getTime() + 60_000), origin: reason, changedAnything: changed, outcome: "done" }).returning();
+      if (withWake && reason) await c.db.insert(wakes).values({ companyId: c.company.id, agentId, ticketId: r!.ticketId, reason, status: "launched", runId: r!.id, createdAt: at });
+      await c.db.insert(costEvents).values({ runId: r!.id, fundingSourceId: src!.id, companyId: c.company.id, costMicros: cost });
+      return r!;
+    };
+    for (let i = 0; i < 10; i++) await add(c.ceo.id, "hourly check", false, 1_000_000);
+    for (let i = 0; i < 2; i++) await add(c.ceo.id, "hourly check", true, 1_000_000);
+    await add(c.worker.id, "assigned", true, 500_000);
+    // A run from before the flag was kept, with its reason only on the wake row, not on the run.
+    const old = await add(c.ceo.id, null, null, 100_000, false);
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: "feedback", status: "launched", runId: old.id, createdAt: at });
+    // A live run and another company's run are not counted.
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, startedAt: at, origin: "hourly check" });
+
+    const asWorker = await c.mcp(c.worker.id);
+    expect(textOf(await asWorker.callTool({ name: "runs", arguments: { action: "wakes" } }))).toMatch(/Only your company's CEO or its Data & Analytics agent/);
+    await asWorker.close();
+
+    for (const id of [c.ceo.id, analyst!.id]) {
+      const m = await c.mcp(id);
+      const out = JSON.parse(textOf(await m.callTool({ name: "runs", arguments: { action: "wakes" } })));
+      const line = (agent: string, reason: string) => out.summary.find((s: { agent: string; reason: string }) => s.agent === agent && s.reason === reason);
+      expect(line("CEO", "hourly check")).toMatchObject({ runs: 12, changed: 2, changedNothing: 10, unread: 0, costMicros: 12_000_000, nothingShare: 0.833, looksLikeCheck: false });
+      expect(line("Engineer", "assigned")).toMatchObject({ runs: 1, changed: 1, changedNothing: 0, costMicros: 500_000, nothingShare: 0, looksLikeCheck: false });
+      // The reason comes from the wake row when the run has none, and a run with no reading is not in the share.
+      expect(line("CEO", "feedback")).toMatchObject({ runs: 1, changed: 0, changedNothing: 0, unread: 1, nothingShare: null, looksLikeCheck: false });
+      // Most expensive first.
+      expect(out.summary[0]).toMatchObject({ agent: "CEO", reason: "hourly check" });
+      // The wake rows: the reason, status, agent, ticket and run id.
+      const row = out.wakes.find((w: { runId: string | null; reason: string }) => w.runId !== null && w.reason === "assigned");
+      expect(row).toMatchObject({ reason: "assigned", status: "launched", statusReason: null, agent: "Engineer", ticket: expect.stringMatching(/\d+$/), createdAt: expect.any(String) });
+      expect(out.wakes).toHaveLength(14);
+      // A page past the limit reaches the rows behind it; the summary still covers the whole window.
+      const first = JSON.parse(textOf(await m.callTool({ name: "runs", arguments: { action: "wakes", limit: 10 } })));
+      const rest = JSON.parse(textOf(await m.callTool({ name: "runs", arguments: { action: "wakes", limit: 10, offset: 10 } })));
+      expect(first.wakes).toHaveLength(10);
+      expect(rest.wakes).toHaveLength(4);
+      expect(new Set([...first.wakes, ...rest.wakes].map((w: { id: string }) => w.id)).size).toBe(14);
+      expect(rest.summary).toEqual(out.summary);
+      await m.close();
+    }
+  });
+
+  it("reads the cost of the whole window in one grouped join, not one lookup per run, and the totals stay right", async () => {
+    const c = (ctx = await setup());
+    const [src] = await c.db.insert(fundingSources).values({ name: "Test source", kind: "api_payg", provider: "anthropic" }).returning();
+    const at = new Date(Date.now() - 3_600_000);
+    for (let i = 0; i < 25; i++) {
+      const [r] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, startedAt: at, endedAt: new Date(at.getTime() + 1000), origin: "hourly check", changedAnything: false }).returning();
+      await c.db.insert(costEvents).values([
+        { runId: r!.id, fundingSourceId: src!.id, companyId: c.company.id, costMicros: 1_000 },
+        { runId: r!.id, fundingSourceId: src!.id, companyId: c.company.id, costMicros: 500 },
+      ]);
+    }
+    sentSql.length = 0;
+    const lines = await wakeSummary(c.db, c.company.id, new Date(at.getTime() - 60_000), new Date());
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ runs: 25, costMicros: 25 * 1_500 });
+    // The old query put "(select sum(...) from cost_events ... where run_id = runs.id)" in the select list: one lookup per run, and
+    // cost_events has no index on run_id. Exactly one statement reads the cost table, and it joins it instead.
+    const reading = sentSql.filter((q) => q.includes('"cost_events"'));
+    expect(reading).toHaveLength(1);
+    expect(reading[0]).toMatch(/inner join "cost_events"/i);
+    expect(reading[0]).not.toMatch(/\(select[^()]*from "cost_events"/i);
+  });
+
+  it("calls a wake reason a check when 9 in 10 of at least 10 read runs changed nothing", async () => {
+    const c = (ctx = await setup());
+    const at = new Date(Date.now() - 3_600_000);
+    for (let i = 0; i < 10; i++) await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, startedAt: at, endedAt: new Date(at.getTime() + 1000), origin: i === 0 ? "ledger" : "hourly check", changedAnything: i === 1 });
+    // "hourly check": 9 runs, 8 changed nothing, 1 changed. Too few readings (9) to call it.
+    const m = await c.mcp(c.ceo.id);
+    const out = JSON.parse(textOf(await m.callTool({ name: "runs", arguments: { action: "wakes" } })));
+    expect(out.summary.find((s: { reason: string }) => s.reason === "hourly check")).toMatchObject({ runs: 9, changedNothing: 8, looksLikeCheck: false });
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, startedAt: at, endedAt: new Date(at.getTime() + 1000), origin: "hourly check", changedAnything: false });
+    const again = JSON.parse(textOf(await m.callTool({ name: "runs", arguments: { action: "wakes" } })));
+    // 10 readings, 9 changed nothing: 9 in 10 is a check.
+    expect(again.summary.find((s: { reason: string }) => s.reason === "hourly check")).toMatchObject({ runs: 10, changedNothing: 9, nothingShare: 0.9, looksLikeCheck: true });
+    // A window longer than 14 days is refused.
+    expect(textOf(await m.callTool({ name: "runs", arguments: { action: "wakes", from: "2020-01-01", to: "2020-03-01" } }))).toBe("Ask for at most 14 days at a time.");
+    await m.close();
+  });
+});
