@@ -98,110 +98,90 @@ describe("idle check slot alarm", () => {
     minutes: 0,
     ...over,
   });
-  function rig(slots: IdleSlot[], fail = { ceo: 0, owner: 0 }) {
+  // BOS-3247: the alarm raises a stuck-work fault (the ledger keeps the one card per machine and job, so "told once" is the
+  // ledger's key, tested in stuck-line-kinds.test.ts); the CEO wake and the owner's page of BOS-1814 are gone.
+  function rig(slots: IdleSlot[], fail = { fault: 0 }) {
     const clock = { at: T(0) };
-    const ceo: string[] = [];
-    const owner: Array<{ level: string; body: string }> = [];
+    const faults: Array<{ machine: string; jobId: string; ticketId: string; words: string }> = [];
     const logs: string[] = [];
     const svc = checkIdleService({
       slots: () => slots,
-      tellCeo: async ({ note }) => {
-        if (fail.ceo-- > 0) throw new Error("wake insert failed");
-        ceo.push(note);
-        return { id: `w${ceo.length}` };
-      },
-      notify: async (i) => {
-        if (fail.owner-- > 0) return null;
-        owner.push({ level: i.level, body: i.body });
-        return { id: `n${owner.length}` };
+      fault: async ({ machine, jobId, ticketId, words }) => {
+        if (fail.fault-- > 0) throw new Error("fault insert failed");
+        faults.push({ machine, jobId, ticketId, words });
+        return { id: `f${faults.length}` };
       },
       now: () => clock.at,
       log: (m) => logs.push(m),
     });
-    return { svc, clock, ceo, owner, logs };
+    return { svc, clock, faults, logs };
   }
 
-  it("BOS-2632: a CEO wake or owner page that fails is logged and sent on the next pass, then never again", async () => {
-    const r = rig([slot()], { ceo: 1, owner: 1 });
+  it("a fault that fails to raise is logged and raised on the next pass", async () => {
+    const r = rig([slot()], { fault: 1 });
     r.clock.at = new Date(T(0).getTime() + IDLE_CEO_AFTER_MS);
     expect(await r.svc.run()).toEqual({ ceo: 0, owner: 0 });
     expect(r.logs).toHaveLength(1);
-    expect(r.logs[0]).toContain("wake insert failed");
+    expect(r.logs[0]).toContain("fault insert failed");
     expect(await r.svc.run()).toEqual({ ceo: 1, owner: 0 });
-    await r.svc.run();
-    expect(r.ceo).toHaveLength(1);
-    r.clock.at = new Date(T(0).getTime() + IDLE_OWNER_AFTER_MS);
-    expect(await r.svc.run()).toEqual({ ceo: 0, owner: 0 });
-    expect(r.logs).toHaveLength(2);
-    expect(await r.svc.run()).toEqual({ ceo: 0, owner: 1 });
-    await r.svc.run();
-    expect(r.owner).toHaveLength(1);
-    expect(r.ceo).toHaveLength(1);
+    expect(r.faults).toHaveLength(1);
   });
 
-  it("says nothing before 5 minutes, wakes the CEO once at 5, pages the owner once at 30", async () => {
+  it("says nothing before 5 minutes, raises the fault from 5, and never pages the owner by itself", async () => {
     const r = rig([slot()]);
     r.clock.at = new Date(T(0).getTime() + IDLE_CEO_AFTER_MS - 1000);
     await r.svc.run();
-    expect(r.ceo).toEqual([]);
+    expect(r.faults).toEqual([]);
     r.clock.at = new Date(T(0).getTime() + IDLE_CEO_AFTER_MS);
     await r.svc.run();
-    await r.svc.run();
-    expect(r.ceo).toHaveLength(1);
-    expect(r.ceo[0]).toContain('check worker "box" has a free slot and is not taking');
-    expect(r.owner).toEqual([]);
+    expect(r.faults).toHaveLength(1);
+    expect(r.faults[0]).toMatchObject({ machine: "worker:w1", jobId: "job1", ticketId: "t1" });
+    expect(r.faults[0]!.words).toContain('check worker "box" has a free slot and is not taking');
+    // The 30-minute owner page of BOS-1814 is not raised by this alarm any more: the owner is reached only through a fault that blocks them.
     r.clock.at = new Date(T(0).getTime() + IDLE_OWNER_AFTER_MS);
-    await r.svc.run();
-    await r.svc.run();
-    expect(r.ceo).toHaveLength(1);
-    expect(r.owner).toHaveLength(1);
-    expect(r.owner[0]!.level).toBe("page");
+    expect(await r.svc.run()).toEqual({ ceo: 1, owner: 0 });
   });
 
   it("never alarms on an expected reason (the update pause, the owner's own machine setting)", async () => {
     const r = rig([slot({ expected: true, code: "update_hold" })]);
     r.clock.at = new Date(T(0).getTime() + 2 * IDLE_OWNER_AFTER_MS);
     await r.svc.run();
-    expect(r.ceo).toEqual([]);
-    expect(r.owner).toEqual([]);
+    expect(r.faults).toEqual([]);
   });
 
-  it("tells again for a different job on the same slot, but not for the same one after a blip is gone and back", async () => {
+  it("raises again for a different job on the same slot", async () => {
     const slots = [slot()];
     const r = rig(slots);
     r.clock.at = new Date(T(0).getTime() + IDLE_CEO_AFTER_MS);
     await r.svc.run();
     slots[0] = slot({ jobId: "job2", since: T(0) });
     await r.svc.run();
-    expect(r.ceo).toHaveLength(2);
+    expect(r.faults.map((f) => f.jobId)).toEqual(["job1", "job2"]);
   });
 
   describe("the slot kept for merges (BOS-1959)", () => {
     function merges(active: { on: boolean }, slots: IdleSlot[] = [slot()]) {
       const clock = { at: T(0) };
       const ceo: string[] = [];
-      const owner: string[] = [];
       const svc = checkIdleService({
         slots: () => slots,
         mergeActive: async () => active.on,
-        tellCeo: async ({ note }) => ({ id: String(ceo.push(note)) }),
-        notify: async (i) => ({ id: String(owner.push(i.body)) }),
+        fault: async ({ words }) => ({ id: String(ceo.push(words)) }),
         now: () => clock.at,
       });
-      return { svc, clock, ceo, owner };
+      return { svc, clock, ceo };
     }
     const after = (min: number) => new Date(T(0).getTime() + min * 60_000);
 
-    it("does not wake the CEO or page the owner while merges are active, and shows the slot as expected", async () => {
+    it("raises no fault while merges are active, and shows the slot as expected", async () => {
       const r = merges({ on: true });
       r.clock.at = after(45);
       await r.svc.run();
       expect(r.ceo).toEqual([]);
-      expect(r.owner).toEqual([]);
       expect((await r.svc.view("co1"))[0]).toMatchObject({ expected: true });
     });
 
-    it("wakes the CEO once when no merge activity has been seen for 60 minutes, and pages the owner 25 minutes later", async () => {
+    it("raises the fault when no merge activity has been seen for 60 minutes", async () => {
       const active = { on: true };
       const r = merges(active);
       r.clock.at = after(20);
@@ -213,15 +193,10 @@ describe("idle check slot alarm", () => {
       expect((await r.svc.view("co1"))[0]).toMatchObject({ expected: false });
       r.clock.at = after(20 + 60);
       await r.svc.run();
-      await r.svc.run();
       expect(r.ceo).toHaveLength(1);
-      expect(r.owner).toEqual([]);
-      r.clock.at = after(20 + 85);
-      await r.svc.run();
-      expect(r.owner).toHaveLength(1);
     });
 
-    it("leaves the other reasons alone: a no_code decline still wakes at 5 minutes while merges are active", async () => {
+    it("leaves the other reasons alone: a no_code decline still raises at 5 minutes while merges are active", async () => {
       const r = merges({ on: true }, [slot({ code: "no_code" })]);
       r.clock.at = after(5);
       await r.svc.run();
@@ -234,10 +209,9 @@ describe("idle check slot alarm", () => {
         mergeActive: async () => {
           throw new Error("db down");
         },
-        tellCeo: async () => {
-          throw new Error("should not wake");
+        fault: async () => {
+          throw new Error("should not raise");
         },
-        notify: async () => null,
         now: () => after(45),
       });
       expect(await svc.run()).toEqual({ ceo: 0, owner: 0 });

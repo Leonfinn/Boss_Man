@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
+import { STARTER_LESSONS } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, decisions, wakes, wikiRevisions, wikiPages } from "../src/db/schema.js";
@@ -94,7 +95,8 @@ describe("lessons learned from sent-back reviews", () => {
     let page = await c.brief();
     expect(page).toBeTruthy();
     expect(page!.folder).toBe("Projects/Customer app");
-    expect(lessonsFrom(page!.body)).toEqual(["Run the migration check locally before approving."]);
+    // A brief made by its first lesson starts with the starter lessons too (BOS-3259).
+    expect(lessonsFrom(page!.body)).toEqual([...STARTER_LESSONS, "Run the migration check locally before approving."]);
     // The stub's first line is deliberately not a real commit line, so the upkeep loop ignores it.
     expect(page!.body.startsWith("Describes commit unknown on unknown.")).toBe(true);
     // The write is kept as a revision.
@@ -104,7 +106,7 @@ describe("lessons learned from sent-back reviews", () => {
     const d2 = await sendBackDecision();
     await c.answer(d2!.id, "Drop");
     page = await c.brief();
-    expect(lessonsFrom(page!.body)).toEqual(["Run the migration check locally before approving."]);
+    expect(lessonsFrom(page!.body)).toEqual([...STARTER_LESSONS, "Run the migration check locally before approving."]);
   });
 
   it("Edit uses the owner's note as the new wording, and an empty note adds nothing", async () => {
@@ -115,7 +117,7 @@ describe("lessons learned from sent-back reviews", () => {
     expect(refused.statusCode).toBe(422);
     expect(await c.brief()).toBeUndefined();
     await c.answer(d!.id, "Edit", "Read the config from the environment.");
-    expect(lessonsFrom((await c.brief())!.body)).toEqual(["Read the config from the environment."]);
+    expect(lessonsFrom((await c.brief())!.body)).toEqual([...STARTER_LESSONS, "Read the config from the environment."]);
   });
 
   it("an already-present lesson is not written twice", async () => {

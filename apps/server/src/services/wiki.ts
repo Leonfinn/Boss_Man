@@ -3,6 +3,7 @@
 // ticket shows on that ticket as something it produced, next to repo files and links an
 // agent attaches, so "see the evidence" opens the work itself.
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, like, lt, or, sql } from "drizzle-orm";
+import { STARTER_LESSONS } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, ticketArtifacts, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -471,6 +472,17 @@ export function addLesson(body: string, lesson: string): string {
   if (!sectionText) return `${body.trimEnd()}\n\n## ${LESSONS_HEADING}\n\n${line}\n`;
   const inner = sectionText.slice(sectionText.indexOf("\n") + 1).replace(/\n?\n*$/, "");
   return `${body.slice(0, sec!.start)}## ${LESSONS_HEADING}\n${inner}\n${line}\n${body.slice(sec!.ownEnd)}`;
+}
+
+/** A project brief's slug (see briefSlug in project-brief.ts). */
+export const BRIEF_SLUG_RE = /^brief-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * BOS-3259 (P4): a body with the four starter lessons as its Lessons section, for a project brief's first save. A body
+ * that already has a Lessons section is left as it is. The cap (LESSONS_CAP) leaves room: they are 4 of 20.
+ */
+export function withStarterLessons(body: string): string {
+  return lessonsSection(body) ? body : STARTER_LESSONS.reduce((b, lesson) => addLesson(b, lesson), body);
 }
 
 /** A lesson's remove, when the owner swaps a full section's line for a new one: first match only. */
@@ -974,10 +986,13 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
       if (existing?.deletedAt) throw binRefusal({ slug: existing.slug, deletedAt: existing.deletedAt });
       if (!existing) await refuseTakenDrNumber(conn, companyId, slug, title);
     }
+    // BOS-3259: a project brief's first save carries the starter lessons in its Lessons section (an agent can't
+    // write that section later, so the server puts it there once, and the owner's lessons add to it).
+    if (!existing && BRIEF_SLUG_RE.test(slug)) input = { ...input, body: withStarterLessons(input.body) };
     const changed = !existing || existing.title !== title || existing.body !== input.body;
     // (R-review-lessons) A project brief's Lessons section holds owner-approved lessons; it can
     // only change through a lesson decision, so any other rewrite of the brief passes over it.
-    if (existing && /^brief-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(existing.slug) && lessonsSection(existing.body) && lessonsSection(input.body) !== lessonsSection(existing.body))
+    if (existing && BRIEF_SLUG_RE.test(existing.slug) && lessonsSection(existing.body) && lessonsSection(input.body) !== lessonsSection(existing.body))
       throw new WikiError(409, "The Lessons section of a project brief is owner-approved and can't be edited here; leave it exactly as it is.");
     // (BOS-430) No agent write may wipe a long page or its headings by accident: a rewrite that
     // removes a lot of text or any heading needs replace: true, and only the CEO or the owner may

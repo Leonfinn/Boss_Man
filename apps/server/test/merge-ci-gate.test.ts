@@ -4,7 +4,7 @@
 // answers the split merge (prepare, publish, finish).
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 // Hoisted so it is set before review.ts reads it: a landing in server mode re-reads its check job row this often.
 // The retarget interval is short too, so a refresh that shouldn't happen (CI gating on) would show within the test.
@@ -1777,11 +1777,12 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     });
   });
 
-  describe("a ticket holding the merge line sent back by GitHub CI wakes the CEO (R32, BOS-1669)", () => {
+  describe("a ticket holding the merge line sent back by GitHub CI raises a fault for the CEO (R32, BOS-1669; BOS-3247)", () => {
     const redImages = () => red([job("check", "success", 1), { ...job("images (amd64)", "failure", 7, "Shell tests"), html_url: "https://github.com/leon/site/actions/runs/9/job/7" }]);
+    // The CEO's fault card (kind line-holder-sent-back, one per ticket) replaces the CEO wake of BOS-1669; `note` is its words.
     const ceoWakes = async (c: Awaited<ReturnType<typeof setup>>) => {
-      const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.role, "ceo")));
-      return c.db.select().from(wakes).where(and(eq(wakes.agentId, ceo!.id), eq(wakes.reason, "line holder sent back")));
+      const cards = await c.db.select().from(decisions).where(and(eq(decisions.companyId, c.company.id), sql`${decisions.context}->'fault'->>'kind' = 'line-holder-sent-back'`));
+      return cards.map((d) => ({ ticketId: (d.context as { ladder: { ticketId: string | null } }).ladder.ticketId, note: d.question }));
     };
     const waiter = async (c: Awaited<ReturnType<typeof setup>>) => {
       const w = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Waits on the fix", assigneeAgentId: c.worker.id })).json() as { id: string };
