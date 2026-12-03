@@ -107,11 +107,27 @@ describe("when a retro starts", () => {
 
   it("starts at 20 done tickets", async () => {
     const c = (ctx = await setup());
-    await c.priorRetro(D);
+    await c.priorRetro(D + 60_000);
     await c.done(19, D / 2);
     expect(await c.retro.start(c.company.id)).toMatchObject({ started: false, reason: "Not due yet." });
     await c.done(1, D / 2);
     expect((await c.retro.start(c.company.id)).started).toBe(true);
+  });
+
+  it("waits 24 h after the last retro started, however many were done (BOS-3438 9.5)", async () => {
+    const c = (ctx = await setup());
+    // The last retro started 23 h ago (a stored row, as after a restart); 30 finished since.
+    const last = await c.priorRetro(23 * 3_600_000);
+    await c.done(30, 3_600_000);
+    expect(await c.retro.start(c.company.id)).toMatchObject({ started: false, reason: "Not due yet." });
+    expect(await c.retro.sweep()).toBe(0);
+    // Past 24 h: the next pass starts it.
+    await c.db.update(retros).set({ startedAt: ago(D + 60_000), until: ago(D + 60_000) }).where(eq(retros.id, last.id));
+    expect(await c.retro.sweep()).toBe(1);
+    expect(await c.wakeFor()).toHaveLength(1);
+    // A force from the owner is not held by the gap.
+    await c.done(1, 0);
+    expect((await c.retro.start(c.company.id, { force: true })).started).toBe(true);
   });
 
   it("starts after 7 days when anything was done", async () => {
