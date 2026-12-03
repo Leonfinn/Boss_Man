@@ -32,6 +32,21 @@ function run(args, { input = "", timeoutMs = 120_000, cwd, extraEnv } = {}) {
   return { code: r.status, signal: r.signal, out: (r.stdout || "") + (r.stderr || ""), seconds: secs(t0) };
 }
 
+// Same result shape as run(), but the event loop stays free (needed while a local tool server must answer).
+function runAsync(args, { input = "", timeoutMs = 120_000, cwd, extraEnv } = {}) {
+  const t0 = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn(AGY, args, { cwd, env: { ...env, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let timedOut = false;
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { out += d; });
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+    child.on("close", (code, signal) => { clearTimeout(timer); resolve({ code, signal: timedOut ? "timeout" : signal, out, seconds: secs(t0) }); });
+    child.stdin.end(input);
+  });
+}
+
 // A sign-in prompt prints Google's link; hide it so a result pasted into a ticket carries no link.
 const hideLink = (s) => s.replace(/https:\/\/accounts\.google\.com\S+/g, "<google sign-in link hidden>");
 const needsSignIn = (s) => /authentication required|not logged in|please sign in|sign in to/i.test(s);
@@ -198,7 +213,9 @@ async function mcp() {
   const add = run(["mcp", "add", "--header", `X-Probe-Key: ${key}`, "probe-http", url]);
   say(`MCP add: exit=${add.code} ${add.out.trim().slice(0, 200)}`);
   say(`MCP list: ${run(["mcp", "list"]).out.trim().slice(0, 400)}`);
-  const r = run(["-p", "Use the probe_echo tool with the text hello and tell me exactly what it returned.", "--output-format", "json", "--dangerously-skip-permissions"], { timeoutMs: 240_000 });
+  // Must not block this process: the tool server above lives in it and has to answer agy while agy runs.
+  // (A spawnSync here froze the server, agy waited on it, and the probe hung: BOS-3386, 3 Dec.)
+  const r = await runAsync(["-p", "Use the probe_echo tool with the text hello and tell me exactly what it returned.", "--output-format", "json", "--dangerously-skip-permissions"], { timeoutMs: 240_000 });
   say(`MCP run: exit=${r.code} seconds=${r.seconds}`);
   say(hideLink(r.out).slice(0, 1200));
   say(`MCP requests the tool server received (header checked, value never printed): ${JSON.stringify(seen)}`);

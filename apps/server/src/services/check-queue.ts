@@ -15,7 +15,7 @@ import type { Db } from "../db/client.js";
 import { agents, checkJobLogs, checkJobs, checkWorkers, companies, projects, settings, tickets } from "../db/schema.js";
 import { BACKGROUND_LANE_AGE_KEY, checkPriority, isBackgroundLaneTitle, laneAgeMinutes, laneWords, readLaneAgeMinutes } from "./check-gate.js";
 import { record } from "./activity.js";
-import { checkFailureFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, ticketRef } from "@boss-man/shared";
+import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, ticketRef } from "@boss-man/shared";
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { blocksClass } from "./update-waits.js";
@@ -681,7 +681,33 @@ export function checkQueue(db: Db) {
       const { log } = prepareFullLog(kept);
       await db.insert(checkJobLogs).values({ jobId, log, chars: log.length, createdAt: now }).onConflictDoNothing();
     }
+    if (row) await mainTipResult(row, ok, result.logTail, result.timedOut === true, now).catch(() => undefined); // never stops the job's own answer
     return row ?? null;
+  }
+
+  /**
+   * BOS-3247 (item 7, the missing writer): a check of main's OWN tip decides main's state. Main's tip is the project's newest
+   * recorded merge commit; a check whose commit is that very commit tested main itself, not a branch. A real failure of it (a
+   * step failed, a test file named, an exit code: never a time-out, a lost machine or an out-of-memory) sets main red with that
+   * commit; a pass of it sets green. A check of any other commit, which every branch's check is, never touches main's state.
+   */
+  async function mainTipResult(job: CheckJob, ok: boolean, logTail: string, timedOut: boolean, now: Date): Promise<void> {
+    const [tip] = await db
+      .select({ commit: tickets.mergeCommit })
+      .from(tickets)
+      .where(and(eq(tickets.projectId, job.projectId), isNotNull(tickets.mergeCommit)))
+      .orderBy(desc(tickets.mergedAt))
+      .limit(1);
+    if (!tip?.commit || tip.commit !== job.commit) return;
+    if (ok) {
+      const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, job.projectId));
+      if (p?.s === "red") await setMainState(job.projectId, "green", job.commit, now);
+      return;
+    }
+    const f = checkLogFacts(logTail);
+    if (timedOut || typeof job.exitCode !== "number" || (!f.steps.length && !f.test)) return;
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    if (changed) await record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: "main_red", summary: `Main failed its own check at ${job.commit.slice(0, 12)}, so merges wait for its fix. ${firstFailingLine(logTail) ?? ""}`.trim() });
   }
 
   /**

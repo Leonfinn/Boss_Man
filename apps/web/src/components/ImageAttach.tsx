@@ -115,8 +115,8 @@ export function ImagePreviews({ attached, onRemove }: { attached: string[]; onRe
           return (
             <figure key={`${markdown}-${i}`}>
               {m[1] ? <img src={m[3]} alt={m[2] || "image"} /> : <span className="file-chip">{m[2]}</span>}
-              <button type="button" className="btn small" onClick={() => onRemove(markdown)}>
-                Remove
+              <button type="button" className="thumb-remove" aria-label="Remove" title="Remove" onClick={() => onRemove(markdown)}>
+                ×
               </button>
             </figure>
           );

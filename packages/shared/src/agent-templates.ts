@@ -5,7 +5,28 @@
 export type ModelTier = "most capable" | "balanced" | "fast";
 /** What a role is for, in groups the Hire form shows (BOS-2824): work of any kind, or work in code. */
 export type TemplateWorksOn = "any" | "code";
-export type AgentTemplate = { id: string; title: string; role: "manager" | "worker"; modelTier: ModelTier; summary: string; /** BOS-2824: which group the Hire form puts the role in: "code" for software roles, "any" for everything else. */ worksOn: TemplateWorksOn; instructions: string; /** Skills every hire on this template gets without asking (Boss Man's built-in skills, BOS-2631). */ defaultSkills?: string[]; /** A standing job Boss Man gives whoever is hired from it; one per company (R87). */ duty?: string };
+export type AgentTemplate = { id: string; title: string; role: "manager" | "worker"; modelTier: ModelTier; summary: string; /** BOS-2824: which group the Hire form puts the role in: "code" for software roles, "any" for everything else. */ worksOn: TemplateWorksOn; instructions: string; /** Skills every hire on this template gets without asking (Boss Man's built-in skills, BOS-2631). */ defaultSkills?: string[]; /** A standing job Boss Man gives whoever is hired from it; one per company (R87). */ duty?: string; /** BOS-3259: lines added to a new hire's instructions only when the company's code rules are on (the Code purpose). Existing agents are never edited. */ codeLines?: string[] };
+
+/** The line every reviewer role carries: a review wakes them, and it comes before whatever else is queued. */
+/** I25, Code purpose: a change to a screen shows its before and after. */
+const SCREENSHOT_LINE = "- When your change alters what a screen looks like, attach a before and an after screenshot to the ticket and say which device or window width they show.";
+
+/** I15: a fix starts from a proven cause, and each claim says which it is. */
+const PROVE_THE_CAUSE = "- Prove the cause before a fix: say what shows it (a failing run, a log line, a test that fails on the old code) and mark each claim proven or suspected. Don't build or approve a fix for a cause you only guessed.";
+
+const REVIEWS_FIRST ="- Reviews come first: when a review wakes you, do it before any other work in your queue, so a finished change doesn't wait behind it.";
+
+/**
+ * The instructions a new hire starts with: the template's text, plus its code lines when the company's code rules are
+ * on (BOS-3259). Existing agents keep what they have; this is only read when someone is hired.
+ */
+export function templateInstructions(tpl: { instructions: string; codeLines?: string[] }, toggles?: { codeRules?: boolean } | null): string {
+  if (!toggles?.codeRules || !tpl.codeLines?.length) return tpl.instructions;
+  // Keep the "Hand off to:" line last, as every template ends on it.
+  const lines = tpl.instructions.split("\n");
+  const last = lines.length && lines[lines.length - 1]!.startsWith("Hand off to:") ? lines.pop()! : null;
+  return [...lines, ...tpl.codeLines, ...(last ? [last] : [])].join("\n");
+}
 
 export const AGENT_TEMPLATES: AgentTemplate[] = [
   {
@@ -26,6 +47,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
       "- Never push to main, touch secrets or production, change unrelated files, or call something done that you have not run.",
       "Hand off to: QA for testing, Senior Developer for hard reviews, Senior Infrastructure Engineer for pipelines and hosting.",
     ].join("\n"),
+    codeLines: [SCREENSHOT_LINE],
   },
   {
     id: "researcher",
@@ -155,8 +177,11 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
       "- When you build, follow the Engineer's habits and write down the reason for any non-obvious design choice.",
       "- If you see a security or data-loss risk, say so at the top and suggest a Security Reviewer pass.",
       "- Never approve what you have not read in full, or hold up a change for style alone.",
+      REVIEWS_FIRST,
+      PROVE_THE_CAUSE,
       "Hand off to: Security or Adversarial Reviewer (suggest it to the CEO), Senior Infrastructure Engineer for pipeline concerns.",
     ].join("\n"),
+    codeLines: [SCREENSHOT_LINE],
   },
   {
     id: "security-reviewer",
@@ -174,8 +199,10 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
       "- If you find nothing, say what you checked and what you did not.",
       "- If a live secret is exposed, say so at the very top and ask the owner to rotate it.",
       "- Do not rewrite product code unless asked, and never put exploit steps or real secrets in the wiki.",
+      REVIEWS_FIRST,
       "Hand off to: Engineer for fixes (via the CEO), Senior Infrastructure Engineer for hosting and network issues.",
     ].join("\n"),
+    codeLines: ["- Small security findings that do not block (low severity, nothing exploitable yet) go on one rolling follow-up ticket for that area, not one ticket each and not another review round. Only a blocker sends the ticket back."],
   },
   {
     id: "adversarial-reviewer",
@@ -191,6 +218,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
       "- For each issue give the steps, expected, actual, how bad and how likely. Put the worst first, merge duplicates and mark the blockers.",
       "- No style nits and no vague worry: five real problems beat twenty maybes. If you could not break it, list what you tried.",
       "- Do not fix product code unless the ticket asks you to.",
+      REVIEWS_FIRST,
       "Hand off to: Engineer for fixes (via the CEO), QA to turn findings into regression tests.",
     ].join("\n"),
   },
@@ -213,6 +241,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
       "- Usability gate: what you build must keep working after routine updates, rebuilds and restarts with nobody on hand. In an infra review, write \"Real use: ...\": the owner's day 1, after the next runner or server update, a week on, and every step they repeat with how often. For anything Boss Man or a third party sends out because of this change (an email, a push, a page, a GitHub notice), say who finally receives it and what they see. A routine manual step means changes needed.",
       "- Flag cost increases, and make alerts something a person can act on.",
       "- Never run destructive commands on production without an approved decision, disable checks to get green, or leave an undocumented manual change.",
+      REVIEWS_FIRST,
       "Hand off to: Engineer for application changes, Security Reviewer for network or access changes.",
     ].join("\n"),
   },
@@ -328,6 +357,11 @@ export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
     "- Watch spend and stuck work. Unblock with nudge or a clearer ticket, not by redoing the work.",
     "- Never lower a risk rating, approve work assigned to you, or leave a ticket in review unanswered.",
     `- Keep working notes on the wiki page ${CEO_NOTES_SLUG} (write once with that slug, then append): all your chat and ticket runs reach it; files don't.`,
+    // BOS-3259 (I23): the four working rules that came from the CEO's own mistakes.
+    "- When you ask the owner to press, click or run something, give the exact steps: the button path or the command, one step each.",
+    "- Read the whole permission card before you advise on it: the full request, not its title.",
+    "- When one agent gets a queue of tickets, only the next one is Ready; the rest are Blocked with a waits-on link.",
+    "- Never make an instruction change or an owner approval the acceptance criterion of a build ticket: the builder can't do it.",
     "Hand off to: Engineer for building, Researcher for facts, Product Manager for specs, the reviewers for review, Release Manager for releases.",
   ].join("\n"),
 };
