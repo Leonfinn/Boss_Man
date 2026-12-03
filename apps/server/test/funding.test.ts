@@ -144,6 +144,43 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
   });
 });
 
+// BOS-3377: a provider whose model has no price shows its runs and tokens and says the cost is not counted, rather than
+// a bare $0.00 and a full "left" bar.
+describe("unpriced runs on a funding card", () => {
+  it("counts a provider's runs whose model has no price, naming the models, and leaves a priced run out", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const agent = (await post(`/api/companies/${appCo}/agents`, { name: "Freddy" })).json();
+    await t.app.inject({ method: "PATCH", url: `/api/agents/${agent.id}`, headers: { cookie }, payload: { fundingSourceId: ollama.id } });
+    // Two runs on a model no one prices, and one the table prices for Ollama. The priced run has no "no list price" end
+    // check, so only the unpriced two are counted.
+    for (const [model, tokens, costCheck] of [
+      ["ollama/brand-new-model", 1000, "skipped:no_list_price"],
+      ["ollama/brand-new-model", 500, "skipped:no_list_price"],
+      ["ollama/kimi-k3.1-pro", 9000, "ok"],
+    ] as const) {
+      const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent.id, model, inputTokens: tokens, outputTokens: 0, costCheck, startedAt: new Date(Date.now() - 3_600_000) }).returning();
+      await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model, inputTokens: tokens, costMicros: 0 });
+    }
+    const status = (await get(`/api/funding-sources/${ollama.id}/status`)).json();
+    expect(status.unpricedRuns).toEqual({ runs: 2, models: ["ollama/brand-new-model"], tokens: 1500 });
+    // The runs are still who-used-it: they have tokens even with no money.
+    expect(status.whoUsedIt.totalTokens).toBe(10_500);
+  });
+
+  it("says nothing extra when every run on the source is priced, and no API key reaches the status", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 100, costCheck: "ok", startedAt: new Date(Date.now() - 3_600_000) }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", costMicros: 3_000_000 });
+    const res = await get(`/api/funding-sources/${ollama.id}/status`);
+    const status = res.json();
+    expect(status.unpricedRuns).toEqual({ runs: 0, models: [], tokens: 0 });
+    // No credential is ever in the card's data (criterion: no API key in any log, record or response).
+    expect(res.body).not.toMatch(/sk-[A-Za-z0-9]|api[_-]?key|bearer /i);
+  });
+});
+
 describe("subscription quota from the Claude adapter", () => {
   it("stores the newest sample per window", async () => {
     const sub = (await post("/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json();

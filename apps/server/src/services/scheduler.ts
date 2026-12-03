@@ -1095,6 +1095,10 @@ export function schedulerService(
   async function currentHolderInstead(agentId: string, ticketId: string): Promise<string | null> {
     const [t] = await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
     if (!t?.assignee || t.assignee === agentId || t.state === "done") return null;
+    // BOS-3429: the CEO and managers are always reachable. A follow-up comes to one of them before it is assigned (so it holds an
+    // "assigned" wake), but they triage it, they don't work it; refusing the nudge left an agent no way to reach the CEO.
+    const [target] = await db.select({ role: agents.role }).from(agents).where(eq(agents.id, agentId));
+    if (target?.role === "ceo" || target?.role === "manager") return null;
     const [review] = await db.select({ id: reviewRequests.id }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, ticketId), eq(reviewRequests.reviewerAgentId, agentId))).limit(1);
     if (review) return null;
     // Held the ticket once: it was woken as its assignee. A colleague who only worked on it (a helper, a nudged peer) was not.
@@ -1868,7 +1872,8 @@ export function schedulerService(
         const [tk] = await db.select({ id: tickets.id, companyId: tickets.companyId, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, from.companyId)));
         if (!tk) return { ok: false, error: "No ticket with that ID in your company." };
         // BOS-2309: a nudge about a ticket goes to whoever holds it now, never to the agent it was reassigned away from.
-        const holder = await currentHolderInstead(to.id, ticketId);
+        // BOS-3429: not when the sender holds the ticket now: the one working it can always ask a colleague about it.
+        const holder = tk.assigneeAgentId === from.id ? null : await currentHolderInstead(to.id, ticketId);
         if (holder) return { ok: false, error: `${to.name} no longer holds this ticket: ${holder} does now. Nudge ${holder} instead, or write it on the ticket with ticket_reply.` };
         // An open skill-review ticket is a gate: the proposal's author must not nudge the reviewer into a verdict.
         const refusal = await reviewTicketWriteRefusal(db, tk.companyId, ticketId, from.id);

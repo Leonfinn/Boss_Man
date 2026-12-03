@@ -32,7 +32,7 @@ afterEach(async () => {
 
 type Opts = { source?: typeof credit | null; model?: string | null; tokens?: number; costMicros?: number };
 /** An ended run with the cost check already stored on it, as runners.ts does at run.ended. */
-async function endedRun({ source = credit, model = "kimi-k3.1-pro", tokens = 50_000, costMicros = 0 }: Opts = {}) {
+async function endedRun({ source = credit, model = "unpriced-model-one", tokens = 50_000, costMicros = 0 }: Opts = {}) {
   const [r] = await db.insert(runs).values({ companyId, agentId, model, fundingSourceId: source?.id ?? null, startedAt: new Date(), endedAt: new Date(), inputTokens: tokens, outputTokens: tokens === 0 ? 0 : 1_000, cachedReadTokens: 0, cachedWriteTokens: 0 }).returning();
   if (costMicros > 0) await db.insert(costEvents).values({ runId: r!.id, fundingSourceId: (source ?? credit).id, companyId, costMicros });
   await checkEndedRun(db, r!.id);
@@ -43,9 +43,9 @@ describe("checkUnpricedRun", () => {
   it("finds a run with tokens, no recorded cost and no list price on a dollar source, and names the source, model and agent", async () => {
     const id = await endedRun();
     const found = await checkUnpricedRun(db, id);
-    expect(found).toMatchObject({ companyId, fundingSourceId: credit.id, sourceKind: "api_credit", model: "kimi-k3.1-pro" });
+    expect(found).toMatchObject({ companyId, fundingSourceId: credit.id, sourceKind: "api_credit", model: "unpriced-model-one" });
     expect(found!.question).toContain('"Ollama credit"');
-    expect(found!.question).toContain("kimi-k3.1-pro");
+    expect(found!.question).toContain("unpriced-model-one");
     expect(found!.question).toContain("a run by Freddy");
     expect(found!.question).toMatch(/add a price/);
     expect(found!.question).toMatch(/tokens or allowance/);
@@ -73,7 +73,7 @@ describe("checkUnpricedRun", () => {
   });
 
   it("finds nothing for a run the cost check has not marked, so it never guesses a price", async () => {
-    const [r] = await db.insert(runs).values({ companyId, agentId, model: "kimi-k3.1-pro", fundingSourceId: credit.id, startedAt: new Date(), endedAt: new Date(), inputTokens: 5_000 }).returning();
+    const [r] = await db.insert(runs).values({ companyId, agentId, model: "unpriced-model-one", fundingSourceId: credit.id, startedAt: new Date(), endedAt: new Date(), inputTokens: 5_000 }).returning();
     expect(await checkUnpricedRun(db, r!.id)).toBeNull();
   });
 
@@ -93,12 +93,12 @@ describe("the fault raised for it", () => {
       companyId,
       kind: "unpriced_model",
       from: "ceo",
-      dedupeKey: `unpriced_model:${credit.id}:kimi-k3.1-pro`,
-      clearWhen: [{ kind: "unpricedModelGone", fundingSourceId: credit.id, model: "kimi-k3.1-pro", sourceKind: "api_credit" }],
+      dedupeKey: `unpriced_model:${credit.id}:unpriced-model-one`,
+      clearWhen: [{ kind: "unpricedModelGone", fundingSourceId: credit.id, model: "unpriced-model-one", sourceKind: "api_credit" }],
     });
-    expect(unpricedModelKey(credit.id, "kimi-k3.1-pro")).toBe(raised[0]!.dedupeKey);
+    expect(unpricedModelKey(credit.id, "unpriced-model-one")).toBe(raised[0]!.dedupeKey);
     // The stored condition reads back as itself, so the clearing pass can check it.
-    expect(clearWhenOf({ clearWhen: raised[0]!.clearWhen })).toEqual([{ kind: "unpricedModelGone", fundingSourceId: credit.id, model: "kimi-k3.1-pro", sourceKind: "api_credit" }]);
+    expect(clearWhenOf({ clearWhen: raised[0]!.clearWhen })).toEqual([{ kind: "unpricedModelGone", fundingSourceId: credit.id, model: "unpriced-model-one", sourceKind: "api_credit" }]);
     expect(isAlertKind("unpriced_model")).toBe(true);
     expect(kindCeiling("unpriced_model", undefined)).toBe("ceo");
   });
@@ -115,7 +115,7 @@ describe("the fault raised for it", () => {
 });
 
 describe("unpricedGoneReason", () => {
-  const cond = () => ({ fundingSourceId: credit.id, model: "kimi-k3.1-pro", sourceKind: "api_credit" });
+  const cond = () => ({ fundingSourceId: credit.id, model: "unpriced-model-one", sourceKind: "api_credit" });
 
   it("keeps the fault while the model has no price and the source is the same kind", async () => {
     expect(await unpricedGoneReason(db, cond())).toBeNull();

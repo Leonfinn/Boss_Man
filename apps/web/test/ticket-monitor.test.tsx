@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Ticket } from "../src/pages/Ticket";
+import { stubFetchByUrl } from "./stub-fetch";
 
 Element.prototype.scrollIntoView = () => {};
 afterEach(() => {
@@ -43,5 +44,35 @@ describe("Check again", () => {
     fireEvent.click(screen.getByText("Save"));
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0]).toEqual({ at: new Date("2030-01-02T09:30").toISOString(), note: "The deploy" });
+  });
+
+  // BOS-3434: the row is drawn only when it has something in it; a blocked ticket with no booked check showed the
+  // label "Check again" beside nothing.
+  const bare = (systemState: string) => {
+    const at = new Date().toISOString();
+    const ticket = { id: "t1", title: "Ship it", systemState, risk: "low", projectId: "p1", project: "App", companyId: "c1", assignee: "Engineer", assigneeAgentId: "a1", createdAt: at, lastActivityAt: at, monitorAt: null, monitorNote: null, monitorAttempts: 0, monitorMax: 5, body: "Words", acceptanceCriteria: [] };
+    stubFetchByUrl({
+      "/api/tickets/t1": ticket,
+      "/api/tickets/t1/links": { waitsOn: [], blocks: [], blockedBy: [] },
+      "/api/tickets/t1/messages": { live: null, items: [] },
+      "/api/tickets/t1/*": [],
+      "/api/companies/c1/*": [],
+      "/api/risk-tiers": [],
+    });
+    localStorage.setItem("bossman.ticket.workCollapsed", "0");
+    render(<Ticket id="t1" companies={[company]} />);
+  };
+
+  it("leaves the row out on a blocked ticket with no booked check", async () => {
+    bare("blocked");
+    expect(await screen.findByText("Project")).toBeTruthy();
+    expect(screen.queryByText("Check again")).toBeNull();
+    expect(screen.queryByText("Schedule a check")).toBeNull();
+  });
+
+  it("still offers Schedule a check on an assigned in-progress ticket", async () => {
+    bare("in_progress");
+    expect(await screen.findByText("Schedule a check")).toBeTruthy();
+    expect(screen.getByText("Check again").tagName).toBe("DT");
   });
 });
