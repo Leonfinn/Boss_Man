@@ -588,11 +588,30 @@ export const COST_REPAIR_APPROVED = "cost_repair_3206_apply_anyway";
  */
 export const COST_REPAIR_FIGURES = "cost_repair_3206_figures";
 
+type StoredFigures = { at?: string; months?: CostMonth[]; runsChanged?: number; rowsChanged?: number; runs?: RepricedRun[]; projects?: RepairProject[] };
+
+/**
+ * The figures the readout serves, written once when the correction is done or held (BOS-3415). A correction that has
+ * already passed that point on a server upgraded to this code has its done/held marker but no figures row: there the
+ * marker carries enough to fill one in (both it and the dry run's report name the months; the done marker carries the
+ * applied counts and the held marker its November figure), so the page never falls back to the minutes-long dry run.
+ * Returns null when there is no marker, so the caller knows a fresh dry run is still needed.
+ */
+async function storedFigures(db: Db): Promise<StoredFigures | null> {
+  const [figures] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+  if (figures?.value) return figures.value as StoredFigures;
+  const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_DONE));
+  const [held] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_HELD));
+  const marker = (done ?? held)?.value as { at?: string; months?: CostMonth[] } | undefined;
+  // No marker means the correction has not run yet: only then does the page need a fresh dry run.
+  if (!marker?.months) return null;
+  return { at: marker.at, months: marker.months, runsChanged: 0, rowsChanged: 0, runs: [], projects: [] };
+}
+
 /** What the readout shows for the dry run: the stored figures when the correction has run, else a fresh dry run. */
 export async function repairReadout(db: Db, months?: readonly string[]): Promise<{ report: RepairReport; figuresAt: string | null }> {
   const asked = months ?? [...REPAIR_MONTHS];
-  const [figures] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
-  const v = figures?.value as { at?: string; months?: CostMonth[]; runsChanged?: number; rowsChanged?: number; runs?: RepricedRun[]; projects?: RepairProject[] } | undefined;
+  const v = await storedFigures(db);
   // The stored run names which months its figure covers: a request for another month (or every month) still needs a dry run.
   const covers = !!v?.months && asked.every((m) => v.months!.some((x) => x.month === m));
   if (v?.months && covers) {
@@ -677,11 +696,12 @@ export async function runCostRepairOnce(db: Db, log: (message: string) => void =
     log(`cost repair (BOS-3206) applied: ${applied.runsChanged} runs, ${applied.rowsChanged} rows; ${quota.samplesChanged} quota samples lowered.`);
     // The readout page reads these instead of re-running the dry run on every request (BOS-3415). Written before the
     // done marker: the page and the repair always need it, so losing it to a crash here would otherwise mean minutes of
-    // scans again. No per-run corrections to list: a completed repair leaves no rows to change.
-    await db
-      .insert(settings)
-      .values({ key: COST_REPAIR_FIGURES, value: { at: new Date().toISOString(), months: dry.months, runsChanged: applied.runsChanged, rowsChanged: applied.rowsChanged, runs: [], projects: applied.projects } })
-      .onConflictDoNothing();
+    // scans again. Upsert: a correction applied from a held marker already has that hold's figures stored (they list the
+    // rows still "to change"), so they are replaced. The page keeps showing the report as planned (dryRun true, the
+    // dry run's row counts and per-run corrections), so the owner still reads what the correction was; the rows are now
+    // corrected, so no new dry run would see it, and nothing in the report claims otherwise.
+    const figuresValue = { at: new Date().toISOString(), months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects };
+    await db.insert(settings).values({ key: COST_REPAIR_FIGURES, value: figuresValue }).onConflictDoUpdate({ target: settings.key, set: { value: figuresValue } });
     // The correction is done: both the held marker and the owner's approval are spent, so the held card's closer sees
     // nothing waiting. Written before the done marker so a crash between them re-runs (harmless: the rows are out of scope).
     await db.delete(settings).where(inArray(settings.key, [COST_REPAIR_HELD, COST_REPAIR_APPROVED]));
