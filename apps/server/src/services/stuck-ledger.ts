@@ -30,6 +30,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type AlertInput, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
 import { HANDOVER_KINDS, HANDOVER_RULES, startHandoverKinds, type HandoverKind } from "./stuck-ledger-handover.js";
 import { RUN_KINDS, RUN_RULES, startRunKinds, type RunKind } from "./stuck-ledger-runs.js";
+import { DETECTOR_ACT_BY_MIN, type DetectedFault, type DetectorKind } from "./stuck-ledger-detectors.js";
 import { READBACK_KINDS, READBACK_RULES, readbackStart, startForFeatures, startReadbackKinds, trendUp, trendUpReason, type ReadbackKind } from "./stuck-ledger-readback.js";
 
 /** A detector that keeps its own code but raises through the ledger's one writer (design 3.2, BOS-3249). */
@@ -355,10 +356,10 @@ async function tally(db: Db, companyId: string, kind: string, at: Date, add: Tal
     });
 }
 
-type FaultContext = { kind: ExpectKind | DetectorFaultKind; key: string; expectationId?: string; tallied?: boolean };
+type FaultContext = { kind: ExpectKind | DetectorFaultKind | DetectorKind; key: string; expectationId?: string; tallied?: boolean };
 
-/** The ledger's own fault shape (one deadline kind). */
-export type LedgerFault = { companyId: string; kind: ExpectKind; key: string; ticketId: string | null; evidence: string; fixerAgentId: string | null; blocksOwner: boolean; clearWhen: ClearWhen; expectationId?: string };
+/** The ledger's own fault shape (one deadline kind, or a detector's own: BOS-3345 adds why, about and toOwner for those). */
+export type LedgerFault = { companyId: string; kind: ExpectKind | DetectorKind; key: string; ticketId: string | null; evidence: string; fixerAgentId: string | null; blocksOwner: boolean; clearWhen: ClearWhen; expectationId?: string; /** BOS-3345: the card's "why" line, where a detector keeps its own. */ why?: string; /** BOS-3345: agents the card is about. */ about?: string[]; /** BOS-3345: the card starts with the owner (a detector's own place for it), not with a fixer or the CEO. */ toOwner?: boolean };
 /**
  * A detector that keeps its own alert kind (design 3.2, BOS-3249 build item 4): it keeps the text and options it already
  * had, but raises through the ledger's one writer so its cause's fault key folds and server_status "faults" sees it too.
@@ -416,16 +417,18 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
     await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, groupKey), ne(decisions.status, "open")));
     return deps.alerts.raise({
       companyId: f.companyId,
-      kind: f.blocksOwner ? "fault_owner" : "fault",
+      kind: f.blocksOwner || f.toOwner ? "fault_owner" : "fault",
       question: f.evidence,
       ticketId: f.ticketId,
-      from: "fixer",
-      why: "Boss Man's stuck-work check found it (DR-085)",
-      options: [GOT_IT, NOT_A_FAULT],
+      from: f.toOwner ? "owner" : "fixer",
+      why: f.why ?? "Boss Man's stuck-work check found it (DR-085)",
+      // The owner is not asked to judge whether it was a fault: their card keeps the one answer it always had.
+      options: f.toOwner ? [GOT_IT] : [GOT_IT, NOT_A_FAULT],
       recommended: GOT_IT,
       cause: { faultKey: f.key, faultWords: f.evidence },
       fixerAgentId: f.fixerAgentId,
-      minutes: EXPECT_RULES[f.kind].actByMin,
+      ...(f.about?.length ? { about: f.about } : {}),
+      minutes: f.kind in EXPECT_RULES ? EXPECT_RULES[f.kind as ExpectKind].actByMin : DETECTOR_ACT_BY_MIN[f.kind as DetectorKind],
       clearWhen: [f.clearWhen],
       context: { fault: { kind: f.kind, key: f.key, ...(f.expectationId ? { expectationId: f.expectationId } : {}) } satisfies FaultContext },
     });
@@ -565,8 +568,21 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
     }
   }
 
+  /**
+   * BOS-3345: a detector that keeps its own code raises its card through the ledger (review-holds.ts, idle-slots-alert.ts):
+   * one fault card per key, the key's second find folds into it, and the find is counted in detector_tallies. The CEO is the
+   * fixer (no agent is named), so the card goes to the CEO, or to the owner when the detector says so. The detector has
+   * already judged the fault and holds its own cap (a claimed step, a clock), so the hourly cap does not apply.
+   */
+  async function raiseDetected(f: DetectedFault): Promise<{ id: string } | null> {
+    const card = await raiseFault({ ...f, fixerAgentId: null, blocksOwner: false });
+    await tally(db, f.companyId, f.kind, now(), { checked: 1, found: 1, raised: card ? 1 : 0 });
+    return card;
+  }
+
   return {
     raiseFault,
+    raiseDetected,
 
     /**
      * One pass, every minute on the leader (main.ts). Stored rows only, so a restart or a takeover picks up exactly where
