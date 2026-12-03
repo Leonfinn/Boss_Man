@@ -2266,6 +2266,8 @@ export const activity = pgTable(
     index("activity_company_at").on(t.companyId, t.at),
     // A ticket's merge-line timeline (BOS-769): each event reads the ticket's last row to close an open hold.
     index("activity_merge_line").on(t.ticketId, t.at).where(sql`${t.kind} = 'merge_line'`),
+    // A run's cost read asks whether a cost event was lost (BOS-3313), by the run id inside the detail.
+    index("activity_run_cost_lost").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_cost_lost'`),
   ],
 );
 
