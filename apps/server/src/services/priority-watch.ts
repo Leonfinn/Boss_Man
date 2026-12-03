@@ -23,7 +23,8 @@ import { CHECK_SLOTS_KEY, DEFAULT_CHECK_SLOTS } from "./check-queue.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 import { HELD_AGENT } from "./fair-share.js";
 import { isBackgroundLaneTitle } from "./check-gate.js";
-import { heldTicketIds } from "./review-holds.js";
+import { heldTicketIds, pendingPreflight } from "./review-holds.js";
+import { CI_TIMING } from "./ci-publish.js";
 import { tellOnce, type Told } from "./tell-once.js";
 
 export const PRIORITY_WATCH_REASON = "priority watch";
@@ -47,7 +48,14 @@ export const GO_LIVE_SLOW_MS = 2 * 60 * 60_000;
 /** BOS-1635: an urgent Ready ticket whose wake has waited this long behind its busy agent tells the CEO, once. */
 export const HELD_BUSY_AFTER_MS = 30 * 60_000;
 
-export type Cause = "nothing" | "cut_off" | "moved_back" | "left_line" | "seat_free" | "go_live_slow" | "held_busy";
+/**
+ * BOS-3410: a GitHub CI run the ticket waits for (its CI before review, or the merge copy's CI wait) takes 40 to 50 minutes and
+ * is a step under way. Past this it has outrun its normal limit (the run's own wait gives up at the same ceiling and records
+ * a result), and the CEO is told once.
+ */
+export const CI_RUN_SLOW_MS = CI_TIMING.ceilingMs;
+
+export type Cause = "nothing" | "cut_off" | "moved_back" | "left_line" | "seat_free" | "go_live_slow" | "held_busy" | "ci_slow";
 
 export type Facts = {
   state: string;
@@ -75,6 +83,8 @@ export type Facts = {
   heldBusy?: { agent: string; since: Date; behind: string | null; free: string[]; key: string } | null;
   /** BOS-1717: the ticket's hold is recorded: an open waits-on link or an open system hold. */
   heldOnRecord?: boolean;
+  /** BOS-3410: its GitHub CI before review has started and not ended (check_results rows), and when it started. */
+  githubCi?: { since: Date; commit: string } | null;
 };
 
 export type Verdict = {
@@ -100,6 +110,13 @@ export function judge(f: Facts, now: Date): Verdict {
   if (lineEv && (lineEv.event === "check_queued" || lineEv.event === "check_started")) under.push(`merge check ${lineEv.event === "check_started" ? "running" : "queued"}`);
   if (lineEv && lineEv.event === "hold_started" && (lineEv.hold === "sign_off" || lineEv.hold === "card") && f.openCards) under.push("merge held on an open card");
   if (lineEv && lineEv.event === "hold_started" && lineEv.hold === "waits_on" && f.openWaitsOn) under.push("merge held on a waits-on");
+  // BOS-3410: GitHub's CI run before review, or the merge copy's CI wait (its start row is the newest line row), is running
+  // normally: a step under way for as long as it is inside its limit; past it the CEO is told once (below), not "nothing".
+  const ciRuns: Array<{ what: string; since: Date }> = [];
+  if (f.githubCi) ciRuns.push({ what: `GitHub's CI before review (on ${f.githubCi.commit.slice(0, 8)})`, since: f.githubCi.since });
+  // A start row with no end row for longer than the pre-review hold limit was lost (a restart), as pendingPreflight reads it.
+  if (lineEv?.event === "ci_wait_started" && now.getTime() - lineEv.at.getTime() <= CI_RUN_SLOW_MS + 30 * 60_000) ciRuns.push({ what: "the merge copy's GitHub CI", since: lineEv.at });
+  for (const c of ciRuns) under.push(`${c.what} running since ${c.since.toISOString()}`);
   if (f.openCards) under.push(`${f.openCards} open owner card${f.openCards === 1 ? "" : "s"}`);
   if (f.state === "blocked" && f.openWaitsOn) under.push(`waiting on ${f.openWaitsOn} open blocker${f.openWaitsOn === 1 ? "" : "s"}`);
   if (f.bookedUntil && f.bookedUntil > now) under.push(`a check or date is booked for ${f.bookedUntil.toISOString()}`);
@@ -125,6 +142,10 @@ export function judge(f: Facts, now: Date): Verdict {
   }
   if (waitingSeat && f.seatsFree && now.getTime() - lineEv!.at.getTime() >= QUIET_AFTER_MS) {
     alarms.push({ cause: "seat_free", key: `seat_free:${lineEv!.at.toISOString()}`, text: `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())} for a merge-train seat while a check slot is free` });
+  }
+  for (const c of ciRuns) {
+    const ran = now.getTime() - c.since.getTime();
+    if (ran >= CI_RUN_SLOW_MS) alarms.push({ cause: "ci_slow", key: `ci_slow:${c.since.toISOString()}`, text: `${c.what} has been running ${ageWords(ran)}, past its usual limit of ${ageWords(CI_RUN_SLOW_MS)}; this is the CI run, not a stopped ticket` });
   }
   if (slowGoLive) alarms.push({ cause: "go_live_slow", key: `go_live_slow:${f.goLive!.since!.toISOString()}`, text: `${slowGoLive}; this is the update step, not a stopped ticket` });
   if (f.state === "ready" && f.heldBusy && now.getTime() - f.heldBusy.since.getTime() >= HELD_BUSY_AFTER_MS) {
@@ -214,6 +235,7 @@ export function priorityWatchService(
     const last = lineRows.find((r) => !["hold_ended"].includes((r.detail as { event: string }).event));
     const d = last?.detail as { event: string; hold?: string; to?: string } | undefined;
     const line = last && d && d.event !== "merged" && d.event !== "left" ? { event: d.event, hold: d.hold, at: last.at } : null;
+    const githubCi = await pendingPreflight(db, t.id, at);
     const leftRow = lineRows.find((r) => (r.detail as { event: string }).event === "left" && r.at >= since);
     const stateRows = await db
       .select({ id: activity.id, summary: activity.summary, at: activity.at })
@@ -271,6 +293,7 @@ export function priorityWatchService(
       openWaitsOn,
       bookedUntil: [t.monitorAt, t.blockedUntil].filter((x): x is Date => !!x).sort((a, b) => b.getTime() - a.getTime())[0] ?? null,
       line,
+      githubCi: githubCi ? { since: githubCi.at, commit: githubCi.commit } : null,
       seatsFree: busyJobs < slots,
       lastRun: lastRun ? { id: lastRun.id, outcome: lastRun.outcome, endedAt: lastRun.endedAt } : null,
       movedBack,
