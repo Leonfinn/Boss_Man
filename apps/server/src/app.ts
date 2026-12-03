@@ -2889,7 +2889,7 @@ export async function buildApp(opts: AppOptions) {
 
     owner.post("/api/tickets/:id/dependencies", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      const body = z.object({ ticketId: Uuid.optional(), engagementId: Uuid.optional() }).parse(req.body);
+      const body = z.object({ ticketId: Uuid.optional(), engagementId: Uuid.optional(), until: z.enum(["merged", "done"]).optional(), untilReason: z.string().trim().min(1).max(240).optional() }).parse(req.body);
       return reply.code(201).send(await work.addDependency(id, body));
     });
 

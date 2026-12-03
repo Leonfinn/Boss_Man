@@ -1890,12 +1890,20 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
 
   server.registerTool(
     "link_tickets",
-    { description: "Make one ticket wait on another: ticketId can't start until waitsOnTicketId is done.", inputSchema: { ticketId: z.string().uuid(), waitsOnTicketId: z.string().uuid() } },
-    async ({ ticketId, waitsOnTicketId }) => {
+    {
+      description: "Make one ticket wait on another: ticketId can't start until waitsOnTicketId is merged on main (the default, the same as create_ticket and update_ticket waitsOn), or until it is done with until \"done\". A ticket with an after-merge watch of a day or more is done only when the watch ends, so waiting on it until done needs untilReason (one line, kept on the link); the waiting ticket's assignee is woken once when the other ticket merges, to confirm it still needs done.",
+      inputSchema: {
+        ticketId: z.string().uuid(),
+        waitsOnTicketId: z.string().uuid(),
+        until: z.enum(["merged", "done"]).optional().describe("When the wait ends: the other ticket's merge on main (merged, the default) or its done state (done)."),
+        untilReason: z.string().trim().min(1).max(240).optional().describe("With until done: one line on why the wait must last until done. Required when the other ticket has an after-merge watch of a day or more."),
+      },
+    },
+    async ({ ticketId, waitsOnTicketId, until, untilReason }) => {
       if (!(await ownTicket(ticketId))) return fail("No such ticket in this company.");
       try {
-        await work.addDependency(ticketId, { ticketId: waitsOnTicketId }, scope.agentId);
-        return text(`#/tickets/${ticketId} now waits on #/tickets/${waitsOnTicketId}.`);
+        const dep = await work.addDependency(ticketId, { ticketId: waitsOnTicketId, until, untilReason }, scope.agentId);
+        return text(`#/tickets/${ticketId} now waits on #/tickets/${waitsOnTicketId} until it is ${dep.until}.`);
       } catch (err) {
         return workFail(err);
       }

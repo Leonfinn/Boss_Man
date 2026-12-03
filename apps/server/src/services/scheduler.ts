@@ -2536,6 +2536,36 @@ export function schedulerService(
     },
 
     /**
+     * BOS-3480: a ticket that waits on this one "until done" is told, once, at this one's merge, that the merge happened
+     * and done may be a long way off (an after-merge watch), so its assignee can confirm done is still needed or switch
+     * the link to merged. The row is stamped before the wake, so a second merge of the same ticket (or a second pass) wakes
+     * nobody; nothing here runs on a clock. A waiting ticket already done, or with no assignee, is left alone (the
+     * stamp is still set, so it is never told later).
+     */
+    async confirmDoneLinks(blockerId: string, causedByRunId?: string | null) {
+      const stamped = await db
+        .update(ticketDependencies)
+        .set({ doneConfirmWokenAt: now() })
+        .where(and(eq(ticketDependencies.blockerTicketId, blockerId), eq(ticketDependencies.until, "done"), isNull(ticketDependencies.doneConfirmWokenAt)))
+        .returning({ id: ticketDependencies.id, blockedId: ticketDependencies.blockedTicketId, reason: ticketDependencies.untilReason });
+      if (!stamped.length) return 0;
+      const [blocker] = await db.select({ title: tickets.title, state: tickets.systemState }).from(tickets).where(eq(tickets.id, blockerId));
+      let woken = 0;
+      for (const s of stamped) {
+        const [w] = await db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, s.blockedId));
+        if (!w?.assigneeAgentId || w.state === "done") continue;
+        await this.notify(w.assigneeAgentId, {
+          ticketId: w.id,
+          reason: "unblocked",
+          causedByRunId,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is ${blocker?.state === "done" ? "done" : "not done yet"}, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+        });
+        woken++;
+      }
+      return woken;
+    },
+
+    /**
      * After a ticket's branch merges (BOS-989): dependents that wait on it "until merged" are released the same
      * way as when it is done, so their assignee is woken (BOS-603/742). A dependent waiting until done is left alone
      * by releaseIfUnblocked, which still sees the blocker unfinished.
@@ -2543,6 +2573,7 @@ export function schedulerService(
     async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
       for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
+      await this.confirmDoneLinks(ticketId, causedByRunId);
       // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
       // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
       await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
