@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus } from "../api";
 import { usePoll } from "../hooks";
-import { isMadeUpReading, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, isMadeUpReading, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -260,6 +260,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const [off, setOff] = useState<string[]>(s.source.quotaDisabledWindows ?? []);
   const claude = s.source.provider === "anthropic";
   const synthetic = s.source.provider === "synthetic";
+  const google = s.source.provider === "google";
   const [rank, setRank] = useState<string>(s.source.fallbackRank ? String(s.source.fallbackRank) : "");
   const [secretId, setSecretId] = useState<string>(s.source.secretId ?? "");
   const tokens = usePoll((signal) => (claude ? api<Array<{ id: string; name: string; kind: string }>>("/api/secrets", { signal }) : Promise.resolve([])), 60_000, "secrets-for-funding");
@@ -289,6 +290,12 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
         </span>
       </label>
       {/* The same setting as Claude's extra usage (BOS-227): Synthetic spends paid top-up credit once the weekly allowance is used (BOS-934). */}
+      {/* BOS-3379: a Google subscription never runs on Google's paid AI credits, so it has no extra-usage choice. */}
+      {google ? (
+        <span className="muted" style={{ fontSize: 12 }}>
+          {GOOGLE_NO_CREDITS}
+        </span>
+      ) : (
       <label className="field-stack">
         <span>{synthetic ? "I have top-up credit" : "I have extra usage"}</span>
         <select aria-label={synthetic ? "Top-up credit" : "Extra usage"} className="fill" value={overage} onChange={(e) => setOverage(e.target.value as "pause" | "urgent" | "all")}>
@@ -297,7 +304,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           <option value="all">{synthetic ? "Keep all work running on top-up credit" : "Keep all work running"}</option>
         </select>
       </label>
-      {(synthetic || overage !== "pause") && (
+      )}
+      {!google && (synthetic || overage !== "pause") && (
       <span className="muted" style={{ fontSize: 12 }}>
         {synthetic
           ? overage === "pause"
@@ -329,7 +337,9 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           <span className="muted" style={{ fontSize: 12 }}>
             {s.source.provider === "synthetic"
               ? "These come from Synthetic's own usage reading, checked every 5 minutes. Infinite-mode agents are never held."
-              : "These names come from Claude Code and aren't documented, so Boss Man doesn't guess what each one means."}
+              : google
+                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held only by its own model's limits."
+                : "These names come from Claude Code and aren't documented, so Boss Man doesn't guess what each one means."}
           </span>
         </fieldset>
       )}

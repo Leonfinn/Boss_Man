@@ -6,7 +6,7 @@ import websocket from "@fastify/websocket";
 import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
-import { RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS,SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
@@ -2322,6 +2322,7 @@ export async function buildApp(opts: AppOptions) {
       if (b.provider === "google") {
         const [other] = await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.provider, "google"));
         if (other) return reply.code(409).send({ error: "already_exists", message: `There's already a Google subscription (${other.name}). Google's terms allow one person's subscription, so Boss Man keeps one.` });
+        if (b.quotaOverage && b.quotaOverage !== "pause") return reply.code(400).send({ error: "invalid_request", message: GOOGLE_NO_CREDITS });
       }
       const row = await funding.create({
         name: b.name,
@@ -2352,6 +2353,13 @@ export async function buildApp(opts: AppOptions) {
       if (problem) return reply.code(400).send({ error: "invalid_request", message: problem });
       const badRank = await rankProblem(b.kind ?? cur.kind, b.provider ?? cur.provider, b.fallbackRank === undefined ? cur.fallbackRank : b.fallbackRank, b.secretId ?? cur.secretId);
       if (badRank) return reply.code(400).send({ error: "invalid_request", message: badRank });
+      // BOS-3379: one Google source, and it never runs past its allowance (no Google AI credits), whatever the edit.
+      const google = (b.provider ?? cur.provider) === "google";
+      if (google && cur.provider !== "google") {
+        const [other] = await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.provider, "google"));
+        if (other) return reply.code(409).send({ error: "already_exists", message: `There's already a Google subscription (${other.name}). Google's terms allow one person's subscription, so Boss Man keeps one.` });
+      }
+      if (google && b.quotaOverage && b.quotaOverage !== "pause") return reply.code(400).send({ error: "invalid_request", message: GOOGLE_NO_CREDITS });
       const row = await funding.update(id, {
         name: b.name,
         kind: b.kind,
@@ -2361,7 +2369,7 @@ export async function buildApp(opts: AppOptions) {
         secretId: b.secretId,
         fallbackRank: b.fallbackRank,
         quotaHoldAt: b.quotaHoldAt,
-        quotaOverage: b.quotaOverage,
+        quotaOverage: google ? "pause" : b.quotaOverage,
         quotaDisabledWindows: b.quotaDisabledWindows,
       });
       models.forget(id);

@@ -23,7 +23,7 @@ async function setup(features: string[] = ["antigravity"]) {
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, workspaceRoot: "/ws" });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST" | "DELETE", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
@@ -70,6 +70,25 @@ describe("the Google funding source", () => {
     const again = await c.req("POST", "/api/funding-sources", { name: "Google AI Ultra", kind: "subscription", provider: "google" });
     expect(again.statusCode).toBe(409);
     expect(again.json().message).toMatch(/one person's subscription/);
+    // Turning another source into a second Google one is refused the same way.
+    const other = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/funding-sources/${other.id}`, { provider: "google" })).statusCode).toBe(409);
+  });
+
+  it("never runs past the allowance on Google's paid AI credits, whatever is asked", async () => {
+    const c = (ctx = await setup());
+    const extra = await c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google", quotaOverage: "all" });
+    expect(extra.statusCode).toBe(400);
+    expect(extra.json().message).toMatch(/never runs Google agents on Google's paid AI credits/);
+    const g = await c.google();
+    expect((await c.req("PATCH", `/api/funding-sources/${g.id}`, { quotaOverage: "urgent" })).statusCode).toBe(400);
+    expect((await c.req("PATCH", `/api/funding-sources/${g.id}`, { quotaHoldAt: 0.9, quotaOverage: "pause" })).statusCode).toBe(200);
+    // A source switched to Google is put on "hold at the limit", whatever it had.
+    await c.req("DELETE", `/api/funding-sources/${g.id}`);
+    const was = (await c.req("POST", "/api/funding-sources", { name: "Old plan", kind: "subscription", provider: "anthropic", quotaOverage: "all" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/funding-sources/${was.id}`, { provider: "google" })).statusCode).toBe(200);
+    const [row] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, was.id));
+    expect(row!.quotaOverage).toBe("pause");
   });
 
   it("relays the one-time code to the runner and keeps it nowhere", async () => {

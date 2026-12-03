@@ -64,6 +64,11 @@ export function harnessProviderProblem(harness: string, provider: string): strin
 export type AntigravityGroup = "gemini" | "partner";
 export const antigravityModelGroup = (model: string | null | undefined): AntigravityGroup => (!model || /gemini/i.test(model) ? "gemini" : "partner");
 export const ANTIGRAVITY_GROUP_LABELS: Record<AntigravityGroup, string> = { gemini: "Gemini models", partner: "Claude and GPT models" };
+/**
+ * A Google subscription never runs past its allowance (BOS-3379 plan: Google's paid AI credits stay off), so its card
+ * has no extra-usage choice and the server keeps its hold at "Hold everything at the limit".
+ */
+export const GOOGLE_NO_CREDITS = "A Google subscription always holds work at its limit: Boss Man never runs Google agents on Google's paid AI credits.";
 
 /** OpenCode names a model with its provider as a prefix (`anthropic/claude-sonnet-4-5`), so drop a
  * leading `<provider>/` before judging the family. Another provider's prefix is left in place. */
