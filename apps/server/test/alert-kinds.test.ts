@@ -43,6 +43,7 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/opencode-vacuum.ts", kind: "opencode_vacuum_cut", why: "the OpenCode prune's VACUUM killed at its cap" },
   { file: "services/merge-failures.ts", kind: "merge_failures", why: "the same merge failure, repeatedly (BOS-1461)" },
   { file: "services/cost-check.ts", kind: "cost_out_of_band", why: "a run's cost far from its tokens at list price (BOS-1866)" },
+  { file: "services/cost-check.ts", kind: "unpriced_model", why: "the first run on a funding source whose model has no list price (BOS-3383)" },
   { file: "services/cost-repair.ts", kind: "cost_repair_held", why: "the one-time cost correction held back by its bounds check (BOS-3206)" },
   { file: "services/server-health.ts", kind: "server_memory", why: "the server's memory running high or climbing" },
   { file: "services/server-health.ts", kind: "server_freezes", why: "the server freezing again and again" },

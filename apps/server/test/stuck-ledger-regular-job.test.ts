@@ -32,9 +32,13 @@ async function setup() {
     .returning();
   await db.delete(wakes);
   const advance = (minutes: number) => (clock = new Date(clock.getTime() + minutes * 60_000));
-  // Only this kind's cards: since BOS-3345 the "nothing is running" card (idle_slots) also goes through the ledger as a fault card,
-  // and the injected clock runs past its 30 minutes with the reopened job waiting, so it must not be counted here.
-  const faultCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`, sql`${decisions.context}->'fault'->>'kind' = ${KIND}`));
+  // Only this detector's faults. A test sweep that runs while the reopened job waits also raises the "nothing is running"
+  // card (idle_slots), which since BOS-3345 is a ledger fault too: it is another detector's card, not a regular-job one.
+  const faultCards = () =>
+    db
+      .select()
+      .from(decisions)
+      .where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`, sql`${decisions.context}->'fault'->>'kind' = ${KIND}`));
   const faultWakes = () => db.select().from(wakes).where(eq(wakes.reason, "fault"));
   const ladderOf = async (id: string) => ((await db.select().from(decisions).where(eq(decisions.id, id)))[0]!.context as { ladder: Ladder }).ladder;
   const row = async () => (await db.select().from(tickets).where(eq(tickets.id, job!.id)))[0]!;
