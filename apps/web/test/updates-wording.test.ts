@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { atTime, checkSentence, drainTiming, deployerLine, historyTag, historyWhat, inAbout, isReplaced, runsSentence, waitCancelLabel, waitLine, wrapUpFor, type DeployWaitView, type HistoryRow, type RunnerCheckView, type SelfDeployView, type WrapUpRun } from "../src/pages/settings/updates";
+import { atTime, checkSentence, drainTiming, deployerLine, historyReason, historyTag, historyWhat, inAbout, isReplaced, runsSentence, waitCancelLabel, waitLine, wrapUpFor, type DeployWaitView, type HistoryRow, type RunnerCheckView, type SelfDeployView, type WrapUpRun } from "../src/pages/settings/updates";
 import { when } from "../src/pages/Runs";
 
 // BOS-1846: the sentences the owner reads in Settings → Updates, pinned with a fixed clock. Clock times are built
@@ -133,6 +133,30 @@ describe("isReplaced", () => {
     expect(isReplaced("the build failed")).toBe(false);
     expect(isReplaced(null)).toBe(false);
     expect(isReplaced(undefined)).toBe(false);
+  });
+});
+
+describe("historyReason (BOS-3435)", () => {
+  const row = (over: Partial<HistoryRow> = {}): HistoryRow => ({ id: "h", target: "server", commit: "0123456789abcdef", changes: 0, result: "failed", message: "the build failed", at: iso(0), ...over });
+  it("a failed, switched-back or rejected-as-failed row shows its recorded message", () => {
+    expect(historyReason(row())).toBe("Boss Man recorded: the build failed");
+    expect(historyReason(row({ result: "rolled_back" }))).toBe("Boss Man recorded: the build failed");
+    expect(historyReason(row({ result: "rejected" }))).toBe("Boss Man recorded: the build failed");
+  });
+  it("a failed row with no recorded message says so instead of showing nothing", () => {
+    expect(historyReason(row({ message: null }))).toBe("No reason was recorded");
+    expect(historyReason(row({ message: "  \n ", result: "rolled_back" }))).toBe("No reason was recorded");
+  });
+  it("shows nothing on a row that did not fail (Live, Done, Replaced, Waiting for you, Waiting, Cancelled)", () => {
+    for (const result of ["deployed", "nothing_new", "replaced", "by_hand", "cancelled", "not_sent", "unknown", null]) {
+      expect(historyReason(row({ result, message: "some text" }))).toBeNull();
+      expect(historyReason(row({ result, message: null }))).toBeNull();
+    }
+    expect(historyReason(row({ target: "runner", result: "deployed", message: "ok" }))).toBeNull();
+    expect(historyReason(row({ result: "rejected", message: "Commit abc123 is not on main any more" }))).toBeNull();
+  });
+  it("keeps the whole text of raw tool output and folds line breaks into one line", () => {
+    expect(historyReason(row({ message: `first line\n  second\tline\n${"x".repeat(200)}` }))).toBe(`Boss Man recorded: first line second line ${"x".repeat(200)}`);
   });
 });
 
