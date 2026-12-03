@@ -165,6 +165,57 @@ describe("ready-supply-low (criteria 1 and 2)", () => {
     expect(await ctx.faultCards()).toHaveLength(1);
   });
 
+  it("the planner answers the card while the gap remains: over 2 hours no new entry and nobody is woken; a newly idle builder starts a new entry", async () => {
+    const { florence } = await dryReady();
+    await ctx.built.ledger.pass();
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    expect(await ctx.faultWakes(florence.id)).toHaveLength(1);
+    // Florence answers "none fits" (the card is answered, so its key no longer holds a new raise) and Ready stays dry.
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.id, card!.id));
+    const rows = () => ctx.db.select().from(expectations).where(eq(expectations.kind, "ready-supply-low"));
+    for (let i = 0; i < 24; i++) {
+      ctx.advance(5);
+      await ctx.built.ledger.pass();
+      await ctx.built.alerts.sweep();
+    }
+    expect(await rows()).toHaveLength(1);
+    expect(await ctx.faultCards()).toHaveLength(1);
+    expect(await ctx.faultWakes(florence.id)).toHaveLength(1);
+    expect(await ctx.faultWakes(ctx.ceo.id)).toHaveLength(0);
+    // A builder who was not waiting before is idle now: new information, so a new entry, and after 10 minutes a new card.
+    await ctx.hire("Eve", "engineer");
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect(await rows()).toHaveLength(2);
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(2);
+    const fresh = cards.find((c) => c.status === "open")!;
+    expect(fresh.question).toContain("Eve");
+    expect(fresh.forAgentId).toBe(florence.id);
+  });
+
+  it("an answered card's gap that closes and reopens is a new episode", async () => {
+    await dryReady();
+    await ctx.built.ledger.pass();
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.id, card!.id));
+    for (const title of ["One", "Two", "Three", "Four"]) await ctx.ticket(title, "ready", null);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    await ctx.db.delete(tickets).where(and(eq(tickets.companyId, ctx.companyId), eq(tickets.systemState, "ready")));
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(2);
+  });
+
   it("with no product manager the card goes to the CEO; the owner is never asked", async () => {
     const { florence } = await dryReady();
     await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, florence.id));

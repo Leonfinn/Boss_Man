@@ -14,10 +14,12 @@
  * Supply below demand for 10 minutes raises one fault keyed per company. Its fixer is the company's product manager, who
  * refills Ready; the ledger's act-by climb (30 minutes) moves it to the CEO once, and a further find folds into the open card
  * and wakes nobody. It clears when supply meets demand, or nobody is waiting. The owner is never asked.
+ * The episode is the gap, not the card: once a card was raised, an answered card does not start a new row while the same builders
+ * still wait (the planner who said "none fits" is not woken again); a gap that closes and reopens, or a builder newly idle, does.
  *
  * Imports only TYPES from stuck-ledger.ts (no runtime cycle).
  */
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { inWorkingHours, isInfiniteModel, parkedOnPurpose } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -133,11 +135,27 @@ export async function startSupplyKinds(db: Db, at: Date): Promise<SupplyStart[]>
       .select({ id: expectations.id })
       .from(expectations)
       .where(and(eq(expectations.kind, "ready-supply-low"), eq(expectations.companyId, companyId), isNull(expectations.metAt), isNull(expectations.faultId)));
+    // The episode is the gap, not the card: a row that raised a card stays the company's episode (faultId set, metAt null) until a
+    // pass sees the gap closed. Without this, a planner who answers "none fits" frees the card's key and the next pass would start a
+    // new row and wake them again 10 minutes later (BOS-3438 design 3a).
+    const raised = await db
+      .select({ id: expectations.id, subjectRef: expectations.subjectRef, card: decisions.status })
+      .from(expectations)
+      .innerJoin(decisions, eq(decisions.id, expectations.faultId))
+      .where(and(eq(expectations.kind, "ready-supply-low"), eq(expectations.companyId, companyId), isNull(expectations.metAt), isNotNull(expectations.faultId)));
+    // A card withdrawn by the ledger itself means supply met demand: that gap is over even if no pass saw it close.
+    const cleared = raised.filter((e) => e.card === "withdrawn");
+    if (cleared.length) await db.update(expectations).set({ metAt: at }).where(inArray(expectations.id, cleared.map((e) => e.id)));
+    const episodes = raised.filter((e) => e.card !== "withdrawn");
     if (!gap) {
-      if (open.length) await db.update(expectations).set({ metAt: at }).where(inArray(expectations.id, open.map((o) => o.id)));
+      const closing = [...open, ...episodes];
+      if (closing.length) await db.update(expectations).set({ metAt: at }).where(inArray(expectations.id, closing.map((o) => o.id)));
       continue;
     }
     if (open.length) continue;
+    // Quiet while the same builders still wait; a builder idle now who the episode's row did not name is new information.
+    const known = new Set(episodes.flatMap((e) => (e.subjectRef as SupplyRef).demand ?? []));
+    if (episodes.length && r.demand.every((n) => known.has(n))) continue;
     // A card for the same key still open (raised, not yet answered or cleared): a second find folds into it, so no new row.
     const key = `ready-supply-low:${companyId}`;
     const [card] = await db
@@ -146,6 +164,8 @@ export async function startSupplyKinds(db: Db, at: Date): Promise<SupplyStart[]>
       .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->'fault'->>'key' = ${key}`))
       .limit(1);
     if (card) continue;
+    // A new episode replaces the answered one, so the answered row stops counting as the latest.
+    if (episodes.length) await db.update(expectations).set({ metAt: at }).where(inArray(expectations.id, episodes.map((e) => e.id)));
     out.push({ companyId, kind: "ready-supply-low", subject: companyId, ref: { demand: r.demand, supply: r.supply, inReview: r.inReview } satisfies SupplyRef, startedAt: at });
   }
   return out;
