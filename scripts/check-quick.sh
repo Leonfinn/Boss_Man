@@ -533,6 +533,40 @@ removed_tests_in() { # removed_tests_in <package dir>: its picked files, relativ
 removed_tests="" removed_notes=""
 [ -n "${BOSSMAN_FULL_CHECK_NEXT:-}" ] || removed_pick
 
+# BOS-3411: server tests that call a route the branch changes, by method and path. BOS-3335 added a confirm step to
+# PATCH /api/agents/:id; dashboard.test.ts PATCHes an agent through app.ts (a hub, so no related or near run reaches it) and
+# GitHub failed it after three approvals. scripts/route-tests.mjs says which routes changed (a handler the diff touches, or one
+# calling a changed export of a service its file imports) and which server test files call them. A test already in the
+# server's related run or the removed-string pick is left out (it runs anyway); at most CHECK_QUICK_ROUTE_MAX (default 40),
+# the ones calling the most changed routes first, and the log says when the cap cut some. They run in the slot, on a hand run
+# and at the gate alike. If the script fails, the log says so and nothing is picked (GitHub still runs every test).
+route_pick() { # sets route_tests ("<file under apps/server>\t<route>\t<why>" per file) and route_notes (lines for the log)
+  local out rel have total
+  route_tests="" route_notes=""
+  has '^apps/server/src/' || return 0
+  out="$(node scripts/route-tests.mjs "$base" 2>&1)" || {
+    route_notes="could not work out the routes the branch changes: $(tail -n 1 <<<"$out")"$'\n'
+    return 0
+  }
+  [ -n "$out" ] || return 0
+  have="$(removed_tests_in apps/server)"
+  rel="$(related_list apps/server)"
+  if [ -n "$rel" ] && ! broad "$rel" apps/server; then have="$have"$'\n'"$rel"; fi
+  # One line per file: how many changed routes it calls, the file, the first route and why; most first, then by path.
+  out="$(awk -F'\t' 'NR == FNR { if ($0 != "") have[$0] = 1; next }
+      ($1 in have) { next }
+      { n[$1]++; if (!($1 in first)) first[$1] = $2 "\t" $3 }
+      END { for (f in n) printf "%d\t%s\t%s\n", n[f], f, first[f] }' <(printf '#\n%s\n' "$have") - <<<"$out" | sort -t$'\t' -k1,1nr -k2,2)"
+  [ -n "$out" ] || return 0
+  total="$(grep -c . <<<"$out")"
+  route_tests="$(head -n "${CHECK_QUICK_ROUTE_MAX:-40}" <<<"$out" | cut -f2-)"
+  [ "$total" -le "${CHECK_QUICK_ROUTE_MAX:-40}" ] \
+    || route_notes="${route_notes}cap hit: $total server test files call a changed route, running the first ${CHECK_QUICK_ROUTE_MAX:-40} (CHECK_QUICK_ROUTE_MAX)"$'\n'
+  return 0
+}
+route_tests="" route_notes=""
+[ -n "${BOSSMAN_FULL_CHECK_NEXT:-}" ] || route_pick
+
 if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   # Runs inside the check slot (started by check-all.sh below): exits non-zero when a step failed, with no summary line.
   export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=2048}"
@@ -563,6 +597,12 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     step "tests naming a string the branch removed ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
   done
+  # BOS-3411: the server tests that call a route the branch changes (listed with their routes before the slot wait).
+  if [ -n "$route_tests" ]; then
+    files="$(cut -f1 <<<"$route_tests")"
+    # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+    step "server tests calling a changed route ($(grep -c . <<<"$files") files)" pnpm --filter @boss-man/server exec vitest run $files
+  fi
   # Whole-repo tests (BOS-1732) the related list can't reach: one vitest run per package, from its package folder (same slot,
   # its setup files apply). Named files, so vitest-guard accepts it inside the slot.
   if whole_repo_on; then
@@ -615,6 +655,13 @@ if [ -n "$removed_tests" ] || [ -n "$removed_notes" ]; then
   [ -z "$removed_tests" ] || while IFS=$'\t' read -r f s; do printf '      %s  ("%s")\n' "$f" "$s"; done <<<"$removed_tests"
   [ -z "$removed_notes" ] || { grep . <<<"$removed_notes" | sed 's/^/      /'; }
   [ -z "$removed_tests" ] || need_slot=1
+fi
+# BOS-3411: name each server test picked for a changed route, the route and why it counts as changed; they run in the slot.
+if [ -n "$route_tests" ] || [ -n "$route_notes" ]; then
+  echo "INFO  server tests that call a route the branch changes: $(grep -c . <<<"$route_tests" || true) to run"
+  [ -z "$route_tests" ] || while IFS=$'\t' read -r f r w; do printf '      apps/server/%s  (%s: %s)\n' "$f" "$r" "$w"; done <<<"$route_tests"
+  [ -z "$route_notes" ] || { grep . <<<"$route_notes" | sed 's/^/      /'; }
+  [ -z "$route_tests" ] || need_slot=1
 fi
 # BOS-2286: a change outside the packages only (a compose or deploy file) touches no package, but a whole-repo test that names
 # the changed file must still run, in the slot like the others.
