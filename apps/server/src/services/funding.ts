@@ -173,8 +173,9 @@ function toWindow(p: PolicyRow, source: FundingRow | undefined): BudgetWindow {
  * only sums priced runs would otherwise read "ok" for an agent on an unpriced model, which can never trip it. A run is
  * unpriced when its own end check says `skipped:no_list_price` (the same rule the Funding card's `unpricedRuns` uses,
  * BOS-3377). Scope follows the policy: company by the run's company, project by the run's ticket's project, agent by the
- * run's agent, instance by every run. A policy tied to a funding source counts only that source's runs: the one its cost
- * events name, or the agent's own source for a run with no cost row (a tokens-only run), matching `unpricedRuns`.
+ * run's agent, instance by every run. A policy tied to a funding source counts only that source's runs, by the account the
+ * run itself records (`servedBy`: its own account, else its cost rows), the same reader every money figure uses (BOS-3390),
+ * not the agent's "Paid from" setting, which is where its NEXT run goes.
  */
 export async function unpricedRunsInScope(db: Db, p: PolicyRow, window: BudgetWindow, now: Date): Promise<{ runs: number; models: string[] }> {
   const bounds = windowBounds(window, now);
@@ -191,7 +192,6 @@ export async function unpricedRunsInScope(db: Db, p: PolicyRow, window: BudgetWi
   const rows = await db
     .select({ model: runs.model })
     .from(runs)
-    .leftJoin(agents, eq(agents.id, runs.agentId))
     .leftJoin(tickets, eq(tickets.id, runs.ticketId))
     .where(
       and(
@@ -199,11 +199,7 @@ export async function unpricedRunsInScope(db: Db, p: PolicyRow, window: BudgetWi
         ...(before ? [before] : []),
         eq(runs.costCheck, "skipped:no_list_price"),
         ...(scope ? [scope] : []),
-        ...(p.fundingSourceId
-          ? [
-              sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${p.fundingSourceId} and ${costEvents.runId} is not null) or (${agents.fundingSourceId} = ${p.fundingSourceId} and ${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)))`,
-            ]
-          : []),
+        ...(p.fundingSourceId ? [servedBy(p.fundingSourceId)] : []),
       ),
     );
   if (!rows.length) return { runs: 0, models: [] };
