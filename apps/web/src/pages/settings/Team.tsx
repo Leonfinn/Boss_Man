@@ -336,7 +336,6 @@ function PastVersions({ companyId, busy, reloadKey, onPutBack }: { companyId: st
   );
 }
 
-/** Standing rules (BOS-353): what every agent reads at the start of every run. The owner can edit, clear or undo them here; agents cannot. */
 /** The live "N of 6,000" line under the rules editor (BOS-3463). Counts the text the way it is saved: trimmed, one newline per line break. */
 export function RulesCounter({ text, max }: { text: string; max: number }) {
   const used = text.replace(/\r\n/g, "\n").trim().length;
@@ -349,6 +348,7 @@ export function RulesCounter({ text, max }: { text: string; max: number }) {
   );
 }
 
+/** Standing rules (BOS-353): what every agent reads at the start of every run. The owner can edit, clear or undo them here; agents cannot. */
 export function StandingRules({ company, onChanged }: { company: Company; onChanged: () => void }) {
   type Rules = { text: string; by: string | null; at: string | null; max: number };
   const [rules, setRules] = useState<Rules | null>(null);

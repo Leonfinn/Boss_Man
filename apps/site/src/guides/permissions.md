@@ -63,4 +63,4 @@ The **Agent fence** keeps agents away from the runner's key and the company's gi
 
 ## Standing rules
 
-Standing rules are different. They are a block of text, up to 2,000 characters, that every agent reads at the start of each run, such as "never write a token to a file". Edit them under **Settings > Team and CEO**.
+Standing rules are different. They are a block of text, up to 6,000 characters, that every agent reads at the start of each run, such as "never write a token to a file". Edit them under **Settings > Team and CEO**.
