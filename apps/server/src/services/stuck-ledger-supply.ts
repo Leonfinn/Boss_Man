@@ -5,8 +5,8 @@
  * Every other alarm keys on the symptom (an idle agent, sweeps.ts askCeoForWork) and goes to the CEO; none counts the supply
  * that runs out ahead of it, and none tells the person who refills it. This kind does, from stored rows only:
  *
- * - demand: builders (an engineer, senior-developer or infra template, on any model and at any hour, so a background builder
- *   or one outside their working hours counts; a paused or retired one does not) who have nothing to work on now: no Ready or In progress ticket they can move, no live run, no review owed.
+ * - demand: builders (an engineer, senior-developer or infra template, on any model, so a background builder counts; not a paused
+ *   or retired one, nor one outside the working hours the owner set on it, since Boss Man will not start it) who have nothing to work on now: no Ready or In progress ticket they can move, no live run, no review owed.
  *   That includes one whose only ticket waits in Review, since they are idle as soon as it merges.
  * - supply: Ready tickets nobody has been given yet that could start now (no open blocker, not parked on purpose).
  *   An assigned Ready ticket is not spare: it already belongs to a builder who is therefore not in demand.
@@ -21,7 +21,7 @@
  */
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { parkedOnPurpose } from "@boss-man/shared";
+import { inWorkingHours, parkedOnPurpose } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, expectations, reviewRequests, runs, tickets } from "../db/schema.js";
 import { nothingToDoFor } from "./agent-wip.js";
@@ -48,13 +48,16 @@ export type SupplyReading = { demand: string[]; supply: number; inReview: number
 export async function readSupply(db: Db, companyId: string, at: Date): Promise<SupplyReading> {
   const [c] = await db.select({ paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
   if (!c || c.paused) return { demand: [], supply: 0, inReview: 0 };
-  // Any model and any hour (the owner's ruling, 3 Dec: no difference between day and night): a background builder or one outside
-  // their working hours waits for work like any other, so none is filtered out here.
-  const builders = await db
-    .select({ id: agents.id, name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), eq(agents.role, "worker"), eq(agents.paused, false), isNull(agents.retiredAt), inArray(agents.template, [...BUILDER_TEMPLATES])))
-    .orderBy(agents.name);
+  // Any model, any hour (the owner's ruling, 3 Dec: no difference between day and night): a background builder takes the same Ready
+  // pile, so it counts. Only an agent outside the working hours the owner set on it is left out, since Boss Man will not start it;
+  // with no hours set it counts at every hour.
+  const builders = (
+    await db
+      .select({ id: agents.id, name: agents.name, workingHours: agents.workingHours })
+      .from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.role, "worker"), eq(agents.paused, false), isNull(agents.retiredAt), inArray(agents.template, [...BUILDER_TEMPLATES])))
+      .orderBy(agents.name)
+  ).filter((a) => inWorkingHours(at, a.workingHours));
   if (!builders.length) return { demand: [], supply: 0, inReview: 0 };
   const ids = builders.map((b) => b.id);
   const mine = alias(tickets, "mine");

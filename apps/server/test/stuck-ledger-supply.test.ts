@@ -274,15 +274,17 @@ describe("what counts as supply and as demand", () => {
     expect(await readSupply(ctx.db, ctx.companyId, clock)).toMatchObject({ demand: ["Dan"], supply: 1 });
   });
 
-  it("a builder on a background model or outside their working hours is demand, at any hour; a paused one or a non-builder template is not", async () => {
+  it("a builder on a background model is demand, with no hours set at any hour; one outside the hours the owner set, a paused one or a non-builder template is not", async () => {
     await ctx.hire("Night", "engineer", { workingHours: { days: [0, 1, 2, 3, 4, 5, 6], start: "20:00", end: "22:00", timeZone: "UTC" } });
     await ctx.hire("Day", "engineer", { workingHours: { days: [0, 1, 2, 3, 4, 5, 6], start: "08:00", end: "18:00", timeZone: "UTC" } });
     await ctx.hire("Basil", "engineer", { model: "infinite:small:vision" });
     await ctx.hire("Pat", "engineer", { paused: true });
     await ctx.hire("Wren", "writer");
-    expect((await readSupply(ctx.db, ctx.companyId, clock)).demand).toEqual(["Basil", "Day", "Night"]);
-    // At 03:00 (outside both windows) the same three still wait.
-    expect((await readSupply(ctx.db, ctx.companyId, new Date("2026-12-02T03:00:00Z"))).demand).toEqual(["Basil", "Day", "Night"]);
+    // At 14:00 "Night" (works 20:00-22:00) is outside the hours the owner set; Basil has none set, so counts.
+    expect((await readSupply(ctx.db, ctx.companyId, clock)).demand).toEqual(["Basil", "Day"]);
+    // At 03:00 only the one with no hours set counts, whatever its model.
+    expect((await readSupply(ctx.db, ctx.companyId, new Date("2026-12-02T03:00:00Z"))).demand).toEqual(["Basil"]);
+    expect((await readSupply(ctx.db, ctx.companyId, new Date("2026-12-02T21:00:00Z"))).demand).toEqual(["Basil", "Night"]);
     expect(BUILDER_TEMPLATES).toEqual(["engineer", "senior-dev", "senior-infra"]);
   });
 
