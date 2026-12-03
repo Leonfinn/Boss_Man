@@ -65,4 +65,22 @@ mkstub 0
     DOCKER_LOGIN_USERNAME='' DOCKER_LOGIN_PASSWORD=x bash "$script" ) >"$t/out" 2>&1 && fail "an empty username passed"
 [ -f "$t/count" ] && fail "docker was called with no username"
 
+# The token never reaches the log, on success or after every retry failed (BOS-3412).
+mkstub 2
+run ghcr.io || fail "retry run failed: $(cat "$t/out")"
+grep -q "s3cr3t" "$t/out" && fail "the token was printed on a successful retry"
+mkstub 999
+run ghcr.io && fail "a permanent failure passed"
+grep -q "s3cr3t" "$t/out" && fail "the token was printed after every retry failed"
+
+# Every workflow logs in through this script, so a registry EOF is retried everywhere and the copies can't drift
+# (BOS-3412: release.yml and install-test.yml still used docker/login-action, which tries once). Comment lines are skipped.
+wf="$here/../.github/workflows"
+[ -d "$wf" ] || fail "no workflows folder at $wf"
+bare="$(grep -nE '^[^#]*(docker/login-action|docker login)' "$wf"/*.yml || true)"
+[ -z "$bare" ] || fail "a workflow logs in to a registry without scripts/docker-login.sh (no retry): $bare"
+for f in publish.yml release.yml install-test.yml; do
+  grep -q 'run: scripts/docker-login.sh$' "$wf/$f" || fail "$f does not log in through scripts/docker-login.sh"
+done
+
 echo "docker-login.test.sh: ok"
