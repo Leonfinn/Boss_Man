@@ -2,7 +2,7 @@
 // Before this the run history blanked the wake reason of a run on a ticket, and nothing said whether a run only looked.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
@@ -15,7 +15,10 @@ import { issueRunToken } from "../src/mcp.js";
 import { runChange, recordRunChange, type RunChange } from "../src/services/run-changes.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+/** The server's clock for a test that needs to move time (the stuck-work ledger waits minutes); null is the real clock. */
+let clock: Date | null = null;
 afterEach(async () => {
+  clock = null;
   await ctx?.app.close();
   await ctx?.close();
   ctx = undefined;
@@ -23,7 +26,7 @@ afterEach(async () => {
 
 async function setup() {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, wikiBatchMs: 0 }, workspaceRoot: "/ws" });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, wikiBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock ?? new Date() });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -80,6 +83,89 @@ describe("every run keeps its wake reason, ticket runs included", () => {
     // The run history already blanked `origin` for a run on a ticket; the wake reason is its own field.
     expect(hist.find((r) => r.id === start.runId)).toMatchObject({ wakeReason: "assigned", changedAnything: false, origin: null, ticket: expect.stringMatching(/\d+$/) });
     await ceo.close();
+  });
+
+  it("stores the wake reason of runs started by a nudge, a booked check and a stuck-work start, and the history shows each", async () => {
+    clock = new Date("2026-12-01T14:00:00Z");
+    const c = (ctx = await setup());
+    const before = new Date(clock.getTime() - 24 * 3_600_000);
+    const mk = async (title: string, state: "ready" | "in_progress", extra: Partial<typeof tickets.$inferInsert> = {}) =>
+      (await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title, systemState: state, assigneeAgentId: c.worker.id, stateChangedAt: before, lastActivityAt: before, ...extra }).returning())[0]!;
+    const finish = async () => {
+      const start = startsOf(c).at(-1)!;
+      await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+      return start.runId;
+    };
+    await c.db.delete(wakes);
+
+    // 1. A nudge from the CEO about the ticket.
+    const nudged = await mk("Nudged work", "in_progress");
+    const ceo = await c.mcp(c.ceo.id);
+    expect(textOf(await ceo.callTool({ name: "nudge", arguments: { agent: "Engineer", ticketId: nudged.id, why: "look at this" } }))).toMatch(/^Nudged/);
+    await ceo.close();
+    // The CEO's own run (the row its tool token needed) is over, so it holds no slot against the ledger's start below.
+    await c.db.update(runs).set({ endedAt: new Date() }).where(and(eq(runs.agentId, c.ceo.id), isNull(runs.endedAt)));
+    await c.scheduler.tick();
+    const byNudge = await finish();
+
+    // 2. A check the agent booked on its ticket (schedule_check) coming due.
+    const booked = await mk("Booked work", "in_progress", { monitorAt: new Date(clock.getTime() - 60_000), monitorNote: "re-read the build", monitorMax: 3 });
+    await c.scheduler.slow();
+    await c.scheduler.tick();
+    const byCheck = await finish();
+
+    // 3. The stuck-work ledger starts a Ready ticket nobody started (it waits 2 minutes before it acts).
+    // The first two are finished, so the Engineer has nothing else in progress to hold a new start back.
+    await c.db.update(tickets).set({ systemState: "done" }).where(inArray(tickets.id, [nudged.id, booked.id]));
+    const idle = await mk("Idle ready work", "ready");
+    await c.ledger.pass();
+    clock = new Date(clock.getTime() + 2 * 60_000);
+    await c.ledger.pass();
+    await c.scheduler.tick();
+    const byLedger = await finish();
+
+    const reasons = await c.db.select({ id: runs.id, ticketId: runs.ticketId, origin: runs.origin }).from(runs);
+    expect(reasons.find((r) => r.id === byNudge)).toMatchObject({ ticketId: nudged.id, origin: "nudge" });
+    expect(reasons.find((r) => r.id === byCheck)).toMatchObject({ ticketId: booked.id, origin: "check due" });
+    expect(reasons.find((r) => r.id === byLedger)).toMatchObject({ ticketId: idle.id, origin: "idle slot" });
+
+    // The history says it for runs on a ticket too, and the wake row is the same reason.
+    const reader = await c.mcp(c.ceo.id);
+    clock = null;
+    const hist = JSON.parse(textOf(await reader.callTool({ name: "runs", arguments: { action: "history", from: "2026-11-30", to: "2026-12-02" } }))) as Array<{ id: string; wakeReason: string | null; ticket: string | null }>;
+    for (const [id, reason] of [[byNudge, "nudge"], [byCheck, "check due"], [byLedger, "idle slot"]] as const) expect(hist.find((r) => r.id === id)).toMatchObject({ wakeReason: reason, ticket: expect.stringMatching(/\d+$/) });
+    const wakeRows = JSON.parse(textOf(await reader.callTool({ name: "runs", arguments: { action: "wakes", from: "2026-11-30" } }))).wakes as Array<{ reason: string; runId: string | null }>;
+    for (const [id, reason] of [[byNudge, "nudge"], [byCheck, "check due"], [byLedger, "idle slot"]] as const) expect(wakeRows.find((w) => w.runId === id)).toMatchObject({ reason });
+    await reader.close();
+  });
+
+  it("sets changedAnything true, true, true and false for a run that moves its ticket, one that only replies, one that only writes the wiki and one that does none of these", async () => {
+    const c = (ctx = await setup());
+    const asRun = async (agentId: string, runId: string) => {
+      const token = await issueRunToken(c.db, { companyId: c.company.id, agentId, runId });
+      const client = new Client({ name: "t", version: "0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(c.app.server.address() as { port: number }).port}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+      return client;
+    };
+    // Each run is the Engineer's on its own ticket, started the way the CEO's assignment starts it.
+    const runOnNewTicket = async (title: string, act: (m: Client, ticketId: string) => Promise<unknown>) => {
+      const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title })).json() as { id: string };
+      await assignAndWake(c, t.id);
+      await c.scheduler.tick();
+      const start = startsOf(c).at(-1)!;
+      const m = await asRun(c.worker.id, start.runId);
+      await act(m, t.id);
+      await m.close();
+      await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
+      return (await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]!;
+    };
+    const ok = (r: unknown) => expect((r as { isError?: boolean }).isError, textOf(r)).toBeFalsy();
+
+    const none = await runOnNewTicket("Only looks", async () => undefined);
+    const replies = await runOnNewTicket("Only replies", async (m, id) => ok(await m.callTool({ name: "ticket_reply", arguments: { ticketId: id, text: "Looked at it; nothing to do yet." } })));
+    const wiki = await runOnNewTicket("Only writes the wiki", async (m, id) => ok(await m.callTool({ name: "wiki", arguments: { action: "write", slug: "notes/bos-3441", title: "Notes", body: "A note.", ticketId: id } })));
+    const moves = await runOnNewTicket("Moves its ticket", async (m, id) => ok(await m.callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "blocked", summary: "Waiting for the nightly build.",blocked_until: new Date(Date.now() + 3_600_000).toISOString(), blocked_reason: "owner answer" } })));
+    expect([moves.changedAnything, replies.changedAnything, wiki.changedAnything, none.changedAnything]).toEqual([true, true, true, false]);
   });
 
   it("sets changedAnything true when the run replied on its ticket before it ended", async () => {
