@@ -24,7 +24,7 @@ import {
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { notRecorded, servedBy } from "./served-account.js";
-import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings } from "../db/schema.js";
+import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
 /** One row of provider_usage_readings. */
@@ -166,6 +166,48 @@ function toWindow(p: PolicyRow, source: FundingRow | undefined): BudgetWindow {
       // A billing-cycle budget follows its funding source's cycle; without one it falls back to calendar months.
       return source?.cycleAnchor ? { kind: "billing_cycle", anchor: source.cycleAnchor } : { kind: "calendar_month" };
   }
+}
+
+/**
+ * Runs inside a budget policy's window whose model has no price, so their cost is not counted (BOS-3382). A cap that
+ * only sums priced runs would otherwise read "ok" for an agent on an unpriced model, which can never trip it. A run is
+ * unpriced when its own end check says `skipped:no_list_price` (the same rule the Funding card's `unpricedRuns` uses,
+ * BOS-3377). Scope follows the policy: company by the run's company, project by the run's ticket's project, agent by the
+ * run's agent, instance by every run. A policy tied to a funding source counts only that source's runs: the one its cost
+ * events name, or the agent's own source for a run with no cost row (a tokens-only run), matching `unpricedRuns`.
+ */
+export async function unpricedRunsInScope(db: Db, p: PolicyRow, window: BudgetWindow, now: Date): Promise<{ runs: number; models: string[] }> {
+  const bounds = windowBounds(window, now);
+  const after = bounds.start ? gte(runs.startedAt, bounds.start) : undefined;
+  const before = bounds.end ? lt(runs.startedAt, bounds.end) : undefined;
+  const scope =
+    p.scopeKind === "instance"
+      ? undefined
+      : p.scopeKind === "company"
+        ? eq(runs.companyId, p.scopeId)
+        : p.scopeKind === "project"
+          ? eq(tickets.projectId, p.scopeId)
+          : eq(runs.agentId, p.scopeId);
+  const rows = await db
+    .select({ model: runs.model })
+    .from(runs)
+    .leftJoin(agents, eq(agents.id, runs.agentId))
+    .leftJoin(tickets, eq(tickets.id, runs.ticketId))
+    .where(
+      and(
+        ...(after ? [after] : []),
+        ...(before ? [before] : []),
+        eq(runs.costCheck, "skipped:no_list_price"),
+        ...(scope ? [scope] : []),
+        ...(p.fundingSourceId
+          ? [
+              sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${p.fundingSourceId} and ${costEvents.runId} is not null) or (${agents.fundingSourceId} = ${p.fundingSourceId} and ${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)))`,
+            ]
+          : []),
+      ),
+    );
+  if (!rows.length) return { runs: 0, models: [] };
+  return { runs: rows.length, models: [...new Set(rows.map((r) => r.model ?? "unknown model"))].sort() };
 }
 
 export function fundingService(db: Db, deps: FundingDeps = {}) {
@@ -979,9 +1021,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         const source = p.fundingSourceId ? sources.get(p.fundingSourceId) : undefined;
         const window = toWindow(p, source);
         const spend = await spendFor(where, [boundsAsEpoch(windowBounds(window, now))]);
+        // BOS-3382: a cap whose agents ran an unpriced model can't be measured by summing priced cost alone.
+        const unpriced = await unpricedRunsInScope(db, p, window, now);
         out.push({
           policy: p,
-          status: budgetStatus({ limitMicros: p.limitMicros, window, onLimit: p.onLimit, warnAt: p.warnAt }, [], now, spend.ranges[0]),
+          status: budgetStatus({ limitMicros: p.limitMicros, window, onLimit: p.onLimit, warnAt: p.warnAt }, [], now, spend.ranges[0], unpriced),
         });
       }
       return out;

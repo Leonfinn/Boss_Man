@@ -1397,6 +1397,59 @@ export function schedulerService(
   }
 
   /**
+   * BOS-3382: a cap whose agents ran a model Boss Man has no price for can't be measured by summing priced cost: those
+   * runs add $0, so the cap reads "ok" and can never trip. When a policy's window holds unpriced runs we raise one card
+   * per cap and window (the dedupe key), to the CEO first and on to the owner if unanswered, so it isn't repeated every
+   * sweep. It's a heads-up to put a price on the model; the priced spend is still checked against the cap as usual. The
+   * company is the policy's own owner: a company cap's company, a project cap's project's company, an agent cap's agent's
+   * company, else Boss Man's own (the oldest) for an instance cap.
+   */
+  async function budgetCoverageNotices(t: Date) {
+    let budgets: Awaited<ReturnType<ReturnType<typeof fundingService>["budgetStatuses"]>>;
+    try {
+      budgets = await deps.funding.budgetStatuses(t);
+    } catch {
+      return; // budget admission already fails closed elsewhere; only the notice is skipped here
+    }
+    for (const b of budgets) {
+      const { policy, status } = b;
+      if (!status.unpriced || status.unpriced.runs === 0) continue;
+      const companyId =
+        policy.scopeKind === "company"
+          ? policy.scopeId
+          : policy.scopeKind === "project"
+            ? (await db.select({ c: projects.companyId }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.c
+            : policy.scopeKind === "agent"
+              ? (await db.select({ c: agents.companyId }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.c
+              : (await db.select({ c: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.c;
+      if (!companyId) continue;
+      const named =
+        policy.scopeKind === "instance"
+          ? "The spending cap for all companies"
+          : policy.scopeKind === "company"
+            ? `The spending cap for ${(await db.select({ n: companies.name }).from(companies).where(eq(companies.id, policy.scopeId)))[0]?.n ?? "a company"}`
+            : policy.scopeKind === "project"
+              ? `The spending cap for the project "${(await db.select({ n: projects.name }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.n ?? "?"}"`
+              : `The spending cap for ${(await db.select({ n: agents.name }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.n ?? "an agent"}`;
+      const window = { billing_cycle: "this billing cycle", calendar_month: "this month", rolling_days: `the last ${policy.rollingDays ?? "?"} days`, lifetime: "in total" }[policy.windowKind] ?? policy.windowKind;
+      const models = status.unpriced.models.length ? status.unpriced.models.join(", ") : "a model with no price";
+      await deps.alert(
+        companyId,
+        `${named} can't be measured ${window}: ${status.unpriced.runs} run${status.unpriced.runs === 1 ? "" : "s"} used ${models}, which Boss Man has no price for, so their cost isn't counted and the cap can't tell how much is really left. Add a price for the model, or move its agent to a plan that's measured by tokens or an allowance. Priced spend is still checked against the cap as before.`,
+        {
+          kind: "owner",
+          from: "ceo",
+          why: "the CEO checks whether a price can be added before it reaches the owner, who set the cap",
+          options: ["Got it"],
+          recommended: "Got it",
+          dedupeKey: `budget-not-measurable:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}`,
+          cause: { companyId },
+        },
+      );
+    }
+  }
+
+  /**
    * The all-companies, per-company and background run limits: the owner's Settings when saved (settings.run_limits), else the defaults.
    * While a server update waits for a quiet machine, and through its standby window, the all-companies limit is capped
    * (BOS-420's soft hold): fewer runs start, so memory frees up. Runs already going are never cut off. No new
@@ -1962,6 +2015,7 @@ export function schedulerService(
         if (await globallyPaused()) return;
         await watchDue();
         await monitorDue();
+        await budgetCoverageNotices(now()).catch((err) => deps.log?.(`budget coverage notices failed: ${(err as Error).message}`));
         await quotaNotices(now()).catch((err) => deps.log?.(`quota notices failed: ${(err as Error).message}`));
       }));
       lane = pass.catch(() => undefined);
