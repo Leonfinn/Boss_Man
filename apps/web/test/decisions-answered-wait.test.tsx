@@ -29,6 +29,13 @@ describe("answered wait", () => {
     expect(answeredSummary([row(1, 60, { status: "withdrawn" })] as never)).toBeNull();
   });
 
+  it("names the slowest kind as the open cards' tags do (BOS-3433)", () => {
+    // The server's "deploy" key is a Boss Man update or a production deploy card; "merge" is the open "Sign-off" card.
+    expect(answeredSummary([row(1, 60), row(2, 600, { kind: "deploy" })] as never)).toBe("2 answered · median wait 6 h · slowest: Boss Man update or deploy cards (median 10 h)");
+    expect(answeredSummary([row(1, 600), row(2, 60, { kind: "deploy" })] as never)).toContain("slowest: Sign-off cards");
+    expect(answeredSummary([row(1, 60), row(2, 600, { kind: "rule_proposal" })] as never)).toContain("slowest: Proposed rule cards");
+  });
+
   it("a 40-minute wait reads 'answered after 40 min', and changing the kind filter recomputes the summary", async () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify({ items: String(url).includes("kind=permission") ? [row(3, 600, { kind: "permission" })] : [row(1, 40), row(2, 120, { kind: "permission" })], next: null }), { status: 200, headers: { "content-type": "application/json" } })));
     const { container } = render(<AnsweredList />);
