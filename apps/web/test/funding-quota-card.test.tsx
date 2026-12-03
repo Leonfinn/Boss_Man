@@ -134,7 +134,7 @@ describe("quota card wording", () => {
 });
 
 describe("Synthetic quota", () => {
-  const synthetic = (q: Record<string, unknown>) => {
+  const synthetic = (q: Record<string, unknown>, extra: { daily?: unknown[]; totalSpentMicros?: number } = {}) => {
     // The server always sends the age, history and warnings (BOS-239); older fixtures may not.
     const providerQuota = { ageSeconds: 0, history: [], warned: [], ...q };
     const status = {
@@ -143,8 +143,8 @@ describe("Synthetic quota", () => {
       quota: [],
       forecasts: {},
       providerQuota,
-      daily: [],
-      totalSpentMicros: 0,
+      daily: extra.daily ?? [],
+      totalSpentMicros: extra.totalSpentMicros ?? 0,
       coverage: "boss_man_runs_only",
     };
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
@@ -161,6 +161,29 @@ describe("Synthetic quota", () => {
     expect(screen.getByText(/52% used · 48% left/)).toBeTruthy();
     expect(screen.getByText(/Credits come back 2% at a time/)).toBeTruthy();
     expect(screen.queryByText(/0 of 500/)).toBeNull();
+  });
+
+  // BOS-3424 criterion 1: a Synthetic source is shown by weekly allowance % (used/left), with no $ figure,
+  // even though its runs are recorded at $0: the $0 must never appear as "spent through Boss Man".
+  it("shows the weekly % and no dollar figure for any company's Synthetic source (BOS-3424)", async () => {
+    synthetic({ used: 5170, limit: 10_000, renewsAt: null, measure: "weekly" });
+    expect(await screen.findByText("Weekly credits")).toBeTruthy();
+    expect(screen.getByText(/52% used · 48% left/)).toBeTruthy();
+    expect(screen.queryByText(/\$0\.00/)).toBeNull();
+    expect(screen.queryByText(/spent through Boss Man/)).toBeNull();
+  });
+
+  // BOS-3424 criterion 3: the card's own dollar sections leave a Synthetic source's runs out and show them by
+  // tokens (allowance-based), never as a $ spend figure.
+  it("shows the last 7 days on a Synthetic source by tokens, not dollars, even when money was recorded (BOS-3424)", async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    synthetic(
+      { used: 5170, limit: 10_000, renewsAt: null, measure: "weekly" },
+      { daily: [{ day, runs: 2, inputTokens: 30_000, outputTokens: 12_000, costMicros: 0 }], totalSpentMicros: 0 },
+    );
+    expect(await screen.findByText(/Last 7 days, tokens per day/)).toBeTruthy();
+    expect(screen.queryByText(/Last 7 days, spend per day/)).toBeNull();
+    expect(screen.queryByText(/\$0\.00/)).toBeNull();
   });
 
   it("labels the request window as that, and says it isn't total usage", async () => {
