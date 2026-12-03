@@ -68,6 +68,8 @@ export type ServerStatusDeps = {
   runLimits?: (companyId: string) => Promise<unknown>;
   /** Failed merge attempts in the last hour, grouped by reason (merge-failures.ts, BOS-1461). Absent: null. */
   mergeFailures?: (companyId: string) => Promise<unknown>;
+  /** BOS-3477: the merge line's "last one expected by" time against what really landed: the verdict and the last 10, in plain lines (merge-estimates.ts). Absent: null. */
+  mergeEstimates?: (companyId: string) => Promise<unknown>;
   /** BOS-2811: the last 5 update-hold records (start, kind, end title, wrap-up lines), read-only. Absent: null. */
   holdRecords?: () => Promise<unknown>;
   /** The merge train per project on this server: seats, who is seated and waits, tickets held to land alone, stall clocks (merge-stall.ts, BOS-1515). Absent: null. */
@@ -276,6 +278,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // A wake held "at a concurrency limit: all companies" waits for the first; "this company" for the second.
         runLimits: deps.runLimits ? await deps.runLimits(companyId).catch(() => null) : null,
         mergeFailures: deps.mergeFailures ? await deps.mergeFailures(companyId).catch(() => null) : null,
+        mergeEstimates: deps.mergeEstimates ? await deps.mergeEstimates(companyId).catch(() => null) : null,
         // BOS-3116: merges running a check beside those waiting on GitHub CI, so "0 running" is never read as "nothing is being checked".
         mergeChecks: deps.mergeChecks ? await Promise.resolve(deps.mergeChecks()).catch(() => null) : null,
         mergeTrain: deps.mergeTrain ? await deps.mergeTrain(companyId).catch(() => null) : null,

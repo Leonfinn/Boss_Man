@@ -6,7 +6,7 @@
 //  - healthy: no banner.
 // No dismiss button: it leaves when the problem does.
 // Every count here is written with its one label from @boss-man/shared owner-figures (R43, BOS-1716).
-import { figureText, slowLineCounts } from "@boss-man/shared";
+import { figureText, slowEstimateClause, slowLineCounts, type EstimateUnreliable } from "@boss-man/shared";
 import { api } from "../api";
 import { usePoll } from "../hooks";
 
@@ -14,7 +14,7 @@ import { usePoll } from "../hooks";
 export type MergeLine =
   | { state: "healthy" }
   | { state: "stuck"; cause: string; title: string; reason: string; fix: string; others: number }
-  | { state: "over_capacity"; waiting: number; inQueue?: number; etaMinutes: number | null; etaAt?: string | null; lastLandedAt: string | null; advice: string | null }
+  | { state: "over_capacity"; waiting: number; inQueue?: number; covered?: number; unreliable?: EstimateUnreliable | null; etaMinutes: number | null; etaAt?: string | null; lastLandedAt: string | null; advice: string | null }
   | { state: "held_behind_fix"; held: number; fixes: HeldFix[]; since: string | null }
   | { state: "paused"; reason: string; since: string; until: string; inUse: number; slots: number };
 
@@ -100,7 +100,7 @@ export function inLineOf(view: Pick<MergeHealthView, "waitingCount" | "lineCount
 }
 
 export type StuckSummary = { title: string; reason: string; fix: string; others: number };
-export type SlowSummary = { waiting: number; inQueue?: number; etaMinutes: number | null; etaAt?: string | null; lastLandedAt: string | null; advice: string | null };
+export type SlowSummary = { waiting: number; inQueue?: number; covered?: number; unreliable?: EstimateUnreliable | null; etaMinutes: number | null; etaAt?: string | null; lastLandedAt: string | null; advice: string | null };
 
 /** "16 h", "1 h 20 min", "45 min": the same words as the server's alert. */
 export function waitedText(minutes: number): string {
@@ -122,12 +122,12 @@ export function stuckSummary(view: Pick<MergeHealthView, "line">): StuckSummary 
 /** Merging but slowly, or null. */
 export function slowSummary(view: Pick<MergeHealthView, "line">): SlowSummary | null {
   const l = view.line;
-  return l?.state === "over_capacity" ? { waiting: l.waiting, inQueue: l.inQueue, etaMinutes: l.etaMinutes, etaAt: l.etaAt ?? null, lastLandedAt: l.lastLandedAt, advice: l.advice } : null;
+  return l?.state === "over_capacity" ? { waiting: l.waiting, inQueue: l.inQueue, ...(l.covered !== undefined ? { covered: l.covered } : {}), ...(l.unreliable ? { unreliable: l.unreliable } : {}), etaMinutes: l.etaMinutes, etaAt: l.etaAt ?? null, lastLandedAt: l.lastLandedAt, advice: l.advice } : null;
 }
 
 /** "Merging, but slowly: 17 for Boss Man to merge, about 4 h to clear at the current rate, last landed 19:03." */
 export function slowText(s: SlowSummary): string {
-  const eta = s.etaAt ? `, the last one expected by about ${clock(s.etaAt)}` : ", no estimate yet";
+  const eta = slowEstimateClause(s, clock);
   const last = s.lastLandedAt ? `, last landed ${clock(s.lastLandedAt)}` : "";
   return `Merging, but slowly: ${slowLineCounts(s)}${eta}${last}.`;
 }
