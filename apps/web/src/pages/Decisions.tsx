@@ -1089,11 +1089,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           )}
           {queueCards.length > 0 && (
           <>
-          {orderedCount > 0 && (
-            <p className="muted" data-testid="step-order-note" style={{ margin: "0 0 8px" }}>
-              "Do in order" cards are updates, deploys and set-up steps only you can do; take them by their number. They are separate jobs, numbered so that one doesn't undo another.
-            </p>
-          )}
+          {orderedCount > 0 && <StepOrderNote />}
           <ol className="queue">
             {queueCards.map((d) => {
               const k = kindOf(d);
@@ -1113,9 +1109,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                 <li className={`decision${d.id === linkedId ? " linked" : ""}`} id={`decision-${d.id}`} key={d.id} data-shortcut-card tabIndex={-1} onPointerDown={() => markOpened(d.id)} onFocusCapture={() => markOpened(d.id)} style={asking ? { opacity: 0.7 } : undefined} aria-busy={asking || undefined} aria-current={d.id === linkedId ? "true" : undefined}>
                   <div className="body">
                     <div className="head-line">
-                      {d.step ? (
-                        <span className="tag blue" data-testid="step-tag">Do in order: {d.step}</span>
-                      ) : null}
+                      {d.step ? <StepTag step={d.step} /> : null}
                       <ProjectLabel d={d} />
                       <span className={`tag ${k.tone}`}>{k.label}</span>
                       {d.about?.map((t) => (
@@ -1885,6 +1879,23 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
 
 type AnsweredItem = { id: string; question: string; status: "answered" | "withdrawn"; answer: string | null; by: "owner" | "ceo" | "auto" | "withdrawn"; byName: string | null; companyName?: string; note?: string | null; at: string; askedAt?: string; ticket: { id: string; title: string; ref: string | null } | null; kind?: string; outcome?: "merged" | "closed" | "open" | null; state?: string | null };
 type CeoWeek = { total: number; byKind: Array<{ kind: string; count: number }> };
+
+/**
+ * (BOS-3433) The tag on a card the server numbered (a hands-on card in its do-this-next order). It used to read "Step N"
+ * with the meaning only in a hover title, so two unrelated cards read as two halves of one job and touch screens never
+ * showed why; the words and the note above the list now say it without a hover.
+ */
+export function StepTag({ step }: { step: number }) {
+  return <span className="tag blue" data-testid="step-tag">Do in order: {step}</span>;
+}
+
+export function StepOrderNote() {
+  return (
+    <p className="muted" data-testid="step-order-note" style={{ margin: "0 0 8px" }}>
+      "Do in order" cards are updates, deploys and set-up steps only you can do; take them by their number. They are separate jobs, numbered so that one doesn't undo another.
+    </p>
+  );
+}
 
 /**
  * (BOS-2382) The kinds of card the Answered filter offers, by the key the server sends. (BOS-3433) Named as the open
