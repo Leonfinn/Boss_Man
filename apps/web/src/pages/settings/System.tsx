@@ -7,6 +7,8 @@ import { inForceHeadline, inForceReason, type LimitInForce } from "../../limit-i
 import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
+import { Breakdown } from "../../components/Breakdown";
+import type { Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { when } from "../Runs";
 import { DraftTextarea } from "../../components/DraftTextarea";
@@ -82,7 +84,7 @@ type ServerHealthView = {
   diskTrend?: { perDayBytes: number; growthPercent7d: number; daysToFull: number | null } | null;
   /** BOS-2919: Docker's disk use by category, with the size 7 days ago when a week-old reading exists. */
   docker?: { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null }[];
-  /** BOS-3455: the used space as parts that add up to it, with "Other" as the rest. Absent from an older server. */
+  /** BOS-3455: the used space as parts that add up to it, with "Not itemised" as the rest. Absent from an older server. */
   breakdown?: DiskBreakdownView | null;
   /** BOS-3455: the database's biggest tables today. */
   biggestTables?: { name: string; bytes: number }[];
@@ -90,13 +92,7 @@ type ServerHealthView = {
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
 };
-type DiskBreakdownView = {
-  usedBytes: number;
-  rows: { key: string; label: string; bytes: number; weekAgoBytes: number | null; counted: boolean; note: string | null }[];
-  listedBytes: number;
-  otherBytes: number;
-  listedOverUsed: boolean;
-};
+type DiskBreakdownView = BreakdownData;
 const healthGb = (b: number | null) => (b === null ? "not available" : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(1)} GB`);
 const healthChange = (diff: number) => `${diff < 0 ? "−" : "+"}${healthGb(Math.abs(diff))}`;
 const DAY_MS = 86_400_000;
@@ -209,49 +205,17 @@ export function DockerLine({ docker }: { docker: ServerHealthView["docker"] }) {
  */
 export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | null | undefined }) {
   if (!breakdown) return null;
-  const counted = breakdown.rows.filter((r) => r.counted);
-  const inside = breakdown.rows.filter((r) => !r.counted);
-  const change = (r: { bytes: number; weekAgoBytes: number | null }) => (r.weekAgoBytes === null ? "" : `${healthChange(r.bytes - r.weekAgoBytes)} in 7 days`);
   return (
     <li data-testid="health-breakdown">
-      Where the {healthGb(breakdown.usedBytes)} used goes:
-      <div style={{ overflowX: "auto", marginTop: 4 }}>
-        <table style={{ borderCollapse: "collapse", fontSize: 14 }}>
-          <tbody>
-            {counted.map((r) => (
-              <tr key={r.key} data-testid={`health-part-${r.key}`}>
-                <td style={{ paddingRight: 16, verticalAlign: "top" }}>
-                  {r.label}
-                  {r.note && <div className="muted" style={{ fontSize: 13, maxWidth: 420 }}>{r.note}</div>}
-                </td>
-                <td style={{ paddingRight: 16, verticalAlign: "top", textAlign: "right", whiteSpace: "nowrap" }}>{healthGb(r.bytes)}</td>
-                <td className="muted" style={{ verticalAlign: "top", whiteSpace: "nowrap" }}>{change(r)}</td>
-              </tr>
-            ))}
-            <tr data-testid="health-part-other">
-              <td style={{ paddingRight: 16, verticalAlign: "top" }}>
-                Other (not measured by Boss Man)
-                <div className="muted" style={{ fontSize: 13, maxWidth: 420 }}>
-                  What is left of the used space: the host's own files, other apps on this disk, and Boss Man's update backups, which Boss Man cannot see.
-                  {breakdown.listedOverUsed ? " The lines above add up to a little more than the used figure because Docker is read once a day, so they were read at different times." : ""}
-                </div>
-              </td>
-              <td style={{ paddingRight: 16, verticalAlign: "top", textAlign: "right", whiteSpace: "nowrap" }}>{healthGb(breakdown.otherBytes)}</td>
-              <td />
-            </tr>
-            <tr data-testid="health-part-total" style={{ fontWeight: 600, borderTop: "1px solid currentColor" }}>
-              <td style={{ paddingRight: 16 }}>Used on the disk</td>
-              <td style={{ paddingRight: 16, textAlign: "right", whiteSpace: "nowrap" }}>{healthGb(breakdown.usedBytes)}</td>
-              <td />
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      {inside.length > 0 && (
-        <div className="muted" style={{ fontSize: 13, marginTop: 4 }} data-testid="health-parts-inside">
-          Already inside the lines above, so not added again: {inside.map((r) => `${r.label} ${healthGb(r.bytes)}${r.key === "database" ? " (the standard install keeps it in a Docker volume)" : ""}`).join("; ")}.
-        </div>
-      )}
+      Where the {healthGb(breakdown.total)} used goes:
+      <Breakdown
+        id="health"
+        breakdown={breakdown}
+        format={healthGb}
+        change={(value, weekAgo) => `${healthChange(value - weekAgo)} in 7 days`}
+        totalLabel="Used on the disk"
+        remainderNote="Not broken down above: the host's own files, other apps on this disk, Boss Man's update backups and any Boss Man folder Boss Man does not measure yet."
+      />
     </li>
   );
 }
@@ -274,7 +238,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Other" is what Boss Man cannot measure), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
+        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>

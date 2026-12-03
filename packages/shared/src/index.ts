@@ -66,6 +66,7 @@ export { findSecretKind } from "./secret-rules.mjs";
 export * from "./attach-options.js";
 export * from "./action-claim.js";
 export * from "./settled-facts.js";
+export * from "./breakdown.js";
 export * from "./outside-service-readings.js";
 export * from "./skill-review-standard.js";
 export * from "./purpose.js";

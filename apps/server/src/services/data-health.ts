@@ -37,7 +37,7 @@ export type DockerDf = {
 export type DockerCategory = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null };
 
 export type DataHealth = {
-  disk: { freeBytes: number; totalBytes: number; freePercent: number } | null;
+  disk: { freeBytes: number; totalBytes: number; freePercent: number; reservedBytes: number } | null;
   database: { bytes: number | null; dayAgoBytes: number | null; weekAgoBytes: number | null; growthPercent7d: number | null };
   /** The last 14 daily readings, oldest first. */
   history: { day: string; bytes: number }[];
@@ -70,7 +70,7 @@ export function dataHealthService(
   deps: {
     dataDir?: string;
     now?: () => Date;
-    statfs?: (dir: string) => { bavail: number; blocks: number; bsize: number };
+    statfs?: (dir: string) => { bavail: number; blocks: number; bsize: number; bfree?: number };
     /** BOS-2919: Docker's disk use as the host last reported it (null when none was reported). Absent: Docker is not measured. */
     dockerDf?: () => Promise<DockerDf | null>;
     /** BOS-2919 criterion 3: the runner's ticket-workspace used bytes from its last disk report (null when none reported).
@@ -148,7 +148,10 @@ export function dataHealthService(
       const s = statfs(dataDir());
       const totalBytes = s.blocks * s.bsize;
       const freeBytes = s.bavail * s.bsize;
-      return totalBytes > 0 ? { freeBytes, totalBytes, freePercent: (freeBytes / totalBytes) * 100 } : null;
+      // BOS-3455: what the filesystem keeps back for root (free blocks minus the ones a normal user can use). Used is total − available,
+      // so it counts them; the breakdown lists them as a part. 0 when statfs gives no free-block count, and on ZFS.
+      const reservedBytes = typeof s.bfree === "number" ? Math.max(0, (s.bfree - s.bavail) * s.bsize) : 0;
+      return totalBytes > 0 ? { freeBytes, totalBytes, freePercent: (freeBytes / totalBytes) * 100, reservedBytes } : null;
     } catch {
       return null; // a folder statfs can't read: the page says "not available" rather than failing
     }
@@ -196,7 +199,7 @@ export function dataHealthService(
     const extraValues: Partial<typeof serverSizeReadings.$inferInsert> = { ...dockerValues };
     if (wsBytes !== null) extraValues.workspacesBytes = wsBytes;
     // BOS-3455: the runner's folders on this disk and the daily backups, kept per day under their keys for the 7-day change.
-    const folders = d ? foldersOnThisDisk(await runnerFolders().catch(() => []), d.totalBytes) : [];
+    const { here: folders, elsewhereBytes } = d ? foldersOnThisDisk(await runnerFolders().catch(() => []), d.totalBytes) : { here: [], elsewhereBytes: 0 };
     const backups = await backupsBytes().catch(() => null);
     const parts: Record<string, number> = Object.fromEntries(folders.map((f) => [f.key, f.bytes]));
     if (backups !== null) parts.backups = backups;
@@ -243,7 +246,7 @@ export function dataHealthService(
     }
     const wsWeekRaw = weekRow?.workspacesBytes ?? null;
     const workspaces = wsBytes === null ? null : { sizeBytes: wsBytes, weekAgoBytes: wsWeekRaw === null ? null : Number(wsWeekRaw) };
-    const breakdown = d ? diskBreakdown({ usedBytes: d.totalBytes - d.freeBytes, docker, folders, backupsBytes: backups, databaseBytes: bytes, weekAgoParts: weekRow?.parts ?? null }) : null;
+    const breakdown = d ? diskBreakdown({ usedBytes: d.totalBytes - d.freeBytes, docker, folders, elsewhereBytes, reservedBytes: d.reservedBytes, backupsBytes: backups, databaseBytes: bytes, weekAgoParts: weekRow?.parts ?? null }) : null;
     return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown };
   }
 
@@ -265,10 +268,10 @@ export function dataHealthService(
   function biggestGrower(docker: DockerCategory[], workspaces: DataHealth["workspaces"], breakdown: DiskBreakdown | null = null): string | null {
     let best: { name: string; grew: number; reclaimable: number } | null = null;
     // BOS-3455: the runner's other folders and the daily backups (the workspaces folder is covered by the ticket workspaces figure below).
-    for (const r of breakdown?.rows ?? []) {
-      if (!r.counted || r.weekAgoBytes === null || r.key === "workspaces" || r.key === "database") continue;
+    for (const r of breakdown?.parts ?? []) {
+      if (r.weekAgo === null || r.weekAgo === undefined || r.key === "workspaces") continue;
       if (["images", "buildCache", "volumes", "containers"].includes(r.key)) continue; // Docker's own parts are compared above, with their reclaimable figure
-      const grew = r.bytes - r.weekAgoBytes;
+      const grew = r.value - r.weekAgo;
       if (grew > 0 && (!best || grew > best.grew)) best = { name: r.label, grew, reclaimable: -1 };
     }
     for (const c of docker) {

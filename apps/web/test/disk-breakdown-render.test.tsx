@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
+import { breakdown as sharedBreakdown } from "@boss-man/shared";
 import { BiggestTables, DiskBreakdown } from "../src/pages/settings/System";
 
 // BOS-3455: the Server health box's "where the used space goes" list in a real browser, with the real styles.css: every
@@ -48,22 +49,20 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 
 const GB = 1024 ** 3;
 // Made-up figures in the proportions of the reported case: a fifth of the used space is in Docker's parts.
-const breakdown = {
-  usedBytes: 250 * GB,
-  rows: [
-    { key: "images", label: "Docker images", bytes: 19 * GB, weekAgoBytes: 18 * GB, counted: true, note: null },
-    { key: "buildCache", label: "Rebuild leftovers", bytes: 20 * GB, weekAgoBytes: 10 * GB, counted: true, note: "pieces Docker keeps to speed up building a server update; safe to clear" },
-    { key: "volumes", label: "Docker volumes", bytes: 5 * GB, weekAgoBytes: null, counted: true, note: null },
-    { key: "containers", label: "Docker containers", bytes: 1 * GB, weekAgoBytes: null, counted: true, note: null },
-    { key: "workspaces", label: "Runner workspaces", bytes: 60 * GB, weekAgoBytes: 55 * GB, counted: true, note: "ticket checkouts, shared repositories, kept scratch folders and the package cache" },
-    { key: "opencode", label: "OpenCode run history", bytes: 80 * GB, weekAgoBytes: 60 * GB, counted: true, note: "OpenCode's session database" },
-    { key: "backups", label: "Daily database backups", bytes: 3 * GB, weekAgoBytes: null, counted: true, note: "the newest daily copies of the database the backup service keeps" },
-    { key: "database", label: "Database", bytes: 6 * GB, weekAgoBytes: null, counted: false, note: "not added again" },
-  ],
-  listedBytes: 188 * GB,
-  otherBytes: 62 * GB,
-  listedOverUsed: false,
-};
+const parts = [
+  { key: "images", label: "Docker images", value: 19 * GB, weekAgo: 18 * GB, note: null },
+  { key: "buildCache", label: "Rebuild leftovers", value: 20 * GB, weekAgo: 10 * GB, note: "pieces Docker keeps to speed up building a server update; safe to clear" },
+  { key: "volumes", label: "Docker volumes", value: 5 * GB, weekAgo: null, note: null },
+  { key: "containers", label: "Docker containers", value: 1 * GB, weekAgo: null, note: null },
+  { key: "workspaces", label: "Runner workspaces", value: 60 * GB, weekAgo: 55 * GB, note: "ticket checkouts, shared repositories, kept scratch folders and the package cache" },
+  { key: "opencode", label: "OpenCode run history", value: 80 * GB, weekAgo: 60 * GB, note: "OpenCode's session database" },
+  { key: "backups", label: "Daily database backups", value: 3 * GB, weekAgo: null, note: "the newest daily copies of the database the backup service keeps" },
+  { key: "reserved", label: "Reserved by the filesystem", value: 12 * GB, weekAgo: null, note: "space the disk keeps back for the system administrator" },
+];
+const apart = [{ key: "database", label: "Database", value: 6 * GB, note: "inside Docker volumes above" }];
+const breakdown = sharedBreakdown(250 * GB, parts, { apart });
+// The parts came to more than the total (read at different times): an overlap, not a leftover.
+const overlapping = sharedBreakdown(100 * GB, parts, { apart });
 
 const html = (b: typeof breakdown | null) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <section className="card" data-testid="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -94,9 +93,12 @@ const read = () => {
     cardRight: card.getBoundingClientRect().right,
     pageWidth: document.documentElement.clientWidth,
     scrollOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    counted: ["images", "buildCache", "volumes", "containers", "workspaces", "opencode", "backups"].map((k) => gbOf(`health-part-${k}`)),
-    other: gbOf("health-part-other"),
-    total: gbOf("health-part-total"),
+    counted: ["images", "buildCache", "volumes", "containers", "workspaces", "opencode", "backups", "reserved"].map((k) => gbOf(`health-part-${k}`)),
+    remainder: gbOf("health-remainder"),
+    hasRemainder: !!document.querySelector('[data-testid="health-remainder"]'),
+    overlap: gbOf("health-overlap"),
+    hasOverlap: !!document.querySelector('[data-testid="health-overlap"]'),
+    total: gbOf("health-total"),
   };
 };
 
@@ -114,11 +116,14 @@ describe.skipIf(!browser)("server health 'where the used space goes' in a real b
         await page.setContent(html(breakdown), { waitUntil: "load" });
         const got = await page.evaluate(read);
         expect(got.hasLine).toBe(true);
-        for (const part of ["Docker images", "Rebuild leftovers", "Docker volumes", "Docker containers", "Runner workspaces", "OpenCode run history", "Daily database backups", "Other (not measured by Boss Man)", "Used on the disk"]) expect(got.text).toContain(part);
+        for (const part of ["Docker images", "Rebuild leftovers", "Docker volumes", "Docker containers", "Runner workspaces", "OpenCode run history", "Daily database backups", "Reserved by the filesystem", "Not itemised", "Used on the disk"]) expect(got.text).toContain(part);
         expect(got.text).toContain("+20.0 GB in 7 days"); // OpenCode 60 -> 80
-        expect(got.text).toContain("Already inside the lines above, so not added again: Database 6.0 GB");
-        // The figures on screen add up: the counted parts plus Other are the used figure.
-        expect(got.counted.reduce((a, b) => a + b, 0) + got.other).toBeCloseTo(got.total, 1);
+        expect(got.text).toContain("Shown for information, not added above: Database 6.0 GB");
+        expect(got.text).not.toContain("Other");
+        // The figures on screen add up: the parts plus the leftover are the used figure.
+        expect(got.hasRemainder).toBe(true);
+        expect(got.hasOverlap).toBe(false);
+        expect(got.counted.reduce((a, b) => a + b, 0) + got.remainder).toBeCloseTo(got.total, 1);
         expect(got.total).toBe(250);
         expect(got.tableRight).toBeLessThanOrEqual(got.cardRight + 0.5);
         expect(got.cardRight).toBeLessThanOrEqual(got.pageWidth + 0.5);
@@ -130,6 +135,21 @@ describe.skipIf(!browser)("server health 'where the used space goes' in a real b
       }
     });
   }
+
+  it("shows parts that came to more than the total as an overlap, never as a leftover", async () => {
+    const page = await browser!.newPage({ viewport: { width: 1667, height: 724 } });
+    try {
+      await page.setContent(html(overlapping), { waitUntil: "load" });
+      const got = await page.evaluate(read);
+      expect(got.hasOverlap).toBe(true);
+      expect(got.hasRemainder).toBe(false);
+      expect(got.text).toContain("Overlap");
+      expect(got.text).not.toContain("Not itemised");
+      expect(got.overlap).toBeCloseTo(got.counted.reduce((a, b) => a + b, 0) - got.total, 1);
+    } finally {
+      await page.close();
+    }
+  });
 
   it("renders nothing when the server sent no breakdown (an older server, or an unreadable disk)", async () => {
     const page = await browser!.newPage({ viewport: { width: 1667, height: 724 } });
