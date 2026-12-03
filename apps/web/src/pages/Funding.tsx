@@ -708,6 +708,11 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
                     <td>{b.policy.windowKind.replace(/_/g, " ")}</td>
                     <td className="mono" style={{ color: b.status.state === "ok" ? undefined : "var(--amber-ink)" }}>
                       {usd(b.status.usedMicros)} / {usd(b.status.limitMicros)} · {pct(b.status.fractionUsed)}
+                      {b.status.unpriced && b.status.unpriced.runs > 0 && (
+                        <div className="muted" style={{ fontSize: 12, color: "var(--amber-ink)", marginTop: 2 }}>
+                          Not measurable for {b.status.unpriced.runs} {b.status.unpriced.runs === 1 ? "run" : "runs"}: no price known for {b.status.unpriced.models.join(", ") || "a model"}, so their cost isn't counted.
+                        </div>
+                      )}
                     </td>
                     <td>{b.policy.onLimit === "pause" ? "Pause" : "Ask me"}</td>
                   </tr>

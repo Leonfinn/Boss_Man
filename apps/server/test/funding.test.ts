@@ -181,7 +181,7 @@ describe("unpriced runs on a funding card", () => {
     const status = (await get(`/api/funding-sources/${ollama.id}/status`)).json();
     expect(status.unpricedRuns).toEqual({ runs: 2, models: ["ollama/brand-new-model"], tokens: 1500 });
     // The runs are still who-used-it: they have tokens even with no money.
-    expect(status.whoUsedIt.totalTokens).toBe(10_500);
+    expect(status.whoUsedIt.totalTokens.total).toBe(10_500);
   });
 
   it("says nothing extra when every run on the source is priced, and no API key reaches the status", async () => {
@@ -365,8 +365,15 @@ describe("funding source provider and kind", () => {
     expect((await post("/api/funding-sources", { name: "Sub on OpenRouter", kind: "subscription", provider: "openrouter" })).statusCode).toBeGreaterThanOrEqual(400);
   });
 
-  it("accepts the Synthetic standard plan as a subscription", async () => {
-    expect((await post("/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).statusCode).toBe(201);
+  it("accepts the Synthetic standard plan as a subscription, carrying on past its allowance by default (BOS-3424)", async () => {
+    const res = await post("/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" });
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({ kind: "subscription", provider: "synthetic", quotaOverage: "urgent" });
+  });
+
+  it("leaves other plans on pause by default, and honours a chosen extra-usage setting", async () => {
+    expect((await post("/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json()).toMatchObject({ quotaOverage: "pause" });
+    expect((await post("/api/funding-sources", { name: "Synthetic pause", kind: "subscription", provider: "synthetic", quotaOverage: "pause" })).json()).toMatchObject({ quotaOverage: "pause" });
   });
 });
 

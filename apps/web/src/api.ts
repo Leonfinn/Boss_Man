@@ -467,7 +467,14 @@ export type FundingStatus = {
 };
 export type BudgetRow = {
   policy: { id: string; scopeKind: string; scopeId: string; windowKind: string; limitMicros: number; onLimit: string };
-  status: { usedMicros: number; limitMicros: number; fractionUsed: number; state: string };
+  status: {
+    usedMicros: number;
+    limitMicros: number;
+    fractionUsed: number;
+    state: string;
+    /** Runs in the window whose model has no price, so their cost isn't counted (BOS-3382). Empty when all are priced. */
+    unpriced?: { runs: number; models: string[] };
+  };
 };
 export type ActiveRun = RunRow;
 

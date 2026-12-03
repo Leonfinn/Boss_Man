@@ -123,6 +123,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bwiki search embeddings\b/i,
   },
   {
+    // BOS-3382: a spending cap whose agents ran a model with no price can't be measured by adding up cost.
+    id: "not-measurable",
+    term: "Not measurable",
+    meaning: "A spending cap says this when some of the runs under it used a model Boss Man has no price for, so their cost is not counted and the cap cannot tell how much is really left. The dollar figure still counts the runs it can price.",
+    pattern: /\bnot measurable\b/i,
+  },
+  {
     id: "permission-second-opinion",
     term: "Permission second opinion",
     meaning: "An optional paid call to a model that reads each permission card and gives its own allow-or-deny view before the card reaches you. Off unless you turn it on.",
