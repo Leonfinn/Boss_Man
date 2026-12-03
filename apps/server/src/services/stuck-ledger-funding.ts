@@ -146,7 +146,8 @@ export const FUNDING_RULES: Record<FundingKind, ExpectRule> = {
     blocksOwner: async () => false,
     faultKey: (row) => `funding-figure-mismatch:${(row.subjectRef as FundingRef).sourceId}`,
     async words(_db, row) {
-      const r = row.subjectRef as FundingRef;
+      // Defaults so a row with a bare reference (the guard test's placeholder) still reads as words.
+      const r = { name: "", day: "", tokens: 0, readings: 0, level: null, rose: [], ...(row.subjectRef as Partial<FundingRef>) } as FundingRef;
       if (r.verdict === "booked-flat") {
         const reading = r.readings === 0 ? "no quota reading was stored for it at all" : `its own quota reading did not move all day (${r.readings} readings, highest ${r.level === null ? "unknown" : pct(r.level)})`;
         return `The Funding page shows the Claude account "${r.name}" used ${tokensText(r.tokens)} tokens on ${r.day} (UTC), but ${reading}. Either those runs are booked to the wrong account or the account's readings stopped arriving. Compare with the account's own usage in the Claude app, then say what you found.`;
