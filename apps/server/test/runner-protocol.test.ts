@@ -196,6 +196,29 @@ describe("runner protocol (R31)", () => {
     conn.stop();
   });
 
+  // BOS-3377 review: the owner's own agents launch Ollama Cloud as "ollama-cloud/<model>" (Credentials.tsx), and OpenCode
+  // does not price it, so the run can end with no run.cost event at all. The server must fill the cost in from the run's
+  // tokens at Ollama's prices, or the card still reads $0.00 with no "cost not counted" line.
+  it("fills in an ollama-cloud/<model> run's cost from its tokens when no cost event was recorded", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const ollamaId = (await ctx.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: ctx.cookie }, payload: { name: "Ollama", kind: "subscription", provider: "ollama" } })).json().id as string;
+    const runId = randomUUID();
+    // kimi-k3.1-pro is $2.00 in and $10.00 out per million: $3.00 for these tokens, with no run.cost sent.
+    const usage = { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 };
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ollamaId, startedAt: new Date() });
+    conn.emit({ type: "run.started", runId, agentId: null, acpSessionId: "s-ollama-cloud", model: "ollama-cloud/kimi-k3.1-pro" });
+    conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage });
+    await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+    const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
+    expect(costs.map((c) => c.costMicros)).toEqual([3_000_000]);
+    expect(costs[0]!.fundingSourceId).toBe(ollamaId);
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(run!.costCheck).toBe("ok");
+    conn.stop();
+  });
+
   it("replays from the journal after a runner restart without duplicating", async () => {
     const first = runner();
     first.conn.start();

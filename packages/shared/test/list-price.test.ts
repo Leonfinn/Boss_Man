@@ -112,6 +112,13 @@ describe("hasListPrice", () => {
     // A cloud model Ollama added after this table's date is unpriced, never guessed.
     expect(hasListPrice("ollama/brand-new-model", "ollama")).toBe(false);
   });
+  // BOS-3377 review: the owner's agents launch Ollama Cloud as "ollama-cloud/<model>" (Credentials.tsx), and the runner
+  // sends no provider, so this prefix alone must prove the model is Ollama Cloud's.
+  it("knows a priced ollama-cloud/<model> name with no provider given", () => {
+    expect(hasListPrice("ollama-cloud/kimi-k3.1-pro")).toBe(true);
+    expect(hasListPrice("ollama-cloud/kimi-k3.1-pro", "ollama")).toBe(true);
+    expect(hasListPrice("ollama-cloud/brand-new-model")).toBe(false);
+  });
 });
 
 // BOS-3208 review: whether to drop a run's cost is decided by its provider, not by whether the (Anthropic-only) table
@@ -126,6 +133,10 @@ describe("recordsPlanCost", () => {
     // BOS-3377: an Ollama Cloud model the table now prices keeps the adapter's real figure.
     expect(recordsPlanCost("ollama", "ollama/kimi-k3.1-pro")).toBe(true);
     expect(recordsPlanCost(null, "ollama/kimi-k3.1-pro")).toBe(true);
+    // BOS-3377 review: the runner sends no provider and Freddy's runs are named "ollama-cloud/<model>".
+    expect(recordsPlanCost(null, "ollama-cloud/kimi-k3.1-pro")).toBe(true);
+    expect(recordsPlanCost("ollama", "ollama-cloud/kimi-k3.1-pro")).toBe(true);
+    expect(recordsPlanCost(null, "ollama-cloud/brand-new-model")).toBe(false);
     // Claude: its figure is kept.
     expect(recordsPlanCost("anthropic", "claude-sonnet-5-5")).toBe(true);
     // A Codex plan run on a gpt-* model, which the table does not price, is still real cost.
@@ -158,6 +169,8 @@ describe("Ollama Cloud prices", () => {
     expect(expectedCostMicros("kimi-k3.1-pro", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, "ollama")).toEqual({ lo: 0, hi: 0 });
     // 1M in at $2.00 and 200k out at $10.00 = $4.00.
     expect(standardCostMicros("ollama/kimi-k3.1-pro", { input: M, output: 200_000, cacheRead: 0, cacheWrite: 0 })).toBe(4 * M);
+    // BOS-3377 review: the owner's own name for it, "ollama-cloud/<model>", prices the same with no provider given.
+    expect(standardCostMicros("ollama-cloud/kimi-k3.1-pro", { input: M, output: 200_000, cacheRead: 0, cacheWrite: 0 })).toBe(4 * M);
     // Cached input uses Ollama's own $0.20 per million, not Claude's 0.1x of $2.00 ($0.20 — the same here, so also
     // check a model where they differ: deepseek-v4.1-flash $0.30 in, $0.006 cached, 0.1x would be $0.03).
     expect(standardCostMicros("ollama/deepseek-v4.1-flash", { input: 0, output: 0, cacheRead: M, cacheWrite: 0 })).toBe(6_000);

@@ -91,23 +91,30 @@ export function listPriceFor(model: string | null | undefined): ListPrice | null
 }
 
 /**
- * Whether a model is Ollama Cloud's (BOS-3377): the source is Ollama, or the model is launched as "ollama/<name>".
- * Ollama's names are bare ("kimi-k3.1-pro") and a local Ollama also uses them, so a bare name alone is not proof.
+ * Whether a model is Ollama Cloud's (BOS-3377): the source is Ollama, or the model is launched as "ollama/<name>" or
+ * "ollama-cloud/<name>". The owner's own agents launch Ollama Cloud models as "ollama-cloud/<model>" (Credentials.tsx),
+ * which is the name Freddy's runs carry; the server also sees a null provider from the runner, so this prefix is the
+ * only proof there. Ollama's names are bare ("kimi-k3.1-pro") and a local Ollama also uses them, so a bare name alone
+ * is not proof.
  */
-const OLLAMA_PREFIX = /^ollama\//;
+const OLLAMA_PREFIX = /^ollama(?:-cloud)?\//;
+const OLLAMA_CLOUD_PREFIX = /^ollama-cloud\//;
 
 /**
  * The price of a model on an Ollama Cloud run (BOS-3377), or null when this table has no Ollama row for it.
  * `provider` is the funding source's provider ("ollama"); `model` is what the run recorded, usually "ollama/<name>".
  * A note on a model ("kimi-k3.1-pro:cloud" through a signed-in local server) is trimmed to its base name.
  */
+/** A "provider/" prefix, before the model name (BOS-3377): "ollama/kimi-k3.1-pro", "ollama-cloud/kimi-k3.1-pro". */
+const MODEL_PROVIDER_PREFIX = /^[a-z0-9-]+\//;
+
 export function ollamaPriceFor(provider: string | null | undefined, model: string | null | undefined): ListPrice | null {
   const prefixed = model ? OLLAMA_PREFIX.test(model.trim().toLowerCase()) : false;
   if (provider !== "ollama" && !prefixed) return null;
   const bare = (model ?? "")
     .trim()
     .toLowerCase()
-    .replace(OLLAMA_PREFIX, "")
+    .replace(MODEL_PROVIDER_PREFIX, "")
     .replace(/^.*\//, "")
     .replace(/:cloud$/, "")
     .replace(/\[.*\]$/, "");
@@ -151,7 +158,7 @@ export function recordsPlanCost(
   if (!model) return true;
   const id = model.trim().toLowerCase();
   if (/^synthetic\b|^synthetic\//.test(id)) return false;
-  if (/^ollama\b|^ollama\//.test(id)) return ollamaPrice(provider, model) !== null;
+  if (/^ollama(-cloud)?\b|^ollama(-cloud)?\//.test(id)) return ollamaPrice(provider, model) !== null;
   return !UNPRICED_PROVIDER_PREFIX.test(id);
 }
 

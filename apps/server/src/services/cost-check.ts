@@ -55,6 +55,10 @@ export async function checkEndedRun(tx: Handle, runId: string): Promise<{ compan
  * figure is out of band and the model has a list price, so a run whose counter is already right is left alone and a
  * model with no price is never guessed. A price range (a bare "opus"/"sonnet" alias) is taken at its top, the current
  * rate of that family: the exact version may not be reported.
+ *
+ * Nothing recorded is its own case (BOS-3377 review): a tool that doesn't price the model at all (OpenCode on Ollama
+ * Cloud) leaves no `run.cost` row, so there is nothing to correct. When the model has a list price and the run used
+ * tokens, the figure is filled in from them, so the card shows real spend rather than a bare $0.00 with no explanation.
  */
 export async function reconcileRunCost(tx: Handle, runId: string, provider: string | null = null): Promise<number | null> {
   try {
@@ -68,7 +72,11 @@ export async function reconcileRunCost(tx: Handle, runId: string, provider: stri
     if (target === null) return null;
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
     const recorded = Number(spent?.micros ?? 0);
-    if (recorded === 0) return null;
+    // Nothing recorded is its own case (BOS-3377 review): a tool that doesn't price the model at all (OpenCode on
+    // Ollama Cloud) leaves no `run.cost` row, so there is nothing to correct. When the model has a list price and the
+    // run used both input and output tokens, the figure is filled in from them; a run with one side missing is not
+    // costed, because OpenCode has been seen to report a prompt but no output for a model it doesn't price.
+    if (recorded === 0) return tokens.input > 0 && tokens.output > 0 && target > 0 ? target : null;
     if (checkRunCost(run.model, tokens, recorded, provider).status !== "out_of_band") return null;
     const delta = target - recorded;
     return delta === 0 ? null : delta;

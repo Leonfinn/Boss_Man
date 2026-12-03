@@ -125,10 +125,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
 
   /**
    * Adds one cost row to an ended run so its total matches list price when the agent tool's own counter priced the
-   * model at out-of-date rates (BOS-3312). Runs after `markEnded`, so the run's token counts are already stored. The
-   * per-turn `run.cost` rows are left as recorded. Same skips as the per-turn path: an infinite-model run spends no
-   * plan credits, and an unpriced provider's figure is not kept — but here the adjustment only ever applies to a run
-   * whose model has a list price, so `reconcileRunCost` itself returns null for those.
+   * model at out-of-date rates (BOS-3312), and fills one in when the tool recorded none at all (BOS-3377: OpenCode on
+   * Ollama Cloud leaves no run.cost row, so the server costs the run from its tokens). Runs after `markEnded`, so the
+   * run's token counts are already stored. The per-turn `run.cost` rows are left as recorded. Same skips as the per-turn
+   * path: an infinite-model run spends no plan credits, and a model with no list price is never guessed.
    */
   async function reconcileEndedRunCost(tx: Tx, runId: string, companyId: string, at: Date) {
     const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
