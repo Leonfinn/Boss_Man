@@ -141,7 +141,8 @@ export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts
   const knownGap = (f: LintFinding) => f.rule === "R4" && (Object.hasOwn(HOST_FACT_LABELS, /^has \{\{host\.([A-Za-z0-9_.]+)\}\}/.exec(f.problem)?.[1] ?? "") || /^has \{\{company\.[a-z0-9-]+\.deployTarget\.(?:name|kind|address|tagName)\}\}/.test(f.problem));
   // R32 (BOS-2730) is a write-time rule: steps saved before it existed are not re-checked at go-live, and steps written
   // since passed it when written.
-  const kept = refuse.filter((f) => f.rule !== "R11" && !(mode === "raise" && f.rule === "R32") &&!(mode === "write" && knownGap(f)) && !(facts.todo && (f.rule === "R20" || f.rule === "R21")));
+  // R33 (BOS-3417, a raw /api/ address) is the same: judged when written, not at go-live on steps saved before it.
+  const kept = refuse.filter((f) => f.rule !== "R11" && !(mode === "raise" && (f.rule === "R32" || f.rule === "R33")) &&!(mode === "write" && knownGap(f)) && !(facts.todo && (f.rule === "R20" || f.rule === "R21")));
   return { steps: shown, generic: filled.generic, where: place.where, hard: kept.filter((f) => NOT_OVERRIDABLE.has(f.rule)), soft: kept.filter((f) => !NOT_OVERRIDABLE.has(f.rule)), warn, dropped: settled.dropped };
 }
 
@@ -157,7 +158,7 @@ export function ownerSetupWriteCheck(steps: readonly string[], facts: OwnerSetup
   if (!steps.length) return { error: null, override: null };
   const c0 = checkOwnerSetup(steps, facts, "write");
   // `strict: false` is the re-check of steps already stored (the move to review): R32 only judges what is written now.
-  const c = o.strict === false ? { ...c0, soft: c0.soft.filter((f) => f.rule !== "R32") } : c0;
+  const c = o.strict === false ? { ...c0, soft: c0.soft.filter((f) => f.rule !== "R32" && f.rule !== "R33") } : c0;
   const head = "These owner setup steps can't go to the owner as written (one step per line):";
   const tail = `The owner pastes each command exactly as written and has no other document open. ${HOST_TOKEN_HELP}`;
   if (c.hard.length) return { error: `${head}\n${lintLines([...c.hard, ...c.soft])}\n${tail}` };

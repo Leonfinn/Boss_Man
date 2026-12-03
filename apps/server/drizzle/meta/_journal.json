@@ -1457,6 +1457,34 @@
       "when": 1796229059759,
       "tag": "0226_boss_calls",
       "breakpoints": true
+    },
+    {
+      "idx": 227,
+      "version": "7",
+      "when": 1796234082047,
+      "tag": "0227_aspiring_ironclad",
+      "breakpoints": true
+    },
+    {
+      "idx": 228,
+      "version": "7",
+      "when": 1796234082048,
+      "tag": "0228_network_guard_extras",
+      "breakpoints": true
+    },
+    {
+      "idx": 229,
+      "version": "7",
+      "when": 1796255183623,
+      "tag": "0229_minor_lila_cheney",
+      "breakpoints": true
+    },
+    {
+      "idx": 230,
+      "version": "7",
+      "when": 1796255183624,
+      "tag": "0230_worried_blizzard",
+      "breakpoints": true
     }
   ]
 }

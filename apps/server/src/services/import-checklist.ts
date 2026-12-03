@@ -4,7 +4,7 @@
 // change carry `importedAt`; every other company gets null here and keeps whatever cards it already had.
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, mcpServers, projects, secretGrants, secrets, tickets } from "../db/schema.js";
+import { agents, companies, companyNetworkExtras, mcpServers, projects, secretGrants, secrets, tickets } from "../db/schema.js";
 import type { ImportWishes } from "../db/schema.js";
 
 export type ImportStepId = "secrets" | "funding" | "unpause" | "network" | "tickets";
@@ -79,13 +79,23 @@ export async function importChecklist(db: Db, companyId: string): Promise<Import
     return r && !r.retiredAt && r.paused !== false;
   });
 
-  // (4) Network: each private or stack address the company's services need is trusted, so the guard keeps it.
+  // (4) Network: each private or stack address the company's services need is trusted, so the guard keeps it. A row is
+  // trusted when the import's tick set `allowPrivate` on it (BOS-708), or the owner has since allowed the same host:port
+  // under Settings → This host → Network guard → Extra addresses (BOS-3267): the import tick only sets the flag once, so an
+  // address allowed later in Settings would otherwise leave this step open until the owner pressed Skip (BOS-3322).
   const netNames = w.network.map((n) => n.name);
-  const [toolRows, projRows] = netNames.length
-    ? await Promise.all([db.select({ name: mcpServers.name, allowPrivate: mcpServers.allowPrivate }).from(mcpServers).where(eq(mcpServers.companyId, companyId)), db.select({ name: projects.name, allowPrivate: projects.allowPrivate }).from(projects).where(eq(projects.companyId, companyId))])
-    : [[], []];
+  const [toolRows, projRows, extraRows] = netNames.length
+    ? await Promise.all([
+        db.select({ name: mcpServers.name, allowPrivate: mcpServers.allowPrivate }).from(mcpServers).where(eq(mcpServers.companyId, companyId)),
+        db.select({ name: projects.name, allowPrivate: projects.allowPrivate }).from(projects).where(eq(projects.companyId, companyId)),
+        db.select({ address: companyNetworkExtras.address, allowPrivate: companyNetworkExtras.allowPrivate }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, companyId)),
+      ])
+    : [[], [], []];
   const trusted = new Set([...toolRows.filter((t) => t.allowPrivate).map((t) => `tool\u0000${t.name}`), ...projRows.filter((p) => p.allowPrivate).map((p) => `git\u0000${p.name}`)]);
-  const netOpen = w.network.filter((n) => !trusted.has(`tool\u0000${n.name}`) && !trusted.has(`git\u0000${n.name}`));
+  // An extra the owner added is trusted for the guard only when it resolved to a private address (the launcher's rule);
+  // match the host:port case-insensitively, as the guard does.
+  const allowedExtras = new Set(extraRows.filter((x) => x.allowPrivate).map((x) => x.address.toLowerCase()));
+  const netOpen = w.network.filter((n) => !trusted.has(`tool\u0000${n.name}`) && !trusted.has(`git\u0000${n.name}`) && !allowedExtras.has(n.address.toLowerCase()));
 
   // (5) Parked tickets: each has left Backlog (the owner or the CEO moved it on). A ticket the owner deleted is done.
   const parked = w.parkedTickets.length ? await db.select({ id: tickets.id, systemState: tickets.systemState }).from(tickets).where(and(eq(tickets.companyId, companyId), inArray(tickets.id, w.parkedTickets.map((t) => t.id)))) : [];

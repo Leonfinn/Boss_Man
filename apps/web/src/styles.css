@@ -787,7 +787,9 @@ details > summary { cursor: pointer; font-size: 14px; }
 .chat-form textarea { flex: 1; min-height: 64px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; resize: vertical; background: var(--field); color: var(--ink); }
 @media (max-width: 640px) {
   .chat-log { padding: 14px; }
-  .chat-form { padding: 0 14px 14px; }
+  .chat-form { padding: 0 14px 10px; }
+  .chat-form textarea { min-height: 44px; }
+  .messenger .chat-form { padding-top: 6px; }
 }
 
 /* Thinking trace (BOS-1368, design BOS-1367): the collapsible steps above an agent reply. */
@@ -2172,3 +2174,38 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 /* The line's two parts on a phone are its own tap targets, as every other button is on touch (BOS-2811's bar). */
 .banner .linkish { align-self: center; }
 @media (max-width: 640px) { .connect-pick { min-height: 84px; } .connect-detail { padding: 12px; } .banner { flex-wrap: wrap; } .banner .linkish { min-height: 44px; padding: 4px 6px; } }
+
+/* BOS-3365: the site-wide update banner is one block of text (its link is inline, not a flex column),
+   and on a phone it is cut to two lines with a More button, so a waiting update never eats the page. */
+.update-banner { margin: 0 0 16px; }
+.update-banner > .banner { display: block; margin: 0 !important; }
+.update-banner-toggle { display: none; }
+.chat-find-toggle { display: none; }
+@media (max-width: 760px) {
+  /* Two lines, cut cleanly: no vertical padding (a clamp shows its next line inside padding), so the
+     amber box is drawn out by a spread shadow over a margin of the same size. */
+  .update-banner[data-open="no"] > .banner { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; padding-top: 0; padding-bottom: 0; margin: 10px 0 !important; box-shadow: 0 0 0 10px var(--amber-soft); }
+  .update-banner-toggle { display: block; min-height: 32px; padding: 0 6px; }
+  .update-banner { margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
+  .update-banner > .banner { flex: 1 1 auto; min-width: 0; }
+  .update-banner[data-open="no"] > .banner { -webkit-line-clamp: 1; margin: 8px 0 !important; box-shadow: 0 0 0 8px var(--amber-soft); }
+  .update-banner[data-open="yes"] { flex-wrap: wrap; }
+  .update-banner-toggle { flex: none; }
+  /* The message box is one line with Attach and Send beside it, so the list keeps the height. */
+  .messenger .chat-form { flex-wrap: nowrap; align-items: center; gap: 6px; padding-top: 6px; padding-bottom: 6px; }
+  .messenger .chat-form textarea { flex: 1 1 0; min-width: 0; min-height: 44px; height: 44px; resize: none; }
+  .messenger .chat-form .btn { padding-left: 10px; padding-right: 10px; min-height: 44px; flex: none; }
+  .messenger-chat { min-width: 0; }
+  .messenger-head > div { min-width: 0; flex: 1 1 auto; }
+  .messenger-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .messenger-head { gap: 6px; padding: 6px 10px; }
+  .messenger-head > div small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .messenger-head .btn { padding-left: 10px; padding-right: 10px; flex: none; }
+  .messenger-head .back { min-width: 36px; padding: 0; }
+  /* Chat on a phone: the page heading goes, and the find bar and Go to date open from a search button. */
+  .chat-page > .page-head { display: none; }
+  .chat-page { gap: 8px; }
+  .app > main:has(> .chat-page) { gap: 6px; padding-top: 12px; }
+  .chat-find-toggle { display: inline-block; min-height: 44px; min-width: 44px; padding: 0 8px; }
+  .messenger .chat-find[data-open="no"] { display: none; }
+}

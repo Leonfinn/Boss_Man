@@ -15,13 +15,15 @@ import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { ADDON_LABELS, ADDONS, type Addon, type AddonFacts } from "./addons.js";
 import { FAILURE_WINDOW_MS, failedSince } from "./merge-failures.js";
-import { backInBandReason } from "./cost-check.js";
+import { backInBandReason, unpricedGoneReason } from "./cost-check.js";
 import { reconcileClosedReason } from "./spend-reconcile.js";
 import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
-import { expectationMetReason, updateWaitGoneReason } from "./stuck-ledger.js";
+import { ceoCardAnsweredReason } from "./owner-follow-up.js";
+import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
+import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -95,6 +97,8 @@ export type ClearWhen =
   /** A failing sweep step's card (BOS-2160): the step ran without an error in the last pass. */
   | { kind: "sweepStepOk"; step: string }
   | { kind: "hostWarningGone"; key: string }
+  /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
+  | { kind: "ceoCardAnswered"; decisionId: string }
   /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
@@ -102,7 +106,18 @@ export type ClearWhen =
   /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
   | { kind: "expectationMet"; expectationId: string }
   /** DR-085 (BOS-3245): an overdue update wait's fault: that wait (kind and start) is no longer on. */
-  | { kind: "updateWaitGone"; waitKind: string; since: string };
+  | { kind: "updateWaitGone"; waitKind: string; since: string }
+  /** DR-085 (BOS-3249): a feature whose tickets were all done is now marked Released. */
+  | { kind: "featureReleased"; featureId: string }
+  /** DR-085 (BOS-3249): a pile that was up more than 30% week on week is no longer up (trend-up's fault). */
+  | { kind: "stuckTrendCalm"; pile: string }
+  /** DR-085 (BOS-3392): a Claude account's booked use and its own quota reading agree again on the last complete day (funding-figure-mismatch's fault). */
+  | { kind: "fundingFiguresAgree"; sourceId: string }
+  /**
+   * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
+   * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
+   */
+  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -172,6 +187,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "costBackInBand":
         if (typeof c.companyId === "string") out.push({ kind: "costBackInBand", companyId: c.companyId });
         break;
+      case "unpricedModelGone":
+        if (typeof c.fundingSourceId === "string" && typeof c.model === "string" && typeof c.sourceKind === "string") out.push({ kind: "unpricedModelGone", fundingSourceId: c.fundingSourceId, model: c.model, sourceKind: c.sourceKind });
+        break;
       case "spendReconcileClosed":
         if (typeof c.companyId === "string" && typeof c.month === "string") out.push({ kind: "spendReconcileClosed", companyId: c.companyId, month: c.month });
         break;
@@ -183,6 +201,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "hostWarningGone":
         if (typeof c.key === "string") out.push({ kind: "hostWarningGone", key: c.key });
+        break;
+      case "ceoCardAnswered":
+        if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
         break;
       case "secretReplaced":
         if (typeof c.secretId === "string" && typeof c.version === "number") out.push({ kind: "secretReplaced", secretId: c.secretId, version: c.version });
@@ -204,6 +225,15 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "updateWaitGone":
         if (typeof c.waitKind === "string" && typeof c.since === "string") out.push({ kind: "updateWaitGone", waitKind: c.waitKind, since: c.since });
+        break;
+      case "featureReleased":
+        if (typeof c.featureId === "string") out.push({ kind: "featureReleased", featureId: c.featureId });
+        break;
+      case "stuckTrendCalm":
+        if (typeof c.pile === "string") out.push({ kind: "stuckTrendCalm", pile: c.pile });
+        break;
+      case "fundingFiguresAgree":
+        if (typeof c.sourceId === "string") out.push({ kind: "fundingFiguresAgree", sourceId: c.sourceId });
         break;
       default:
         break;
@@ -378,6 +408,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
+      case "unpricedModelGone":
+        return unpricedGoneReason(db, c);
       case "spendReconcileClosed":
         return reconcileClosedReason(db, c.companyId, c.month, now());
       case "costRepairReleased": {
@@ -391,6 +423,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return sweepStepOkReason(db, c.step);
       case "hostWarningGone":
         return hostWarningGoneReason(db, c.key);
+      case "ceoCardAnswered":
+        return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {
         const [s] = await db.select({ version: secrets.version, name: secrets.name }).from(secrets).where(eq(secrets.id, c.secretId));
         if (!s) return "the secret is no longer on record";
@@ -413,6 +447,20 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         const since = new Date(now().getTime() - FAILURE_WINDOW_MS);
         if (card.createdAt > since) return null;
         return (await failedSince(db, c.companyId, c.reason, since)) ? null : "no merge has failed for that reason in the last 30 minutes";
+      }
+      case "featureReleased": {
+        const [f] = await db.select({ status: features.status }).from(features).where(eq(features.id, c.featureId));
+        if (!f) return "the feature is no longer on record";
+        return f.status === "released" ? "the feature is released" : null;
+      }
+      case "stuckTrendCalm": {
+        const up = await trendUpReason(db, card.companyId, c.pile, now());
+        return up ? null : "the pile is no longer up on a week ago";
+      }
+      case "fundingFiguresAgree": {
+        const v = await fundingFigureVerdict(db, c.sourceId, now());
+        if (!v) return "the account is no longer on record";
+        return v.verdict === "agree" ? `the account's booked use and its own quota reading agree for ${v.day}` : null;
       }
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone

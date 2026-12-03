@@ -4,7 +4,7 @@
 import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, failedAfterMerge, isAfterMerge, isTaskSize, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, companies, decisions as decisionsTable, engagements as engagementsTable, features, projects, reviewRequests, runs as runsTable, ticketDependencies, ticketImages, tickets, workflowColumns } from "./db/schema.js";
 import { record } from "./services/activity.js";
@@ -36,8 +36,9 @@ import { moveTicket } from "./services/ticket-moves.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
 import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
-import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
-import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, uncitedCardPasses } from "./services/host-fact-gate.js";
+import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
+import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
+import { READBACK_MAX_MS, startReadback } from "./services/stuck-ledger.js";
 import { addTicketDependency, blockedHolds, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
 import { MERGED_BLOCKED_REFUSAL, mergedOrChecksMerged, WATCHING_REFUSAL, watchingRule } from "./services/watching-state.js";
 import { noteBlockedPark, refusalForNamedAgent, refusalForNamedTicket } from "./services/blocked-who-acts.js";
@@ -1008,6 +1009,16 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         if (e instanceof WorkError) return fail(e.message);
         throw e;
       }
+      // BOS-3249 (design 4F): a ticket parked on an outside service's receipt (Blocked, Watching or Done) gets a readback
+      // deadline: the date the agent gave, at most 3 days. The ledger raises one fault to the assignee if it passes with no
+      // result recorded. The reading it expects is the note's own words.
+      if (moved.changed && (state === "blocked" || state === "watching" || state === "done")) {
+        const receiptText = `${summary ?? ""}\n${blocked_reason ?? ""}`;
+        if (submitReply(receiptText)) {
+          const gave = state === "blocked" ? until : state === "watching" ? watchUntil : null;
+          await startReadback(db, { companyId: scope.companyId, ticketId, state, what: summary?.trim() || `the ${state === "done" ? "" : `${state} `}ticket's outside-service reading`, startedAt: at, dueAt: gave ?? new Date(at.getTime() + READBACK_MAX_MS) }).catch(() => undefined);
+        }
+      }
       // BOS-3111: a watch that names an event subscribes to it (one row per ticket and event); a changed watch replaces the old rows.
       // A move out of Blocked (the watch is over, or the ticket is back at work) drops its rows. watch_trigger always comes with watching_for here.
       if (watching_for?.trim()) {
@@ -1049,16 +1060,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const unassigned = left.filter((o) => !o.assigneeAgentId);
         tieNote = `\n\nClosed with ${left.map((o) => `criterion ${o.criterion} left to ${ref(o)}`).join(", ")}. Each still writes its pass or fail on this ticket when it closes; a fail wakes the CEO, a pass wakes nobody.${took.length ? ` This ticket's watch moved to ${took.map(ref).join(", ")}: its trigger now wakes ${took.length > 1 ? "their assignees" : "that ticket's assignee"}, not you.` : ""}${unassigned.length ? ` ${unassigned.map(ref).join(", ")} ${unassigned.length > 1 ? "have" : "has"} no assignee, so nobody is woken for ${unassigned.length > 1 ? "them" : "it"}: ask your CEO to assign ${unassigned.length > 1 ? "them" : "it"}.` : ""}`;
       }
-      // A live check that failed doesn't hold the merged ticket open: Boss Man opens a filled-in, owned
-      // follow-up for it (DR-009 #5, BOS-575), so nobody files a bare title by hand. A cancel makes none.
-      const failedLive = state === "done" && !sameState && (outcome ?? "completed") === "completed" ? failedAfterMerge(withCriteria.criteria, reported) : [];
       let followUp = "";
-      if (failedLive.length) {
-        const f = await review.followUpFailedChecks(ticketId, failedLive, reported ?? "", scope.agentId).catch(() => null);
-        followUp = f
-          ? `\n\nAn after-merge check failed, so Boss Man opened the follow-up ${f.ref} (#/tickets/${f.id}) "${f.title}", assigned to ${f.assignee ?? "the CEO"}, and told the CEO. Don't create another one.`
-          : `\n\nAn after-merge check failed, but Boss Man couldn't open its follow-up ticket. Create it with create_ticket: a description of what failed, a risk and an assignee, and this ticket's link.`;
-      }
       // Only on a real state change: repeating a move must not open the same follow-ups again.
       if (followUps?.length && sameState) followUp += "\n\nThe ticket was already in that state, so no follow-ups were opened.";
       if (followUps?.length && !sameState && followUpWho && "ids" in followUpWho) {
@@ -1077,6 +1079,21 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           : made
           ? `\n\nBoss Man opened ${made.length === 1 ? "the follow-up" : "the follow-ups"}: ${made.map((o) => `${o.ref} (#/tickets/${o.id}) "${o.title}" for ${o.assignee}${o.feature ? `, kept under the unreleased feature "${o.feature}" because it carries its unfinished criterion` : ", filed with no feature (a delivered feature is baselined)"}${o.carried.length ? `, carrying ${o.carried.length === 1 ? "this criterion" : `these ${o.carried.length} criteria`}: ${o.carried.map((c) => `"${c}"`).join(", ")}` : ""}${o.checks.length ? `, with its long watch on check ticket${o.checks.length > 1 ? "s" : ""} ${o.checks.join(", ")}` : ""}`).join("; ")}. Don't create them again.`
           : `\n\nThe move worked, but Boss Man couldn't open the follow-ups. Create them with create_ticket.`;
+      }
+      // A live check that failed doesn't hold the merged ticket open: Boss Man opens a filled-in, owned
+      // follow-up for it (DR-009 #5, BOS-575), so nobody files a bare title by hand. A cancel makes none.
+      // BOS-3389: only for a criterion whose latest verdict is a fail, and that no open ticket already checks. It runs
+      // after the followUps above, so a hand-on in this same move that carries the criterion counts (BOS-3340).
+      const fails = state === "done" && !sameState && (outcome ?? "completed") === "completed" ? latestAfterMergeFails(withCriteria.criteria, withCriteria.current, note) : { failed: [], passedSince: [] };
+      const covered = fails.failed.length ? await openCheckersOf(db, ticketId, fails.failed).catch(() => []) : [];
+      const failedLive = fails.failed.filter((text) => !covered.some((c) => c.criterion === text));
+      const skipped = await noteSkippedFollowUps(db, ticketId, scope.agentId, { passedSince: fails.passedSince, covered }).catch(() => [] as string[]);
+      if (skipped.length) followUp += `\n\n${skipped.join("\n")}`;
+      if (failedLive.length) {
+        const f = await review.followUpFailedChecks(ticketId, failedLive, reported ?? "", scope.agentId).catch(() => null);
+        followUp += f
+          ? `\n\nAn after-merge check failed, so Boss Man opened the follow-up ${f.ref} (#/tickets/${f.id}) "${f.title}", assigned to ${f.assignee ?? "the CEO"}, and told the CEO. Don't create another one.`
+          : `\n\nAn after-merge check failed, but Boss Man couldn't open its follow-up ticket. Create it with create_ticket: a description of what failed, a risk and an assignee, and this ticket's link.`;
       }
       // The check that counts is at the merge, but telling the agent now saves it waiting hours to
       // find out its migration number is taken (BOS-219). It never holds the move up.

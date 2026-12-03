@@ -301,6 +301,25 @@ export const failedAfterMerge = (criteria: readonly Criterion[], note: string | 
     .map((r) => r.criterion);
 
 /**
+ * BOS-3389: the after-merge fails a close opens a follow-up for, read by each criterion's latest verdict. The done gate
+ * reads the note already on the ticket and the closing summary together, where a fail from either wins, so an older
+ * fail (an owner's card, an earlier note) outvoted a pass the closing summary gave (BOS-3343). Here the summary's own
+ * verdict counts when it gives one; only a criterion it says nothing about falls back to the combined reading.
+ * `failed` gets a follow-up; `passedSince` were at fail earlier and are pass now, so they get none.
+ */
+export function latestAfterMergeFails(criteria: readonly Criterion[], earlier: string | null | undefined, latest: string | null | undefined): { failed: string[]; passedSince: string[] } {
+  const now = readVerdicts(criteria, latest);
+  const combined = readVerdicts(criteria, `${earlier ?? ""}\n${latest ?? ""}`);
+  const failed: string[] = [];
+  const passedSince: string[] = [];
+  combined.forEach((r, i) => {
+    if (!isAfterMerge(criteria[i]!) || r.verdict !== "fail") return;
+    (now[i]!.verdict === "pass" ? passedSince : failed).push(r.criterion);
+  });
+  return { failed, passedSince };
+}
+
+/**
  * BOS-2599 (cock-ups G1): the criteria a hand-on (followUps) must carry into the follow-up ticket, unchanged. It is
  * every criterion still without a verdict (failed, or never reported: the outcome was lost when it was handed on, not
  * shown), as the stored form, so an after-merge mark goes with its text. `carry` lists the 1-based numbers a follow-up

@@ -41,6 +41,8 @@ export type ClearWhen =
   | { kind: "sweepStepOk"; step: string }
   /** A host warning's alert (BOS-2674): the host no longer reports that failing check or stopped add-on. */
   | { kind: "hostWarningGone"; key: string }
+  /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
+  | { kind: "ceoCardAnswered"; decisionId: string }
   /**
    * A token-expiry card (BOS-2825): the secret has a newer version than the one the card named, so a new value
    * was saved. The date closing it would miss a token replaced early but saved without a new date.
@@ -94,6 +96,14 @@ export type AlertKindRow = {
   clearWhen?: (cause: AlertCause) => ClearWhen[];
   /** The heading of a folded card, e.g. "Claude Max: 3 runs failed on the weekly limit (Brains, Zippy)". */
   title?: (cause: AlertCause, count: number) => string;
+  /**
+   * BOS-3397: a kind ending in `_owner` says how it reaches the owner. `followsCeoCard` names the CEO-tier kind whose card
+   * it follows ("the CEO has not answered"): it is raised only while that card is open and no ticket names the cause, and it
+   * closes with `ceoCardAnswered` (owner-follow-up.ts). `startsWithOwner` gives the reason a kind starts with the owner and
+   * follows no CEO card. alert-kinds.test.ts fails a `_owner` kind that has neither.
+   */
+  followsCeoCard?: string;
+  startsWithOwner?: string;
 };
 
 /** A clean run by any agent named on the card says its loop is over (DR-017 E). */
@@ -117,6 +127,11 @@ export const ALERT_KINDS = {
   // owner's own setting, so the card starts with them. One card per stopped run; it doesn't clear by itself.
   run_time_limit: {
     topRung: "owner",
+  },
+  // sweeps.ts hungRuns (BOS-3363): a run silent past its hung limit on a connected runner was stopped and its work queued
+  // again. Boss Man already acted; the CEO hears of it and looks at the model if it repeats. One card per stopped run.
+  hung_run: {
+    topRung: "ceo",
   },
   // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
   // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
@@ -267,6 +282,12 @@ export const ALERT_KINDS = {
   cost_out_of_band: {
     topRung: "ceo",
   },
+  // cost-check.ts (BOS-3383): the first run on a funding source whose model has no list price, so its cost is counted as
+  // nothing. Stops at the CEO, never the owner; one card per funding source and model, closed by itself
+  // (unpricedModelGone) once Boss Man has a price for the model or the source changes kind.
+  unpriced_model: {
+    topRung: "ceo",
+  },
   // spend-reconcile.ts (BOS-3207): a month's recorded cost is outside 0.4 to 1.5 of its runs' tokens at list price.
   // Stops at the CEO, never the owner; one card per company and month, closed by itself (spendReconcileClosed) once
   // the month is back in band or a month after it ended.
@@ -289,6 +310,7 @@ export const ALERT_KINDS = {
   // The same alert 30 minutes after the CEO's card, if still true: an info notice on the owner's queue (BOS-2358).
   idle_slots_owner: {
     topRung: "owner",
+    followsCeoCard: "idle_slots",
   },
   // landing-turn-eta.ts (BOS-2359): a landing turn held for more than twice the usual GitHub wait. Stops at the CEO,
   // never the owner; one card per ticket's turn, closes by itself (landingTurnEnded) when that ticket's turn ends.
@@ -312,6 +334,7 @@ export const ALERT_KINDS = {
   host_warning_owner: {
     topRung: "owner",
     clearWhen: () => [],
+    followsCeoCard: "host_warning",
   },
   // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. Only the owner can fix or
   // restart the server; one card per step, closes by itself (sweepStepOk) after the step's next success.
@@ -340,6 +363,7 @@ export const ALERT_KINDS = {
   // starts with the owner and names the hold (BOS-2870). Closed by itself (holdClosed).
   review_hold_unreleased_owner: {
     topRung: "owner",
+    startsWithOwner: "the CEO holds it (or nobody does), so there is no CEO card to follow; only the owner is above the CEO",
   },
   // stuck-ledger.ts raiseFault (DR-085, BOS-3245): a deadline in the stuck-work ledger passed with its wait not over. It
   // starts with the rule's fixer, skips the Scrum Master, and climbs once to the CEO, where it stops. One card per fault
@@ -354,6 +378,7 @@ export const ALERT_KINDS = {
     topRung: "owner",
     groupBy: faultGroup,
     title: faultTitle,
+    startsWithOwner: "the stuck-work rule says the fault blocks the owner; it climbs through the CEO on the ladder, so it is one card, not a follow-up notice",
   },
   // A plain raise (the scheduler's add-on notice and any caller that only says where it may go).
   alert: {
@@ -378,8 +403,30 @@ export type AlertKind = keyof typeof ALERT_KINDS;
 
 export const ALERT_KIND_NAMES = Object.keys(ALERT_KINDS) as AlertKind[];
 
-/** DR-085: the wake a fault card sends, to its fixer and to the CEO. Waiting class; passes update holds (wake-classes.ts). */
+/**
+ * DR-085: the wake a fault card sends, to its fixer and to the CEO. Waiting class. BOS-3363: an update hold holds it like
+ * any work wake (it started a new run during a runner update hold on 2 Dec 18:36); it starts after the swap, and the
+ * ledger's receipt does not count the wait against it (stuck-ledger.ts receipts).
+ */
 export const FAULT_REASON = "fault";
+/**
+ * BOS-3363: the wake of a fault card about an update itself (stuck-ledger.ts "update-wait-overdue"). It passes update
+ * holds (wake-classes.ts PASSES_UPDATE_HOLD): the hold is what it reports, so holding it would hide the stall.
+ */
+export const UPDATE_FAULT_REASON = "update fault";
+/** The fault kinds whose wakes pass an update hold: they report on the update the hold waits for. */
+const UPDATE_FAULT_KINDS: readonly string[] = ["update-wait-overdue"];
+/** The wake reason for a fault card, from its stored context (stuck-ledger.ts FaultContext). */
+export const faultWakeReason = (context: unknown): typeof FAULT_REASON | typeof UPDATE_FAULT_REASON => {
+  const kind = (context as { fault?: { kind?: unknown } } | null)?.fault?.kind;
+  return typeof kind === "string" && UPDATE_FAULT_KINDS.includes(kind) ? UPDATE_FAULT_REASON : FAULT_REASON;
+};
+/**
+ * BOS-3369: the wake a host-warning card sends the CEO, instead of the shared "decision" wake. A short reply-lane run
+ * (its own slot, never steered into or folded behind a busy run) that passes update holds (wake-classes.ts). On 2 Dec
+ * two live warnings, both raised just after an update's swap, started no CEO run through the "decision" wake.
+ */
+export const HOST_WARNING_REASON = "host warning";
 /** DR-085: the CEO's answer that says a fault card was a false alarm; counted in detector_tallies.closed_not_fault. */
 export const NOT_A_FAULT = "Not a fault";
 /** A stuck-work fault card (DR-085): it starts with a fixer, skips the Scrum Master, and a held wake is not delivered. */

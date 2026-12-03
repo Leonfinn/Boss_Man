@@ -5,7 +5,8 @@
 import { and, desc, eq, gt, like, sql } from "drizzle-orm";
 import { cleanEndSql } from "./no-progress.js";
 import type { Db } from "../db/client.js";
-import { activity, agents, fundingSources, quotaSamples, runs, wakes } from "../db/schema.js";
+import { activity, fundingSources, quotaSamples, runs, wakes } from "../db/schema.js";
+import { bookedAccounts, servedAccount } from "./served-account.js";
 import { accountOutage } from "./loop-guards.js";
 import { record } from "./activity.js";
 
@@ -44,9 +45,10 @@ export function limitRequeue(db: Db, deps: { now: () => Date }) {
       const named = run?.outcome ? accountOutage(run.outcome.replace(/^error:\s*/i, "")) : null;
       // A reset won't fix a login or key problem (a credit-balance error is one too).
       if (!run || !named?.window || named.auth || !run.agentId || run.purpose === "chat") return { outcome: "not_a_limit" };
-      // The run names its account only when the scheduler picked one from the ranked list; otherwise it is the agent's own.
-      const [owner] = run.fundingSourceId ? [] : await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(eq(agents.id, run.agentId));
-      const sourceId = run.fundingSourceId ?? owner?.fundingSourceId;
+      // The account that served the run (served-account.ts, BOS-3390): the one stored on it, else the one its costs were
+      // booked to. Not the agent's setting, which says where its next run goes, not which account just hit the limit.
+      const served = servedAccount(run, (await bookedAccounts(db, run.fundingSourceId ? [] : [run.id])).get(run.id));
+      const sourceId = served.id;
       if (!sourceId) return { outcome: "not_a_limit" };
       const at = run.endedAt ?? deps.now();
       const key = limitWindowKey(named.window);

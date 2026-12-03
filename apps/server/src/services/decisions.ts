@@ -343,7 +343,7 @@ export type DecisionContext =
   | { type: "standing_rules"; text: string; byAgentId: string }
   | { type: "team_plan"; projectId: string | null; covered: string; /** BOS-2824: the plan's one-line cost, in plain words. */ costLine?: string; hires: TeamHire[]; byAgentId: string }
   /** A model-setup change for an existing agent (BOS-128): the owner approves, edits or rejects it. */
-  | { type: "model_change"; agentId: string; before: AgentModelConfig; proposed: AgentModelConfig; byAgentId: string; runningRunId?: string | null; applied?: { at: string; afterRunId: string | null; config?: AgentModelConfig } }
+  | { type: "model_change"; agentId: string; before: AgentModelConfig; proposed: AgentModelConfig; byAgentId: string; runningRunId?: string | null; /** BOS-3335: the source was picked from the model, not named by the CEO. */ derivedSource?: boolean; applied?: { at: string; afterRunId: string | null; config?: AgentModelConfig } }
   /** A permission rule the CEO drafted from the owner's plain request; added when they answer ADD_RULE. A "question" kind, so the owner can also answer in their own words. */
   /** A skill the CEO proposed (services/skill-proposals.ts); the owner's answer installs or refuses it. */
   | { type: "skill"; proposalId: string }
@@ -4150,6 +4150,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             const states = about.length ? await db.select({ s: tickets.systemState }).from(tickets).where(inArray(tickets.id, about)) : [];
             // An agent-raised card counts only when every ticket it is about is done: while one is open, its agent is woken as before.
             const finished = states.length > 0 && states.every((r) => r.s === "done");
+            // BOS-3346: an agent-raised card whose ticket is still open is covered by the ledger's owner-answer-no-result (its
+            // answer wakes the raiser, and the ledger chases a run then a result in chat), so the hand-back leaves it to the
+            // ledger: one answer is chased by one rule. A card Boss Man raised itself, or one whose ticket is done (nobody is
+            // working any more), is still handed to the CEO, as before.
             if (!d.raisedByAgentId || finished) {
               await raiseOwnerHandBack(db, { companyId: d.companyId, decisionId: id, question: d.question, answer, note: ownerNote, ticketId: about[0] ?? null, why: !d.raisedByAgentId ? "that Boss Man raised itself" : "whose ticket is done", wake, now: now() });
             }

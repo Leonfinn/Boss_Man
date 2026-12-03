@@ -1,0 +1,1 @@
+CREATE INDEX "activity_run_cost_lost" ON "activity" USING btree ("company_id",("detail"->>'runId')) WHERE "activity"."kind" = 'run_cost_lost';

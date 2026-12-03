@@ -9,8 +9,8 @@ import { openPglite } from "../src/db/client.js";
 import { agents, companies, decisions, projects, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { busyAgentIds } from "../src/services/agent-wip.js";
-import { kindCeiling } from "../src/services/alert-kinds.js";
-import { idleSlotsGoneReason, idleSlotsKey, idleSlotsOwnerKey, idleSlotsSweep } from "../src/services/idle-slots-alert.js";
+import { idleSlotsGoneReason, idleSlotsSweep } from "../src/services/idle-slots-alert.js";
+import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, type DetectedFault } from "../src/services/stuck-ledger-detectors.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
@@ -39,7 +39,7 @@ const addTicket = (title: string, extra: Partial<typeof tickets.$inferInsert> = 
   db.insert(tickets).values({ companyId, projectId, title, systemState: "ready", assigneeAgentId: ivyId, ...extra }).returning();
 
 function sweep(now: Date, raised: Array<Record<string, unknown>>, holdReason?: () => Promise<string | null>) {
-  return idleSlotsSweep(db, { alert: async (i) => void raised.push(i), holdReason, now: () => now });
+  return idleSlotsSweep(db, { fault: async (i) => void raised.push(i), holdReason, now: () => now });
 }
 
 describe("nothing is running alert", () => {
@@ -51,20 +51,23 @@ describe("nothing is running alert", () => {
     expect((await sweep(at(0), raised).run()).raised).toBe(0); // clock starts
     expect((await sweep(at(14), raised).run()).raised).toBe(0);
     expect((await sweep(at(15), raised, async () => "an update hold since 11:00 UTC").run()).raised).toBe(1);
-    expect(raised[0]).toMatchObject({ kind: "idle_slots", from: "ceo", dedupeKey: idleSlotsKey(companyId), clearWhen: [{ kind: "idleSlotsGone", companyId }] });
-    const q = String(raised[0]!.question);
+    // BOS-3345: the card is raised through the ledger, keyed by the stretch (its clock's start), to the CEO (no toOwner).
+    expect(raised[0]).toMatchObject({ kind: "idle-slots", key: idleSlotsStretchKey(companyId, at(0).toISOString()), why: "nothing running while work waits is the CEO's to settle first", clearWhen: { kind: "idleSlotsGone", companyId } });
+    expect(raised[0]!.toOwner).toBeUndefined();
+    const q = String(raised[0]!.evidence);
     expect(q).toContain("update hold");
     expect(q).toContain("Plan me");
     expect(q).toContain("its plan is not approved");
     expect(q).toContain("Parked");
     expect(q).toContain("deferred until 16:00 UTC (quiet hours)");
-    expect(clearWhenOf({ clearWhen: raised[0]!.clearWhen })).toHaveLength(1);
-    // The raise stands in for the ladder's card: an open card with the key stops repeats.
-    await db.insert(decisions).values({ companyId, kind: "question", question: "q", options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: idleSlotsKey(companyId) });
+    expect(clearWhenOf({ clearWhen: [raised[0]!.clearWhen] })).toHaveLength(1);
+    // The raise stands in for the ledger's card: an open fault card with the key stops repeats. Its time is when the CEO was told:
+    // the owner's notice goes 30 minutes after it (BOS-3397).
+    await db.insert(decisions).values({ companyId, kind: "question", question: "q", options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: faultFoldKey(companyId, idleSlotsStretchKey(companyId, at(0).toISOString())), createdAt: at(15) });
     expect((await sweep(at(44), raised).run()).raised).toBe(0);
     expect((await sweep(at(45), raised).run()).raised).toBe(1);
-    expect(raised[1]).toMatchObject({ kind: "idle_slots_owner", from: "owner", dedupeKey: idleSlotsOwnerKey(companyId) });
-    await db.insert(decisions).values({ companyId, kind: "question", question: "q", options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: idleSlotsOwnerKey(companyId) });
+    expect(raised[1]).toMatchObject({ kind: "idle-slots", key: idleSlotsStretchOwnerKey(companyId, at(0).toISOString()), toOwner: true, why: "still nothing running after the CEO was told, so the owner should know" });
+    await db.insert(decisions).values({ companyId, kind: "question", question: "q", options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: faultFoldKey(companyId, idleSlotsStretchOwnerKey(companyId, at(0).toISOString())) });
     expect((await sweep(at(60), raised).run()).raised).toBe(0);
     expect(raised).toHaveLength(2);
   });
@@ -82,7 +85,7 @@ describe("nothing is running alert", () => {
     await sweep(at(42), raised).run();
     expect((await sweep(at(56), raised).run()).raised).toBe(0);
     expect((await sweep(at(57), raised).run()).raised).toBe(1);
-    expect(String(raised[0]!.question)).toContain("last run errored at 12:41 UTC");
+    expect(String(raised[0]!.evidence)).toContain("last run errored at 12:41 UTC");
   });
 
   it("the 23 Nov shape: 0 runs, 2 Ready, 1 In-progress whose last run errored, every agent holding a future wake", async () => {
@@ -95,7 +98,7 @@ describe("nothing is running alert", () => {
     const raised: Array<Record<string, unknown>> = [];
     await sweep(at(0), raised).run();
     expect((await sweep(at(15), raised).run()).raised).toBe(1);
-    const q = String(raised[0]!.question);
+    const q = String(raised[0]!.evidence);
     for (const title of ["Ready one", "Ready two", "Crashed"]) expect(q).toContain(title);
     expect(q.match(/deferred until 17:00 UTC/g)).toHaveLength(3);
   });
@@ -114,7 +117,7 @@ describe("nothing is running alert", () => {
     const raised: Array<Record<string, unknown>> = [];
     await sweep(at(0), raised).run();
     await sweep(at(15), raised).run();
-    const q = String(raised[0]!.question);
+    const q = String(raised[0]!.evidence);
     expect(q).toContain("blocked on an unfinished ticket");
     expect(q).toContain("check booked for 13:30 UTC");
   });
@@ -133,13 +136,17 @@ describe("nothing is running alert through the real ladder and closer", () => {
     const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, workspaceRoot: "/ws" });
     try {
       const [t] = await addTicket("Next");
-      const raise = (i: Record<string, unknown>) => built.alerts.raise(i as unknown as Parameters<typeof built.alerts.raise>[0]);
-      await idleSlotsSweep(db, { alert: raise, now: () => at(0) }).run();
-      expect((await idleSlotsSweep(db, { alert: raise, now: () => at(15) }).run()).raised).toBe(1);
-      const cards = await db.select().from(decisions).where(eq(decisions.dedupeKey, idleSlotsKey(companyId)));
+      // BOS-3345: through the ledger's raiseDetected, as app.ts wires it.
+      const fault = (f: DetectedFault) => built.ledger.raiseDetected(f);
+      await idleSlotsSweep(db, { fault, now: () => at(0) }).run();
+      expect((await idleSlotsSweep(db, { fault, now: () => at(15) }).run()).raised).toBe(1);
+      const cards = await db.select().from(decisions).where(eq(decisions.dedupeKey, faultFoldKey(companyId, idleSlotsStretchKey(companyId, at(0).toISOString()))));
       expect(cards).toHaveLength(1);
       expect(cards[0]).toMatchObject({ tier: "ceo", status: "open" });
-      expect(kindCeiling("idle_slots", "ceo")).toBe("ceo");
+      // A fault card stops with the CEO (kind "fault"); the owner's notice is the separate fault_owner card below.
+      expect((cards[0]!.context as { ladder: { kind: string; topRung: string } }).ladder).toMatchObject({ kind: "fault", topRung: "ceo" });
+      expect((await idleSlotsSweep(db, { fault, now: () => at(16) }).run()).raised).toBe(0);
+      expect(await db.select().from(decisions).where(eq(decisions.dedupeKey, faultFoldKey(companyId, idleSlotsStretchKey(companyId, at(0).toISOString()))))).toHaveLength(1);
       expect(await db.select().from(decisions).where(and(eq(decisions.tier, "owner"), eq(decisions.status, "open")))).toHaveLength(0);
       const closer = alertClearing(db, { isConnected: () => false, hasRoom: async () => true, now: () => at(16) });
       expect(await closer.check()).toBe(0);

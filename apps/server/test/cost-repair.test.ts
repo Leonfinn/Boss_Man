@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, fundingWindowSummaries, projects, quotaSamples, runnerEvents, runners, runs, settings, tickets } from "../src/db/schema.js";
-import { approveHeldCostRepair, COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_HELD, costRowAudit, refundQuotaHolds, repriceResumedSessions, RESUME_FIX_CUTOFF, runCostRepairOnce, trueSessionCosts } from "../src/services/cost-repair.js";
+import { approveHeldCostRepair, COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_FIGURES, COST_REPAIR_HELD, costRowAudit, refundQuotaHolds, repairReadout, repriceResumedSessions, RESUME_FIX_CUTOFF, runCostRepairOnce, splitRunMicros, trueSessionCosts } from "../src/services/cost-repair.js";
 
 let ctx: Awaited<ReturnType<typeof openPglite>> | undefined;
 beforeEach(async () => {
@@ -181,6 +181,52 @@ describe("repriceResumedSessions (BOS-3206)", () => {
     expect(await rowsOf(second)).toEqual([{ micros: 6_000_000, recorded: 42_000_000 }]);
     expect(await rowsOf(third)).toEqual([{ micros: 9_000_000, recorded: 63_000_000 }]);
   });
+
+  it("spreads a resumed run's corrected figure across its rows, so a run with two rows ends at the corrected total (BOS-3348)", async () => {
+    const s = await setup();
+    // A resumed pre-fix run holding two cost rows (the duplicate rows step 0 looks for), 150 and 50 recorded: 200 in
+    // all, priced by its own 1M tokens at $3 (3_000_000); the split must give the two rows 2.25M and 0.75M (their 3:1
+    // share), never the whole 3M on each (which would leave the run at 6M). The session is three runs, so the first
+    // (its starter) keeps its figure and the last, resumed run is re-priced. Before the fix each resumed run recorded
+    // the session's running total, so the last run's duplicate rows sum to the inflated 63M, not its own 200.
+    const runs = await Promise.all([
+      s.run({ sessionId: "dupe", startedAt: "2026-11-03T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } }),
+      s.run({ sessionId: "dupe", startedAt: "2026-11-04T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } }),
+      s.run({ sessionId: "dupe", startedAt: "2026-11-05T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } }),
+    ]);
+    await s.cost(runs[0]!, 21_000_000, "2026-11-03T10:00:00Z");
+    await s.cost(runs[1]!, 42_000_000, "2026-11-04T10:00:00Z");
+    const [rowA] = await db().insert(costEvents).values({ runId: runs[2]!, fundingSourceId: s.sub.id, companyId: s.company.id, costMicros: 31_500_000, occurredAt: new Date("2026-11-05T10:00:00Z") }).returning();
+    const [rowB] = await db().insert(costEvents).values({ runId: runs[2]!, fundingSourceId: s.sub.id, companyId: s.company.id, costMicros: 31_500_000, occurredAt: new Date("2026-11-05T10:00:00Z") }).returning();
+    const dry = await repriceResumedSessions(db(), { dryRun: true });
+    expect(dry).toMatchObject({ runsChanged: 2, rowsChanged: 3 });
+    expect(dry.runs.find((r) => r.runId === runs[2])).toMatchObject({ recordedMicros: 63_000_000, correctedMicros: 3_000_000 });
+    // The month's corrected total counts each row's share, not the whole run figure per row: run 1 (21M), run 2 (3M),
+    // and run 3's two rows (1.5M + 1.5M) — 27M in all, not 21 + 3 + 3 + 3 (which is what putting 3M on each row gives).
+    const nov = dry.months.find((m) => m.month === "2026-11")!;
+    expect(nov.correctedMicros).toBe(21_000_000 + 3_000_000 + 3_000_000);
+    await repriceResumedSessions(db(), {});
+    const rows = await db().select({ id: costEvents.id, micros: costEvents.costMicros, recorded: costEvents.costMicrosRecorded }).from(costEvents).where(eq(costEvents.runId, runs[2]!)).orderBy(costEvents.id);
+    // The two rows sum to the run's corrected total (3M), and each keeps its own original figure in the spare column.
+    expect(rows.reduce((n, r) => n + r.micros, 0)).toBe(3_000_000);
+    expect(rows.map((r) => r.recorded)).toEqual([31_500_000, 31_500_000]);
+    expect(rows.find((r) => r.id === rowA!.id)!.micros).toBe(1_500_000);
+    expect(rows.find((r) => r.id === rowB!.id)!.micros).toBe(1_500_000);
+    // A second run of the correction changes nothing: both rows already carry their spare figure.
+    expect(await repriceResumedSessions(db(), {})).toMatchObject({ runsChanged: 0, rowsChanged: 0 });
+    expect((await db().select({ micros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, runs[2]!))).reduce((n, r) => n + r.micros, 0)).toBe(3_000_000);
+  });
+
+  it("splits a run's corrected total so the rows add up to exactly it, and never above a row's old figure (BOS-3348)", () => {
+    // The ticket's figure: two rows of 100 each, corrected 150: the run ends at 150, not 300.
+    expect([...splitRunMicros([{ id: "a", micros: 100 }, { id: "b", micros: 100 }], 150).values()].reduce((n, v) => n + v, 0)).toBe(150);
+    // Uneven rows keep their proportion and the sum is exact (largest remainder lands on the bigger share).
+    const uneven = splitRunMicros([{ id: "a", micros: 30 }, { id: "b", micros: 70 }], 51);
+    expect(uneven.get("a")).toBe(15);
+    expect(uneven.get("b")).toBe(36);
+    // One row takes the whole figure.
+    expect(splitRunMicros([{ id: "a", micros: 100 }], 40).get("a")).toBe(40);
+  });
 });
 
 describe("costRowAudit (BOS-3206 step 0)", () => {
@@ -325,6 +371,10 @@ describe("runCostRepairOnce (BOS-3206)", () => {
     expect(lines.join("\n")).toContain("held");
     // Nothing changed, and no approval marker yet, so there is nothing for the owner to approve until it is held.
     expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_HELD)))).toHaveLength(1);
+    // The hold stored the dry run's figures, which list rows still "to change".
+    const [heldFigures] = await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+    expect(heldFigures).toBeTruthy();
+    expect((heldFigures!.value as { runsChanged: number }).runsChanged).toBe(2);
     // Approving records the figure; the approval marker names the held November figure.
     const approved = await approveHeldCostRepair(db());
     expect(approved.approved).toBe(true);
@@ -341,6 +391,13 @@ describe("runCostRepairOnce (BOS-3206)", () => {
     expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_HELD)))).toHaveLength(0);
     expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_APPROVED)))).toHaveLength(0);
     expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_DONE)))).toHaveLength(1);
+    // The apply replaced the hold's stale figures (runs still to change) instead of leaving them: the page now reads
+    // the correction's own report, with its rows no longer listed as pending.
+    const [appliedFigures] = await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+    expect(appliedFigures).toBeTruthy();
+    expect((appliedFigures!.value as { runsChanged: number }).runsChanged).toBe(2);
+    expect((appliedFigures!.value as { runs: unknown[] }).runs).toHaveLength(2);
+    expect((appliedFigures!.value as { at: string }).at).not.toBe((heldFigures!.value as { at: string }).at);
     // A second start changes nothing: the done marker stops it and no new log line or card appears.
     lines.length = 0;
     await runCostRepairOnce(db(), (m) => lines.push(m), raise);
@@ -388,5 +445,63 @@ describe("refundQuotaHolds (BOS-3206)", () => {
     const [still] = await db().select().from(quotaSamples).where(eq(quotaSamples.id, inflated!.id));
     expect(still!.utilization).toBeCloseTo(0.16, 5);
     expect(still!.utilizationRecorded).toBeCloseTo(0.8, 5);
+  });
+});
+
+// BOS-3415: the readout page re-ran the full dry run on every request and never answered on the live database. The
+// figures it showed are stored once the correction is done (or held), so the page reads them instead.
+describe("repairReadout (BOS-3415)", () => {
+  it("stores the dry run's figures when the correction is held, and reads them back instead of re-running the scan", async () => {
+    const s = await setup();
+    // A held correction: November's token-priced total is 0, outside the bounds.
+    await s.cost(await s.run({ sessionId: "ceo-1", startedAt: "2026-11-03T10:00:00Z", tokens: { inputTokens: 500_000, outputTokens: 0 } }), 1_000_000, "2026-11-03T10:00:00Z");
+    await runCostRepairOnce(db(), () => {});
+    const [stored] = await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+    expect(stored).toBeTruthy();
+    // A request for the stored months reads them back: no scan, and the same month figures and timestamp.
+    const read = await repairReadout(db());
+    expect(read.figuresAt).toBe((stored!.value as { at: string }).at);
+    expect(read.report.months).toEqual((stored!.value as { months: unknown }).months);
+    expect(read.report.monthsRecordedMicros).toBe(1_000_000);
+    expect(read.report.dryRun).toBe(true);
+  });
+
+  it("does a dry run when nothing is stored, and for months the stored figures do not cover", async () => {
+    const s = await setup();
+    await s.cost(null, 2_000_000, "2026-10-05T10:00:00Z");
+    const fresh = await repairReadout(db());
+    expect(fresh.figuresAt).toBeNull();
+    expect(fresh.report.months.find((m) => m.month === "2026-10")!.recordedMicros).toBe(2_000_000);
+    // Stored figures are for the months they name: a request for another month still does a dry run.
+    await db().insert(settings).values({ key: COST_REPAIR_FIGURES, value: { at: new Date("2026-12-01T00:00:00Z").toISOString(), months: [{ month: "2026-10", recordedMicros: 2_000_000, correctedMicros: 2_000_000, tokenPricedMicros: 2_000_000, rows: 1 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [] } });
+    const other = await repairReadout(db(), ["2026-09"]);
+    expect(other.figuresAt).toBeNull();
+    expect((await repairReadout(db(), ["2026-10"])).figuresAt).toBe("2026-12-01T00:00:00.000Z");
+  });
+
+  // Twin states on the live server: it passed the point where the figures are written before this code shipped. The
+  // marker is there but the figures row is not, so the page must fill one in from the marker, never re-run the scan.
+  it("fills the figures in from a done marker that has no figures row, so the page never re-runs the dry run", async () => {
+    const s = await setup();
+    // A row whose scan would be slow to prove the readout does not do it: the figures come from the marker instead.
+    await s.cost(await s.run({ sessionId: "ceo-1", startedAt: "2026-10-03T10:00:00Z", tokens: { inputTokens: 5_000_000, outputTokens: 0 } }), 35_000_000, "2026-10-03T10:00:00Z");
+    await db().insert(settings).values({ key: COST_REPAIR_DONE, value: { at: "2026-11-20T00:00:00Z", runsChanged: 2, rowsChanged: 2, months: [{ month: "2026-10", recordedMicros: 210_000_000, correctedMicros: 110_000_000, tokenPricedMicros: 110_000_000, rows: 2 }, { month: "2026-11", recordedMicros: 15_000_000_000, correctedMicros: 15_000_000_000, tokenPricedMicros: 15_000_000_000, rows: 0 }] } });
+    const read = await repairReadout(db());
+    expect(read.figuresAt).toBe("2026-11-20T00:00:00Z");
+    // The page shows the marker's stored figures, not a fresh scan of the row above (which would read 35M recorded).
+    expect(read.report.months.find((m) => m.month === "2026-10")!.recordedMicros).toBe(210_000_000);
+    // Filling in does not write a second row: the marker is the source until the correction next runs.
+    expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES)))).toHaveLength(0);
+  });
+
+  it("fills the figures in from a held marker that has no figures row, so the page never re-runs the dry run", async () => {
+    const s = await setup();
+    await s.cost(await s.run({ sessionId: "ceo-1", startedAt: "2026-11-03T10:00:00Z", tokens: { inputTokens: 500_000, outputTokens: 0 } }), 1_000_000, "2026-11-03T10:00:00Z");
+    const months = [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 1_000_000, correctedMicros: 1_000_000, tokenPricedMicros: 0, rows: 0 }];
+    await db().insert(settings).values({ key: COST_REPAIR_HELD, value: { at: "2026-11-20T00:00:00Z", novMicros: 0, months } });
+    const read = await repairReadout(db());
+    expect(read.figuresAt).toBe("2026-11-20T00:00:00Z");
+    expect(read.report.months).toEqual(months);
+    expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES)))).toHaveLength(0);
   });
 });
