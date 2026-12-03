@@ -9,6 +9,10 @@ describe("stateAge", () => {
     expect(stateAge({ systemState: "in_progress", stateChangedAt: ago(5) }, NOW)?.label).toBe("in progress 5 h");
     expect(stateAge({ systemState: "review", stateChangedAt: ago(49) }, NOW)?.label).toBe("in Review 2 d");
   });
+  it("says 'under 1 h' for a card under an hour, never '0 h'", () => {
+    expect(stateAge({ systemState: "review", stateChangedAt: ago(0.5) }, NOW)?.label).toBe("in Review under 1 h");
+    expect(oldestAge([{ systemState: "review", stateChangedAt: ago(0.2) }], NOW)).toBe("oldest under 1 h");
+  });
   it("marks cards past 3 days only", () => {
     expect(stateAge({ systemState: "review", stateChangedAt: ago(72) }, NOW)?.old).toBe(false);
     expect(stateAge({ systemState: "blocked", stateChangedAt: ago(73) }, NOW)?.old).toBe(true);

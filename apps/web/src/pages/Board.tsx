@@ -84,7 +84,7 @@ export function stateAge(t: { systemState: string; stateChangedAt?: string }, no
   if (Number.isNaN(ms)) return null;
   const hours = Math.floor(ms / 3_600_000);
   const days = Math.floor(ms / 86_400_000);
-  const text = hours < 24 ? `${hours} h` : `${days} d`;
+  const text = hours < 1 ? "under 1 h" : hours < 24 ? `${hours} h` : `${days} d`;
   return { text, label: `${word} ${text}`, days: ms / 86_400_000, old: ms > 3 * 86_400_000 };
 }
 /** The lane header's "oldest 4 d": the longest-sitting card shown in the lane. */
@@ -877,7 +877,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
             }
             const sa = stateAge(t);
             // The time in state already says how long; the last-activity age beside it would show the age twice.
-            return <>{(!sa || t.dueDate || (t.working?.length ?? 0) > 0) && <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>}{sa ? <span className={`mono state-age${sa.old ? " old" : ""}`} title={sa.old ? `${sa.label}: more than 3 days in this state` : `Time in this state: ${sa.label}`} style={sa.old ? { color: "var(--amber-ink)" } : undefined}>{sa.text}</span> : null}</>;
+            return <>{(!sa || t.dueDate || (t.working?.length ?? 0) > 0) && <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>}{sa ? <span className={`mono state-age${sa.old ? " old" : ""}`} title={sa.old ? `${sa.label}: more than 3 days in this state` : `Time in this state: ${sa.label}`} style={sa.old ? { color: "var(--amber-ink)" } : undefined}>{sa.label}</span> : null}</>;
           })()}
           {(titleCut || noteCut || waitsCut || open) && (
             <button type="button" className="icon-btn expand" aria-expanded={open} aria-controls={bodyId} aria-label={`${open ? "Show less of" : "Show all of"} ${ticketRefText}`} onClick={() => setOpen(!open)}>
@@ -1025,7 +1025,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   // The review column is three lanes (BOS-667): still with its reviewers, approved by all of them and
   // only merging, and every ticket, from any column, whose next step is the owner's. Approved work used
   // to sit with the work awaiting review, so a long merge line read as a reviewer shortage.
-  const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "Awaiting review" : c.name);
+  const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "In review" : c.name);
   const waiting = (board.data?.columns ?? []).flatMap((c) => c.tickets.filter((t) => t.waitingOnOwner));
   // BOS-3106: one clock read per render, so every lane and the strip agree on what is parked.
   const nowMs = Date.now();
