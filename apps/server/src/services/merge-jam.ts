@@ -181,7 +181,9 @@ export function mergeJamService(
         const health = lineOf(view, t);
         // R44: a deliberate pause raises no alarm and ends none: leave any episode as it is until the normal verdicts return.
         if (health.state === "paused") continue;
-        const jam = health.state === "stuck" ? health : null;
+        // BOS-3247: a stuck line that an open fault explains goes to the owner only when that fault may reach them (signed-off work
+        // held over 2 hours); otherwise the banner shows it and the fixer and the CEO have it. Other causes alert as before.
+        const jam = health.state === "stuck" && !(health.cause === "fault" && !health.ownerLevel) ? health : null;
         const jammed = jam !== null;
         // Landing but slow is not a jam: no flag, no page, one feed note a day (BOS-1594).
         if (health.state === "over_capacity" && !paused) await slowNote(companyId, health, t).catch(() => undefined);

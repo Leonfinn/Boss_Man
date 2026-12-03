@@ -28,6 +28,9 @@ import { submitReply } from "./host-fact-gate.js";
 const UPDATE_HOLD_REASONS: readonly string[] = [HOLD_REASON, WRAPUP_HOLD_REASON];
 import type { ClearWhen } from "./alert-clearing.js";
 import { GOT_IT, USAGE_OR_AUTH_OUTCOME, type AlertInput, type alertLadder, type Ladder, type Rung } from "./alert-ladder.js";
+import { infraEngineer } from "./stuck-fixers.js";
+import { LINE_KINDS, LINE_RULES, type LineKind } from "./stuck-line-rules.js";
+import { lineReconcile, type LineDeps } from "./stuck-line-reconcile.js";
 import { HANDOVER_KINDS, HANDOVER_RULES, startHandoverKinds, type HandoverKind } from "./stuck-ledger-handover.js";
 import { RUN_KINDS, RUN_RULES, startRunKinds, type RunKind } from "./stuck-ledger-runs.js";
 import { DETECTOR_ACT_BY_MIN, type DetectedFault, type DetectorKind } from "./stuck-ledger-detectors.js";
@@ -43,7 +46,7 @@ export type DetectorFaultKind = "cost_out_of_band" | "unpriced_model" | "spend_r
 /** The longest a readback wait may be: the agent's date, at most 3 days (the standing rule "Outside services"). */
 export const READBACK_MAX_MS = 3 * 86_400_000;
 
-// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) and the run kinds are listed in their own files; BOS-3249 adds the readback ones (stuck-ledger-readback.ts), BOS-3392 the funding one.
+// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) and the run kinds are listed in their own files; BOS-3249 adds the readback ones (stuck-ledger-readback.ts), BOS-3392 the funding one, BOS-3247 the merge line's (stuck-line-rules.ts).
 export type ExpectKind =
   | "blocker-done-not-moved"
   | "update-wait-overdue"
@@ -59,8 +62,9 @@ export type ExpectKind =
   | HandoverKind
   | RunKind
   | ReadbackKind
-  | FundingKind;
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", "job-overdue", "schedule-missed", "skipped-streak", "push-loopback", "worker-not-connected", "update-cancelled-unattended", "card-closed-not-live", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS];
+  | FundingKind
+  | LineKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", "job-overdue", "schedule-missed", "skipped-streak", "push-loopback", "worker-not-connected", "update-cancelled-unattended", "card-closed-not-live", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS, ...LINE_KINDS];
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
@@ -87,6 +91,8 @@ export type RuleCtx = {
   freeSlots?: (companyId: string) => Promise<number>;
   /** BOS-3248: Boss Man's own wake of an agent (the scheduler's notify), for the kinds where Boss Man starts the work itself. */
   wake?: (agentId: string, input: { reason: string; ticketId: string | null; note: string; priority?: number }) => Promise<{ outcome: string; statusReason: string | null }>;
+  /** BOS-3247: for the merge line's kinds, whether owner-signed-off work has been held over 2 hours (app.ts reads the sign-off facts; absent: false). */
+  ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean>;
 };
 /** BOS-3248: what Boss Man's own step at a deadline came to: done (a grace period follows), or refused with the reason. */
 export type ActResult = { ok: true; did: string } | { ok: false; refusal: string };
@@ -106,7 +112,7 @@ export type ExpectRule = {
   /** The agent who fixes it, or null for "the CEO". */
   fixer: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** Whether the fault may reach the owner (through the CEO). */
-  blocksOwner: (db: Db, row: ExpectRow, now?: Date) => Promise<boolean>;
+  blocksOwner: (db: Db, row: ExpectRow, now?: Date, ctx?: RuleCtx) => Promise<boolean>;
   /**
    * BOS-3248: what Boss Man does itself at the deadline, before any fault (it starts the run, re-wakes the assignee). Done: the
    * row's deadline moves out by `graceMin` and a fault is raised only if the wait is still not met then ("it didn't happen").
@@ -135,19 +141,8 @@ type BlockerRef = { blockerTicketId: string; event: "merged" | "done" };
 type WaitRef = { waitKind: string; since: string; forUpdate: string; waitingOn: string };
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 
-/**
- * BOS-2609: the company's infrastructure engineer (the agent hired from the senior-infra template, not retired or paused),
- * or null. self-deploy.ts diagnoser() falls back to the CEO from here; the update-wait rule leaves null to the ladder.
- */
-export async function infraEngineer(db: Db, companyId: string): Promise<{ id: string; name: string } | null> {
-  const [infra] = await db
-    .select({ id: agents.id, name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), eq(agents.template, "senior-infra"), isNull(agents.retiredAt), eq(agents.paused, false)))
-    .orderBy(agents.createdAt)
-    .limit(1);
-  return infra ?? null;
-}
+// BOS-2609: the company's infrastructure engineer (moved to stuck-fixers.ts in BOS-3247 so the rule files can name a fixer).
+export { infraEngineer };
 
 async function ticketTitle(db: Db, id: string): Promise<string> {
   const [t] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, id));
@@ -155,6 +150,8 @@ async function ticketTitle(db: Db, id: string): Promise<string> {
 }
 
 export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
+  // The merge and check line's kinds (BOS-3247) live in stuck-line-rules.ts.
+  ...LINE_RULES,
   // Design 6: a ticket's blocker merged or finished, Boss Man released it, and 30 minutes on nobody has started on it.
   "blocker-done-not-moved": {
     dueAfterMin: 30,
@@ -566,12 +563,14 @@ export type LedgerDeps = {
   adapters?: Partial<Record<AdapterKind, AdapterDetector>>;
   /** A line for the server log (a failed owner-facing step, a failed reconcile). */
   log?: (m: string) => void;
+  /** BOS-3247: whether owner-signed-off work has been held in the merge line over 2 hours (app.ts reads the sign-off facts); absent: never. */
+  ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean>;
   now?: () => Date;
   /** BOS-3248: the scheduler's free run slots for a company. Absent: the free-capacity kinds see no free slot and raise nothing. */
   freeSlots?: (companyId: string) => Promise<number>;
   /** BOS-3248: Boss Man's own wake (the scheduler's notify), for the kinds that start the work themselves. Absent: the step is refused. */
   wake?: RuleCtx["wake"];
-};
+} & LineDeps;
 
 /** A card answered "Got it" or "Not a fault" is left alone this long before the same key may raise again while the cause is still there. */
 export const ADAPTER_REARM_MS = 24 * 3_600_000;
@@ -579,7 +578,7 @@ export const ADAPTER_REARM_MS = 24 * 3_600_000;
 export function stuckLedger(db: Db, deps: LedgerDeps) {
   const now = deps.now ?? (() => new Date());
   const waits = deps.updateWaits ?? (() => activeWaits(db));
-  const ruleCtx = (t: Date): RuleCtx => ({ now: t, waits, freeSlots: deps.freeSlots, wake: deps.wake, ...(deps.liveCommit ? { liveCommit: deps.liveCommit } : {}), ...(deps.jobs ? { jobs: deps.jobs } : {}), ...(deps.adapters ? { adapters: deps.adapters } : {}) });
+  const ruleCtx = (t: Date): RuleCtx => ({ now: t, waits, freeSlots: deps.freeSlots, wake: deps.wake, ownerHeld: deps.ownerHeld, ...(deps.liveCommit ? { liveCommit: deps.liveCommit } : {}), ...(deps.jobs ? { jobs: deps.jobs } : {}), ...(deps.adapters ? { adapters: deps.adapters } : {}) });
   // shortcut: when each adapter's detector last ran, to space the ones that read GitHub; lost on restart, harmless because a restart just runs them once.
   const adapterRanAt = new Map<AdapterKind, number>();
 
@@ -681,7 +680,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
       // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
       if (await capped(row.companyId, t)) continue;
-      const card = await raiseFault({ companyId: row.companyId, kind, key: (await rule.joinKey?.(db, r)) ?? rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t), clearWhen: rule.clearWhen(r), expectationId: row.id });
+      const card = await raiseFault({ companyId: row.companyId, kind, key: (await rule.joinKey?.(db, r)) ?? rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       if (card && rule.afterRaise) await rule.afterRaise(db, r, card, t).catch((e) => deps.log?.(`stuck ledger: afterRaise ${kind}: ${e instanceof Error ? e.message : String(e)}`));
       await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });
@@ -764,6 +763,34 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
     }
   }
 
+  /** The open fault card holding this key, if any (the ladder's dedupe key is `fault:<company>:<key>` while it is open). */
+  async function openFault(companyId: string, key: string): Promise<{ id: string } | null> {
+    const [d] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, `fault:${companyId}:${key}`), eq(decisions.status, "open"))).limit(1);
+    return d ?? null;
+  }
+
+  /**
+   * BOS-3247: raises an event kind (the merge line's, which have no deadline row) with the rule's fixer, owner test, key and
+   * closer. One card per key: a second find adds evidence and a count, wakes nobody, and does not count toward the hourly cap.
+   * `once` is for a condition that stands (a stall, an idle slot, a growing queue): while its card is open nothing is added,
+   * so a pass every minute does not pile up "found 60 times". Tallied the same way as a deadline kind.
+   */
+  async function found(kind: LineKind, f: { companyId: string; subject: string; ref: Record<string, unknown>; ticketId?: string | null; once?: boolean }): Promise<{ id: string } | null> {
+    const t = now();
+    const rule = EXPECT_RULES[kind];
+    const row: ExpectRow = { id: null, companyId: f.companyId, kind, subject: f.subject, subjectRef: f.ref, startedAt: t, dueAt: t };
+    const key = rule.faultKey(row);
+    const open = await openFault(f.companyId, key);
+    if (open && f.once) return open;
+    if (!open && (await capped(f.companyId, t))) {
+      await tally(db, f.companyId, kind, t, { checked: 1, found: 1 });
+      return null;
+    }
+    const card = await raiseFault({ companyId: f.companyId, kind, key, ticketId: f.ticketId ?? (await rule.ticketOf?.(db, row)) ?? null, evidence: await rule.words(db, row), fixerAgentId: await rule.fixer(db, row), blocksOwner: await rule.blocksOwner(db, row, t, ruleCtx(t)), clearWhen: rule.clearWhen(row) });
+    await tally(db, f.companyId, kind, t, { checked: 1, found: 1, raised: !open && card ? 1 : 0 });
+    return card ?? open;
+  }
+
   /**
    * BOS-3246: one fault for a wait an adapter kind found (no `expectations` row). The newest card with this key decides: one
    * still open already says it (nothing is added every pass); one answered "Got it" or "Not a fault" is left alone for
@@ -823,6 +850,9 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
 
   return {
     raiseFault,
+    found,
+    /** The open fault card for a key, for the code that holds a ticket on it (check-failure-key.ts). */
+    openFault,
     raiseDetected,
 
     /**
@@ -857,7 +887,8 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
 
     /**
      * One pass, every minute on the leader (main.ts). Stored rows only, so a restart or a takeover picks up exactly where
-     * the last pass was. Order: reconcile the starts, check what is due, the update waits, the adapter kinds, then the receipts.
+     * the last pass was. Order: reconcile the starts (blockers, then the merge line's), check what is due, the update waits,
+     * the adapter kinds, then the receipts.
      */
     async pass(): Promise<{ started: number; checked: number; raised: number; climbed: number }> {
       const t = now();
@@ -881,6 +912,25 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         deps.log?.(`stuck-work update-card reconcile failed: ${(err as Error).message}`);
       }
       started += await startForFeatures(db, { finishedSince: new Date(t.getTime() - 24 * 3_600_000) }).catch(() => 0);
+      let lineRaised = 0;
+      try {
+        const line = await lineReconcile(
+          db,
+          t,
+          {
+            start: (e) => startExpectation(db, e),
+            found: (kind, f) => found(kind, { ...f, once: true }),
+            tally: (companyId, kind, add) => tally(db, companyId, kind, t, add),
+            waits,
+          },
+          deps,
+        );
+        started += line.started;
+        lineRaised = line.raised;
+      } catch (err) {
+        // One failing reader must not stop the deadlines already due (the blocker kind's included); the sweep guard counts it.
+        console.warn(`stuck ledger: merge line reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       // The update waits first: a wake held by an update hold joins that wait's fault (wake-held-long joinKey), which has to be open by then.
       const waitFaults = await overdueWaits(t);
       const due = await dueRows(t);
@@ -903,7 +953,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
       const climbed = await receipts(t);
       await notFaults();
-      return { started, checked: due.checked, raised: due.raised + waitFaults + adapterFaults + trendFaults + fundingFaults, climbed };
+      return { started, checked: due.checked, raised: due.raised + waitFaults + adapterFaults + trendFaults + fundingFaults + lineRaised, climbed };
     },
   };
 }

@@ -74,6 +74,9 @@ import { pushLoopbackService } from "./services/push-loopback.js";
 import { workerWatchService } from "./services/worker-watch.js";
 import { scheduleMissedService } from "./services/schedule-missed.js";
 import { skippedStreakService } from "./services/skipped-streak.js";
+import { trainSeatList } from "./services/stuck-line-reconcile.js";
+import { ownerSignedOffHeld } from "./services/line-owner-held.js";
+import { joinMainCiFailure, logFailureKey, noteCheckFailure } from "./services/check-failure-key.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
@@ -121,7 +124,7 @@ import { mainCiService } from "./services/main-ci.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { secretScanService } from "./services/secret-scan.js";
 import { PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
-import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus } from "./services/merge-stall.js";
+import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
@@ -983,6 +986,8 @@ export async function buildApp(opts: AppOptions) {
     updateWaits: () => currentUpdateWaits(),
     // DR-085 (BOS-3246): an adapter fault closes when its kind's `met` is true; `ledger` is built further down.
     faultMet: (kind, subject, ref, companyId) => ledger.metReason(kind, subject, ref, companyId),
+    // BOS-3247: a merge-line stall fault closes when the train no longer has that stall standing.
+    mergeStallStanding: (projectId, cause) => stallStanding(projectId, cause, (opts.now?.() ?? new Date()).getTime()),
     now: opts.now,
   });
   // A runner coming back clears "could not start … runner offline" cards at once, on any tier
@@ -1231,6 +1236,9 @@ export async function buildApp(opts: AppOptions) {
     jobs: jobBeats,
     jobWatch: () => jobBeats.watched(),
     adapters: ledgerAdapters,
+    // BOS-3247: the merge line's kinds read the train's seated tickets (leader memory) and the owner's sign-off facts.
+    trainSeats: () => trainSeatList(db),
+    ownerHeld: (companyId, projectId) => ownerSignedOffHeld(db, companyId, projectId, (opts.now?.() ?? new Date())),
     // BOS-3248: the free-capacity kinds count free slots as the scheduler does, and the kinds where Boss Man starts the work
     // itself wake the assignee through the scheduler's own notify (so quiet hours, holds and loop limits apply as to any wake).
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
@@ -1379,7 +1387,10 @@ export async function buildApp(opts: AppOptions) {
     cancelCheck: (jobId, reason) => checks.cancel(jobId, reason),
     // BOS-1602: train seats count only slots that can run a merge check.
     checkCapacity: (companyId) => checks.mergeCapacity(companyId),
-    alert: (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]),
+    // BOS-3247: the merge line's faults (repeated failed merges, a line holder sent back, one failing check on several tickets).
+    fault: (kind, f) => ledger.found(kind, f),
+    faultOpen: (companyId, key) => ledger.openFault(companyId, key),
+    ownerHeld: (companyId, projectId) => ownerSignedOffHeld(db, companyId, projectId, new Date()),
     // BOS-2686: when a merge goes live, the features its ticket delivers get their release rule worked out again.
     onLive: (ticketId) => feedback.syncFeaturesOf([ticketId]),
   });
@@ -1389,6 +1400,8 @@ export async function buildApp(opts: AppOptions) {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     createTicket: (projectId, input) => work.createTicket(projectId, input),
+    // BOS-3247: main failing at the same workflow, job and step as an open shared-check fault joins that fault.
+    joinFault: (p) => joinMainCiFailure(db, { fault: (kind, f) => ledger.found(kind, f) }, p),
     notify: (agentId, input) => scheduler.notify(agentId, input),
     log: (m) => app.log.warn(m),
   });
@@ -1420,6 +1433,15 @@ export async function buildApp(opts: AppOptions) {
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
     // BOS-2880: the hold also waits for GitHub's CI before review (built below), so a ticket is not opened for review ahead of it.
     ci: (ticketId, head) => ciPreflightLate!.holdState(ticketId, head),
+    // BOS-3247: a failed quick check is recorded for the stuck-work ledger's shared-check-failure (the ticket still goes back).
+    checkFailed: async (ticketId, job) => {
+      const key = logFailureKey(job.logTail ?? "");
+      const [t] = key ? await db.select().from(tickets).where(eq(tickets.id, ticketId)) : [];
+      if (!key || !t) return;
+      // Evidence only (judge: false): the pre-review bounce sends the ticket back and wakes its author, so a fault raised from here
+      // would say "held, not sent back" while it was. Holding these tickets is a follow-up; a later gate failure still counts them.
+      await noteCheckFailure(db, {}, t, { ...key, source: "pre_review", jobId: job.id, judge: false });
+    },
   });
   releaseGoLive = (companyId) => review.releaseGoLiveWaiters(companyId);
   // The owner's read-only merge queue screen (BOS-587): what runs, what waits, how the last ones ended.
@@ -1593,16 +1615,12 @@ export async function buildApp(opts: AppOptions) {
       return (await review.landingTurnStatus(companyId)).flatMap((s) => (s.holder ? [{ projectId: s.projectId, ticketId: s.holder.ticketId, ref: s.holder.ref, title: s.holder.title, sinceMs: Date.parse(s.holder.since), waitingFor: ci.get(s.holder.ticketId) ? `its GitHub run (started ${new Date(ci.get(s.holder.ticketId)!.since).toISOString().slice(11, 16)} UTC)` : "its check or merge" }] : []));
     },
     usual: (companyId) => usualCiWait(db, companyId, (opts.now ?? (() => new Date()))()),
-    alert: (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]),
+    fault: ({ companyId, ticketId, words, heldMin, usualMin }) => ledger.found("landing-turn-late", { companyId, subject: ticketId, ticketId, ref: { words, heldMin, usualMin }, once: true }),
     now: opts.now ?? (() => new Date()),
   });
-  // Merge stall alarm (BOS-1515): an empty train seat or no landing while tickets wait; the CEO first, the owner as in fix A.
+  // Merge stall alarm (BOS-1515): an empty train seat or a restack loop while tickets wait, raised as a ledger fault (BOS-3247).
   const mergeStall = mergeStallService(db, {
-    tellCeo: async ({ companyId, ticketId, note }) => {
-      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      return ceo ? scheduler.notify(ceo.id, { reason: MERGE_STALL_REASON, ticketId, priority: 2, note }) : null;
-    },
-    notify: (input) => notes.notify(input),
+    fault: ({ companyId, projectId, ticketId, cause, words }) => ledger.found("merge-line-stalled", { companyId, subject: projectId, ticketId, ref: { projectId, cause, words }, once: true }),
     now: opts.now,
     log: (m) => app.log.warn(m),
     // BOS-1841: no empty-seat or no-landing alarm while new checks are paused on purpose for a server update.
@@ -1618,11 +1636,8 @@ export async function buildApp(opts: AppOptions) {
       const [j] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
       return !!j || (await mergeQueue.lineSize(companyId)) > 0;
     },
-    tellCeo: async ({ companyId, ticketId, note }) => {
-      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      return ceo ? scheduler.notify(ceo.id, { reason: IDLE_CHECK_SLOT_REASON, ticketId, priority: 2, note }) : null;
-    },
-    notify: (input) => notes.notify(input),
+    // BOS-3247: a stuck-work fault to the infra engineer (the CEO if it doesn't act), closed when the queued check is taken.
+    fault: ({ companyId, ticketId, machine, jobId, words }) => ledger.found("idle-check-slot", { companyId, subject: jobId, ticketId, ref: { machine, words }, once: true }),
     now: opts.now,
     log: (m) => app.log.warn(m),
   });

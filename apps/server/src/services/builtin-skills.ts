@@ -3,7 +3,9 @@
 // services/skills.ts (SEEDING built-ins), given to the matching hire template by default, and
 // shown on the Skills page as "Built in to Boss Man". The text is the reviewed text installed in
 // the company library it came from; a change makes a new built-in version, never a hand edit.
+import { DEFAULT_TOGGLES, type PurposeToggles, type PurposeToggle } from "@boss-man/shared";
 import type { SkillFile } from "./skills.js";
+import { STARTER_SKILLS, starterSkillMd } from "./builtin-starter-skills.js";
 
 export type BuiltinSkill = {
   name: string;
@@ -15,6 +17,14 @@ export type BuiltinSkill = {
    * `defaultSkills` lists it too, for the hire card and the Agents page.
    */
   template?: string;
+  /** BOS-3259: more hire templates that get it by default (the starter lesson skills). */
+  templates?: string[];
+  /**
+   * BOS-3259: given by default only when at least one of these purpose toggles is on for the company
+   * (the code lesson skills, the homelab skills). Left out, every company gets it. A gated skill is
+   * only ever given to a new hire, never to an agent hired before.
+   */
+  when?: PurposeToggle[];
 };
 
 /** Base64 of a UTF-8 string, the form SkillFile.content takes in the skills table. */
@@ -122,11 +132,20 @@ export const BUILTIN_SKILLS: BuiltinSkill[] = [
   { name: "pm-align-work-to-features", description: "Decide whether work deserves its own feature, attach it to an existing one, or leave it without one, and record the call.", files: [skillMd(PM_ALIGN_WORK_TO_FEATURES)], template: "product-manager" },
   { name: "pm-roadmap-and-portal", description: "Place every feature on the roadmap, keep its status true, and decide what the public feedback portal shows.", files: [skillMd(PM_ROADMAP_AND_PORTAL)], template: "product-manager" },
   { name: "pm-milestones", description: "Create milestones under objectives, fill them with the right tickets, and keep their dates honest.", files: [skillMd(PM_MILESTONES)], template: "product-manager" },
+  // BOS-3259: the starter lesson skills and the homelab starter skills (builtin-starter-skills.ts).
+  ...STARTER_SKILLS.map((s): BuiltinSkill => ({ name: s.name, description: s.description, files: [skillMd(starterSkillMd(s))], templates: s.templates, ...(s.when ? { when: s.when } : {}) })),
 ];
 
 export const BUILTIN_SKILL_NAMES = BUILTIN_SKILLS.map((s) => s.name);
 
 export const builtinSkill = (name: string) => BUILTIN_SKILLS.find((s) => s.name === name) ?? null;
 
-/** Every built-in a hire on this template gets by default. */
-export const builtinSkillsForTemplate = (template: string | null | undefined) => BUILTIN_SKILLS.filter((s) => s.template && s.template === template).map((s) => s.name);
+/** Whether the company's toggles let a built-in be given by default: ungated skills always, gated ones when one of their toggles is on. */
+export const skillAllowed = (s: BuiltinSkill, toggles?: Partial<PurposeToggles> | null) => !s.when || s.when.some((k) => (toggles?.[k] ?? DEFAULT_TOGGLES[k]) === true);
+
+/** The hire templates a built-in goes to by default. */
+export const skillTemplates = (s: BuiltinSkill): string[] => [...(s.template ? [s.template] : []), ...(s.templates ?? [])];
+
+/** Every built-in a hire on this template gets by default, for a company with these toggles (none on when left out). */
+export const builtinSkillsForTemplate = (template: string | null | undefined, toggles?: Partial<PurposeToggles> | null) =>
+  BUILTIN_SKILLS.filter((s) => !!template && skillTemplates(s).includes(template) && skillAllowed(s, toggles)).map((s) => s.name);

@@ -23,6 +23,8 @@ export type CiRun = {
   unstarted?: boolean;
   /** BOS-1733: the workflow run the job is in, for a re-run of its failed jobs. */
   runId?: number;
+  /** BOS-3247: the workflow's name, for the stuck-work ledger's shared-check-failure key (workflow, job, step; the main-CI watcher keys the same way). */
+  workflow?: string;
   /** BOS-2082: the workflow the run belongs to, and how long the failed step ran, for the slow-machine row. */
   workflowId?: number;
   stepSeconds?: number;
@@ -393,7 +395,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
           continue;
         }
         // A run that failed before any job (a broken workflow file) is named by the run itself.
-        if (!bad.length) failed.push({ id: 0, name: nameOf(r), url: String(r.html_url ?? ""), runId: Number(r.id) });
+        if (!bad.length) failed.push({ id: 0, name: nameOf(r), url: String(r.html_url ?? ""), runId: Number(r.id), workflow: nameOf(r) });
         for (const j of bad) {
           const step = j.steps.find((s) => FAILED_CONCLUSIONS.includes(String(s.conclusion)));
           const workflowId = Number(r.workflow_id);
@@ -402,6 +404,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
             name: j.name,
             url: j.url,
             runId: Number(r.id),
+            workflow: nameOf(r),
             ...(step ? { step: step.name } : {}),
             ...(typeof step?.seconds === "number" ? { stepSeconds: step.seconds } : {}),
             ...(Number.isFinite(workflowId) && workflowId > 0 ? { workflowId } : {}),

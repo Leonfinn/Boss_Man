@@ -315,7 +315,7 @@ describe("tallies and server_status (criterion 5)", () => {
     const status = (await ctx.built.serverStatus.status(ctx.companyId)) as { faults: { open: Array<Record<string, unknown>>; tallies: Array<Record<string, unknown>> } };
     expect(status.faults.open).toHaveLength(1);
     expect(status.faults.open[0]!).toMatchObject({ key: `blocker-done-not-moved:${ctx.waiting.id}`, fixer: "Developer", rung: "fixer", nextClimbAt: "2026-12-01T15:00:00.000Z" });
-    // BOS-3246: the adapter kinds tally their own looks too, so read this kind's row.
+    // BOS-3246: the adapter kinds tally their own looks too, and BOS-3247's merge-line kinds add rows (e.g. queue-growing's one reading a pass), so read this kind's row.
     const [t] = await ctx.db.select().from(detectorTallies).where(eq(detectorTallies.kind, "blocker-done-not-moved"));
     expect(t).toMatchObject({ kind: "blocker-done-not-moved", day: "2026-12-01", checked: 1, found: 1, raised: 1 });
   });
