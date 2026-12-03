@@ -10,7 +10,8 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, reviewHolds, reviewHoldWaits, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { readFileSync } from "node:fs";
-import { EXPECT_RULES, stuckLedger } from "../src/services/stuck-ledger.js";
+import { EXPECT_RULES, ledgerStatus, recordFaultPlan, stuckLedger } from "../src/services/stuck-ledger.js";
+import { mergeContext } from "../src/services/decision-context.js";
 import { faultFixText } from "../src/services/line-faults.js";
 import { mergeJamService } from "../src/services/merge-jam.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
@@ -482,8 +483,32 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     expect((await lineOf()).fix).toBe("Infra has it and started a run on it at 14:04 UTC.");
   });
 
-  it("says nobody has picked it up yet when no agent holds the card (the owner's rung)", async () => {
+  it("says nobody has picked it up yet when the card names no agent to read", async () => {
     expect(faultFixText({ holder: null })).toBe("Nobody has picked it up yet.");
+  });
+
+  // BOS-3447 (BOS-3436 case 6): a banner named whoever held the card earlier. Before: the fixer rung's name stayed after the card
+  // climbed (and the owner's step said "nobody has picked it up"); a plan the fixer made also outlived the climb in server_status.
+  it("case 6: the banner and server_status follow the card from the fixer to the CEO to the owner, and the fixer's plan does not outlive the climb", async () => {
+    const a = await ctx.ticket("Seated change");
+    const withSeat = stuckLedger(ctx.db, { alerts: ctx.built.alerts, homeCompany: async () => ctx.companyId, trainSeats: async () => [{ companyId: ctx.companyId, projectId: ctx.projectId, ticketId: a.id }], now: () => clock });
+    await withSeat.pass();
+    ctx.advance(3);
+    await withSeat.pass();
+    const card = (await ctx.faultCards("seat-no-check"))[0]!;
+    expect((await lineOf()).fix).toBe("Infra has it and has not started a run on it yet.");
+    // The fixer says it plans to act in an hour: the plan stands on the fixer's step.
+    expect(await recordFaultPlan(ctx.db, { companyId: ctx.companyId, agentId: ctx.infra.id, decisionId: card.id, plan: "Looking at the seat after lunch", by: new Date(clock.getTime() + 60 * MIN), now: clock })).toBeNull();
+    const standing = (await ledgerStatus(ctx.db, ctx.companyId, clock)).open[0]!;
+    expect(standing).toMatchObject({ actsNext: "Infra", planBy: new Date(clock.getTime() + 60 * MIN).toISOString() });
+    // The card climbs to the CEO before the plan time: the banner and the status name the CEO, and no plan stands.
+    expect(await ctx.built.alerts.climbNow(card.id, "not delivered to the agent named to fix it: test")).toBe("ceo");
+    expect((await lineOf()).fix).toBe("The CEO has it and has not started a run on it yet.");
+    expect((await ledgerStatus(ctx.db, ctx.companyId, clock)).open[0]).toMatchObject({ actsNext: "the CEO", planBy: null });
+    // The owner's step (as the ladder writes it): the banner says the owner has it, not "nobody has picked it up".
+    await ctx.db.update(decisions).set({ tier: "owner", forAgentId: null, context: mergeContext({ ladder: { ...(await ctx.ladderOf(card.id)), rung: "owner" } }) }).where(eq(decisions.id, card.id));
+    expect((await lineOf()).fix).toBe("The owner has it.");
+    expect((await ledgerStatus(ctx.db, ctx.companyId, clock)).open[0]).toMatchObject({ actsNext: "the owner", planBy: null });
   });
 
   it("the fault comes ahead of the older causes", async () => {

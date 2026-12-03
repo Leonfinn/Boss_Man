@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -1012,7 +1012,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter(teamAlertNeedsOwner).map((a) => (
               <li key={a.id} data-testid="with-team-row-owner">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1026,7 +1026,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter((a) => !teamAlertNeedsOwner(a)).map((a) => (
               <li key={a.id} data-testid="with-team-row">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1119,7 +1119,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       <span className="muted" style={{ fontSize: 13 }}>
                         {d.companyName}
                         {d.agentName ? ` · ${d.agentName}` : ""}
-                        {d.tier === "ceo" ? ` · for ${d.forAgentName ?? "the CEO"}` : ""}
+                        {d.tier === "ceo" ? ` · for ${actsNext({ open: true, rung: d.forAgentName ? "scrum_master" : "ceo", forAgentName: d.forAgentName }, new Date()).label}` : ""}
                         {" · "}
                         <time dateTime={d.createdAt} title={when(d.createdAt)}>{raisedAgo(d.createdAt)}</time>
                       </span>

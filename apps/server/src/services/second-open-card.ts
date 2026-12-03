@@ -4,7 +4,7 @@
 // read words. The raise is refused unless it names the card it replaces, or says in at least ALSO_OPEN_MIN characters
 // why both cards are needed (two real questions on one ticket: BOS-149, BOS-195).
 import { and, eq, sql } from "drizzle-orm";
-import { ageWords, ticketRef } from "@boss-man/shared";
+import { actsNext, ageWords, ticketRef, type ActsNextRung } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, tickets } from "../db/schema.js";
 
@@ -54,7 +54,7 @@ export function myOpenCardsText(cards: MyOpenCard[], at: Date): string {
   const lines = cards.map((c) => {
     const about = c.ref ? `${c.ref} "${c.ticketTitle ?? ""}"` : "no ticket";
     const kind = c.plan ? "plan card" : "question card";
-    const place = c.plan && c.tier === "ceo" && c.forAgentId ? "with the plan approver" : whereItSits(c);
+    const place = c.plan && c.tier === "ceo" && c.forAgentId ? "with the plan approver" : whereItSits(c, at);
     const recheck = c.recheck === "author" ? "; being re-checked: confirm or withdraw it" : c.recheck ? "; being re-checked by someone else" : "";
     return `- ${c.id}: ${kind} about ${about}: "${firstLine(c.question)}" (${ageWords(Math.max(0, at.getTime() - c.createdAt.getTime()))} old, ${place}${recheck})`;
   });
@@ -67,23 +67,17 @@ function firstLine(question: string): string {
   return line.length > 100 ? `${line.slice(0, 99)}…` : line;
 }
 
-/** Where the card sits: with the CEO until the time its ladder hands it on, or on the owner's queue. */
-function whereItSits(card: OpenCard): string {
-  const ladder = (card.context as { ladder?: { rung?: string; since?: string; minutes?: number } }).ladder;
-  if (card.tier === "ceo" && ladder?.rung === "ceo") {
-    const since = ladder.since ? new Date(ladder.since) : null;
-    if (since && !Number.isNaN(since.getTime()) && typeof ladder.minutes === "number") {
-      const until = new Date(since.getTime() + ladder.minutes * 60_000);
-      return `with the CEO until ${until.toISOString().slice(11, 16)} UTC`;
-    }
-    return "with the CEO";
-  }
-  return "on the owner's queue";
+/** Where the card sits (BOS-3447: actsNext's answer): with the CEO until the time its ladder hands it on, or on the owner's queue. */
+function whereItSits(card: OpenCard, at: Date): string {
+  const ladder = (card.context as { ladder?: { rung?: string; since?: string; minutes?: number; planBy?: string; planRung?: ActsNextRung } }).ladder;
+  // A card on the CEO's rung only counts while its tier says the CEO has it; anything else sits on the owner's queue, as before.
+  const rung: ActsNextRung = card.tier === "ceo" && ladder?.rung === "ceo" ? "ceo" : "owner";
+  return actsNext({ open: true, rung, planBy: ladder?.planBy, planRung: ladder?.planRung, since: ladder?.since, minutes: ladder?.minutes }, at).where;
 }
 
 /** One line per open card: id, first line, age and place. */
 export function openCardLines(cards: OpenCard[], at: Date): string[] {
-  return cards.map((c) => `- ${c.id}: "${firstLine(c.question)}" (${ageWords(Math.max(0, at.getTime() - c.createdAt.getTime()))} old, ${whereItSits(c)})`);
+  return cards.map((c) => `- ${c.id}: "${firstLine(c.question)}" (${ageWords(Math.max(0, at.getTime() - c.createdAt.getTime()))} old, ${whereItSits(c, at)})`);
 }
 
 /**

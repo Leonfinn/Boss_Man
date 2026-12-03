@@ -1117,7 +1117,7 @@ export function mergeQueueService(
         queued: queuedForCheck,
       });
       // BOS-3247: the open faults that mean merges are not moving; the banner and the jam alert read them through this one verdict.
-      const faults = await openLineFaults(db, companyId).catch(() => []);
+      const faults = await openLineFaults(db, companyId, t).catch(() => []);
       const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, faults });
       // R47: only read the landings when there is no limit, so a company with the brake on pays nothing.
       const landed = company?.brakeLimit == null ? (await mergeQueueQueries.landedSince(db, companyId, new Date(t.getTime() - 24 * 3_600_000))).map((r) => r.at.getTime()) : [];
