@@ -153,7 +153,7 @@ export function ProjectBudget({ project }: { project: Project }) {
       {s.tokens && (
         <>
           <h2 style={{ fontSize: 16, marginTop: 24 }}>Tokens</h2>
-          <p className="muted" style={{ fontSize: 13, margin: 0 }}>Every run on this project's tasks, subscription runs included, counting all four kinds of token: cached read and cached write are most of a run's tokens (BOS-3428).</p>
+          <p className="muted" style={{ fontSize: 13, margin: 0 }}>Every run on this project's tasks, subscription runs included, counting all four kinds of token: cached read and cached write are most of a run's tokens.</p>
           <dl style={{ display: "flex", gap: 32, flexWrap: "wrap", margin: 0 }}>
             <div><dt className="muted">This month</dt><dd style={{ fontSize: 20, margin: 0 }}>{tokenBreakdown(s.tokens.month)}</dd></div>
             <div><dt className="muted">All time</dt><dd style={{ fontSize: 20, margin: 0 }}>{tokenBreakdown(s.tokens.total)}</dd></div>
