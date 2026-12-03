@@ -72,6 +72,7 @@ describe("schedule-missed (D3)", () => {
     const runs: Record<string, FakeRun[]> = { "ci.yml": [{ id: 5, event: "schedule", status: "completed", createdAt: "2026-12-01T03:20:00Z" }], "release.yml": [{ id: 4, event: "workflow_dispatch", status: "completed", createdAt: "2026-12-01T10:30:00Z" }] };
     const det = scheduleMissedService(ctx.db, { gitHosts: fakeGit({ files: { "release.yml": RELEASE, "ci.yml": CI }, runs }), gitToken: async () => "tok" });
     const ledger = ctx.ledgerOf({ "schedule-missed": det });
+    expect(await det.find(clock, ctx.companyId)).toEqual([]); // 10:00: the detector has seen both files before the Release time
     ctx.advance(50); // 10:50, 27 minutes after the cron time
     expect(await det.find(clock, ctx.companyId)).toEqual([]);
     ctx.advance(4); // 10:54
@@ -95,12 +96,37 @@ describe("schedule-missed (D3)", () => {
     const p = await addProject(ctx.db, ctx.companyId);
     const runs: Record<string, FakeRun[]> = { "ci.yml": [{ id: 5, event: "schedule", status: "completed", createdAt: "2026-12-01T03:20:00Z" }], "release.yml": [{ id: 7, event: "schedule", status: "completed", createdAt: "2026-12-01T10:31:00Z" }] };
     const det = scheduleMissedService(ctx.db, { gitHosts: fakeGit({ files: { "release.yml": RELEASE, "ci.yml": CI }, runs }), gitToken: async () => "tok" });
+    expect(await det.find(clock, ctx.companyId)).toEqual([]); // seen at 10:00
     ctx.advance(120);
     expect(await det.find(clock, ctx.companyId)).toEqual([]);
     await ctx.db.update(projects).set({ gitHost: null }).where(eq(projects.id, p.id));
     runs["release.yml"] = [];
     const det2 = scheduleMissedService(ctx.db, { gitHosts: fakeGit({ files: { "release.yml": RELEASE }, runs }), gitToken: async () => "tok" });
     expect(await det2.find(clock, ctx.companyId)).toEqual([]);
+  });
+
+  it("a schedule added or changed after its time today raises nothing for that time (BOS-3246 review); one that was there and missed still does, also after a restart", async () => {
+    await addProject(ctx.db, ctx.companyId);
+    const files: Record<string, string> = { "release.yml": RELEASE };
+    const runs: Record<string, FakeRun[]> = { "release.yml": [{ id: 4, event: "schedule", status: "completed", createdAt: "2026-12-01T10:24:00Z" }] };
+    const gitHosts = fakeGit({ files, runs });
+    const det = scheduleMissedService(ctx.db, { gitHosts, gitToken: async () => "tok" });
+    expect(await det.find(clock, ctx.companyId)).toEqual([]); // 10:00, release.yml seen
+    // 15:00: a nightly workflow (03:17 every day) is merged. Its time today is past, there is no run, and none was owed.
+    ctx.advance(5 * 60);
+    files["ci.yml"] = CI;
+    expect(await det.find(clock, ctx.companyId)).toEqual([]);
+    // The Release run of 10:24 is gone from the list: that one was owed (the line was there) and is reported, only that one.
+    runs["release.yml"] = [];
+    ctx.advance(30);
+    const restarted = scheduleMissedService(ctx.db, { gitHosts, gitToken: async () => "tok" }); // a restart keeps what was first seen
+    const found = await restarted.find(clock, ctx.companyId);
+    expect(found.map((c) => c.ref.file)).toEqual(["release.yml"]);
+    // The next morning the nightly run is owed and does not come: now it raises.
+    runs["release.yml"] = [{ id: 4, event: "schedule", status: "completed", createdAt: "2026-12-01T10:24:00Z" }]; // the Release run turned up after all
+    ctx.advance(13 * 60);
+    const next = await restarted.find(clock, ctx.companyId); // 04:30 Wednesday, 73 minutes after the 03:17 time
+    expect(next.map((c) => c.ref.file)).toEqual(["ci.yml"]);
   });
 });
 
@@ -170,9 +196,9 @@ describe("skipped-streak (D4)", () => {
 describe("push-loopback (D5)", () => {
   let server: http.Server;
   let url: string;
-  let state: { stored: Set<string>; readStatus: number; nextId: number; lastAuth: string | null; reads: number };
+  let state: { stored: Set<string>; readStatus: number; nextId: number; lastAuth: string | null; reads: number; topics: string[]; onlyTopic: string | null; needToken: string | null };
   beforeEach(async () => {
-    state = { stored: new Set(), readStatus: 200, nextId: 0, lastAuth: null, reads: 0 };
+    state = { stored: new Set(), readStatus: 200, nextId: 0, lastAuth: null, reads: 0, topics: [], onlyTopic: null, needToken: null };
     server = http.createServer((req, res) => {
       if (req.method === "POST") {
         req.resume();
@@ -183,12 +209,15 @@ describe("push-loopback (D5)", () => {
       }
       state.reads++;
       state.lastAuth = String(req.headers.authorization ?? "");
-      const id = new URL(req.url!, "http://x").searchParams.get("id");
-      if (state.readStatus !== 200) {
-        res.statusCode = state.readStatus;
+      const u = new URL(req.url!, "http://x");
+      const topic = u.pathname.split("/")[1] ?? "";
+      state.topics.push(topic);
+      const id = u.searchParams.get("id");
+      if (state.readStatus !== 200 || (state.needToken && state.lastAuth !== `Bearer ${state.needToken}`)) {
+        res.statusCode = state.readStatus !== 200 ? state.readStatus : 403;
         return res.end("denied");
       }
-      res.end(id && state.stored.has(id) ? `${JSON.stringify({ id, event: "message", topic: "owner" })}\n` : "");
+      res.end(id && state.stored.has(id) && (!state.onlyTopic || topic === state.onlyTopic) ? `${JSON.stringify({ id, event: "message", topic })}\n` : "");
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -204,7 +233,7 @@ describe("push-loopback (D5)", () => {
     const notes = notificationsService(ctx.db, { reveal: async () => null, now: () => clock });
     notes.setPushSentHook((id, at) => d.recordSent(id, at));
     expect(await notes.pushPlain({ title: "Hello", body: "A test push", link: "#/x" })).toBe(true);
-    expect((await d.state()).pushes).toEqual([{ id: "msg1", sentAt: clock.toISOString(), result: "pending" }]);
+    expect((await d.state()).pushes).toEqual([{ id: "msg1", sentAt: clock.toISOString(), result: "pending", server: url, topic: "owner" }]);
   });
 
   it("two pushes the server accepted but cannot read back 2 minutes later raise one fault, using the publish token; a found push closes it", async () => {
@@ -252,11 +281,66 @@ describe("push-loopback (D5)", () => {
     ctx.advance(3);
     expect(await d.find(clock, ctx.companyId)).toEqual([]);
     expect(state.reads).toBe(readsAfterFirst); // not asked again while it is the same server
-    // A different server address tries again.
-    const [row] = await ctx.db.select().from(settings).where(eq(settings.key, PUSH_LOOPBACK_KEY));
-    expect(row).toBeTruthy();
-    expect(await det({ url: `${url}/other`, topic: "owner", token: null }).find(clock, ctx.companyId)).toEqual([]);
+    const stored = JSON.stringify((await ctx.db.select().from(settings).where(eq(settings.key, PUSH_LOOPBACK_KEY)))[0]!.value);
+    expect(stored).not.toContain("secret"); // only a fingerprint of the token is kept, never the token
+    // The owner replaces the bad token on the same server: the next pass reads again, finds the pushes and ends the "can't read" state.
+    state.readStatus = 200;
+    state.needToken = "fixed";
+    for (const id of ["x1", "x2", "x3"]) state.stored.add(id);
+    expect(await det({ url, topic: "owner", token: "fixed" }).find(clock, ctx.companyId)).toEqual([]);
     expect(state.reads).toBeGreaterThan(readsAfterFirst);
+    const after = await det().state();
+    expect(after.cantRead).toBeUndefined();
+    expect(after.pushes.map((p) => p.result)).toEqual(["found", "found", "found"]);
+    // The old token, refused again, turns it off again.
+    state.stored.add("x4");
+    await det({ url, topic: "owner", token: "fixed" }).recordSent("x4", clock);
+    ctx.advance(3);
+    state.needToken = "other";
+    expect(await det({ url, topic: "owner", token: "fixed" }).find(clock, ctx.companyId)).toEqual([]);
+    expect((await det().state()).cantRead).toMatchObject({ status: 403, server: url });
+  });
+
+  it("two pushes accepted at the same moment are both kept (the stored list is changed under a row lock, not overwritten)", async () => {
+    const d = det();
+    await Promise.all(["first", "second", "third"].map((id) => d.recordSent(id, clock)));
+    expect((await d.state()).pushes.map((p) => p.id).sort()).toEqual(["first", "second", "third"]);
+    // Settling the pushes while another is recorded keeps that push too.
+    for (const id of ["first", "second"]) state.stored.add(id);
+    ctx.advance(3);
+    await Promise.all([d.find(clock, ctx.companyId), d.recordSent("fourth", clock)]);
+    const s = await d.state();
+    expect(s.pushes.map((p) => `${p.id}:${p.result}`).sort()).toEqual(["first:found", "fourth:pending", "second:found", "third:missing"]);
+  });
+
+  it("a push is read back from the topic that accepted it, even after the topic is changed; one from a server we no longer hold a token for is dropped, not judged", async () => {
+    state.onlyTopic = "old-topic";
+    const before = det({ url, topic: "old-topic", token: "secret" });
+    for (const id of ["one", "two"]) {
+      state.stored.add(id);
+      await before.recordSent(id, clock);
+    }
+    ctx.advance(3);
+    const after = det({ url, topic: "new-topic", token: "secret" });
+    expect(await after.find(clock, ctx.companyId)).toEqual([]); // both are still on the old topic: found there, no fault
+    expect(state.topics).toEqual(["old-topic", "old-topic"]);
+    expect((await after.state()).pushes.map((p) => p.result)).toEqual(["found", "found"]);
+    // A push that another server took is not read with this server's token.
+    await before.recordSent("elsewhere", clock);
+    ctx.advance(3);
+    const reads = state.reads;
+    expect(await det({ url: `${url}/other`, topic: "owner", token: null }).find(clock, ctx.companyId)).toEqual([]);
+    expect(state.reads).toBe(reads);
+    expect((await after.state()).pushes.map((p) => p.result)).toEqual(["found", "found", "dropped"]);
+  });
+
+  it("a push older than six hours is dropped without a read: the push service does not keep messages for ever", async () => {
+    const d = det();
+    await d.recordSent("old", clock);
+    ctx.advance(7 * 60);
+    expect(await d.find(clock, ctx.companyId)).toEqual([]);
+    expect(state.reads).toBe(0);
+    expect((await d.state()).pushes.map((p) => p.result)).toEqual(["dropped"]);
   });
 
   it("is off when phone push is not set up, and a server that does not answer leaves the push pending (no verdict)", async () => {

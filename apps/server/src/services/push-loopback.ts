@@ -9,6 +9,7 @@
  * If the server cannot read its own topic (the publish token may be write-only: 401/403), the status becomes "can't read" and
  * the kind stays off, instead of a fault that would always be true. Works with any ntfy server (`id` filter on the poll read).
  */
+import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
@@ -19,14 +20,26 @@ export const PUSH_LOOPBACK_KEY = "push_loopback";
 export const READBACK_AFTER_MS = 2 * 60_000;
 /** A push that could not be read back (the server did not answer) for this long is dropped without a verdict. */
 const GIVE_UP_MS = 30 * 60_000;
+/** A push this old is not read any more: the push service keeps messages for a limited time, so a "not found" would prove nothing. */
+const STALE_MS = 6 * 60 * 60_000;
 const KEEP = 20;
 /** Pushes in a row not found before a fault. */
 export const MISSES_IN_A_ROW = 2;
 
-export type PushEntry = { id: string; sentAt: string; result: "pending" | "found" | "missing" | "dropped" };
-export type PushLoopbackState = { pushes: PushEntry[]; /** Set once when a read was refused; the kind stays off while it is set and the settings still name the same server. */ cantRead?: { at: string; status: number; server: string } };
+/** `server` and `topic` are where ntfy accepted the push: it is read back from there, whatever the settings say later. */
+export type PushEntry = { id: string; sentAt: string; result: "pending" | "found" | "missing" | "dropped"; server?: string; topic?: string };
+export type PushLoopbackState = {
+  pushes: PushEntry[];
+  /** Set when a read was refused. The kind stays off while it is set and the server address and token are the ones that were refused (`credential` is a short one-way fingerprint, never the token). */
+  cantRead?: { at: string; status: number; server: string; credential?: string };
+};
 
 export type NtfyTarget = { url: string; topic: string; token: string | null };
+
+/** The address of a server as the push entries record it: one spelling, so a trailing slash is not a change. */
+const serverOf = (url: string) => url.replace(/\/+$/, "");
+/** A short one-way fingerprint of the address and token, so a replaced token is noticed without keeping the token. */
+const credentialOf = (t: NtfyTarget) => createHash("sha256").update(`${serverOf(t.url)}\n${t.token ?? ""}`).digest("hex").slice(0, 16);
 
 export function pushLoopbackService(db: Db, deps: { ntfy: () => Promise<NtfyTarget | null>; fetch?: typeof fetch; now?: () => Date; log?: (m: string) => void }): AdapterDetector & {
   /** Called by notifications.ts push() with the id ntfy answered with. Best effort: never throws. */
@@ -35,14 +48,27 @@ export function pushLoopbackService(db: Db, deps: { ntfy: () => Promise<NtfyTarg
 } {
   const doFetch = deps.fetch ?? fetch;
 
+  const normalise = (value: unknown): PushLoopbackState => {
+    const v = value as Partial<PushLoopbackState> | undefined;
+    return { pushes: Array.isArray(v?.pushes) ? v.pushes : [], ...(v?.cantRead ? { cantRead: v.cantRead } : {}) };
+  };
   async function read(): Promise<PushLoopbackState> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, PUSH_LOOPBACK_KEY));
-    const v = row?.value as Partial<PushLoopbackState> | undefined;
-    return { pushes: Array.isArray(v?.pushes) ? v.pushes : [], ...(v?.cantRead ? { cantRead: v.cantRead } : {}) };
+    return normalise(row?.value);
   }
-  const write = async (value: PushLoopbackState) => {
-    await db.insert(settings).values({ key: PUSH_LOOPBACK_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-  };
+  /**
+   * One read-modify-write of the stored state, under a row lock inside a transaction. Two pushes accepted together (or the
+   * detector settling a push while another is recorded) each see the other's write instead of overwriting it.
+   */
+  async function update(fn: (s: PushLoopbackState) => PushLoopbackState): Promise<PushLoopbackState> {
+    return db.transaction(async (tx) => {
+      await tx.insert(settings).values({ key: PUSH_LOOPBACK_KEY, value: { pushes: [] } }).onConflictDoNothing();
+      const [row] = await tx.select({ value: settings.value }).from(settings).where(eq(settings.key, PUSH_LOOPBACK_KEY)).for("update");
+      const next = fn(normalise(row?.value));
+      await tx.update(settings).set({ value: next }).where(eq(settings.key, PUSH_LOOPBACK_KEY));
+      return next;
+    });
+  }
 
   /** One read of the topic for one message id: found, missing, "cant" (refused), or "unknown" (no answer: try again later). */
   async function readBack(target: NtfyTarget, id: string): Promise<"found" | "missing" | "unknown" | { refused: number }> {
@@ -78,8 +104,10 @@ export function pushLoopbackService(db: Db, deps: { ntfy: () => Promise<NtfyTarg
     async recordSent(id, at) {
       if (!id) return;
       try {
-        const s = await read();
-        await write({ ...s, pushes: [...s.pushes, { id, sentAt: at.toISOString(), result: "pending" as const }].slice(-KEEP) });
+        // Where ntfy took the push is kept with it: a later change of server or topic must not move where it is read from.
+        const target = await deps.ntfy();
+        const entry: PushEntry = { id, sentAt: at.toISOString(), result: "pending", ...(target ? { server: serverOf(target.url), topic: target.topic } : {}) };
+        await update((s) => ({ ...s, pushes: [...s.pushes, entry].slice(-KEEP) }));
       } catch (err) {
         deps.log?.(`push loopback: not recorded: ${(err as Error).message}`);
       }
@@ -91,29 +119,47 @@ export function pushLoopbackService(db: Db, deps: { ntfy: () => Promise<NtfyTarg
       const target = await deps.ntfy();
       if (!target) return [];
       const s = await read();
-      // A refusal is remembered against the server it came from: a changed address or token tries again.
-      if (s.cantRead && s.cantRead.server === target.url) return [];
-      let changed = false;
-      let next: PushLoopbackState = { pushes: s.pushes };
+      const server = serverOf(target.url);
+      const credential = credentialOf(target);
+      // A refusal is remembered against the address and token it came from: a replaced token or a changed address tries again.
+      if (s.cantRead && s.cantRead.server === server && s.cantRead.credential === credential) return [];
+      // Each push is judged on its own: the verdicts are merged into the stored list afterwards, so a push recorded while the
+      // reads were going is kept.
+      const verdicts = new Map<string, PushEntry["result"]>();
+      let refused: number | null = null;
+      let answered = false;
       for (const p of s.pushes) {
-        if (p.result !== "pending" || t.getTime() - Date.parse(p.sentAt) < READBACK_AFTER_MS) continue;
-        const r = await readBack(target, p.id);
+        const age = t.getTime() - Date.parse(p.sentAt);
+        if (p.result !== "pending" || age < READBACK_AFTER_MS) continue;
+        // Too old to prove anything, or taken by a server whose address we no longer hold a token for: dropped, no verdict.
+        if (age > STALE_MS || (p.server !== undefined && p.server !== server)) {
+          verdicts.set(p.id, "dropped");
+          continue;
+        }
+        const r = await readBack({ url: target.url, topic: p.topic ?? target.topic, token: target.token }, p.id);
         if (typeof r === "object") {
-          next = { pushes: next.pushes, cantRead: { at: t.toISOString(), status: r.refused, server: target.url } };
-          changed = true;
+          refused = r.refused;
           break;
         }
         if (r === "unknown") {
-          if (t.getTime() - Date.parse(p.sentAt) > GIVE_UP_MS) {
-            next = { ...next, pushes: next.pushes.map((x) => (x.id === p.id ? { ...x, result: "dropped" as const } : x)) };
-            changed = true;
-          }
+          if (age > GIVE_UP_MS) verdicts.set(p.id, "dropped");
           continue;
         }
-        next = { ...next, pushes: next.pushes.map((x) => (x.id === p.id ? { ...x, result: r === "found" ? ("found" as const) : ("missing" as const) } : x)) };
-        changed = true;
+        answered = true;
+        verdicts.set(p.id, r);
       }
-      if (changed) await write(next);
+      let next = s;
+      if (verdicts.size || refused !== null || (answered && s.cantRead)) {
+        next = await update((cur) => {
+          const pushes = cur.pushes.map((x) => {
+            const v = verdicts.get(x.id);
+            return v && x.result === "pending" ? { ...x, result: v } : x;
+          });
+          if (refused !== null) return { pushes, cantRead: { at: t.toISOString(), status: refused, server, credential } };
+          // A read that was answered with the new address or token ends the "can't read" state.
+          return { pushes, ...(cur.cantRead && !answered ? { cantRead: cur.cantRead } : {}) };
+        });
+      }
       if (next.cantRead) return [];
       const settled = next.pushes.filter((p) => p.result === "found" || p.result === "missing");
       const last = settled.slice(-MISSES_IN_A_ROW);

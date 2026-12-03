@@ -9,7 +9,7 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { parseRepoUrl, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { projects } from "../db/schema.js";
+import { projects, settings } from "../db/schema.js";
 import type { GitHostConfig, gitHostService } from "./git-hosts.js";
 import { cronLines, lastFire } from "./cron-last-fire.js";
 import type { AdapterDetector, Candidate } from "./ledger-types.js";
@@ -18,6 +18,8 @@ import type { AdapterDetector, Candidate } from "./ledger-types.js";
 export const SCHEDULE_GRACE_MS = 30 * 60_000;
 /** The cron lines of a project's workflow files are re-read this often (a tree and a few files; not every pass). */
 const CRON_CACHE_MS = 60 * 60_000;
+/** The settings row holding when each cron line was first seen (see firstSeenOf). */
+export const FIRST_SEEN_KEY = "schedule_missed_first_seen";
 
 type Project = { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null; defaultBranch: string };
 
@@ -46,8 +48,36 @@ export function scheduleMissedService(db: Db, deps: { gitHosts: ReturnType<typeo
     return files;
   }
 
-  /** The newest scheduled time of a workflow's lines at or before `t`, with the line that gave it. */
-  const newest = (crons: string[], t: Date) => crons.map((c) => ({ cron: c, at: lastFire(c, t) })).filter((x): x is { cron: string; at: Date } => !!x.at).sort((a, b) => b.at.getTime() - a.at.getTime())[0] ?? null;
+  /**
+   * When each cron line of a project was first seen on the default branch, kept in the database so a restart does not start the
+   * clock again (that would hide a miss already open). A line added or edited after its time today has no run to expect for that
+   * time: GitHub only starts a schedule the file already had. Lines that are gone are dropped.
+   */
+  async function firstSeenOf(projectId: string, files: Array<{ file: string; crons: string[] }>, t: Date): Promise<Map<string, number>> {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, FIRST_SEEN_KEY));
+    const all = (row?.value && typeof row.value === "object" ? (row.value as Record<string, string>) : {}) as Record<string, string>;
+    const prefix = `${projectId}\n`;
+    const next: Record<string, string> = {};
+    for (const [k, v] of Object.entries(all)) if (!k.startsWith(prefix)) next[k] = v;
+    const mine = new Map<string, number>();
+    for (const { file, crons } of files) {
+      for (const c of crons) {
+        const key = `${prefix}${file}\n${c}`;
+        const at = typeof all[key] === "string" && !Number.isNaN(Date.parse(all[key]!)) ? all[key]! : t.toISOString();
+        next[key] = at;
+        mine.set(`${file}\n${c}`, Date.parse(at));
+      }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(all)) await db.insert(settings).values({ key: FIRST_SEEN_KEY, value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
+    return mine;
+  }
+
+  /** The newest scheduled time of a workflow's lines at or before `t`, with the line that gave it; a line counts only for times after it was first seen. */
+  const newest = (crons: string[], t: Date, seenAt?: (cron: string) => number) =>
+    crons
+      .map((c) => ({ cron: c, at: lastFire(c, t) }))
+      .filter((x): x is { cron: string; at: Date } => !!x.at && (!seenAt || x.at.getTime() >= seenAt(x.cron)))
+      .sort((a, b) => b.at.getTime() - a.at.getTime())[0] ?? null;
 
   const scheduleRunSince = async (cfg: GitHostConfig, token: string, file: string, branch: string, since: Date) =>
     (await deps.gitHosts.runsOfWorkflow(cfg, token, file, branch, 20)).some((r) => r.event === "schedule" && Date.parse(r.createdAt) >= since.getTime());
@@ -67,8 +97,10 @@ export function scheduleMissedService(db: Db, deps: { gitHosts: ReturnType<typeo
         try {
           const r = await resolve(p);
           if (!r) continue;
-          for (const { file, crons } of await cronsOf(p, r.cfg, r.token, t)) {
-            const due = newest(crons, t);
+          const files = await cronsOf(p, r.cfg, r.token, t);
+          const seen = await firstSeenOf(p.id, files, t);
+          for (const { file, crons } of files) {
+            const due = newest(crons, t, (c) => seen.get(`${file}\n${c}`) ?? t.getTime());
             if (!due || t.getTime() - due.at.getTime() < SCHEDULE_GRACE_MS) continue;
             if (await scheduleRunSince(r.cfg, r.token, file, p.defaultBranch, due.at)) continue;
             out.push({ companyId: p.companyId, subject: `${p.id}:${file}`, ref: { projectId: p.id, project: p.name, file, cron: due.cron, fireAt: due.at.toISOString() }, startedAt: due.at, dueAt: new Date(due.at.getTime() + SCHEDULE_GRACE_MS) });
