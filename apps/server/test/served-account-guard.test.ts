@@ -40,7 +40,7 @@ const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
   "app.ts": { reads: 2, why: "the held-ticket banner names the account the assignee will be paid from; the loop guard's alert (fundingSourceFor) names the agent's CURRENT account because a recorded failure carries no run id: the one known copy of the shortcut left, handed on as a follow-up ticket from BOS-3390" },
   "services/agents.ts": { reads: 2, why: "the Agents page and the agent card show the account the agent is set to pay from; their month figures are per agent, not per account" },
   "services/dashboard.ts": { reads: 2, why: "a held wake names the account its agent waits on; the team list shows each agent's own setting; no run is counted by it" },
-  "services/funding.ts": { reads: 4, why: "agents paid from this account (names, counts), and the one 'not recorded' line that says runs with no record MAY be this account's, never counted in the bars" },
+  "services/funding.ts": { reads: 5, why: "agents paid from this account (names, counts), and the 'not recorded' / 'no price known' lines: both name the agent's source only for runs with NO cost event (a tokens-only run), never for runs whose cost rows book them elsewhere" },
   "services/import-checklist.ts": { reads: 1, why: "the import checklist checks each imported agent has an account set" },
   "services/scheduler.ts": { reads: 2, why: "choosing the account for the NEXT run: infinite-model sources, and the CEO's own setting" },
   "services/setup.ts": { reads: 3, why: "the setup checklist and first-run steps read the account agents are set to; no run involved" },
