@@ -1808,7 +1808,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         continue;
       }
       // BOS-3248: no unassigned work to hand out: the CEO has nothing to decide here (held and parked lines are other kinds' own).
-      if (!top.length) continue;
+      // BOS-3430: but the "nothing can start" clock must keep running here. Before, this branch left the company out of
+      // stuckOrUnjudged, so the sweep below deleted the clock on every pass and neither CEO wake could ever fire (3 Dec 2026).
+      if (!top.length) {
+        stuckOrUnjudged.add(companyId);
+        if (await tellCeoNothingStarts(t, companyId, ceo.id, people, free)) asked++;
+        continue;
+      }
       const heldLines: string[] = [];
       for (const { ticket, prefix, owner } of heldRows) {
         const scope = (await agentWipHold(db, ticket)).hold?.scope;
