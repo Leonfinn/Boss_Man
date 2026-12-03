@@ -36,7 +36,9 @@ async function setup() {
   let live: string | null = "0000000000000000";
   const ledgerOf = (adapters: Partial<Record<AdapterKind, AdapterDetector>> = {}) =>
     stuckLedger(db, { alerts: built.alerts, homeCompany: async () => companyId, now: () => clock, adapters, jobs: built.jobBeats, liveCommit: () => live });
-  const faultCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`));
+  // The fixture's lone builder (Dougal) has nothing to start, so after 10 minutes BOS-3430's "Ready is running low" fault also
+  // appears; this file is about the adapter kinds, so that card is left out of the count.
+  const faultCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`, sql`${decisions.question} not like '%Ready is running low%'`));
   const advance = (minutes: number) => (clock = new Date(clock.getTime() + minutes * MIN));
   return { db, close, built, companyId, infra: infra!, rm: rm!, ledgerOf, faultCards, advance, setLive: (c: string | null) => (live = c) };
 }

@@ -78,7 +78,10 @@ describe("unpriced model warning (BOS-3384)", () => {
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
     expect(funding.textContent).toBe("Ollama Cloud");
     expect(warning()).toBeTruthy();
-    // A priced model on the same source has no warning.
+    // BOS-3377: Ollama Cloud models the Ollama table prices (kimi-k3.1-pro), and priced models on the same source, are quiet.
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/kimi-k3.1-pro" } });
+    expect(funding.textContent).toBe("Ollama Cloud");
+    expect(warning()).toBeNull();
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
     expect(warning()).toBeNull();
   });

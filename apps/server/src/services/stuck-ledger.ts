@@ -40,13 +40,14 @@ import { ADAPTER_KINDS, type AdapterDetector, type AdapterKind, type Candidate }
 import { startUpdateCardExpectations, updateEndMetReason } from "./update-cards.js";
 import { findReleaseManager } from "./release-log.js";
 import { FUNDING_KINDS, FUNDING_RULES, fundingFigureMismatch, type FundingKind } from "./stuck-ledger-funding.js";
+import { SUPPLY_KINDS, SUPPLY_RULES, startSupplyKinds, type SupplyKind } from "./stuck-ledger-supply.js";
 
 /** A detector that keeps its own code but raises through the ledger's one writer (design 3.2, BOS-3249). */
 export type DetectorFaultKind = "cost_out_of_band" | "unpriced_model" | "spend_reconcile" | "host_warning" | "daily_backup_stale";
 /** The longest a readback wait may be: the agent's date, at most 3 days (the standing rule "Outside services"). */
 export const READBACK_MAX_MS = 3 * 86_400_000;
 
-// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) and the run kinds are listed in their own files; BOS-3249 adds the readback ones (stuck-ledger-readback.ts), BOS-3392 the funding one, BOS-3247 the merge line's (stuck-line-rules.ts).
+// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) and the run kinds are listed in their own files; BOS-3249 adds the readback ones (stuck-ledger-readback.ts), BOS-3392 the funding one, BOS-3247 the merge line's (stuck-line-rules.ts), BOS-3430 the supply one (stuck-ledger-supply.ts).
 export type ExpectKind =
   | "blocker-done-not-moved"
   | "update-wait-overdue"
@@ -63,8 +64,9 @@ export type ExpectKind =
   | RunKind
   | ReadbackKind
   | FundingKind
-  | LineKind;
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", "job-overdue", "schedule-missed", "skipped-streak", "push-loopback", "worker-not-connected", "update-cancelled-unattended", "card-closed-not-live", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS, ...LINE_KINDS];
+  | LineKind
+  | SupplyKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", "job-overdue", "schedule-missed", "skipped-streak", "push-loopback", "worker-not-connected", "update-cancelled-unattended", "card-closed-not-live", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS, ...LINE_KINDS, ...SUPPLY_KINDS];
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
@@ -412,6 +414,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
   ...RUN_RULES,
   ...READBACK_RULES,
   ...FUNDING_RULES,
+  ...SUPPLY_RULES,
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
@@ -901,6 +904,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         ...(await startHandoverKinds(db, t)),
         ...(await startRunKinds(db, t, { freeSlots: deps.freeSlots, waits })),
         ...(await startReadbackKinds(db, t, submitReply)),
+        ...(await startSupplyKinds(db, t)),
       ]) {
         await startExpectation(db, s);
         started++;

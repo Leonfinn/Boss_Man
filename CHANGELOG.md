@@ -102,6 +102,17 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
 
+## 3 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Settings → Funding: an OpenRouter key's card now also shows OpenRouter's own figure under Boss Man's total, for example "OpenRouter says: $2.75 used (this API key, all time; as of 3 min ago)". It says whether the figure is for the key or your whole account, and the limit on the key if it has one. It is all-time usage, so it does not match the period of Boss Man's own figure above it. Boss Man reads it at most every 5 minutes, with the key you saved in Settings → Secrets. Other providers show no such line, because they have no usage figure that a plain API key can read.
+- Settings → Funding: Ollama Cloud runs now have a cost, worked out from their tokens and Ollama's published prices. An Ollama plan's card shows the dollar figure "spent through Boss Man on Ollama Cloud", and the agents that used it under **Who used it, last 7 days**. It is an estimate, not a bill: off-peak rates and use outside Boss Man are not included.
+- Settings → Funding: a card no longer shows a bare $0.00 when its runs used a model with no known price. It says so instead, for example "78 runs, no price known for kimi-k3.1-pro: cost not counted (4.2M tokens)". This applies to every provider. Boss Man never guesses a price.
+- Every company's agents now follow five more built-in rules: say when a fix is only a stopgap, never sit in In progress while waiting, say whether a step on an outside website or tool was really checked, treat a reply such as "accepted" from an outside service as received rather than done, and finish work before starting more (at most 2 tickets in progress at once). A company with the Code purpose, or with the toggle **Starter rules: the code rules** on, gets four more, about scratch copies, branches, failed checks and what to run before review. These rules are built in, like the safety rules. They do not use your standing rules box, and your own rules add to them.
+- Starter skills: every company's Skills page now lists five lesson skills marked **Built in to Boss Man**, and its CEO and Product Manager have them. New hires in a Code company also get skills with code habits for their role. A new Senior Infrastructure Engineer in a Homelab company gets three skills: change control, an inventory of hosts and services, and monitoring someone can act on. Code and homelab skills go to new hires only, and agents you already have keep their own instructions.
+- A new project's brief now starts with four lessons in its Lessons section, so a new project does not have to learn them again.
+
 ## 2 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).

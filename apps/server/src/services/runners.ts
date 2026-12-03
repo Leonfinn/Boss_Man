@@ -8,6 +8,7 @@ import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { checkEndedRun, checkUnpricedRun, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
+import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
@@ -125,16 +126,19 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
 
   /**
    * Adds one cost row to an ended run so its total matches list price when the agent tool's own counter priced the
-   * model at out-of-date rates (BOS-3312). Runs after `markEnded`, so the run's token counts are already stored. The
-   * per-turn `run.cost` rows are left as recorded. Same skips as the per-turn path: an infinite-model run spends no
-   * plan credits, and an unpriced provider's figure is not kept — but here the adjustment only ever applies to a run
-   * whose model has a list price, so `reconcileRunCost` itself returns null for those.
+   * model at out-of-date rates (BOS-3312), and fills one in when the tool recorded none at all (BOS-3377: OpenCode on
+   * Ollama Cloud leaves no run.cost row, so the server costs the run from its tokens). Runs after `markEnded`, so the
+   * run's token counts are already stored. The per-turn `run.cost` rows are left as recorded. Same skips as the per-turn
+   * path: an infinite-model run spends no plan credits, and a model with no list price is never guessed.
    */
   async function reconcileEndedRunCost(tx: Tx, runId: string, companyId: string, at: Date) {
     const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
     if (!run || !run.fundingSourceId) return;
     if (isInfiniteModel(run.model)) return;
-    const delta = await reconcileRunCost(tx, runId);
+    // The model is priced by its funding provider: an Ollama Cloud run by ollama.com/pricing (BOS-3377), a Claude run by
+    // Anthropic's list price. The provider is read here rather than stored on the run.
+    const [src] = await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
+    const delta = await reconcileRunCost(tx, runId, src?.provider ?? null);
     if (delta === null) return;
     const [eng] = run.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
     const ticketId = run.ticketId ?? run.runTicketId;
@@ -305,7 +309,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         const costAlert = await checkEndedRun(tx, event.runId);
         // A model with no price on a dollar-measured source (BOS-3383): the first such run raises one fault per source and model.
         const unpriced = await checkUnpricedRun(tx, event.runId);
-        return [...(costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : []), ...(unpriced && onUnpricedAlert ? [async () => onUnpricedAlert?.(unpriced)] : [])];
+        return [
+          // Whether the run changed anything (BOS-3441): read after the commit and never able to fail the run's end.
+          async () => recordRunChangeAfterEnd(db, event.runId),
+          ...(costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : []),
+          ...(unpriced && onUnpricedAlert ? [async () => onUnpricedAlert?.(unpriced)] : []),
+        ];
       case "run.cost": {
         if (event.costMicrosDelta === 0) return [];
         const [run] = await tx.select().from(runs).where(eq(runs.id, event.runId));
@@ -507,6 +516,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       await db.transaction(async (tx) => {
         await markEnded(tx, runId, at, outcome);
       });
+      await recordRunChangeAfterEnd(db, runId);
       const [runner] = await db.select().from(runners).where(eq(runners.companyId, run.companyId));
       const endedRunner = runner ?? ({ companyId: run.companyId } as Runner);
       const event = { type: "run.ended" as const, runId, stopReason: null, error: null, ...(how.interrupted ? { interrupted: true } : {}) };
