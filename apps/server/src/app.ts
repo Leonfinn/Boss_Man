@@ -1410,7 +1410,9 @@ export async function buildApp(opts: AppOptions) {
       const key = logFailureKey(job.logTail ?? "");
       const [t] = key ? await db.select().from(tickets).where(eq(tickets.id, ticketId)) : [];
       if (!key || !t) return;
-      await noteCheckFailure(db, { fault: (kind, f) => ledger.found(kind, f), open: (companyId, k) => ledger.openFault(companyId, k), ownerHeld: (companyId, projectId) => ownerSignedOffHeld(db, companyId, projectId, new Date()) }, t, { ...key, source: "pre_review", jobId: job.id });
+      // Evidence only (judge: false): the pre-review bounce sends the ticket back and wakes its author, so a fault raised from here
+      // would say "held, not sent back" while it was. Holding these tickets is a follow-up; a later gate failure still counts them.
+      await noteCheckFailure(db, {}, t, { ...key, source: "pre_review", jobId: job.id, judge: false });
     },
   });
   releaseGoLive = (companyId) => review.releaseGoLiveWaiters(companyId);

@@ -55,11 +55,12 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
   let started = 0;
   let raised = 0;
 
-  // seat-no-check: a seated train member with no merge check running. One open row per ticket, so a seat that sits a long
-  // time gives one fault and not one row every few minutes.
+  // seat-no-check: a seated train member with no merge check at all. A check that is queued behind busy slots is a check (the
+  // idle-check-slot kind covers queued work beside a free slot). One open row per ticket, so a seat that sits a long time gives
+  // one fault and not one row every few minutes.
   for (const s of (await deps.trainSeats?.()) ?? []) {
-    const [running] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running"))).limit(1);
-    if (running || (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId))) continue;
+    const [hasCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
+    if (hasCheck || (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId))) continue;
     await api.start({ companyId: s.companyId, kind: "seat-no-check", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: t });
     started++;
   }

@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, settings, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, reviewHolds, reviewHoldWaits, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { readFileSync } from "node:fs";
 import { EXPECT_RULES, stuckLedger } from "../src/services/stuck-ledger.js";
@@ -212,6 +212,31 @@ describe("seat-no-check: a seat taken and no merge check within 3 minutes", () =
     await ledger.pass();
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
     expect((await ctx.db.select().from(expectations).where(eq(expectations.kind, "seat-no-check")))[0]!.metAt).not.toBeNull();
+  });
+
+  it("a seated ticket whose merge check is queued behind busy slots has a check: no fault, however long it waits", async () => {
+    // Round 1 (Rod, Freddy): the row started for any seat with no RUNNING merge job, so a normally backlogged line raised it.
+    const a = await ctx.ticket("Seated change");
+    const other = await ctx.ticket("Another change");
+    await ctx.job(other.id, { state: "running", startedAt: clock });
+    await ctx.job(a.id, { state: "queued", queuedAt: clock });
+    const ledger = ledgerWithSeats([a]);
+    await ledger.pass();
+    ctx.advance(4);
+    await ledger.pass();
+    ctx.advance(30);
+    await ledger.pass();
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+    expect(await ctx.db.select().from(expectations).where(eq(expectations.kind, "seat-no-check"))).toHaveLength(0);
+    // And a row that started before the job was queued is met by the queued job (the rule's own check, not only the start).
+    const b = await ctx.ticket("Seated later");
+    const second = ledgerWithSeats([b]);
+    await second.pass();
+    ctx.advance(1);
+    await ctx.job(b.id, { state: "queued", queuedAt: clock });
+    ctx.advance(3);
+    await second.pass();
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
   });
 
   it("a seat that moves in the merge line since (prepare, a restack, GitHub's wait) is not stuck; a seat during an update hold is not either", async () => {
@@ -509,6 +534,27 @@ describe("each fault of the line closes by itself when its cause is gone (the ne
     ctx.advance(29);
     expect(await closer().check()).toBe(0);
     ctx.advance(2);
+    expect(await closer().check()).toBe(1);
+    expect(await open("shared-check-failure")).toHaveLength(0);
+  });
+
+  it("shared-check-failure: stays open while a ticket is held on it, even with no new failure (held tickets run no checks); closes once none is held", async () => {
+    // Infra review round 1: quiet alone closed the card while the machine fault was still there, every held ticket was retried
+    // into the same failure, and a new card started a fresh ladder each cycle, so it never reached the CEO or owner.
+    const t = await ctx.ticket("Held change");
+    const key = "check-step:typecheck:enospc";
+    await record(ctx.db, { companyId: ctx.companyId, ticketId: t.id, kind: CHECK_FAILURE_KIND, summary: "x", detail: { key, source: "gate_check", files: [] }, at: clock });
+    await ctx.built.ledger.found("shared-check-failure", { companyId: ctx.companyId, subject: key, ref: { key, words: "The same check failure is on 2 tickets." } });
+    const [card] = await ctx.faultCards("shared-check-failure");
+    const [hold] = await ctx.db.insert(reviewHolds).values({ ticketId: t.id, reason: "held on the fault", status: "open" }).returning();
+    await ctx.db.insert(reviewHoldWaits).values({ holdId: hold!.id, blockerDecisionId: card!.id });
+    ctx.advance(31);
+    expect(await closer().check()).toBe(0);
+    ctx.advance(24 * 60);
+    expect(await closer().check()).toBe(0);
+    expect(await open("shared-check-failure")).toHaveLength(1);
+    // The hold is released (the ticket merged or moved on): nothing is held on the card, so quiet closes it.
+    await ctx.db.update(reviewHolds).set({ status: "released" }).where(eq(reviewHolds.id, hold!.id));
     expect(await closer().check()).toBe(1);
     expect(await open("shared-check-failure")).toHaveLength(0);
   });

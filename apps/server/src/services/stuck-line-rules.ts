@@ -12,7 +12,7 @@
  */
 import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, checkJobs, projects, tickets } from "../db/schema.js";
+import { activity, checkJobs, decisions, projects, reviewHolds, reviewHoldWaits, tickets } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
@@ -101,9 +101,10 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       const [job] = await db
         .select({ id: checkJobs.id })
         .from(checkJobs)
-        .where(and(eq(checkJobs.ticketId, t.id), eq(checkJobs.kind, "merge"), or(eq(checkJobs.state, "running"), gte(checkJobs.startedAt, row.startedAt), gte(checkJobs.endedAt, row.startedAt))))
+        .where(and(eq(checkJobs.ticketId, t.id), eq(checkJobs.kind, "merge"), or(eq(checkJobs.state, "running"), eq(checkJobs.state, "queued"), gte(checkJobs.startedAt, row.startedAt), gte(checkJobs.endedAt, row.startedAt))))
         .limit(1);
-      if (job) return "a merge check ran for it";
+      // A queued merge check is a check waiting for a slot, not a seat with none (queued work beside a free slot is idle-check-slot's).
+      if (job) return "a merge check is queued or ran for it";
       // Between checks (prepare, a restack, the wait for GitHub's CI) the merge line writes its own rows: a seated member that
       // moved since the seat was seen is not stuck.
       const [moved] = await db
@@ -272,6 +273,16 @@ export async function lineClearReason(
 ): Promise<string | null> {
   switch (c.kind) {
     case "checkFailureQuiet": {
+      // A ticket held on this fault runs no checks, so it writes no failure rows: quiet is then no proof the machine is fixed. While
+      // any open hold still waits on an open card of this key the card stays open, to be closed by the fixer's answer (and climb
+      // the ladder to the CEO and owner if nobody does). Closing it would retry every held ticket into the same failure.
+      const [held] = await db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(reviewHoldWaits)
+        .innerJoin(reviewHolds, eq(reviewHolds.id, reviewHoldWaits.holdId))
+        .innerJoin(decisions, eq(decisions.id, reviewHoldWaits.blockerDecisionId))
+        .where(and(eq(reviewHolds.status, "open"), eq(decisions.status, "open"), eq(decisions.companyId, c.companyId), sql`${decisions.context}->'fault'->>'kind' = 'shared-check-failure'`, sql`${decisions.context}->'fault'->>'key' = ${c.key}`));
+      if (Number(held?.n ?? 0) > 0) return null;
       const [r] = await db
         .select({ n: sql<number>`count(*)::int` })
         .from(activity)

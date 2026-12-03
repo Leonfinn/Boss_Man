@@ -60,8 +60,8 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     const moved = await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, now: now(), stateNote: `The quick check did not pass, so it went back to In progress: ${why}`.slice(0, 480) });
     if (!moved) return false;
     // BOS-3247: a failed quick check is one more finding of its line for the stuck-work ledger (the same failure on several
-    // tickets raises one fault). It is recorded and may raise the fault; the ticket still goes back as before (only the merge
-    // gate holds a ticket on a fault).
+    // tickets raises one fault). It is recorded as evidence only: this bounce sends the ticket back and wakes its author, so it
+    // raises no fault itself (only the merge gate holds a ticket on a fault; app.ts passes judge: false).
     if (job?.state === "failed" && deps.checkFailed) await Promise.resolve(deps.checkFailed(ticketId, job)).catch((err: Error) => deps.log?.(`check hold: recording the failure of ${ticketId} failed: ${err.message}`));
     if (moved.assigneeAgentId) {
       const kept = job?.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;

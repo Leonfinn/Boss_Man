@@ -12,6 +12,7 @@ import { SENIOR_DEV_TEMPLATE, type RunnerCommand, type WorkspaceDiff } from "@bo
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, decisions, projects, reviewRequests, tickets, wakes } from "../src/db/schema.js";
+import { checkQueue } from "../src/services/check-queue.js";
 import { holdView } from "../src/services/review-holds.js";
 import { ciBaseKey, ciFailureKey, joinMainCiFailure, logFailureKey, noteCheckFailure, CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
 import { record } from "../src/services/activity.js";
@@ -159,6 +160,40 @@ describe("the same failing check on two tickets is one fault, and both are held 
     expect(await ctx.approve(b)).toMatchObject({ outcome: "held" });
     expect((await ctx.row(a)).systemState).toBe("in_progress");
     expect((await ctx.row(b)).systemState).toBe("review");
+    expect(await ctx.faults()).toHaveLength(1);
+  });
+});
+
+describe("a failed quick check before review is recorded, and raises no fault (review round 1)", () => {
+  it("two tickets whose pre-review quick checks fail the same way are sent back as always; no fault, no infra wake, and the hold is not claimed", async () => {
+    // Rod and Freddy: the app's hook raised the shared fault from this path, but the pre-review bounce sends the ticket back and
+    // wakes its author, so the card said "held, not sent back" while it was, and the infra engineer and both authors all chased it.
+    ctx = await setup();
+    ctx.state.verify = DISK;
+    const ids = [await ctx.ticket("Add the export button", ["src/export.ts"]), await ctx.ticket("Tidy the settings page", ["src/settings.ts"])];
+    for (const id of ids) {
+      await ctx.db.update(tickets).set({ checkHoldAt: new Date() }).where(eq(tickets.id, id));
+      await checkQueue(ctx.db).enqueue({ companyId: ctx.company.id, projectId: ctx.project.id, ticketId: id, kind: "pre_review", scope: "quick", commit: HEAD, tree: `${"7".repeat(39)}${ids.indexOf(id)}` });
+    }
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      const rows = await Promise.all(ids.map((id) => ctx.row(id)));
+      if (rows.every((r) => r.systemState === "in_progress")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    for (const id of ids) expect((await ctx.row(id)).systemState).toBe("in_progress");
+    // Both failures are recorded as evidence with the same key...
+    const rows = await ctx.db.select().from(activity).where(eq(activity.kind, CHECK_FAILURE_KIND));
+    expect(rows.map((r) => (r.detail as { source: string }).source)).toEqual(["pre_review", "pre_review"]);
+    expect(new Set(rows.map((r) => (r.detail as { key: string }).key)).size).toBe(1);
+    // ...and raise nothing: the authors have the send-back, and no fault claims the tickets are held.
+    expect(await ctx.faults()).toHaveLength(0);
+    expect(await ctx.faultWakes()).toEqual([]);
+    for (const id of ids) expect(await holdView(ctx.db, id)).toBeNull();
+    // A merge-gate failure of the same kind afterwards still counts them as evidence (2 tickets: the two earlier ones plus this one).
+    ctx.state.verify = DISK;
+    const c = await ctx.ticket("Rename a button", ["src/button.ts"]);
+    expect(await ctx.approve(c)).toMatchObject({ outcome: "held" });
     expect(await ctx.faults()).toHaveLength(1);
   });
 });
