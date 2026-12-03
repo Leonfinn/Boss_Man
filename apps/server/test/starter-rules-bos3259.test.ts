@@ -257,6 +257,16 @@ describe("the text every company reads (BOS-3259)", () => {
     expect(MERGED_BLOCKED_REFUSAL).toMatch(/state watching with watching_for/);
   });
 
+  it("the gate-fault skill sends its worker readers to the CEO or a manager for the fixesMergeCheck mark (BOS-3427)", () => {
+    const skill = builtinSkill("environment-gate-failures")!;
+    // Both templates are workers: update_ticket refuses fixesMergeCheck from non-managers.
+    expect(skill.templates).toEqual(["senior-infra", "scrum-master"]);
+    const step4 = textOf("environment-gate-failures").split("\n").find((l) => l.startsWith("4. "))!;
+    expect(step4).toMatch(/Ask the CEO or a manager/);
+    expect(step4).not.toMatch(/on create_ticket/);
+    expect(step4).toMatch(/refused/);
+  });
+
   it("the shared gate-fault skill teaches the fixesMergeCheck mark, not hand-made waits-on links", () => {
     const text = textOf("environment-gate-failures");
     expect(text).toMatch(/fixesMergeCheck/);
