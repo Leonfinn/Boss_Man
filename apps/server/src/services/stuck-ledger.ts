@@ -36,13 +36,14 @@ import { JOB_LABELS, type JobHeartbeats, type JobWatch } from "./job-heartbeats.
 import { ADAPTER_KINDS, type AdapterDetector, type AdapterKind, type Candidate } from "./ledger-types.js";
 import { startUpdateCardExpectations, updateEndMetReason } from "./update-cards.js";
 import { findReleaseManager } from "./release-log.js";
+import { FUNDING_KINDS, FUNDING_RULES, fundingFigureMismatch, type FundingKind } from "./stuck-ledger-funding.js";
 
 /** A detector that keeps its own code but raises through the ledger's one writer (design 3.2, BOS-3249). */
 export type DetectorFaultKind = "cost_out_of_band" | "unpriced_model" | "spend_reconcile" | "host_warning" | "daily_backup_stale";
 /** The longest a readback wait may be: the agent's date, at most 3 days (the standing rule "Outside services"). */
 export const READBACK_MAX_MS = 3 * 86_400_000;
 
-// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) and the run kinds are listed in their own files; BOS-3249 adds the readback ones.
+// BOS-3248: the hand-over kinds (stuck-ledger-handover.ts) and the run kinds are listed in their own files; BOS-3249 adds the readback ones (stuck-ledger-readback.ts), BOS-3392 the funding one.
 export type ExpectKind =
   | "blocker-done-not-moved"
   | "update-wait-overdue"
@@ -57,8 +58,9 @@ export type ExpectKind =
   | "card-closed-not-live"
   | HandoverKind
   | RunKind
-  | ReadbackKind;
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", "job-overdue", "schedule-missed", "skipped-streak", "push-loopback", "worker-not-connected", "update-cancelled-unattended", "card-closed-not-live", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS];
+  | ReadbackKind
+  | FundingKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", "job-overdue", "schedule-missed", "skipped-streak", "push-loopback", "worker-not-connected", "update-cancelled-unattended", "card-closed-not-live", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS];
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
@@ -412,6 +414,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
   ...HANDOVER_RULES,
   ...RUN_RULES,
   ...READBACK_RULES,
+  ...FUNDING_RULES,
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
@@ -539,7 +542,7 @@ async function tally(db: Db, companyId: string, kind: string, at: Date, add: Tal
 type FaultContext = { kind: ExpectKind | DetectorFaultKind | DetectorKind; key: string; expectationId?: string; tallied?: boolean };
 
 /** The ledger's own fault shape (one deadline kind, or a detector's own: BOS-3345 adds why, about and toOwner for those). */
-export type LedgerFault = { companyId: string; kind: ExpectKind | DetectorKind; key: string; ticketId: string | null; evidence: string; fixerAgentId: string | null; blocksOwner: boolean; clearWhen: ClearWhen; expectationId?: string; /** BOS-3345: the card's "why" line, where a detector keeps its own. */ why?: string; /** BOS-3345: agents the card is about. */ about?: string[]; /** BOS-3345: the card starts with the owner (a detector's own place for it), not with a fixer or the CEO. */ toOwner?: boolean };
+export type LedgerFault = { companyId: string; kind: ExpectKind | DetectorKind; key: string; ticketId: string | null; evidence: string; fixerAgentId: string | null; blocksOwner: boolean; clearWhen: ClearWhen | ClearWhen[]; expectationId?: string; /** BOS-3345: the card's "why" line, where a detector keeps its own. */ why?: string; /** BOS-3345: agents the card is about. */ about?: string[]; /** BOS-3345: the card starts with the owner (a detector's own place for it), not with a fixer or the CEO. */ toOwner?: boolean };
 /**
  * A detector that keeps its own alert kind (design 3.2, BOS-3249 build item 4): it keeps the text and options it already
  * had, but raises through the ledger's one writer so its cause's fault key folds and server_status "faults" sees it too.
@@ -622,7 +625,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       fixerAgentId: f.fixerAgentId,
       ...(f.about?.length ? { about: f.about } : {}),
       minutes: f.kind in EXPECT_RULES ? EXPECT_RULES[f.kind as ExpectKind].actByMin : DETECTOR_ACT_BY_MIN[f.kind as DetectorKind],
-      clearWhen: [f.clearWhen],
+      clearWhen: [f.clearWhen].flat(),
       context: { fault: { kind: f.kind, key: f.key, ...(f.expectationId ? { expectationId: f.expectationId } : {}) } satisfies FaultContext },
     });
   }
@@ -896,9 +899,11 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         capped,
         tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add),
       }).catch(() => 0);
+      // BOS-3392: once a day, each Claude account's booked use against its own quota reading (one CEO fault per account).
+      const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
       const climbed = await receipts(t);
       await notFaults();
-      return { started, checked: due.checked, raised: due.raised + waitFaults + adapterFaults + trendFaults, climbed };
+      return { started, checked: due.checked, raised: due.raised + waitFaults + adapterFaults + trendFaults + fundingFaults, climbed };
     },
   };
 }

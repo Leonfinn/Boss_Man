@@ -61,8 +61,9 @@ describe("nothing is running alert", () => {
     expect(q).toContain("Parked");
     expect(q).toContain("deferred until 16:00 UTC (quiet hours)");
     expect(clearWhenOf({ clearWhen: [raised[0]!.clearWhen] })).toHaveLength(1);
-    // The raise stands in for the ledger's card: an open fault card with the key stops repeats.
-    await db.insert(decisions).values({ companyId, kind: "question", question: "q", options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: faultFoldKey(companyId, idleSlotsStretchKey(companyId, at(0).toISOString())) });
+    // The raise stands in for the ledger's card: an open fault card with the key stops repeats. Its time is when the CEO was told:
+    // the owner's notice goes 30 minutes after it (BOS-3397).
+    await db.insert(decisions).values({ companyId, kind: "question", question: "q", options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: faultFoldKey(companyId, idleSlotsStretchKey(companyId, at(0).toISOString())), createdAt: at(15) });
     expect((await sweep(at(44), raised).run()).raised).toBe(0);
     expect((await sweep(at(45), raised).run()).raised).toBe(1);
     expect(raised[1]).toMatchObject({ kind: "idle-slots", key: idleSlotsStretchOwnerKey(companyId, at(0).toISOString()), toOwner: true, why: "still nothing running after the CEO was told, so the owner should know" });

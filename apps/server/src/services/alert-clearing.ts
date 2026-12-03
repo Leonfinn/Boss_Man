@@ -21,7 +21,9 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
+import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -95,6 +97,8 @@ export type ClearWhen =
   /** A failing sweep step's card (BOS-2160): the step ran without an error in the last pass. */
   | { kind: "sweepStepOk"; step: string }
   | { kind: "hostWarningGone"; key: string }
+  /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
+  | { kind: "ceoCardAnswered"; decisionId: string }
   /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
@@ -113,6 +117,8 @@ export type ClearWhen =
   | { kind: "featureReleased"; featureId: string }
   /** DR-085 (BOS-3249): a pile that was up more than 30% week on week is no longer up (trend-up's fault). */
   | { kind: "stuckTrendCalm"; pile: string }
+  /** DR-085 (BOS-3392): a Claude account's booked use and its own quota reading agree again on the last complete day (funding-figure-mismatch's fault). */
+  | { kind: "fundingFiguresAgree"; sourceId: string }
   /**
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
@@ -202,6 +208,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "hostWarningGone":
         if (typeof c.key === "string") out.push({ kind: "hostWarningGone", key: c.key });
         break;
+      case "ceoCardAnswered":
+        if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
+        break;
       case "secretReplaced":
         if (typeof c.secretId === "string" && typeof c.version === "number") out.push({ kind: "secretReplaced", secretId: c.secretId, version: c.version });
         break;
@@ -231,6 +240,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "stuckTrendCalm":
         if (typeof c.pile === "string") out.push({ kind: "stuckTrendCalm", pile: c.pile });
+        break;
+      case "fundingFiguresAgree":
+        if (typeof c.sourceId === "string") out.push({ kind: "fundingFiguresAgree", sourceId: c.sourceId });
         break;
       default:
         break;
@@ -422,6 +434,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return sweepStepOkReason(db, c.step);
       case "hostWarningGone":
         return hostWarningGoneReason(db, c.key);
+      case "ceoCardAnswered":
+        return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {
         const [s] = await db.select({ version: secrets.version, name: secrets.name }).from(secrets).where(eq(secrets.id, c.secretId));
         if (!s) return "the secret is no longer on record";
@@ -456,6 +470,11 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "stuckTrendCalm": {
         const up = await trendUpReason(db, card.companyId, c.pile, now());
         return up ? null : "the pile is no longer up on a week ago";
+      }
+      case "fundingFiguresAgree": {
+        const v = await fundingFigureVerdict(db, c.sourceId, now());
+        if (!v) return "the account is no longer on record";
+        return v.verdict === "agree" ? `the account's booked use and its own quota reading agree for ${v.day}` : null;
       }
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone

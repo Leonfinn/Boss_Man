@@ -41,6 +41,8 @@ export type ClearWhen =
   | { kind: "sweepStepOk"; step: string }
   /** A host warning's alert (BOS-2674): the host no longer reports that failing check or stopped add-on. */
   | { kind: "hostWarningGone"; key: string }
+  /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
+  | { kind: "ceoCardAnswered"; decisionId: string }
   /**
    * A token-expiry card (BOS-2825): the secret has a newer version than the one the card named, so a new value
    * was saved. The date closing it would miss a token replaced early but saved without a new date.
@@ -94,6 +96,14 @@ export type AlertKindRow = {
   clearWhen?: (cause: AlertCause) => ClearWhen[];
   /** The heading of a folded card, e.g. "Claude Max: 3 runs failed on the weekly limit (Brains, Zippy)". */
   title?: (cause: AlertCause, count: number) => string;
+  /**
+   * BOS-3397: a kind ending in `_owner` says how it reaches the owner. `followsCeoCard` names the CEO-tier kind whose card
+   * it follows ("the CEO has not answered"): it is raised only while that card is open and no ticket names the cause, and it
+   * closes with `ceoCardAnswered` (owner-follow-up.ts). `startsWithOwner` gives the reason a kind starts with the owner and
+   * follows no CEO card. alert-kinds.test.ts fails a `_owner` kind that has neither.
+   */
+  followsCeoCard?: string;
+  startsWithOwner?: string;
 };
 
 /** A clean run by any agent named on the card says its loop is over (DR-017 E). */
@@ -300,6 +310,7 @@ export const ALERT_KINDS = {
   // The same alert 30 minutes after the CEO's card, if still true: an info notice on the owner's queue (BOS-2358).
   idle_slots_owner: {
     topRung: "owner",
+    followsCeoCard: "idle_slots",
   },
   // landing-turn-eta.ts (BOS-2359): a landing turn held for more than twice the usual GitHub wait. Stops at the CEO,
   // never the owner; one card per ticket's turn, closes by itself (landingTurnEnded) when that ticket's turn ends.
@@ -323,6 +334,7 @@ export const ALERT_KINDS = {
   host_warning_owner: {
     topRung: "owner",
     clearWhen: () => [],
+    followsCeoCard: "host_warning",
   },
   // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. Only the owner can fix or
   // restart the server; one card per step, closes by itself (sweepStepOk) after the step's next success.
@@ -351,6 +363,7 @@ export const ALERT_KINDS = {
   // starts with the owner and names the hold (BOS-2870). Closed by itself (holdClosed).
   review_hold_unreleased_owner: {
     topRung: "owner",
+    startsWithOwner: "the CEO holds it (or nobody does), so there is no CEO card to follow; only the owner is above the CEO",
   },
   // stuck-ledger.ts raiseFault (DR-085, BOS-3245): a deadline in the stuck-work ledger passed with its wait not over. It
   // starts with the rule's fixer, skips the Scrum Master, and climbs once to the CEO, where it stops. One card per fault
@@ -365,6 +378,7 @@ export const ALERT_KINDS = {
     topRung: "owner",
     groupBy: faultGroup,
     title: faultTitle,
+    startsWithOwner: "the stuck-work rule says the fault blocks the owner; it climbs through the CEO on the ladder, so it is one card, not a follow-up notice",
   },
   // A plain raise (the scheduler's add-on notice and any caller that only says where it may go).
   alert: {

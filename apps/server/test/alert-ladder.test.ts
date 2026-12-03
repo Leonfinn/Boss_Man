@@ -541,7 +541,11 @@ describe("the alert ladder (BOS-64)", () => {
     // The account is out of room right now, so the card holds while the failures are grouped.
     await ctx.db.insert(quotaSamples).values({ fundingSourceId: fs.id, window: "five_hour", utilization: 1, resetsAt: new Date(ctx.now().getTime() + 3_600_000), observedAt: ctx.now() });
     for (const agentId of [ctx.sm.id, ctx.dev.id, ctx.qa.id]) {
-      for (let i = 0; i < 3; i++) await ctx.loops.failure({ companyId: ctx.companyId, ticketId: ctx.ticket.id, agentId, text: "Error: 429 weekly limit reached on Claude Max", what: "An agent run" });
+      for (let i = 0; i < 3; i++) {
+        // The account named is the one the failing run was started on (BOS-3395), not the agent's setting.
+        const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId, ticketId: ctx.ticket.id, fundingSourceId: fs.id }).returning({ id: runs.id });
+        await ctx.loops.failure({ companyId: ctx.companyId, ticketId: ctx.ticket.id, agentId, runId: run!.id, text: "Error: 429 weekly limit reached on Claude Max", what: "An agent run" });
+      }
     }
     const rows = await ctx.db.select().from(decisions).where(eq(decisions.companyId, ctx.companyId));
     expect(rows).toHaveLength(1);
@@ -569,7 +573,10 @@ describe("the alert ladder (BOS-64)", () => {
     const otherDev = (await ctx.req("POST", `/api/companies/${otherCompanyId}/agents`, { name: "Developer" })).json() as { id: string };
     await ctx.db.update(agents).set({ fundingSourceId: fs.id }).where(eq(agents.id, otherDev.id));
     for (const [companyId, agentId] of [[ctx.companyId, ctx.dev.id], [otherCompanyId, otherDev.id]] as const) {
-      for (let i = 0; i < 3; i++) await ctx.loops.failure({ companyId, ticketId: null, agentId, text: "Error: 429 weekly limit reached on Claude Max", what: "An agent run" });
+      for (let i = 0; i < 3; i++) {
+        const [run] = await ctx.db.insert(runs).values({ companyId, agentId, fundingSourceId: fs.id }).returning({ id: runs.id });
+        await ctx.loops.failure({ companyId, ticketId: null, agentId, runId: run!.id, text: "Error: 429 weekly limit reached on Claude Max", what: "An agent run" });
+      }
     }
     // Each company's raise lands on its own card, on its own owner's desk: neither is silently dropped.
     for (const companyId of [ctx.companyId, otherCompanyId]) {

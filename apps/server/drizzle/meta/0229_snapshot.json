@@ -1,5 +1,5 @@
 {
-  "id": "4b3bc727-7bf5-4c06-bd07-4ca712978e91",
+  "id": "1c5161f1-e8d8-4e34-90f4-51236be755ae",
   "prevId": "14bf2a4b-f751-4e93-8004-a34d644b920e",
   "version": "7",
   "dialect": "postgresql",
@@ -99,6 +99,28 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'merge_line'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_run_cost_lost": {
+          "name": "activity_run_cost_lost",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"detail\"->>'runId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" = 'run_cost_lost'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -5757,56 +5779,6 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.job_heartbeats": {
-      "name": "job_heartbeats",
-      "schema": "",
-      "columns": {
-        "name": {
-          "name": "name",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "finished_at": {
-          "name": "finished_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "ok_at": {
-          "name": "ok_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "result": {
-          "name": "result",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "''"
-        },
-        "interval_ms": {
-          "name": "interval_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "due_ms": {
-          "name": "due_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},

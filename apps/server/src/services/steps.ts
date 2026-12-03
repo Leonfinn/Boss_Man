@@ -62,7 +62,7 @@ export function step(sentence: string, ...rest: Array<string | Command>): string
 }
 
 /** One thing the owner-step lint found (BOS-417, DR-008 Q1). `step` counts from 1. */
-export type LintFinding = { step: number; rule: "R1" | "R2" | "R3" | "R4" | "R6" | "R7" | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "R14" | "R15" | "R16" | "R17" | "R18" | "R18b" | "R19" | "R20" | "R21" | "R31" | "R32" | "warn"; problem: string };
+export type LintFinding = { step: number; rule: "R1" | "R2" | "R3" | "R4" | "R6" | "R7" | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "R14" | "R15" | "R16" | "R17" | "R18" | "R18b" | "R19" | "R20" | "R21" | "R31" | "R32" | "R33" | "warn"; problem: string };
 
 /**
  * The words that mean a step relies on an add-on (R9, DR-023). A fixed table, so what triggers the rule
@@ -687,6 +687,19 @@ function confirmedMarkFindings(step: number, prose: string, facts: LintFacts, re
   refuse.push({ step, rule: "R32", problem: `names ${what}, which Boss Man can't see, but doesn't say whether its steps were tried there${bad}. Add "confirmed on <host kind>, <date>" if you ran it on that kind of host or site, or "not yet confirmed" if you only read about it` });
 }
 
+// R33 (BOS-3417): a step that sends the owner to a raw /api/ address, typed or as a link. Such a route is not a page: it is
+// not timed, not explained and can be heavy (on 3 Dec a step told the owner to open /api/projects/<id>/cost-repair, which
+// hung for 5+ minutes). Command blocks are not read: a host command that asks the server on that machine is the owner
+// running a command, which the other rules judge. The CEO may let through a route known to be fast (lintOverride).
+// Boss Man's routes sit at the root of an address (`/api/…`, `host/api/…`, `http://host:3100/api/…`). A `/api/` in the middle of
+// a longer path (`https://docs.example.com/fundamentals/api/…`) is an outside site's own page, so it is not read.
+const API_ADDRESS = /(?:(?<![\w./:-])|(?<=:\/\/))(?:[\w-]+(?:\.[\w-]+)*(?::\d+)?)?\/api\/[^\s`)"'<>]*/;
+function apiAddressFindings(step: number, prose: string, refuse: LintFinding[]) {
+  const m = API_ADDRESS.exec(prose);
+  if (!m) return;
+  refuse.push({ step, rule: "R33", problem: `sends the owner to a raw API address (${m[0].slice(0, 80)}). An /api/ route is not a page: it isn't timed or explained and can be heavy (one hung for over 5 minutes). Point the owner at a screen (Settings → …), or have an agent read it` });
+}
+
 /** Names a piece of shell sets: `X=…` (also inline, `X=1 cmd`, and after export/local), `read X Y`, `for X in`. */
 function setsIn(code: string, into: Set<string>) {
   for (const m of code.matchAll(/(?:^|[\s;&|(`])([A-Za-z_]\w*)=/g)) into.add(m[1]!);
@@ -1047,6 +1060,7 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     vagueHostFindings(step, prose, blocks, refuse);
     if (outsideSiteFindings(step, prose, given, refuse, seenSites) && !notSeenStep) notSeenStep = step;
     confirmedMarkFindings(step, prose, given, refuse);
+    apiAddressFindings(step, prose, refuse);
     const secret = secretScreenshotFinding(step, prose, i > 0 ? pieces(steps[i - 1]!).prose : undefined, given.serverHost);
     if (secret) refuse.push(secret);
     if (!anyOutside && outsideSite(prose, given.serverHost)) anyOutside = true;

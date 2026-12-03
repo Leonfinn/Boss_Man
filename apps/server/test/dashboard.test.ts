@@ -97,8 +97,8 @@ describe("dashboard (R74)", () => {
     let stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats;
     expect(stats).toMatchObject({ monthCostMicros: 0, monthSubscriptionTokens: { input: 1200, output: 300 }, monthSubscriptionRuns: 1, monthSubscriptionUnrecorded: 0 });
 
-    // A pay-as-you-go run is money.
-    await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id });
+    // A pay-as-you-go run is money. Moving off the plan is the owner's confirmed second press (BOS-3335).
+    await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id, confirmFunding: true });
     await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Another", assigneeAgentId: c.worker.id });
     await c.scheduler.tick();
     const second = c.starts().at(-1)!;

@@ -7,14 +7,18 @@
 import { and, asc, desc, eq, inArray, isNull, like, notInArray } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, runs, settings, tickets, wakes } from "../db/schema.js";
+import { agents, companies, runs, settings, tickets, wakes } from "../db/schema.js";
+import type { ClearWhen } from "./alert-clearing.js";
 import { isWorkingRun, ticketIsBlocked } from "./agent-wip.js";
-import { faultOpen, idleSlotsStretchKey, idleSlotsStretchOwnerKey, type DetectedFault } from "./stuck-ledger-detectors.js";
+import { openTicketNaming, ownerFollowUp } from "./owner-follow-up.js";
+import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, openFault, type DetectedFault } from "./stuck-ledger-detectors.js";
 
 export const NOTHING_RUNNING_AFTER_MS = 15 * 60_000;
 /** How long the CEO card has stood before the owner gets a notice. */
 export const NOTHING_RUNNING_OWNER_AFTER_MS = 30 * 60_000;
 const CLOCK_KEY = "idle_slots_since:";
+/** BOS-3397: the word the CEO's card asks to be put in a ticket about the alert; an open ticket with it means the CEO has dealt with it. */
+export const IDLE_SLOTS_CAUSE = "idle-slots-cause";
 
 
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
@@ -118,34 +122,57 @@ export function idleSlotsSweep(
         // BOS-3345: one fault key per stretch (the stretch starts when its clock does), one for the CEO's card and one for the
         // owner's notice. A card open under the key stops repeats; the ledger folds a second find into it all the same.
         const ceoKey = idleSlotsStretchKey(c.id, sinceAt);
-        if (!(await faultOpen(db, c.id, ceoKey))) {
+        const ceoCard = await openFault(db, c.id, ceoKey);
+        if (!ceoCard) {
           await opts.fault({
             companyId: c.id,
             kind: "idle-slots",
             key: ceoKey,
             ticketId: null,
-            evidence: [...body, `Wake the agent that should carry on, fix what holds it, or move the ticket. This closes by itself once a work run starts.`].join("\n"),
+            evidence: [...body, `Wake the agent that should carry on, fix what holds it, or move the ticket. If it needs a ticket, put the exact word ${IDLE_SLOTS_CAUSE} in its title or body, so the owner is not also told. This closes by itself once a work run starts.`].join("\n"),
             why: "nothing running while work waits is the CEO's to settle first",
             clearWhen: { kind: "idleSlotsGone", companyId: c.id },
           });
           raised++;
           continue;
         }
-        // Still true 30 minutes after the CEO's card: one info notice on the owner's queue.
-        const ownerKey = idleSlotsStretchOwnerKey(c.id, sinceAt);
-        if (waited >= NOTHING_RUNNING_AFTER_MS + NOTHING_RUNNING_OWNER_AFTER_MS && !(await faultOpen(db, c.id, ownerKey))) {
-          await opts.fault({
-            companyId: c.id,
-            kind: "idle-slots",
-            key: ownerKey,
-            ticketId: null,
-            evidence: [...body, `The CEO has had this for 30 minutes. Nothing for you to do unless you want to look: this closes by itself once a work run starts.`].join("\n"),
-            why: "still nothing running after the CEO was told, so the owner should know",
-            toOwner: true,
-            clearWhen: { kind: "idleSlotsGone", companyId: c.id },
-          });
-          raised++;
-        }
+        // BOS-3397: still true 30 minutes after the CEO's card, with that card still open and no ticket naming the cause:
+        // one info notice on the owner's queue. It shows what is happening now, and closes when the card is answered or a ticket opens.
+        // The notice is a ledger fault card (BOS-3345): its fold key is the one the open card is found by, and the raise goes through `fault`.
+        const ownerFaultKey = idleSlotsStretchOwnerKey(c.id, sinceAt);
+        const followUp = ownerFollowUp(db, {
+          now: opts.now,
+          raise: (input) =>
+            opts.fault({
+              companyId: c.id,
+              kind: "idle-slots",
+              key: ownerFaultKey,
+              ticketId: null,
+              evidence: String(input.question),
+              why: String(input.why),
+              toOwner: true,
+              clearWhen: input.clearWhen as ClearWhen[],
+            }),
+        });
+        const owner = await followUp({
+          companyId: c.id,
+          ceoCard: { id: ceoCard.id, status: "open", createdAt: ceoCard.createdAt, answer: null },
+          afterMs: NOTHING_RUNNING_OWNER_AFTER_MS,
+          ownerKey: faultFoldKey(c.id, ownerFaultKey),
+          ticket: await openTicketNaming(db, IDLE_SLOTS_CAUSE, c.id),
+          question: (handling) =>
+            [
+              `No work run has been going since ${hhmm(new Date(since))}, and ${facts.waiting.length} Ready or In-progress ticket${facts.waiting.length === 1 ? " waits" : "s wait"}.`,
+              hold ? `New runs are held: ${hold}.` : "",
+              ...lines,
+              facts.waiting.length > lines.length ? `...and ${facts.waiting.length - lines.length} more.` : "",
+              `The CEO's card has been open for over 30 minutes. ${handling} Nothing for you to do unless you want to look: this closes by itself once a work run starts, the CEO answers the card, or a ticket for it is opened.`,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          alert: { kind: "idle_slots_owner", why: "still nothing running after the CEO was told, so the owner should know", clearWhen: [{ kind: "idleSlotsGone", companyId: c.id }] },
+        });
+        if (owner === "raised") raised++;
       }
       // The condition ended (or never held) everywhere else: its clock starts afresh next time.
       await db.delete(settings).where(and(like(settings.key, `${CLOCK_KEY}%`), holding.length ? notInArray(settings.key, holding.map((id) => `${CLOCK_KEY}${id}`)) : undefined));
