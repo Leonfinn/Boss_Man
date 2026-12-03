@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, decisions, serverSizeReadings } from "../src/db/schema.js";
+import { companies, decisions, runners, serverSizeReadings, settings } from "../src/db/schema.js";
 import { limitCounts, recordLimitHit, resetLimitCounts } from "../src/db/limit-counts.js";
 import { makeLimitWatcher, dbPoolLimits } from "../src/db/client.js";
 import { maskQuery, dataHealthService, type DockerDf } from "../src/services/data-health.js";
+import type { RunnerFolders } from "../src/services/disk-breakdown.js";
 
 const GB = 1024 ** 3;
 const DAY = 86_400_000;
@@ -17,12 +18,20 @@ afterEach(async () => {
 
 const disk = (freeGb: number, totalGb = 100) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024 });
 
-async function setup(opts: { freeGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null> } = {}) {
+async function setup(opts: { freeGb?: number; totalGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null> } = {}) {
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");
   const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
-  const svc = dataHealthService(opened.db, { now: () => clock, statfs: disk(opts.freeGb ?? 50), dockerDf: opts.dockerDf, workspacesBytes: opts.workspacesBytes ?? (async () => null) });
+  const svc = dataHealthService(opened.db, {
+    now: () => clock,
+    statfs: disk(opts.freeGb ?? 50, opts.totalGb),
+    dockerDf: opts.dockerDf,
+    workspacesBytes: opts.workspacesBytes ?? (async () => null),
+    // The tests that do not look at the new parts get none, so the figures they check stay as they were.
+    runnerFolders: opts.runnerFolders ?? (async () => []),
+    backupsBytes: opts.backupsBytes ?? (async () => null),
+  });
   return { db: opened.db, svc, companyId: co!.id, setClock: (d: Date) => (clock = d) };
 }
 
@@ -363,5 +372,123 @@ describe("server health", () => {
     await svc.read();
     const [row] = await db.select().from(serverSizeReadings);
     expect(row).toMatchObject({ dockerImagesBytes: 40 * GB, workspacesBytes: 9 * GB, dockerBuildCacheBytes: 30 * GB }); // image and ws keep the first value; build cache (was null) is filled
+  });
+});
+
+// BOS-3455: the used space as parts that add up. Made-up figures in the proportions of the case that was reported: a data disk
+// with a fifth of its used space in the parts Docker reports and the rest in the runner's own folders.
+describe("where the used space goes (BOS-3455)", () => {
+  const df: DockerDf = { images: { size: 19 * GB, reclaimable: 4 * GB }, buildCache: { size: 20 * GB, reclaimable: 20 * GB }, volumes: { size: 5 * GB, reclaimable: 0 }, containers: { size: 1 * GB, reclaimable: 0 } };
+  const hostFolders = (over: Partial<RunnerFolders> = {}): RunnerFolders => ({
+    totalBytes: 500 * GB,
+    folders: [
+      { key: "workspaces", bytes: 60 * GB, inDockerVolume: false },
+      { key: "runnerData", bytes: 12 * GB, inDockerVolume: false },
+      { key: "opencode", bytes: 80 * GB, inDockerVolume: false },
+      { key: "claude", bytes: 10 * GB, inDockerVolume: false },
+    ],
+    ...over,
+  });
+  // A 500 GB disk (setup's statfs default is 100 GB total, so the disk is given here) with 250 GB used.
+  const base = { freeGb: 250, totalGb: 500, dockerDf: async () => df } as const;
+  type Breakdown = Awaited<ReturnType<ReturnType<typeof dataHealthService>["read"]>>["breakdown"];
+  const part = (b: Breakdown, key: string) => b!.rows.find((r) => r.key === key);
+
+  it("lists every part it can measure and an Other line, and the parts plus Other come to the used figure", async () => {
+    const { svc } = await setup({ ...base, runnerFolders: async () => [hostFolders()], backupsBytes: async () => 3 * GB });
+    const b = (await svc.read()).breakdown!;
+    expect(b.usedBytes).toBe(250 * GB);
+    expect(b.rows.map((r) => r.key)).toEqual(["images", "buildCache", "volumes", "containers", "workspaces", "runnerData", "opencode", "claude", "backups", "database"]);
+    // 45 (Docker) + 162 (runner folders) + 3 (backups) = 210 GB counted; the database is inside Docker's volumes, so it is not added again.
+    expect(b.listedBytes).toBe(210 * GB);
+    expect(b.otherBytes).toBe(40 * GB);
+    expect(b.listedBytes + b.otherBytes).toBe(b.usedBytes);
+    expect(part(b, "database")).toMatchObject({ counted: false });
+    expect(b.listedOverUsed).toBe(false);
+  });
+
+  it("does not add a folder twice when this host keeps it in a Docker volume", async () => {
+    const runner = hostFolders({ folders: [{ key: "workspaces", bytes: 60 * GB, inDockerVolume: true }, { key: "opencode", bytes: 80 * GB, inDockerVolume: false }] });
+    const { svc } = await setup({ ...base, runnerFolders: async () => [runner] });
+    const b = (await svc.read()).breakdown!;
+    expect(part(b, "workspaces")).toMatchObject({ bytes: 60 * GB, counted: false });
+    expect(b.listedBytes).toBe((45 + 80) * GB);
+    expect(b.otherBytes).toBe(125 * GB);
+  });
+
+  it("counts only the runners that are on this data disk, and adds two that are", async () => {
+    const elsewhere = hostFolders({ totalBytes: 250 * GB }); // another machine's disk
+    const second = hostFolders({ folders: [{ key: "opencode", bytes: 5 * GB, inDockerVolume: false }] }); // a second company's runner on this host
+    const { svc } = await setup({ ...base, runnerFolders: async () => [hostFolders(), elsewhere, second] });
+    const b = (await svc.read()).breakdown!;
+    expect(part(b, "opencode")!.bytes).toBe(85 * GB);
+    expect(part(b, "workspaces")!.bytes).toBe(60 * GB);
+  });
+
+  it("never shows a negative Other when the listed parts came to more than the used figure", async () => {
+    const { svc } = await setup({ ...base, freeGb: 400, runnerFolders: async () => [hostFolders()] }); // 100 GB used, 207 GB listed (read at different times)
+    const b = (await svc.read()).breakdown!;
+    expect(b.otherBytes).toBe(0);
+    expect(b.listedOverUsed).toBe(true);
+  });
+
+  it("with nothing but the disk read, the whole used figure is Other", async () => {
+    const { svc } = await setup({ freeGb: 250, totalGb: 500 });
+    const b = (await svc.read()).breakdown!;
+    expect(b.rows.map((r) => r.key)).toEqual(["database"]);
+    expect(b.otherBytes).toBe(250 * GB);
+  });
+
+  it("keeps each day's parts, and shows the 7-day change against the week-old row", async () => {
+    const { svc, db } = await setup({ ...base, runnerFolders: async () => [hostFolders()], backupsBytes: async () => 3 * GB });
+    await db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, diskUsedBytes: 200 * GB, diskTotalBytes: 500 * GB, parts: { opencode: 50 * GB, backups: 3 * GB } });
+    const b = (await svc.read()).breakdown!;
+    expect(part(b, "opencode")).toMatchObject({ bytes: 80 * GB, weekAgoBytes: 50 * GB });
+    expect(part(b, "backups")!.weekAgoBytes).toBe(3 * GB);
+    expect(part(b, "claude")!.weekAgoBytes).toBeNull(); // not in the week-old row: no change shown, never a guess
+    const [today] = await db.select().from(serverSizeReadings).where(eq(serverSizeReadings.day, "2026-11-23"));
+    expect(today!.parts).toEqual({ workspaces: 60 * GB, runnerData: 12 * GB, opencode: 80 * GB, claude: 10 * GB, backups: 3 * GB });
+  });
+
+  it("fills a day's parts when the runner reports after the first reading, and keeps them once set", async () => {
+    let folders: RunnerFolders[] = [];
+    const { svc, db } = await setup({ ...base, runnerFolders: async () => folders });
+    await svc.read();
+    expect((await db.select().from(serverSizeReadings))[0]!.parts).toBeNull();
+    folders = [hostFolders()];
+    await svc.read();
+    folders = [hostFolders({ folders: [{ key: "claude", bytes: 1 * GB, inDockerVolume: false }] })];
+    await svc.read();
+    expect((await db.select().from(serverSizeReadings))[0]!.parts).toMatchObject({ opencode: 80 * GB });
+  });
+
+  it("names a runner folder that grew most in the disk warning", async () => {
+    const { svc, db } = await setup({ freeGb: 15, dockerDf: async () => df, runnerFolders: async () => [hostFolders({ totalBytes: 100 * GB, folders: [{ key: "opencode", bytes: 30 * GB, inDockerVolume: false }] })] });
+    await db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, diskUsedBytes: 79 * GB, diskTotalBytes: 100 * GB, parts: { opencode: 20 * GB } });
+    expect((await svc.read()).warnings.join(" ")).toMatch(/most of the growth in OpenCode run history \+10\.0 GB this week/);
+  });
+
+  it("reads the daily backups' total and the runners' folders from the database by default", async () => {
+    const opened = await openPglite();
+    close = opened.close;
+    const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
+    const now = new Date("2026-11-23T09:00:00Z");
+    await opened.db.insert(settings).values({ key: "daily_backup_last", value: { at: "2026-11-23T03:00:00Z", file: "daily-example.sql.gz", bytes: 1 * GB, totalBytes: 14 * GB, files: 14 } });
+    await opened.db.insert(runners).values({ companyId: co!.id, tokenHash: "hash-one", diskCheckedAt: now, diskFolders: hostFolders({ totalBytes: 100 * GB }) });
+    const [co2] = await opened.db.insert(companies).values({ name: "Other Co" }).returning({ id: companies.id }); // one runner per company
+    await opened.db.insert(runners).values({ companyId: co2!.id, tokenHash: "hash-gone", diskCheckedAt: new Date(now.getTime() - 10 * DAY), diskFolders: hostFolders({ totalBytes: 100 * GB }) });
+    const svc = dataHealthService(opened.db, { now: () => now, statfs: disk(50), dockerDf: async () => null, workspacesBytes: async () => null });
+    const b = (await svc.read()).breakdown!;
+    expect(part(b, "backups")!.bytes).toBe(14 * GB);
+    expect(part(b, "opencode")!.bytes).toBe(80 * GB); // once: the runner not seen for 10 days is left out
+  });
+
+  it("names the database's biggest tables", async () => {
+    const { svc } = await setup();
+    const t = (await svc.read()).biggestTables;
+    expect(t.length).toBeGreaterThan(0);
+    expect(t.length).toBeLessThanOrEqual(5);
+    expect(t[0]).toEqual({ name: expect.any(String), bytes: expect.any(Number) });
+    expect(t.map((x) => x.bytes)).toEqual([...t.map((x) => x.bytes)].sort((a, b) => b - a));
   });
 });

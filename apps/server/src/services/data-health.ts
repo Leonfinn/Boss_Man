@@ -1,10 +1,11 @@
 // BOS-2380: data and database health for the server health box (not server-health.ts, the memory and freeze alerts): free space on the data disk, database size and growth, query limit hits,
 // long-running queries. Read on demand; checkWarnings() runs inside the hourly disk pass (services/disk.ts).
 import { statfsSync } from "node:fs";
-import { desc, eq, gte, isNotNull, sql, type AnyColumn } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, decisions, runners, serverSizeReadings } from "../db/schema.js";
+import { companies, decisions, runners, serverSizeReadings, settings } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
+import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
 const DAY_MS = 86_400_000;
@@ -47,6 +48,10 @@ export type DataHealth = {
   docker: DockerCategory[];
   /** BOS-2919 criterion 3: Boss Man's ticket workspaces on the runner today, with the size 7 days ago when known. Null: not measured. */
   workspaces: { sizeBytes: number; weekAgoBytes: number | null } | null;
+  /** BOS-3455: the used space as parts that add up to it (Docker, the runner's folders, the daily backups) and "Other", the rest. Null when the disk could not be read. */
+  breakdown: DiskBreakdown | null;
+  /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
+  biggestTables: { name: string; bytes: number }[];
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -71,6 +76,10 @@ export function dataHealthService(
     /** BOS-2919 criterion 3: the runner's ticket-workspace used bytes from its last disk report (null when none reported).
      * Absent: workspaces are not measured. */
     workspacesBytes?: () => Promise<number | null>;
+    /** BOS-3455: the folder sizes each runner reported last (one entry per runner that has reported them). Default: the runners table. */
+    runnerFolders?: () => Promise<RunnerFolders[]>;
+    /** BOS-3455: what the daily database backups take together, from the backup service's status row (null when it has none). Default: the settings table. */
+    backupsBytes?: () => Promise<number | null>;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
@@ -94,6 +103,45 @@ export function dataHealthService(
         return null;
       }
     });
+
+  // BOS-3455: runners that reported their folder sizes in the last 3 days (an older report is of a runner that is gone).
+  const runnerFolders =
+    deps.runnerFolders ??
+    (async () => {
+      try {
+        const since = new Date(now().getTime() - 3 * DAY_MS);
+        const rows = await db.select({ f: runners.diskFolders }).from(runners).where(and(isNotNull(runners.diskFolders), gte(runners.diskCheckedAt, since)));
+        return rows.flatMap((r) => (r.f ? [r.f] : []));
+      } catch {
+        return [];
+      }
+    });
+  const backupsBytes =
+    deps.backupsBytes ??
+    (async () => {
+      try {
+        const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "daily_backup_last"));
+        const total = (row?.value as { totalBytes?: unknown } | null | undefined)?.totalBytes;
+        return typeof total === "number" && total >= 0 ? total : null;
+      } catch {
+        return null;
+      }
+    });
+
+  /** The database's five biggest tables (data and indexes), or none when this database cannot say. */
+  async function biggestTables(): Promise<{ name: string; bytes: number }[]> {
+    try {
+      const r = (await db.execute(sql`
+        select c.relname as name, pg_total_relation_size(c.oid)::bigint as bytes
+          from pg_class c join pg_namespace n on n.oid = c.relnamespace
+         where c.relkind = 'r' and n.nspname = 'public'
+         order by 2 desc limit 5`)) as unknown as { rows?: { name: string; bytes: string | number }[] } | { name: string; bytes: string | number }[];
+      const rows = Array.isArray(r) ? r : (r.rows ?? []);
+      return rows.map((x) => ({ name: String(x.name), bytes: Number(x.bytes) }));
+    } catch {
+      return [];
+    }
+  }
 
   function disk() {
     try {
@@ -147,6 +195,12 @@ export function dataHealthService(
     if (df?.containers) Object.assign(dockerValues, { dockerContainersBytes: df.containers.size, dockerContainersReclaimableBytes: df.containers.reclaimable });
     const extraValues: Partial<typeof serverSizeReadings.$inferInsert> = { ...dockerValues };
     if (wsBytes !== null) extraValues.workspacesBytes = wsBytes;
+    // BOS-3455: the runner's folders on this disk and the daily backups, kept per day under their keys for the 7-day change.
+    const folders = d ? foldersOnThisDisk(await runnerFolders().catch(() => []), d.totalBytes) : [];
+    const backups = await backupsBytes().catch(() => null);
+    const parts: Record<string, number> = Object.fromEntries(folders.map((f) => [f.key, f.bytes]));
+    if (backups !== null) parts.backups = backups;
+    const hasParts = Object.keys(parts).length > 0;
     if (bytes !== null) {
       // BOS-2919: the day's first reading wins the disk and database figures, but Docker and workspace figures can
       // arrive later that day (just after a restart, before the host has reported). Insert first, then fill only the
@@ -165,6 +219,8 @@ export function dataHealthService(
         }
         await db.update(serverSizeReadings).set(fill).where(eq(serverSizeReadings.day, day));
       }
+      // Same rule for the parts: the first set of the day is kept, a later one only fills a day that has none.
+      if (hasParts) await db.update(serverSizeReadings).set({ parts }).where(and(eq(serverSizeReadings.day, day), isNull(serverSizeReadings.parts)));
     }
     const since = dayKey(new Date(at.getTime() - 13 * DAY_MS));
     const rows = await db.select().from(serverSizeReadings).where(gte(serverSizeReadings.day, since)).orderBy(desc(serverSizeReadings.day));
@@ -187,7 +243,8 @@ export function dataHealthService(
     }
     const wsWeekRaw = weekRow?.workspacesBytes ?? null;
     const workspaces = wsBytes === null ? null : { sizeBytes: wsBytes, weekAgoBytes: wsWeekRaw === null ? null : Number(wsWeekRaw) };
-    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces };
+    const breakdown = d ? diskBreakdown({ usedBytes: d.totalBytes - d.freeBytes, docker, folders, backupsBytes: backups, databaseBytes: bytes, weekAgoParts: weekRow?.parts ?? null }) : null;
+    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown };
   }
 
   /** BOS-2918: the disk's 7-day rate, from today's used bytes against the reading 7 days ago. Null without a week-old reading. */
@@ -205,8 +262,15 @@ export function dataHealthService(
   /** BOS-2919 criterion 3: the biggest 7-day grower among Docker's categories AND Boss Man's workspaces, with its
    * reclaimable bytes where it has them, or null when none grew. The example the ticket wants: "Rebuild leftovers
    * +40 GB this week, 38 GB in all can be freed"; when the workspaces grew most: "ticket workspaces +9 GB this week". */
-  function biggestGrower(docker: DockerCategory[], workspaces: DataHealth["workspaces"]): string | null {
+  function biggestGrower(docker: DockerCategory[], workspaces: DataHealth["workspaces"], breakdown: DiskBreakdown | null = null): string | null {
     let best: { name: string; grew: number; reclaimable: number } | null = null;
+    // BOS-3455: the runner's other folders and the daily backups (the workspaces folder is covered by the ticket workspaces figure below).
+    for (const r of breakdown?.rows ?? []) {
+      if (!r.counted || r.weekAgoBytes === null || r.key === "workspaces" || r.key === "database") continue;
+      if (["images", "buildCache", "volumes", "containers"].includes(r.key)) continue; // Docker's own parts are compared above, with their reclaimable figure
+      const grew = r.bytes - r.weekAgoBytes;
+      if (grew > 0 && (!best || grew > best.grew)) best = { name: r.label, grew, reclaimable: -1 };
+    }
     for (const c of docker) {
       if (c.weekAgoBytes === null) continue;
       const grew = c.sizeBytes - c.weekAgoBytes;
@@ -222,7 +286,7 @@ export function dataHealthService(
     return best.reclaimable < 0 ? `${best.name} +${gb(best.grew)} this week` : `${best.name} +${gb(best.grew)} this week; ${gb(best.reclaimable)} in all can be freed`;
   }
 
-  function warningsFor(d: ReturnType<typeof disk>, bytes: number | null, weekAgo: number | null, diskWeekAgoUsed: number | null = null, docker: DockerCategory[] = [], workspaces: DataHealth["workspaces"] = null): string[] {
+  function warningsFor(d: ReturnType<typeof disk>, bytes: number | null, weekAgo: number | null, diskWeekAgoUsed: number | null = null, docker: DockerCategory[] = [], workspaces: DataHealth["workspaces"] = null, breakdown: DiskBreakdown | null = null): string[] {
     const out: string[] = [];
     const trend = diskTrend(d, diskWeekAgoUsed);
     if (d && trend) {
@@ -230,7 +294,7 @@ export function dataHealthService(
       const soon = trend.daysToFull !== null && trend.daysToFull < HEALTH_LIMITS.diskDaysToFull;
       if (fast || soon) {
         const rate = `${gb(trend.perDayBytes)} a day`;
-        const grower = biggestGrower(docker, workspaces);
+        const grower = biggestGrower(docker, workspaces, breakdown);
         out.push(
           `The server's disk is filling up: ${gb(diskWeekAgoUsed as number)} to ${gb(d.totalBytes - d.freeBytes)} used in 7 days (${rate}, ${(trend.growthOfDisk7d * 100).toFixed(0)}% of the disk)` +
             (grower ? `, most of the growth in ${grower}` : "") +
@@ -252,7 +316,7 @@ export function dataHealthService(
     async read(): Promise<DataHealth> {
       const d = disk();
       const bytes = await dbBytes();
-      const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces } = await recordAndRead(bytes, d);
+      const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown } = await recordAndRead(bytes, d);
       const trend = diskTrend(d, diskWeekAgoUsed);
       return {
         diskHistory,
@@ -262,9 +326,11 @@ export function dataHealthService(
         history,
         docker,
         workspaces,
+        breakdown,
+        biggestTables: await biggestTables(),
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         slowQueries: await slowQueries(),
-        warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces),
+        warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),
       };
     },
 
@@ -272,8 +338,8 @@ export function dataHealthService(
     async checkWarnings(): Promise<number> {
       const d = disk();
       const bytes = await dbBytes();
-      const { weekAgo, diskWeekAgoUsed, docker, workspaces } = await recordAndRead(bytes, d);
-      const warnings = warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces);
+      const { weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown } = await recordAndRead(bytes, d);
+      const warnings = warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown);
       if (!warnings.length) return 0;
       let raised = 0;
       for (const c of await db.select({ id: companies.id }).from(companies)) {
