@@ -1,0 +1,51 @@
+// BOS-3402: the runner capability names a runner announces in hello.features (row 174 of the untested-helpers sweep).
+import { describe, expect, it } from "vitest";
+import { RUNNER_FEATURES } from "../src/protocol.js";
+
+// Pinned as RUNNER_FEATURES is on origin/main (89659cc50): 21 names, unchanged since the sweep at d6fbbdb51.
+const KNOWN_FEATURES = [
+  "review-copy",
+  "addons",
+  "carried-check",
+  "fence",
+  "check-jobs",
+  "clash-check",
+  "signoff-covers",
+  "deploy-tag",
+  "ci-publish",
+  "merge-base",
+  "merge-conflicts",
+  "merge-pin",
+  "check-bundle",
+  "ci-publish-scan",
+  "main-log",
+  "merge-carry",
+  "merge-refresh",
+  "secret-scan",
+  "ci-publish-main-workflows",
+  "branch-head",
+  "migration-adopt",
+] as const;
+
+describe("RUNNER_FEATURES", () => {
+  it("lists exactly the 21 capability names the server and runner agree on", () => {
+    expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
+  });
+
+  it("has no duplicate names, so each capability is announced once", () => {
+    expect(new Set(RUNNER_FEATURES).size).toBe(RUNNER_FEATURES.length);
+  });
+
+  it("uses lowercase kebab-case, which is the wire form the server compares against", () => {
+    for (const feature of RUNNER_FEATURES) {
+      expect(feature).toMatch(/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/);
+    }
+  });
+
+  it("only holds known names, so a typo or a stray extra is caught", () => {
+    expect([...RUNNER_FEATURES].sort()).toEqual([...KNOWN_FEATURES].sort());
+    for (const feature of RUNNER_FEATURES) {
+      expect(KNOWN_FEATURES).toContain(feature);
+    }
+  });
+});
