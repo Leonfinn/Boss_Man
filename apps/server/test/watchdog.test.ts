@@ -1515,6 +1515,32 @@ describe("record-only mode (BOS-166)", () => {
     expect(await ownerNotes()).toHaveLength(0);
   });
 
+  // BOS-3474: an after-merge check card on a merged ticket paged "one decision holds 20 tickets" because the walk
+  // went on down the tickets waiting "until merged" on it. They wait for the merge, which has happened.
+  const heldBy = async (holderPatch: Partial<typeof tickets.$inferInsert>) => {
+    const holder = await ctx.ticket({ title: "Build", ...holderPatch });
+    const [card] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Is the build live?", options: ["Yes", "No"], recommendedOption: "Yes", createdAt: ctx.ago(5) }).returning();
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: holder.id, blockerDecisionId: card!.id });
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Waits ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(5) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerTicketId: holder.id, until: "merged" });
+    }
+  };
+
+  it("does not page that a card holds the tickets waiting on a merged ticket", async () => {
+    await ctx.switchOn({ recordOnly: true });
+    await heldBy({ systemState: "watching", mergeCommit: "abc1234" });
+    await ctx.watchdog.run();
+    expect((await records()).filter((r) => r.kind === "record_urgent_page")).toHaveLength(0);
+  });
+
+  it("still pages for the tickets waiting on an unmerged ticket the card holds", async () => {
+    await ctx.switchOn({ recordOnly: true });
+    await heldBy({ systemState: "blocked" });
+    await ctx.watchdog.run();
+    expect((await records()).filter((r) => r.kind === "record_urgent_page")).toHaveLength(1);
+  });
+
   it("switches to full action on the next sweep when record-only is turned off, and its caps are unchanged", async () => {
     await ctx.switchOn({ recordOnly: true });
     await ctx.ticket({ assigneeAgentId: null, stateChangedAt: ctx.ago(60) });
