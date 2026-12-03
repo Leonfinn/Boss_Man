@@ -550,7 +550,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * cancel is ended by endUnconfirmedCancels). Its wake is queued again as a fresh start (not a resume of the hung session),
    * once: a run that hangs again after that retry is only stopped, and the card says so. Each stop raises a `hung_run`
    * card for the CEO. A "Keep waiting" answer on the run's stall card holds the stop off until the card has asked again and a full hung limit has passed since. Left alone: a run waiting on a permission answer, the owner's chat, a run already told to stop, one
-   * that never started (neverStartedRuns), and one whose runner is offline (lostRuns).
+   * that never started (neverStartedRuns), one whose runner is offline (lostRuns), and any run while its runner is still settling after a reconnect (BOS-3409).
    */
   async function hungRuns(t: Date) {
     if (!opts.cancelRun) return { stopped: 0 };
@@ -565,7 +565,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const waiting = await waitingOnOwner();
     let stopped = 0;
     for (const r of live) {
-      if (waiting.has(r.run.id) || !r.runnerId || !opts.isConnected(r.runnerId)) continue;
+      // A runner that only just reconnected has not replayed its events yet: a healthy run's lastEventAt can be old (BOS-3409).
+      if (waiting.has(r.run.id) || !r.runnerId || !opts.isConnected(r.runnerId) || opts.runnerSettling?.(r.runnerId)) continue;
       const idle = t.getTime() - r.run.lastEventAt!.getTime();
       const own = isInfiniteModel(r.run.model) ? Math.max(limits.hungAfterMs, limits.hungInCommandAfterMs) : limits.hungAfterMs;
       // Cheap first: below the shortest limit nothing more needs reading.
