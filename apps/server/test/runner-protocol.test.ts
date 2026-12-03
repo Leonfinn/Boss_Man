@@ -219,6 +219,25 @@ describe("runner protocol (R31)", () => {
     conn.stop();
   });
 
+  // BOS-3377 review: the fill-in is only for Ollama Cloud, whose tool records no cost row. A Claude run that ends with
+  // tokens and no cost row keeps no figure (BOS-3208: a tokens-only plan run is tokens only), so no synthetic cost is
+  // added to a Claude subscription or budget total.
+  it("writes no cost event for a Claude run that ended with tokens and no cost row", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const runId = randomUUID();
+    // 1M in, 100k out of claude-sonnet-5-5 would be $3.00 at list price, but the counter recorded nothing.
+    const usage = { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 };
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() });
+    conn.emit({ type: "run.started", runId, agentId: null, acpSessionId: "s-claude-no-cost", model: "claude-sonnet-5-5" });
+    conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage });
+    await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+    const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
+    expect(costs).toEqual([]);
+    conn.stop();
+  });
+
   it("replays from the journal after a runner restart without duplicating", async () => {
     const first = runner();
     first.conn.start();

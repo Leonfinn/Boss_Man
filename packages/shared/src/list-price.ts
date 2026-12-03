@@ -131,6 +131,15 @@ export const hasListPrice = (model: string | null | undefined, provider?: string
   listPriceFor(model) !== null || ollamaPriceFor(provider, model) !== null;
 
 /**
+ * Whether the model is priced from Ollama's own table for this provider (BOS-3377 review), regardless of whether it also
+ * has a Claude list price. The server fills in a missing cost only this way: a Claude run that ended with tokens and no
+ * cost row keeps no figure (BOS-3208 says a tokens-only plan run is tokens only), and filling one in would add spend the
+ * plan never reported. An "ollama-cloud/<name>" prefix is enough, since the runner sends no provider.
+ */
+export const isOllamaPriced = (provider: string | null | undefined, model: string | null | undefined): boolean =>
+  ollamaPriceFor(provider, model) !== null;
+
+/**
  * Whether a run on this funding provider should leave the agent tool's cost out of the plan-use figure (BOS-3208).
  *
  * The table prices only Claude models, but "no list price for the model" alone must not decide this: a Codex plan run
@@ -139,8 +148,13 @@ export const hasListPrice = (model: string | null | undefined, provider?: string
  * narrower: the OpenCode adapter reports a list-price *guess* for Synthetic and Ollama Cloud models (a 0-token Kimi run
  * recorded $0.32), so those providers' guesses are dropped. BOS-3377 prices Ollama Cloud's own table, so a run whose
  * model this table prices for Ollama keeps its figure; a model it doesn't price is still a guess and is dropped.
+ *
+ * An unknown-provider model with neither the "synthetic/" nor an "ollama(-cloud)/" prefix keeps its figure (a Codex
+ * gpt-* run, an embedding model), as before: the regexes below are the whole rule, with no catch-all prefix to duplicate.
  */
-const UNPRICED_PROVIDER_PREFIX = /^(synthetic|ollama)\b|\b(synthetic|ollama)\//;
+/** The model ids that belong to an unpriced-by-first-party provider, with or without a "synthetic/" or "ollama-cloud/" prefix. */
+const SYNTHETIC_ID = /^synthetic\b|^synthetic\//;
+const OLLAMA_ID = /^ollama(-cloud)?\b|^ollama(-cloud)?\//;
 
 export function recordsPlanCost(
   provider: string | null | undefined,
@@ -156,9 +170,9 @@ export function recordsPlanCost(
   // launches it ("synthetic/…", "ollama/…"). A model with neither prefix, or no model, keeps its figure.
   if (!model) return true;
   const id = model.trim().toLowerCase();
-  if (/^synthetic\b|^synthetic\//.test(id)) return false;
-  if (/^ollama(-cloud)?\b|^ollama(-cloud)?\//.test(id)) return ollamaPrice(provider, model) !== null;
-  return !UNPRICED_PROVIDER_PREFIX.test(id);
+  if (SYNTHETIC_ID.test(id)) return false;
+  if (OLLAMA_ID.test(id)) return ollamaPrice(provider, model) !== null;
+  return true;
 }
 
 export type RunTokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
@@ -195,9 +209,10 @@ export function standardCostMicros(model: string | null | undefined, t: RunToken
   const price = listPriceFor(model) ?? ollamaPriceFor(provider, model);
   if (!price) return null;
   const inPrice = price.input.hi;
-  // Ollama publishes a cached-input price and no cache-write price; Claude uses the standard multipliers.
+  // Ollama publishes a cached-input price and no cache-write price; expectedCostMicros charges no cache write for it, so
+  // this must agree (BOS-3377 review). Claude uses the standard multipliers.
   const readPrice = price.cacheRead ? price.cacheRead.hi : inPrice * 0.1;
-  const writePrice = inPrice * 1.25;
+  const writePrice = price.cacheRead ? 0 : inPrice * 1.25;
   const micros = t.input * inPrice + t.output * price.output.hi + t.cacheRead * readPrice + t.cacheWrite * writePrice;
   return Math.round(micros);
 }
