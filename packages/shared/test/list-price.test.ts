@@ -194,4 +194,10 @@ describe("unpricedModelWarning (BOS-3384)", () => {
     // An Ollama-prefixed model is priced by Ollama's table (BOS-3377), so it warns on no dollar source.
     expect(unpricedModelWarning("api_payg", "ollama/kimi-k3.1-pro")).toBeNull();
   });
+  it("uses the funding provider, as the card and forms do (BOS-3377)", () => {
+    // A bare Ollama name on an Ollama account is priced; on another account it is not (a local Ollama costs nothing).
+    expect(unpricedModelWarning("api_payg", "kimi-k3.1-pro", "ollama")).toBeNull();
+    expect(unpricedModelWarning("api_payg", "kimi-k3.1-pro", "openai")).toBe(line);
+    expect(unpricedModelWarning("api_payg", "synthetic/kimi-k3.1-pro", "synthetic")).toBe(line);
+  });
 });

@@ -83,8 +83,8 @@ function KindSelect({ id, value, onChange }: { id: string; value: string; onChan
  * funding source's API key can use, then Other… for a typed ID.
  */
 /** BOS-3384: said before saving when a dollar-measured source is paired with a model Boss Man has no price for. */
-function UnpricedNote({ kind, model }: { kind: string | undefined; model: string }) {
-  const text = unpricedModelWarning(kind, model);
+function UnpricedNote({ kind, model, provider }: { kind: string | undefined; model: string; provider: string | undefined }) {
+  const text = unpricedModelWarning(kind, model, provider);
   return text ? <small className="error" role="status">{text}</small> : null;
 }
 
@@ -486,7 +486,7 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
           <label htmlFor="hire-model">Model</label>
           <ModelPicker id="hire-model" value={form.model} onChange={(model) => setForm({ ...form, model })} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
           <small className="muted">{tpl ? `Suggested: a ${tpl.modelTier} model. ` : ""}Blank uses the agent's default.</small>
-          <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} model={form.model} />
+              <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} provider={sources.find((s) => s.id === form.fundingSourceId)?.provider} model={form.model} />
         </div>
         <ThinkingField id="hire-thinking" value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
         <div className="field">
@@ -668,7 +668,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
             <div className="field">
               <label htmlFor={`model-${a.id}`}>Model</label>
               <ModelPicker id={`model-${a.id}`} value={form.model} onChange={(model) => setForm({ ...form, model })} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
-              <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} model={form.model} />
+          <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} provider={sources.find((s) => s.id === form.fundingSourceId)?.provider} model={form.model} />
             </div>
             <ThinkingField id={`thinking-${a.id}`} value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
             <div className="field">

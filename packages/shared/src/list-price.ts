@@ -253,8 +253,12 @@ const DOLLAR_KINDS: readonly string[] = ["api_credit", "api_payg", "usage_credit
  * Boss Man has no list price for that model, so its cost would not be counted. Null when there is nothing to warn
  * about: no model chosen (the agent's default), a subscription, no source, or a model the table prices.
  */
-export function unpricedModelWarning(kind: string | null | undefined, model: string | null | undefined): string | null {
+export function unpricedModelWarning(
+  kind: string | null | undefined,
+  model: string | null | undefined,
+  provider?: string | null,
+): string | null {
   if (!kind || !DOLLAR_KINDS.includes(kind)) return null;
   if (!model || !model.trim() || model.trim().toLowerCase() === "default") return null;
-  return hasListPrice(model) ? null : "Boss Man has no price for this model: its cost won't be counted.";
+  return hasListPrice(model, provider) ? null : "Boss Man has no price for this model: its cost won't be counted.";
 }
