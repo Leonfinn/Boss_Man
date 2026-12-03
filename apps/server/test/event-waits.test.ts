@@ -93,12 +93,13 @@ describe("schedule_check waitFor", () => {
   it("books a stored wait, with the time as its deadline, and wakes the agent once when the reply is recorded", async () => {
     const t = await working();
     const me = await agent(ctx.co.ceo.id);
+    const bookedAfter = Date.now();
     const said = textOf(await wait(me, t.id, { event: "reply", from: "morph" }));
     expect(said).toContain("a reply from Morph on this ticket");
     expect(said).toContain("deadline");
     const [w] = await waitsOf(t.id);
     expect(w).toMatchObject({ event: "reply", agentId: ctx.co.ceo.id, closedAt: null });
-    expect(w!.deadlineAt.getTime()).toBeGreaterThan(Date.now() + 100 * 60_000);
+    expect(w!.deadlineAt.getTime() - bookedAfter).toBeGreaterThan(100 * 60_000);
     // monitorAt carries the deadline, so the idle and watchdog readers still see "a check is booked".
     expect((await row(t.id)).monitorAt!.getTime()).toBe(w!.deadlineAt.getTime());
 
