@@ -885,6 +885,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // A code ticket with nothing changed in the repository can't be reviewed; research and wiki
       // tickets are marked "no code" and are not held to this.
       if (state === "review" && (await review.needsChanges(ticketId, scope.companyId).catch(() => false))) return fail(NOTHING_CHANGED);
+      // BOS-3481: work committed on another branch (a reopened ticket's fix on a side branch) never reaches the ticket's branch,
+      // so the gate would approve it and merge nothing. Refused here with the runner's reason and the fix.
+      if (state === "review" && !sameState) {
+        const stray = await review.unsyncedReason(ticketId, scope.companyId).catch(() => null);
+        if (stray) return fail(`Not moved to review: the ticket's copy holds commits the ticket's branch doesn't have, so a review would approve them and the merge would bring in nothing. ${stray}. Put the work on the ticket's branch, commit, then move the ticket to review again.`);
+      }
       // BOS-1664: a branch that changes CI or image files needs GitHub's own jobs green (or marked not applicable) first.
       if (state === "review" && !sameState && checkRequests) {
         const ciHold = await checkRequests.reviewRefusal(scope.companyId, ticketId, scope.agentId).catch(() => null);

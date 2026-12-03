@@ -130,6 +130,12 @@ describe("unpricedGoneReason", () => {
     expect(await unpricedGoneReason(db, { ...cond(), model: "claude-sonnet-5-5" })).toMatch(/now has a price for claude-sonnet-5-5/);
   });
 
+  // BOS-3377 round 3: an Ollama Cloud model is priced from Ollama's own table, not Anthropic's list, so a bare
+  // "kimi-k3.1-pro" on the Ollama source must close the fault too (the old check read only the Claude list price).
+  it("closes it once Ollama's table prices the model on an Ollama source", async () => {
+    expect(await unpricedGoneReason(db, { ...cond(), model: "kimi-k3.1-pro" })).toMatch(/now has a price for kimi-k3\.1-pro/);
+  });
+
   it("closes it when the source changes kind", async () => {
     await db.update(fundingSources).set({ kind: "subscription" }).where(eq(fundingSources.id, credit.id));
     expect(await unpricedGoneReason(db, cond())).toMatch(/"Ollama credit" is now a subscription source/);

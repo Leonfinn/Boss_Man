@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -1085,8 +1085,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     // BOS-2934: the lane in two counts, each watch once (a check ticket counts with its build while that is in the lane too).
     // BOS-3156: a Blocked or Watching task that waits on the owner sits in "Your review", not in its lane, but the Dashboard
     // counts it (the server counts by state), so the strip adds those too: both screens give the same numbers.
-    waitingGoLive: (lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "go-live").length ?? 0) + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "go-live").length,
-    watching: (lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "watching").length ?? 0) + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "watching").length,
+    // BOS-3119: each count is from the lane's own cards by the shared rule, so the figure is the lane's.
+    waitingGoLive: mergedLaneCounts(lanes.find((l) => l.liveCheck)?.tickets ?? [], passes).goLive + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "go-live").length,
+    watching: mergedLaneCounts(lanes.find((l) => l.liveCheck)?.tickets ?? [], passes).watching + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "watching").length,
     // BOS-3106: really blocked (the heading's number) and recurring jobs parked until a date, each ticket once; merged work is neither.
     blocked: lanes.filter((l) => l.col.systemState === "blocked" && !l.liveCheck && !l.parkedUntil).reduce((n, l) => n + l.tickets.filter(passes).length, 0) + ownerWaitingIn("blocked").filter((t) => blockBucket(t, nowMs) === "waiting").length,
     parkedUntil: lanes.find((l) => l.parkedUntil)?.tickets.filter(passes).length ?? 0,

@@ -12,6 +12,7 @@ import { openPglite } from "../src/db/client.js";
 import { settings } from "../src/db/schema.js";
 import { AGENT_APPROVALS } from "../src/services/agents.js";
 import { APPROVALS_STRICTNESS, CARRIED_SETTING_KEYS, LEFT_OUT_SETTING_KEYS } from "../src/services/company-settings-package.js";
+import { CARRIED_TABLES } from "../src/services/company-way-of-working.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -194,6 +195,16 @@ describe("company settings in a package (BOS-2242)", () => {
     expect(unlisted).toEqual([]);
     // The four carried keys are really found, so the scan itself still works.
     for (const k of Object.values(CARRIED_SETTING_KEYS)) expect(found.has(k)).toBe(true);
+  });
+
+  it("lists agent_notes as carried, and the table is still the one the package writes (BOS-3464)", async () => {
+    expect(CARRIED_TABLES).toEqual({ agent_notes: "agent-notes.json" });
+    // A rename of the table in the schema fails here, so the package can't keep naming a table that moved.
+    expect(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/db/schema.ts"), "utf8")).toContain('pgTable(\n  "agent_notes"');
+    const { req } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Noted Co" })).json() as { company: { id: string } };
+    const zip = unzipSync(new Uint8Array((await req("GET", `/api/companies/${company.id}/export`)).rawPayload));
+    expect(Object.keys(zip)).toContain(CARRIED_TABLES.agent_notes);
   });
 
   it("ranks every agent approvals value the owner can pick", () => {
