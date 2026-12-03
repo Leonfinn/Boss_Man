@@ -597,10 +597,9 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     return moved;
   }
 
-  function flagLine(f: typeof watchdogFlags.$inferSelect, info: { ref: string; title: string; state: string } | undefined, names: Map<string, string>, assigneeId: string | null, stepped?: Date) {
+  function flagLine(f: typeof watchdogFlags.$inferSelect, info: { ref: string; title: string; state: string } | undefined, names: Map<string, string>, assigneeId: string | null) {
     const d = f.detail as Trip["detail"];
-    // BOS-3448: Boss Man already took this rule's fixed step and it is still stuck, so what's left is a choice.
-    const suggest = stepped ? `Boss Man already took the fixed step (${SUGGEST[f.rule as WatchdogRule]}) ${ago(now().getTime() - stepped.getTime())} ago and it is still stuck: escalate it, or snooze it with the reason if it is fine` : SUGGEST[f.rule as WatchdogRule];
+    const suggest = SUGGEST[f.rule as WatchdogRule];
     const facts = [
       d.idleMs !== undefined && f.rule !== "unassigned" && f.rule !== "review_loop" ? `${ago(d.idleMs)}` : null,
       d.runOutcome ? `run ended with "${d.runOutcome.slice(0, 80)}"` : null,
@@ -642,7 +641,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     return out;
   }
 
-  /** After Boss Man's own step a flag waits out its back-off like a hand-off; if still open then, the Scrum Master gets it. */
+  /** After Boss Man's own step a flag is scheduled like a hand-off (lastFlaggedAt, back-off); it gets no second step while open. */
   async function pushBack(f: typeof watchdogFlags.$inferSelect, s: WatchdogSettings, t: Date, moved: ReadonlySet<string>) {
     const steps = moved.has(f.id) ? 0 : f.backoffSteps;
     await db.update(watchdogFlags).set({ dueAt: new Date(t.getTime() + backoffGapMs(f.rule as WatchdogRule, s, steps)), lastFlaggedAt: t, flagCount: sql`${watchdogFlags.flagCount} + 1`, backoffSteps: steps + 1 }).where(eq(watchdogFlags.id, f.id));
@@ -1084,10 +1083,13 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const moved = await movedSince(snap, done);
       for (const f of done) await pushBack(f, s, t, moved);
     }
-    const wanted = open.filter((f) => !fixed(f) || stepped.has(f.id) || handOff.has(f.id));
+    // Stepped already and still open: once per open flag, so nothing more is done and nobody is woken. The flag stays
+    // on the board, the health chip and the daily summary; a flag that clears and opens again gets its step again.
+    for (const f of open.filter((x) => fixed(x) && stepped.has(x.id))) await db.update(watchdogFlags).set({ dueAt: new Date(t.getTime() + ruleLimitMs(f.rule as WatchdogRule, s)) }).where(eq(watchdogFlags.id, f.id));
+    const wanted = open.filter((f) => !fixed(f) || handOff.has(f.id));
     const lineOf = (f: typeof watchdogFlags.$inferSelect) => {
       const info = snap.titles.get(f.ticketId);
-      return flagLine(f, info, names, info?.assigneeAgentId ?? null, stepped.get(f.id));
+      return flagLine(f, info, names, info?.assigneeAgentId ?? null);
     };
     // One sweep is one run however many problems it lists; only what doesn't fit in the note waits.
     let used = 0;
@@ -1409,7 +1411,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         nextText = "Checks again";
       } else {
         nextAt = null;
-        nextText = "Due now: the next check hands it to the Scrum Master";
+        // BOS-3448: a fixed-step rule's step is Boss Man's own, not the Scrum Master's.
+        nextText = s.fixedSteps && FIXED_STEP[f.rule as WatchdogRule] ? "Due now: Boss Man takes its step on the next check" : "Due now: the next check hands it to the Scrum Master";
       }
       return {
         id: f.id,

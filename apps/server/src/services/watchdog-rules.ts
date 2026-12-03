@@ -228,9 +228,10 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
 
 /**
  * BOS-3448 (BOS-3438 design 9.3): rules with one fixed step. The sweep takes that step itself the
- * first time the flag comes due, writes it on the flag, and wakes nobody to decide. Only if the flag is
- * still open at its next due time (the step didn't work), or the step can't be taken (nobody assigned,
- * no pending reviewer, the wake dropped), does it go to the Scrum Master, where it is a real choice.
+ * first time the flag comes due, once per open flag, writes it on the flag, and wakes nobody to decide; a
+ * flag still open after it stays on the board and the daily summary, and one that clears and opens again
+ * gets the step again. Only a step that can't be taken (nobody assigned, no pending reviewer, the wake
+ * dropped) goes to the Scrum Master.
  * `owner_decision_waiting` is not here: Boss Man already reminds the owner and never hands it on.
  * The other three rules (unassigned, run_ended_unmoved, review_loop) need a choice and always go to him.
  */

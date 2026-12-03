@@ -252,8 +252,8 @@ export async function backtest(db: Db, companyId: string, days: number, s: Watch
             (runStartsBy.get(trip.ticketId) ?? []).some((r) => r.startedAt.getTime() > e.lastAt && r.startedAt.getTime() <= t) ||
             (messagesBy.get(trip.ticketId) ?? []).some((a) => a.at.getTime() > e.lastAt && a.at.getTime() <= t));
         if (moved) e.steps = 0;
-        // BOS-3448: a fixed-step rule's first time due is Boss Man's own step, not a Scrum Master wake.
-        if (!s.fixedSteps || !FIXED_STEP[trip.rule] || e.handOffs > 0) handed++;
+        // BOS-3448: a fixed-step rule is Boss Man's own step (once per open flag), never a Scrum Master wake.
+        if (!s.fixedSteps || !FIXED_STEP[trip.rule]) handed++;
         e.handOffs++;
         e.dueAt = t + backoffGapMs(trip.rule, s, e.steps);
         e.steps++;

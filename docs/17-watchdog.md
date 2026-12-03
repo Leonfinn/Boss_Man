@@ -63,11 +63,11 @@ Nine of the twelve rules have one fixed step, so no agent is woken just to take 
 
 `owner_decision_waiting` needs nothing: Boss Man reminds the owner, as before. `unassigned`, `run_ended_unmoved` and `review_loop` need a choice and always go to the Scrum Master.
 
-A flag goes to the Scrum Master after all when:
-- the step can't be taken: nobody assigned, no pending reviewer, the CEO missing or paused, or the wake was dropped. It goes in the same sweep.
-- it is still open at its next due time after the step (the normal back-off). His line says the step was already taken, so what's left is a choice: escalate, or snooze with the reason.
+The step is taken once per open flag. A flag that stays open after it gets nothing more and wakes nobody. It stays on the board ("Looks stuck"), the health chip, **Open now** and the daily summary. A flag that clears and opens again gets its step again, after the usual wait for a problem that comes straight back.
 
-Each step counts against `maxNudgesPerHour` like his own actions, and the owner can undo it the same way. With no Scrum Master picked, or with him paused, no step is taken (the watchdog reaches nobody, as before). In record-only mode each step is a `record_auto_step` row and reaches nobody. The backtest counts a first-time fixed step as no Scrum Master wake. The `fixedSteps` setting (on by default, owner-only through `PATCH /api/companies/:id/watchdog`, never in a retro proposal) switches this off and hands every due flag to the Scrum Master as before.
+A flag goes to the Scrum Master after all only when its step can't be taken: nobody assigned, no pending reviewer, the CEO missing or paused, or the wake was dropped. It goes in the same sweep.
+
+Each step counts against `maxNudgesPerHour` like his own actions, and the owner can undo it the same way. With no Scrum Master picked, or with him paused, no step is taken (the watchdog reaches nobody, as before). In record-only mode each step is a `record_auto_step` row and reaches nobody. The backtest counts a fixed-step rule as no Scrum Master wake. The `fixedSteps` setting (on by default, owner-only through `PATCH /api/companies/:id/watchdog`, never in a retro proposal) switches this off and hands every due flag to the Scrum Master as before.
 
 ## Scrum Master actions
 
