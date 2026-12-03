@@ -11,11 +11,12 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
+import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 
@@ -70,6 +71,8 @@ export type SessionManagerOptions = {
   permissionTimeoutMs?: number;
   /** Override adapter executables, e.g. in tests. */
   adapterBins?: Partial<Record<string, string>>;
+  /** Google's agy tool on this runner (BOS-3379): installs it, signs in, reads usage, and sets up Google runs. */
+  antigravity?: Antigravity;
   /** Where active runs are recorded, so a restart can report them as interrupted (R42). */
   stateFile?: string;
   /** Git copies per ticket (R38). Without it, runs use the cwd they're given. */
@@ -320,6 +323,26 @@ export function claudeMcpConfig(servers: McpServer[]): string {
     if ("type" in s && (s.type === "http" || s.type === "sse")) mcpServers[s.name] = { type: s.type, url: s.url, headers: Object.fromEntries(s.headers.map((h) => [h.name, h.value])) };
   }
   return JSON.stringify({ mcpServers });
+}
+
+/**
+ * A Google run's tool servers for agy's own config file (BOS-3379): Boss Man's, then the company's HTTP ones whose
+ * secret this run was granted, by the same rules as session/new (the git login never goes, a missing secret drops it).
+ * agy's config has an HTTP form only, so an SSE server is left out and said so.
+ */
+export function antigravityServers(mcpUrl: string, cmd: StartCommand, secrets: Record<string, string>, warn: (m: string) => void): AgyMcpServer[] {
+  const out: AgyMcpServer[] = [{ name: "bossman", url: mcpUrl, headers: [{ name: "Authorization", value: `Bearer ${cmd.mcpToken}` }] }];
+  for (const m of cmd.mcpServers ?? []) {
+    if (m.secretEnv && isDaemonOnlySecret(m.secretEnv)) continue;
+    const token = m.secretEnv ? secrets[m.secretEnv] : undefined;
+    if (m.secretEnv && !token) continue;
+    if (m.transport !== "http") {
+      warn(`Tool server ${m.name} skipped: Antigravity takes HTTP tool servers only.`);
+      continue;
+    }
+    out.push({ name: m.name, url: m.url, headers: token ? [{ name: m.headerName, value: m.headerValue.replaceAll("{secret}", () => token) }] : [] });
+  }
+  return out;
 }
 
 /** A run's granted secrets without the git credential, for the agent's own environment. */
@@ -873,6 +896,31 @@ export class SessionManager {
           );
         return;
       }
+      case "antigravity.signin.start":
+      case "antigravity.signin.code":
+      case "antigravity.signout":
+      case "antigravity.usage": {
+        // BOS-3379. The one-time code goes straight to agy's prompt; no error or log below ever carries it.
+        const reply = this.opts.reply ?? (() => {});
+        const agy = this.opts.antigravity;
+        if (!agy) {
+          reply(command.requestId, { ok: false, error: "This runner can't run Google's agy tool (it is older than BOS-3379)." });
+          return;
+        }
+        const work: Promise<unknown> =
+          command.type === "antigravity.signin.start"
+            ? agy.startSignIn().then((r) => (agy.startTimer(), r))
+            : command.type === "antigravity.signin.code"
+              ? agy.submitCode(command.code)
+              : command.type === "antigravity.signout"
+                ? agy.signOut()
+                : agy.read();
+        work.then(
+          (data) => reply(command.requestId, { ok: true, data }),
+          (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 500) }),
+        );
+        return;
+      }
       case "run.message": {
         const run = this.runs.get(command.runId);
         if (!run) {
@@ -930,6 +978,8 @@ export class SessionManager {
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model)));
+    // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
+    if (cmd.agentKind === "antigravity") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
     // Kept scratch (BOS-592): proofs and check logs that /tmp loses on every restart. Made here so a command
     // that only wants to write into it never has to, and reported as a warning when it can't be made.
@@ -961,7 +1011,7 @@ export class SessionManager {
    * agentsRoot, a temp folder for this run, the project's shared Claude memory linked in, and
    * the command that starts the adapter inside the fence. Changes env in place.
    */
-  private fenceRun(cmd: StartCommand, env: NodeJS.ProcessEnv, bin: string, args: string[], skillsDir: string | null) {
+  private fenceRun(cmd: StartCommand, env: NodeJS.ProcessEnv, bin: string, args: string[], skillsDir: string | null, extra?: { readWrite: string[]; readOnly: string[] }) {
     const fence = this.opts.fence!;
     const base = this.opts.baseEnv ?? process.env;
     if (!/^[0-9a-f-]{36}$/i.test(cmd.agentId) || !/^[0-9a-f-]{36}$/i.test(cmd.runId)) throw new Error("the agent or run id isn't a UUID");
@@ -1040,7 +1090,11 @@ export class SessionManager {
       base.PLAYWRIGHT_BROWSERS_PATH,
       ...(base.NODE_PATH ?? "").split(":"),
       ...readOnlyExtra,
+      // BOS-3379: a Google run reads the pinned agy binary's folder, nothing more of the antigravity root.
+      ...(extra?.readOnly ?? []),
     ].filter((p): p is string => !!p);
+    // BOS-3379: only a Google run is granted agy's sign-in folder (and its own agy folder); no other run ever is.
+    if (extra) readWrite.push(...extra.readWrite);
     const rules = fenceProfile({ cwd: cmd.cwd, home, tmp, repo, readOnly, readWrite });
     return { command: fencedCommand(rules, bin, args), tmp };
   }
@@ -1191,17 +1245,32 @@ export class SessionManager {
     }
 
     let bin: string;
+    // BOS-3379: a Google run's own agy folder (its tool-server config and the link to the sign-in folder), removed when it ends.
+    let agyDir: string | null = null;
+    let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
+    let launchArgs = adapterArgs(cmd.agentKind);
+    const dropAgy = () => agyDir && rmSync(agyDir, { recursive: true, force: true });
     try {
       mkdirSync(cmd.cwd, { recursive: true });
-      bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
+      if (cmd.agentKind === "antigravity") {
+        const agy = this.opts.antigravity;
+        if (!agy?.installed()) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
+        bin = agy.binPath();
+        agyDir = agy.runDir(cmd.runId);
+        // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
+        const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
+        launchArgs = set.args;
+        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly };
+      } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
     } catch (err) {
       dropSkills();
+      dropAgy();
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err) });
       return;
     }
     // The fence (BOS-321): asked for per run. Only a board-tools-only run reaches here on a runner that can't fence
     // (any other was refused at the start, BOS-373); it runs unfenced and says so.
-    let launch = { bin, args: adapterArgs(cmd.agentKind) };
+    let launch = { bin, args: launchArgs };
     let fenced: boolean | undefined;
     let runTmp: string | null = null;
     if (cmd.fence) {
@@ -1210,12 +1279,13 @@ export class SessionManager {
         emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
       } else {
         try {
-          const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir);
+          const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, agyGrant);
           launch = set.command;
           runTmp = set.tmp;
           fenced = true;
         } catch (err) {
           dropSkills();
+          dropAgy();
           emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's fence: ${String((err as Error)?.message ?? err).slice(0, 500)}` });
           return;
         }
@@ -1225,6 +1295,7 @@ export class SessionManager {
     // and the tmp sweep leave alone: /tmp is gone at the next restart, and so is the session's own temp folder.
     if (cmd.workspace) this.rescueTmp(cmd.workspace.ticketId, [tmpdir(), ...(runTmp ? [runTmp] : [])]);
     const dropTmp = () => {
+      dropAgy();
       if (!runTmp) return;
       rmSync(runTmp, { recursive: true, force: true });
       this.liveTmpNames.delete(path.basename(runTmp));
@@ -1488,7 +1559,8 @@ export class SessionManager {
         if (!this.runs.has(cmd.runId)) return;
         if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools could not be reached after a retry; this turn may run without them." } });
       }
-      const supported = (init.agentCapabilities as { mcpCapabilities?: Record<string, boolean | undefined> } | undefined)?.mcpCapabilities;
+      // agy advertises no MCP capability: its tool servers are in its own config file, written before it started (BOS-3379).
+      const supported = cmd.agentKind === "antigravity" ? { http: true } : (init.agentCapabilities as { mcpCapabilities?: Record<string, boolean | undefined> } | undefined)?.mcpCapabilities;
       // Boss Man tools are required (BOS-552): OpenCode accepts a session/new even when its MCP server
       // is unreachable and then runs with no tools, so check the tools are really there first. Checking
       // before session/new means a run that can't reach them never reaches run.started: it ends with a
@@ -1518,7 +1590,8 @@ export class SessionManager {
         }
       }
       // The company's extra tool servers: the token comes from this run's granted secrets, so an agent without it never gets the server.
-      for (const m of cmd.mcpServers ?? []) {
+      // A Google run has them in agy's config file already (antigravityServers).
+      for (const m of cmd.agentKind === "antigravity" ? [] : (cmd.mcpServers ?? [])) {
         // The git login never goes to the agent's harness as a header (BOS-373). The server refuses such a
         // tool server and leaves out old ones; this covers an older server.
         if (m.secretEnv && isDaemonOnlySecret(m.secretEnv)) {
@@ -1537,7 +1610,7 @@ export class SessionManager {
       // Board tools only (owner chat): Claude's built-in tools are switched off through the
       // adapter's session options, so only the Boss Man MCP tools remain.
       // Claude: the servers go in a 0600 file in a folder of this run's own, not in session/new (BOS-553).
-      let sentServers = mcpServers;
+      let sentServers = cmd.agentKind === "antigravity" ? [] : mcpServers;
       let claudeOptions: Record<string, unknown> | null = cmd.boardToolsOnly && cmd.agentKind === "claude" ? { tools: [] } : null;
       if (cmd.agentKind === "claude") {
         dropMcp(); // a second pass must not leak the first folder
@@ -1600,7 +1673,7 @@ export class SessionManager {
         // An empty reply (some adapters send {}) keeps the options seen so far.
         if (r?.configOptions?.length) options = r.configOptions;
       };
-      if (cmd.agentKind === "opencode" && cmd.model && cmd.model !== currentModel(session.configOptions)) {
+      if ((cmd.agentKind === "opencode" || cmd.agentKind === "antigravity") && cmd.model && cmd.model !== currentModel(session.configOptions)) {
         // Model ids are provider/model, as the session lists them (spike).
         await setOption("model", cmd.model);
       }
@@ -1663,7 +1736,16 @@ export class SessionManager {
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
-      if (this.runs.has(cmd.runId)) finish(null, String((err as Error)?.message ?? err));
+      let message = String((err as Error)?.message ?? err);
+      if (cmd.agentKind === "antigravity") {
+        // BOS-3379: any failure of a Google run gets a fresh reading at once (a used-up window or a lapsed sign-in
+        // shows there; what agy says when a window runs out was never seen). agy's -32000 "Authentication required"
+        // means signed out: the server holds the run for a new sign-in instead of failing it.
+        void this.opts.antigravity?.read().catch(() => {});
+        const code = (err as { code?: unknown })?.code;
+        if (code === -32000 || /authentication required/i.test(message)) message = `${AGY_SIGNIN_NEEDED} ${message}`.slice(0, 500);
+      }
+      if (this.runs.has(cmd.runId)) finish(null, message);
     }
   }
 }

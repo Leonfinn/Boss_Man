@@ -8,7 +8,7 @@ import { usdToMicros } from "./billing.js";
 export type QuotaWindow = "five_hour" | "seven_day" | (string & {});
 
 export type QuotaSample = {
-  provider: "anthropic" | "openai";
+  provider: "anthropic" | "openai" | "google";
   window: QuotaWindow;
   /** 0..1. */
   utilization: number;
@@ -142,6 +142,130 @@ export function parseSyntheticQuota(resp: unknown): SyntheticQuota | null {
   return { weekly, requests };
 }
 
+/**
+ * One window of Google's Antigravity allowance, as `agy usage` reports it (BOS-3386, agy 1.5.23): what is
+ * LEFT (0..1), not used, and when the window resets. An unused group reports a reset of 1970-01-01, which
+ * means "no window running", so it is kept as null.
+ */
+export type AgyWindow = { group: "gemini" | "partner"; window: "five_hour" | "weekly"; remainingFraction: number; resetsAt: Date | null };
+/** A reading of `agy usage`: signed in with windows, signed out, or not readable (never taken as 0 left). */
+export type AgyUsage = { signedIn: true; windows: AgyWindow[] } | { signedIn: false } | { signedIn: "unknown"; error: string };
+
+/**
+ * How a Google run's end error starts when agy refused it for want of a sign-in (ACP -32000 "Authentication
+ * required"): the server holds the work for a new sign-in instead of counting a failure (BOS-3379).
+ */
+export const AGY_SIGNIN_NEEDED = "Google sign-in needed:";
+
+/** "Please sign in to view account usage" is what agy prints when no one is signed in (BOS-3379 spike, agy 1.5.23). */
+export const AGY_SIGNED_OUT = /please sign in|sign in to view|not signed in|authentication required/i;
+
+const agyGroup = (label: string): AgyWindow["group"] => (/gemini/i.test(label) ? "gemini" : "partner");
+const agyWindow = (label: string): AgyWindow["window"] | null => (/week/i.test(label) ? "weekly" : /five|5[\s-]*h/i.test(label) ? "five_hour" : null);
+const agyReset = (v: unknown): Date | null => {
+  const d = toDate(v);
+  // 1970 means the group has no window running (an unused group); anything before 2000 is not a real reset.
+  return d && d.getUTCFullYear() >= 2000 ? d : null;
+};
+const fraction = (v: unknown): number | null => {
+  if (typeof v === "string" && /^\s*[\d.]+\s*%\s*$/.test(v)) return Math.min(Math.max(parseFloat(v) / 100, 0), 1);
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return null;
+  return Math.min(v > 1 ? v / 100 : v, 1);
+};
+
+/** Keep one window per group and window kind: the first one read wins, so a repeat can't flip a figure. */
+const dedupeWindows = (ws: AgyWindow[]) => {
+  const seen = new Set<string>();
+  return ws.filter((w) => {
+    const k = `${w.group}.${w.window}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+};
+
+/**
+ * Read `agy usage --output-format json`. BOS-3386 saw `remaining_fraction` and `reset_time` on every window,
+ * with the group and window named in text beside them ("Gemini Models", "Weekly Limit Remaining"); the
+ * nesting around them was not recorded, so this walks the whole value and takes every object that has a
+ * remaining fraction, naming it from its own text fields and those of the objects above it. A window it
+ * can't name is left out rather than guessed. No window at all is "unknown", never "0 left".
+ */
+export function parseAgyUsageJson(raw: unknown): AgyUsage {
+  const found: AgyWindow[] = [];
+  const texts = (o: Record<string, unknown>) =>
+    Object.entries(o)
+      .filter(([k, v]) => typeof v === "string" && !/reset|time/i.test(k))
+      .map(([k, v]) => `${k} ${String(v)}`)
+      .join(" ");
+  const walk = (v: unknown, context: string, depth: number) => {
+    if (depth > 8) return;
+    if (Array.isArray(v)) {
+      for (const x of v) walk(x, context, depth + 1);
+      return;
+    }
+    if (!isRecord(v)) return;
+    const here = `${context} ${texts(v)}`;
+    const left = fraction(v["remaining_fraction"] ?? v["remainingFraction"]);
+    if (left !== null) {
+      const window = agyWindow(texts(v)) ?? agyWindow(here);
+      if (window) found.push({ group: agyGroup(here), window, remainingFraction: left, resetsAt: agyReset(v["reset_time"] ?? v["resetTime"]) });
+      return;
+    }
+    // Keys name the group or window too ({"gemini": {"weekly": {...}}}).
+    for (const [k, x] of Object.entries(v)) walk(x, `${here} ${k}`, depth + 1);
+  };
+  walk(raw, "", 0);
+  const windows = dedupeWindows(found);
+  return windows.length ? { signedIn: true, windows } : { signedIn: "unknown", error: "agy's usage report had no window Boss Man could read" };
+}
+
+/**
+ * Read the text form of `agy usage` (one tab-separated row per window, BOS-3386:
+ * `Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-10T10:33:50Z`), the fallback when the JSON form
+ * can't be read. A percentage here is what is left.
+ */
+export function parseAgyUsageText(text: string): AgyUsage {
+  if (AGY_SIGNED_OUT.test(text)) return { signedIn: false };
+  const found: AgyWindow[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const cells = line.split(/\t|\s{2,}|\s\/\s/).map((c) => c.trim()).filter(Boolean);
+    const pct = cells.find((c) => /^[\d.]+%$/.test(c));
+    if (!pct) continue;
+    const window = agyWindow(line);
+    if (!window) continue;
+    const when = cells.find((c) => /^\d{4}-\d\d-\d\dT/.test(c));
+    found.push({ group: agyGroup(line), window, remainingFraction: fraction(pct)!, resetsAt: agyReset(when) });
+  }
+  const windows = dedupeWindows(found);
+  return windows.length ? { signedIn: true, windows } : { signedIn: "unknown", error: "agy's usage report had no window Boss Man could read" };
+}
+
+/**
+ * One `agy usage` call as the runner saw it: exit code and output. Signed-out text wins whatever the exit code;
+ * JSON is tried first, then the text form; anything else is "unknown" with the first line, never a figure.
+ */
+export function parseAgyUsage(out: { code: number | null; stdout: string; stderr: string }): AgyUsage {
+  const all = `${out.stdout}\n${out.stderr}`;
+  if (AGY_SIGNED_OUT.test(all)) return { signedIn: false };
+  const trimmed = out.stdout.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const json = parseAgyUsageJson(JSON.parse(trimmed));
+      if (json.signedIn !== "unknown") return json;
+    } catch {
+      // Not JSON after all; the text reader below has a go.
+    }
+  }
+  const text = parseAgyUsageText(out.stdout);
+  if (text.signedIn !== "unknown") return text;
+  const first = all.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+  return { signedIn: "unknown", error: out.code ? `agy usage exited ${out.code}${first ? `: ${first.slice(0, 200)}` : ""}` : "agy's usage report had no window Boss Man could read" };
+}
+
+/** The quota_samples window key for one Antigravity window: the group, then the window (`gemini.five_hour`). */
+export const agyWindowKey = (w: { group: string; window: string }) => `${w.group}.${w.window}`;
+
 export type UsageCost = { costMicros: number; currency: string; model: string | null; contextUsed: number | null };
 
 /**
@@ -173,6 +297,9 @@ export function windowLabel(key: string): { name: string; note?: string } {
   // Synthetic's own reading, fed into the hold by the server (BOS-852).
   if (key === "synthetic_weekly") return { name: "Weekly credit allowance" };
   if (key === "synthetic_requests") return { name: "Synthetic request window" };
+  // Google's Antigravity allowance, one pair of windows per model group (BOS-3379).
+  const agy = /^(gemini|partner)\.(five_hour|weekly)$/.exec(key);
+  if (agy) return { name: `${agy[1] === "gemini" ? "Gemini models" : "Claude and GPT models"}: ${agy[2] === "weekly" ? "this week" : "5-hour window"}` };
   if (/fable|overage_included/.test(key))
     return { name: "Fable (this week)", note: "Fable can use up to 50% of your weekly limit." };
   const m = /^(\d+)_min$/.exec(key);

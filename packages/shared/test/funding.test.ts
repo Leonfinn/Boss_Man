@@ -9,7 +9,7 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     expect(CONNECT_OPTIONS.filter((o) => o.id === "other").map((o) => o.provider)).toEqual(["gateway"]);
     // Each provider's plan comes straight before its API key, so neither is set apart.
     const ids = CONNECT_OPTIONS.map((o) => o.id);
-    expect(ids).toEqual(["claude-plan", "anthropic-key", "chatgpt-plan", "openai-key", "ollama-plan", "ollama-key", "synthetic", "openrouter", "other"]);
+    expect(ids).toEqual(["claude-plan", "anthropic-key", "chatgpt-plan", "openai-key", "ollama-plan", "ollama-key", "synthetic", "openrouter", "google-plan", "other"]);
   });
 
   it("every plan that needs a command has steps with a link, and the plans with no value say how to sign in", () => {
@@ -118,9 +118,10 @@ describe("harnessLoadsSkills (BOS-2354)", () => {
     expect(harnessLoadsSkills("codex")).toBe(false);
   });
 
-  it("agrees with the harness list: every harness except Codex loads skills", () => {
+  it("agrees with the harness list: every harness except Codex and Antigravity loads skills", () => {
+    // Antigravity (BOS-3379) gets no skills: agy's plugin and skill folders are its own, and nothing is written into them.
     for (const { value } of HARNESSES) {
-      expect(harnessLoadsSkills(value), value).toBe(value !== "codex");
+      expect(harnessLoadsSkills(value), value).toBe(value !== "codex" && value !== "antigravity");
     }
   });
 

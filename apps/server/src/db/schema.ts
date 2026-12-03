@@ -918,7 +918,7 @@ export const runs = pgTable("runs", {
 );
 
 export const fundingKind = pgEnum("funding_kind", ["api_credit", "subscription", "usage_credits", "api_payg"]);
-export const provider = pgEnum("provider", ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic"]);
+export const provider = pgEnum("provider", ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic", "google"]);
 /** What routine work does when a subscription window passes its hold threshold (BOS-227). */
 export const quotaOverageMode = pgEnum("quota_overage_mode", ["pause", "urgent", "all"]);
 
@@ -945,6 +945,13 @@ export const fundingSources = pgTable("funding_sources", {
   quotaHeldNotified: boolean("quota_held_notified").notNull().default(false),
   /** The owner was told credits are in use; cleared when overage stops. */
   quotaOverageNotified: boolean("quota_overage_notified").notNull().default(false),
+  /**
+   * BOS-3379, a Google subscription only: whether Google's agy tool on the runner last said it was signed in
+   * ("signed_in", "signed_out" or "unknown"), and when. Null on every other source and before the first reading.
+   * The sign-in itself stays in agy's own file on the runner; nothing of it is stored here.
+   */
+  signinState: text("signin_state"),
+  signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
   createdAt: createdAt(),
 });
 

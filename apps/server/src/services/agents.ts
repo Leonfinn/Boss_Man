@@ -1,7 +1,7 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, harnessProviders, modelFitProblem, providerLabel, speakerNameProblem } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
 import { SCRUM_MASTER } from "./run-capabilities.js";
 import { giveBuiltinsToAgent } from "./skills.js";
@@ -59,12 +59,6 @@ type Notify = (n: { companyId: string; agentId: string | null; level: "note" | "
 type ModelCatalog = { runner: Record<string, { models: ModelChoice[]; observedAt?: string }>; api: Array<{ fundingSourceId: string; name: string; provider: string; models: ModelChoice[]; error: string | null }> };
 type Catalog = (companyId: string) => Promise<ModelCatalog>;
 
-/** Which funding providers can run on each harness; a mismatch would launch an agent that can't work. */
-const HARNESS_PROVIDERS: Record<string, readonly string[]> = {
-  claude: ["anthropic", "bedrock", "foundry", "gateway", "openrouter"],
-  codex: ["openai", "bedrock", "foundry", "gateway"],
-  opencode: FUNDING_PROVIDERS,
-};
 const labelConfig = (c: AgentModelConfig) => `Harness: ${harnessLabel(c.harness)} · Provider: ${c.provider ? providerLabel(c.provider) : "not set"} · Model: ${c.model || "default"} · Paid from: ${c.fundingSourceName || (c.fundingSourceId ? c.fundingSourceId : "not set")}`;
 
 /**
@@ -138,8 +132,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
     if (!source) throw new AgentError(422, "No funding source with that ID. Call model_options to see them.");
     if (source.provider !== provider) throw new AgentError(422, `${source.name} pays with ${providerLabel(source.provider)}, not ${providerLabel(provider)}. Pick a funding source whose provider matches.`);
-    const allowed = HARNESS_PROVIDERS[harness] ?? [];
-    if (!allowed.includes(provider)) throw new AgentError(422, `${harnessLabel(harness)} can't run on ${providerLabel(provider)}. Use ${allowed.map(providerLabel).join(", ")}, or choose OpenCode for this provider.`);
+    // The pairs are shared (BOS-3379): a Google subscription runs only on Antigravity, and Antigravity only on it.
+    const allowed = harnessProviders(harness);
+    if (harness === "antigravity" || provider === "google") {
+      const problem = harnessProviderProblem(harness, provider);
+      if (problem) throw new AgentError(422, problem);
+    } else if (!allowed.includes(provider)) throw new AgentError(422, `${harnessLabel(harness)} can't run on ${providerLabel(provider)}. Use ${allowed.map(providerLabel).join(", ")}, or choose OpenCode for this provider.`);
     if (!model) throw new AgentError(422, "Choose a model. Call model_options to see the models the harness and funding source offer.");
     // A model the account doesn't serve can't run, whatever lists are (or aren't) reported (BOS-477):
     // a DeepSeek model on a Claude account was the card that reached the owner before this check.

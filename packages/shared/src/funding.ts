@@ -1,7 +1,7 @@
 import { SECRET_KINDS, type SecretKind } from "./secrets.js";
 
 /** Who a funding source pays: the provider labels cost and quota, and picks which API lists models for API-key sources. */
-export const FUNDING_PROVIDERS = ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic"] as const;
+export const FUNDING_PROVIDERS = ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic", "google"] as const;
 export type FundingProvider = (typeof FUNDING_PROVIDERS)[number];
 export const FUNDING_KINDS = ["api_credit", "subscription", "usage_credits", "api_payg"] as const;
 
@@ -10,6 +10,7 @@ export const HARNESSES = [
   { value: "claude", label: "Claude Code" },
   { value: "codex", label: "Codex" },
   { value: "opencode", label: "OpenCode" },
+  { value: "antigravity", label: "Antigravity (Google)" },
 ] as const;
 export type Harness = (typeof HARNESSES)[number]["value"];
 /** The harnesses that load an agent's skills: Claude Code and OpenCode (BOS-2264). Codex doesn't, so a skill given to a Codex agent does nothing. */
@@ -27,8 +28,42 @@ export const PROVIDER_LABELS: Record<FundingProvider, string> = {
   openrouter: "OpenRouter",
   ollama: "Ollama",
   synthetic: "Synthetic",
+  google: "Google",
 };
 export const providerLabel = (value: string) => PROVIDER_LABELS[value as FundingProvider] ?? value;
+
+/**
+ * Which funding providers can run on each harness; a mismatch would launch an agent that can't work.
+ * A Google subscription runs only inside Google's own, unmodified Antigravity tool (`agy`), and that tool
+ * runs only on it (BOS-3379; Antigravity terms clause 6: the sign-in may not be used by any other
+ * harness, and agy may not be used as a model proxy for another agent loop). So `google` is on no other
+ * harness's list, OpenCode's included, and `antigravity` lists nothing else.
+ */
+export const HARNESS_PROVIDERS: Record<Harness, readonly FundingProvider[]> = {
+  claude: ["anthropic", "bedrock", "foundry", "gateway", "openrouter"],
+  codex: ["openai", "bedrock", "foundry", "gateway"],
+  opencode: FUNDING_PROVIDERS.filter((p) => p !== "google"),
+  antigravity: ["google"],
+};
+export const harnessProviders = (harness: string): readonly string[] => HARNESS_PROVIDERS[harness as Harness] ?? [];
+
+/** Why this harness can't run on this provider, in words for the Agents page; null when it can (or either is unset). */
+export function harnessProviderProblem(harness: string, provider: string): string | null {
+  if (!harness || !provider) return null;
+  if (harness === "antigravity" && provider !== "google") return `Antigravity (Google) runs only on a Google subscription, so it can't be paid from ${providerLabel(provider)}.`;
+  if (provider === "google" && harness !== "antigravity") return `A Google subscription runs only through Google's own Antigravity tool (Google's terms), so ${harnessLabel(harness)} can't use it. Pick the Antigravity (Google) harness.`;
+  if (!harnessProviders(harness).includes(provider)) return `${harnessLabel(harness)} can't run on ${providerLabel(provider)}.`;
+  return null;
+}
+
+/**
+ * Google's Antigravity allowance is per model group (BOS-3386: `agy usage` reports a 5-hour and a weekly
+ * window for "Gemini Models" and one pair for the other models agy offers, Claude and GPT). An agent's
+ * model is in the Gemini group when its id says gemini; anything else agy serves is in the partner group.
+ */
+export type AntigravityGroup = "gemini" | "partner";
+export const antigravityModelGroup = (model: string | null | undefined): AntigravityGroup => (!model || /gemini/i.test(model) ? "gemini" : "partner");
+export const ANTIGRAVITY_GROUP_LABELS: Record<AntigravityGroup, string> = { gemini: "Gemini models", partner: "Claude and GPT models" };
 
 /** OpenCode names a model with its provider as a prefix (`anthropic/claude-sonnet-4-5`), so drop a
  * leading `<provider>/` before judging the family. Another provider's prefix is left in place. */
@@ -232,6 +267,30 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     guide: "agents-and-models",
   },
   {
+    // BOS-3379: the one route Google's Antigravity terms allow. Nothing is pasted or saved: the owner signs in to
+    // Google's own agy tool on the runner from Settings → Funding, and the sign-in stays in agy's own file there.
+    id: "google-plan",
+    name: "Google AI subscription (Antigravity)",
+    cost: "Fixed monthly",
+    needs: "browser",
+    kind: "subscription",
+    provider: "google",
+    secret: null,
+    harness: "antigravity",
+    valueStarts: null,
+    steps: null,
+    command: null,
+    signIn: {
+      tool: "Antigravity (Google's agy)",
+      installUrl: "https://antigravity.google/",
+      site: "Settings → Funding → Add funding source → Google subscription, then Sign in: open Google's link on any device, sign in with a personal Google Account and paste the code back",
+      url: "https://antigravity.google/",
+      checked: "not yet confirmed",
+      note: "Boss Man installs Google's agy tool on the runner itself; the sign-in stays in agy's own file there and is never sent to the server.",
+    },
+    guide: "agents-and-models",
+  },
+  {
     id: "other",
     name: "Other API provider",
     cost: "Pay as you go",
@@ -296,9 +355,11 @@ export function connectValueHint(option: ConnectOption): string | null {
   return option.secret && option.valueStarts ? `${option.secret.kind === "claude_oauth_token" ? "The token" : "The key"} starts with "${shownStart(option.valueStarts)}".` : null;
 }
 
-/** A subscription is a Claude, ChatGPT, Ollama Cloud or Synthetic plan, so only those providers can have one. */
+/** A subscription is a Claude, ChatGPT, Ollama Cloud, Synthetic or Google AI plan, so only those providers can have one. */
 export function fundingComboError(kind: string, provider: string): string | null {
-  if (kind === "subscription" && provider !== "anthropic" && provider !== "openai" && provider !== "ollama" && provider !== "synthetic") return "A subscription can only be Anthropic (Claude Pro/Max), OpenAI (ChatGPT plan), Ollama (Ollama Cloud plan) or Synthetic (standard plan). Use an API kind for this provider.";
+  if (kind === "subscription" && provider !== "anthropic" && provider !== "openai" && provider !== "ollama" && provider !== "synthetic" && provider !== "google") return "A subscription can only be Anthropic (Claude Pro/Max), OpenAI (ChatGPT plan), Ollama (Ollama Cloud plan), Synthetic (standard plan) or Google (Google AI plan, through Antigravity). Use an API kind for this provider.";
+  // BOS-3379: Google is reached only through a signed-in agy on the runner; there is no Google API key route here.
+  if (provider === "google" && kind !== "subscription") return "Google can only be added as a subscription: agents run on it through Google's own Antigravity tool, signed in on the runner.";
   return null;
 }
 

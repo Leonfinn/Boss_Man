@@ -37,7 +37,7 @@ describe("providerLabel (BOS-3006)", () => {
   });
 
   it("returns an unknown value unchanged", () => {
-    expect(providerLabel("google")).toBe("google");
+    expect(providerLabel("azure")).toBe("azure");
     expect(providerLabel("")).toBe("");
     expect(providerLabel("Bedrock")).toBe("Bedrock");
   });

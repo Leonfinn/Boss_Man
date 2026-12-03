@@ -17,6 +17,7 @@ import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpenco
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
+import { Antigravity } from "./antigravity.js";
 import { assertSeparateStore, gateStoreDir, storeEnv } from "./store.js";
 import { safeRunnerToken } from "./token.js";
 import { Workspaces } from "./workspace.js";
@@ -124,7 +125,12 @@ function claudePackAdapterVersion(): string | undefined {
     return undefined;
   }
 }
+// BOS-3379: Google's agy tool. Nothing is downloaded and no reading is taken until the owner signs in to Google from
+// Settings → Funding; after that it is read every 10 minutes. A run folder left by a crash holds an old run token: cleared.
+const antigravity = new Antigravity({ root: path.join(dataDir, "antigravity"), emit: (reading) => connection.emit(reading), log });
+antigravity.clearRunDirs();
 const sessions = new SessionManager({
+  antigravity,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
   emit: (event) => connection.emit(event),
@@ -175,6 +181,7 @@ connection = new RunnerConnection({
 const interrupted = sessions.recoverInterrupted();
 if (interrupted.length) log(`reported ${interrupted.length} interrupted run(s) for recovery`);
 connection.start();
+if (antigravity.installed()) antigravity.startTimer();
 // The network guard proves itself: a connect to our own gateway must be refused at once (DR-049 point 2).
 // Reported with the sandbox report at start and every 5 minutes.
 // BOS-1362: the launcher connects the runner's network only after the guard loads, so the first probe waits
