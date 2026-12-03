@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ATTACH_FIRST, figureText, HARNESSES, harnessLabel, modelFitProblem, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type StepPiece, type StepSource } from "@boss-man/shared";
+import { ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
+/** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
+type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
 import { art } from "../brand";
 import { copyText } from "../clipboard";
 import { CommandBlock } from "../components/CommandBlock";
@@ -493,12 +495,35 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   // Once answered, show what actually landed (the owner's Edit values), not the CEO's proposal.
   const proposed = d.context?.applied?.config ?? d.context?.proposed;
   const [form, setForm] = useState<ModelConfigView>(proposed ?? { harness: "claude", provider: "anthropic", model: "", fundingSourceId: "" });
+  // A move from a plan to pay as you go asks for one more press before it saves (BOS-3335).
+  const [confirmPayg, setConfirmPayg] = useState(false);
+  // The sources' model lists, so a source on a gateway or an API key can be judged by what it serves (BOS-3335).
+  const listed = usePoll((signal) => (d.companyId ? api<ModelLists>(`/api/companies/${d.companyId}/models`, { signal }).catch(() => ({ runner: {}, api: [] })) : Promise.resolve({ runner: {}, api: [] })), 300_000, `model-change-models-${d.id}`);
   if (!before || !proposed) return null;
   const fitProblem = modelFitProblem(form.harness, form.provider, form.model);
   // BOS-3384: the proposed (or, while editing, the edited) setup, checked for a price before the owner approves.
   const checked = editing ? form : proposed;
   const unpriced = unpricedModelWarning(checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.kind : undefined, checked.model);
   const paidFrom = (c: ModelConfigView) => c.fundingSourceName ?? sources.data?.find((s) => s.id === c.fundingSourceId)?.name ?? c.fundingSourceId;
+  // The same automatic pick as the Agents page (BOS-3335): the model lists the sources that can pay for it, one is set, several
+  // are a short list, none says so and blocks saving.
+  const fits: FundingFit[] = (sources.data ?? []).map((s) => {
+    const models = listed.data?.api?.find((a) => a.fundingSourceId === s.id)?.models.map((m) => m.value) ?? [];
+    return { id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank ?? null, ...(s.kind === "subscription" ? { accountsForModels: true } : {}), ...(models.length ? { models } : {}) };
+  });
+  const nowFits = fitsFundingSources(form.harness, form.model, fits, form.fundingSourceId || null);
+  const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
+  const beforeFit = fits.find((s) => s.id === before.fundingSourceId) ?? null;
+  // No source can pay: only when there are sources to judge by (BOS-3335).
+  const noSource = fits.length > 0 && !!form.model.trim() && !picked;
+  const pickLine = fundingPickLine(nowFits, picked, beforeFit, form.model);
+  const needsPayg = movesToPayAsYouGo(beforeFit, picked);
+  const moveTo = (next: Partial<ModelConfigView>) => {
+    const merged = { ...form, ...next };
+    const pick = fitsFundingSources(merged.harness, merged.model, fits, merged.fundingSourceId || null)[0];
+    setForm({ ...merged, ...(pick ? { fundingSourceId: pick.id, provider: pick.provider } : {}) });
+    setConfirmPayg(false);
+  };
   const rows: Array<[string, string, string]> = [
     ["Harness", harnessLabel(before.harness), harnessLabel(proposed.harness)],
     ["Provider", providerLabel(before.provider), providerLabel(proposed.provider)],
@@ -536,14 +561,19 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
           style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}
           onSubmit={(e) => {
             e.preventDefault();
-            if (fitProblem) return;
-            onSubmit({ harness: form.harness, provider: form.provider, model: form.model, fundingSourceId: form.fundingSourceId });
+            if (fitProblem || noSource) return;
+            // Never move from a plan to pay as you go without a second press (BOS-3335).
+            if (needsPayg && !confirmPayg) {
+              setConfirmPayg(true);
+              return;
+            }
+            onSubmit({ harness: form.harness, provider: form.provider, model: form.model, fundingSourceId: picked?.id ?? form.fundingSourceId });
           }}
         >
           <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))" }}>
             <div className="field">
               <label htmlFor={`mc-harness-${d.id}`}>Harness</label>
-              <select id={`mc-harness-${d.id}`} value={form.harness} onChange={(e) => setForm({ ...form, harness: e.target.value, model: "" })}>
+              <select id={`mc-harness-${d.id}`} value={form.harness} onChange={(e) => moveTo({ harness: e.target.value, model: "" })}>
                 {HARNESSES.map((h) => (
                   <option key={h.value} value={h.value}>{h.label}</option>
                 ))}
@@ -551,7 +581,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             </div>
             <div className="field">
               <label htmlFor={`mc-provider-${d.id}`}>Provider</label>
-              <select id={`mc-provider-${d.id}`} value={form.provider} onChange={(e) => setForm({ ...form, provider: e.target.value })}>
+              <select id={`mc-provider-${d.id}`} value={form.provider} onChange={(e) => moveTo({ provider: e.target.value })}>
                 {(sources.data ?? []).map((s) => s.provider).filter((p, i, all) => all.indexOf(p) === i).map((p) => (
                   <option key={p} value={p}>{providerLabel(p)}</option>
                 ))}
@@ -559,24 +589,34 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             </div>
             <div className="field">
               <label htmlFor={`mc-model-${d.id}`}>Model</label>
-              <input id={`mc-model-${d.id}`} className="mono" required value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} />
+              <input id={`mc-model-${d.id}`} className="mono" required value={form.model} onChange={(e) => moveTo({ model: e.target.value })} />
             </div>
             <div className="field">
               <label htmlFor={`mc-funding-${d.id}`}>Paid from</label>
-              <select
-                id={`mc-funding-${d.id}`}
-                required
-                value={form.fundingSourceId}
-                onChange={(e) => {
-                  const source = sources.data?.find((s) => s.id === e.target.value);
-                  setForm({ ...form, fundingSourceId: e.target.value, ...(source ? { provider: source.provider } : {}) });
-                }}
-              >
-                <option value="">Choose a funding source</option>
-                {(sources.data ?? []).map((s) => (
-                  <option key={s.id} value={s.id}>{s.name} ({providerLabel(s.provider)})</option>
-                ))}
-              </select>
+              {nowFits.length > 1 ? (
+                <select
+                  id={`mc-funding-${d.id}`}
+                  required
+                  value={picked?.id ?? ""}
+                  onChange={(e) => {
+                    const source = sources.data?.find((s) => s.id === e.target.value);
+                    setForm({ ...form, fundingSourceId: e.target.value, ...(source ? { provider: source.provider } : {}) });
+                    setConfirmPayg(false);
+                  }}
+                >
+                  {nowFits.map((s) => (
+                    <option key={s.id} value={s.id}>{s.name} ({providerLabel(s.provider)})</option>
+                  ))}
+                </select>
+              ) : (
+                <p id={`mc-funding-${d.id}`} style={{ margin: 0 }}>{picked?.name ?? "No funding source"}</p>
+              )}
+              {pickLine && (
+                <small className={nowFits.length ? "muted" : "error"} role="status">
+                  {pickLine}
+                  {needsPayg && !confirmPayg && ` This moves from ${beforeFit?.name} to ${picked?.name}, pay as you go: you pay for the time they work. Press Save again to confirm.`}
+                </small>
+              )}
             </div>
           </div>
           {/* The same check the server makes, shown before saving so a model this account can't serve is clear (BOS-477). */}
@@ -584,7 +624,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             <p className="error" role="alert">{fitProblem}</p>
           )}
           <div className="actions">
-            <button type="submit" className="btn primary" disabled={busy || !form.model || !form.fundingSourceId || !!fitProblem}>Save and approve</button>
+            <button type="submit" className="btn primary" disabled={busy || !form.model || noSource || !!fitProblem}>Save and approve</button>
             <button type="button" className="btn" onClick={onCancel}>Cancel</button>
           </div>
           <small className="muted">The same checks apply as when the CEO proposed it. The change takes effect between runs.</small>

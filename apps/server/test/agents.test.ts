@@ -5,7 +5,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { AGENT_TEMPLATES } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { teamCostLine } from "../src/services/agents.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -162,6 +162,49 @@ describe("the Agents tab (R62)", () => {
     const model = history.find((h) => h.c.field === "model")!;
     await c.req("PATCH", `/api/agents/${eng.id}`, { model: "claude-sonnet-5-5" });
     expect((await c.req("POST", `/api/agent-changes/${model.c.id}/undo`)).statusCode).toBe(409);
+  });
+
+  it("undoing a plan-to-payg funding change goes back to the plan without a dead end (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [plan] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    const [payg] = await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_payg", provider: "anthropic" }).returning();
+    // It starts on the plan, then the owner moves it to pay-as-you-go with the second press.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: plan!.id }).where(eq(agents.id, eng.id));
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { fundingSourceId: payg!.id })).statusCode).toBe(409);
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { fundingSourceId: payg!.id, confirmFunding: true })).statusCode).toBe(200);
+    // Undoing that change is the owner's own act, so it goes straight back to the plan, not a raw 409.
+    const funding = ((await c.req("GET", `/api/agents/${eng.id}/history`)).json() as Array<{ c: { id: string; field: string; before: unknown; after: unknown } }>).find((h) => h.c.field === "funding")!;
+    expect(funding.c).toMatchObject({ before: plan!.id, after: payg!.id });
+    expect((await c.req("POST", `/api/agent-changes/${funding.c.id}/undo`)).statusCode).toBeLessThan(300);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ fundingSourceId: plan!.id });
+  });
+
+  it("refuses a pick when no source can pay for the model, instead of returning a source that cannot (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    // Only an OpenAI source: a Claude model can't be paid for by it, so a save that would need one is refused plainly.
+    await c.db.insert(fundingSources).values({ name: "OpenAI API", kind: "api_credit", provider: "openai" });
+    const [synthetic] = await c.db.insert(fundingSources).values({ name: "Synthetic", kind: "subscription", provider: "synthetic" }).returning();
+    await c.db.update(agents).set({ agentKind: "opencode", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic!.id }).where(eq(agents.id, eng.id));
+    // The model moves to a Claude one no source can pay for: the re-pick refuses instead of leaving the wrong source.
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { model: "claude-opus-4-5", agentKind: "claude" });
+    expect(r.statusCode).toBe(422);
+    expect(r.json().message).toContain("Settings → Funding");
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic!.id });
+  });
+
+  it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [fund] = await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_payg", provider: "anthropic" }).returning();
+    // Stored on a pay-as-you-go source; a model-only change keeps it (no subscription to move off), and undo must not re-pick it.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: fund!.id }).where(eq(agents.id, eng.id));
+    await c.req("PATCH", `/api/agents/${eng.id}`, { model: "claude-sonnet-4-5" });
+    const history = (await c.req("GET", `/api/agents/${eng.id}/history`)).json() as Array<{ c: { id: string; field: string } }>;
+    const model = history.find((h) => h.c.field === "model")!;
+    expect((await c.req("POST", `/api/agent-changes/${model.c.id}/undo`)).statusCode).toBeLessThan(300);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "claude-opus-4-5", fundingSourceId: fund!.id });
   });
 
   it("retires an agent: its open tickets and watches are freed, it can't get new work, and undo rehires it", async () => {
