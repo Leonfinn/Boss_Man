@@ -143,11 +143,16 @@ describe("historyReason (BOS-3435)", () => {
     expect(historyReason(row({ result: "rolled_back" }))).toBe("Boss Man recorded: the build failed");
     expect(historyReason(row({ result: "rejected" }))).toBe("Boss Man recorded: the build failed");
   });
-  it("shows nothing when there is no message, or the row did not fail", () => {
-    expect(historyReason(row({ message: null }))).toBeNull();
-    expect(historyReason(row({ message: "  \n " }))).toBeNull();
-    expect(historyReason(row({ result: "deployed" }))).toBeNull();
-    expect(historyReason(row({ result: "replaced" }))).toBeNull();
+  it("a failed row with no recorded message says so instead of showing nothing", () => {
+    expect(historyReason(row({ message: null }))).toBe("No reason was recorded");
+    expect(historyReason(row({ message: "  \n ", result: "rolled_back" }))).toBe("No reason was recorded");
+  });
+  it("shows nothing on a row that did not fail (Live, Done, Replaced, Waiting for you, Waiting, Cancelled)", () => {
+    for (const result of ["deployed", "nothing_new", "replaced", "by_hand", "cancelled", "not_sent", "unknown", null]) {
+      expect(historyReason(row({ result, message: "some text" }))).toBeNull();
+      expect(historyReason(row({ result, message: null }))).toBeNull();
+    }
+    expect(historyReason(row({ target: "runner", result: "deployed", message: "ok" }))).toBeNull();
     expect(historyReason(row({ result: "rejected", message: "Commit abc123 is not on main any more" }))).toBeNull();
   });
   it("keeps the whole text of raw tool output and folds line breaks into one line", () => {

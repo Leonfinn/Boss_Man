@@ -125,8 +125,9 @@ describe.skipIf(!browser)("Recent updates: the recorded reason in a real browser
         expect(back.shownText).toBe("Boss Man recorded: The new version did not answer, so the old one was put back.");
         // The long one is cut on every device, so a tap has something to show (the phone may cut the short one too).
         expect(failed.clipped).toBe(true);
-        // Nothing recorded, or not a failure: no line at all.
-        expect(bare.hasReason).toBe(false);
+        // Nothing recorded: the line says so. Not a failure: no line at all.
+        expect(bare.shownText).toBe("No reason was recorded");
+        expect(bare.inside).toBe(true);
         expect(live.hasReason).toBe(false);
 
         // A tap on the line opens the whole recorded text on as many lines as it needs, still inside the row.

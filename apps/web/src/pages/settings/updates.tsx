@@ -599,7 +599,8 @@ export const historyWhat = (r: HistoryRow) => (r.target === "runner" ? "Runners,
 export function historyReason(r: HistoryRow): string | null {
   const failed = r.result === "failed" || r.result === "rolled_back" || (r.result === "rejected" && !isReplaced(r.message));
   const text = (r.message ?? "").replace(/\s+/g, " ").trim();
-  return failed && text ? `Boss Man recorded: ${text}` : null;
+  if (!failed) return null;
+  return text ? `Boss Man recorded: ${text}` : "No reason was recorded";
 }
 
 /** P20: the recorded reason under a Failed or Switched back row: one line cut with an ellipsis, and a tap opens the whole text (no hover-only text). */
