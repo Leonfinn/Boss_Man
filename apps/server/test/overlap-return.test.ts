@@ -105,6 +105,49 @@ describe("a lifted same-file hold goes back to review by itself (BOS-3143)", () 
   });
 });
 
+describe("BOS-3414: a hold behind a reopened ticket waits for its new merge, not its old one", () => {
+  const line = (id: string) => ({ id, companyId: ctx.co.company.id });
+  /** A merged an hour ago, was reopened, and was approved again at `approvedAt`: its stored merge commit is the old one. */
+  async function reopenedBlocker(approvedAt: Date) {
+    const { a, b } = await held();
+    const mergedAt = new Date(approvedAt.getTime() - 60 * 60_000);
+    await ctx.db.update(tickets).set({ mergeCommit: "old1234", mergedAt }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, line(a.id), { event: "merged", commit: "old1234" }, mergedAt);
+    await lineEvent(ctx.db, line(a.id), { event: "approved", by: "Rex" }, approvedAt);
+    return { a, b };
+  }
+
+  it("stays held while the blocker waits in the line again: every sweep pass leaves it Blocked, with no return, wake or settle", async () => {
+    const { b } = await reopenedBlocker(new Date());
+    const { openBlockers } = await import("../src/services/ticket-links.js");
+    for (let i = 0; i < 3; i++) {
+      expect(await openBlockers(ctx.db, b.id)).toHaveLength(1);
+      expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(false);
+      expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(false);
+    }
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await unblocked(b.id)).toEqual([]);
+    expect(await lineEvents(b.id)).toEqual([]);
+    expect(settled).toEqual([]);
+  });
+
+  it("is released once the blocker's new merge lands, and not before its merge time is recorded", async () => {
+    const { a, b } = await reopenedBlocker(new Date(Date.now() - 5 * 60_000));
+    // The landing: the merge commit and time are stored, then the release runs (the line's "merged" row comes after).
+    await ctx.db.update(tickets).set({ mergeCommit: "new5678", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(true);
+    expect((await row(b.id)).systemState).not.toBe("blocked");
+  });
+
+  it("a blocker that merged once and left the line without a new approval still counts as merged", async () => {
+    const { a, b } = await held();
+    await ctx.db.update(tickets).set({ mergeCommit: "old1234", mergedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, line(a.id), { event: "merged", commit: "old1234" }, new Date(Date.now() - 60 * 60_000));
+    const { openBlockers } = await import("../src/services/ticket-links.js");
+    expect(await openBlockers(ctx.db, b.id)).toEqual([]);
+  });
+});
+
 describe("BOS-3327: a held branch whose update number clashed is renumbered on release", () => {
   it("adopted: the branch was renumbered, so the ticket is not returned by itself; a note and a record name the numbers", async () => {
     const { a, b } = await held();
