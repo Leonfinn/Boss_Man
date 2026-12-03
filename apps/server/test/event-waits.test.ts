@@ -14,10 +14,14 @@ import { issueRunToken } from "../src/mcp.js";
 
 const clients: Client[] = [];
 let ctx: Awaited<ReturnType<typeof setup>>;
+/** Set by the tests that step Boss Man's own clock (the server's `now`); null: the real time. */
+let clock: Date | null = null;
+const MASTER = { version: 1 as const, key: randomBytes(32) };
+const appOptions = { master: MASTER, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock ?? new Date() };
 
 async function setup() {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  const built = await buildApp({ db, ...appOptions });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -31,6 +35,7 @@ async function setup() {
 }
 
 beforeEach(async () => {
+  clock = null;
   ctx = await setup();
 });
 afterEach(async () => {
@@ -47,8 +52,8 @@ async function agent(agentId: string) {
   clients.push(c);
   return c;
 }
-const working = async (title = "Waiting ticket") => {
-  const t = await ctx.work.createTicket(ctx.p.id, { title, assigneeAgentId: ctx.co.ceo.id });
+const working = async (title = "Waiting ticket", assigneeAgentId = ctx.co.ceo.id) => {
+  const t = await ctx.work.createTicket(ctx.p.id, { title, assigneeAgentId });
   await ctx.work.updateTicket(t.id, { state: "in_progress" });
   // The agent's in-progress limit may leave a later ticket in ready; the wait only needs a ticket that is being worked.
   await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, t.id));
@@ -269,5 +274,71 @@ describe("each event, read from stored rows only (no memory: a fresh pass finds 
     expect(await eventWaitsPass(ctx.db, new Date(), async () => ({ outcome: "dropped" }))).toBe(0);
     expect((await waitsOf(t.id))[0]!.closedAt).toBeNull();
     expect(await eventWaitsPass(ctx.db, new Date(), fakeWake)).toBe(1);
+  });
+});
+
+const MIN = 60_000;
+/** Steps Boss Man's clock by `minutes` in 10-minute passes, running the slow pass and the ledger pass each time, as the server does. */
+async function passesFor(minutes: number) {
+  for (let m = 0; m < minutes; m += 10) {
+    clock = new Date(clock!.getTime() + 10 * MIN);
+    await ctx.scheduler.slow();
+    await ctx.ledger.pass();
+  }
+}
+
+describe("over time and across a restart (criteria 1, 2 and 4)", () => {
+  it("the event comes first: the agent is woken then, and nothing wakes it at the booked time", async () => {
+    clock = new Date();
+    const t = await working();
+    const me = await agent(ctx.co.ceo.id);
+    await wait(me, t.id, { event: "reply", from: "Morph" }, { inMinutes: 120 });
+    await passesFor(30);
+    expect(await wakesOf(t.id, EVENT_ARRIVED_REASON)).toHaveLength(0);
+    await ctx.db.insert(ticketMessages).values({ companyId: ctx.co.company.id, ticketId: t.id, author: "agent", agentId: ctx.peer.id, text: "answer", createdAt: new Date(clock.getTime() + MIN) });
+    await passesFor(10);
+    expect(await wakesOf(t.id, EVENT_ARRIVED_REASON)).toHaveLength(1);
+    // Past the booked 120 minutes, and on to 6 hours: no timed wake, no fault.
+    await passesFor(6 * 60);
+    expect(await wakesOf(t.id, "check due")).toHaveLength(0);
+    expect(await wakesOf(t.id, EVENT_ARRIVED_REASON)).toHaveLength(1);
+    expect(await faults()).toHaveLength(0);
+  });
+
+  it("the deadline passes with the event missing: one fault to the waiting agent, then no further wake over 6 hours of passes", async () => {
+    clock = new Date();
+    const t = await working("Waits on Morph", ctx.peer.id);
+    const me = await agent(ctx.peer.id);
+    expect(textOf(await wait(me, t.id, { event: "reply", from: "owner" }, { inMinutes: 60 }))).toContain("a reply from owner");
+    await passesFor(6 * 60);
+    expect(await faults()).toHaveLength(1);
+    // The waiting agent is told once (the fault wake), and never woken on a clock for the wait.
+    expect((await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, ctx.peer.id), eq(wakes.reason, "fault")))).length).toBe(1);
+    expect(await wakesOf(t.id, "check due")).toHaveLength(0);
+    expect(await wakesOf(t.id, EVENT_ARRIVED_REASON)).toHaveLength(0);
+    const wakeCount = (await ctx.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).length;
+    await passesFor(6 * 60);
+    expect((await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.agentId, ctx.peer.id)))).length).toBeLessThanOrEqual(wakeCount);
+    expect(await faults()).toHaveLength(1);
+  });
+
+  it("a wait booked before a server restart still wakes on its event after it", async () => {
+    const t = await working();
+    const me = await agent(ctx.co.ceo.id);
+    await wait(me, t.id, { event: "reply", from: "Morph" });
+    // The server stops: its app and every connection go. The database (the stored wait) stays.
+    await Promise.all(clients.splice(0).map((c) => c.close()));
+    await ctx.app.close();
+    const restarted = await buildApp({ db: ctx.db, ...appOptions });
+    try {
+      expect((await waitsOf(t.id)).filter((w) => !w.closedAt)).toHaveLength(1);
+      await restarted.scheduler.slow();
+      expect(await wakesOf(t.id, EVENT_ARRIVED_REASON)).toHaveLength(0);
+      await reply(t.id, ctx.peer.id);
+      await restarted.scheduler.slow();
+      expect(await wakesOf(t.id, EVENT_ARRIVED_REASON)).toHaveLength(1);
+    } finally {
+      await restarted.app.close();
+    }
   });
 });
