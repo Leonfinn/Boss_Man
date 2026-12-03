@@ -69,6 +69,7 @@ import type { alertLadder } from "./services/alert-ladder.js";
 import type { retroService } from "./services/retro.js";
 import { sizingGuideText } from "./services/sizing.js";
 import { getHold, WRAP_UP } from "./services/maintenance.js";
+import { oldestCompany, serverCompany } from "./services/server-company.js";
 import { ownerTextReceiptRefusal } from "./services/host-fact-gate.js";
 import { ownerFactAnswered, ownerFactHeldLive, recordHeadLine, type GitTokenProbe, ownerSetupFacts, usesOwnerSetupToken } from "./services/owner-record.js";
 import { cleanSummary, SUMMARY_MAX } from "./services/phone-approve.js";
@@ -906,8 +907,10 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         if (input.action === "release_hold" || input.action === "link_hold") {
           // BOS-2554 (DR-076 A): the self-deploy cards belong to Boss Man's home company (the oldest), as in self-deploy.ts.
           // The CEO links the hold to the diagnosing ticket; the CEO or that ticket's assignee releases it (owner-holds.ts).
-          const [home] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
-          if (home?.id !== scope.companyId) return fail("Only Boss Man's own company holds its update cards.");
+          // BOS-3461: the cards go to the company the owner chose to look after the server; the oldest company is still
+          // accepted, so a hold raised there before the owner chose another can still be linked and released.
+          const holders = [await serverCompany(db), await oldestCompany(db)];
+          if (!holders.includes(scope.companyId)) return fail("Only the company that looks after this server (Settings → Server and runner → This server) holds its update cards.");
           const [me] = scope.agentId ? await db.select({ name: agents.name, role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
           const isCeo = me?.role === "ceo";
           if (input.action === "link_hold") {

@@ -28,6 +28,7 @@ import { runnerImageCommit, runnerOnlyTickets } from "./runner-image.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { withStagingLock } from "./staging-lock.js";
 import { runnerUpdateNeed, wakeCeoIfRunnerNeedUnknown, type RunnerNeed } from "./runner-update-need.js";
+import { oldestCompany, serverCeo, serverCompany } from "./server-company.js";
 import { anyLeft, DEPLOYER_BY_DEPLOY, handStepsLeft, leftNames, leftSentence, newerCardLine, type HandEvidence, type HandLeft } from "./hand-steps-left.js";
 
 type SelfDeployContext = Extract<DecisionContext, { type: "self_deploy" }>;
@@ -341,10 +342,19 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return skip;
   };
 
-  /** Boss Man itself belongs to no company, but a decision needs one: the oldest. */
-  async function homeCompany() {
-    const [c] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
-    return c?.id ?? null;
+  /**
+   * BOS-3461: Boss Man itself belongs to no company, but a card needs one: the company the owner chose to look after
+   * this server (server-company.ts), the oldest by default. Every card, ticket and CEO wake here goes there.
+   */
+  async function cardCompany() {
+    return serverCompany(db, { notify: deps.notify });
+  }
+  /**
+   * BOS-3461: Boss Man's own repo, whose merges and runner image these reads describe. It stays the oldest company
+   * whatever the owner chose for cards: the choice is about who gets alerts, not which code goes live.
+   */
+  async function repoCompany() {
+    return oldestCompany(db);
   }
 
   /** BOS-1805: wakes the home company's CEO with `note` (an owner's approved update that left the server unchanged). False when there is no one to wake. */
@@ -357,10 +367,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
 
   async function homeCeo() {
-    const companyId = await homeCompany();
-    if (!companyId) return null;
-    const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-    return ceo ? { ...ceo, companyId } : null;
+    return serverCeo(db, { notify: deps.notify });
   }
 
   /**
@@ -707,7 +714,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    * Returns the problem that stops it being raised now (`blocked`), or the new card.
    */
   async function raiseRunner(commit: string, fromCommit: string, a: Available | null, opts: { again?: boolean; requested?: boolean; askAnyway?: boolean } = {}): Promise<{ blocked: string } | { row: typeof decisions.$inferSelect } | null> {
-    const companyId = await homeCompany();
+    const companyId = await repoCompany();
     if (!companyId) return null;
     // BOS-1805: runners are only ever built from the commit the server runs (BOS-947), so a card for any other commit
     // would promise an image the host never builds. Live is what the host reports or what release-log recorded (a
@@ -743,7 +750,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
 
   /** Withdraws every open runner card but `keepId`, with the plain "replaced by a newer one" reason (BOS-1010 rule 7). */
   async function withdrawOtherRunnerCards(keepId: string, commit: string, keepOwnerAsks = false) {
-    const companyId = await homeCompany();
+    const companyId = await cardCompany();
     if (!companyId) return;
     const why = replacedWhy(commit);
     const now = new Date();
@@ -800,7 +807,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    */
   async function runnerUpdateFixCheck(): Promise<{ refusal: string | null; note: string | null }> {
     const none = { refusal: null, note: null };
-    const companyId = await homeCompany();
+    const companyId = await repoCompany();
     if (!companyId) return none;
     const rows = await db
       .select({ number: tickets.number, mergeCommit: tickets.mergeCommit, prefix: companies.ticketPrefix })
@@ -846,10 +853,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
 
   /** Raises the decision for a commit. `again` lets the owner be asked about one they already put off; `requested` marks the button's card (DR-042 point 5). */
   async function raise(target: "server" | "runner", commit: string, fromCommit: string, a: Available | null, again = false, requested = false, pair: { phone?: boolean; afterPhone?: string } = {}) {
-    const companyId = await homeCompany();
-    if (!companyId) return null;
+    // BOS-3461: the card goes to the company the owner chose; the tickets it names are Boss Man's own (the repo company).
+    const companyId = await cardCompany();
+    const repo = await repoCompany();
+    if (!companyId || !repo) return null;
     // DR-042 point 5: the runner card names the live tickets whose only step is the runner update, kept as a list.
-    const runnerTickets = target === "runner" ? (await runnerOnlyTickets(db, companyId, commit)).map((t) => ({ ticketId: t.ticketId, title: t.title })) : [];
+    const runnerTickets = target === "runner" ? (await runnerOnlyTickets(db, repo, commit)).map((t) => ({ ticketId: t.ticketId, title: t.title })) : [];
     // The button still raises its card when no runner update is needed (the owner may know of a runner fault), but says
     // so in the one answer's words (BOS-1648), and says "can't tell" with its reason when that is the answer.
     const need = target === "runner" && requested ? await runnerNeed(a) : null;
@@ -994,7 +1003,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // BOS-1805: a runner card is headed only by fixes its image will contain: merged at or before `commit` (the live
     // commit it is built from) and not yet in the runners. Never by the server offer's range (18 Nov: a runner card for
     // 84aa64cc was headed with BOS-1762, merged later as 7704a0c6, so the owner's rebuild changed nothing).
-    const urgent = target === "server" ? await urgentFor(a) : await urgentFor(null, [...runnerTickets.map((t) => t.ticketId), ...(await runnerLiveFixes(companyId, commit))]);
+    const urgent = target === "server" ? await urgentFor(a) : await urgentFor(null, [...runnerTickets.map((t) => t.ticketId), ...(await runnerLiveFixes(repo, commit))]);
     // (BOS-551) A server update restarts Boss Man, which resets anything a reading on the owner's queue
     // would measure. Point the update card at the open owner cards a restart would disturb: a card the
     // raising agent marked `resetsOnRestart`, and a hand-apply to-do that isn't itself a server or runner
@@ -1091,10 +1100,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // covered by this newer card — applying the newer commit brings the older one's changes in too. So it is
       // cleared with a note naming the new card, instead of sitting beside it. A to-do for the same commit is left
       // alone (the new card is the same update, not a newer one). A runner to-do is left alone: it is its own thing.
+      // BOS-3461: any company, as openFor() reads: one raised before the owner chose another company is still covered.
       const todos = await db
         .select({ id: decisions.id, context: decisions.context })
         .from(decisions)
-        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
+        .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
       const includes = carried.length ? ` It includes ${carried.join("; ")}.` : "";
       const newerLabel = `Apply update ${short(commit)} on the machine that runs Boss Man`;
       for (const t of todos) {
@@ -1275,7 +1285,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
 
   /** Whether the live runner image was built from `commit` or a merge after it (BOS-764). False when the image's commit isn't recorded. */
   async function imageHas(commit: string | null | undefined) {
-    const companyId = await homeCompany();
+    const companyId = await repoCompany();
     if (!companyId || !commit) return false;
     return commitIsLive(db, companyId, commit, "runner");
   }
@@ -1286,10 +1296,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    * but only from the background pass (`wake: true`): reading the status page must not queue a run as a side effect.
    */
   async function runnerNeed(a: Available | null, opts: { wake?: boolean } = {}): Promise<RunnerNeed | null> {
-    const companyId = await homeCompany();
+    const companyId = await repoCompany();
     if (!companyId) return null;
     const need = await runnerUpdateNeed(db, companyId, { liveFallback: a?.deployed ?? null });
-    if (opts.wake) await wakeCeoIfRunnerNeedUnknown(db, companyId, need, deps.wake).catch((err: Error) => deps.log?.(`self-deploy: waking the CEO about the runner answer failed: ${err.message}`));
+    // BOS-3461: the answer is about Boss Man's own repo; the CEO woken about a "can't tell" is the one looking after the server.
+    if (opts.wake) await wakeCeoIfRunnerNeedUnknown(db, companyId, need, deps.wake, (await cardCompany()) ?? companyId).catch((err: Error) => deps.log?.(`self-deploy: waking the CEO about the runner answer failed: ${err.message}`));
     return need;
   }
 
@@ -1303,7 +1314,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const open = await openFor("runner");
     const due = await getSetting<RunnerDue>(RUNNER_DUE);
     if (!open.length && !due?.needs) return;
-    const companyId = await homeCompany();
+    const companyId = await repoCompany();
     const image = companyId ? await runnerImageCommit(db, companyId) : null;
     if (!companyId || !image) return;
     const order = need?.state === "not_needed" ? await allMergeOrder(db, companyId) : [];
@@ -1403,7 +1414,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (s?.result === "running") return null;
     const last = await getSetting<LastServer>(LAST_SERVER);
     if (last?.result === "deployed" && isSha(last.to)) return last.to;
-    const companyId = await homeCompany();
+    const companyId = await repoCompany();
     const recorded = companyId ? (await liveServerRecord(db, companyId)).live : null;
     return recorded && isSha(recorded) ? recorded : null;
   }
@@ -1668,8 +1679,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const held = old && old.offer !== false;
       // DR-042 point 5: no runner change in this update, but a live ticket whose only step is the runner update has a
       // merge the runners lack: that ticket on its own sets the offer. Its newest merge is what the runners must have.
-      const companyId = await homeCompany();
-      const onlyTickets = companyId && s.to_commit ? await runnerOnlyTickets(db, companyId, s.to_commit) : [];
+      const companyId = await repoCompany();
+      const onlyTickets =companyId && s.to_commit ? await runnerOnlyTickets(db, companyId, s.to_commit) : [];
       const ticketNeeds = onlyTickets.at(-1)?.mergeCommit;
       // BOS-947: an open automatic runner card for an older commit means the runners still lack that change: the live
       // version carries it, so the card is replaced by one for the live version once the trial is over (never left stale).
@@ -1760,7 +1771,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // update is approved, waiting for the host, running or in its wait. The next pass raises it once they clear.
     if (await runnerBlocker(a)) return;
     if (deps.hostQuiet && !(await deps.hostQuiet().catch(() => false))) return;
-    const companyId = await homeCompany();
+    const companyId = await cardCompany();
     if (!companyId) return;
     const host = (await deps.hosts?.())?.[0]?.name ?? null;
     for (const svc of wanted) {
@@ -1886,7 +1897,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       .from(decisions)
       // Answered too: the owner may press "Done, it's applied" before the host reports the new commit.
       .where(and(inArray(decisions.status, ["open", "answered"]), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`, sql`${decisions.context}->>'thenRunners' = 'true'`, sql`${decisions.context}->>'runnersQueued' is null`));
-    const companyId = todos.length ? await homeCompany() : null;
+    const companyId = todos.length ? await repoCompany() : null;
     const order = companyId ? await allMergeOrder(db, companyId) : [];
     for (const t of todos) {
       const c = t.context as TodoCtx;
@@ -1938,7 +1949,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (open) await clearOwnerTodo(db, HAND_LEFT_CARD, `${leftSentence(left, e, null)} Marked done.`);
       return { left, e };
     }
-    const companyId = await homeCompany();
+    const companyId = await cardCompany();
     if (!companyId) return { left, e };
     if (!open || was.deployer !== left.deployer || was.runner !== left.runner) {
       const c = await handLeftCard(a.deployed, left);
@@ -1979,9 +1990,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const live = runningServer(a, s);
     const checkout = a?.deployed?.toLowerCase() ?? null;
     const ahead = checkoutAheadOfServer(a, s);
-    const companyId = await homeCompany();
-    if (!companyId) return;
-    const order = await allMergeOrder(db, companyId);
+    // BOS-3461: the merge order is Boss Man's own repo; the card goes to the company looking after the server.
+    const companyId = await cardCompany();
+    const repo = await repoCompany();
+    if (!companyId || !repo) return;
+    const order = await allMergeOrder(db, repo);
     // A card raised from this checkout (fromCommit) is for main's tip, which the host lists as ahead of it: a fast-forward.
     // BOS-3038: a card raised while the checkout is ahead starts from what runs, and its range holds the checkout too.
     const covered = async (commit: string) =>
@@ -2099,7 +2112,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if ((handLeft?.context as TodoCtx | undefined)?.handLeft?.deployer) return;
     // An update's own copy step needs a few minutes to be applied; an old deployer that can't report is behind already.
     if (st.state === "behind" && Date.now() - Date.parse(st.since!) < DEPLOYER_COPY_GRACE_MS) return;
-    const companyId = await homeCompany();
+    const companyId = await cardCompany();
     if (!companyId) return;
     const rec = await deps.facts?.().catch(() => ({} as Record<string, string>)) ?? {};
     const host = (await deps.hosts?.())?.[0]?.name ?? null;
@@ -2558,8 +2571,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const wait = active ? null : deployWait(s);
       const [real, refused] = [await realStatus(), await refusal()];
       const shown = s && active && s.result === "rejected" ? { ...s, message: s.message.replace(/\s*Try again in \d+ minute\(s\)\.?/i, "").trim() } : s;
-      const companyId = await homeCompany();
-      const runnerImage = companyId ? await runnerImageCommit(db, companyId) : null;
+      const companyId = await repoCompany();
+      const runnerImage =companyId ? await runnerImageCommit(db, companyId) : null;
       const need = await runnerNeed(a).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       // BOS-2616: a released runner hold with no runner update needed says so, instead of leaving the panel to imply a card follows.
       const noRetry = need?.state === "not_needed" ? ` No runner update card follows: ${need.words}` : "";
