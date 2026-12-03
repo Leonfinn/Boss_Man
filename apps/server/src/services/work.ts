@@ -591,7 +591,12 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
           return parent && isLiveCheckWait(parent) ? { countedWithParent: true as const } : {};
         })(),
-        watchEndsAt: t.mergeCommit ? (watchEndsAt(t)?.toISOString() ?? null) : null,
+        // BOS-3119: also on a split-out check ticket, so its card names its watch end beside what it waits for.
+        watchEndsAt: (() => {
+          if (t.mergeCommit) return watchEndsAt(t)?.toISOString() ?? null;
+          const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
+          return parent?.mergeCommit ? watchEndsAt(parent)?.toISOString() ?? null : null;
+        })(),
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),

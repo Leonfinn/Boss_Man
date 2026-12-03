@@ -19,8 +19,10 @@ export type WaitLineTicket = {
 export type WaitLine = { kind: "watching" | "go-live" | "blocked-until" | "checking"; text: string; ownerAction: string };
 
 /** The Board card's "Watching for: … · until …" words, shared so the card and the ticket page can't drift apart (BOS-3077). Ends without a full stop. */
-export function watchingWords(t: { watchingFor?: string | null; watchUntil?: string | null; watchEndsAt?: string | null }): string {
-  return `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${t.watchEndsAt ? ` · until ${new Date(t.watchEndsAt).toLocaleDateString()}${t.watchUntil ? "" : " (14-day default)"}` : ""}`;
+export function watchingWords(t: { watchingFor?: string | null; watchUntil?: string | null; watchEndsAt?: string | null; liveAt?: string | null; mergedAt?: string | null }): string {
+  // BOS-3119: a split-out check ticket has no watch date of its own; it shares the watch its build began at go-live.
+  const date = t.watchEndsAt ?? watchEndsAt({ watchUntil: t.watchUntil ?? null, liveAt: t.liveAt ?? null, mergedAt: t.mergedAt ?? null })?.toISOString();
+  return `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${date ? ` · until ${new Date(date).toLocaleDateString()}${t.watchUntil ? "" : " (14-day default)"}` : ""}`;
 }
 
 /**

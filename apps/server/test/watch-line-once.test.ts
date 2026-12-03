@@ -6,7 +6,7 @@
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { readVerdicts, watchGroup } from "@boss-man/shared";
+import { readVerdicts, mergedLaneCounts, watchGroup } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, tickets, wakes } from "../src/db/schema.js";
@@ -287,6 +287,23 @@ describe("BOS-2934: one watch, one entry", () => {
     expect((await c.row(open.id)).systemState).toBe("blocked");
     // Each build and its check: two watches shown, but each counted once (the check with its build).
     expect(await watchCounts(c.db, c.co.company.id)).toEqual({ goLive: 0, watching: 2 });
+    // BOS-3119: the Board's own Merged-lane counts agree with them, from the cards it shows.
+    const cards = (await c.work.board(c.project.id)).columns.flatMap((col) => col.tickets);
+    expect(mergedLaneCounts(cards)).toEqual({ goLive: 0, watching: 2 });
+  });
+
+  it("BOS-3119: a split-out check ticket's card names the watch end it shares with its build", async () => {
+    const c = await setup();
+    const at = new Date("2026-12-01T12:00:00Z");
+    const b = await c.build({ criteria: [BEFORE, PLAIN], at, liveDaysAgo: 0 });
+    const k = await c.check(b.id, 2, PLAIN.text, { createdAt: at });
+    const card = await c.card(k.id);
+    const expected = new Date(at.getTime() + 14 * DAY).toISOString();
+    expect(card.watchEndsAt).toBe(expected);
+    expect((await c.card(b.id)).watchEndsAt).toBe(expected);
+    // Not a check ticket and not merged: no watch date.
+    const plain = await c.work.createTicket(c.project.id, { title: "Plain work", state: "ready", createdByAgentId: null, assigneeAgentId: c.dev.id });
+    expect((await c.card(plain.id)).watchEndsAt).toBeNull();
   });
 });
 
