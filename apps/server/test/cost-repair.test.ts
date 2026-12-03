@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, fundingWindowSummaries, projects, quotaSamples, runnerEvents, runners, runs, settings, tickets } from "../src/db/schema.js";
-import { approveHeldCostRepair, COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_HELD, costRowAudit, refundQuotaHolds, repriceResumedSessions, RESUME_FIX_CUTOFF, runCostRepairOnce, splitRunMicros, trueSessionCosts } from "../src/services/cost-repair.js";
+import { approveHeldCostRepair, COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_FIGURES, COST_REPAIR_HELD, costRowAudit, refundQuotaHolds, repairReadout, repriceResumedSessions, RESUME_FIX_CUTOFF, runCostRepairOnce, splitRunMicros, trueSessionCosts } from "../src/services/cost-repair.js";
 
 let ctx: Awaited<ReturnType<typeof openPglite>> | undefined;
 beforeEach(async () => {
@@ -434,5 +434,37 @@ describe("refundQuotaHolds (BOS-3206)", () => {
     const [still] = await db().select().from(quotaSamples).where(eq(quotaSamples.id, inflated!.id));
     expect(still!.utilization).toBeCloseTo(0.16, 5);
     expect(still!.utilizationRecorded).toBeCloseTo(0.8, 5);
+  });
+});
+
+// BOS-3415: the readout page re-ran the full dry run on every request and never answered on the live database. The
+// figures it showed are stored once the correction is done (or held), so the page reads them instead.
+describe("repairReadout (BOS-3415)", () => {
+  it("stores the dry run's figures when the correction is held, and reads them back instead of re-running the scan", async () => {
+    const s = await setup();
+    // A held correction: November's token-priced total is 0, outside the bounds.
+    await s.cost(await s.run({ sessionId: "ceo-1", startedAt: "2026-11-03T10:00:00Z", tokens: { inputTokens: 500_000, outputTokens: 0 } }), 1_000_000, "2026-11-03T10:00:00Z");
+    await runCostRepairOnce(db(), () => {});
+    const [stored] = await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+    expect(stored).toBeTruthy();
+    // A request for the stored months reads them back: no scan, and the same month figures and timestamp.
+    const read = await repairReadout(db());
+    expect(read.figuresAt).toBe((stored!.value as { at: string }).at);
+    expect(read.report.months).toEqual((stored!.value as { months: unknown }).months);
+    expect(read.report.monthsRecordedMicros).toBe(1_000_000);
+    expect(read.report.dryRun).toBe(true);
+  });
+
+  it("does a dry run when nothing is stored, and for months the stored figures do not cover", async () => {
+    const s = await setup();
+    await s.cost(null, 2_000_000, "2026-10-05T10:00:00Z");
+    const fresh = await repairReadout(db());
+    expect(fresh.figuresAt).toBeNull();
+    expect(fresh.report.months.find((m) => m.month === "2026-10")!.recordedMicros).toBe(2_000_000);
+    // Stored figures are for the months they name: a request for another month still does a dry run.
+    await db().insert(settings).values({ key: COST_REPAIR_FIGURES, value: { at: new Date("2026-12-01T00:00:00Z").toISOString(), months: [{ month: "2026-10", recordedMicros: 2_000_000, correctedMicros: 2_000_000, tokenPricedMicros: 2_000_000, rows: 1 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [] } });
+    const other = await repairReadout(db(), ["2026-09"]);
+    expect(other.figuresAt).toBeNull();
+    expect((await repairReadout(db(), ["2026-10"])).figuresAt).toBe("2026-12-01T00:00:00.000Z");
   });
 });

@@ -331,6 +331,19 @@ export async function repriceResumedSessions(db: Db, opts: { dryRun?: boolean; m
       }
     }
   }
+  return assembleReport(months, monthTotals, planned, projectTotals, runsChanged, rowsChanged, !!opts.dryRun);
+}
+
+/** The report repriceResumedSessions returns, built from what the scan found and either the live rows' change or the stored figures. */
+function assembleReport(
+  months: readonly string[],
+  monthTotals: Map<string, CostMonth>,
+  planned: Array<{ run: RunRow; session: string; change: Change; tokenPriced: boolean }>,
+  projectTotals: Map<string | null, RepairProject>,
+  runsChanged: number,
+  rowsChanged: number,
+  dryRun: boolean,
+): RepairReport {
   const monthsOut = months.map((m) => {
     const t = monthTotals.get(m);
     return { month: m, recordedMicros: t?.recordedMicros ?? 0, correctedMicros: t?.correctedMicros ?? 0, tokenPricedMicros: t?.tokenPricedMicros ?? 0, rows: t?.rows ?? 0 };
@@ -338,7 +351,7 @@ export async function repriceResumedSessions(db: Db, opts: { dryRun?: boolean; m
   const projectsOut = [...projectTotals.values()].sort((a, b) => b.recordedMicros - a.recordedMicros);
   return {
     cutoff: RESUME_FIX_CUTOFF.toISOString(),
-    dryRun: !!opts.dryRun,
+    dryRun,
     months: monthsOut,
     monthsRecordedMicros: monthsOut.reduce((n, m) => n + m.recordedMicros, 0),
     monthsCorrectedMicros: monthsOut.reduce((n, m) => n + m.correctedMicros, 0),
@@ -473,6 +486,9 @@ export async function refundQuotaHolds(db: Db, opts: { dryRun?: boolean } = {}):
     .innerJoin(fundingSources, eq(fundingSources.id, costEvents.fundingSourceId))
     .where(and(eq(fundingSources.kind, "subscription"), lt(runsTable.startedAt, QUOTA_CLEARED)))
     .groupBy(costEvents.runId, runsTable.acpSessionId, costEvents.fundingSourceId);
+  // Nothing to look at once the correction has run: every sample it could fix is done, so skip the per-run reads below
+  // (BOS-3415: the readout page asks this on every request, and it must answer at once).
+  if (candidates.length === 0) return { dryRun: !!opts.dryRun, fixes: [], samplesChanged: 0, summariesLowered: 0 };
   const fixes: QuotaFix[] = [];
   let summariesLowered = 0;
   // not state: see aboves, locals of this call.
@@ -565,6 +581,42 @@ export const COST_REPAIR_HELD = "cost_repair_3206_held";
  * applies clears it.
  */
 export const COST_REPAIR_APPROVED = "cost_repair_3206_apply_anyway";
+/**
+ * The dry run's figures, written when the correction is done or held (BOS-3415). A completed correction never changes
+ * again, so the readout page shows these instead of re-running repriceResumedSessions over every October and November
+ * cost row on each request, which took minutes on the live database and never answered.
+ */
+export const COST_REPAIR_FIGURES = "cost_repair_3206_figures";
+
+/** What the readout shows for the dry run: the stored figures when the correction has run, else a fresh dry run. */
+export async function repairReadout(db: Db, months?: readonly string[]): Promise<{ report: RepairReport; figuresAt: string | null }> {
+  const asked = months ?? [...REPAIR_MONTHS];
+  const [figures] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+  const v = figures?.value as { at?: string; months?: CostMonth[]; runsChanged?: number; rowsChanged?: number; runs?: RepricedRun[]; projects?: RepairProject[] } | undefined;
+  // The stored run names which months its figure covers: a request for another month (or every month) still needs a dry run.
+  const covers = !!v?.months && asked.every((m) => v.months!.some((x) => x.month === m));
+  if (v?.months && covers) {
+    const monthsOut = asked.map((m) => v.months!.find((x) => x.month === m) ?? { month: m, recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 });
+    const sums = (k: "recordedMicros" | "correctedMicros" | "tokenPricedMicros") => monthsOut.reduce((n, m) => n + m[k], 0);
+    // The stored report is for exactly the months it names; a request for them alone shows it as it was written.
+    return {
+      report: {
+        cutoff: RESUME_FIX_CUTOFF.toISOString(),
+        dryRun: true,
+        months: monthsOut,
+        monthsRecordedMicros: sums("recordedMicros"),
+        monthsCorrectedMicros: sums("correctedMicros"),
+        monthsTokenPricedMicros: sums("tokenPricedMicros"),
+        runsChanged: v.runsChanged ?? 0,
+        rowsChanged: v.rowsChanged ?? 0,
+        runs: v.runs ?? [],
+        projects: v.projects ?? [],
+      },
+      figuresAt: v.at ?? null,
+    };
+  }
+  return { report: await repriceResumedSessions(db, { dryRun: true, months: asked }), figuresAt: null };
+}
 
 /** The November token-priced total BOS-3205 expects; the dry run outside it means the price assumption is wrong. */
 export const NOVEMBER_BOUNDS = { lo: 10_000_000_000, hi: 25_000_000_000 } as const;
@@ -615,12 +667,21 @@ export async function runCostRepairOnce(db: Db, log: (message: string) => void =
       const at = new Date().toISOString();
       log(`cost repair (BOS-3206) held: November token-priced total $${(novTotal / 1e6).toFixed(2)} is outside $${(NOVEMBER_BOUNDS.lo / 1e6).toFixed(0)}-$${(NOVEMBER_BOUNDS.hi / 1e6).toFixed(0)}; nothing was changed.`);
       await db.insert(settings).values({ key: COST_REPAIR_HELD, value: { at, novMicros: novTotal, months: dry.months } }).onConflictDoNothing();
+      // The readout page reads these instead of re-running the dry run on every request (BOS-3415): the figures never change.
+      await db.insert(settings).values({ key: COST_REPAIR_FIGURES, value: { at, months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects } }).onConflictDoUpdate({ target: settings.key, set: { value: { at, months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects } } });
       await raiseHeldAlert(db, { novMicros: novTotal, at, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged }, log, alert);
       return { applied: false, runsChanged: 0, rowsChanged: 0 };
     }
     const applied = await repriceResumedSessions(db, { dryRun: false });
     const quota = await refundQuotaHolds(db, { dryRun: false });
     log(`cost repair (BOS-3206) applied: ${applied.runsChanged} runs, ${applied.rowsChanged} rows; ${quota.samplesChanged} quota samples lowered.`);
+    // The readout page reads these instead of re-running the dry run on every request (BOS-3415). Written before the
+    // done marker: the page and the repair always need it, so losing it to a crash here would otherwise mean minutes of
+    // scans again. No per-run corrections to list: a completed repair leaves no rows to change.
+    await db
+      .insert(settings)
+      .values({ key: COST_REPAIR_FIGURES, value: { at: new Date().toISOString(), months: dry.months, runsChanged: applied.runsChanged, rowsChanged: applied.rowsChanged, runs: [], projects: applied.projects } })
+      .onConflictDoNothing();
     // The correction is done: both the held marker and the owner's approval are spent, so the held card's closer sees
     // nothing waiting. Written before the done marker so a crash between them re-runs (harmless: the rows are out of scope).
     await db.delete(settings).where(inArray(settings.key, [COST_REPAIR_HELD, COST_REPAIR_APPROVED]));
