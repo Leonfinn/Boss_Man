@@ -12,7 +12,7 @@ The short version:
 ## Owner's choices (28 Oct 2026)
 
 1. The CEO approves playbooks and brief lessons. The owner approves everything else.
-2. A retro runs every 20 completed tickets or 7 days, whichever comes first.
+2. A retro runs every 20 completed tickets or 7 days, whichever comes first. Since BOS-3452 (3 Dec 2026) the 20-ticket start also waits until 24 h have passed since the last retro started, so retros run at most about once a day; a retro run by hand from Settings is not held.
 3. The retro is run by the Product Manager by default (the agent made from the `product-manager` template). Settings can pick any agent.
 4. All four parts are built.
 5. The retro looks at two levels: tasks, and the features they make up. Example: the tasks get done, but the feature waits on one task that didn't finish in time.

@@ -93,9 +93,10 @@ describe("dashboard (R74)", () => {
     const run = c.starts()[0]!;
     // A subscription run reports a list-price cost; it isn't money spent.
     await c.emit({ type: "run.cost", runId: run.runId, fundingSourceId: sub.id, costMicrosDelta: 5_000_000, model: "claude-opus-5-5" });
-    await c.emit({ type: "run.ended", runId: run.runId, stopReason: "end_turn", error: null, usage: { inputTokens: 1200, outputTokens: 300, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+    await c.emit({ type: "run.ended", runId: run.runId, stopReason: "end_turn", error: null, usage: { inputTokens: 1200, outputTokens: 300, cachedReadTokens: 2_100_000, cachedWriteTokens: 35_000 } });
     let stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats;
-    expect(stats).toMatchObject({ monthCostMicros: 0, monthSubscriptionTokens: { input: 1200, output: 300 }, monthSubscriptionRuns: 1, monthSubscriptionUnrecorded: 0 });
+    // BOS-3428: the subscription token figure counts all four kinds, cache reads and writes included (they are most of a run).
+    expect(stats).toMatchObject({ monthCostMicros: 0, monthSubscriptionTokens: { input: 1200, output: 300, cacheRead: 2_100_000, cacheWrite: 35_000 }, monthSubscriptionRuns: 1, monthSubscriptionUnrecorded: 0 });
 
     // A pay-as-you-go run is money. Moving off the plan is the owner's confirmed second press (BOS-3335).
     await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id, confirmFunding: true });

@@ -5,6 +5,7 @@
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import type { AlertInput } from "./alert-ladder.js";
@@ -991,6 +992,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
   /** Open owner decisions that hold unfinished tickets back, with the tickets they hold. */
   async function ownerDecisions(companyId: string) {
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
+    const holderTicket = alias(tickets, "holder_ticket");
     const rows = await db
       .select({ id: decisions.id, question: decisions.question, askedAt: decisions.createdAt, ticketId: tickets.id, number: tickets.number })
       .from(ticketDependencies)
@@ -1003,7 +1005,9 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .select({ blocked: ticketDependencies.blockedTicketId, holder: ticketDependencies.blockerTicketId, number: tickets.number })
       .from(ticketDependencies)
       .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockedTicketId))
-      .where(and(eq(tickets.companyId, companyId), isNotNull(ticketDependencies.blockerTicketId), ne(tickets.systemState, "done")));
+      .innerJoin(holderTicket, eq(holderTicket.id, ticketDependencies.blockerTicketId))
+      // BOS-3474: a merged (or Watching) holder is kept open by its after-merge check, not by what waits on it, so the decision holds nothing below it.
+      .where(and(eq(tickets.companyId, companyId), isNotNull(ticketDependencies.blockerTicketId), ne(tickets.systemState, "done"), ne(holderTicket.systemState, "watching"), isNull(holderTicket.mergeCommit)));
     const downstream = new Map<string, { id: string; number: number }[]>();
     for (const w of waits) downstream.set(w.holder!, [...(downstream.get(w.holder!) ?? []), { id: w.blocked, number: w.number ?? 0 }]);
     const by = new Map<string, { id: string; question: string; askedAt: Date; blocks: string[] }>();

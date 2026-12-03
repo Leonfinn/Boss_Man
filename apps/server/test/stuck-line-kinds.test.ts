@@ -379,6 +379,10 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
 describe("the ledger stays quiet when the line is healthy", () => {
   it("a day of normal landings, short checks and a queue that grows then drains raises no fault card and wakes nobody", async () => {
     const t = await ctx.ticket("Ticket");
+    // Both builders have a ticket of their own in progress all day: this test is about the merge and check line, and a builder with
+    // nothing to start while Ready is empty is a different kind's gap (ready-supply-low, BOS-3430), which has its own tests.
+    await ctx.ticket("Developer's work", { systemState: "in_progress", assigneeAgentId: ctx.dev.id });
+    await ctx.ticket("Infra's work", { systemState: "in_progress", assigneeAgentId: ctx.infra.id });
     for (let hour = 0; hour < 24; hour++) {
       // Every hour: a merge check that runs 20 minutes and lands, and a queue of quick checks that grows to 3 and drains.
       const j = await ctx.job(t.id, { state: "running", startedAt: clock });
