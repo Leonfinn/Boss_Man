@@ -22,7 +22,8 @@ afterEach(async () => {
 
 async function setup() {
   const { db, close } = await openPglite();
-  let offset = 0;
+  // Starts past the runner's settling time (RUNNER_SETTLE_MS, 10 min, counted from the real connect): hungRuns skips a settling runner (BOS-3409).
+  let offset = 11 * MIN;
   const clock = () => new Date(Date.now() + offset);
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: clock });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -54,7 +55,12 @@ async function setup() {
   const startHold = () =>
     db.insert(settings).values({ key: MAINTENANCE_KEY, value: { reason: "runner update", kind: "update", since: clock().toISOString(), deadline: new Date(clock().getTime() + 30 * MIN).toISOString(), minutes: 30 } });
   const liftHold = () => db.delete(settings).where(eq(settings.key, MAINTENANCE_KEY));
-  return { ...built, db, close, company, ceo, worker, ticket: ticket!, clock, startRun, row, cancels, starts, hungCards, queuedAgain, startHold, liftHold, advance: (ms: number) => void (offset += ms) };
+  /** The runner drops and connects again just now: it is settling until the clock has moved 10 minutes on. */
+  const reconnect = () => {
+    built.runners.connect(reg.runnerId, (c) => (sent.push(c), true), []);
+    offset = 0;
+  };
+  return { ...built, db, close, company, ceo, worker, ticket: ticket!, clock, startRun, row, cancels, starts, hungCards, queuedAgain, startHold, liftHold, reconnect, advance: (ms: number) => void (offset += ms) };
 }
 
 describe("hung runs (BOS-3363)", () => {
@@ -107,6 +113,23 @@ describe("hung runs (BOS-3363)", () => {
     c.advance(6 * MIN);
     await c.sweeps.run();
     expect(c.cancels().sort()).toEqual([quiet, slow].sort());
+  });
+
+  it("a run on a runner that only just reconnected is left alone while it settles, and stopped once it has (BOS-3409)", async () => {
+    const c = (ctx = await setup());
+    c.reconnect();
+    // Silent 40 min in the database, but the runner has not replayed its events yet.
+    const quiet = await c.startRun(40);
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([]);
+    expect((await c.row(quiet)).cancelRequestedAt).toBeNull();
+    expect(await c.hungCards()).toEqual([]);
+    expect(await c.queuedAgain()).toEqual([]);
+    // Settled and still silent: stopped as before.
+    c.advance(11 * MIN);
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([quiet]);
+    expect(await c.hungCards()).toHaveLength(1);
   });
 
   it("a run that hangs again after its one retry is stopped but not queued a third time", async () => {
