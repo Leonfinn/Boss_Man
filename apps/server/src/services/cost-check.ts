@@ -235,7 +235,6 @@ export async function pricedCoverage(db: Db, where: ReturnType<typeof and>): Pro
  */
 export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; check: string | null; n: number | string; tokens: number | string }>): PricedCoverage {
   const out: PricedCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
-  const models = new Set<string>();
   for (const r of rows) {
     const n = Number(r.n);
     out.runs += n;
@@ -243,10 +242,11 @@ export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; che
     else if (isUnpricedCheck(r.check)) {
       out.unpricedRuns += n;
       out.unpricedTokens += Number(r.tokens ?? 0);
-      models.add(r.model ?? "unknown model");
+      const model = r.model ?? "unknown model";
+      if (!out.unpricedModels.includes(model)) out.unpricedModels.push(model);
     }
   }
-  out.unpricedModels = [...models].sort();
+  out.unpricedModels.sort();
   return out;
 }
 
