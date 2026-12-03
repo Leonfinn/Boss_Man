@@ -597,7 +597,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         // criterion check below holds it too). Any other card is posted with a server-written "not live" line.
         // BOS-3050 (N4a): "not live" is read from merge order, but only the goLiveWait column books the go-live wake
         // (releaseGoLiveWaiters), so the wake is promised only when that column is set.
-        const liveWake = m?.goLiveWait ? "Boss Man wakes you when it is live" : "Nothing will wake you when it goes live (no go-live wait is booked for it), so call schedule_check to look again later";
+        const liveWake = m?.goLiveWait ? "Boss Man wakes you when it is live" : "Nothing will wake you when it goes live (no go-live wait is booked for it), so call schedule_check with waitFor { event: \"merge\" } to be woken when it merges, or with outside if it waits on a host Boss Man cannot see";
         if (notLive && criterion !== undefined) return fail(`This ticket's merge isn't live yet (${goLiveWaitWords(notLive)}), so its after-merge checks can't pass and the owner is not asked. ${liveWake}; don't raise this card before then.`);
         if (notLive) notLiveLine = `This ticket's code isn't live yet (waiting for ${goLiveWaitWords(notLive)}).`;
       }

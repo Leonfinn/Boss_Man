@@ -1523,7 +1523,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ticketId: ticket.id,
         reason: IDLE_SLOT_REASON,
         priority: 1,
-        note: `A run slot is free and this ticket is in progress with nothing running and no check booked (last active ${ago(t.getTime() - lastActive.getTime())} ago, at ${hhmm(lastActive)} UTC). Carry on with it. If you are waiting on something (a check, a review, a person), call schedule_check for when to look again, so Boss Man doesn't wake you before then; if it's finished, move it on.`,
+        note: `A run slot is free and this ticket is in progress with nothing running and no check booked (last active ${ago(t.getTime() - lastActive.getTime())} ago, at ${hhmm(lastActive)} UTC). Carry on with it. If you are waiting on something (a check, a review, a person), call schedule_check with waitFor (the event you wait for; your time is only its deadline), or outside for a service Boss Man cannot see, so Boss Man doesn't wake you before then; if it's finished, move it on.`,
       });
       busy.add(agentId);
       room.set(ticket.companyId, (room.get(ticket.companyId) ?? 0) - 1);
@@ -2016,7 +2016,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ticketId: ticket.id,
         reason: "resume",
         priority: 3,
-        note: `Your last run on this ticket ended at ${hhmm(run.endedAt!)} UTC because a runner update asked every agent to stop. The update is done, so carry on where you stopped: check the ticket and your branch first, and rerun any background check you had going (a runner restart ends it). If you are waiting on something, call schedule_check for when to look again.`,
+        note: `Your last run on this ticket ended at ${hhmm(run.endedAt!)} UTC because a runner update asked every agent to stop. The update is done, so carry on where you stopped: check the ticket and your branch first, and rerun any background check you had going (a runner restart ends it). If you are waiting on something, call schedule_check with waitFor (the event you wait for; your time is only its deadline), or outside for a service Boss Man cannot see.`,
       });
       woken++;
     }

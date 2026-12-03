@@ -142,7 +142,7 @@ A ticket whose code is merged and live but which still says "waiting for the own
 2. List what is still open on it. If it is only a check, or only a follow-up, that is all that is left.
 3. Move the check to its own ticket (see future-checks-get-their-own-watch-ticket) with a waits-on link, or to one owner card with exact steps. A follow-up already has its own ticket; link it.
 4. Close the build ticket with a summary that names the new ticket or card.
-5. Book one check for the date the reading can first be taken (schedule_check). Do not poll between.
+5. Book one check for the date the reading can first be taken (schedule_check with outside: one line naming the outside service, since Boss Man cannot see it). Do not poll between. For anything Boss Man records itself (a reply, a merge, a check result, a card answered) use schedule_check waitFor instead: code wakes you on the event.
 
 ## Do not
 - Keep a merged ticket In progress to remind yourself of a check.
@@ -168,6 +168,7 @@ Once your change is committed and you have run what you can yourself, the projec
 ## While it waits
 - Do not poll, start your own loop, or run the same check by hand beside the queue.
 - Do not book a fallback check for "in case". If the wake does not come, the watchdog and the CEO see it.
+- If you have to wait for something else Boss Man records (a colleague's reply, a ticket's state change, a merge, a check result, a card answered), call schedule_check with waitFor, never a time alone: code wakes you when it is recorded, and your time is only the deadline. A time-only check is for an outside service Boss Man cannot see, and needs outside (one line saying what).
 - Do not post a status reply on every wake. Reply when you have something the owner or a colleague needs to know.
 
 ## When the result comes
@@ -192,7 +193,7 @@ When every review has approved, the ticket's work is done on your side. The merg
 ## After the merge
 - If the work only needs to be live to count (a deploy, a restart), wait for go-live and check the real thing once.
 - If a criterion needs a day or more of live use, do not hold the ticket open for it. Move that check to its own watch ticket that waits on this one (see future-checks-get-their-own-watch-ticket), then close the build.
-- Book one check for the date the reading can be taken. Do not poll between.
+- Book one check for the date the reading can be taken. Do not poll between. If the reading comes from a merge, a reply, a check result or a card, use schedule_check with waitFor (the time is then a deadline); a time-only check needs outside, for an outside service Boss Man cannot see.
 
 ## Do not
 - Keep a merged ticket In progress "to keep an eye on it".

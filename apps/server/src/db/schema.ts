@@ -2727,6 +2727,36 @@ export const expectations = pgTable(
   ],
 );
 
+/**
+ * BOS-3450 (design BOS-3438 9.4): "wake me when X". schedule_check's `waitFor` stores one row here instead of a timed re-check.
+ * Code reads the named event from its own records every pass (event-waits.ts) and wakes the agent when it is there; the
+ * time given is `deadline_at`, and the ledger kind `event-wait-overdue` raises one fault if the row is still open then.
+ * A row is open until `closed_at` is set: the event came (closed_reason starts "event"), or the agent replaced or cleared
+ * the wait, or the ticket stopped being theirs.
+ */
+export const eventWaits = pgTable(
+  "event_waits",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    /** The agent that waits, and is woken. */
+    agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    /** reply | state_change | merge | check_result | card_answered. */
+    event: text("event").notNull(),
+    /** What the event names: { fromAgentId?, from?, ticketId?, state?, decisionId? }. */
+    spec: jsonb("spec").notNull().default({}),
+    note: text("note").notNull(),
+    /** Only events recorded after this count. */
+    since: timestamp("since", { withTimezone: true }).notNull(),
+    deadlineAt: timestamp("deadline_at", { withTimezone: true }).notNull(),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    closedReason: text("closed_reason"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("event_waits_open").on(t.ticketId).where(sql`${t.closedAt} is null`)],
+);
+
 /** DR-085 (BOS-3245): per kind and UTC day, what the ledger checked, found, raised, and what the CEO closed as not a fault. */
 export const detectorTallies = pgTable(
   "detector_tallies",
