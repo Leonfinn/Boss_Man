@@ -114,7 +114,7 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
     const { host } = github([run(9, "completed", "failure")], {
       9: [job(5, "check", "failure", [{ number: 1, name: "Set up job", status: "completed", conclusion: "success" }, { number: 2, name: "Run tests", status: "completed", conclusion: "failure" }]), job(6, "images (amd64)", "success")],
     });
-    expect(await host.ciStatus(cfg("github"), "t", SHA)).toEqual({ state: "failed", failed: [{ id: 5, name: "check", url: "https://github.com/leon/site/actions/runs/9/job/5", step: "Run tests", runId: 9, workflowId: 1 }], waiting: [], billing: false });
+    expect(await host.ciStatus(cfg("github"), "t", SHA)).toEqual({ state: "failed", failed: [{ id: 5, name: "check", url: "https://github.com/leon/site/actions/runs/9/job/5", step: "Run tests", runId: 9, workflow: "CI", workflowId: 1 }], waiting: [], billing: false });
     expect((await github([]).host.ciStatus(cfg("github"), "t", SHA)).state).toBe("none");
   });
 
@@ -143,7 +143,7 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
       }) as unknown as typeof fetch,
     });
     const s = await host.ciStatus(cfg("github"), "t", SHA);
-    expect(s.failed).toEqual([{ id: 5, name: "web-browser", url: "", step: "Web tests", runId: 9, workflowId: 77, stepSeconds: 698 }]);
+    expect(s.failed).toEqual([{ id: 5, name: "web-browser", url: "", step: "Web tests", runId: 9, workflow: "CI", workflowId: 77, stepSeconds: 698 }]);
     expect(await host.stepTimes(cfg("github"), "t", { workflowId: 77, job: "web-browser", step: "Web tests", exceptRunId: 9, want: 8 })).toEqual([211, 343, 260]);
     // It stops reading once it has enough, and the failing run itself is never read as a baseline.
     urls.length = 0;
@@ -252,7 +252,7 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
 
   it("a run that failed before any job is named by the run", async () => {
     const { host } = github([run(9, "completed", "startup_failure")]);
-    expect((await host.ciStatus(cfg("github"), "t", SHA)).failed).toEqual([{ id: 0, name: "CI", url: "https://github.com/leon/site/actions/runs/9", runId: 9 }]);
+    expect((await host.ciStatus(cfg("github"), "t", SHA)).failed).toEqual([{ id: 0, name: "CI", url: "https://github.com/leon/site/actions/runs/9", runId: 9, workflow: "CI" }]);
   });
 
   it("annotations refused (no Checks): the failed step is the line, never an error; a job GitHub never started is billing", async () => {

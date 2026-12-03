@@ -1,8 +1,8 @@
 // R46 (BOS-1814): the alarm for idle check capacity. A machine with a free check slot that has not taken a queued job it
-// could take is told to the CEO after 5 minutes and paged to the owner after 30, each once per machine and job. Reasons the
-// owner already sees elsewhere (`expected`: the server-update pause, their own per-machine setting) are shown, never alarmed.
+// could take is raised as a stuck-work fault after 5 minutes (BOS-3247: it was a CEO wake and an owner page after 30), once per
+// machine and job. Reasons the owner already sees elsewhere (`expected`: the server-update pause, their own per-machine
+// setting) are shown, never alarmed.
 import type { IdleSlot } from "./check-dispatcher.js";
-import { tellOnce, type Told } from "./tell-once.js";
 
 export const IDLE_CHECK_SLOT_REASON = "idle check slot";
 export const IDLE_CEO_AFTER_MS = 5 * 60_000;
@@ -31,24 +31,21 @@ export const idleView = (s: IdleSlot) => ({
  * needed). Only when the company has had none for this long is the reservation really wasting capacity: then the CEO is told once.
  */
 export const IDLE_RESERVE_AFTER_MS = 60 * 60_000;
-/** The owner's page for such a slot comes this long after the CEO's, as for any other idle slot (30 min after 5). */
-const OWNER_AFTER_CEO_MS = IDLE_OWNER_AFTER_MS - IDLE_CEO_AFTER_MS;
 
 export function checkIdleService(deps: {
   slots: () => IdleSlot[];
   /** True while the company has merge activity (see IDLE_RESERVE_AFTER_MS). Absent: the reserve rule gets no special treatment. */
   mergeActive?: (companyId: string) => Promise<boolean>;
-  /** Wakes the company's CEO on the ticket, on a wake that is never dropped. */
-  tellCeo: (input: { companyId: string; ticketId: string; note: string }) => Promise<Told>;
-  notify: (input: { companyId: string; level: "note" | "flag" | "page"; title: string; body: string; link: string }) => Promise<Told>;
+  /**
+   * BOS-3247: raises the idle slot as a ledger fault (kind idle-check-slot, key idle-slot:<machine>:<job>), once while it stands;
+   * the ledger keeps the one card, so nothing about "already told" is held here. Replaces the CEO wake and the owner's page.
+   */
+  fault: (input: { companyId: string; ticketId: string; machine: string; jobId: string; words: string }) => Promise<unknown>;
   now?: () => Date;
-  /** Where a tell that did not get through is logged (BOS-2632); it is tried again on the next pass. */
+  /** Where a fault that did not go through is logged; it is tried again on the next pass. */
   log?: (message: string) => void;
 }) {
   const now = deps.now ?? (() => new Date());
-  // shortcut: lost on restart, harmless because a restart at worst repeats one wake or page per standing pair; upgrade if that ever annoys.
-  // Slot and job pairs already told, so a repeat never happens; forgotten once the pair stops standing.
-  const told = new Map<string, { ceo: boolean; owner: boolean }>();
 
   // shortcut: when each company last had merge activity; lost on restart, harmless because the 60 minutes then count from when the slot was first seen idle.
   const lastActive = new Map<string, number>();
@@ -83,26 +80,20 @@ export function checkIdleService(deps: {
     async run(): Promise<{ ceo: number; owner: number }> {
       const t = now().getTime();
       const out = { ceo: 0, owner: 0 };
-      const standing = new Set<string>();
       for (const s of await judged()) {
         if (s.expected) continue;
-        const key = `${s.machineKey}:${s.jobId}`;
-        standing.add(key);
         const age = t - s.since.getTime();
-        const state = told.get(key) ?? { ceo: false, owner: false };
+        if (age < s.ceoAfter) continue;
+        // BOS-3247: the fault is the one card for this machine and job (the ledger keeps it, so a restart repeats nothing, and
+        // closes it when the check is taken). It goes to the infra engineer, then the CEO; the owner's page after 30 minutes is gone.
+        // A failed raise is logged and tried again on the next pass.
         const line = idleLine({ ...s, minutes: Math.floor(age / 60_000) });
-        told.set(key, state);
-        // BOS-2632: marked told only once the tell got through; a failed one is logged and tried again next pass.
-        if (!state.ceo && age >= s.ceoAfter) {
-          state.ceo = !!(await tellOnce(`check idle CEO ${key}`, () => deps.tellCeo({ companyId: s.companyId, ticketId: s.ticketId, note: `Idle check capacity: ${line} Find out why, or say why it is right to wait.` }), deps.log));
-          if (state.ceo) out.ceo++;
-        }
-        if (!state.owner && age >= s.ceoAfter + OWNER_AFTER_CEO_MS) {
-          state.owner = !!(await tellOnce(`check idle owner ${key}`, () => deps.notify({ companyId: s.companyId, level: "page", title: "A check machine is idle with a check waiting", body: `${line} The CEO was told after 5 minutes and it has not moved.`, link: `#/merge-queue/${s.companyId}` }), deps.log));
-          if (state.owner) out.owner++;
+        try {
+          if (await deps.fault({ companyId: s.companyId, ticketId: s.ticketId, machine: s.machineKey, jobId: s.jobId, words: `Idle check capacity: ${line} Find out why, or say why it is right to wait.` })) out.ceo++;
+        } catch (err) {
+          deps.log?.(`check idle fault ${s.machineKey}:${s.jobId} failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      for (const k of [...told.keys()]) if (!standing.has(k)) told.delete(k);
       return out;
     },
   };

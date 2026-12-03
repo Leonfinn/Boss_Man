@@ -5,6 +5,7 @@ import { and, eq, gte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity } from "../db/schema.js";
 import { FAIL_REASONS, FAIL_REASON_TEXT, MERGE_LINE_KIND, lineEvent, type FailReason } from "./merge-line.js";
+import type { LineFound } from "./stuck-line-rules.js";
 
 export const FAILURE_WINDOW_MS = 30 * 60_000;
 export const FAILURE_REPEAT = 3;
@@ -29,8 +30,8 @@ export async function failuresForStatus(db: Db, companyId: string, now = new Dat
 }
 
 export type MergeFailureDeps = {
-  /** Raises the CEO alert through the ladder (alerts.raise). Absent: failures are recorded but never alerted. */
-  alert?: (input: Record<string, unknown>) => Promise<unknown>;
+  /** BOS-3247: raises the repeat as a stuck-work fault (the ledger's `found`). Absent: failures are recorded but never alerted. */
+  fault?: LineFound;
   now?: () => Date;
 };
 
@@ -39,19 +40,16 @@ export async function recordFailedAttempt(db: Db, deps: MergeFailureDeps, t: { i
   try {
     const at = deps.now?.() ?? new Date();
     await lineEvent(db, t, { event: "attempt_failed", reason, ...(jobId ? { jobId } : {}), ...(note ? { note: note.slice(0, 200) } : {}) }, at);
-    if (!deps.alert) return;
+    if (!deps.fault) return;
     const n = (await failuresByReason(db, t.companyId, new Date(at.getTime() - FAILURE_WINDOW_MS)))[reason] ?? 0;
     if (n < FAILURE_REPEAT) return;
-    // One card per company and reason: the dedupe key folds later failures into it while it is open.
-    await deps.alert({
+    // One fault per company and reason (key merge:<reason>): later failures fold into it while it is open, and it closes by
+    // itself once 30 minutes pass with no more of these (mergeFailuresCalm).
+    await deps.fault("merge-failures", {
       companyId: t.companyId,
-      kind: "merge_failures",
-      question: `Merges keep failing for the same reason: ${FAIL_REASON_TEXT[reason]} (${n} failed attempts in the last 30 minutes). Look at the merge line (server_status, mergeFailures) and the tickets it names. This closes by itself once 30 minutes pass with no more of these.`,
-      from: "ceo",
-      why: "repeated failed merges are the CEO's to chase",
-      dedupeKey: `merge-failures:${t.companyId}:${reason}`,
-      clearWhen: [{ kind: "mergeFailuresCalm", companyId: t.companyId, reason }],
-      context: { type: "question", mergeFailures: { reason, count: n } },
+      subject: reason,
+      ticketId: t.id,
+      ref: { reason, count: n, words: `Merges keep failing for the same reason: ${FAIL_REASON_TEXT[reason]} (${n} failed attempts in the last 30 minutes). Look at the merge line (server_status, mergeFailures) and the tickets it names. This closes by itself once 30 minutes pass with no more of these.` },
     });
   } catch (err) {
     // Recording must never stop the merge line; say so in the server log so a broken alert doesn't vanish silently.
