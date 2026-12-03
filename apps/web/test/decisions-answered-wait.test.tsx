@@ -30,9 +30,10 @@ describe("answered wait", () => {
   });
 
   it("names the slowest kind as the open cards' tags do (BOS-3433)", () => {
-    // The server's "deploy" key is a Boss Man update or a production deploy card; "merge" is the open "Sign-off" card.
-    expect(answeredSummary([row(1, 60), row(2, 600, { kind: "deploy" })] as never)).toBe("2 answered · median wait 6 h · slowest: Boss Man update or deploy cards (median 10 h)");
-    expect(answeredSummary([row(1, 600), row(2, 60, { kind: "deploy" })] as never)).toContain("slowest: Sign-off cards");
+    // Open tags: KIND.self_deploy "Boss Man update", KIND.deploy "Production deploy"; a merge review is the "Sign-off" card.
+    expect(answeredSummary([row(1, 60), row(2, 600, { kind: "self_deploy" })] as never)).toBe("2 answered · median wait 6 h · slowest: Boss Man update cards (median 10 h)");
+    expect(answeredSummary([row(1, 60), row(2, 600, { kind: "deploy" })] as never)).toContain("slowest: Production deploy cards");
+    expect(answeredSummary([row(1, 600), row(2, 60, { kind: "self_deploy" })] as never)).toContain("slowest: Sign-off cards");
     expect(answeredSummary([row(1, 60), row(2, 600, { kind: "rule_proposal" })] as never)).toContain("slowest: Proposed rule cards");
   });
 

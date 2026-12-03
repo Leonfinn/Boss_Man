@@ -102,8 +102,9 @@ describe("decision queue", () => {
 
   it("says what numbered cards are without a hover, and that they come before newest first (BOS-3433)", () => {
     const cards = [
-      decision({ id: "o1", step: 1, question: "Apply the update by hand.", createdAt: new Date(Date.now() - 3_600_000).toISOString() }),
-      decision({ id: "o2", step: 2, question: "Send the newsletter.", createdAt: new Date(Date.now() - 7_200_000).toISOString() }),
+      // Two unrelated kinds: a Boss Man update and a newsletter to-do.
+      decision({ id: "o1", step: 1, kind: "approval", question: "Update Boss Man.", options: ["Deploy", "Not now"], recommendedOption: "Deploy", context: { type: "self_deploy", target: "server" }, createdAt: new Date(Date.now() - 3_600_000).toISOString() }),
+      decision({ id: "o2", step: 2, kind: "question", question: "Send the newsletter.", options: ["Done", "Not yet"], recommendedOption: "Done", context: { type: "question", steps: ["Open the mail tool and press Send."] }, createdAt: new Date(Date.now() - 7_200_000).toISOString() }),
       decision({ id: "n1", question: "A newer card." }),
     ];
     render(<Decisions decisions={cards} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);

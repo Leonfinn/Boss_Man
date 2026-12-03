@@ -1888,7 +1888,7 @@ type CeoWeek = { total: number; byKind: Array<{ kind: string; count: number }> }
 
 /**
  * (BOS-2382) The kinds of card the Answered filter offers, by the key the server sends. (BOS-3433) Named as the open
- * cards' tags name them (KIND): the server's "deploy" key covers both Boss Man update and production deploy cards.
+ * cards' tags name them (KIND).
  */
 const ANSWERED_KINDS: Array<[string, string, string]> = [
   ["merge", "Sign-off", "sign-offs"],
@@ -1897,7 +1897,8 @@ const ANSWERED_KINDS: Array<[string, string, string]> = [
   ["permission", "Permission", "permissions"],
   ["model", "Model", "model changes"],
   ["question", "Question", "questions"],
-  ["deploy", "Boss Man update or deploy", "Boss Man update or deploy cards"],
+  ["self_deploy", "Boss Man update", "Boss Man updates"],
+  ["deploy", "Production deploy", "production deploys"],
   ["skill", "Skill", "skills"],
   ["engagement", "Engagement", "engagements"],
   ["stale_blocker", "Stale blocker", "stale blockers"],
