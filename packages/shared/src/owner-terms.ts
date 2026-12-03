@@ -128,6 +128,19 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "An optional paid call to a model that reads each permission card and gives its own allow-or-deny view before the card reaches you. Off unless you turn it on.",
     pattern: /\bpermission second opinion\b/i,
   },
+  {
+    // BOS-3428: the token figures count cached tokens too; the owner meets the words on the Dashboard and the spend page.
+    id: "cached-read",
+    term: "Cached read",
+    meaning: "Prompt text a run re-reads from the model's cache instead of sending again. On a long run it is most of the tokens, so leaving it out makes the total look far too small.",
+    pattern: /\bcached read\b/i,
+  },
+  {
+    id: "cached-write",
+    term: "Cached write",
+    meaning: "Prompt text a run saves into the model's cache the first time, so later turns can read it back. It counts as tokens a run spends, beside input and output.",
+    pattern: /\bcached write\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */

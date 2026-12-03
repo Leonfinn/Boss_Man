@@ -54,16 +54,15 @@ describe("project page tabs", () => {
     expect(screen.getByText("$4.50")).toBeTruthy();
     expect(screen.getByLabelText("$3.50 of the $10.00 monthly cap (API and credit runs only)").getAttribute("max")).toBe("10000000");
     expect(screen.getByRole("link", { name: "Big job" }).getAttribute("href")).toBe("#/tickets/t1");
-    // Cache tokens sit beside in / out, so the token line can be set against the dollars.
-    expect(screen.getByText("Cache read / written: 7M / 300K")).toBeTruthy();
-    expect(screen.getByText("Cache read / written: 20M / 900K")).toBeTruthy();
+    // The token total counts all four kinds (BOS-3428), biggest share first, so it can be set against the dollars.
+    expect(screen.getByText("8.5M tokens: 7.0M cached read · 1.2M input · 300.0k cached write · 45.0k output")).toBeTruthy();
+    expect(screen.getByText("24.4M tokens: 20.0M cached read · 3.4M input · 900.0k cached write · 98.0k output")).toBeTruthy();
     // Plan use beside it: an estimate where the tool reported a price, a plain "no price" line (never $0.00) where it didn't.
     expect(screen.getByText("On your subscriptions")).toBeTruthy();
     expect(screen.getByText("$21.00")).toBeTruthy();
     expect(screen.getByText(/no price reported by this agent tool/)).toBeTruthy();
     expect(screen.getByText("$2.00")).toBeTruthy();
     expect(screen.getByText("Tokens")).toBeTruthy();
-    expect(screen.getByText(/1\.2M \/ 45K/)).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Budget" }).getAttribute("aria-selected")).toBe("true");
     expect(screen.queryByText("Ready")).toBeNull();
   });

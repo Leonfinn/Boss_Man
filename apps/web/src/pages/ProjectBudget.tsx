@@ -8,6 +8,7 @@ import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
 import { ProjectMonthlyTrend, type ProjectMonth } from "../components/ProjectMonthlyTrend";
 import { budgetForecast } from "../budget-forecast";
+import { tokenBreakdown } from "../tokens";
 
 function BudgetForecastLine({ monthMicros, monthStart, capMicros }: { monthMicros: number; monthStart: string; capMicros: number | null }) {
   const f = budgetForecast(monthMicros, monthStart, capMicros, new Date());
@@ -24,8 +25,6 @@ type Tokens = { input: number; output: number; cacheRead?: number; cacheWrite?: 
 type FlaggedRun = { id: string; agent: string | null; ticket: string | null; model: string | null; recordedMicros: number; endedAt: string | null };
 type Spend = { months?: ProjectMonth[]; costCheck?: { outOfBand: number; checked: number; skipped: { model: string; reason: string; runs: number }[] }; flaggedRuns?: FlaggedRun[]; tokens?: { month: Tokens; total: Tokens }; monthMicros: number; totalMicros: number; ticketCostCapMicros: number | null; monthlyCapMicros: number | null; monthStart: string; plan?: { provider: string; monthRuns: number; totalRuns: number; monthMicros: number; totalMicros: number }[]; topTickets: { id: string; title: string; micros: number; planMicros: number }[] };
 const PROVIDER_NAMES: Record<string, string> = { anthropic: "Claude", openai: "Codex", synthetic: "Synthetic" };
-
-const n = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
 /** The flagged runs behind the "cost does not match tokens" count, under a fold (BOS-3208): so the owner can see which they are. */
 export function FlaggedRunsList({ runs, total }: { runs: FlaggedRun[]; total?: number }) {
@@ -154,10 +153,10 @@ export function ProjectBudget({ project }: { project: Project }) {
       {s.tokens && (
         <>
           <h2 style={{ fontSize: 16, marginTop: 24 }}>Tokens</h2>
-          <p className="muted" style={{ fontSize: 13, margin: 0 }}>Every run on this project's tasks, subscription runs included. "In" is new input only; cached tokens (re-read and written prompt text) are counted on their own line, and the dollar figures include them.</p>
+          <p className="muted" style={{ fontSize: 13, margin: 0 }}>Every run on this project's tasks, subscription runs included, counting all four kinds of token: cached read and cached write are most of a run's tokens.</p>
           <dl style={{ display: "flex", gap: 32, flexWrap: "wrap", margin: 0 }}>
-            <div><dt className="muted">This month in / out</dt><dd style={{ fontSize: 20, margin: 0 }}>{n.format(s.tokens.month.input)} / {n.format(s.tokens.month.output)}</dd><dd className="muted" style={{ fontSize: 13, margin: 0 }}>Cache read / written: {n.format(s.tokens.month.cacheRead ?? 0)} / {n.format(s.tokens.month.cacheWrite ?? 0)}</dd></div>
-            <div><dt className="muted">All time in / out</dt><dd style={{ fontSize: 20, margin: 0 }}>{n.format(s.tokens.total.input)} / {n.format(s.tokens.total.output)}</dd><dd className="muted" style={{ fontSize: 13, margin: 0 }}>Cache read / written: {n.format(s.tokens.total.cacheRead ?? 0)} / {n.format(s.tokens.total.cacheWrite ?? 0)}</dd></div>
+            <div><dt className="muted">This month</dt><dd style={{ fontSize: 20, margin: 0 }}>{tokenBreakdown(s.tokens.month)}</dd></div>
+            <div><dt className="muted">All time</dt><dd style={{ fontSize: 20, margin: 0 }}>{tokenBreakdown(s.tokens.total)}</dd></div>
           </dl>
         </>
       )}
