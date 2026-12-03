@@ -30,7 +30,7 @@ const weekly = (usedPercent: number, nextRegenAt = "2026-11-10T14:00:00.000Z", r
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
 
 /** A clock the test moves, so the 5-minute cache and the 30-day prune can be checked without waiting. */
-function setup() {
+function setup(opts: { quotaOverage?: "pause" | "urgent" | "all" } = {}) {
   const clock = { at: new Date("2026-11-10T10:00:00.000Z") };
   const now = () => new Date(clock.at);
   const calls: string[] = [];
@@ -54,10 +54,13 @@ function setup() {
     const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
     const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
     const { secret } = (await req("POST", "/api/secrets", { name: "Synthetic key", kind: "generic", value: "sk-syn-secret" })).json();
-    const source = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic", secretId: secret.id })).json() as { id: string };
+    const source = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic", secretId: secret.id, ...(opts.quotaOverage !== undefined ? { quotaOverage: opts.quotaOverage } : {}) })).json() as { id: string };
     const port = (built.app.server.address() as { port: number }).port;
     const mcp = async () => {
-      const token = await issueRunToken(db, { companyId: company.id, agentId: ceo.id, runId: randomUUID() });
+      // A run token works only while its run is live (BOS-513), so make the run row it names.
+      const runId = randomUUID();
+      await db.insert(runs).values({ id: runId, companyId: company.id, agentId: ceo.id });
+      const token = await issueRunToken(db, { companyId: company.id, agentId: ceo.id, runId });
       const client = new Client({ name: "test", version: "0" });
       await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
       return client;
@@ -275,9 +278,11 @@ describe("Synthetic quota warnings (BOS-239)", () => {
   });
 
   // BOS-934: the warnings said "Boss Man won't pause any runs", wrong since BOS-852 fed the reading into the hold.
+  // BOS-3424: a new Synthetic plan carries on past its allowance by default (quotaOverage urgent); a plan set to
+  // "pause" still holds at 95%. This checks the hold path, so it creates the plan with "pause".
   it("says what the hold will do, and tells the owner once a week when work starts drawing on top-up credit", async () => {
-    const c = (ctx = await setup().build());
-    // The default: held at 95%, so the used-up allowance spends no top-up credit and there's no top-up note.
+    const c = (ctx = await setup({ quotaOverage: "pause" }).build());
+    // Held at 95%, so the used-up allowance spends no top-up credit and there's no top-up note.
     c.answer.body = weekly(100);
     await c.refreshSyntheticQuota();
     let flags = await c.db.select().from(notifications);
@@ -299,6 +304,20 @@ describe("Synthetic quota warnings (BOS-239)", () => {
     expect(await c.db.select().from(notifications)).toHaveLength(before + 1);
     // The card lists it with the other warnings.
     expect((await c.db.select().from(providerQuotaWarnings)).map((w) => w.threshold)).toContain(100);
+  });
+
+  // BOS-3424: a new Synthetic plan carries on past its weekly allowance by default, so its work draws on top-up
+  // credit instead of holding at 95%.
+  it("carries on past the weekly allowance by default for a new Synthetic plan", async () => {
+    const c = (ctx = await setup().build());
+    c.answer.body = weekly(100);
+    await c.refreshSyntheticQuota();
+    const flags = await c.db.select().from(notifications);
+    // The top-up note fires (work draws on credit), naming the urgent-only carry-on the default picks.
+    const topUp = flags.find((f) => f.title.includes("draws on top-up credit"));
+    expect(topUp).toBeDefined();
+    expect(topUp!.body).toContain("Urgent tickets, chats and reviews on this plan keep running");
+    expect(topUp!.body).not.toContain("Work on this plan keeps running");
   });
 
   it("names only urgent work in the top-up note when the owner allows just that", async () => {
