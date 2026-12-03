@@ -4,6 +4,7 @@
 // the CEO gets one card naming the error. Usage-limit and sign-in errors keep their own path (limit-requeue
 // and the account card), and so do owner-chat runs. A deploy's run is never resumed (BOS-2362): one CEO card names the target.
 import { and, eq, gt, sql } from "drizzle-orm";
+import { AGY_SIGNIN_NEEDED } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, deployTargets, deploys, runs } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -41,6 +42,12 @@ export function runErrorRetry(db: Db, deps: Deps) {
     async afterRun(runId: string): Promise<"resumed" | "card" | "skipped"> {
       const [run] = await db.select().from(runs).where(eq(runs.id, runId));
       if (!run?.agentId || !run.outcome || !/^error:/i.test(run.outcome) || run.purpose === "chat") return "skipped";
+      // BOS-3379: agy was signed out. The work is put back at once with no hourly limit: the scheduler holds its wake
+      // until a reading says signed in again, and the owner has the one Google sign-in card, so the CEO gets none.
+      if (run.outcome.includes(AGY_SIGNIN_NEEDED)) {
+        await deps.resume(runId);
+        return "resumed";
+      }
       const kind = classifyRunError(run.outcome);
       if (kind === "account") return "skipped";
       const at = deps.now();

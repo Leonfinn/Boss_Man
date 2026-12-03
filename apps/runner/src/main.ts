@@ -127,7 +127,12 @@ function claudePackAdapterVersion(): string | undefined {
 }
 // BOS-3379: Google's agy tool. Nothing is downloaded and no reading is taken until the owner signs in to Google from
 // Settings → Funding; after that it is read every 10 minutes. A run folder left by a crash holds an old run token: cleared.
-const antigravity = new Antigravity({ root: path.join(dataDir, "antigravity"), emit: (reading) => connection.emit(reading), log });
+const antigravity = new Antigravity({
+  root: path.join(dataDir, "antigravity"),
+  emit: (reading) => connection.emit(reading),
+  emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
+  log,
+});
 antigravity.clearRunDirs();
 const sessions = new SessionManager({
   antigravity,

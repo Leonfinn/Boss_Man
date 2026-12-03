@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, harnessLoadsSkills, currentReportSamples, agentIdentity, BUILT_IN_RULES, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { antigravityModelGroup, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, harnessLoadsSkills, currentReportSamples, agentIdentity, BUILT_IN_RULES, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
 import { dueChatReport } from "./chat-report-back.js";
@@ -396,6 +396,20 @@ export function schedulerService(
     return source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows);
   }
 
+  /**
+   * BOS-3379: a Google subscription's allowance is per model group (`gemini.*`, `partner.*`), so an agent is held only by
+   * its own model's group: a used-up Claude/GPT group never holds a Gemini agent. With no model (a notice, a card's
+   * closer) only the groups the source's live agents use count. Every other source's samples pass unchanged.
+   */
+  async function sourceSamplesFor<T extends { window: string }>(source: { id: string; provider: string | null }, samples: T[], model?: string | null): Promise<T[]> {
+    if (source.provider !== "google") return samples;
+    const groups =
+      model !== undefined
+        ? new Set([antigravityModelGroup(model)])
+        : new Set((await db.select({ model: agents.model }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))).map((a) => antigravityModelGroup(a.model)));
+    return samples.filter((s) => groups.has(s.window.split(".")[0] as "gemini"));
+  }
+
   /** Windows that count towards the hold: the owner can switch any adapter-reported name off (BOS-227). A reading taken before its reset is empty, so it never holds (BOS-1409). */
   function holdingWindows(source: typeof fundingSources.$inferSelect, samples: (typeof quotaSamples.$inferSelect)[], t: Date) {
     const off = new Set(source.quotaDisabledWindows ?? []);
@@ -448,7 +462,7 @@ export function schedulerService(
   async function hasRoom(fundingSourceId: string): Promise<boolean> {
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
     if (!source) return false;
-    const samples = await latestQuotaWindows(source);
+    const samples = await sourceSamplesFor(source, await latestQuotaWindows(source));
     if (samples.length === 0) return false;
     return holdingWindows(source, samples, now()).length === 0;
   }
@@ -477,7 +491,7 @@ export function schedulerService(
     const infinite = await infiniteSourceIds();
     for (const source of sources) {
       if (infinite.has(source.id)) continue;
-      const samples = await latestQuotaWindows(source);
+      const samples = await sourceSamplesFor(source, await latestQuotaWindows(source));
       if (samples.length === 0) continue;
       const full = holdingWindows(source, samples, t);
       const overage = samples.some((s) => s.overageInUse);
@@ -1512,7 +1526,8 @@ export function schedulerService(
       if (ceo.fundingSourceId && !isInfiniteModel(ceo.model)) {
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
-          const samples = await latestQuotaWindows(source);
+          if (source.provider === "google" && source.signinState !== "signed_in") return false;
+          const samples = await sourceSamplesFor(source, await latestQuotaWindows(source), ceo.model);
           const full = holdingWindows(source, samples, now());
           if (full.length && (source.quotaOverage !== "all" || full.some((s) => s.utilization >= 1))) return false;
         }
@@ -2337,6 +2352,12 @@ export function schedulerService(
         let onSource: string | undefined;
         if (agent?.fundingSourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+          // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
+          // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
+          if (source?.provider === "google" && source.signinState !== "signed_in") {
+            await defer(`Google sign-in needed: ${source.name} is ${source.signinState === "unknown" ? "not readable on the runner" : "signed out on the runner"} (Settings → Funding → Sign in)`, null);
+            continue;
+          }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the
           // quota. It's the agent's own model that matters, not its plan: a normal agent sharing the plan is still held.
           if (source?.kind === "subscription" && !isInfiniteModel(agent?.model)) {
@@ -2348,7 +2369,7 @@ export function schedulerService(
             const accounts = usable.length ? usable : [source];
             const checked: { source: typeof source; rank: number; passes: boolean; hasRoom: boolean; full: Awaited<ReturnType<typeof latestQuotaWindows>> }[] = [];
             for (const a of accounts) {
-              const samples = await latestQuotaWindows(a);
+              const samples = await sourceSamplesFor(a, await latestQuotaWindows(a), agent?.model ?? null);
               const full = holdingWindows(a, samples, t);
               // Urgent work passes the threshold in every mode; only "urgent" and "all" let it past
               // the limit itself, so the default "pause" never spends unapproved extra usage.

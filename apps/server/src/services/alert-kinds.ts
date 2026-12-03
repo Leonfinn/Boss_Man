@@ -47,7 +47,9 @@ export type ClearWhen =
    */
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
-  | { kind: "costRepairReleased"; companyId: string };
+  | { kind: "costRepairReleased"; companyId: string }
+  /** The Google sign-in card (BOS-3379): agy on the runner says it is signed in again. */
+  | { kind: "googleSignedIn"; fundingSourceId: string };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
@@ -278,6 +280,12 @@ export const ALERT_KINDS = {
   // per company, closed by itself (costRepairReleased) once the owner applies it anyway and the held marker is gone.
   cost_repair_held: {
     topRung: "ceo",
+  },
+  // antigravity.ts / app.ts (BOS-3379): Google's agy on the runner says it is signed out, so Google agents wait. Only
+  // the owner can sign in to their Google Account, so it goes to the owner; one card per company, closed by itself
+  // (googleSignedIn) once a reading says signed in again.
+  google_signin: {
+    topRung: "owner",
   },
   // idle-slots-alert.ts (BOS-1881): free run slots outnumbered the startable Ready tickets, with an agent idle, for 30
   // minutes. Stops at the CEO, never the owner; one card per company, closes by itself (idleSlotsGone).

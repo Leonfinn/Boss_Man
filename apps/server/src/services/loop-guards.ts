@@ -3,7 +3,7 @@
 // failed checks) are reduced to signatures; the same one three times in two hours means the
 // agent is going round in circles and needs a different approach.
 import { and, count, eq, gt } from "drizzle-orm";
-import { failureSignature, findingFingerprint, movableFailures, readCriteria, type ReviewComment } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, failureSignature, findingFingerprint, movableFailures, readCriteria, type ReviewComment } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, failureSignatures, ticketReviews, tickets } from "../db/schema.js";
 import { addTicketDependency } from "./ticket-links.js";
@@ -164,6 +164,8 @@ export function loopGuards(
  * failure signature alone can't say which of the owner's accounts it was.
  */
 export function accountOutage(text: string): { fundingSourceId: string; name: string; window?: string; auth?: boolean } | null {
+  // BOS-3379: a Google run that found agy signed out has its own card (google_signin) and waits for the sign-in.
+  if (text.includes(AGY_SIGNIN_NEEDED)) return null;
   const limit = text.match(/(weekly limit|5-hour limit|five-hour limit|rate limit|usage limit|quota|limit reached|limit will reset|out of credit|credit balance)/i);
   // The credential problems, not a 403 on ordinary work (a git push): a revoked key, a logged-out session,
   // identity verification, or an empty credit balance, which no quota window can tell you has emptied.

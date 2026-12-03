@@ -124,6 +124,25 @@ describe("signing in with agy's own sign-in", () => {
     expect(a.signInWaiting()).toBe(false);
   });
 
+  it("reads the account's models from agy's own session once signed in", async () => {
+    const lists: unknown[] = [];
+    const a = make({ emitModels: (m) => lists.push(m) });
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    const deadline = Date.now() + 10_000;
+    while (!lists.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    expect(lists[0]).toEqual([
+      { value: "gemini-3-pro", name: "Gemini 3 Pro", description: null },
+      { value: "gemini-3-flash", name: "Gemini 3 Flash", description: null },
+    ]);
+  });
+
+  it("reports no models while signed out", async () => {
+    const lists: unknown[] = [];
+    expect(await make({ emitModels: (m) => lists.push(m) }).probeModels()).toEqual([]);
+    expect(lists).toEqual([]);
+  });
+
   it("signs out through agy's own logout", async () => {
     const a = make();
     await a.startSignIn();

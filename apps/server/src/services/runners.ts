@@ -369,6 +369,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "run.quota":
         await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx);
         return [];
+      case "runner.antigravity":
+        // BOS-3379: the sign-in state and what is left; the lapse card is raised after commit (app.ts onEvent).
+        await funding.recordAntigravity(event, tx);
+        return [];
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
         // rows are dedupe-keyed by request id, so re-running it on the resend is harmless.

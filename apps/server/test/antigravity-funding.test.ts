@@ -1,0 +1,193 @@
+// BOS-3379: a Google AI subscription, run through Google's own agy on the runner. The server keeps one Google source,
+// relays the owner's one-time sign-in code to the runner without keeping it, stores what agy says is left per model
+// group, holds Google work while agy is signed out (one owner card, closed by itself), and holds an agent only by its
+// own model group's windows.
+import { randomBytes } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, decisions, fundingSources, quotaSamples, runners, wakes } from "../src/db/schema.js";
+
+const CODE = "4/0-made-up-one-time-code";
+let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+afterEach(async () => {
+  await ctx?.app.close();
+  await ctx?.close();
+  ctx = undefined;
+});
+
+async function setup(features: string[] = ["antigravity"]) {
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, workspaceRoot: "/ws" });
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST" | "DELETE", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
+  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
+  const sent: RunnerCommand[] = [];
+  built.runners.connect(
+    reg.runnerId,
+    (c) => {
+      sent.push(c);
+      // Stands in for agy on the runner: a link for a start, signed in for the right code.
+      if (c.type === "antigravity.signin.start") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { url: "https://accounts.google.com/o/oauth2/v2/auth?state=x", expiresAt: new Date(Date.now() + 900_000).toISOString() } }));
+      if (c.type === "antigravity.signin.code") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { signedIn: c.code === CODE } }));
+      return true;
+    },
+    features,
+  );
+  let seq = 0;
+  const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
+  const reading = (signedIn: boolean | "unknown", left: Partial<Record<"gemini.five_hour" | "gemini.weekly" | "partner.five_hour" | "partner.weekly", number>> = {}) =>
+    emit({
+      type: "runner.antigravity",
+      version: "1.5.23",
+      signedIn,
+      windows: Object.entries(left).map(([k, v]) => ({ group: k.split(".")[0] as "gemini", window: k.split(".")[1] as "weekly", remainingFraction: v, resetsAt: new Date(Date.now() + 3 * 3_600_000).toISOString() })),
+      readAt: new Date().toISOString(),
+    });
+  const google = async () => (await req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" })).json() as { id: string };
+  /** A Gemini (or other) agent on the Google source, with one queued wake. */
+  const agentOn = async (sourceId: string, model: string) => {
+    const a = (await req("POST", `/api/companies/${company.id}/agents`, { name: `Agent ${model}` })).json() as { id: string };
+    await db.update(agents).set({ agentKind: "antigravity", fundingSourceId: sourceId, model }).where(eq(agents.id, a.id));
+    await db.delete(wakes);
+    const [w] = await db.insert(wakes).values({ companyId: company.id, agentId: a.id, reason: "assigned", note: "work" }).returning();
+    return w!.id;
+  };
+  const wake = async (id: string) => (await db.select().from(wakes).where(eq(wakes.id, id)))[0]!;
+  return { ...built, db, close, req, company, sent, emit, reading, google, agentOn, wake };
+}
+
+describe("the Google funding source", () => {
+  it("is a subscription only, and there is one", async () => {
+    const c = (ctx = await setup());
+    expect((await c.req("POST", "/api/funding-sources", { name: "G key", kind: "api_payg", provider: "google" })).statusCode).toBe(400);
+    expect((await c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" })).statusCode).toBe(201);
+    const again = await c.req("POST", "/api/funding-sources", { name: "Google AI Ultra", kind: "subscription", provider: "google" });
+    expect(again.statusCode).toBe(409);
+    expect(again.json().message).toMatch(/one person's subscription/);
+  });
+
+  it("relays the one-time code to the runner and keeps it nowhere", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    const start = await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {});
+    expect(start.statusCode).toBe(200);
+    expect(start.json()).toMatchObject({ url: expect.stringMatching(/^https:\/\/accounts\.google\.com\//), companyId: c.company.id });
+    const done = await c.req("POST", `/api/funding-sources/${g.id}/google/code`, { code: CODE });
+    expect(done.json()).toMatchObject({ signedIn: true });
+    expect(c.sent.find((s) => s.type === "antigravity.signin.code")).toMatchObject({ code: CODE });
+    // Not in any table: walk every one.
+    const tables = (await c.db.execute(sql`select table_name from information_schema.tables where table_schema = 'public'`)) as unknown as { rows: Array<{ table_name: string }> };
+    for (const { table_name } of tables.rows) {
+      const rows = (await c.db.execute(sql.raw(`select * from "${table_name}"`))) as unknown as { rows: unknown[] };
+      expect(JSON.stringify(rows.rows), table_name).not.toContain(CODE);
+    }
+    // A refused code says so, and an empty one is refused without echoing anything.
+    expect((await c.req("POST", `/api/funding-sources/${g.id}/google/code`, { code: "wrong" })).json()).toMatchObject({ signedIn: false });
+    const empty = await c.req("POST", `/api/funding-sources/${g.id}/google/code`, { code: " " });
+    expect(empty.statusCode).toBe(400);
+  });
+
+  it("tells the owner to update a runner that can't run agy", async () => {
+    const c = (ctx = await setup([]));
+    const g = await c.google();
+    const r = await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {});
+    expect(r.statusCode).toBe(409);
+    expect(r.json().message).toMatch(/Build and update runners/);
+    expect(c.sent.some((s) => s.type.startsWith("antigravity."))).toBe(false);
+  });
+
+  it("refuses sign-in on any other source", async () => {
+    const c = (ctx = await setup());
+    const other = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    expect((await c.req("POST", `/api/funding-sources/${other.id}/google/signin`, {})).statusCode).toBe(400);
+  });
+});
+
+describe("agy's readings", () => {
+  it("store what is left per model group as used, and the sign-in state", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.989, "partner.weekly": 1 });
+    const rows = await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, g.id));
+    expect(rows.map((r) => [r.window, Math.round(r.utilization * 1000) / 1000]).sort()).toEqual([
+      ["gemini.weekly", 0.011],
+      ["partner.weekly", 0],
+    ]);
+    const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id));
+    expect(src!.signinState).toBe("signed_in");
+    // An unreadable report stores no figure, only the state.
+    await c.reading("unknown");
+    expect(await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, g.id))).toHaveLength(2);
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id)))[0]!.signinState).toBe("unknown");
+  });
+
+  it("do nothing at all with no Google source (off by default)", async () => {
+    const c = (ctx = await setup());
+    await c.reading(false);
+    expect(await c.db.select().from(quotaSamples)).toHaveLength(0);
+    expect(await c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`)).toHaveLength(0);
+  });
+
+  it("signed out: one owner card, closed by itself once signed in again", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(false);
+    await c.reading(false);
+    const key = `google-signin:${c.company.id}:${g.id}`;
+    const deadline = Date.now() + 10_000;
+    let cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
+    while (!cards.length && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
+    }
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toMatch(/Settings → Funding → Google AI Pro → Sign in/);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    let open = cards[0]!.status;
+    while (open === "open" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      open = (await c.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status;
+    }
+    expect(open).not.toBe("open");
+  });
+});
+
+describe("holding Google work", () => {
+  it("waits while agy is signed out, and starts once signed in", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    const w = await c.agentOn(g.id, "gemini-3-pro");
+    await c.reading(false);
+    await c.scheduler.tickOnce();
+    expect(await c.wake(w)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/^Google sign-in needed/) });
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await c.scheduler.tickOnce();
+    expect((await c.wake(w)).status).toBe("launched");
+  });
+
+  it("a used-up Claude/GPT group never holds a Gemini agent; a used-up Gemini group does", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.five_hour": 0.5, "partner.five_hour": 0 });
+    const gemini = await c.agentOn(g.id, "gemini-3-pro");
+    await c.scheduler.tickOnce();
+    expect((await c.wake(gemini)).status).toBe("launched");
+
+    await c.db.update(agents).set({ fundingSourceId: null }).where(eq(agents.fundingSourceId, g.id));
+    const partner = await c.agentOn(g.id, "claude-sonnet-4-5");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(partner)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/partner\.five_hour/) });
+
+    await c.db.update(agents).set({ fundingSourceId: null }).where(and(eq(agents.fundingSourceId, g.id)));
+    await c.reading(true, { "gemini.five_hour": 0, "partner.five_hour": 1 });
+    const geminiFull = await c.agentOn(g.id, "gemini-3-flash");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(geminiFull)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/gemini\.five_hour/) });
+  });
+});

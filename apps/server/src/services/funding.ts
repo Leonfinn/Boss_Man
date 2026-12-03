@@ -14,6 +14,7 @@ import {
   parseCodexRateLimits,
   parseSyntheticQuota,
   windowBounds,
+  agyWindowKey,
   type BudgetWindow,
   type QuotaSample,
   type SyntheticQuota,
@@ -457,15 +458,19 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
 
     /** Deletes a source with no history; agents on it fall back to none. Null: unknown id. */
     async remove(id: string) {
-      const [source] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.id, id));
+      const [source] = await db.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
       if (!source) return null;
       // Both tables cascade, so deleting would silently erase them.
       const [costs] = await db.select({ n: count() }).from(costEvents).where(eq(costEvents.fundingSourceId, id));
       // Synthetic's hold samples (BOS-852) are copies of readings Synthetic still has, not history only Boss Man holds.
-      const [samples] = await db
-        .select({ n: count() })
-        .from(quotaSamples)
-        .where(and(eq(quotaSamples.fundingSourceId, id), notInArray(quotaSamples.window, Object.values(SYNTHETIC_WINDOWS))));
+      // So are Google's (BOS-3379): agy's usage report keeps them, and removing the source is how the owner turns it off.
+      const [samples] =
+        source.provider === "google"
+          ? [{ n: 0 }]
+          : await db
+              .select({ n: count() })
+              .from(quotaSamples)
+              .where(and(eq(quotaSamples.fundingSourceId, id), notInArray(quotaSamples.window, Object.values(SYNTHETIC_WINDOWS))));
       if (costs!.n + samples!.n > 0) return "has_history" as const;
       const [agentsOn] = await db.select({ n: count() }).from(agents).where(eq(agents.fundingSourceId, id));
       await db.delete(fundingSources).where(eq(fundingSources.id, id));
@@ -715,6 +720,33 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           })),
         )
         .returning();
+    },
+
+    /**
+     * BOS-3379: a runner's reading of Google's agy. Sets the Google source's sign-in state and, when signed in, stores
+     * what is left per model group as quota samples (`gemini.five_hour`, used = 1 - left), so the card, the forecast and
+     * the hold read them like any subscription's windows. Nothing is stored when the reading couldn't be taken: the
+     * card then says "unknown since", never a figure. Returns the state before and after, or null with no Google source.
+     */
+    async recordAntigravity(reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string }, tx: Db = db) {
+      const [source] = await tx.select().from(fundingSources).where(eq(fundingSources.provider, "google")).orderBy(fundingSources.createdAt).limit(1);
+      if (!source) return null;
+      const readAt = new Date(reading.readAt);
+      const at = Number.isNaN(readAt.getTime()) ? new Date() : readAt;
+      const state = reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
+      await tx.update(fundingSources).set({ signinState: state, signinCheckedAt: at }).where(eq(fundingSources.id, source.id));
+      if (reading.signedIn === true && reading.windows.length) {
+        const samples: QuotaSample[] = reading.windows.map((w) => ({
+          provider: "google",
+          window: agyWindowKey(w),
+          utilization: Math.min(Math.max(1 - w.remainingFraction, 0), 1),
+          resetsAt: w.resetsAt ? new Date(w.resetsAt) : null,
+          status: w.remainingFraction <= 0 ? "rejected" : null,
+          overageInUse: false,
+        }));
+        await this.recordQuota(source.id, samples, at, tx);
+      }
+      return { source, before: source.signinState, after: state };
     },
 
     /** Raw adapter payloads straight from the runner. */

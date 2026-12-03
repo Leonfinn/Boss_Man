@@ -35,6 +35,8 @@ export type AntigravityOpts = {
   /** `<runner-data>/antigravity`: the binary and agy's own sign-in folder live under it. */
   root: string;
   emit: (reading: AgyReading) => void;
+  /** The models agy offers the signed-in account, read from its own ACP session (no prompt, no allowance spent). */
+  emitModels?: (models: Array<{ value: string; name: string; description?: string | null }>) => void;
   log?: (message: string) => void;
   pin?: AgyPin;
   platform?: AgyPlatform | null;
@@ -61,6 +63,7 @@ export class Antigravity {
   private reading: Promise<AgyReading> | null = null;
   private installing: Promise<string> | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private probedAt = 0;
   readonly pin: AgyPin;
 
   constructor(private readonly opts: AntigravityOpts) {
@@ -217,6 +220,8 @@ export class Antigravity {
     this.stopSignIn();
     const reading = await this.read();
     if (code2 === "slow" && reading.signedIn !== true) return { signedIn: "unknown" };
+    // The account's model list, for the Agents page; a failure only leaves the list for the next day's reading.
+    if (reading.signedIn === true) void this.probeModels().then(() => (this.probedAt = Date.now()), () => {});
     return { signedIn: reading.signedIn };
   }
 
@@ -224,8 +229,40 @@ export class Antigravity {
   async signOut(): Promise<{ signedIn: boolean | "unknown" }> {
     if (!this.installed()) return { signedIn: false };
     this.stopSignIn();
+    await this.acp(async (ask) => {
+      await ask("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+      const out = await ask("logout", {});
+      if (out.error) throw new Error(`agy refused to sign out: ${String(out.error.message ?? "no reason").slice(0, 200)}`);
+    });
+    const reading = await this.read();
+    return { signedIn: reading.signedIn };
+  }
+
+  /**
+   * The models agy offers the signed-in account: its own ACP session's model option, read with no prompt (so no
+   * allowance is spent) and the session closed at once. Reported through emitModels; an empty list reports nothing.
+   */
+  async probeModels(): Promise<Array<{ value: string; name: string; description?: string | null }>> {
+    if (!this.installed()) return [];
+    const models = await this.acp(async (ask) => {
+      await ask("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+      const s = await ask("session/new", { cwd: this.home(), mcpServers: [] });
+      const opts = ((s.result as { configOptions?: unknown[] } | undefined)?.configOptions ?? []) as Array<{ category?: string; id?: string; options?: Array<{ value?: unknown; name?: unknown; description?: unknown }> }>;
+      const model = opts.find((o) => o.category === "model" || o.id === "model");
+      return (model?.options ?? [])
+        .filter((o) => typeof o.value === "string" && o.value)
+        .slice(0, 200)
+        .map((o) => ({ value: String(o.value), name: typeof o.name === "string" ? o.name : String(o.value), description: typeof o.description === "string" ? o.description.slice(0, 500) : null }));
+    });
+    if (models.length) this.opts.emitModels?.(models);
+    return models;
+  }
+
+  /** One short ACP conversation with agy in its own home; the process is ended when `fn` returns. */
+  private async acp<T>(fn: (ask: (method: string, params: unknown) => Promise<{ result?: unknown; error?: { message?: string } }>) => Promise<T>): Promise<T> {
+    this.ensureHome();
     const child = spawn(this.binPath(), ["acp"], { env: this.env(), cwd: this.home(), stdio: ["pipe", "pipe", "pipe"] });
-    const replies = new Map<number, (m: { error?: { message?: string } }) => void>();
+    const replies = new Map<number, (m: { result?: unknown; error?: { message?: string } }) => void>();
     let buf = "";
     child.stdout?.on("data", (d) => {
       buf += String(d);
@@ -234,30 +271,30 @@ export class Antigravity {
         const line = buf.slice(0, i);
         buf = buf.slice(i + 1);
         try {
-          const m = JSON.parse(line) as { id?: number; error?: { message?: string } };
+          const m = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
           if (typeof m.id === "number") replies.get(m.id)?.(m);
         } catch {
           // agy's own log lines; not ours to read.
         }
       }
     });
-    const ask = (id: number, method: string, params: unknown) =>
-      Promise.race([
-        new Promise<{ error?: { message?: string } }>((r) => {
+    child.on("error", () => {});
+    let next = 0;
+    const ask = (method: string, params: unknown) => {
+      const id = ++next;
+      return Promise.race([
+        new Promise<{ result?: unknown; error?: { message?: string } }>((r) => {
           replies.set(id, r);
           child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
         }),
         new Promise<{ error: { message: string } }>((r) => setTimeout(() => r({ error: { message: "no answer in 30 s" } }), 30_000).unref?.()),
       ]);
+    };
     try {
-      await ask(1, "initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-      const out = await ask(2, "logout", {});
-      if (out.error) throw new Error(`agy refused to sign out: ${String(out.error.message ?? "no reason").slice(0, 200)}`);
+      return await fn(ask);
     } finally {
       child.kill("SIGTERM");
     }
-    const reading = await this.read();
-    return { signedIn: reading.signedIn };
   }
 
   /** One `agy usage` reading, reported to the server. Two calls at once share one reading. */
@@ -291,7 +328,13 @@ export class Antigravity {
   startTimer(everyMs = 10 * 60_000) {
     if (this.timer) return;
     const tick = () => {
-      if (this.installed()) void this.read().catch((err) => this.opts.log?.(`agy usage reading failed: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
+      if (!this.installed()) return;
+      void this.read()
+        .then((r) => {
+          // The model list once a day while signed in (and at the first reading after a restart).
+          if (r.signedIn === true && Date.now() - this.probedAt > 24 * 3_600_000) return this.probeModels().then(() => (this.probedAt = Date.now()));
+        })
+        .catch((err) => this.opts.log?.(`agy reading failed: ${String((err as Error)?.message ?? err).slice(0, 200)}`));
     };
     tick();
     this.timer = setInterval(tick, everyMs);
