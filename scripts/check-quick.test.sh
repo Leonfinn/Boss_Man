@@ -10,7 +10,7 @@ t="$(mktemp -d)"; holder=""; trap '[ -z "$holder" ] || kill "$holder" 2>/dev/nul
 fail() { echo "FAIL: $*"; exit 1; }
 
 repo="$t/repo"; mkdir -p "$repo/scripts" "$t/bin"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$here/route-tests.mjs" "$repo/scripts/"
 cat >"$repo/scripts/check-shell.sh" <<'S'
 #!/usr/bin/env bash
 echo "check-shell" >>"$LOG"
@@ -40,6 +40,8 @@ if [ "$1" = "-p" ]; then
 fi
 # BOS-3145: broad() counts the related tests through the import graph; that script always runs for real, unlogged.
 if [[ "${1:-}" == *related-tests-count.mjs ]]; then exec "$REAL_NODE" "$@"; fi
+# BOS-3411: so does the route pick (route-tests.mjs).
+if [[ "${1:-}" == *route-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
@@ -519,6 +521,43 @@ logged "vitest related --run src/Box.tsx src/common.ts src/routes.ts test/shortc
 # The full check that runs next runs everything: no pick, no line.
 run 0 "full check next" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1
 ! grep -q "^INFO  tests that name a string" "$t/out" || fail "full check next listed removed-string tests: $(cat "$t/out")"
+g checkout -q -B feature origin/main
+
+# BOS-3411: a server test that calls a route the branch changes runs, with the route and why in the log. BOS-3335 added a
+# confirm step to PATCH /api/agents/:id, and dashboard.test.ts (it PATCHes through app.ts, so no related run reached it)
+# failed first on GitHub.
+g checkout -q main
+wr apps/server/src/routes/agents.ts 'export function agentRoutes(owner) {
+  owner.patch("/api/agents/:id", async (req) => {
+    return save(req.body);
+  });
+  owner.get("/api/agents/:id/runs", async () => []);
+}'
+# shellcheck disable=SC2016  # test source: the ${id} is TypeScript, not shell
+wr apps/server/test/dashboard.test.ts 'it("x", () => c.req("PATCH", `/api/agents/${id}`, { pay: 1 }));'
+# shellcheck disable=SC2016
+wr apps/server/test/runs.test.ts 'it("x", () => app.inject({ url: `/api/agents/${id}/runs` }));'
+g add -A; g commit -q -m "routes"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B rt1 origin/main
+wr apps/server/src/routes/agents.ts 'export function agentRoutes(owner) {
+  owner.patch("/api/agents/:id", async (req) => {
+    return save(confirm(req.body));
+  });
+  owner.get("/api/agents/:id/runs", async () => []);
+}'
+g add -A; g commit -q -m confirm
+run 0 "a changed handler runs the server tests calling its route" env
+grep -q "^INFO  server tests that call a route the branch changes: 1 to run" "$t/out" || fail "route pick: no INFO line: $(cat "$t/out")"
+grep -qF "apps/server/test/dashboard.test.ts  (PATCH /api/agents/:id: its handler changed in apps/server/src/routes/agents.ts)" "$t/out" || fail "route pick: file not named with its route: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/dashboard.test.ts" "the route pick runs in the slot"
+notlogged "runs.test.ts" "a test of an unchanged route"
+run 1 "a failing route test fails the check" env BOSSMAN_MERGE_CHECK=1 FAIL_ON=dashboard.test
+grep -q "^FAIL  server tests calling a changed route (1 files)" "$t/out" || fail "route pick: no FAIL line: $(cat "$t/out")"
+run 0 "the cap" env CHECK_QUICK_ROUTE_MAX=0
+grep -qF "cap hit: 1 server test files call a changed route, running the first 0 (CHECK_QUICK_ROUTE_MAX)" "$t/out" || fail "route cap: no note: $(cat "$t/out")"
+notlogged "dashboard.test.ts" "route cap cut it"
+run 0 "full check next: no route pick" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1
+! grep -q "^INFO  server tests that call a route" "$t/out" || fail "full check next listed route tests: $(cat "$t/out")"
 g checkout -q -B feature origin/main
 
 # A broad related-test list is skipped (exit 0), typecheck still runs; CHECK_QUICK_FORCE_RELATED=1 runs it.
