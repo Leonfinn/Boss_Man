@@ -1499,6 +1499,13 @@
       "when": 1796319279373,
       "tag": "0232_tidy_sharon_carter",
       "breakpoints": true
+    },
+    {
+      "idx": 233,
+      "version": "7",
+      "when": 1796337760711,
+      "tag": "0233_bright_karnak",
+      "breakpoints": true
     }
   ]
 }
