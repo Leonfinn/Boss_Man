@@ -60,7 +60,7 @@ describe("nothing is running alert", () => {
     expect(q).toContain("deferred until 16:00 UTC (quiet hours)");
     expect(clearWhenOf({ clearWhen: raised[0]!.clearWhen })).toHaveLength(1);
     // The raise stands in for the ladder's card: an open card with the key stops repeats.
-    await db.insert(decisions).values({ companyId, kind: "question", question: "q", options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: idleSlotsKey(companyId) });
+    await db.insert(decisions).values({ companyId, kind: "question", question: "q", options: ["Got it"], recommendedOption: "Got it", status: "open", dedupeKey: idleSlotsKey(companyId), createdAt: at(15) });
     expect((await sweep(at(44), raised).run()).raised).toBe(0);
     expect((await sweep(at(45), raised).run()).raised).toBe(1);
     expect(raised[1]).toMatchObject({ kind: "idle_slots_owner", from: "owner", dedupeKey: idleSlotsOwnerKey(companyId) });

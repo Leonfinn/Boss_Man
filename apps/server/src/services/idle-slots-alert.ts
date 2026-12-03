@@ -9,11 +9,14 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runs, settings, tickets, wakes } from "../db/schema.js";
 import { isWorkingRun, ticketIsBlocked } from "./agent-wip.js";
+import { openTicketNaming, ownerFollowUp } from "./owner-follow-up.js";
 
 export const NOTHING_RUNNING_AFTER_MS = 15 * 60_000;
 /** How long the CEO card has stood before the owner gets a notice. */
 export const NOTHING_RUNNING_OWNER_AFTER_MS = 30 * 60_000;
 const CLOCK_KEY = "idle_slots_since:";
+/** BOS-3397: the word the CEO's card asks to be put in a ticket about the alert; an open ticket with it means the CEO has dealt with it. */
+export const IDLE_SLOTS_CAUSE = "idle-slots-cause";
 
 export const idleSlotsKey = (companyId: string) => `idle-slots:${companyId}`;
 export const idleSlotsOwnerKey = (companyId: string) => `idle-slots-owner:${companyId}`;
@@ -82,7 +85,8 @@ export function idleSlotsSweep(
     now: () => Date;
   },
 ) {
-  const openCard = async (key: string) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1))[0];
+  const openCard = async (key: string) => (await db.select({ id: decisions.id, createdAt: decisions.createdAt }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1))[0];
+  const followUp = ownerFollowUp(db, { now: opts.now, raise: opts.alert });
   return {
     /** One pass: at most one CEO card per company, and later one owner notice. Returns how many it raised. */
     run: async (): Promise<{ raised: number }> => {
@@ -115,11 +119,12 @@ export function idleSlotsSweep(
           facts.waiting.length > lines.length ? `...and ${facts.waiting.length - lines.length} more.` : "",
         ].filter(Boolean);
         // The CEO card first.
-        if (!(await openCard(idleSlotsKey(c.id)))) {
+        const ceoCard = await openCard(idleSlotsKey(c.id));
+        if (!ceoCard) {
           await opts.alert({
             companyId: c.id,
             kind: "idle_slots",
-            question: [...body, `Wake the agent that should carry on, fix what holds it, or move the ticket. This closes by itself once a work run starts.`].join("\n"),
+            question: [...body, `Wake the agent that should carry on, fix what holds it, or move the ticket. If it needs a ticket, put the exact word ${IDLE_SLOTS_CAUSE} in its title or body, so the owner is not also told. This closes by itself once a work run starts.`].join("\n"),
             from: "ceo",
             why: "nothing running while work waits is the CEO's to settle first",
             dedupeKey: idleSlotsKey(c.id),
@@ -130,20 +135,27 @@ export function idleSlotsSweep(
           raised++;
           continue;
         }
-        // Still true 30 minutes after the CEO's card: one info notice on the owner's queue.
-        if (waited >= NOTHING_RUNNING_AFTER_MS + NOTHING_RUNNING_OWNER_AFTER_MS && !(await openCard(idleSlotsOwnerKey(c.id)))) {
-          await opts.alert({
-            companyId: c.id,
-            kind: "idle_slots_owner",
-            question: [...body, `The CEO has had this for 30 minutes. Nothing for you to do unless you want to look: this closes by itself once a work run starts.`].join("\n"),
-            from: "owner",
-            why: "still nothing running after the CEO was told, so the owner should know",
-            dedupeKey: idleSlotsOwnerKey(c.id),
-            clearWhen: [{ kind: "idleSlotsGone", companyId: c.id }],
-            about: [],
-          });
-          raised++;
-        }
+        // BOS-3397: still true 30 minutes after the CEO's card, with that card still open and no ticket naming the cause:
+        // one info notice on the owner's queue. It shows what is happening now, and closes when the card is answered or a ticket opens.
+        const owner = await followUp({
+          companyId: c.id,
+          ceoCard: { id: ceoCard.id, status: "open", createdAt: ceoCard.createdAt, answer: null },
+          afterMs: NOTHING_RUNNING_OWNER_AFTER_MS,
+          ownerKey: idleSlotsOwnerKey(c.id),
+          ticket: await openTicketNaming(db, IDLE_SLOTS_CAUSE, c.id),
+          question: (handling) =>
+            [
+              `No work run has been going since ${hhmm(new Date(since))}, and ${facts.waiting.length} Ready or In-progress ticket${facts.waiting.length === 1 ? " waits" : "s wait"}.`,
+              hold ? `New runs are held: ${hold}.` : "",
+              ...lines,
+              facts.waiting.length > lines.length ? `...and ${facts.waiting.length - lines.length} more.` : "",
+              `The CEO's card has been open for over 30 minutes. ${handling} Nothing for you to do unless you want to look: this closes by itself once a work run starts, the CEO answers the card, or a ticket for it is opened.`,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          alert: { kind: "idle_slots_owner", why: "still nothing running after the CEO was told, so the owner should know", clearWhen: [{ kind: "idleSlotsGone", companyId: c.id }], about: [] },
+        });
+        if (owner === "raised") raised++;
       }
       // The condition ended (or never held) everywhere else: its clock starts afresh next time.
       await db.delete(settings).where(and(like(settings.key, `${CLOCK_KEY}%`), holding.length ? notInArray(settings.key, holding.map((id) => `${CLOCK_KEY}${id}`)) : undefined));
