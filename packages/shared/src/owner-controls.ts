@@ -24,6 +24,8 @@ export const OWNER_CONTROLS = {
     "Add to shortcuts", "In shortcuts", "Undo", "Remove this shortcut",
     // BOS-2669 ticket 3: the menu's Edit button and the full toast's link (the dialog's row buttons are named by page).
     "Edit", "Edit shortcuts",
+    // BOS-3365: the update banner's fold button on a phone.
+    "More", "Less",
     "Switch company", "Create", "Creating", "New company", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
     "Save", "Saving", "Saved", "Attach file", "Attaching", "Remove", "Try again", "OK", "Cancel",
     // The error line a page shows when its first load fails (Features, Chat).
