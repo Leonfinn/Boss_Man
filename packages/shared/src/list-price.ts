@@ -267,7 +267,7 @@ export const COST_SKIP_TEXT: Record<string, string> = {
 };
 
 /** Funding kinds measured in dollars: API credit, pay-as-you-go and credits bought on top of a plan. A subscription is measured in plan use. */
-const DOLLAR_KINDS: readonly string[] = ["api_credit", "api_payg", "usage_credits"];
+export const DOLLAR_KINDS: readonly string[] = ["api_credit", "api_payg", "usage_credits"];
 
 /**
  * BOS-3384: the line shown before the owner approves (or saves) a model on a funding source measured in dollars when

@@ -296,6 +296,17 @@ export function connectValueHint(option: ConnectOption): string | null {
   return option.secret && option.valueStarts ? `${option.secret.kind === "claude_oauth_token" ? "The token" : "The key"} starts with "${shownStart(option.valueStarts)}".` : null;
 }
 
+/**
+ * What a new Synthetic subscription does once its weekly allowance is used (BOS-3424). Synthetic tracks use by
+ * its weekly credits, and the account may carry paid top-up credit, so a Synthetic plan carries on past 100% by
+ * default: `urgent` holds routine work at the hold level, keeps chats and reviews running and spends top-up
+ * credit on urgent tickets. The owner can choose "pause" or "all" on the Funding page. Other plans keep the
+ * server's own default (pause). Null when the kind is not a Synthetic plan.
+ */
+export function defaultQuotaOverage(kind: string, provider: string): "pause" | "urgent" | "all" | null {
+  return kind === "subscription" && provider === "synthetic" ? "urgent" : null;
+}
+
 /** A subscription is a Claude, ChatGPT, Ollama Cloud or Synthetic plan, so only those providers can have one. */
 export function fundingComboError(kind: string, provider: string): string | null {
   if (kind === "subscription" && provider !== "anthropic" && provider !== "openai" && provider !== "ollama" && provider !== "synthetic") return "A subscription can only be Anthropic (Claude Pro/Max), OpenAI (ChatGPT plan), Ollama (Ollama Cloud plan) or Synthetic (standard plan). Use an API kind for this provider.";

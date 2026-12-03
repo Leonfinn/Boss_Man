@@ -3,7 +3,7 @@
 // (`runs.costCheck`), the cost panel warns beside figures that include it, and the CEO (not the owner) gets one
 // alert per company that closes by itself (DR-016, clearWhen costBackInBand) once the recent checked runs are in band.
 import { and, desc, eq, gt, gte, inArray, isNotNull, sql } from "drizzle-orm";
-import { checkRunCost, COST_SKIP_TEXT, hasListPrice, isOllamaPriced, standardCostMicros } from "@boss-man/shared";
+import { checkRunCost, COST_SKIP_TEXT, DOLLAR_KINDS, hasListPrice, isOllamaPriced, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, runs, settings, tickets } from "../db/schema.js";
 
@@ -207,10 +207,10 @@ export type UnpricedFinding = { companyId: string; fundingSourceId: string; sour
 /**
  * BOS-3383: whether a just-checked run is one whose model has no list price on a funding source, so its cost is
  * counted as nothing. Call after `checkEndedRun` (it reads the run's stored check). All of these must hold: the cost
- * check marked the run `skipped:no_list_price`; the run has a funding source; it used tokens; and no cost was recorded
- * for it (a run whose tool recorded a real cost is counted right, and is not this fault). Every kind of source counts,
- * a subscription too: a plan shown by its allowance still feeds the spend figures and the agents' caps with $0, and the
- * ticket's own example is a Synthetic model. Never throws; null when it is none of that.
+ * check marked the run `skipped:no_list_price`; the run has a funding source; it used tokens; no cost was recorded
+ * for it (a run whose tool recorded a real cost is counted right, and is not this fault); and the source is measured
+ * in dollars. A source tracked by allowance or credits, such as a Synthetic plan (BOS-3424), reads by its own
+ * allowance percent, so a $0 there is expected and is not this fault. Never throws; null when it is none of that.
  */
 export async function checkUnpricedRun(tx: Handle, runId: string): Promise<UnpricedFinding | null> {
   try {
@@ -221,6 +221,8 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
       .leftJoin(agents, eq(agents.id, runs.agentId))
       .where(eq(runs.id, runId));
     if (!run || run.check !== "skipped:no_list_price" || !run.model || !run.sourceId || !run.sourceName || !run.sourceKind) return null;
+    // A subscription is tracked by its own allowance (weekly credits), never by dollars: a $0 run there is expected (BOS-3424).
+    if (!DOLLAR_KINDS.includes(run.sourceKind)) return null;
     if (Number(run.tokens) <= 0) return null;
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
     if (Number(spent?.micros ?? 0) !== 0) return null;
@@ -229,7 +231,7 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
       fundingSourceId: run.sourceId,
       sourceKind: run.sourceKind,
       model: run.model,
-      question: `Boss Man has no price for the model ${run.model} on the funding source "${run.sourceName}", so its runs are counted as costing nothing: the Funding card, the spend figures and any spending cap for these agents show $0 for them. The first one was ${run.agent ? `a run by ${run.agent}` : "a run"} that used tokens and recorded no cost. Do one of two things: add a price for the model (ask for a ticket that adds it with the page it came from and the date it was read), or show this source by tokens or allowance instead of dollars. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, or the source changes kind.`,
+      question: `Boss Man has no price for the model ${run.model} on the funding source "${run.sourceName}", so its runs are counted as costing nothing: the Funding card, the spend figures and any spending cap for these agents show $0 for them. The first one was ${run.agent ? `a run by ${run.agent}` : "a run"} that used tokens and recorded no cost. Do one of two things: add a price for the model (ask for a ticket that adds it with the page it came from and the date it was read), or show this source by tokens or allowance instead of dollars, such as a subscription. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, or the source changes kind.`,
     };
   } catch (err) {
     console.warn(`unpriced model check failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -255,7 +257,12 @@ export async function raiseUnpricedAlert(raise: (input: Record<string, unknown>)
   }
 }
 
-/** Why the unpriced-model fault can close (BOS-3383), or null while it must stay: a price now exists, or the source is gone or has changed kind. */
+/**
+ * Why the unpriced-model fault can close (BOS-3383), or null while it must stay: a price now exists, the source is
+ * gone, the source changed kind, or the source is not measured in dollars (BOS-3424). An allowance-kind source such
+ * as a subscription reads by its own allowance percent, so its $0 is expected and the fault is moot even when it was
+ * raised while the source still matched the kind stored on the card.
+ */
 export async function unpricedGoneReason(db: Db, c: { fundingSourceId: string; model: string; sourceKind: string }): Promise<string | null> {
   const [source] = await db.select({ kind: fundingSources.kind, name: fundingSources.name, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, c.fundingSourceId));
   // The price may be Ollama's own table rather than Anthropic's list (BOS-3377): a bare "kimi-k3.1-pro" on an Ollama
@@ -263,6 +270,7 @@ export async function unpricedGoneReason(db: Db, c: { fundingSourceId: string; m
   if (hasListPrice(c.model, source?.provider ?? null)) return `Boss Man now has a price for ${c.model}`;
   if (!source) return "the funding source was removed";
   if (source.kind !== c.sourceKind) return `"${source.name}" is now a ${source.kind.replace(/_/g, " ")} source`;
+  if (!DOLLAR_KINDS.includes(source.kind)) return `"${source.name}" is tracked by allowance, not dollars, so its runs are not counted as $0`;
   return null;
 }
 

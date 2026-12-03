@@ -64,3 +64,9 @@ The **Agent fence** keeps agents away from the runner's key and the company's gi
 ## Standing rules
 
 Standing rules are different. They are a block of text, up to 2,000 characters, that every agent reads at the start of each run, such as "never write a token to a file". Edit them under **Settings > Team and CEO**.
+
+Your standing rules add to Boss Man's built-in rules. You can't remove or edit those, and they don't use any of your 2,000 characters. Every agent reads them in every company:
+
+- the safety rules, such as never writing a token into a file;
+- five working rules: say when a fix is only a stopgap, never sit in In progress while waiting, say whether a step on an outside website or tool was really checked, treat a reply such as "accepted" from an outside service as received rather than done, and finish work before starting more (at most 2 tickets in progress at once);
+- four code rules, when **Starter rules: the code rules** is on in **Settings → Company → Purpose and toggles**. The Code purpose turns it on. They cover scratch copies of the code, branches, failed checks that the change didn't cause, and what to run before review.

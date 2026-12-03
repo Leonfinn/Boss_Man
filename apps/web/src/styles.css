@@ -414,7 +414,9 @@ p { margin: 0; }
 .ticket.mine { background: #3d3a35; border-color: var(--amber-line); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3); }
 .ticket h3 { font-size: 14px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
 .ticket .top { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
-.ticket .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.ticket .row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 8px; font-size: 12px; color: var(--muted); }
+/* BOS-3432: the age now names its state ("4 h in progress"); when the end group no longer fits beside the picture it drops to its own line instead of running past the card. */
+.ticket .row .end { margin-left: auto; }
 /* BOS-2509: the picture keeps its own room (28px + gap + a few letters); the end group shrinks and cuts its text instead of drawing over the picture. */
 .ticket .row .who { display: inline-flex; align-items: center; gap: 6px; min-width: 56px; flex: 0 1 auto; }
 .ticket .row .who-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
