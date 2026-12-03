@@ -14,6 +14,7 @@ import { issueRunToken } from "../src/mcp.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
 import { LESSON_ADD, LESSON_DROP } from "../src/services/project-brief.js";
 import { SKILL_ADD, SKILL_REJECT } from "../src/services/decisions.js";
+import { retroService } from "../src/services/retro.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 
@@ -114,20 +115,52 @@ describe("when a retro starts", () => {
     expect((await c.retro.start(c.company.id)).started).toBe(true);
   });
 
-  it("waits 24 h after the last retro started, however many were done (BOS-3438 9.5)", async () => {
-    const c = (ctx = await setup());
-    // The last retro started 23 h ago (a stored row, as after a restart); 30 finished since.
-    const last = await c.priorRetro(23 * 3_600_000);
-    await c.done(30, 3_600_000);
-    expect(await c.retro.start(c.company.id)).toMatchObject({ started: false, reason: "Not due yet." });
-    expect(await c.retro.sweep()).toBe(0);
-    // Past 24 h: the next pass starts it.
-    await c.db.update(retros).set({ startedAt: ago(D + 60_000), until: ago(D + 60_000) }).where(eq(retros.id, last.id));
-    expect(await c.retro.sweep()).toBe(1);
-    expect(await c.wakeFor()).toHaveLength(1);
-    // A force from the owner is not held by the gap.
-    await c.done(1, 0);
-    expect((await c.retro.start(c.company.id, { force: true })).started).toBe(true);
+  describe("at most once a day (BOS-3452, BOS-3438 9.5)", () => {
+    const H = 3_600_000;
+    /**
+     * A retro service on its own clock with no state but the database: each call is a fresh one, as after a
+     * server restart, so a pass only knows the last retro's time from its stored row.
+     */
+    const restarted = (c: NonNullable<typeof ctx>, at: Date) => {
+      const woken: string[] = [];
+      const svc = retroService(c.db, { agents: { update: async () => ({}) as never }, skills: { take: async () => ({}) as never }, skillProposals: { propose: async () => ({}) as never, cancel: async () => ({}) as never }, watchdog: { update: async () => ({}) as never }, notify: async (agentId) => void woken.push(agentId), now: () => at });
+      return { svc, woken };
+    };
+    const retroCount = async (c: NonNullable<typeof ctx>) => (await c.db.select().from(retros).where(eq(retros.companyId, c.company.id))).length;
+
+    it("40 tickets finished within 10 h of a retro start no second one until 24 h after it, then exactly one", async () => {
+      const c = (ctx = await setup());
+      const t0 = Date.now() - 30 * H;
+      await c.db.insert(retros).values({ companyId: c.company.id, agentId: c.pm!.id, startedAt: new Date(t0), since: new Date(t0 - 7 * D), until: new Date(t0), doneCount: 5 });
+      // 40 finished between 1 h and 10 h after it (4 every hour).
+      for (let h = 1; h <= 10; h++) await c.done(4, Date.now() - (t0 + h * H));
+      // Passes every hour from 10 h to 23 h after: none starts one, each on a fresh service.
+      for (let h = 10; h <= 23; h++) expect(await restarted(c, new Date(t0 + h * H)).svc.sweep()).toBe(0);
+      expect(await restarted(c, new Date(t0 + 24 * H - 60_000)).svc.sweep()).toBe(0);
+      expect(await retroCount(c)).toBe(1);
+      // The first pass at 24 h starts exactly one; the passes after it (still before the next 24 h) start none.
+      const at24 = restarted(c, new Date(t0 + 24 * H));
+      expect(await at24.svc.sweep()).toBe(1);
+      expect(at24.woken).toEqual([c.pm!.id]);
+      expect(await restarted(c, new Date(t0 + 25 * H)).svc.sweep()).toBe(0);
+      expect(await retroCount(c)).toBe(2);
+    });
+
+    it("24 h with fewer than 20 finished tickets starts none", async () => {
+      const c = (ctx = await setup());
+      await c.priorRetro(2 * D);
+      await c.done(19, D);
+      expect(await restarted(c, new Date()).svc.sweep()).toBe(0);
+      expect(await c.retro.start(c.company.id)).toMatchObject({ started: false, reason: "Not due yet." });
+      expect(await retroCount(c)).toBe(1);
+    });
+
+    it("a run from Settings is not held by the 24 h", async () => {
+      const c = (ctx = await setup());
+      await c.priorRetro(H);
+      await c.done(30, H / 2);
+      expect((await c.retro.start(c.company.id, { force: true })).started).toBe(true);
+    });
   });
 
   it("starts after 7 days when anything was done", async () => {
