@@ -80,12 +80,14 @@ jobs:
         uses: sigstore/cosign-installer@v3
         with:
           cosign-release: v2.4.1
-      - if: ${{ env.INSTALLABLE == 'yes' }}
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      # Through the shared retry script, as in publish.yml: one EOF from the registry's token service fails a bare login (BOS-3366, BOS-3412).
+      - name: Log in to ghcr.io
+        if: ${{ env.INSTALLABLE == 'yes' }}
+        env:
+          DOCKER_LOGIN_REGISTRY: ghcr.io
+          DOCKER_LOGIN_USERNAME: ${{ github.actor }}
+          DOCKER_LOGIN_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/docker-login.sh
       - name: Download the release files and check their signature
         if: ${{ env.INSTALLABLE == 'yes' }}
         run: |

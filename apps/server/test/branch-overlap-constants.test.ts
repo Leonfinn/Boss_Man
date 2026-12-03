@@ -4,6 +4,7 @@
 // a ticket's recorded files. Plain data; NOT_COUNTED is already tested and the comparison needs the database.
 import { describe, expect, it } from "vitest";
 import { MAX_DIFF_FILES, NAMED_FILES, OPEN_STATES } from "../src/services/branch-overlaps.js";
+import { COST_REPAIR_FIGURES } from "../src/services/cost-repair.js";
 
 // Typed here so a missing member fails typecheck and a typo fails at runtime.
 type OpenState = (typeof OPEN_STATES)[number];
@@ -39,5 +40,13 @@ describe("MAX_DIFF_FILES (row 168)", () => {
 
   it("is at least the number of files a note names", () => {
     expect(MAX_DIFF_FILES).toBeGreaterThanOrEqual(NAMED_FILES);
+  });
+});
+
+// BOS-3415: the key the readout page reads its figures from. It must not be the done or held marker: that is what tells
+// a restart the correction has run, and the page has kept reading it even after a held correction is applied.
+describe("COST_REPAIR_FIGURES (BOS-3415)", () => {
+  it("is its own settings key", () => {
+    expect(COST_REPAIR_FIGURES).toBe("cost_repair_3206_figures");
   });
 });

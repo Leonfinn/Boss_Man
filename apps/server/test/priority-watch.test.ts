@@ -3,10 +3,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, notifications, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, notifications, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { closeHold, ensureSystemHold, openHold } from "../src/services/review-holds.js";
 import { HELD_AGENT } from "../src/services/fair-share.js";
-import { judge, OWNER_AFTER_MS, priorityWatchService, QUIET_AFTER_MS, stopped, type Facts } from "../src/services/priority-watch.js";
+import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "../src/services/ci-preflight.js";
+import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
+import { CI_RUN_SLOW_MS, judge, OWNER_AFTER_MS, priorityWatchService, QUIET_AFTER_MS, stopped, type Facts } from "../src/services/priority-watch.js";
 import { WAKE_CLASS } from "../src/services/wake-classes.js";
 
 const NOW = new Date("2026-11-14T12:00:00Z");
@@ -131,6 +133,70 @@ describe("priority watch: merged, waiting for go-live (BOS-1547)", () => {
     // Live: the wait is cleared and the ticket woken in progress; the watch finds it moving or done.
     await ctx.db.update(tickets).set({ goLiveWait: null, goLiveWaitSince: null, systemState: "done" }).where(eq(tickets.id, t.id));
     expect(await ctx.watch.run(true)).toMatchObject({ checked: 0, cleared: 1 });
+  });
+});
+
+describe("priority watch: a GitHub CI run the ticket waits for is a step under way (BOS-3410)", () => {
+  const quietReview = (over: Partial<Facts> = {}) => facts({ state: "review", lastActiveAt: ago(30 * MIN), ...over });
+  it("GitHub's CI before review, 45 minutes in, is under way and raises no alarm (BOS-3367, 3 Dec)", () => {
+    const v = judge(quietReview({ githubCi: { since: ago(45 * MIN), commit: "a".repeat(40) } }), NOW);
+    expect(v.alarms).toEqual([]);
+    expect(v.underWay.join(" ")).toContain("GitHub's CI before review (on aaaaaaaa) running");
+  });
+  it("without the run, the same quiet review ticket alarms (the old behaviour)", () => {
+    expect(causes(quietReview())).toEqual(["nothing"]);
+  });
+  it("the merge copy's CI wait (newest line row ci_wait_started) is under way too", () => {
+    expect(causes(quietReview({ line: { event: "ci_wait_started", at: ago(40 * MIN) } }))).toEqual([]);
+  });
+  it("a merge-copy CI wait whose end row is the newest row is no longer under way", () => {
+    expect(causes(quietReview({ line: { event: "ci_wait_ended", at: ago(10 * MIN) } }))).toEqual(["nothing"]);
+  });
+  it("a CI run past its usual limit tells the CEO once, as 'slow', never as 'nothing is under way'", () => {
+    for (const over of [{ githubCi: { since: ago(CI_RUN_SLOW_MS + MIN), commit: "b".repeat(40) } }, { line: { event: "ci_wait_started", at: ago(CI_RUN_SLOW_MS + MIN) } }] as Array<Partial<Facts>>) {
+      const v = judge(quietReview(over), NOW);
+      expect(v.alarms.map((a) => a.cause)).toEqual(["ci_slow"]);
+      expect(v.alarms[0]!.text).not.toContain("nothing is under way");
+      expect(stopped(v)).toBe(false);
+    }
+  });
+  it("a merge-copy start row with no end for longer than the lost-run limit is no longer under way", () => {
+    expect(causes(quietReview({ line: { event: "ci_wait_started", at: ago(CI_RUN_SLOW_MS + 31 * MIN) } }))).toEqual(["nothing"]);
+  });
+  it("the sweep: a running pre-review run is left alone, a slow one tells the CEO once, and an ended one with no move tells 'nothing'", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const t = await c.ticket("Urgent, in GitHub CI");
+    await c.db.update(tickets).set({ urgent: true, systemState: "review", lastActivityAt: ago(30 * MIN) }).where(eq(tickets.id, t.id));
+    const row = (kind: string, at: Date) => c.db.insert(checkResults).values({ companyId: c.company.id, ticketId: t.id, sha: "c".repeat(40), kind, passed: true, at });
+    await row(PREFLIGHT_STARTED_KIND, ago(25 * MIN));
+    // Three passes inside the first hour (the 3 Dec shape: three CEO wakes in 25 minutes): none tells.
+    for (let i = 0; i < 3; i++) {
+      expect(await c.watch.run(true)).toMatchObject({ told: 0 });
+      c.advance(10 * MIN);
+    }
+    expect(c.told).toHaveLength(0);
+    // Past 90 minutes: once, as a slow run.
+    c.advance(60 * MIN);
+    expect(await c.watch.run(true)).toMatchObject({ told: 1, ownerTold: 0 });
+    expect(c.told[0]!.note).toContain("GitHub's CI before review");
+    expect(c.told[0]!.note).not.toContain("nothing is under way");
+    c.advance(5 * MIN);
+    expect(await c.watch.run(true)).toMatchObject({ told: 0 });
+    // The run ends and the ticket does not move: the ordinary "nothing" alarm.
+    await row(PREFLIGHT_KIND, new Date(c.clock().getTime() - MIN));
+    expect(await c.watch.run(true)).toMatchObject({ told: 1 });
+    expect(c.told[1]!.note).toContain("nothing is under way");
+  });
+  it("the sweep: the merge copy's CI wait row keeps a quiet review ticket from being told", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const t = await c.ticket("Urgent, merge CI");
+    await c.db.update(tickets).set({ urgent: true, systemState: "review", lastActivityAt: ago(30 * MIN) }).where(eq(tickets.id, t.id));
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: MERGE_LINE_KIND, summary: "ci wait", detail: { event: "ci_wait_started", commit: "d".repeat(40) }, at: ago(20 * MIN) });
+    expect(await c.watch.run(true)).toMatchObject({ checked: 1, told: 0 });
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: MERGE_LINE_KIND, summary: "ci wait ended", detail: { event: "ci_wait_ended", commit: "d".repeat(40), outcome: "passed", waitedMs: 1 }, at: ago(MIN) });
+    expect(await c.watch.run(true)).toMatchObject({ told: 1 });
   });
 });
 
