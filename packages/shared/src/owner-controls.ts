@@ -27,7 +27,7 @@ export const OWNER_CONTROLS = {
     // BOS-3365: the update banner's fold button on a phone.
     "More", "Less",
     "Switch company", "Create", "Creating", "New company", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
-    "Save", "Saving", "Saved", "Attach file", "Attaching", "Remove", "Try again", "OK", "Cancel",
+    "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "OK", "Cancel",
     // The error line a page shows when its first load fails (Features, Chat).
     "Retry",
     // The owner's message box (Ticket, Board, Chat, Decisions and Run show it).
