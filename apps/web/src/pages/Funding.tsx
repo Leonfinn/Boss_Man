@@ -414,6 +414,111 @@ function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota
   );
 }
 
+/**
+ * A Google subscription (BOS-3379): its sign-in to Google's own agy tool on the runner, and the limits Google's terms
+ * set. The sign-in happens in agy itself: Boss Man shows Google's link and passes the code Google shows straight to
+ * agy, keeping neither. What is left of the allowance shows below as this card's windows.
+ */
+export function GoogleAccount({ source, startLink = null }: { source: FundingSource; startLink?: { url: string; expiresAt: string } | null }) {
+  const [link, setLink] = useState<{ url: string; expiresAt: string } | null>(startLink);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [state, setState] = useState(source.signinState ?? null);
+  const call = async (what: string, path: string, body: object, done: (r: { signedIn?: boolean | "unknown"; url?: string; expiresAt?: string }) => string | null) => {
+    setBusy(what);
+    setMessage(null);
+    try {
+      const r = await api<{ signedIn?: boolean | "unknown"; url?: string; expiresAt?: string }>(`/api/funding-sources/${source.id}/google/${path}`, { method: "POST", body });
+      if (r.signedIn !== undefined) setState(r.signedIn === true ? "signed_in" : r.signedIn === false ? "signed_out" : "unknown");
+      const text = done(r);
+      if (text) setMessage({ ok: true, text });
+    } catch (err) {
+      setMessage({ ok: false, text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const start = () =>
+    call("start", "signin", {}, (r) => {
+      setLink(r.url && r.expiresAt ? { url: r.url, expiresAt: r.expiresAt } : null);
+      setCode("");
+      return null;
+    });
+  const send = () =>
+    call("code", "code", { code }, (r) => {
+      setCode("");
+      setLink(null);
+      return r.signedIn === true ? "Signed in. Google agents can start now." : r.signedIn === false ? "Google didn't accept that code. Press Get a new link and try again." : "Sent, but the runner couldn't confirm the sign-in yet. Press Check now in a minute.";
+    });
+  const stateText =
+    state === "signed_in"
+      ? "Signed in on the runner"
+      : state === "signed_out"
+        ? "Not signed in: Google agents are waiting"
+        : state === "unknown"
+          ? "Sign-in unknown: the runner couldn't read Google's answer"
+          : "Not signed in yet";
+  return (
+    <div className="google-account" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <span className="pill" style={{ fontSize: 12, color: state === "signed_in" ? undefined : "var(--amber-ink)" }}>
+          {stateText}
+        </span>
+        {source.signinCheckedAt && <span className="muted" style={{ fontSize: 12 }}>Checked {when(source.signinCheckedAt)}</span>}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button type="button" className="btn small" disabled={!!busy} onClick={() => void start()}>
+          {busy === "start" ? "Starting…" : link ? "Get a new link" : "Sign in to Google"}
+        </button>
+        {state === "signed_in" && (
+          <button type="button" className="btn small" disabled={!!busy} onClick={() => void call("signout", "signout", {}, () => "Signed out. Google agents wait until you sign in again.")}>
+            Sign out of Google
+          </button>
+        )}
+        <button type="button" className="btn small" disabled={!!busy} onClick={() => void call("check", "check", {}, () => null)}>
+          Check now
+        </button>
+      </div>
+      {busy === "start" && <span className="muted" style={{ fontSize: 12 }}>The first sign-in downloads Google's agy tool to the runner first (about a minute).</span>}
+      {link && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <span style={{ fontSize: 13 }}>
+            1. Open{" "}
+            <a href={link.url} target="_blank" rel="noreferrer">
+              Google's sign-in page
+            </a>{" "}
+            on any device and sign in with your personal Google Account. 2. Paste the code Google shows here. The link works until {when(link.expiresAt)}.
+          </span>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void send();
+            }}
+            style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}
+          >
+            <div className="field" style={{ flex: "1 1 220px" }}>
+              <label htmlFor={`google-code-${source.id}`}>Code from Google</label>
+              <input id={`google-code-${source.id}`} autoComplete="off" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)} />
+            </div>
+            <button type="submit" className="btn small primary" disabled={!!busy || !code.trim()}>
+              {busy === "code" ? "Sending…" : "Send code"}
+            </button>
+          </form>
+        </div>
+      )}
+      {message && (
+        <span className={message.ok ? "muted" : "error"} role={message.ok ? "status" : "alert"} style={{ fontSize: 12 }}>
+          {message.text}
+        </span>
+      )}
+      <span className="muted" style={{ fontSize: 12 }}>
+        Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
+      </span>
+    </div>
+  );
+}
+
 function SourceCard({ s }: { s: FundingStatus }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
@@ -428,7 +533,11 @@ function SourceCard({ s }: { s: FundingStatus }) {
           {kind} · {s.source.provider}
         </span>
       </div>
-      {s.credit ? (
+      {s.source.provider === "google" && <GoogleAccount source={s.source} />}
+      {s.source.provider === "google" && s.source.signinState !== "signed_in" ? (
+        // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
+        <span className="muted">Allowance unknown{s.source.signinCheckedAt ? ` since ${when(s.source.signinCheckedAt)}` : ""}: it shows here once the runner reads it while signed in.</span>
+      ) : s.credit ? (
         <>
           <span className="big">
             {usd(s.credit.remainingMicros)} <small>of {usd(s.credit.grantMicros)} left</small>

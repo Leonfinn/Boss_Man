@@ -390,7 +390,22 @@ export type OtherProjectRun = { id: string; agent: string | null; purpose: strin
 export type BoardTicket = Omit<Ticket, "plan"> & { hasPlan: boolean };
 export type Board = { project: Project; workingAgents: number; withoutTicket: UnticketedRun[]; otherProjects?: OtherProjectRun[]; /** All done tickets in the project; the board sends only the newest unless asked for all. */ doneTotal?: number; columns: Array<{ id: string; name: string; systemState: string; wipLimit: number | null; tickets: BoardTicket[] }> };
 
-export type FundingSource = { id: string; name: string; kind: string; provider: string; monthlyGrantMicros: number | null; cycleAnchor?: string | null; quotaHoldAt?: number; quotaOverage?: "pause" | "urgent" | "all"; quotaDisabledWindows?: string[]; secretId?: string | null; fallbackRank?: number | null };
+export type FundingSource = {
+  id: string;
+  name: string;
+  kind: string;
+  provider: string;
+  monthlyGrantMicros: number | null;
+  cycleAnchor?: string | null;
+  quotaHoldAt?: number;
+  quotaOverage?: "pause" | "urgent" | "all";
+  quotaDisabledWindows?: string[];
+  secretId?: string | null;
+  fallbackRank?: number | null;
+  /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
+  signinState?: "signed_in" | "signed_out" | "unknown" | null;
+  signinCheckedAt?: string | null;
+};
 export type FundingStatus = {
   source: FundingSource;
   credit: { grantMicros: number; spentMicros: number; remainingMicros: number; fractionUsed: number; cycleStart: string; cycleEnd: string } | null;

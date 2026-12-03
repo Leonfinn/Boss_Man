@@ -263,7 +263,8 @@ export const OWNER_CONTROLS = {
   "Import and export": ["Check name", "Import as a new company", "Open …"],
   Account: ["Change password", "Sign out other devices"],
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
-  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV"],
+  // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
+  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
   Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove"],
   // The "What this shows" card's button when there is too little data (BOS-1937).
@@ -468,6 +469,8 @@ export const OWNER_FIELDS = {
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
     // A project's monthly spending limit (its Budget tab, BOS-1564).
     "Spending limit per month (USD)", "At the limit",
+    // The code Google shows after its sign-in page (BOS-3379).
+    "Code from Google",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
   Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "Rotate: new value"],

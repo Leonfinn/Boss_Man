@@ -16,9 +16,11 @@ describe("funding source provider", () => {
     render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] } as Company} onChanged={() => {}} />);
     const provider = (await screen.findByLabelText("Provider")) as HTMLSelectElement;
     const options = () => [...provider.options].map((o) => o.value);
-    expect(options()).toEqual(["anthropic", "openai", "ollama", "synthetic"]);
+    expect(options()).toEqual(["anthropic", "openai", "ollama", "synthetic", "google"]);
     fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "api_payg" } });
     expect(options()).toContain("bedrock");
+    // BOS-3379: Google is a subscription only (signed in to on the runner).
+    expect(options()).not.toContain("google");
     fireEvent.change(provider, { target: { value: "bedrock" } });
     fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "subscription" } });
     expect(provider.value).toBe("anthropic");
