@@ -1,6 +1,6 @@
-// DR-085 (BOS-3430): the supply check of the stuck-work ledger. Ready running dry while daytime builders wait raises one
+// DR-085 (BOS-3430): the supply check of the stuck-work ledger. Ready running dry while builders wait (any model, any hour) raises one
 // "ready-supply-low" fault whose fixer is the product manager, and the CEO hears of it once, 30 minutes on, if it is still open.
-// Injected clock. The first test is the 3 Dec 2026 state: 4 builders (3 with their work waiting in Review, 1 idle), nothing
+// Injected clock. The first test is the 3 Dec 2026 state: 5 builders (3 with their work waiting in Review, 2 idle), nothing
 // startable in Ready, one ticket parked in Backlog; today's code raised nothing at all there.
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -54,7 +54,7 @@ async function dryReady() {
   }
   const dan = await ctx.hire("Dan", "senior-dev");
   await ctx.ticket("Parked for later", "backlog", dan.id, { stateNote: "Parked on purpose until the design is agreed" });
-  // A background builder (an infinite model) idle too, and a reviewer: neither is a gap in the daytime Ready pile.
+  // A background builder (an infinite model) idle too: it counts like any other (any model, any hour). A reviewer is no builder.
   await ctx.hire("Basil", "engineer", { model: "infinite:small:vision" });
   await ctx.hire("Jane", "security-reviewer");
   return { florence, builders, dan };
@@ -84,10 +84,10 @@ describe("ready-supply-low (criteria 1 and 2)", () => {
     const l = await ctx.ladderOf(cards[0]!.id);
     expect(l.rung).toBe("fixer");
     expect(l.fixerAgentId).toBe(florence.id);
-    // The words carry the gap: 4 builders (not Basil, not Jane), none of Ready startable.
-    expect(cards[0]!.question).toContain("4 builders (Ann, Bob, Cat, Dan) have nothing to start");
+    // The words carry the gap: 5 builders (Basil on a background model counts; Jane, a reviewer, does not), none of Ready startable.
+    expect(cards[0]!.question).toContain("5 builders (Ann, Basil, Bob, Cat, Dan) have nothing to start");
     expect(cards[0]!.question).toContain("only 0 Ready tickets nobody is on could start now");
-    expect(cards[0]!.question).toContain("Add or release at least 4 startable tickets to Ready");
+    expect(cards[0]!.question).toContain("Add or release at least 5 startable tickets to Ready");
     expect(await ctx.faultWakes(florence.id)).toHaveLength(1);
     expect(await ctx.faultWakes(ctx.ceo.id)).toHaveLength(0);
     // Later passes fold into the open card: no second card, no second wake.
@@ -131,10 +131,10 @@ describe("ready-supply-low (criteria 1 and 2)", () => {
     ctx.advance(10);
     await ctx.built.ledger.pass();
     const [card] = await ctx.faultCards();
-    for (const title of ["One", "Two", "Three"]) await ctx.ticket(title, "ready", null);
+    for (const title of ["One", "Two", "Three", "Four"]) await ctx.ticket(title, "ready", null);
     await ctx.built.alerts.sweep();
     expect(await ctx.statusOf(card!.id)).toBe("open");
-    await ctx.ticket("Four", "ready", null);
+    await ctx.ticket("Five", "ready", null);
     await ctx.built.alerts.sweep();
     expect(await ctx.statusOf(card!.id)).toBe("withdrawn");
     // A new empty spell later is a new episode: a new row, and after 10 minutes a new card.
@@ -150,7 +150,7 @@ describe("ready-supply-low (criteria 1 and 2)", () => {
     await dryReady();
     await ctx.built.ledger.pass();
     ctx.advance(6);
-    for (const title of ["One", "Two", "Three", "Four"]) await ctx.ticket(title, "ready", null);
+    for (const title of ["One", "Two", "Three", "Four", "Five"]) await ctx.ticket(title, "ready", null);
     await ctx.built.ledger.pass();
     // The row of the first gap is stamped met, so the second gap does not borrow its 6 minutes.
     expect((await ctx.db.select().from(expectations).where(eq(expectations.kind, "ready-supply-low")))[0]!.metAt).not.toBeNull();
@@ -205,7 +205,7 @@ describe("ready-supply-low (criteria 1 and 2)", () => {
     await ctx.built.ledger.pass();
     const [card] = await ctx.faultCards();
     await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.id, card!.id));
-    for (const title of ["One", "Two", "Three", "Four"]) await ctx.ticket(title, "ready", null);
+    for (const title of ["One", "Two", "Three", "Four", "Five"]) await ctx.ticket(title, "ready", null);
     ctx.advance(1);
     await ctx.built.ledger.pass();
     await ctx.db.delete(tickets).where(and(eq(tickets.companyId, ctx.companyId), eq(tickets.systemState, "ready")));
@@ -274,13 +274,15 @@ describe("what counts as supply and as demand", () => {
     expect(await readSupply(ctx.db, ctx.companyId, clock)).toMatchObject({ demand: ["Dan"], supply: 1 });
   });
 
-  it("a builder outside their working hours, on a background model, paused, or not a builder template is not demand", async () => {
+  it("a builder on a background model or outside their working hours is demand, at any hour; a paused one or a non-builder template is not", async () => {
     await ctx.hire("Night", "engineer", { workingHours: { days: [0, 1, 2, 3, 4, 5, 6], start: "20:00", end: "22:00", timeZone: "UTC" } });
     await ctx.hire("Day", "engineer", { workingHours: { days: [0, 1, 2, 3, 4, 5, 6], start: "08:00", end: "18:00", timeZone: "UTC" } });
     await ctx.hire("Basil", "engineer", { model: "infinite:small:vision" });
     await ctx.hire("Pat", "engineer", { paused: true });
     await ctx.hire("Wren", "writer");
-    expect((await readSupply(ctx.db, ctx.companyId, clock)).demand).toEqual(["Day"]);
+    expect((await readSupply(ctx.db, ctx.companyId, clock)).demand).toEqual(["Basil", "Day", "Night"]);
+    // At 03:00 (outside both windows) the same three still wait.
+    expect((await readSupply(ctx.db, ctx.companyId, new Date("2026-12-02T03:00:00Z"))).demand).toEqual(["Basil", "Day", "Night"]);
     expect(BUILDER_TEMPLATES).toEqual(["engineer", "senior-dev", "senior-infra"]);
   });
 
