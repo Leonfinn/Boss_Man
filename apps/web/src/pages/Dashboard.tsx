@@ -1,7 +1,7 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
-import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, ownerTerm } from "@boss-man/shared";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
 import { NoCompany } from "../components/NoCompany";
@@ -308,6 +308,9 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
                   .filter(Boolean)
                   .join(" · ")}
               </small>
+              {tokens > 0 && (t.cacheRead || t.cacheWrite) ? (
+                <small className="muted">{ownerTerm("cached-read")?.meaning} {ownerTerm("cached-write")?.meaning}</small>
+              ) : null}
             </>
           ) : (
             <>
