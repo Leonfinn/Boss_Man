@@ -2,7 +2,7 @@
 // changed something. A wake reason whose runs change nothing 9 times in 10 is a check, and moves into code.
 import { and, desc, eq, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, runs, tickets, wakes } from "../db/schema.js";
+import { agents, costEvents, runs, tickets, wakes } from "../db/schema.js";
 
 /** The run's wake reason: what the scheduler stored on the run, else the reason on the wake row that started it (`wakes.run_id`). */
 export const wakeReasonOf = () => sql<string | null>`coalesce(${runs.origin}, (select w."reason" from "wakes" w where w."run_id" = ${runs.id} limit 1))`;
@@ -55,6 +55,7 @@ export type WakeSummaryLine = {
 /** Ended runs that started in [from, to), grouped by agent and wake reason, most expensive first. */
 export async function wakeSummary(db: Db, companyId: string, from: Date, to: Date): Promise<WakeSummaryLine[]> {
   const reason = sql<string>`coalesce(${wakeReasonOf()}, 'unknown')`;
+  const where = and(eq(runs.companyId, companyId), sql`${runs.endedAt} is not null`, sql`${runs.startedAt} >= ${from}`, sql`${runs.startedAt} < ${to}`);
   const rows = await db
     .select({
       agentId: runs.agentId,
@@ -64,12 +65,19 @@ export async function wakeSummary(db: Db, companyId: string, from: Date, to: Dat
       changed: sql<number>`(count(*) filter (where ${runs.changedAnything} is true))::int`,
       changedNothing: sql<number>`(count(*) filter (where ${runs.changedAnything} is false))::int`,
       unread: sql<number>`(count(*) filter (where ${runs.changedAnything} is null))::int`,
-      costMicros: sql<string>`coalesce(sum((select sum(ce."cost_micros") from "cost_events" ce where ce."run_id" = ${runs.id})), 0)`,
     })
     .from(runs)
     .leftJoin(agents, eq(agents.id, runs.agentId))
-    .where(and(eq(runs.companyId, companyId), sql`${runs.endedAt} is not null`, sql`${runs.startedAt} >= ${from}`, sql`${runs.startedAt} < ${to}`))
+    .where(where)
     .groupBy(runs.agentId, agents.name, reason);
+  // Cost is read once for the whole window, joined and grouped (as `runs.ts` does), not once per run.
+  const costRows = await db
+    .select({ agentId: runs.agentId, reason, micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` })
+    .from(runs)
+    .innerJoin(costEvents, eq(costEvents.runId, runs.id))
+    .where(where)
+    .groupBy(runs.agentId, reason);
+  const costOf = new Map(costRows.map((c) => [`${c.agentId ?? ""}|${c.reason}`, Number(c.micros)]));
   return rows
     .map((r): WakeSummaryLine => {
       const read = r.changed + r.changedNothing;
@@ -81,7 +89,7 @@ export async function wakeSummary(db: Db, companyId: string, from: Date, to: Dat
         changed: r.changed,
         changedNothing: r.changedNothing,
         unread: r.unread,
-        costMicros: Number(r.costMicros),
+        costMicros: costOf.get(`${r.agentId ?? ""}|${r.reason}`) ?? 0,
         nothingShare: share === null ? null : Math.round(share * 1000) / 1000,
         looksLikeCheck: read >= CHECK_MIN_RUNS && share !== null && share >= CHECK_SHARE,
       };

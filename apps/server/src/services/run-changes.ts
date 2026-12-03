@@ -2,7 +2,7 @@
 // 9 times in 10 is a check, and a check moves into code; this is the evidence for that rule. The flag is worked out once,
 // when the run ends, from the records the run left on the board: a ticket moved, a reply, a nudge, a card raised or
 // answered, a commit, a wiki write, a check requested, a review given, a plan or file attached.
-import { and, eq, gte, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gte, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, decisions, nudges, ownerChatMessages, reviewRequests, runs, ticketArtifacts, ticketMessages, tickets, watchdogActions, wikiRevisions } from "../db/schema.js";
 
@@ -41,7 +41,7 @@ const ACTIVITY_CHANGES: Array<{ kind: string; change: RunChange }> = [
  * many runs, not a proof for one.
  */
 export async function runChange(db: Db, runId: string): Promise<RunChange | null> {
-  const [run] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId, startedAt: runs.startedAt }).from(runs).where(eq(runs.id, runId));
+  const [run] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, startedAt: runs.startedAt }).from(runs).where(eq(runs.id, runId));
   if (!run) return null;
   const since = run.startedAt;
   const agentId = run.agentId;
@@ -60,7 +60,8 @@ export async function runChange(db: Db, runId: string): Promise<RunChange | null
 
   if (agentId) {
     for (const { kind, change } of ACTIVITY_CHANGES) {
-      const [row] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.agentId, agentId), eq(activity.kind, kind), gte(activity.at, since))).limit(1);
+      // The company and the time lead, so this reads the activity_company_at index over the run's own span, not the whole table.
+      const [row] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.companyId, run.companyId), gte(activity.at, since), eq(activity.agentId, agentId), eq(activity.kind, kind))).limit(1);
       if (row) return change;
     }
     const [nudge] = await db.select({ id: nudges.id }).from(nudges).where(and(eq(nudges.fromAgentId, agentId), eq(nudges.dropped, false), gte(nudges.createdAt, since))).limit(1);
@@ -89,11 +90,25 @@ export async function runChange(db: Db, runId: string): Promise<RunChange | null
 
 /**
  * Sets `runs.changed_anything` for a run that has just ended, once: a later end event for the same run (a runner's
- * resend) keeps the first reading. Runs inside the end-of-run transaction, on its handle.
+ * resend) keeps the first reading.
  */
 export async function recordRunChange(db: Db, runId: string): Promise<void> {
   const [row] = await db.select({ changedAnything: runs.changedAnything }).from(runs).where(eq(runs.id, runId));
   if (!row || row.changedAnything !== null) return;
   const changed = (await runChange(db, runId)) !== null;
-  await db.update(runs).set({ changedAnything: changed }).where(eq(runs.id, runId));
+  // Only while still unread, so two end paths racing keep the first reading.
+  await db.update(runs).set({ changedAnything: changed }).where(and(eq(runs.id, runId), isNull(runs.changedAnything)));
+}
+
+/**
+ * The reading is a statistic, so it must never decide whether a run ends (BOS-3441, infra review). Call this after the
+ * end-of-run transaction has committed, on the plain handle: a failure here (a lock wait, a statement timeout) leaves
+ * the run with no reading, which the summary already counts as "unread", and loses nothing else. Never throws.
+ */
+export async function recordRunChangeAfterEnd(db: Db, runId: string): Promise<void> {
+  try {
+    await recordRunChange(db, runId);
+  } catch (err) {
+    console.warn(`run ${runId}: could not read whether it changed anything: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }

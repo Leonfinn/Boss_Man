@@ -988,7 +988,11 @@ export const costEvents = pgTable(
     basis: costBasis("basis").notNull().default("list_estimate"),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("cost_events_source_time").on(t.fundingSourceId, t.occurredAt)],
+  (t) => [
+    index("cost_events_source_time").on(t.fundingSourceId, t.occurredAt),
+    // BOS-3441: "runs wakes" adds up a window's cost per run; without this every such read scans the whole table.
+    index("cost_events_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 export const quotaSamples = pgTable(
@@ -1281,7 +1285,11 @@ export const reviewRequests = pgTable(
     createdAt: createdAt(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
   },
-  (t) => [uniqueIndex("review_requests_slot").on(t.ticketId, t.round, t.kind)],
+  (t) => [
+    uniqueIndex("review_requests_slot").on(t.ticketId, t.round, t.kind),
+    // BOS-3441: the run-end reading looks up "did this reviewer decide a review since the run started".
+    index("review_requests_reviewer_decided").on(t.reviewerAgentId, t.decidedAt),
+  ],
 );
 
 /**
@@ -1452,6 +1460,8 @@ export const checkJobs = pgTable(
     index("check_jobs_ticket").on(t.ticketId, t.queuedAt),
     index("check_jobs_project_tree").on(t.projectId, t.tree),
     index("check_jobs_worker_state").on(t.workerId, t.state),
+    // BOS-3441: the run-end reading looks up "did this agent request a check since the run started".
+    index("check_jobs_requester_queued").on(t.requestedBy, t.queuedAt),
   ],
 );
 
@@ -1727,7 +1737,12 @@ export const ownerChatMessages = pgTable(
     infoAskCardId: uuid("info_ask_card_id"),
     createdAt: createdAt(),
   },
-  (t) => [index("owner_chat_company_time").on(t.companyId, t.createdAt), index("owner_chat_agent_time").on(t.agentId, t.createdAt)],
+  (t) => [
+    index("owner_chat_company_time").on(t.companyId, t.createdAt),
+    index("owner_chat_agent_time").on(t.agentId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run answer in the chat" by run id.
+    index("owner_chat_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /**
@@ -1846,7 +1861,11 @@ export const ticketMessages = pgTable(
     delivery: text("delivery"),
     createdAt: createdAt(),
   },
-  (t) => [index("ticket_messages_ticket_time").on(t.ticketId, t.createdAt)],
+  (t) => [
+    index("ticket_messages_ticket_time").on(t.ticketId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run reply" by run id.
+    index("ticket_messages_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /**
@@ -2167,7 +2186,11 @@ export const wikiRevisions = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
-  (t) => [index("wiki_revisions_page_time").on(t.pageId, t.createdAt)],
+  (t) => [
+    index("wiki_revisions_page_time").on(t.pageId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run write a page" by run id.
+    index("wiki_revisions_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /** Per company: optional semantic wiki search. Off by default; the API key is a secret in the encrypted store. */
@@ -2270,7 +2293,12 @@ export const ticketArtifacts = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
-  (t) => [index("ticket_artifacts_ticket").on(t.ticketId), uniqueIndex("ticket_artifacts_one_page").on(t.ticketId, t.wikiPageId)],
+  (t) => [
+    index("ticket_artifacts_ticket").on(t.ticketId),
+    uniqueIndex("ticket_artifacts_one_page").on(t.ticketId, t.wikiPageId),
+    // BOS-3441: the run-end reading looks up "did this run attach something" by run id.
+    index("ticket_artifacts_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /** A short log of what changed in a company, for the brief every agent gets at a wake (R83). */
@@ -2362,7 +2390,12 @@ export const watchdogActions = pgTable(
     undoneByActionId: uuid("undone_by_action_id"),
     createdAt: createdAt(),
   },
-  (t) => [index("watchdog_actions_company_at").on(t.companyId, t.createdAt), index("watchdog_actions_ticket").on(t.ticketId)],
+  (t) => [
+    index("watchdog_actions_company_at").on(t.companyId, t.createdAt),
+    index("watchdog_actions_ticket").on(t.ticketId),
+    // BOS-3441: the run-end reading looks up "did this run act as Scrum Master" by run id.
+    index("watchdog_actions_run").on(t.actorRunId).where(sql`${t.actorRunId} is not null`),
+  ],
 );
 
 // ---------- Skills (R71) ----------

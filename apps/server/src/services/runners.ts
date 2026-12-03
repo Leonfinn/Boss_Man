@@ -8,7 +8,7 @@ import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { checkEndedRun, checkUnpricedRun, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
-import { recordRunChange } from "./run-changes.js";
+import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
@@ -95,9 +95,6 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       })
       .where(eq(runs.id, runId))
       .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome });
-    // Whether the run changed anything, from its own records (BOS-3441): the evidence for which wake reasons only look.
-    // Set once: a repeated end event (a runner's resend) leaves the first reading, so records made after the run don't change it.
-    if (ended) await recordRunChange(tx, runId);
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A
     // real reading from the account replaces this as soon as one arrives.
@@ -309,7 +306,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         const costAlert = await checkEndedRun(tx, event.runId);
         // A model with no price on a dollar-measured source (BOS-3383): the first such run raises one fault per source and model.
         const unpriced = await checkUnpricedRun(tx, event.runId);
-        return [...(costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : []), ...(unpriced && onUnpricedAlert ? [async () => onUnpricedAlert?.(unpriced)] : [])];
+        return [
+          // Whether the run changed anything (BOS-3441): read after the commit and never able to fail the run's end.
+          async () => recordRunChangeAfterEnd(db, event.runId),
+          ...(costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : []),
+          ...(unpriced && onUnpricedAlert ? [async () => onUnpricedAlert?.(unpriced)] : []),
+        ];
       case "run.cost": {
         if (event.costMicrosDelta === 0) return [];
         const [run] = await tx.select().from(runs).where(eq(runs.id, event.runId));
@@ -511,6 +513,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       await db.transaction(async (tx) => {
         await markEnded(tx, runId, at, outcome);
       });
+      await recordRunChangeAfterEnd(db, runId);
       const [runner] = await db.select().from(runners).where(eq(runners.companyId, run.companyId));
       const endedRunner = runner ?? ({ companyId: run.companyId } as Runner);
       const event = { type: "run.ended" as const, runId, stopReason: null, error: null, ...(how.interrupted ? { interrupted: true } : {}) };

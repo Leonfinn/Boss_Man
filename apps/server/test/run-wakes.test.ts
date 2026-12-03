@@ -2,7 +2,7 @@
 // Before this the run history blanked the wake reason of a run on a ticket, and nothing said whether a run only looked.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
@@ -13,6 +13,7 @@ import {
 } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { runChange, recordRunChange, type RunChange } from "../src/services/run-changes.js";
+import { wakeSummary } from "../src/services/run-wakes.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 /** The server's clock for a test that needs to move time (the stuck-work ledger waits minutes); null is the real clock. */
@@ -24,8 +25,11 @@ afterEach(async () => {
   ctx = undefined;
 });
 
+/** Every statement the database was sent, for the test that reads the summary's SQL. */
+const sentSql: string[] = [];
+
 async function setup() {
-  const { db, close } = await openPglite();
+  const { db, close } = await openPglite(undefined, { logQuery: (q) => void sentSql.push(q) });
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, wikiBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock ?? new Date() });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
@@ -191,6 +195,36 @@ describe("every run keeps its wake reason, ticket runs included", () => {
     await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
     expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ changedAnything: false });
   });
+
+  it("ends the run as before when the reading itself fails: the run keeps its outcome and has no reading", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
+    await assignAndWake(c, t.id);
+    await c.scheduler.tick();
+    const start = startsOf(c).at(-1)!;
+    // The reading looks at the wiki revisions; with that table gone it throws (as a lock wait or a statement timeout would).
+    await c.db.execute(sql`alter table "wiki_revisions" rename to "wiki_revisions_gone"`);
+    await expect(c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null })).resolves.toBe(true);
+    await c.db.execute(sql`alter table "wiki_revisions_gone" rename to "wiki_revisions"`);
+    // The end is stored (outcome, time, the run_ended row); only the statistic is missing, and the summary counts it as unread.
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ endedAt: expect.any(Date), outcome: "end_turn", changedAnything: null });
+    expect((await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "run_ended")))).length).toBe(1);
+    // A later end event does not redo it (the event is a duplicate), and a read now fills it in.
+    await recordRunChange(c.db, start.runId);
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ changedAnything: false });
+  });
+
+  it("ends a run the server closes itself with the same reading, and a failing reading does not stop that end either", async () => {
+    const c = (ctx = await setup());
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
+    await assignAndWake(c, t.id);
+    await c.scheduler.tick();
+    const start = startsOf(c).at(-1)!;
+    await c.db.execute(sql`alter table "wiki_revisions" rename to "wiki_revisions_gone"`);
+    await expect(c.runners.endRun(start.runId, "lost")).resolves.toBe(true);
+    await c.db.execute(sql`alter table "wiki_revisions_gone" rename to "wiki_revisions"`);
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ endedAt: expect.any(Date), outcome: "lost", changedAnything: null });
+  });
 });
 
 describe("what counts as a run having changed something", () => {
@@ -317,6 +351,29 @@ describe("runs wakes", () => {
       expect(rest.summary).toEqual(out.summary);
       await m.close();
     }
+  });
+
+  it("reads the cost of the whole window in one grouped join, not one lookup per run, and the totals stay right", async () => {
+    const c = (ctx = await setup());
+    const [src] = await c.db.insert(fundingSources).values({ name: "Test source", kind: "api_payg", provider: "anthropic" }).returning();
+    const at = new Date(Date.now() - 3_600_000);
+    for (let i = 0; i < 25; i++) {
+      const [r] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, startedAt: at, endedAt: new Date(at.getTime() + 1000), origin: "hourly check", changedAnything: false }).returning();
+      await c.db.insert(costEvents).values([
+        { runId: r!.id, fundingSourceId: src!.id, companyId: c.company.id, costMicros: 1_000 },
+        { runId: r!.id, fundingSourceId: src!.id, companyId: c.company.id, costMicros: 500 },
+      ]);
+    }
+    sentSql.length = 0;
+    const lines = await wakeSummary(c.db, c.company.id, new Date(at.getTime() - 60_000), new Date());
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ runs: 25, costMicros: 25 * 1_500 });
+    // The old query put "(select sum(...) from cost_events ... where run_id = runs.id)" in the select list: one lookup per run, and
+    // cost_events has no index on run_id. Exactly one statement reads the cost table, and it joins it instead.
+    const reading = sentSql.filter((q) => q.includes('"cost_events"'));
+    expect(reading).toHaveLength(1);
+    expect(reading[0]).toMatch(/inner join "cost_events"/i);
+    expect(reading[0]).not.toMatch(/\(select[^()]*from "cost_events"/i);
   });
 
   it("calls a wake reason a check when 9 in 10 of at least 10 read runs changed nothing", async () => {
