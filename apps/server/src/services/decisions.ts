@@ -3018,6 +3018,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                 join tickets b on b.id = d.blocked_ticket_id
                where d.blocker_ticket_id in (${sql.join(seed.map((id) => sql`${id}`), sql`, `)})
                  and k.system_state <> 'done' and b.system_state <> 'done'
+                 -- BOS-3474: a merged (or Watching) ticket is held by its after-merge check, not by what waits on it: those waits end at the merge, so the card holds nothing below it.
+                 and k.system_state <> 'watching' and k.merge_commit is null
               union
               select d.id, d.blocker_ticket_id, d.blocked_ticket_id, c.depth + 1
                 from ticket_dependencies d
@@ -3025,6 +3027,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                 join tickets k on k.id = d.blocker_ticket_id
                 join tickets b on b.id = d.blocked_ticket_id
                where c.depth < 10 and k.system_state <> 'done' and b.system_state <> 'done'
+                 and k.system_state <> 'watching' and k.merge_commit is null
             )
             -- One row per edge, carrying the smallest dependency row that made it, so the consumer's
             -- order is the same on every run and every database.
