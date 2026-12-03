@@ -180,6 +180,19 @@ if vc 0.1.0-beta.2 >/dev/null 2>"$S/err"; then fail "a tagged image with no revi
 grep -q "no org.opencontainers.image.revision label" "$S/err" || fail "the missing label must be named"
 # release.yml resolves the commit after the registry login (private images), and a blank box uses version-commit.
 awk '/registry: ghcr.io/{if(!l)l=NR} /scripts\/publish-images.sh version-commit/{if(!v)v=NR} END{exit !(l && v && l < v)}' .github/workflows/release.yml || fail "release.yml must call version-commit after the ghcr login"
+# BOS-3376: every job that boots setup-buildx pre-pulls the BuildKit image first (with retries) and then pins
+# setup-buildx to that same tag, so a Docker Hub timeout cannot fail the build on its own single pull.
+for wf in publish.yml release.yml; do
+  awk '
+    /- name: Pull BuildKit/ { pre = NR }
+    /uses: docker\/setup-buildx-action@v3/ { b = NR }
+    /driver-opts: image=moby\/buildkit:buildx-stable-1/ { d = NR; if (pre && b && d && pre < b && b < d) { pre = b = d = 0; ok++ } }
+    END { exit !(ok && !pre && !b && !d) }
+  ' ".github/workflows/$wf" || fail "$wf must pre-pull BuildKit before each setup-buildx and boot from the same tag"
+  # Every setup-buildx in the file is matched (none left pairing found).
+  [ "$(grep -c 'uses: docker/setup-buildx-action@v3' ".github/workflows/$wf")" = "$(grep -c 'driver-opts: image=moby/buildkit:buildx-stable-1' ".github/workflows/$wf")" ] \
+    || fail "every setup-buildx in $wf must have the BuildKit driver-opts"
+done
 # Every refusal before tagging is an annotation (the job log is not readable by agents).
 if grep -nE 'echo "[^"]*Pick a new version[^"]*"; exit 1' .github/workflows/release.yml >/dev/null; then fail "a release.yml refusal is printed to the log only"; fi
 # release.yml must take its commit from resolve-commit, never trust the raw input or use GITHUB_SHA past it.
