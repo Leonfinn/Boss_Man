@@ -96,7 +96,21 @@ import { applyPortalAnswer } from "./feature-portal.js";
 import { APPLY_CHANGE, REVERT_CHANGE, checkChangeLink, checkChangeReason } from "./retro.js";
 import { ADD_RULE, notExpired, policyRulesService } from "./policy-rules.js";
 import { effectivePolicy, resolveActor } from "./review-policy.js";
-import { LESSONS_CAP, LESSON_DONT_ADD, LESSON_EDIT, LESSON_DROP, LESSON_MAX, lessonsFrom, lessonsPageRow, normalizeLesson, writeLesson } from "./project-brief.js";
+import {
+  LESSONS_CAP,
+  LESSON_DONT_ADD,
+  LESSON_EDIT,
+  LESSON_DROP,
+  LESSON_MAX,
+  LESSON_SCOPE_COMPANY,
+  LESSON_SCOPE_PROJECT,
+  companyLessons,
+  lessonsFrom,
+  lessonsPageRow,
+  normalizeLesson,
+  writeCompanyLesson,
+  writeLesson,
+} from "./project-brief.js";
 import { activity, agents, budgetPolicies, companies, decisions, deploys, engagementMessages, engagements, keyResults, milestones, notifications, objectives, policyRules, projects, runnerEvents, runners, runs, ticketArtifacts, ticketDependencies, ticketImages, ticketMessages, tickets, wakes, watchdogActions, wikiPages } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { unlinkedWaiters } from "./owner-todo.js";
@@ -331,9 +345,10 @@ export type DecisionContext =
   /** The merge check was killed or timed out: the owner's call, not the agent's. */
   | { type: "check_stuck"; ticketId: string; command: string; output: string }
   /** A lesson learned from a sent-back review (R-review-lessons), awaiting the owner's call. */
-  | { type: "lesson"; ticketId: string; projectId: string; projectName: string; lesson: string }
+  /** BOS-3462: `company` is the owner's answer when they ticked it for every project (they can choose it or not). */
+  | { type: "lesson"; ticketId: string; projectId: string; projectName: string; lesson: string; company?: boolean }
   /** The lesson is approved but the project's Lessons section is full: pick which line it replaces. */
-  | { type: "lesson_replace"; projectId: string; projectName: string; lesson: string }
+  | { type: "lesson_replace"; projectId: string; projectName: string; lesson: string; company?: boolean }
   /** The CEO's proposals for the team (R62), applied when the owner approves. */
   | { type: "hire"; proposal: HireProposal; byAgentId: string }
   | { type: "instructions"; agentId: string; instructions: string; byAgentId: string }
@@ -1033,6 +1048,8 @@ export type AnswerExtra = {
   reasonLink?: string;
   /** The owner wrote their own answer to an agent's question instead of picking an option. */
   custom?: boolean;
+  /** BOS-3462: on a lesson card, the owner ticked "Every project in this company" beside their answer (the card's other tick, off by default). */
+  company?: boolean;
   /** With an "always" answer: whose requests the saved rule covers. Defaults to the asking agent only (BOS-294). */
   alwaysScope?: AlwaysScope;
   /** With an "always" answer: how long the saved rule lasts. Defaults to "always" (never expires) (BOS-2188). */
@@ -1583,70 +1600,85 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     if (ctx.type === "lesson_replace" && !extra.custom) {
       const dropped = replacedLesson(answer);
       if (dropped !== undefined) {
-        const page = await lessonsPageRow(db, d.companyId, ctx.projectId);
-        const current = page ? lessonsFrom(page.body) : [];
+        // BOS-3462: a company-wide replace checks the company's list, not the project brief's section.
+        const current = ctx.company ? await companyLessons(db, d.companyId) : await (async () => {
+          const page = await lessonsPageRow(db, d.companyId, ctx.projectId);
+          return page ? lessonsFrom(page.body) : [];
+        })();
         if (!current.includes(dropped)) throw new AnswerError(`That lesson is no longer in the Lessons section (it may have been dropped by another decision). Options still valid: ${(d.options as string[]).filter((o) => { const l = replacedLesson(o); return l !== undefined && current.includes(l); }).join(" | ") || "none"}. Answer "${LESSON_DONT_ADD}" or ask for a fresh decision.`);
       }
     }
   }
 
   /** Tells the owner what happened to a lesson and why, in the activity feed (BOS-105). */
-  async function lessonOutcome(d: typeof decisions.$inferSelect, projectName: string, what: string, note?: string) {
+  async function lessonOutcome(d: typeof decisions.$inferSelect, projectName: string, what: string, note?: string, company?: boolean) {
     const reason = note?.trim().replace(/\s+/g, " ").slice(0, 300);
-    await record(db, { companyId: d.companyId, kind: "lesson_outcome", summary: `Lessons, ${projectName}: ${what}${reason ? ` Reason: ${reason}` : ""} You can edit the brief's Lessons section to undo this.`, at: now() });
+    const undo = company ? "You can undo this on the brief's Lessons section of any project: company-wide lessons are listed there too." : "You can edit the brief's Lessons section to undo this.";
+    await record(db, { companyId: d.companyId, kind: "lesson_outcome", summary: `Lessons, ${company ? "every project" : projectName}: ${what}${reason ? ` Reason: ${reason}` : ""} ${undo}`, at: now() });
   }
 
-  /** Adds the approved lesson to the project's brief, unless the section is full and a line must go first (R-review-lessons). */
+  /** The lessons a lesson decision is judged against: the company's company-wide ones, then the project's own (BOS-3462). */
+  async function lessonLines(d: typeof decisions.$inferSelect, ctx: { projectId: string; company?: boolean }) {
+    const shared = ctx.company ? await companyLessons(db, d.companyId) : [];
+    const page = ctx.company ? null : await lessonsPageRow(db, d.companyId, ctx.projectId);
+    return { shared, own: page ? lessonsFrom(page.body) : [] };
+  }
+
+  /** Adds the approved lesson to the project's brief (or the company's, when the owner ticked it), unless the cap needs a line first (R-review-lessons). */
   async function answerLessons(d: typeof decisions.$inferSelect, ctx: Extract<DecisionContext, { type: "lesson" }>, answer: string, extra: AnswerExtra) {
-    if (answer === LESSON_DROP) return lessonOutcome(d, ctx.projectName, `not added: "${ctx.lesson}".`, extra.note);
+    if (answer === LESSON_DROP) return lessonOutcome(d, ctx.projectName, `not added: "${ctx.lesson}".`, extra.note, ctx.company);
     const text = normalizeLesson(answer === LESSON_EDIT ? (extra.note ?? "") : ctx.lesson);
     if (text.length > LESSON_MAX) throw new AnswerError(`A lesson is one line, up to ${LESSON_MAX} characters.`);
     // An edit with no usable note adds nothing: nothing reaches the brief without words behind it.
-    if (!text) return lessonOutcome(d, ctx.projectName, `not added: the edited wording was empty ("${ctx.lesson}").`);
-    const page = await lessonsPageRow(db, d.companyId, ctx.projectId);
-    const existing = page ? lessonsFrom(page.body) : [];
-    if (existing.includes(text)) return lessonOutcome(d, ctx.projectName, `not added, it is already there: "${text}".`);
-    if (existing.length >= LESSONS_CAP) {
+    if (!text) return lessonOutcome(d, ctx.projectName, `not added: the edited wording was empty ("${ctx.lesson}").`, undefined, ctx.company);
+    const { shared, own } = await lessonLines(d, ctx);
+    const existing = [...shared, ...own];
+    if (existing.includes(text)) return lessonOutcome(d, ctx.projectName, `not added, it is already there: "${text}".`, undefined, ctx.company);
+    // The cap is the target's own: a company-wide lesson fills the company's 20, a project lesson the brief's.
+    if ((ctx.company ? shared : own).length >= LESSONS_CAP) {
       // The section is full: the CEO picks which line the new lesson replaces, or leaves it out.
-      const unique = [...new Set(existing)];
+      const unique = [...new Set(ctx.company ? shared : own)];
+      const where = ctx.company ? `The company's company-wide lessons are full (${LESSONS_CAP})` : `The Lessons section of ${ctx.projectName}'s brief is full (${LESSONS_CAP})`;
       const [row] = await db
         .insert(decisions)
         .values({
           companyId: d.companyId,
           kind: "question",
-          question: `The Lessons section of ${ctx.projectName}'s brief is full (${LESSONS_CAP}). The new lesson is "${text}", from ticket ${ctx.ticketId}. Adding it drops one: which? Judge overlap and value, or answer "${LESSON_DONT_ADD}". Give a one-line reason as the note.`,
+          question: `${where}. The new lesson is "${text}", from ticket ${ctx.ticketId}. Adding it drops one: which? Judge overlap and value, or answer "${LESSON_DONT_ADD}". Give a one-line reason as the note.`,
           options: [...unique.map((l, i) => replaceOption(i, l)), LESSON_DONT_ADD],
           recommendedOption: replaceOption(0, unique[0]!),
           tier: "ceo",
-          dedupeKey: `lesson-replace:${ctx.projectId}:${text}`,
-          context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: text } satisfies DecisionContext,
+          dedupeKey: ctx.company ? `company-lesson-replace:${d.companyId}:${text}` : `lesson-replace:${ctx.projectId}:${text}`,
+          context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: text, ...(ctx.company ? { company: true } : {}) } satisfies DecisionContext,
         })
         .onConflictDoNothing()
         .returning({ question: decisions.question });
       if (row) await tellCeo(d.companyId, row.question);
       return;
     }
-    await writeLesson(db, { companyId: d.companyId, projectId: ctx.projectId, projectName: ctx.projectName }, text);
-    await lessonOutcome(d, ctx.projectName, answer === LESSON_EDIT ? `added, as edited by the CEO: "${text}".` : `added "${text}".`, answer === LESSON_EDIT ? undefined : extra.note);
+    if (ctx.company) await writeCompanyLesson(db, d.companyId, text);
+    else await writeLesson(db, { companyId: d.companyId, projectId: ctx.projectId, projectName: ctx.projectName }, text);
+    await lessonOutcome(d, ctx.projectName, answer === LESSON_EDIT ? `added, as edited by the CEO: "${text}".` : `added "${text}".`, answer === LESSON_EDIT ? undefined : extra.note, ctx.company);
   }
 
   /** Finishes a replace: the chosen line goes, the new lesson takes its place. */
   async function answerLessonReplace(db: Db, d: typeof decisions.$inferSelect, ctx: Extract<DecisionContext, { type: "lesson_replace" }>, answer: string, ownWords: boolean, note?: string) {
     if (ownWords) {
       // The owner answered in their own words. The Lessons section only changes through a lesson decision, so the CEO gets a follow-up one carrying those words.
-      const page = await lessonsPageRow(db, d.companyId, ctx.projectId);
-      const unique = [...new Set(page ? lessonsFrom(page.body) : [])];
+      const { shared, own } = await lessonLines(d, ctx);
+      const unique = [...new Set(ctx.company ? shared : own)];
+      const where = ctx.company ? "The company's company-wide lessons are full" : `The Lessons section of ${ctx.projectName}'s brief is full`;
       const [row] = await db
         .insert(decisions)
         .values({
           companyId: d.companyId,
           kind: "question",
-          question: `The Lessons section of ${ctx.projectName}'s brief is full (${LESSONS_CAP}). The new lesson is "${ctx.lesson}". The owner was asked which line it replaces and answered in their own words: ${answer}\n\nPick the line their words point to, or "${LESSON_DONT_ADD}" if they ask for something else (then ask the owner).`,
+          question: `${where} (${LESSONS_CAP}). The new lesson is "${ctx.lesson}". The owner was asked which line it replaces and answered in their own words: ${answer}\n\nPick the line their words point to, or "${LESSON_DONT_ADD}" if they ask for something else (then ask the owner).`,
           options: [...unique.map((l, i) => replaceOption(i, l)), LESSON_DONT_ADD],
           recommendedOption: LESSON_DONT_ADD,
           tier: "ceo",
           dedupeKey: `lesson-replace-ceo:${d.id}`,
-          context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: ctx.lesson } satisfies DecisionContext,
+          context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: ctx.lesson, ...(ctx.company ? { company: true } : {}) } satisfies DecisionContext,
         })
         .onConflictDoNothing()
         .returning({ id: decisions.id, question: decisions.question });
@@ -1654,14 +1686,15 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       return;
     }
     const dropped = replacedLesson(answer);
-    if (answer === LESSON_DONT_ADD || dropped === undefined) return lessonOutcome(d, ctx.projectName, `not added, nothing dropped: "${ctx.lesson}".`, note);
-    await writeLesson(db, { companyId: d.companyId, projectId: ctx.projectId, projectName: ctx.projectName }, ctx.lesson, dropped);
-    await lessonOutcome(d, ctx.projectName, `added "${ctx.lesson}" and dropped "${dropped}".`, note);
-    // Other open drop decisions for this project no longer offer the line that just went.
+    if (answer === LESSON_DONT_ADD || dropped === undefined) return lessonOutcome(d, ctx.projectName, `not added, nothing dropped: "${ctx.lesson}".`, note, ctx.company);
+    if (ctx.company) await writeCompanyLesson(db, d.companyId, ctx.lesson, dropped);
+    else await writeLesson(db, { companyId: d.companyId, projectId: ctx.projectId, projectName: ctx.projectName }, ctx.lesson, dropped);
+    await lessonOutcome(d, ctx.projectName, `added "${ctx.lesson}" and dropped "${dropped}".`, note, ctx.company);
+    // Other open drop decisions for the same target no longer offer the line that just went.
     const siblings = await db.select().from(decisions).where(and(eq(decisions.companyId, d.companyId), eq(decisions.status, "open"), ne(decisions.id, d.id)));
     for (const o of siblings) {
       const oc = o.context as DecisionContext;
-      if (oc.type !== "lesson_replace" || oc.projectId !== ctx.projectId) continue;
+      if (oc.type !== "lesson_replace" || (oc.company ?? false) !== (ctx.company ?? false) || oc.projectId !== ctx.projectId) continue;
       const options = (o.options as string[]).filter((x) => replacedLesson(x) !== dropped);
       const recommendedOption = options.includes(o.recommendedOption ?? "") ? o.recommendedOption : LESSON_DONT_ADD;
       await db.update(decisions).set({ options, recommendedOption }).where(eq(decisions.id, o.id));
@@ -4076,7 +4109,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             throw new AnswerError(`The check wasn't run again: ${(err as Error).message}`);
           }
       } else if (ctx.type === "lesson") {
-        await answerLessons(d, ctx, answer, extra);
+        // BOS-3462: the owner's "Every project in this company" tick is the scope; the project is the default.
+        const scoped = extra.company ? { ...ctx, company: true } : ctx;
+        await answerLessons(d, scoped, answer, extra);
         await retroHook?.lessonAnswered(id, answer, extra.note);
       } else if (ctx.type === "workflow_change") {
         await retroHook?.answered(ctx.changeId, answer, { reason: extra.note!, reasonLink: extra.reasonLink?.trim() || null, decidedBy: extra.settledBy ? "ceo" : "owner" });

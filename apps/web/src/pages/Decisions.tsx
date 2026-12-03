@@ -675,6 +675,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   }, [linkedId, loaded, decisions.length]);
   const [answered, setAnswered] = useState<Record<string, string>>({});
   const [alwaysScopes, setAlwaysScopes] = useState<Record<string, "agent" | "company">>({});
+  /** BOS-3462: the lesson card's second tick, "Every project in this company"; off means this project (today's default). */
+  const [companyLesson, setCompanyLesson] = useState<Record<string, boolean>>({});
   const [alwaysTtls, setAlwaysTtls] = useState<Record<string, AlwaysTtl>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -915,7 +917,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       // BOS-2742: a button answer carries this card's pictures in its note, where the server and the agent's wake read them.
       const note = (extra.custom ? notes[d.id] ?? "" : withAttachments(notes[d.id]?.trim() ?? "", attachedTo(d.id))).trim();
       const reasonLink = reasonLinks[d.id]?.trim();
-      const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}) } });
+      const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}), ...(d.context?.type === "lesson" && companyLesson[d.id] ? { company: true } : {}) } });
       setAnswered((a) => ({ ...a, [d.id]: option }));
       // The card is answered, so its kept note and answer are done with, and the attachments went with it.
       forgetNote(d.id);
@@ -1682,6 +1684,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                             return (
                               <>
                                 {noteFor.length > 0 && noteField}
+                                {d.context?.type === "lesson" && (
+                                  <div className="field" data-testid="lesson-scope">
+                                    <label htmlFor={`lesson-scope-${d.id}`}>Where should it apply?</label>
+                                    <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                      <input type="checkbox" id={`lesson-scope-${d.id}`} checked={companyLesson[d.id] ?? false} onChange={(e) => setCompanyLesson((s) => ({ ...s, [d.id]: e.target.checked }))} /> Every project in this company
+                                    </label>
+                                    <p className="muted" style={{ fontSize: 13, margin: 0 }}>{companyLesson[d.id] ? "Kept once for the company, so every project's runs see it." : "This project only (tick the box to apply it to every project in this company)."}</p>
+                                  </div>
+                                )}
                                 {!modelEdits[d.id] && <p className="answer-label" id={`answer-label-${d.id}`}>Your answer</p>}
                                 <div className={`actions${stacked ? " stacked" : d.kind === "question" ? " wide" : ""}`} role="group" data-shortcut-open aria-labelledby={modelEdits[d.id] ? undefined : `answer-label-${d.id}`} onClickCapture={(e) => {
                                   const target = e.target as HTMLElement | null;
