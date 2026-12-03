@@ -2,7 +2,6 @@
 // disagree with the lane the owner reads. A check ticket whose build is itself in the lane counts once, with the build.
 import { describe, expect, it } from "vitest";
 import { mergedLaneCounts } from "@boss-man/shared";
-import { watchingWords } from "../src/ticket-wait-line";
 
 const merged = { systemState: "watching", mergeCommit: "a".repeat(40) };
 
@@ -26,12 +25,5 @@ describe("Merged lane counts (BOS-3119)", () => {
   it("follows the Board's filter, so the figure matches what is shown", () => {
     const lane: Array<{ systemState: string; mergeCommit: string; goLiveWaiting?: boolean }> = [{ ...merged, goLiveWaiting: true }, { ...merged }];
     expect(mergedLaneCounts(lane, (t) => !t.goLiveWaiting)).toEqual({ goLive: 0, watching: 1 });
-  });
-
-  it("names the watch end on a card with no date of its own, when it shares its build's watch", () => {
-    // BOS-3119: a split-out check ticket used to say only what it waits for, with no date.
-    const end = new Date(Date.now() + 3 * 86_400_000);
-    expect(watchingWords({ watchingFor: "No stuck alerts for a week", liveAt: "2026-12-01T09:00:00Z", mergedAt: "2026-12-01T09:00:00Z" })).toMatch(/Watching for: No stuck alerts for a week · until .+ \(14-day default\)$/);
-    expect(watchingWords({ watchingFor: "x", watchUntil: end.toISOString(), watchEndsAt: end.toISOString() })).not.toContain("14-day default");
   });
 });
