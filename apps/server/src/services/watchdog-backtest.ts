@@ -12,7 +12,7 @@ import { and, asc, eq, gte, inArray, isNotNull } from "drizzle-orm";
 import { HOUR_MS, ticketRef, type WatchdogRule, type WatchdogSettings } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, reviewHolds, reviewRequests, runs, ticketDependencies, ticketReviews, tickets, wakes } from "../db/schema.js";
-import { backoffGapMs, evaluate, type SnapHold, type SnapTicket } from "./watchdog-rules.js";
+import { backoffGapMs, evaluate, FIXED_STEP, type SnapHold, type SnapTicket } from "./watchdog-rules.js";
 
 type State = SnapTicket["state"];
 // watching: yes (DR-080): a history line can name it, and the rules then skip the ticket as they do live.
@@ -252,11 +252,12 @@ export async function backtest(db: Db, companyId: string, days: number, s: Watch
             (runStartsBy.get(trip.ticketId) ?? []).some((r) => r.startedAt.getTime() > e.lastAt && r.startedAt.getTime() <= t) ||
             (messagesBy.get(trip.ticketId) ?? []).some((a) => a.at.getTime() > e.lastAt && a.at.getTime() <= t));
         if (moved) e.steps = 0;
+        // BOS-3448: a fixed-step rule's first time due is Boss Man's own step, not a Scrum Master wake.
+        if (!s.fixedSteps || !FIXED_STEP[trip.rule] || e.handOffs > 0) handed++;
         e.handOffs++;
         e.dueAt = t + backoffGapMs(trip.rule, s, e.steps);
         e.steps++;
         e.lastAt = t;
-        handed++;
       }
     }
     for (const [key, e] of open)

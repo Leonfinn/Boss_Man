@@ -53,6 +53,22 @@ All limits are in settings. A rule never trips while a run works on the ticket; 
 - **Back-off on repeat flags:** once a flag has been handed to the Scrum Master, the next hand-off for the same ticket and rule waits the rule's limit, then twice that, then four times, and so on, capped at 24 hours (`watchdog_flags.backoff_steps` counts the hand-offs in a row). The wait starts over when the ticket changes state, gets a comment or starts a run since the last hand-off, when the flag clears (a new flag starts at the first step), or on another send-back for `review_loop`. The owner reminder and the automatic escalation to the CEO are not delayed by it. The live sweep and the backtest share `backoffGapMs` in `watchdog-rules.ts`. The hourly cap is unchanged: the back-off is how a quiet week stays under it.
 - **Coming back soon after clearing:** a problem that clears and comes straight back waits out the rest of its limit since the last hand-off, snooze or escalation.
 
+## Fixed steps Boss Man takes itself (BOS-3448)
+
+Nine of the twelve rules have one fixed step, so no agent is woken just to take it (BOS-3438 design 9.3). The first time such a flag comes due, the sweep takes the step itself and writes it on the flag (`watchdog_actions`, no actor, `after.auto: true`). The table is `FIXED_STEP` in `watchdog-rules.ts`:
+- `run_crashed`, `idle_agent`, `unstarted`: wake the assignee (reason `watchdog re-wake`), logged as `rewake`;
+- `stale_in_progress`, `stale_blocked`, `blocked_until_passed`: nudge the assignee with the rule's own line, logged as `nudge`;
+- `stale_review`: chase every pending reviewer, logged as `chase_review`;
+- `check_line_backed_up`: one note to the CEO for all such flags in the sweep, logged as one `nudge` row with every flag on it (`after.flagIds`).
+
+`owner_decision_waiting` needs nothing: Boss Man reminds the owner, as before. `unassigned`, `run_ended_unmoved` and `review_loop` need a choice and always go to the Scrum Master.
+
+A flag goes to the Scrum Master after all when:
+- the step can't be taken: nobody assigned, no pending reviewer, the CEO missing or paused, or the wake was dropped. It goes in the same sweep.
+- it is still open at its next due time after the step (the normal back-off). His line says the step was already taken, so what's left is a choice: escalate, or snooze with the reason.
+
+Each step counts against `maxNudgesPerHour` like his own actions, and the owner can undo it the same way. With no Scrum Master picked, or with him paused, no step is taken (the watchdog reaches nobody, as before). In record-only mode each step is a `record_auto_step` row and reaches nobody. The backtest counts a first-time fixed step as no Scrum Master wake. The `fixedSteps` setting (on by default, owner-only through `PATCH /api/companies/:id/watchdog`, never in a retro proposal) switches this off and hands every due flag to the Scrum Master as before.
+
 ## Scrum Master actions
 
 The agent with duty `scrum_master` gets the read tools, `ticket_reply` and `watchdog`, and nothing else. `set_ticket_state`, `update_ticket`, `set_ticket_risk`, `assign_ticket`, `create_ticket`, `nudge`, `raise_decision` and `schedule_check` aren't registered for it. Its chat with the owner keeps the chat tools.
@@ -120,6 +136,7 @@ What it can't show: the owner and the Scrum Master react to nothing during the r
 ## Rollback
 
 - **Fastest:** switch it off in Settings. It stops at the next pass.
+- **Fixed steps only (BOS-3448):** `PATCH /api/companies/:id/watchdog` with `fixedSteps: false`. Every due flag then goes to the Scrum Master as before.
 - **Full:** revert the code. Migration `0061` is expand-only, so older code runs on the new schema. The `tickets_state_clock` trigger only writes the new columns.
 
 ## What the owner sees (BOS-60)

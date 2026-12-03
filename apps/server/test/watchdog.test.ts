@@ -5,11 +5,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, agents, checkJobs, companies, decisions, notifications, quotaSamples, reviewHolds, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, decisions, notifications, quotaSamples, reviewHolds, reviewRequests, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { readWatchdogSettings } from "@boss-man/shared";
-import { WATCHDOG_ESCALATE_REASON, WATCHDOG_REASON } from "../src/services/watchdog.js";
+import { WATCHDOG_ESCALATE_REASON, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
+import { REVIEW_REASON } from "../src/services/review-kinds.js";
 import { openLongWatchChecks } from "../src/services/after-merge-check-tickets.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -62,8 +63,10 @@ async function setup() {
     await db.insert(runs).values({ companyId, agentId: dev.id, ticketId: t.id, startedAt: at, endedAt: at, outcome: "end_turn" });
     return t;
   };
+  // Most tests here are about the Scrum Master's own hand-off and actions, so Boss Man's fixed steps (BOS-3448) are
+  // off unless a test asks for them; the "fixed steps" block below covers them on.
   const switchOn = async (extra: Record<string, unknown> = {}) => {
-    const r = await req("PATCH", `/api/companies/${companyId}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true, ...extra });
+    const r = await req("PATCH", `/api/companies/${companyId}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true, fixedSteps: false, ...extra });
     expect(r.statusCode).toBe(200);
     return r.json();
   };
@@ -187,8 +190,8 @@ describe("the watchdog sweep (BOS-58)", () => {
   });
 
   it("a Scrum Master hired from the template, with nobody picked, is the one the next sweep wakes (BOS-3257)", async () => {
-    // Nobody picked: the default-on watchdog reaches nobody.
-    await ctx.stalled({ title: "Fix login", stateChangedAt: ctx.ago(130) });
+    // Nobody picked: the default-on watchdog reaches nobody. (Unassigned: a rule that needs the Scrum Master's choice, BOS-3448.)
+    await ctx.ticket({ title: "Fix login", assigneeAgentId: null, stateChangedAt: ctx.ago(60) });
     await ctx.watchdog.run();
     expect(await ctx.smWakes()).toHaveLength(0);
     const sam = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Sam", template: "scrum-master" })).json() as { id: string };
@@ -1585,5 +1588,128 @@ describe("the owner's watchdog changes leave activity lines (BOS-2150)", () => {
     await ctx.db.delete(activity).where(eq(activity.companyId, ctx.companyId));
     await patch({ scrumMasterAgentId: null });
     expect(await lines()).toEqual(["Owner removed the Scrum Master"]);
+  });
+});
+
+// BOS-3448 (BOS-3438 design 9.3): 9 of the 12 rules have one fixed step. Boss Man takes it itself, once per open flag, and
+// writes it on the flag; the Scrum Master is woken only for a choice. Each test here fails on the old sweep, which woke him.
+describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
+  const rewakes = (agentId: string) => ctx.db.select().from(wakes).where(and(eq(wakes.agentId, agentId), eq(wakes.reason, WATCHDOG_REWAKE_REASON)));
+  const autoRows = () => ctx.db.select().from(watchdogActions).where(sql`${watchdogActions.after}->>'auto' = 'true'`);
+
+  it("nudges a stalled assignee once with no Scrum Master run, and hands the flag to him only if still stuck at its next due time", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    const t = await ctx.stalled({ title: "Fix login", stateChangedAt: ctx.ago(130) });
+    await ctx.watchdog.run();
+    expect(await ctx.smWakes()).toHaveLength(0);
+    const [w, ...more] = await rewakes(ctx.dev.id);
+    expect(more).toHaveLength(0);
+    expect(w).toMatchObject({ ticketId: t.id });
+    expect(w!.note).toContain("no movement in progress");
+    // Written on the flag: who, what and the wake, by Boss Man (no actor), undoable like the Scrum Master's own.
+    const [flag] = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, t.id));
+    expect(flag!.rule).toBe("stale_in_progress");
+    const [a, ...others] = await autoRows();
+    expect(others).toHaveLength(0);
+    expect(a).toMatchObject({ kind: "nudge", flagId: flag!.id, actorAgentId: null, actorRunId: null, targetAgentId: ctx.dev.id, undoable: true });
+    expect(a!.after).toMatchObject({ wakeIds: [w!.id], auto: true });
+
+    // The run it started changed nothing. Within the limit: no second step, still no Scrum Master.
+    await ctx.db.update(wakes).set({ status: "launched" }).where(eq(wakes.id, w!.id));
+    ctx.advance(5);
+    await ctx.watchdog.run();
+    expect(await rewakes(ctx.dev.id)).toHaveLength(1);
+    expect(await ctx.smWakes()).toHaveLength(0);
+
+    // Past the limit and still stuck: now it is a choice, so the Scrum Master gets it, told the step was taken.
+    ctx.advance(120);
+    await ctx.watchdog.run();
+    const [sw, ...extra] = await ctx.smWakes();
+    expect(extra).toHaveLength(0);
+    expect(sw!.note).toContain('"Fix login"');
+    expect(sw!.note).toContain("Boss Man already took the fixed step");
+    expect(await rewakes(ctx.dev.id)).toHaveLength(1);
+    expect(await autoRows()).toHaveLength(1);
+  });
+
+  it("the three rules that need a choice still wake the Scrum Master, and so does a step that can't be taken", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    await ctx.ticket({ title: "Design the filter bar", assigneeAgentId: null, stateChangedAt: ctx.ago(60) });
+    // Stale in review with no pending reviewer: there is nobody to chase.
+    await ctx.ticket({ title: "Quiet review", systemState: "review", stateChangedAt: ctx.ago(240) });
+    await ctx.watchdog.run();
+    const [w, ...more] = await ctx.smWakes();
+    expect(more).toHaveLength(0);
+    expect(w!.note).toContain('"Design the filter bar"');
+    expect(w!.note).toContain("nobody is assigned");
+    expect(w!.note).toContain('"Quiet review"');
+    expect(w!.note).toContain("Suggested: chase_review");
+    expect(await autoRows()).toHaveLength(0);
+  });
+
+  it("chases a pending reviewer itself, and the owner can undo it like the Scrum Master's chase", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    const reviewer = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Reviewer" })).json() as { id: string };
+    const t = await ctx.ticket({ title: "Quiet review", systemState: "review", stateChangedAt: ctx.ago(240) });
+    await ctx.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: reviewer.id, round: 1, createdAt: ctx.ago(240) });
+    await ctx.watchdog.run();
+    expect(await ctx.smWakes()).toHaveLength(0);
+    const chased = await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, reviewer.id), eq(wakes.reason, REVIEW_REASON)));
+    expect(chased).toHaveLength(1);
+    expect(chased[0]!.note).toContain("Boss Man's watchdog is chasing your code review");
+    const [a] = await autoRows();
+    expect(a).toMatchObject({ kind: "chase_review", ticketId: t.id, actorAgentId: null, targetAgentId: reviewer.id });
+    expect((await ctx.req("POST", `/api/watchdog-actions/${a!.id}/undo`, { reason: "Not needed after all." })).statusCode).toBe(200);
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.id, chased[0]!.id)))[0]!.status).not.toBe("queued");
+  });
+
+  it("tells the CEO once, in one note, when quick checks have waited long in the check line", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    for (const title of ["Checked one", "Checked two"]) {
+      const t = await ctx.ticket({ title, systemState: "review", stateChangedAt: ctx.ago(240) });
+      await ctx.db.insert(checkJobs).values({ companyId: ctx.companyId, projectId: ctx.project.id, ticketId: t.id, kind: "pre_review", scope: "quick", commit: "aaa", tree: "t", state: "queued", queuedAt: ctx.ago(200) });
+    }
+    const told = () => ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.ceo.id), eq(wakes.reason, WATCHDOG_ESCALATE_REASON), like(wakes.note, "%check line%")));
+    await ctx.watchdog.run();
+    expect(await ctx.smWakes()).toHaveLength(0);
+    const [w, ...more] = await told();
+    expect(more).toHaveLength(0);
+    expect(w!.note).toContain('"Checked one"');
+    expect(w!.note).toContain('"Checked two"');
+    // One note is one action against the hourly cap, with both flags on it.
+    const [a, ...others] = await autoRows();
+    expect(others).toHaveLength(0);
+    expect((a!.after as { flagIds: string[] }).flagIds).toHaveLength(2);
+    ctx.advance(5);
+    await ctx.watchdog.run();
+    expect(await told()).toHaveLength(1);
+  });
+
+  it("in record-only mode writes the step down and reaches nobody; with no Scrum Master picked it takes no step at all", async () => {
+    await ctx.ticket({ title: "Fix login", stateChangedAt: ctx.ago(130) }).then((t) => ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: t.stateChangedAt, endedAt: t.stateChangedAt, outcome: "end_turn" }));
+    // Default-on with nobody picked: nothing is spent and nobody is woken.
+    await ctx.watchdog.run();
+    expect(await rewakes(ctx.dev.id)).toHaveLength(0);
+    expect(await autoRows()).toHaveLength(0);
+
+    await ctx.switchOn({ fixedSteps: true, recordOnly: true });
+    ctx.advance(5);
+    await ctx.watchdog.run();
+    expect(await rewakes(ctx.dev.id)).toHaveLength(0);
+    expect(await ctx.smWakes()).toHaveLength(0);
+    const rows = await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "record_auto_step"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.after).toMatchObject({ recorded: true, auto: true, step: "nudge" });
+  });
+
+  it("the backtest counts a fixed step as no Scrum Master wake", async () => {
+    for (let i = 0; i < 3; i++) await ctx.stalled({ title: `Stalled ${i}`, stateChangedAt: ctx.ago(200), createdAt: ctx.ago(200) });
+    await ctx.switchOn({ fixedSteps: true });
+    const on = (await ctx.req("GET", `/api/companies/${ctx.companyId}/watchdog/backtest?days=1`)).json();
+    await ctx.switchOn({ fixedSteps: false });
+    const off = (await ctx.req("GET", `/api/companies/${ctx.companyId}/watchdog/backtest?days=1`)).json();
+    expect(off.flags.length).toBeGreaterThanOrEqual(3);
+    expect(off.scrumMasterWakes).toBeGreaterThan(0);
+    expect(on.scrumMasterWakes).toBe(0);
   });
 });
