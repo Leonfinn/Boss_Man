@@ -120,7 +120,11 @@ describe("BOS-3414: a hold behind a reopened ticket waits for its new merge, not
   it("stays held while the blocker waits in the line again: every sweep pass leaves it Blocked, with no return, wake or settle", async () => {
     const { b } = await reopenedBlocker(new Date());
     const { openBlockers } = await import("../src/services/ticket-links.js");
-    for (let i = 0; i < 3; i++) {
+    // The one shared answer the lift (openBlockers) and the hold both read: remergePending says the new merge hasn't landed.
+    const { remergePending } = await import("../src/services/merge-line-conflicts.js");
+    const [a] = await ctx.db.select({ id: tickets.id, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.title, "Deployer self-update"));
+    expect(await remergePending(ctx.db, a!.id, a!.mergedAt)).toBe(true);
+    for (let i = 0; i < 5; i++) {
       expect(await openBlockers(ctx.db, b.id)).toHaveLength(1);
       expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(false);
       expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(false);
@@ -137,6 +141,10 @@ describe("BOS-3414: a hold behind a reopened ticket waits for its new merge, not
     await ctx.db.update(tickets).set({ mergeCommit: "new5678", mergedAt: new Date() }).where(eq(tickets.id, a.id));
     expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(true);
     expect((await row(b.id)).systemState).not.toBe("blocked");
+    // Exactly once: the next passes find nothing left to release, and the author is woken once.
+    expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(false);
+    expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(false);
+    expect(await unblocked(b.id)).toHaveLength(1);
   });
 
   it("a blocker that merged once and left the line without a new approval still counts as merged", async () => {
