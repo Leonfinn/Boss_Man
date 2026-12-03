@@ -9,6 +9,7 @@ import { record } from "./activity.js";
 import { mainCiFailures } from "./main-ci.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 import { githubOnlyScope, waitsOnFix } from "./review-holds.js";
+import type { LineFound } from "./stuck-line-rules.js";
 
 /** Activity kind main-ci.ts records when it opens a main-CI fix ticket. */
 const MAIN_CI_OPENED = "main_ci_failure";
@@ -141,15 +142,19 @@ export async function escalateStuckLineHolders(db: Db, now: Date, wake: (input: 
   return woken;
 }
 
-/** Wakes the CEO once for this send-back when the ticket holds the line; nothing when it doesn't or the CEO is its assignee. Never throws. */
+/**
+ * Raises a stuck-work fault for this send-back when the ticket holds the line (BOS-3247: it was a CEO wake on every send-back):
+ * one fault per ticket, key line-holder:<ticket>, whose card collects each further send-back as evidence with a count. Nothing
+ * when it doesn't hold the line or the CEO is its assignee. Never throws.
+ */
 export async function tellCeoLineHolderSentBack(
   db: Db,
-  wake: ((agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | null | undefined,
+  fault: LineFound | null | undefined,
   t: { id: string; companyId: string; assigneeAgentId: string | null },
   what: string,
 ): Promise<boolean> {
   try {
-    if (!wake) return false;
+    if (!fault) return false;
     const h = await lineHolder(db, t.id);
     if (!h) return false;
     const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo")));
@@ -160,8 +165,8 @@ export async function tellCeoLineHolderSentBack(
     const [n] = await db.select({ n: sql<number>`count(*)::int` }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, LINE_HOLDER_SENT_BACK)));
     const [fix] = await db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, t.id));
     const choice = Number(n?.n ?? 0) >= 2 && fix && (await claimEscalation(db, t, "was sent back twice")) ? ` It has been sent back ${n!.n} times. ${await quarantineOrRevert(db, { id: t.id, projectId: fix.projectId })}` : "";
-    await wake(ceo.id, { ticketId: t.id, reason: "line holder sent back", note: `${lineHolderNote(h, what, who?.name ?? null)}${choice}`, priority: 2 });
-    return true;
+    const raised = await fault("line-holder-sent-back", { companyId: t.companyId, subject: t.id, ticketId: t.id, ref: { words: `${lineHolderNote(h, what, who?.name ?? null)}${choice}` } });
+    return !!raised;
   } catch (err) {
     // A note to the CEO must never stop the send-back itself.
     console.warn(`line holder wake failed: ${err instanceof Error ? err.message : String(err)}`);

@@ -1059,10 +1059,11 @@ export class SessionManager {
     if (cmd.agentKind === "opencode" && isInfiniteModel(cmd.model)) cmd = { ...cmd, model: infiniteLaunchModel(cmd.model!) };
 
     // The OpenCode adapter reports a list-price *guess* for the providers Boss Man has no first-party price for
-    // (Synthetic DeepSeek, Ollama Cloud's Kimi): a 0-token Kimi run recorded $0.32, about 3% of the spend page that
-    // nobody spent (BOS-3208). Such a figure is not sent, so no cost event is written and plan use for that run is
-    // tokens-only. A Claude model, or a Codex plan run on a gpt-* model, keeps its figure (the model is judged by its
-    // provider prefix, not by whether this table happens to price it: the table is Anthropic's).
+    // (Synthetic DeepSeek, and an Ollama Cloud model the price table has no row for): a 0-token Kimi run recorded $0.32,
+    // about 3% of the spend page that nobody spent (BOS-3208). Such a figure is not sent, so no cost event is written
+    // and plan use for that run is tokens-only. Ollama Cloud's model is now priced from ollama.com/pricing (BOS-3377), so
+    // its figure is kept: when the server doesn't send the provider, "ollama/<name>" in the model says it is Ollama's.
+    // A Claude model, or a Codex plan run on a gpt-* model, keeps its figure.
     const recordsCost = recordsPlanCost(null, cmd.model);
 
     // Fail closed (BOS-373, DR-047): a run asked to be fenced never starts unfenced on its own. Unfenced, it runs as the

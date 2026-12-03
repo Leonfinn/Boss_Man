@@ -8,6 +8,7 @@
 import { figureText, slowLineCounts } from "@boss-man/shared";
 import type { MergeQueueView } from "./merge-queue.js";
 import { PHASE_LABEL, waitedText } from "./merge-queue.js";
+import { faultFixText, type LineFault } from "./line-faults.js";
 
 /** Nothing landed for this long while mergeable work waits: stuck (the merge stall alarm's own limit, BOS-1515). */
 export const NO_LANDING_MIN = 45;
@@ -16,7 +17,7 @@ export const EMPTY_SEAT_MIN = 3;
 /** Over capacity when the queue would take longer than this to clear at the current rate, or something has waited this long. */
 export const SLOW_AFTER_MIN = 60;
 
-export type StuckCause = "check_too_long" | "gate_fault" | "empty_seat" | "no_landing" | "fix_stalled";
+export type StuckCause = "check_too_long" | "gate_fault" | "empty_seat" | "no_landing" | "fix_stalled" | "fault";
 
 /** A ticket marked as fixing the merge check that holds approved work (R28): who, what state, and whether it is stuck. */
 export type HeldFix = {
@@ -55,6 +56,8 @@ export type StuckLine = {
   fix: string;
   /** How many other pieces of work are stuck or waiting behind it. */
   others: number;
+  /** BOS-3247: with cause "fault": the card may reach the owner (a fault_owner card); only then does the jam alert page them. */
+  ownerLevel?: boolean;
 };
 
 export type SlowLine = {
@@ -101,6 +104,8 @@ export type HealthOpts = {
   heldBehindFix?: HeldBehindFix | null;
   /** R44: a deliberate pause on new checks. While it lasts the verdict is "paused": no stuck, slow or jam verdict. */
   pause?: LinePause | null;
+  /** BOS-3247: the open stuck-work faults that mean merges are not moving (line-faults.ts). The banner's words come from the first. */
+  faults?: LineFault[] | null;
   /** BOS-2505: when the last ticket of the line is expected to land (epoch ms, from lineClearAt); null/absent when it can't be told yet. */
   clearAt?: number | null;
 };
@@ -134,6 +139,14 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
 
   // R44: a deliberate pause is a verdict of its own. Nothing waits too long or stalls while checks are held on purpose.
   if (opts.pause) return { state: "paused", ...opts.pause, inUse: running.length, slots: view.slots };
+
+  // BOS-3247: an open stuck-work fault is the line's own finding, so the banner reads it: what is stuck (the fault's words), who
+  // has it and whether they have started a run on it, or that nobody has picked it up yet. The checks below stay for what no
+  // fault covers yet (a deadline not reached).
+  if (opts.faults?.length) {
+    const f = opts.faults[0]!;
+    return { state: "stuck", cause: "fault", title: upFirst(f.words.split(/(?<=[.!?])\s/)[0] ?? f.words).slice(0, 200), reason: f.words, fix: faultFixText(f), others: opts.faults.length - 1, ownerLevel: f.ownerLevel };
+  }
 
   const overLimit = running.filter((r) => r.overLimit);
   // A stuck waiting row that is not simply waiting its turn for a slot or seat: no runner, a host fault, a carried-work wait.

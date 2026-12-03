@@ -159,7 +159,7 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
     if (!lineRow) return;
     const jobId = (detail as { keptLog?: { jobId?: unknown } } | null | undefined)?.keptLog?.jobId;
     // BOS-1860: a network blip the merge retries by itself raises no "Merges keep failing" alert; only a second failure counts.
-    await recordFailedAttempt(db, reason === "git_transport_retried" ? {} : { alert: deps.alert }, lineRow, reason, typeof jobId === "string" ? jobId : undefined, note);
+    await recordFailedAttempt(db, reason === "git_transport_retried" ? {} : { fault: deps.fault }, lineRow, reason, typeof jobId === "string" ? jobId : undefined, note);
   };
   // BOS-1860: one retry by itself when a push or fetch to the git host failed on the network. gitTwice: it failed again.
   // BOS-3192: the one retry is per landing, shared with the merge train's in-place retry (ctx.gitRetried), which keeps

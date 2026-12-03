@@ -67,9 +67,12 @@ export type CheckDispatcherDeps = {
   drainPending?: () => Promise<WaitKind | boolean | null>;
 };
 
-const DEFAULT_TIMEOUT = 30 * 60_000;
+/** A quick check's time limit; exported so the stuck-work ledger's check-over-limit rule reads the same figure (BOS-3247). */
+export const DEFAULT_TIMEOUT = 30 * 60_000;
 /** The full check takes 30 to 50 minutes (CLAUDE.md), so a full job gets longer than a quick one. */
-const FULL_TIMEOUT = 90 * 60_000;
+export const FULL_TIMEOUT = 90 * 60_000;
+/** The limit a job runs under (check-dispatcher sends it with the job): a full scope, and every merge job, gets the full one. */
+export const checkLimitMs = (j: { scope: string }): number => (j.scope === "full" ? FULL_TIMEOUT : DEFAULT_TIMEOUT);
 const verdict = (j: CheckJob) =>
   j.state === "passed" ? `The ${j.scope} check of your ticket passed.` : j.state === "failed" ? `The ${j.scope} check of your ticket FAILED: ${j.reason ?? ""}` : `Your ${j.scope} check did not finish (${j.state}): ${j.reason ?? "no reason recorded"}`;
 

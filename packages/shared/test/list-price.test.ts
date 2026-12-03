@@ -101,16 +101,42 @@ describe("hasListPrice", () => {
     expect(hasListPrice("ollama/moonshotai/Kimi-K2")).toBe(false);
     expect(hasListPrice(null)).toBe(false);
   });
+  // BOS-3377: an Ollama Cloud model is priced by Ollama's own table, but only on an Ollama run: a bare name of the same
+  // model may be a local Ollama one, which costs nothing on a bill.
+  it("knows an Ollama Cloud model's price only when the provider says it is Ollama's", () => {
+    expect(hasListPrice("ollama/kimi-k3.1-pro")).toBe(true);
+    expect(hasListPrice("ollama/kimi-k3.1-pro", "ollama")).toBe(true);
+    expect(hasListPrice("kimi-k3.1-pro", "ollama")).toBe(true);
+    // The bare name with no Ollama provider is a local model: not priced.
+    expect(hasListPrice("kimi-k3.1-pro")).toBe(false);
+    // A cloud model Ollama added after this table's date is unpriced, never guessed.
+    expect(hasListPrice("ollama/brand-new-model", "ollama")).toBe(false);
+  });
+  // BOS-3377 review: the owner's agents launch Ollama Cloud as "ollama-cloud/<model>" (Credentials.tsx), and the runner
+  // sends no provider, so this prefix alone must prove the model is Ollama Cloud's.
+  it("knows a priced ollama-cloud/<model> name with no provider given", () => {
+    expect(hasListPrice("ollama-cloud/kimi-k3.1-pro")).toBe(true);
+    expect(hasListPrice("ollama-cloud/kimi-k3.1-pro", "ollama")).toBe(true);
+    expect(hasListPrice("ollama-cloud/brand-new-model")).toBe(false);
+  });
 });
 
 // BOS-3208 review: whether to drop a run's cost is decided by its provider, not by whether the (Anthropic-only) table
 // prices the model — else a Codex plan run on gpt-* would record nothing. only the Synthetic and Ollama Cloud guesses go.
 describe("recordsPlanCost", () => {
-  it("drops only Synthetic and Ollama Cloud figures; Claude, Codex/OpenAI and unknown providers keep theirs", () => {
+  it("drops Synthetic and an unpriced Ollama Cloud model; a priced Ollama model, Claude, Codex/OpenAI and unknown providers keep theirs", () => {
     expect(recordsPlanCost("synthetic", "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
     expect(recordsPlanCost("synthetic", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    // An Ollama model this table does not price is still the adapter's guess: dropped, as before.
     expect(recordsPlanCost(null, "ollama/moonshotai/Kimi-K2")).toBe(false);
     expect(recordsPlanCost("ollama", "Kimi-K2-Thinking")).toBe(false);
+    // BOS-3377: an Ollama Cloud model the table now prices keeps the adapter's real figure.
+    expect(recordsPlanCost("ollama", "ollama/kimi-k3.1-pro")).toBe(true);
+    expect(recordsPlanCost(null, "ollama/kimi-k3.1-pro")).toBe(true);
+    // BOS-3377 review: the runner sends no provider and Freddy's runs are named "ollama-cloud/<model>".
+    expect(recordsPlanCost(null, "ollama-cloud/kimi-k3.1-pro")).toBe(true);
+    expect(recordsPlanCost("ollama", "ollama-cloud/kimi-k3.1-pro")).toBe(true);
+    expect(recordsPlanCost(null, "ollama-cloud/brand-new-model")).toBe(false);
     // Claude: its figure is kept.
     expect(recordsPlanCost("anthropic", "claude-sonnet-5-5")).toBe(true);
     // A Codex plan run on a gpt-* model, which the table does not price, is still real cost.
@@ -134,10 +160,43 @@ describe("embeddingPriceFor", () => {
   });
 });
 
+// BOS-3377: Ollama Cloud's published prices (ollama.com/pricing, read 2 Dec 2026), per million tokens, with the
+// published cached-input price in place of Claude's multiplier and no cache-write price.
+describe("Ollama Cloud prices", () => {
+  it("prices a priced Ollama Cloud model, by the prefixed or the bare name on an Ollama run", () => {
+    expect(listPriceFor("ollama/kimi-k3.1-pro")).toBeNull();
+    expect(expectedCostMicros("ollama/kimi-k3.1-pro", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })).toEqual({ lo: 0, hi: 0 });
+    expect(expectedCostMicros("kimi-k3.1-pro", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, "ollama")).toEqual({ lo: 0, hi: 0 });
+    // 1M in at $2.00 and 200k out at $10.00 = $4.00.
+    expect(standardCostMicros("ollama/kimi-k3.1-pro", { input: M, output: 200_000, cacheRead: 0, cacheWrite: 0 })).toBe(4 * M);
+    // BOS-3377 review: the owner's own name for it, "ollama-cloud/<model>", prices the same with no provider given.
+    expect(standardCostMicros("ollama-cloud/kimi-k3.1-pro", { input: M, output: 200_000, cacheRead: 0, cacheWrite: 0 })).toBe(4 * M);
+    // Cached input uses Ollama's own $0.20 per million, not Claude's 0.1x of $2.00 ($0.20 — the same here, so also
+    // check a model where they differ: deepseek-v4.1-flash $0.30 in, $0.006 cached, 0.1x would be $0.03).
+    expect(standardCostMicros("ollama/deepseek-v4.1-flash", { input: 0, output: 0, cacheRead: M, cacheWrite: 0 })).toBe(6_000);
+    // 1M in at $0.30 + 1M out at $1.20 = $1.50.
+    expect(standardCostMicros("deepseek-v4.1-flash", { input: M, output: M, cacheRead: 0, cacheWrite: 0 }, "ollama")).toBe(1_500_000);
+  });
+  it("gives a local Ollama model of the same bare name no price, and no price for a model Ollama added later", () => {
+    expect(expectedCostMicros("kimi-k3.1-pro", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+    expect(expectedCostMicros("qwen3:8b", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 }, "ollama")).toBeNull();
+    expect(standardCostMicros("ollama/brand-new-model", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+  });
+  it("checks a correctly priced Ollama run as ok and a wildly wrong one as out of band", () => {
+    const t = { input: M, output: 100_000, cacheRead: 0, cacheWrite: 0 }; // kimi-k3.1-pro: $2.00 + $1.00 = $3.00
+    expect(checkRunCost("ollama/kimi-k3.1-pro", t, 3 * M).status).toBe("ok");
+    expect(checkRunCost("ollama/kimi-k3.1-pro", t, 30 * M).status).toBe("out_of_band");
+    // A model with no Ollama price is skipped with the reason, never flagged (BOS-3208).
+    expect(checkRunCost("qwen3:8b", t, 24 * M, "ollama")).toEqual({ status: "skipped", reason: "no_list_price" });
+  });
+});
+
 describe("unpricedModelWarning (BOS-3384)", () => {
   const line = "Boss Man has no price for this model: its cost won't be counted.";
   it("warns for an unpriced model on a source measured in dollars", () => {
-    for (const kind of ["api_credit", "api_payg", "usage_credits"]) expect(unpricedModelWarning(kind, "ollama/kimi-k3.1-pro")).toBe(line);
+    // BOS-3377 priced Ollama Cloud's models, so an Ollama-prefixed model is no longer the unpriced example; a
+    // Synthetic model has no first-party price and stays unpriced.
+    for (const kind of ["api_credit", "api_payg", "usage_credits"]) expect(unpricedModelWarning(kind, "synthetic/kimi-k3.1-pro")).toBe(line);
   });
   it("stays quiet on a subscription, no source, no model, or a priced model", () => {
     expect(unpricedModelWarning("subscription", "kimi-k3.1-pro")).toBeNull();
@@ -145,5 +204,13 @@ describe("unpricedModelWarning (BOS-3384)", () => {
     expect(unpricedModelWarning("api_payg", "")).toBeNull();
     expect(unpricedModelWarning("api_payg", "default")).toBeNull();
     expect(unpricedModelWarning("api_payg", "claude-opus-4-5")).toBeNull();
+    // An Ollama-prefixed model is priced by Ollama's table (BOS-3377), so it warns on no dollar source.
+    expect(unpricedModelWarning("api_payg", "ollama/kimi-k3.1-pro")).toBeNull();
+  });
+  it("uses the funding provider, as the card and forms do (BOS-3377)", () => {
+    // A bare Ollama name on an Ollama account is priced; on another account it is not (a local Ollama costs nothing).
+    expect(unpricedModelWarning("api_payg", "kimi-k3.1-pro", "ollama")).toBeNull();
+    expect(unpricedModelWarning("api_payg", "kimi-k3.1-pro", "openai")).toBe(line);
+    expect(unpricedModelWarning("api_payg", "synthetic/kimi-k3.1-pro", "synthetic")).toBe(line);
   });
 });
