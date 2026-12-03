@@ -5,6 +5,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { SYSTEM_STATES, unreportedAfterMerge } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, engagements, tickets, ticketDependencies } from "../db/schema.js";
+import { remergePending } from "./merge-line-conflicts.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
@@ -38,7 +39,7 @@ export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: s
  */
 export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocker[]> {
   const deps = await db
-    .select({ ticketState: tickets.systemState, ticketTitle: tickets.title, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })
+    .select({ blockerId: ticketDependencies.blockerTicketId, mergedAt: tickets.mergedAt, ticketState: tickets.systemState, ticketTitle: tickets.title, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })
     .from(ticketDependencies)
     .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
@@ -47,6 +48,10 @@ export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocke
   const open: OpenBlocker[] = [];
   for (const d of deps) {
     if (d.ticketState && !ticketBlockerFinished(d)) open.push({ kind: "ticket", title: d.ticketTitle });
+    // BOS-3414: a blocker that merged once, was reopened and approved again has not made the merge a same-file hold waits
+    // for: its stored merge commit is the old one. The hold (overlap-hold.ts) and this lift read the same line, so a held
+    // ticket is not released, re-opened for review and held again every minute while the blocker sits in the train.
+    else if (d.ticketState && d.ticketState !== "done" && d.until === "merged" && d.blockerId && (await remergePending(db, d.blockerId, d.mergedAt))) open.push({ kind: "ticket", title: d.ticketTitle });
     else if (d.engagementStatus && d.engagementStatus !== "signed_off") open.push({ kind: "engagement", title: null });
     else if (d.decisionStatus === "open") open.push({ kind: "decision", title: null });
   }
