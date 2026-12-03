@@ -28,7 +28,7 @@ export function servedAccount(run: { fundingSourceId: string | null }, bookedTo:
 
 /** The accounts each run's cost rows were booked to (oldest booking first), for the older rows `servedAccount` falls back on. */
 export async function bookedAccounts(db: Db, runIds: readonly string[]): Promise<Map<string, string[]>> {
-  const out = new Map<string, string[]>();
+  const out = new Map<string, string[]>(); // not state: a local built and returned within this call
   if (!runIds.length) return out;
   const rows = await db
     .select({ runId: costEvents.runId, fundingSourceId: costEvents.fundingSourceId })
@@ -70,6 +70,7 @@ export function notRecorded(): SQL {
 export async function servedAccounts(db: Db, rows: readonly { id: string; fundingSourceId: string | null }[]): Promise<Map<string, { id: string; name: string; kind: string }>> {
   const unrecorded = rows.filter((r) => !r.fundingSourceId).map((r) => r.id);
   const booked = await bookedAccounts(db, unrecorded);
+  // not state: locals built and returned within this call
   const ids = new Set<string>();
   const served = new Map<string, string>();
   for (const r of rows) {
@@ -81,7 +82,7 @@ export async function servedAccounts(db: Db, rows: readonly { id: string; fundin
   }
   const accounts = ids.size ? await db.select({ id: fundingSources.id, name: fundingSources.name, kind: fundingSources.kind }).from(fundingSources).where(inArray(fundingSources.id, [...ids])) : [];
   const byId = new Map(accounts.map((a) => [a.id, a]));
-  const out = new Map<string, { id: string; name: string; kind: string }>();
+  const out = new Map<string, { id: string; name: string; kind: string }>(); // not state: a local built and returned within this call
   for (const [runId, id] of served) {
     const a = byId.get(id);
     if (a) out.set(runId, a);
