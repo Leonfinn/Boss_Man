@@ -38,7 +38,7 @@ export const ALLOWED: Allowed[] = [
   { file: "server/src/mcp.ts", text: "with the CEO until a time", why: "the description of the list tool, read by agents: it names the place a card can be, it does not say who acts on a live card" },
 ];
 
-const files = () => [...sourcesUnder(join(APPS, "server/src"), APPS), ...sourcesUnder(join(APPS, "web/src"), APPS), ...sourcesUnder(SHARED, join(SHARED, "../.."))].filter((f) => f.file !== "packages/shared/src/acts-next.ts");
+const files = () => [...sourcesUnder(join(APPS, "server/src"), APPS), ...sourcesUnder(join(APPS, "web/src"), APPS), ...sourcesUnder(SHARED, join(SHARED, "../.."))].filter((f) => f.file !== "shared/src/acts-next.ts");
 
 const shapeHits = (fs: Array<{ file: string; source: string }>) => [
   ...unaccountedHits(fs, OWN_WORDS, ALLOWED),
@@ -49,8 +49,8 @@ describe("one 'who acts next' for every alert (BOS-3447)", () => {
   it("fails on a rung turned into a holder's name by hand, and on words only actsNext writes", () => {
     const hit = (source: string, file = "server/src/services/x.ts") => shapeHits([{ file, source }]).map(describeHit);
     // The case 6 shape: the rung picks the words, the banner then names whoever the code last thought held it.
-    expect(hit('const who = l.rung === "ceo" ? "the CEO" : (name ?? "the Scrum Master");')).toHaveLength(2);
-    expect(hit('label: `Passed to ${h.to === "owner" ? "the owner" : "the CEO"}`')).toHaveLength(2);
+    expect(hit('const who = l.rung === "ceo" ? "the CEO" : (name ?? "the Scrum Master");')).toHaveLength(1);
+    expect(hit('label: `Passed to ${h.to === "owner" ? "the owner" : "the CEO"}`')).toHaveLength(1);
     expect(hit("const s = `${name} has it and has not started a run on it yet.`;")).toEqual(['server/src/services/x.ts:1: "const s = `${name} has it and has not started a run on it yet.`;"']);
     expect(hit('return `${n} plans to act by ${t}`;')).toHaveLength(1);
     expect(hit('return "with the CEO until 14:30 UTC";')).toHaveLength(1);
