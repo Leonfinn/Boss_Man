@@ -2,7 +2,7 @@
 // its name (or null), and `builtinSkillsForTemplate` names the built-ins a hire on a template gets
 // by default, in the order they are declared and only for an exact template match.
 import { describe, expect, it } from "vitest";
-import { BUILTIN_SKILL_NAMES, BUILTIN_SKILLS, builtinSkill, builtinSkillsForTemplate } from "../src/services/builtin-skills.js";
+import { BUILTIN_SKILL_NAMES, BUILTIN_SKILLS, builtinSkill, builtinSkillsForTemplate, skillTemplates } from "../src/services/builtin-skills.js";
 
 describe("builtinSkill (BOS-2939)", () => {
   it("finds every built-in by its exact name, as the same object from BUILTIN_SKILLS", () => {
@@ -40,8 +40,10 @@ describe("builtinSkill (BOS-2939)", () => {
 
 describe("builtinSkillsForTemplate (BOS-2939)", () => {
   it("names the built-ins declared for the product-manager template, in declaration order", () => {
-    const expected = BUILTIN_SKILLS.filter((s) => s.template === "product-manager").map((s) => s.name);
-    expect(expected.length).toBeGreaterThan(0);
+    // BOS-3259: the product manager also holds two of the starter lesson skills (every company's), so its list is
+    // the three product-manager skills first, then those, in declaration order. A gated skill never shows without toggles.
+    const expected = BUILTIN_SKILLS.filter((s) => skillTemplates(s).includes("product-manager") && !s.when).map((s) => s.name);
+    expect(expected.slice(0, 3)).toEqual(["pm-align-work-to-features", "pm-roadmap-and-portal", "pm-milestones"]);
     expect(builtinSkillsForTemplate("product-manager")).toEqual(expected);
   });
 
@@ -64,14 +66,14 @@ describe("builtinSkillsForTemplate (BOS-2939)", () => {
   });
 
   it("returns an empty list for a template with no built-ins, and for anything that is not a template", () => {
-    expect(builtinSkillsForTemplate("engineer")).toEqual([]);
+    expect(builtinSkillsForTemplate("engineer")).toEqual([]); // its code skills are gated on the purpose toggles (BOS-3259)
     expect(builtinSkillsForTemplate("no-such-template")).toEqual([]);
     expect(builtinSkillsForTemplate("product-manager-extra")).toEqual([]);
     expect(builtinSkillsForTemplate("PRODUCT-MANAGER")).toEqual([]);
   });
 
   it("never treats a skill whose template is absent as belonging to the empty template", () => {
-    const untemplated = BUILTIN_SKILLS.filter((s) => !s.template).map((s) => s.name);
+    const untemplated = BUILTIN_SKILLS.filter((s) => !skillTemplates(s).length).map((s) => s.name);
     const fromEmptyTemplate = builtinSkillsForTemplate("");
     for (const name of untemplated) expect(fromEmptyTemplate).not.toContain(name);
   });

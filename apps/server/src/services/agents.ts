@@ -1,8 +1,9 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem, fitsFundingSources, type FundingFit } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, type FundingFit } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
+import { readPurpose, togglesOf } from "./purpose.js";
 import { SCRUM_MASTER } from "./run-capabilities.js";
 import { giveBuiltinsToAgent } from "./skills.js";
 import type { Db } from "../db/client.js";
@@ -106,6 +107,18 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const [hit] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), or(eq(skills.name, name), eq(skills.pack, name)))).limit(1);
       if (!hit) throw new AgentError(422, `There's no skill or pack called ${name} in the library.`);
     }
+  }
+
+  /**
+   * The instructions a new hire starts with (BOS-3259). Nothing given, or the template's own text unchanged (the Hire
+   * form sends it back as it was), means the template, plus its code lines when the company's code rules are on;
+   * text someone tailored is kept exactly. Only new hires read this: an agent already hired is never edited.
+   */
+  async function hireInstructions(companyId: string, tpl: { instructions: string; codeLines?: string[] } | undefined, given: string | null | undefined): Promise<string | null> {
+    if (!tpl) return given ?? null;
+    if (given !== undefined && given !== null && given.trim() !== tpl.instructions.trim()) return given;
+    if (given === null) return null;
+    return templateInstructions(tpl, togglesOf((await readPurpose(db, companyId))?.toggles));
   }
 
   async function approvals(companyId: string): Promise<AgentApprovals> {
@@ -281,7 +294,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const config = await validateModelConfig(companyId, given);
       await checkSkills(companyId, p.skills ?? [], builtinSkillsForTemplate(p.template));
       const job = p.title ?? tpl?.title ?? "agent";
-      const instructions = p.instructions !== undefined ? p.instructions : (tpl?.instructions ?? null);
+      const instructions = await hireInstructions(companyId, tpl, p.instructions);
       const [d] = await db
         .insert(decisions)
         .values({
@@ -804,7 +817,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           reportsTo: input.reportsTo ?? null,
           template: tpl?.id ?? null,
           title: input.title !== undefined ? input.title : (tpl?.title ?? null),
-          instructions: input.instructions !== undefined ? input.instructions : (tpl?.instructions ?? null),
+          instructions: await hireInstructions(companyId, tpl, input.instructions),
         })
         .returning();
       // Built-ins belong to the template (a product manager's skills), so every hire route gets them

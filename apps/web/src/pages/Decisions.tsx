@@ -503,7 +503,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   const fitProblem = modelFitProblem(form.harness, form.provider, form.model);
   // BOS-3384: the proposed (or, while editing, the edited) setup, checked for a price before the owner approves.
   const checked = editing ? form : proposed;
-  const unpriced = unpricedModelWarning(checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.kind : undefined, checked.model);
+  const unpriced = unpricedModelWarning(checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.kind : undefined, checked.model, checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.provider : undefined);
   const paidFrom = (c: ModelConfigView) => c.fundingSourceName ?? sources.data?.find((s) => s.id === c.fundingSourceId)?.name ?? c.fundingSourceId;
   // The same automatic pick as the Agents page (BOS-3335): the model lists the sources that can pay for it, one is set, several
   // are a short list, none says so and blocks saving.
@@ -815,6 +815,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const kindChoice = queueView.kind && summary.kinds.some((k) => k.key === queueView.kind) ? queueView.kind : null;
   const byKind = kindChoice ? openCards.filter((d) => kindKeyOf(d) === kindChoice) : openCards;
   const queueCards = queueView.oldestFirst ? [...byKind].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()) : byKind;
+  // (BOS-3433) The server puts the numbered hands-on cards first; the rest follow newest first. Say so, and what the number means.
+  const orderedCount = queueCards.filter((d) => d.step).length;
   // (BOS-3070) Every card of this company the project chip or the kind link keeps off the page, counted from the same
   // queue the server sends, so the page always accounts for each card the CEO's record says the owner sees.
   const hiddenByFilter = decisions.filter((d) => !filter || d.companyId === filter).length - shown.length + (openCards.length - byKind.length);
@@ -952,7 +954,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           <p className="sub">
             {figureText("decisions.needYou", counts.open)}
             {counts.waiting > 0 ? ` · ${figureText("decisions.withTeam", counts.waiting)}` : ""}
-            {filter ? "" : companies.length === 1 ? ` in ${companies[0]!.name}` : " across all companies"}, {queueView.oldestFirst ? "oldest first" : "newest first"}.
+            {filter ? "" : companies.length === 1 ? ` in ${companies[0]!.name}` : " across all companies"}, {queueView.oldestFirst ? "oldest first" : orderedCount > 0 ? `the ${orderedCount === 1 ? "card" : `${orderedCount} cards`} to do in order first, then newest first` : "newest first"}.
           </p>
           {elsewhere.length > 0 && (
             <p className="sub">
@@ -1087,6 +1089,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           )}
           {queueCards.length > 0 && (
           <>
+          {orderedCount > 0 && <StepOrderNote />}
           <ol className="queue">
             {queueCards.map((d) => {
               const k = kindOf(d);
@@ -1106,11 +1109,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                 <li className={`decision${d.id === linkedId ? " linked" : ""}`} id={`decision-${d.id}`} key={d.id} data-shortcut-card tabIndex={-1} onPointerDown={() => markOpened(d.id)} onFocusCapture={() => markOpened(d.id)} style={asking ? { opacity: 0.7 } : undefined} aria-busy={asking || undefined} aria-current={d.id === linkedId ? "true" : undefined}>
                   <div className="body">
                     <div className="head-line">
-                      {d.step ? (
-                        <span className="tag blue" title="Do this next, in this order" aria-label={`Step ${d.step}`}>
-                          Step {d.step}
-                        </span>
-                      ) : null}
+                      {d.step ? <StepTag step={d.step} /> : null}
                       <ProjectLabel d={d} />
                       <span className={`tag ${k.tone}`}>{k.label}</span>
                       {d.about?.map((t) => (
@@ -1512,7 +1511,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     {role ? <span className="muted"> · {role}</span> : null}
                                     {h.reason ? <span style={{ display: "block" }}>{h.reason}</span> : null}
                                     {h.fundingSourceKind === "subscription" && h.fundingSourceName ? <span className="muted" style={{ display: "block" }}>On your {h.fundingSourceName}: no extra cost</span> : payg ? <span className="muted" style={{ display: "block" }}>Pay as you go: you pay for the time they work</span> : null}
-                                    {unpricedModelWarning(h.fundingSourceKind, h.model) && <span className="error" style={{ display: "block" }}>{unpricedModelWarning(h.fundingSourceKind, h.model)}</span>}
+                                    {unpricedModelWarning(h.fundingSourceKind, h.model, h.provider) && <span className="error" style={{ display: "block" }}>{unpricedModelWarning(h.fundingSourceKind, h.model, h.provider)}</span>}
                                     {h.skills?.length ? <span className="muted" style={{ display: "block" }}>Gets from the start: {h.skills.join(", ")}</span> : null}
                                     {(h.harness || h.provider || h.model || h.fundingSourceName) && (
                                       <details style={{ marginTop: 2 }}>
@@ -1881,20 +1880,41 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
 type AnsweredItem = { id: string; question: string; status: "answered" | "withdrawn"; answer: string | null; by: "owner" | "ceo" | "auto" | "withdrawn"; byName: string | null; companyName?: string; note?: string | null; at: string; askedAt?: string; ticket: { id: string; title: string; ref: string | null } | null; kind?: string; outcome?: "merged" | "closed" | "open" | null; state?: string | null };
 type CeoWeek = { total: number; byKind: Array<{ kind: string; count: number }> };
 
-/** (BOS-2382) The kinds of card the Answered filter offers, by the key the server sends. */
+/**
+ * (BOS-3433) The tag on a card the server numbered (a hands-on card in its do-this-next order). It used to read "Step N"
+ * with the meaning only in a hover title, so two unrelated cards read as two halves of one job and touch screens never
+ * showed why; the words and the note above the list now say it without a hover.
+ */
+export function StepTag({ step }: { step: number }) {
+  return <span className="tag blue" data-testid="step-tag">Do in order: {step}</span>;
+}
+
+export function StepOrderNote() {
+  return (
+    <p className="muted" data-testid="step-order-note" style={{ margin: "0 0 8px" }}>
+      "Do in order" cards are updates, deploys and set-up steps only you can do; take them by their number. They are separate jobs, numbered so that one doesn't undo another.
+    </p>
+  );
+}
+
+/**
+ * (BOS-2382) The kinds of card the Answered filter offers, by the key the server sends. (BOS-3433) Named as the open
+ * cards' tags name them (KIND).
+ */
 const ANSWERED_KINDS: Array<[string, string, string]> = [
-  ["merge", "Merge", "merges"],
+  ["merge", "Sign-off", "sign-offs"],
   ["plan", "Plan", "plans"],
   ["hire", "Hire", "hires"],
   ["permission", "Permission", "permissions"],
   ["model", "Model", "model changes"],
   ["question", "Question", "questions"],
-  ["deploy", "Deploy", "deploys"],
+  ["self_deploy", "Boss Man update", "Boss Man updates"],
+  ["deploy", "Production deploy", "production deploys"],
   ["skill", "Skill", "skills"],
   ["engagement", "Engagement", "engagements"],
   ["stale_blocker", "Stale blocker", "stale blockers"],
   ["lesson", "Lesson", "lessons"],
-  ["rule_proposal", "Rule", "rules"],
+  ["rule_proposal", "Proposed rule", "proposed rules"],
 ];
 const kindPlural = (k: string) => ANSWERED_KINDS.find((x) => x[0] === k)?.[2] ?? k.replace(/_/g, " ") + " cards";
 const outcomeText = (i: AnsweredItem) => (i.outcome === "merged" ? "The ticket merged." : i.outcome === "closed" ? "The ticket was closed without a merge." : i.outcome === "open" ? `The ticket is still open${i.state ? ` (${i.state.replace(/_/g, " ")})` : ""}.` : null);

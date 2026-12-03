@@ -47,6 +47,27 @@ test("--click is repeatable and kept in order; --wait-after is optional", () => 
   assert.throws(() => parseArgs([...base, "--wait-after"]), /--wait-after needs a value/);
 });
 
+test("--attach is repeatable, filled into the file input after --wait and before the clicks (BOS-3426)", async () => {
+  assert.deepEqual(parseArgs(base).attach, []);
+  const o = parseArgs([...base, "--attach", "/a/one.png", "--attach", "/a/two.png", "--click", "#tab"]);
+  assert.deepEqual(o.attach, ["/a/one.png", "/a/two.png"]);
+  assert.throws(() => parseArgs([...base, "--attach"]), /--attach needs a value/);
+  const page = fakePage();
+  const files = [];
+  page.setInputFiles = async (sel, f) => {
+    page.calls.push(["files", sel]);
+    files.push(...f);
+  };
+  await afterLoad(page, o, "U");
+  assert.deepEqual(page.calls.map((c) => c[0]), ["wait", "files", "wait", "click"]);
+  assert.deepEqual(files, ["/a/one.png", "/a/two.png"]);
+  const bad = fakePage();
+  bad.setInputFiles = async () => {
+    throw new Error("no element\nCall log");
+  };
+  await assert.rejects(afterLoad(bad, o, "U"), /--attach could not fill a file input at U: no element$/);
+});
+
 test("waits for --wait, then waits for and clicks each --click in order, then waits for --wait-after", async () => {
   const page = fakePage();
   const o = parseArgs([...base, "--timeout", "1234", "--click", "#tab", "--click", "#run", "--wait-after", ".result"]);

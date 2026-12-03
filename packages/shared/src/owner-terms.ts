@@ -129,16 +129,16 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bpermission second opinion\b/i,
   },
   {
-    // BOS-3425: the Funding card's token split. A big share of a run's tokens is memory the model re-reads, not new words.
+    // BOS-3425, BOS-3428: the token figures count cached tokens too; the owner meets the words on the Funding page, the Dashboard and the spend page.
     id: "cached-read",
     term: "Cached read",
-    meaning: "Words a run re-read from the model's saved memory of the conversation instead of sending them fresh. They are most of a run's tokens and most of what the plan is charged for, so the total counts them.",
+    meaning: "Prompt text a run re-reads from the model's cache instead of sending again. On a long run it is most of the tokens, so leaving it out makes the total look far too small.",
     pattern: /\bcached read\b/i,
   },
   {
     id: "cached-write",
     term: "Cached write",
-    meaning: "Words a run saves to the model's memory so later steps can re-read them cheaply. They are counted in a run's total tokens.",
+    meaning: "Prompt text a run saves into the model's cache the first time, so later turns can read it back. It counts as tokens a run spends, beside input and output.",
     pattern: /\bcached write\b/i,
   },
 ];

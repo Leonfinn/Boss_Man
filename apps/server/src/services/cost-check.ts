@@ -3,7 +3,7 @@
 // (`runs.costCheck`), the cost panel warns beside figures that include it, and the CEO (not the owner) gets one
 // alert per company that closes by itself (DR-016, clearWhen costBackInBand) once the recent checked runs are in band.
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
-import { checkRunCost, COST_SKIP_TEXT, listPriceFor, standardCostMicros } from "@boss-man/shared";
+import { checkRunCost, COST_SKIP_TEXT, isOllamaPriced, listPriceFor, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, runs, tickets } from "../db/schema.js";
 
@@ -22,12 +22,15 @@ type Handle = Pick<Db, "select" | "update">;
 export async function checkEndedRun(tx: Handle, runId: string): Promise<{ companyId: string; question: string } | null> {
   try {
     const [run] = await tx
-      .select({ companyId: runs.companyId, model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
+      .select({ companyId: runs.companyId, model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens, fundingSourceId: runs.fundingSourceId })
       .from(runs)
       .where(eq(runs.id, runId));
     if (!run) return null;
+    // The model is priced by its provider: an Ollama Cloud run by ollama.com/pricing (BOS-3377), a Claude run by
+    // Anthropic's list price.
+    const [src] = run.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId)) : [];
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
-    const result = checkRunCost(run.model, { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 }, Number(spent?.micros ?? 0));
+    const result = checkRunCost(run.model, { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 }, Number(spent?.micros ?? 0), src?.provider ?? null);
     await tx.update(runs).set({ costCheck: result.status === "skipped" ? `skipped:${result.reason}` : result.status }).where(eq(runs.id, runId));
     if (result.status !== "out_of_band") return null;
     const usd = (m: number) => `$${(m / 1e6).toFixed(2)}`;
@@ -52,8 +55,13 @@ export async function checkEndedRun(tx: Handle, runId: string): Promise<{ compan
  * figure is out of band and the model has a list price, so a run whose counter is already right is left alone and a
  * model with no price is never guessed. A price range (a bare "opus"/"sonnet" alias) is taken at its top, the current
  * rate of that family: the exact version may not be reported.
+ *
+ * Nothing recorded is its own case (BOS-3377 review): a tool that doesn't price the model at all (OpenCode on Ollama
+ * Cloud) leaves no `run.cost` row, so there is nothing to correct. Only an Ollama Cloud model is filled in from its
+ * tokens; a Claude run with no recorded cost keeps none (BOS-3208), so the fill-in never adds spend to a plan it did
+ * not report.
  */
-export async function reconcileRunCost(tx: Handle, runId: string): Promise<number | null> {
+export async function reconcileRunCost(tx: Handle, runId: string, provider: string | null = null): Promise<number | null> {
   try {
     const [run] = await tx
       .select({ model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
@@ -61,12 +69,20 @@ export async function reconcileRunCost(tx: Handle, runId: string): Promise<numbe
       .where(eq(runs.id, runId));
     if (!run) return null;
     const tokens = { input: run.input ?? 0, output: run.output ?? 0, cacheRead: run.cacheRead ?? 0, cacheWrite: run.cacheWrite ?? 0 };
-    const target = standardCostMicros(run.model, tokens);
+    const target = standardCostMicros(run.model, tokens, provider);
     if (target === null) return null;
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
     const recorded = Number(spent?.micros ?? 0);
-    if (recorded === 0) return null;
-    if (checkRunCost(run.model, tokens, recorded).status !== "out_of_band") return null;
+    // Nothing recorded is its own case (BOS-3377 review). Only an Ollama Cloud model is filled in: its tool (OpenCode)
+    // records no `run.cost` row, so there is nothing to correct, and Ollama's published table is the first-party price.
+    // A Claude run that ends with tokens and no cost row is left alone (BOS-3208: a tokens-only plan run is tokens
+    // only), because a figure no counter reported would add spend the plan never showed. Both sides of the token count
+    // must be present, so a run OpenCode reported a prompt but no output for is not under-counted.
+    if (recorded === 0) {
+      if (!isOllamaPriced(provider, run.model)) return null;
+      return tokens.input > 0 && tokens.output > 0 && target > 0 ? target : null;
+    }
+    if (checkRunCost(run.model, tokens, recorded, provider).status !== "out_of_band") return null;
     const delta = target - recorded;
     return delta === 0 ? null : delta;
   } catch (err) {

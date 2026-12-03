@@ -8,7 +8,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, companies, decisions, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { kindCeiling } from "../src/services/alert-kinds.js";
-import { landingEtas, landingTurnAlertKey, landingTurnAlertSweep, lineClearAt, median, turnOverdue, usualCiWait } from "../src/services/landing-turn-eta.js";
+import { landingEtas, landingTurnAlertSweep, lineClearAt, median, turnOverdue, usualCiWait } from "../src/services/landing-turn-eta.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { mergeQueueService } from "../src/services/merge-queue.js";
 
@@ -196,8 +196,9 @@ describe("lineClearAt", () => {
 
 describe("the CEO alert", () => {
   const held = (sinceMin: number) => async () => [{ projectId, ticketId: "t1", ref: "BOS-2337", title: "Holder change", sinceMs: at(sinceMin).getTime(), waitingFor: "its GitHub run (started 14:52 UTC)" }];
+  // BOS-3247: the alert is a stuck-work fault (kind landing-turn-late, key landing-turn:<ticket>); the sweep hands it to `fault`.
   const sweep = (heldFn: () => ReturnType<ReturnType<typeof held>>, usual: { ms: number; samples: number } | null, raised: Array<Record<string, unknown>>) =>
-    landingTurnAlertSweep({ companies: async () => [companyId], held: heldFn, usual: async () => usual, alert: async (i) => void raised.push(i), now: () => T0 });
+    landingTurnAlertSweep({ companies: async () => [companyId], held: heldFn, usual: async () => usual, fault: async (i) => void raised.push(i), now: () => T0 });
 
   it("stays quiet at the usual wait and at twice it, then names the ticket and what it waits for past twice it", async () => {
     const raised: Array<Record<string, unknown>> = [];
@@ -206,28 +207,32 @@ describe("the CEO alert", () => {
     expect(await sweep(held(-46), usual, raised).run()).toEqual({ raised: 0 });
     expect(await sweep(held(-60), null, raised).run()).toEqual({ raised: 0 });
     expect(await sweep(held(-47), usual, raised).run()).toEqual({ raised: 1 });
-    expect(raised[0]).toMatchObject({ companyId, kind: "landing_turn_late", from: "ceo", dedupeKey: landingTurnAlertKey(companyId, "t1"), clearWhen: [{ kind: "landingTurnEnded", companyId, ticketId: "t1" }] });
-    expect(String(raised[0]!.question)).toContain("BOS-2337");
-    expect(String(raised[0]!.question)).toContain("47 minutes");
-    expect(String(raised[0]!.question)).toContain("its GitHub run (started 14:52 UTC)");
+    expect(raised[0]).toMatchObject({ companyId, ticketId: "t1", heldMin: 47, usualMin: 23 });
+    expect(String(raised[0]!.words)).toContain("BOS-2337");
+    expect(String(raised[0]!.words)).toContain("47 minutes");
+    expect(String(raised[0]!.words)).toContain("its GitHub run (started 14:52 UTC)");
   });
 
-  it("stops at the CEO and never reaches the owner", () => {
+  it("an older landing_turn_late card (raised before BOS-3247) still stops at the CEO and never reaches the owner", () => {
     expect(kindCeiling("landing_turn_late", "ceo")).toBe("ceo");
     expect(kindCeiling("landing_turn_late", undefined)).toBe("ceo");
   });
 
-  it("through the real ladder: one CEO-tier card, kept out of the owner's queue, closed by itself when the ticket's turn ends", async () => {
+  it("through the real ledger: one fault (key landing-turn:<ticket>) with the infra-free CEO fixer, closed by itself when the ticket's turn ends, never the owner", async () => {
     const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, workspaceRoot: "/ws" });
     try {
       const usual = { ms: 23 * MIN, samples: 5 };
-      const real = landingTurnAlertSweep({ companies: async () => [companyId], held: held(-60), usual: async () => usual, alert: (i) => built.alerts.raise(i as unknown as Parameters<typeof built.alerts.raise>[0]), now: () => T0 });
+      const [turn] = await db.insert(tickets).values({ companyId, projectId, title: "Holder change", systemState: "review" }).returning();
+      const tid = turn!.id;
+      const heldReal = async () => [{ projectId, ticketId: tid, ref: "BOS-2337", title: "Holder change", sinceMs: at(-60).getTime(), waitingFor: "its GitHub run (started 14:52 UTC)" }];
+      const real = landingTurnAlertSweep({ companies: async () => [companyId], held: heldReal, usual: async () => usual, fault: ({ words, heldMin, usualMin, ticketId }) => built.ledger.found("landing-turn-late", { companyId, subject: ticketId, ticketId, ref: { words, heldMin, usualMin }, once: true }), now: () => T0 });
       await real.run();
       await real.run(); // a second pass folds into the open card
-      const cards = await db.select().from(decisions).where(eq(decisions.dedupeKey, landingTurnAlertKey(companyId, "t1")));
+      const cards = await db.select().from(decisions).where(eq(decisions.dedupeKey, `fault:${companyId}:landing-turn:${tid}`));
       expect(cards).toHaveLength(1);
-      expect(cards[0]).toMatchObject({ tier: "ceo", status: "open" });
-      expect((cards[0]!.context as { clearWhen: unknown[] }).clearWhen).toEqual([{ kind: "landingTurnEnded", companyId, ticketId: "t1" }]);
+      expect(cards[0]).toMatchObject({ status: "open" });
+      expect((cards[0]!.context as { fault: { kind: string; key: string } }).fault).toMatchObject({ kind: "landing-turn-late", key: `landing-turn:${tid}` });
+      expect((cards[0]!.context as { clearWhen: unknown[] }).clearWhen).toEqual([{ kind: "landingTurnEnded", companyId, ticketId: tid }]);
       expect(await db.select().from(decisions).where(and(eq(decisions.tier, "owner"), eq(decisions.status, "open")))).toHaveLength(0);
       // Still holding the turn: the closer leaves it open. Turn over: it closes.
       let holds = true;

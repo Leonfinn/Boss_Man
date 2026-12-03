@@ -172,6 +172,8 @@ export function dashboardService(
         .select({
           input: sql<string>`coalesce(sum(${runs.inputTokens}), 0)`,
           output: sql<string>`coalesce(sum(${runs.outputTokens}), 0)`,
+          cacheRead: sql<string>`coalesce(sum(${runs.cachedReadTokens}), 0)`,
+          cacheWrite: sql<string>`coalesce(sum(${runs.cachedWriteTokens}), 0)`,
           runs: sql<number>`count(*)::int`,
           unrecorded: sql<number>`count(*) filter (where ${runs.inputTokens} is null and ${runs.endedAt} is not null)::int`,
         })
@@ -251,7 +253,7 @@ export function dashboardService(
           oldestBlocked: blockedCounts.oldest ? { at: blockedCounts.oldest.at.toISOString(), ticketId: blockedCounts.oldest.ticketId, ref: blockedCounts.oldest.ref } : null,
           decisionsWaiting,
           monthCostMicros: Number(spent?.micros ?? 0),
-          monthSubscriptionTokens: { input: Number(tokens?.input ?? 0), output: Number(tokens?.output ?? 0) },
+          monthSubscriptionTokens: { input: Number(tokens?.input ?? 0), output: Number(tokens?.output ?? 0), cacheRead: Number(tokens?.cacheRead ?? 0), cacheWrite: Number(tokens?.cacheWrite ?? 0) },
           // Subscription runs this month, and how many ended before tokens were recorded.
           monthSubscriptionRuns: tokens?.runs ?? 0,
           monthSubscriptionUnrecorded: tokens?.unrecorded ?? 0,
