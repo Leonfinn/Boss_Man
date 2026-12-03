@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { Star } from "lucide-react";
-import { DAY_NAMES, describeRoles, HARNESSES, isInfiniteModel, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, unpricedModelWarning, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
+import { DAY_NAMES, describeRoles, fitsFundingSources, fundingPickLine, HARNESSES, isInfiniteModel, movesToPayAsYouGo, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, unpricedModelWarning, type FundingFit, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
 import { api, usd, type Company, type FundingSource, type ReviewPolicy } from "../api";
 import { Avatar } from "../components/Avatar";
 import { Loader } from "../components/Loader";
@@ -182,6 +182,52 @@ function ModelPicker({ id, value, onChange, agentKind, fundingSourceId, lists, r
       </small>
       {fromApi?.error && <small className="error">{fromApi.error}</small>}
     </>
+  );
+}
+
+/** The funding sources as the automatic "paid from" pick needs them: who each pays, its account order, and its listed models. */
+function fundingFits(sources: FundingSource[], lists: ModelLists | null): FundingFit[] {
+  return sources.map((s) => {
+    const listed = lists?.api?.find((a) => a.fundingSourceId === s.id)?.models.map((m) => m.value) ?? [];
+    return { id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank ?? null, ...(s.kind === "subscription" ? { accountsForModels: true } : {}), ...(listed.length ? { models: listed } : {}) };
+  });
+}
+
+/**
+ * "Paid from" when the model picks it (BOS-3335): one fitting source is shown read-only, several are a short
+ * list of only those that fit, and none says so and blocks saving. Also says what changed when the model
+ * re-picks the source. The owner can override from the list.
+ */
+export function FundingField({ id, model, agentKind, value, onChange, sources, lists, before }: { id: string; model: string; agentKind: string; value: string; onChange: (id: string) => void; sources: FundingSource[]; lists: ModelLists | null; before?: string | null }) {
+  const fits = fundingFits(sources, lists);
+  const fitting = fitsFundingSources(agentKind, model, fits, value || before);
+  const picked = fitting.find((f) => f.id === value) ?? fitting[0] ?? null;
+  const shownBefore = before ? (fits.find((f) => f.id === before) ?? null) : null;
+  const line = fundingPickLine(fitting, picked, shownBefore, model);
+  const payg = movesToPayAsYouGo(shownBefore, picked);
+  return (
+    <div className="field">
+      <label htmlFor={id}>Paid from</label>
+      {fitting.length > 1 ? (
+        <select id={id} value={picked?.id ?? ""} onChange={(e) => onChange(e.target.value)}>
+          {fitting.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <p id={id} style={{ margin: 0 }}>
+          {fitting.length === 1 ? picked!.name : "No funding source"}
+        </p>
+      )}
+      {line && (
+        <small className={fitting.length ? "muted" : "error"} role="status">
+          {line}
+          {payg && " This moves from a fixed monthly plan to pay as you go: you pay for the time it works. Send it again to confirm."}
+        </small>
+      )}
+    </div>
   );
 }
 
@@ -372,6 +418,11 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
   const [form, setForm] = useState({ name: "", title: "", instructions: "", model: "", thinking: "", fundingSourceId: "", agentKind: "claude" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const fits = fundingFits(sources, lists);
+  const nowFits = fitsFundingSources(form.agentKind, form.model, fits, form.fundingSourceId || null);
+  const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
+  // No source can pay: only when the company has sources to judge by. Without any, a hire is left as it was (BOS-3335).
+  const noSource = fits.length > 0 && !!form.model.trim() && !picked;
   // The instructions box is kept in this browser as it is typed (DR-045); it goes once the hire goes
   // through, and Cancel/the sheet closing keeps it on purpose.
   const instructionsKey = `hire-instructions/${companyId}`;
@@ -486,19 +537,11 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
           <label htmlFor="hire-model">Model</label>
           <ModelPicker id="hire-model" value={form.model} onChange={(model) => setForm({ ...form, model })} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
           <small className="muted">{tpl ? `Suggested: a ${tpl.modelTier} model. ` : ""}Blank uses the agent's default.</small>
-              <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} provider={sources.find((s) => s.id === form.fundingSourceId)?.provider} model={form.model} />
+          <UnpricedNote kind={picked?.kind} provider={picked?.provider} model={form.model} />
         </div>
         <ThinkingField id="hire-thinking" value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
         <div className="field">
-          <label htmlFor="hire-funding">Paid from</label>
-          <select id="hire-funding" value={form.fundingSourceId} onChange={(e) => setForm({ ...form, fundingSourceId: e.target.value })}>
-            <option value="">Not set</option>
-            {sources.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
+          <FundingField id="hire-funding" model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => setForm({ ...form, fundingSourceId })} sources={sources} lists={lists} />
         </div>
       </div>
       <div className="field">
@@ -514,7 +557,7 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
           {error}
         </p>
       )}
-      <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || !form.name.trim()}>
+      <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || !form.name.trim() || noSource}>
         Hire {form.name.trim() || "agent"}
       </button>
     </form>
@@ -609,6 +652,16 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   const sv = useSaveState(form);
   const [busy, setBusy] = useState(false);
   const [undoing, setUndoing] = useState(false);
+  // A move from a plan to pay as you go asks for one more press before it saves (BOS-3335).
+  const [confirmPayg, setConfirmPayg] = useState(false);
+  const fits = fundingFits(sources, lists);
+  // The current source first, so a source that can't pay for the chosen model is re-picked (BOS-3335).
+  const nowFits = fitsFundingSources(form.agentKind, form.model, fits, form.fundingSourceId || a.fundingSourceId || null);
+  const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
+  const beforeFit = a.fundingSourceId ? (fits.find((s) => s.id === a.fundingSourceId) ?? null) : null;
+  const needsPayg = movesToPayAsYouGo(beforeFit, picked);
+  // No source can pay: only when the company has sources to judge by (BOS-3335).
+  const noSource = fits.length > 0 && !!form.model.trim() && !picked;
   const run = async (fn: () => Promise<unknown>, done: string) => {
     try {
       await fn();
@@ -623,15 +676,27 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   };
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, fundingSourceId: form.fundingSourceId || null, agentKind: form.agentKind, workingHours: form.hours.on ? { days: [...form.hours.days].sort(), start: form.hours.start, end: form.hours.end, timeZone: form.hours.timeZone.trim() } : null };
+    // The model's fitting source is sent, so changing the model re-picks "paid from" on the same rule (BOS-3335).
+    // A routine save on an agent stored with none still sets the one the model fits, so "paid from" follows the
+    // model without a second step; an agent whose source still fits keeps the one it has.
+    const nextSource = picked?.id ?? (form.fundingSourceId || null);
+    const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, ...(nextSource !== (a.fundingSourceId ?? null) ? { fundingSourceId: nextSource } : {}), agentKind: form.agentKind, workingHours: form.hours.on ? { days: [...form.hours.days].sort(), start: form.hours.start, end: form.hours.end, timeZone: form.hours.timeZone.trim() } : null };
     if (form.hours.on && !form.hours.days.length) {
       setNote({ ok: false, text: "Choose at least one day for the working hours." });
       return;
     }
+    // Never move from a plan to pay as you go without a second press.
+    if (needsPayg && !confirmPayg) {
+      setConfirmPayg(true);
+      setNote({ ok: false, text: `${a.name} would move from ${beforeFit?.name} to ${picked?.name}, pay as you go: you pay for the time they work, not a fixed monthly plan. Press Save again to confirm.` });
+      return;
+    }
     setBusy(true);
-    const ok = await run(() => api(`/api/agents/${a.id}`, { method: "PATCH", body }), "Saved.");
+    // The second press on a move from a plan to pay-as-you-go carries the owner's confirmation (BOS-3335).
+    const ok = await run(() => api(`/api/agents/${a.id}`, { method: "PATCH", body: { ...body, ...(confirmPayg ? { confirmFunding: true } : {}) } }), "Saved.");
     setBusy(false);
     if (ok) {
+      setConfirmPayg(false);
       sv.markSaved();
       clearDraft(instructionsKey);
     }
@@ -667,21 +732,11 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
             </div>
             <div className="field">
               <label htmlFor={`model-${a.id}`}>Model</label>
-              <ModelPicker id={`model-${a.id}`} value={form.model} onChange={(model) => setForm({ ...form, model })} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
-          <UnpricedNote kind={sources.find((s) => s.id === form.fundingSourceId)?.kind} provider={sources.find((s) => s.id === form.fundingSourceId)?.provider} model={form.model} />
+              <ModelPicker id={`model-${a.id}`} value={form.model} onChange={(model) => { setForm({ ...form, model }); setConfirmPayg(false); }} agentKind={form.agentKind} fundingSourceId={form.fundingSourceId} lists={lists} refresh={refresh} />
+          <UnpricedNote kind={picked?.kind} provider={picked?.provider} model={form.model} />
             </div>
             <ThinkingField id={`thinking-${a.id}`} value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
-            <div className="field">
-              <label htmlFor={`funding-${a.id}`}>Paid from</label>
-              <select id={`funding-${a.id}`} value={form.fundingSourceId} onChange={(e) => setForm({ ...form, fundingSourceId: e.target.value })}>
-                <option value="">Not set</option>
-                {sources.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <FundingField id={`funding-${a.id}`} model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => { setForm({ ...form, fundingSourceId }); setConfirmPayg(false); }} sources={sources} lists={lists} before={a.fundingSourceId} />
           </div>
           <WorkingHoursField id={`hours-${a.id}`} name={a.name} value={form.hours} onChange={(hours) => setForm({ ...form, hours })} />
           <div className="field">
@@ -698,7 +753,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
               </button>
             )}
           </div>
-          <SaveButton {...sv} busy={busy} style={{ alignSelf: "flex-start" }} />
+          <SaveButton {...sv} busy={busy} disabled={noSource} style={{ alignSelf: "flex-start" }} />
         </form>
       )}
       {!retired && <Picture a={a} run={run} />}

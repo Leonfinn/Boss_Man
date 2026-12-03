@@ -678,8 +678,9 @@ describe("model change cards (BOS-128)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(screen.getByLabelText("Harness")).toBeTruthy());
+    // Only the Ollama source can pay for an Ollama model, so "Paid from" is a line and the pick follows the model (BOS-3335).
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
-    fireEvent.change(screen.getByLabelText("Paid from"), { target: { value: "f2" } });
+    expect((screen.getByText("Paid from", { selector: "label" }).nextElementSibling as HTMLElement).textContent).toBe("Ollama Cloud");
     fireEvent.click(screen.getByRole("button", { name: "Save and approve" }));
     await waitFor(() => expect(fetch.mock.calls.some((c) => c[0] === "/api/decisions/d1/answer")).toBe(true));
     const call = fetch.mock.calls.find((c) => c[0] === "/api/decisions/d1/answer")!;
@@ -694,6 +695,7 @@ describe("model change cards (BOS-128)", () => {
         // BOS-3377 prices Ollama Cloud's models, so a Synthetic model (no first-party price) is the unpriced case.
         { id: "f2", name: "Synthetic", kind: sourceKind.current, provider: "synthetic" },
       ]), { status: 200, headers: { "content-type": "application/json" } });
+      if (String(url).endsWith("/models")) return new Response(JSON.stringify({ runner: {}, api: [] }), { status: 200, headers: { "content-type": "application/json" } });
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetch);
@@ -701,11 +703,13 @@ describe("model change cards (BOS-128)", () => {
     const card = modelChange({ context: { type: "model_change", before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1" }, proposed: { harness: "opencode", provider: "synthetic", model: "synthetic/kimi-k3.1-pro", fundingSourceId: "f2" } } });
     render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(screen.getByText(warning)).toBeTruthy());
-    // Editing onto the subscription source takes the warning away.
+    // Editing the model re-picks "Paid from" (BOS-3335), so the source and the warning follow the new model.
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(screen.getByLabelText("Harness")).toBeTruthy());
-    fireEvent.change(screen.getByLabelText("Paid from"), { target: { value: "f1" } });
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
     expect(screen.queryByText(warning)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
+    expect(screen.getByText(warning)).toBeTruthy();
   });
 
   it("refuses an edited model the account can't serve before sending it (BOS-477)", async () => {
@@ -721,18 +725,16 @@ describe("model change cards (BOS-128)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(screen.getByLabelText("Harness")).toBeTruthy());
 
-    // A DeepSeek model paid from a Claude account is the Brian case: named before saving, and Save is off.
+    // A DeepSeek model with only Claude accounts: no source can pay for it, said plainly, and Save is off (BOS-3335).
     fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "opencode" } });
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" } });
-    fireEvent.change(screen.getByLabelText("Paid from"), { target: { value: "f3" } });
-    expect(screen.getByRole("alert").textContent).toContain("Anthropic serves Claude models only");
+    expect(screen.getByText(/No funding source can pay for this model/)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Save and approve" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.submit(screen.getByRole("button", { name: "Save and approve" }).closest("form")!);
     expect(fetch.mock.calls.some((c) => c[0] === "/api/decisions/d1/answer")).toBe(false);
 
-    // A Claude model on the same account is fine.
+    // A Claude model on a Claude account fits again: the line names the account and Save is back on.
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
-    expect(screen.queryByRole("alert")).toBeNull();
     expect((screen.getByRole("button", { name: "Save and approve" }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

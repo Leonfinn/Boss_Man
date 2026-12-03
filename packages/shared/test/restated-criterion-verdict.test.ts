@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { failedAfterMerge, missingVerdicts, readVerdicts } from "../src/acceptance.js";
+import { failedAfterMerge, latestAfterMergeFails, missingVerdicts, readVerdicts } from "../src/acceptance.js";
 
 // BOS-3344: BOS-2659 closed its 3-day watch with this note. The criterion's own "fails" outvoted the stated pass,
 // so the close read as a fail and opened BOS-3343 for a check that had passed.
@@ -47,5 +47,21 @@ describe("a sentence restating a criterion: its own verdict words are not a verd
     expect(verdict("Health check returns 200 pass", "Health check returns 200")).toBe("pass");
     expect(verdict("Health check returns 200 fail: 502", "Health check returns 200")).toBe("fail");
     expect(verdict("1 pass", WATCH)).toBe("pass");
+  });
+});
+
+// BOS-3389: the done gate reads the old note and the closing summary together, where any fail wins.
+describe("latestAfterMergeFails: a follow-up only for a criterion whose latest verdict is a fail (BOS-3389)", () => {
+  const LIVE = { text: "Answers from the owner's Tailscale name on a real host", after: "merge" as const };
+  const BEFORE = "Health check returns 200";
+  it("an older fail and a pass in the closing summary: passed since, no follow-up", () => {
+    expect(latestAfterMergeFails([LIVE], `${LIVE.text} fail: earlier ticket`, "1 pass: resolves")).toEqual({ failed: [], passedSince: [LIVE.text] });
+  });
+  it("a fail in the summary, or an older fail the summary says nothing about, is still a fail", () => {
+    expect(latestAfterMergeFails([LIVE], null, "1 fail: no answer")).toEqual({ failed: [LIVE.text], passedSince: [] });
+    expect(latestAfterMergeFails([LIVE], "1 fail: no answer", "Closing.")).toEqual({ failed: [LIVE.text], passedSince: [] });
+  });
+  it("leaves before-merge criteria out", () => {
+    expect(latestAfterMergeFails([BEFORE, LIVE], "1 fail", "2 pass")).toEqual({ failed: [], passedSince: [] });
   });
 });

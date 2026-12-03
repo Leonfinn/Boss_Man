@@ -178,7 +178,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
   server.registerTool(
     "propose_hire",
     {
-      description: `Hire a new agent for the company (CEO only). Start from a template (${AGENT_TEMPLATES.map((t) => `${t.id}: ${t.summary}`).join("; ")}), give it a name, and tailor its title and instructions to the company. Call model_options first, then fill in harness (${HARNESSES.map((h) => `${h.value}: ${h.label}`).join(", ")}), provider (${FUNDING_PROVIDERS.join(", ")}), model and fundingSourceId (paid from) with real values; the tool refuses a setup the server can't run. Say why you're hiring. Pass skills (skills or packs from the library) the job needs, so the new agent has them from its first run. Pass forTickets (ticket ids) for tickets waiting for this person: they are assigned to them once the hire is approved. Every hire waits for the owner's approval in Decisions, whatever the hire-approval setting says. Use board to see who there is first. A reviewer hire (security, infra, adversarial, or code beyond the Senior Developer) reviews only once the owner names them in Settings > Reviews; say so in the reason.`,
+      description: `Hire a new agent for the company (CEO only). Start from a template (${AGENT_TEMPLATES.map((t) => `${t.id}: ${t.summary}`).join("; ")}), give it a name, and tailor its title and instructions to the company. Call model_options first, then fill in harness (${HARNESSES.map((h) => `${h.value}: ${h.label}`).join(", ")}), provider (${FUNDING_PROVIDERS.join(", ")}), model and fundingSourceId (paid from) with real values; the tool refuses a setup the server can't run. fundingSourceId may be left out: the server then picks the source that can pay for the model, the same way the Agents page does, and the card shows it. Say why you're hiring. Pass skills (skills or packs from the library) the job needs, so the new agent has them from its first run. Pass forTickets (ticket ids) for tickets waiting for this person: they are assigned to them once the hire is approved. Every hire waits for the owner's approval in Decisions, whatever the hire-approval setting says. Use board to see who there is first. A reviewer hire (security, infra, adversarial, or code beyond the Senior Developer) reviews only once the owner names them in Settings > Reviews; say so in the reason.`,
       inputSchema: {
         name: z.string().trim().min(1).max(80),
         template: z.string().max(40).optional(),
@@ -187,7 +187,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
         harness: z.enum(HARNESSES.map((h) => h.value) as [string, ...string[]]),
         provider: z.enum(FUNDING_PROVIDERS),
         model: z.string().trim().min(1).max(200),
-        fundingSourceId: z.string().uuid(),
+        fundingSourceId: z.string().uuid().optional(),
         skills: z.array(z.string().max(200)).max(30).optional(),
         forTickets: z.array(z.string().uuid()).max(20).optional(),
         reason: z.string().trim().min(1).max(2000),
@@ -212,7 +212,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
   server.registerTool(
     "propose_team",
     {
-      description: `Propose a team for a project, or for the company, as ONE decision the owner ticks through (CEO only). Use it when the owner asks for a team, or a project is new or its scope grew. Read the project and the current team first (board), reuse existing agents, and propose the smallest team that covers the scope. Call model_options first. For each hire: a name, a template (${AGENT_TEMPLATES.map((t) => t.id).join(", ")}), a harness, provider, model and fundingSourceId (paid from) with real values, optionally a title, the skills or packs from the library to give it, and the reason. Say in "covered" who already covers what. Every hire waits for the owner's approval. A reviewer hire (security, infra, adversarial, or code beyond the Senior Developer) reviews only once the owner names them in Settings > Reviews; say so in the reason.`,
+      description: `Propose a team for a project, or for the company, as ONE decision the owner ticks through (CEO only). Use it when the owner asks for a team, or a project is new or its scope grew. Read the project and the current team first (board), reuse existing agents, and propose the smallest team that covers the scope. Call model_options first. For each hire: a name, a template (${AGENT_TEMPLATES.map((t) => t.id).join(", ")}), a harness, provider, model and optionally fundingSourceId (paid from; left out, it is picked from the model the same way the Agents page does, and the card shows it), optionally a title, the skills or packs from the library to give it, and the reason. Say in "covered" who already covers what. Every hire waits for the owner's approval. A reviewer hire (security, infra, adversarial, or code beyond the Senior Developer) reviews only once the owner names them in Settings > Reviews; say so in the reason.`,
       inputSchema: {
         projectId: z.string().uuid().optional(),
         covered: z.string().trim().min(1).max(2000),
@@ -225,7 +225,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
               harness: z.enum(HARNESSES.map((h) => h.value) as [string, ...string[]]),
               provider: z.enum(FUNDING_PROVIDERS),
               model: z.string().trim().min(1).max(200),
-              fundingSourceId: z.string().uuid(),
+              fundingSourceId: z.string().uuid().optional(),
               skills: z.array(z.string().max(200)).max(30).optional(),
               reason: z.string().trim().min(1).max(600),
             }),
@@ -249,7 +249,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
   server.registerTool(
     "propose_model_change",
     {
-      description: `Propose a change to an existing agent's harness, provider, model and/or paid from (CEO only). Call model_options first for valid values. It never applies directly: the owner gets a decision card showing the current and proposed values for all four fields, and can approve, edit or reject it. It takes effect between runs, after the agent's current run ends if one is running. Say why.`,
+      description: `Propose a change to an existing agent's harness, provider, model and/or paid from (CEO only). Call model_options first for valid values. It never applies directly: the owner gets a decision card showing the current and proposed values for all four fields, and can approve, edit or reject it. It takes effect between runs, after the agent's current run ends if one is running. fundingSourceId may be left out: it is then picked from the chosen model (the current source when it still fits, else one that can pay for it), and the card shows the source. Say why.`,
       inputSchema: {
         agent: z.string().trim().min(1).max(80),
         harness: z.enum(HARNESSES.map((h) => h.value) as [string, ...string[]]).optional(),

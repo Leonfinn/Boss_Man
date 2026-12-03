@@ -511,6 +511,30 @@ done
 names="$(FAKE_BLUE=exited FAKE_BLUE_EXIT=137 FAKE_GREEN_EXIT=137 bgnames)"
 [[ $names == *"server-blue:137"* && $names == *"server-green:137"* ]] || fail "a live colour that is down must still be reported, with its standby: $names"
 rm -f "$D/proxy/active.caddy"
+# BOS-3364: on a root-owned checkout the reporter runs as `nobody`, which cannot open a private .env or always see the
+# include, so it has neither COMPOSE_FILE nor a live colour. Root hands over what the deployer reads
+# (BOSSMAN_REPORT_BLUEGREEN, BOSSMAN_REPORT_LIVE_COLOUR). Here there is no COMPOSE_FILE, no .env and no include at all:
+# only the hand-over says that green leads and blue is the idle colour, stopped by the swap (exit 137).
+bgnames_handed() { # <block of KEY=value pairs, NUL-separated and base64>: the report as the unprivileged run gets it
+  COMPOSE_FILE="" BOSSMAN_REPORT_ENV="$1" fdfacts_run || { cat "$T/out"; fail "host-report (handed blue/green) exited non-zero"; }
+  node -e 'const s=require(process.argv[1]).checks.container_status.stopped.map(x=>x.name+":"+x.exit);process.stdout.write(s.sort().join(","))' "$D/outbox/host.json"; }
+bg_block() { printf '%s=%s\0%s=%s\0' BOSSMAN_REPORT_BLUEGREEN "$1" BOSSMAN_REPORT_LIVE_COLOUR "$2" | base64 -w0; }
+# The fake world's live-colour container is "server-blue" (running) and its idle one is "server-green". Without the hand-over
+# the report has no live colour, so the idle colour exited 137 is counted: this is the live fault, kept as the control.
+[[ $(FAKE_BLUE=running FAKE_GREEN_EXIT=137 bgnames_handed "") == *"server-green:137"* ]] || fail "control: with no blue/green facts the idle colour should still be counted"
+# Handed over: the idle colour is not counted whatever its exit code, and the rest is unchanged.
+for gx in 0 137 143 1; do
+  [[ $(FAKE_BLUE=running FAKE_GREEN_EXIT=$gx bgnames_handed "$(bg_block yes blue)") == "bm-cache-1:255,bm-db-1:0,bm-worker-1:137" ]] || fail "handed-over idle colour (exit $gx) beside a running live colour must be ignored"
+done
+# The other way round: green leads (not running here), so blue (running in the fake) is not the one named, green is.
+names="$(FAKE_BLUE=running FAKE_GREEN_EXIT=137 bgnames_handed "$(bg_block yes green)")"
+[[ $names == *"server-green:137"* ]] || fail "a live colour that is down must still be reported when handed over: $names"
+# A live colour that is down is named even when the idle one is also stopped.
+names="$(FAKE_BLUE=exited FAKE_BLUE_EXIT=137 FAKE_GREEN_EXIT=137 bgnames_handed "$(bg_block yes blue)")"
+[[ $names == *"server-blue:137"* && $names == *"server-green:137"* ]] || fail "handed over: a live colour that is down must be reported, with its standby: $names"
+# Anything but blue or green is not a colour: the report goes back to its own reading (none here), so nothing is hidden.
+[[ $(FAKE_BLUE=running FAKE_GREEN_EXIT=137 bgnames_handed "$(bg_block yes red)") == *"server-green:137"* ]] || fail "a handed-over colour that is not blue or green must be ignored"
+rm -f "$D/proxy/active.caddy"
 # BOS-1584: the repo probe goes over the same ssh command a deploy uses. A checkout's core.sshCommand (the deploy key)
 # must survive: the probe adds only the no-prompt options. A fake ssh records what it was given and refuses.
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/ssh.args"\nexit 255\n' "$T" >"$T/fd/fakessh"; chmod +x "$T/fd/fakessh"

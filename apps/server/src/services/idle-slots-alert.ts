@@ -9,14 +9,13 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runs, settings, tickets, wakes } from "../db/schema.js";
 import { isWorkingRun, ticketIsBlocked } from "./agent-wip.js";
+import { faultOpen, idleSlotsStretchKey, idleSlotsStretchOwnerKey, type DetectedFault } from "./stuck-ledger-detectors.js";
 
 export const NOTHING_RUNNING_AFTER_MS = 15 * 60_000;
 /** How long the CEO card has stood before the owner gets a notice. */
 export const NOTHING_RUNNING_OWNER_AFTER_MS = 30 * 60_000;
 const CLOCK_KEY = "idle_slots_since:";
 
-export const idleSlotsKey = (companyId: string) => `idle-slots:${companyId}`;
-export const idleSlotsOwnerKey = (companyId: string) => `idle-slots-owner:${companyId}`;
 
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 
@@ -76,13 +75,13 @@ export async function idleSlotsGoneReason(db: Db, companyId: string, now: Date =
 export function idleSlotsSweep(
   db: Db,
   opts: {
-    alert: (input: Record<string, unknown>) => Promise<unknown>;
+    /** BOS-3345: raises the card through the stuck-work ledger (stuck-ledger.ts raiseDetected), one key per stretch. */
+    fault: (input: DetectedFault) => Promise<unknown>;
     /** Why new runs are held right now (an update hold), or null; named on the card so a hold isn't silent. */
     holdReason?: () => Promise<string | null>;
     now: () => Date;
   },
 ) {
-  const openCard = async (key: string) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1))[0];
   return {
     /** One pass: at most one CEO card per company, and later one owner notice. Returns how many it raised. */
     run: async (): Promise<{ raised: number }> => {
@@ -98,7 +97,8 @@ export function idleSlotsSweep(
         holding.push(c.id);
         const key = `${CLOCK_KEY}${c.id}`;
         const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
-        const since = Date.parse((row?.value as { since?: string } | undefined)?.since ?? "");
+        const sinceAt = (row?.value as { since?: string } | undefined)?.since ?? "";
+        const since = Date.parse(sinceAt);
         if (!Number.isFinite(since)) {
           await db.insert(settings).values({ key, value: { since: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { since: t.toISOString() } } });
           continue;
@@ -115,32 +115,34 @@ export function idleSlotsSweep(
           facts.waiting.length > lines.length ? `...and ${facts.waiting.length - lines.length} more.` : "",
         ].filter(Boolean);
         // The CEO card first.
-        if (!(await openCard(idleSlotsKey(c.id)))) {
-          await opts.alert({
+        // BOS-3345: one fault key per stretch (the stretch starts when its clock does), one for the CEO's card and one for the
+        // owner's notice. A card open under the key stops repeats; the ledger folds a second find into it all the same.
+        const ceoKey = idleSlotsStretchKey(c.id, sinceAt);
+        if (!(await faultOpen(db, c.id, ceoKey))) {
+          await opts.fault({
             companyId: c.id,
-            kind: "idle_slots",
-            question: [...body, `Wake the agent that should carry on, fix what holds it, or move the ticket. This closes by itself once a work run starts.`].join("\n"),
-            from: "ceo",
+            kind: "idle-slots",
+            key: ceoKey,
+            ticketId: null,
+            evidence: [...body, `Wake the agent that should carry on, fix what holds it, or move the ticket. This closes by itself once a work run starts.`].join("\n"),
             why: "nothing running while work waits is the CEO's to settle first",
-            dedupeKey: idleSlotsKey(c.id),
-            clearWhen: [{ kind: "idleSlotsGone", companyId: c.id }],
-            about: [],
-            context: { type: "question" },
+            clearWhen: { kind: "idleSlotsGone", companyId: c.id },
           });
           raised++;
           continue;
         }
         // Still true 30 minutes after the CEO's card: one info notice on the owner's queue.
-        if (waited >= NOTHING_RUNNING_AFTER_MS + NOTHING_RUNNING_OWNER_AFTER_MS && !(await openCard(idleSlotsOwnerKey(c.id)))) {
-          await opts.alert({
+        const ownerKey = idleSlotsStretchOwnerKey(c.id, sinceAt);
+        if (waited >= NOTHING_RUNNING_AFTER_MS + NOTHING_RUNNING_OWNER_AFTER_MS && !(await faultOpen(db, c.id, ownerKey))) {
+          await opts.fault({
             companyId: c.id,
-            kind: "idle_slots_owner",
-            question: [...body, `The CEO has had this for 30 minutes. Nothing for you to do unless you want to look: this closes by itself once a work run starts.`].join("\n"),
-            from: "owner",
+            kind: "idle-slots",
+            key: ownerKey,
+            ticketId: null,
+            evidence: [...body, `The CEO has had this for 30 minutes. Nothing for you to do unless you want to look: this closes by itself once a work run starts.`].join("\n"),
             why: "still nothing running after the CEO was told, so the owner should know",
-            dedupeKey: idleSlotsOwnerKey(c.id),
-            clearWhen: [{ kind: "idleSlotsGone", companyId: c.id }],
-            about: [],
+            toOwner: true,
+            clearWhen: { kind: "idleSlotsGone", companyId: c.id },
           });
           raised++;
         }

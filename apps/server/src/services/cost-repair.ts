@@ -211,7 +211,36 @@ async function rowsInScope(db: Db, months?: readonly string[]) {
   return { rows, rowsOf, stretches: bySession, startedBeforeScope };
 }
 
-type Change = { rows: Row[]; before: number; after: number };
+type Change = { rows: Row[]; before: number; after: number; afterOf: Map<string, number> };
+
+/**
+ * Spreads a run's corrected total (`after`) across its cost rows so they sum to exactly `after` (BOS-3348). A run can
+ * hold more than one row (the duplicate rows step 0 looks for); writing the run's whole corrected figure onto every row
+ * would end the run at rows x figure, above what it held. Each row keeps the same share of the run it held (its
+ * recorded size over the run's recorded sum), with the largest-remainder rule so the shares add up exactly and the first
+ * row takes the remainder. A row's new figure is never above its own recorded figure, because the run total only ever
+ * goes down; a run whose rows sum to 0 keeps 0 on each.
+ */
+export function splitRunMicros(rows: readonly { id: string; micros: number }[], after: number): Map<string, number> {
+  const out = new Map<string, number>(); // not state: a local built and returned by this call.
+  const total = rows.reduce((n, r) => n + r.micros, 0);
+  if (rows.length === 0) return out;
+  if (rows.length === 1 || total <= 0) {
+    rows.forEach((r, i) => out.set(r.id, i === 0 ? after : 0));
+    return out;
+  }
+  // not state: a local built and returned by this call.
+  const shares = rows.map((r) => ({ row: r, exact: (after * r.micros) / total, floor: Math.floor((after * r.micros) / total) }));
+  let left = after - shares.reduce((n, s) => n + s.floor, 0);
+  // Largest fractional part first, so rounding error lands where the share had the most to round.
+  for (const s of [...shares].sort((a, b) => (b.exact - b.floor) - (a.exact - a.floor))) {
+    if (left <= 0) break;
+    s.floor += 1;
+    left -= 1;
+  }
+  for (const s of shares) out.set(s.row.id, s.floor);
+  return out;
+}
 
 /** What the repair would change, run by run. A stretch of one run, which is a session that never resumed, yields nothing. */
 function planChanges(stretches: Map<string, RunRow[]>, rowsOf: Map<string, Row[]>, startedBeforeScope: Set<string>): Array<{ run: RunRow; session: string; change: Change; tokenPriced: boolean }> {
@@ -237,7 +266,7 @@ function planChanges(stretches: Map<string, RunRow[]>, rowsOf: Map<string, Row[]
       // The repair only brings a figure down: a share above what the run is recorded as holding is not an excess.
       if (after >= before) continue;
       const priced = listPriceFor(run.model) !== null && (run.input || run.output || run.cacheRead || run.cacheWrite) > 0;
-      out.push({ run, session, change: { rows: runRows, before, after }, tokenPriced: priced });
+      out.push({ run, session, change: { rows: runRows, before, after, afterOf: splitRunMicros(runRows, after) }, tokenPriced: priced });
     }
   }
   return out;
@@ -256,10 +285,11 @@ export async function repriceResumedSessions(db: Db, opts: { dryRun?: boolean; m
   const { rows, rowsOf, stretches, startedBeforeScope } = await rowsInScope(db, months);
   const planned = planChanges(stretches, rowsOf, startedBeforeScope);
   // not state: locals of this one repriceResumedSessions call, dropped when it returns.
+  // A run's corrected figure is split across its rows (BOS-3348): the live write, the dry run's month/project totals and
+  // the token-priced figure all read this one per-row map, so a run with more than one row never sums above its total.
   const newMicros = new Map<string, number>();
-  for (const p of planned) for (const row of p.change.rows) newMicros.set(row.id, p.change.after);
-  const projectName = new Map<string, string>();
-  // not state: see aboves, locals of this call.
+  for (const p of planned) for (const [rowId, micros] of p.change.afterOf) newMicros.set(rowId, micros);
+  const projectName = new Map<string, string>(); // not state: a local of this call.
   for (const p of await db.select({ id: projects.id, name: projects.name }).from(projects)) projectName.set(p.id, p.name);
 
   // A month's figures cover the whole month, as the page shows them: every row as recorded, then the corrected total
@@ -279,7 +309,7 @@ export async function repriceResumedSessions(db: Db, opts: { dryRun?: boolean; m
     for (const row of p.change.rows) {
       const month = monthOf(row.occurredAt);
       const m = monthTotals.get(month) ?? { month, recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 };
-      m.correctedMicros += p.change.after - row.micros;
+      m.correctedMicros += p.change.afterOf.get(row.id)! - row.micros;
       m.rows += 1;
       monthTotals.set(month, m);
     }
@@ -297,7 +327,7 @@ export async function repriceResumedSessions(db: Db, opts: { dryRun?: boolean; m
     // The guard on the spare column keeps a second run of the repair from touching a row it already changed.
     for (const p of planned) {
       for (const row of p.change.rows) {
-        await db.update(costEvents).set({ costMicros: p.change.after, costMicrosRecorded: row.micros }).where(and(eq(costEvents.id, row.id), sql`${costEvents.costMicrosRecorded} is null`));
+        await db.update(costEvents).set({ costMicros: p.change.afterOf.get(row.id)!, costMicrosRecorded: row.micros }).where(and(eq(costEvents.id, row.id), sql`${costEvents.costMicrosRecorded} is null`));
       }
     }
   }
