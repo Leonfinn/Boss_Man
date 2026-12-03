@@ -41,6 +41,11 @@ describe("R33: no raw /api/ address in an owner step", () => {
     expect(lint(["Use the api.example.com host."])).toEqual([]);
   });
 
+  it("leaves an outside site's own page whose path has /api/ in the middle", () => {
+    expect(lint(["Read https://docs.example.com/fundamentals/api/get-started/create-token/ for how to make a token."])).toEqual([]);
+    expect(lint(["Read [the guide](https://docs.example.com/v2/api/tokens) for how to make a token."])).toEqual([]);
+  });
+
   it("does not read a command block: a host command that asks the server on that machine is judged by the command rules", () => {
     const t = step("Check Boss Man answers. This prints the answer:", sh("curl -s http://127.0.0.1:3100/api/ready", { host: "nas01", as: "login" }));
     expect(lint([t])).toEqual([]);

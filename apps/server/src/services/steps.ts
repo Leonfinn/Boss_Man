@@ -691,7 +691,9 @@ function confirmedMarkFindings(step: number, prose: string, facts: LintFacts, re
 // not timed, not explained and can be heavy (on 3 Dec a step told the owner to open /api/projects/<id>/cost-repair, which
 // hung for 5+ minutes). Command blocks are not read: a host command that asks the server on that machine is the owner
 // running a command, which the other rules judge. The CEO may let through a route known to be fast (lintOverride).
-const API_ADDRESS = /\/api\/[^\s`)"'<>]*/;
+// Boss Man's routes sit at the root of an address (`/api/…`, `host/api/…`, `http://host:3100/api/…`). A `/api/` in the middle of
+// a longer path (`https://docs.example.com/fundamentals/api/…`) is an outside site's own page, so it is not read.
+const API_ADDRESS = /(?:(?<![\w./:-])|(?<=:\/\/))(?:[\w-]+(?:\.[\w-]+)*(?::\d+)?)?\/api\/[^\s`)"'<>]*/;
 function apiAddressFindings(step: number, prose: string, refuse: LintFinding[]) {
   const m = API_ADDRESS.exec(prose);
   if (!m) return;
