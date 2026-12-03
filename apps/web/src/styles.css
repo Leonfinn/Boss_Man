@@ -2198,6 +2198,7 @@ details.pushes[open] > summary { margin-bottom: 8px; }
   /* The message box is one line with Attach and Send beside it, so the list keeps the height. */
   .messenger .chat-form { flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 6px; padding-bottom: 6px; }
   .messenger .chat-form textarea { flex: 1 1 0; min-width: 0; min-height: 44px; height: 44px; resize: none; }
+  .messenger .chat-form:has(.image-previews) textarea { height: 64px; }
   .messenger .chat-form .btn { padding-left: 10px; padding-right: 10px; min-height: 44px; flex: none; }
   .messenger-chat { min-width: 0; }
   .messenger-head > div { min-width: 0; flex: 1 1 auto; }
