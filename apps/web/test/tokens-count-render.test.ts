@@ -5,8 +5,9 @@ import { API, launch, startVite, stubApi } from "./real-page";
 
 // BOS-3428: the Dashboard's subscription token card and the Development spend page's Tokens section show a token
 // total that counts all four kinds (cache read and cached write included), with the split, so cached tokens are not
-// left out. Mounts the real pages in Chromium at the owner's sizes and checks the figures and that the card text fits
-// without overflowing. Skipped, not failed, where no browser or Vite is installed.
+// left out. Mounts the real pages in Chromium at the owner's sizes, loading the app's real styles.css (via ./real-page's
+// Vite server), and checks the figures and that the card text fits without overflowing (boundingBox geometry).
+// Skipped, not failed, where no browser or Vite is installed.
 
 const browser = await launch();
 const server = browser ? await startVite() : null;
