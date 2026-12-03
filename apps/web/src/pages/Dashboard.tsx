@@ -1,7 +1,7 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
-import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, ownerTerm } from "@boss-man/shared";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText } from "../components/MoneyFigure";
@@ -19,6 +19,7 @@ import { MergesStuckBanner, brakeOffSummary, pausedSummary, slowSummary, stuckSu
 import { RunLabelLink } from "./Runs";
 import { StartBlockBar, useStartBlock } from "../components/StartBlock";
 import { ImportChecklist } from "../components/ImportChecklist";
+import { tokenBreakdown, tokenTotal } from "../tokens";
 
 type Result = "running" | "succeeded" | "failed" | "other";
 type AgentCard = {
@@ -32,7 +33,7 @@ type AgentCard = {
 type Day = { day: string } & Record<string, number | string>;
 type DashboardData = {
   agents: AgentCard[];
-  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; /** BOS-3381: how much of the month's API money has a price; missing from an older server. */ monthCostCoverage?: PricedCoverage; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
+  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; /** BOS-3381: how much of the month's API money has a price; missing from an older server. */ monthCostCoverage?: PricedCoverage; monthSubscriptionTokens: { input: number; output: number; /** cache read/written run tokens, counted in the headline total (BOS-3428); missing from an older server. */ cacheRead?: number; cacheWrite?: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
   runsByDay: Day[];
   ticketsByDay: Day[];
   recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string; /** BOS-3162: the date a repeating job is parked until (so it is not tagged Blocked); missing otherwise and from an older server. */ parkedUntil?: string | null }>;
@@ -201,7 +202,8 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   const d = data.data;
   if (!d) return <Loader label="Loading the dashboard" />;
   const s = d.stats;
-  const tokens = s.monthSubscriptionTokens.input + s.monthSubscriptionTokens.output;
+  const t = s.monthSubscriptionTokens;
+  const tokens = tokenTotal(t);
   // While the company is paused nothing moves, so a stuck-merges banner would only be noise.
   const stuck = merges.data && !company.paused ? stuckSummary(merges.data) : null;
   const slow = merges.data && !company.paused ? slowSummary(merges.data) : null;
@@ -300,13 +302,16 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
               <span>Subscription tokens this month</span>
               <small className="muted">
                 {[
-                  tokens > 0 ? `${compact(s.monthSubscriptionTokens.input)} in, ${compact(s.monthSubscriptionTokens.output)} out` : null,
+                  tokens > 0 ? tokenBreakdown(t) : null,
                   s.monthSubscriptionUnrecorded > 0 ? `${s.monthSubscriptionUnrecorded} earlier run${s.monthSubscriptionUnrecorded === 1 ? "" : "s"} not counted` : null,
                   s.monthCostMicros > 0 ? `plus ${moneyText(s.monthCostMicros, s.monthCostCoverage)} on API` : null,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
               </small>
+              {tokens > 0 && (t.cacheRead || t.cacheWrite) ? (
+                <small className="muted">{ownerTerm("cached-read")?.meaning} {ownerTerm("cached-write")?.meaning}</small>
+              ) : null}
             </>
           ) : (
             <>
