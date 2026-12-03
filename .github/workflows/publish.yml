@@ -160,7 +160,8 @@ jobs:
             boss-man-runner) args+=(--build-arg "BOSSMAN_IMAGE_VERSION=$TAG" --build-arg "BOSSMAN_IMAGE_COMMIT=$SHA") ;;
             boss-man-runner-addons) args+=(--build-arg "BOSSMAN_IMAGE_VERSION=$TAG" --build-arg "BOSSMAN_IMAGE_COMMIT=$SHA" --build-arg "RUNNER_ADDONS=agent-browser,webkit") ;;
           esac
-          docker buildx build -f "$df" "${args[@]}" \
+          # BOS-3478: retried on a registry-side fault (ghcr.io's permission service tripped on 3 Dec 2026); a build error is not.
+          scripts/push-image.sh docker buildx build -f "$df" "${args[@]}" \
             --label "org.opencontainers.image.source=https://github.com/$REPO" \
             --label "org.opencontainers.image.revision=$SHA" \
             --label "org.opencontainers.image.licenses=Apache-2.0" \
