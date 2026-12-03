@@ -527,7 +527,8 @@ g checkout -q -B feature origin/main
 
 # BOS-3411: a server test that calls a route the branch changes runs, with the route and why in the log. BOS-3335 added a
 # confirm step to PATCH /api/agents/:id, and dashboard.test.ts (it PATCHes through app.ts, so no related run reached it)
-# failed first on GitHub.
+# failed first on GitHub. The fake test is named agent-pay.test.ts, not dashboard.test.ts: a real repo path named in a
+# shell test must be on scripts/shell-tests-needed.sh's list.
 g checkout -q main
 wr apps/server/src/routes/agents.ts 'export function agentRoutes(owner) {
   owner.patch("/api/agents/:id", async (req) => {
@@ -536,7 +537,7 @@ wr apps/server/src/routes/agents.ts 'export function agentRoutes(owner) {
   owner.get("/api/agents/:id/runs", async () => []);
 }'
 # shellcheck disable=SC2016  # test source: the ${id} is TypeScript, not shell
-wr apps/server/test/dashboard.test.ts 'it("x", () => c.req("PATCH", `/api/agents/${id}`, { pay: 1 }));'
+wr apps/server/test/agent-pay.test.ts 'it("x", () => c.req("PATCH", `/api/agents/${id}`, { pay: 1 }));'
 # shellcheck disable=SC2016
 wr apps/server/test/runs.test.ts 'it("x", () => app.inject({ url: `/api/agents/${id}/runs` }));'
 g add -A; g commit -q -m "routes"; g update-ref refs/remotes/origin/main HEAD
@@ -550,14 +551,14 @@ wr apps/server/src/routes/agents.ts 'export function agentRoutes(owner) {
 g add -A; g commit -q -m confirm
 run 0 "a changed handler runs the server tests calling its route" env
 grep -q "^INFO  server tests that call a route the branch changes: 1 to run" "$t/out" || fail "route pick: no INFO line: $(cat "$t/out")"
-grep -qF "apps/server/test/dashboard.test.ts  (PATCH /api/agents/:id: its handler changed in apps/server/src/routes/agents.ts)" "$t/out" || fail "route pick: file not named with its route: $(cat "$t/out")"
-logged "pnpm --filter @boss-man/server exec vitest run test/dashboard.test.ts" "the route pick runs in the slot"
+grep -qF "apps/server/test/agent-pay.test.ts  (PATCH /api/agents/:id: its handler changed in apps/server/src/routes/agents.ts)" "$t/out" || fail "route pick: file not named with its route: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/agent-pay.test.ts" "the route pick runs in the slot"
 notlogged "runs.test.ts" "a test of an unchanged route"
-run 1 "a failing route test fails the check" env BOSSMAN_MERGE_CHECK=1 FAIL_ON=dashboard.test
+run 1 "a failing route test fails the check" env BOSSMAN_MERGE_CHECK=1 FAIL_ON=agent-pay.test
 grep -q "^FAIL  server tests calling a changed route (1 files)" "$t/out" || fail "route pick: no FAIL line: $(cat "$t/out")"
 run 0 "the cap" env CHECK_QUICK_ROUTE_MAX=0
 grep -qF "cap hit: 1 server test files call a changed route, running the first 0 (CHECK_QUICK_ROUTE_MAX)" "$t/out" || fail "route cap: no note: $(cat "$t/out")"
-notlogged "dashboard.test.ts" "route cap cut it"
+notlogged "agent-pay.test.ts" "route cap cut it"
 run 0 "full check next: no route pick" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1
 ! grep -q "^INFO  server tests that call a route" "$t/out" || fail "full check next listed route tests: $(cat "$t/out")"
 g checkout -q -B feature origin/main
