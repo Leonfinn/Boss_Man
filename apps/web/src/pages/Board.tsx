@@ -75,7 +75,7 @@ const iconProps = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", 
 function age(iso: string | undefined, now = Date.now()) {
   return iso ? ageShort(now - new Date(iso).getTime()) : "";
 }
-const STATE_AGE_WORDS: Record<string, string> = { in_progress: "in progress", review: "in Review", blocked: "blocked" };
+const STATE_AGE_WORDS: Record<string, string> = { in_progress: "in progress", review: "in review", blocked: "blocked" };
 /** BOS-2400: how long a ticket has sat in its state ("2 d", "5 h"). Only in progress, review and blocked show one. */
 export function stateAge(t: { systemState: string; stateChangedAt?: string }, now = Date.now()): { text: string; label: string; days: number; old: boolean } | null {
   const word = STATE_AGE_WORDS[t.systemState];
@@ -84,8 +84,8 @@ export function stateAge(t: { systemState: string; stateChangedAt?: string }, no
   if (Number.isNaN(ms)) return null;
   const hours = Math.floor(ms / 3_600_000);
   const days = Math.floor(ms / 86_400_000);
-  const text = hours < 1 ? "under 1 h" : hours < 24 ? `${hours} h` : `${days} d`;
-  return { text, label: `${word} ${text}`, days: ms / 86_400_000, old: ms > 3 * 86_400_000 };
+  const text = hours < 1 ? "under an hour" : hours < 24 ? `${hours} h` : `${days} d`;
+  return { text, label: `${text} ${word}`, days: ms / 86_400_000, old: ms > 3 * 86_400_000 };
 }
 /** The lane header's "oldest 4 d": the longest-sitting card shown in the lane. */
 export function oldestAge(ts: Array<{ systemState: string; stateChangedAt?: string }>, now = Date.now()): string | null {

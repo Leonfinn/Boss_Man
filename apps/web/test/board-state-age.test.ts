@@ -6,12 +6,13 @@ const ago = (h: number) => new Date(NOW - h * 3_600_000).toISOString();
 
 describe("stateAge", () => {
   it("shows hours under a day and days after", () => {
-    expect(stateAge({ systemState: "in_progress", stateChangedAt: ago(5) }, NOW)?.label).toBe("in progress 5 h");
-    expect(stateAge({ systemState: "review", stateChangedAt: ago(49) }, NOW)?.label).toBe("in Review 2 d");
+    expect(stateAge({ systemState: "in_progress", stateChangedAt: ago(5) }, NOW)?.label).toBe("5 h in progress");
+    expect(stateAge({ systemState: "review", stateChangedAt: ago(49) }, NOW)?.label).toBe("2 d in review");
   });
-  it("says 'under 1 h' for a card under an hour, never '0 h'", () => {
-    expect(stateAge({ systemState: "review", stateChangedAt: ago(0.5) }, NOW)?.label).toBe("in Review under 1 h");
-    expect(oldestAge([{ systemState: "review", stateChangedAt: ago(0.2) }], NOW)).toBe("oldest under 1 h");
+  it("says 'under an hour' for a card under an hour, never '0 h'; 1 h and more print as before", () => {
+    expect(stateAge({ systemState: "review", stateChangedAt: ago(0.5) }, NOW)?.label).toBe("under an hour in review");
+    expect(oldestAge([{ systemState: "review", stateChangedAt: ago(0.2) }], NOW)).toBe("oldest under an hour");
+    expect(oldestAge([{ systemState: "review", stateChangedAt: ago(1) }], NOW)).toBe("oldest 1 h");
   });
   it("marks cards past 3 days only", () => {
     expect(stateAge({ systemState: "review", stateChangedAt: ago(72) }, NOW)?.old).toBe(false);

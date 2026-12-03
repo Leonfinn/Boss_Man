@@ -112,7 +112,7 @@ describe("Board card (BOS-3162)", () => {
     expect(lane.querySelector(".old")).toBeNull();
     // The real block beside it keeps its amber age (the control: the age is only dropped for the parked lane).
     const blocked = screen.getByRole("region", { name: "Blocked" });
-    expect(blocked.querySelector(".state-age.old")?.textContent).toBe("blocked 10 d");
+    expect(blocked.querySelector(".state-age.old")?.textContent).toBe("10 d blocked");
     expect(within(blocked).queryByTestId("board-parked-until")).toBeNull();
   });
 });
