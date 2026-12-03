@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, fundingWindowSummaries, projects, quotaSamples, runnerEvents, runners, runs, settings, tickets } from "../src/db/schema.js";
-import { approveHeldCostRepair, COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_HELD, costRowAudit, refundQuotaHolds, repriceResumedSessions, RESUME_FIX_CUTOFF, runCostRepairOnce, trueSessionCosts } from "../src/services/cost-repair.js";
+import { approveHeldCostRepair, COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_HELD, costRowAudit, refundQuotaHolds, repriceResumedSessions, RESUME_FIX_CUTOFF, runCostRepairOnce, splitRunMicros, trueSessionCosts } from "../src/services/cost-repair.js";
 
 let ctx: Awaited<ReturnType<typeof openPglite>> | undefined;
 beforeEach(async () => {
@@ -180,6 +180,52 @@ describe("repriceResumedSessions (BOS-3206)", () => {
     expect(await rowsOf(first)).toEqual([{ micros: 21_000_000, recorded: null }]);
     expect(await rowsOf(second)).toEqual([{ micros: 6_000_000, recorded: 42_000_000 }]);
     expect(await rowsOf(third)).toEqual([{ micros: 9_000_000, recorded: 63_000_000 }]);
+  });
+
+  it("spreads a resumed run's corrected figure across its rows, so a run with two rows ends at the corrected total (BOS-3348)", async () => {
+    const s = await setup();
+    // A resumed pre-fix run holding two cost rows (the duplicate rows step 0 looks for), 150 and 50 recorded: 200 in
+    // all, priced by its own 1M tokens at $3 (3_000_000); the split must give the two rows 2.25M and 0.75M (their 3:1
+    // share), never the whole 3M on each (which would leave the run at 6M). The session is three runs, so the first
+    // (its starter) keeps its figure and the last, resumed run is re-priced. Before the fix each resumed run recorded
+    // the session's running total, so the last run's duplicate rows sum to the inflated 63M, not its own 200.
+    const runs = await Promise.all([
+      s.run({ sessionId: "dupe", startedAt: "2026-11-03T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } }),
+      s.run({ sessionId: "dupe", startedAt: "2026-11-04T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } }),
+      s.run({ sessionId: "dupe", startedAt: "2026-11-05T10:00:00Z", tokens: { inputTokens: 1_000_000, outputTokens: 0 } }),
+    ]);
+    await s.cost(runs[0]!, 21_000_000, "2026-11-03T10:00:00Z");
+    await s.cost(runs[1]!, 42_000_000, "2026-11-04T10:00:00Z");
+    const [rowA] = await db().insert(costEvents).values({ runId: runs[2]!, fundingSourceId: s.sub.id, companyId: s.company.id, costMicros: 31_500_000, occurredAt: new Date("2026-11-05T10:00:00Z") }).returning();
+    const [rowB] = await db().insert(costEvents).values({ runId: runs[2]!, fundingSourceId: s.sub.id, companyId: s.company.id, costMicros: 31_500_000, occurredAt: new Date("2026-11-05T10:00:00Z") }).returning();
+    const dry = await repriceResumedSessions(db(), { dryRun: true });
+    expect(dry).toMatchObject({ runsChanged: 2, rowsChanged: 3 });
+    expect(dry.runs.find((r) => r.runId === runs[2])).toMatchObject({ recordedMicros: 63_000_000, correctedMicros: 3_000_000 });
+    // The month's corrected total counts each row's share, not the whole run figure per row: run 1 (21M), run 2 (3M),
+    // and run 3's two rows (1.5M + 1.5M) — 27M in all, not 21 + 3 + 3 + 3 (which is what putting 3M on each row gives).
+    const nov = dry.months.find((m) => m.month === "2026-11")!;
+    expect(nov.correctedMicros).toBe(21_000_000 + 3_000_000 + 3_000_000);
+    await repriceResumedSessions(db(), {});
+    const rows = await db().select({ id: costEvents.id, micros: costEvents.costMicros, recorded: costEvents.costMicrosRecorded }).from(costEvents).where(eq(costEvents.runId, runs[2]!)).orderBy(costEvents.id);
+    // The two rows sum to the run's corrected total (3M), and each keeps its own original figure in the spare column.
+    expect(rows.reduce((n, r) => n + r.micros, 0)).toBe(3_000_000);
+    expect(rows.map((r) => r.recorded)).toEqual([31_500_000, 31_500_000]);
+    expect(rows.find((r) => r.id === rowA!.id)!.micros).toBe(1_500_000);
+    expect(rows.find((r) => r.id === rowB!.id)!.micros).toBe(1_500_000);
+    // A second run of the correction changes nothing: both rows already carry their spare figure.
+    expect(await repriceResumedSessions(db(), {})).toMatchObject({ runsChanged: 0, rowsChanged: 0 });
+    expect((await db().select({ micros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, runs[2]!))).reduce((n, r) => n + r.micros, 0)).toBe(3_000_000);
+  });
+
+  it("splits a run's corrected total so the rows add up to exactly it, and never above a row's old figure (BOS-3348)", () => {
+    // The ticket's figure: two rows of 100 each, corrected 150: the run ends at 150, not 300.
+    expect([...splitRunMicros([{ id: "a", micros: 100 }, { id: "b", micros: 100 }], 150).values()].reduce((n, v) => n + v, 0)).toBe(150);
+    // Uneven rows keep their proportion and the sum is exact (largest remainder lands on the bigger share).
+    const uneven = splitRunMicros([{ id: "a", micros: 30 }, { id: "b", micros: 70 }], 51);
+    expect(uneven.get("a")).toBe(15);
+    expect(uneven.get("b")).toBe(36);
+    // One row takes the whole figure.
+    expect(splitRunMicros([{ id: "a", micros: 100 }], 40).get("a")).toBe(40);
   });
 });
 

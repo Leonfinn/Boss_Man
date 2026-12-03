@@ -142,6 +142,11 @@ run 0 "server change runs the update-waits guard" env
 logged "pnpm --filter @boss-man/server exec vitest run test/update-waits-guard.test.ts" "guard: update waits for a server change"
 run 1 "update waits guard fails" env FAIL_ON=update-waits-guard.test
 grep -qF "WAIT_RULES" "$t/out" || fail "update-waits hint names the table: $(cat "$t/out")"
+# BOS-3390: the served-account guard runs on the same server change, and its failure names the list to edit.
+run 0 "server change runs the served-account guard" env
+logged "pnpm --filter @boss-man/server exec vitest run test/served-account-guard.test.ts" "guard: served account for a server change"
+run 1 "served account guard fails" env FAIL_ON=served-account-guard.test
+grep -qF "ABOUT_THE_AGENT" "$t/out" || fail "served-account hint names the list: $(cat "$t/out")"
 
 commit scripts/x.sh
 run 0 "shell change" env

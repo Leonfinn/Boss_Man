@@ -50,6 +50,7 @@ import { createStallMonitor } from "./services/stall-monitor.js";
 import { dailyBackupService } from "./services/daily-backup.js";
 import { tokenExpiryService } from "./services/token-expiry.js";
 import { hostWarningService } from "./services/host-warnings.js";
+import { openTicketNaming } from "./services/owner-follow-up.js";
 import { serverHealthService, type ServerHealth, type ServerHealthDeps } from "./services/server-health.js";
 import { createPermissionLog } from "./services/permission-log.js";
 import { permissionStore } from "./services/permission-store.js";
@@ -1005,6 +1006,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2555: the owner's feed flag when a card answer's result never reached them.
     notify: (n) => notes.notify(n),
     homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    // BOS-3345: the unreleased review hold and "nothing is running" raise through the stuck-work ledger (built below; resolved per pass).
+    detected: (f) => ledger.raiseDetected(f),
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
@@ -1302,23 +1305,8 @@ export async function buildApp(opts: AppOptions) {
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       if (ceo) await scheduler.notify(ceo.id, { reason: HOST_WARNING_REASON, ticketId: null, priority: 4, note });
     },
-    ticketFor: async (key) => {
-      const [t] = await db
-        .select({ id: tickets.id, title: tickets.title, number: tickets.number, prefix: companies.ticketPrefix, agentId: tickets.assigneeAgentId, agent: agents.name })
-        .from(tickets)
-        .innerJoin(companies, eq(companies.id, tickets.companyId))
-        .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
-        .where(and(ne(tickets.systemState, "done"), or(sql`position(${key} in ${tickets.title}) > 0`, sql`position(${key} in coalesce(${tickets.body}, '')) > 0`)))
-        .orderBy(desc(tickets.createdAt))
-        .limit(1);
-      const ref = t ? ticketRef(t.prefix, t.number) : null;
-      if (!t || !ref) return null;
-      // BOS-2737: the assignee and their first work run on it, so the panel's actionClaim line says who is on it, from facts.
-      const [run] = t.agentId
-        ? await db.select({ at: runsTable.startedAt }).from(runsTable).where(and(eq(runsTable.ticketId, t.id), eq(runsTable.agentId, t.agentId), sql`${runsTable.purpose} is distinct from 'chat'`)).orderBy(asc(runsTable.startedAt)).limit(1)
-        : [];
-      return { ref, title: t.title, agent: t.agent ?? null, ...(run ? { startedAt: run.at.toISOString() } : {}) };
-    },
+    // BOS-2737 / BOS-3397: the open ticket that names the key, with its assignee and first work run (owner-follow-up.ts).
+    ticketFor: (key, companyId) => openTicketNaming(db, key, companyId),
     raise: async (input) => {
       const r = await alerts.raise(input as Parameters<typeof alerts.raise>[0]);
       if (r) await notes.syncDecisions();

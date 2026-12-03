@@ -55,6 +55,7 @@ describe("hire form", () => {
 
 describe("unpriced model warning (BOS-3384)", () => {
   it("shows the warning on the hire form for a pay-as-you-go source and an unpriced model, and not for a priced one", async () => {
+    // The only source that can pay for an Ollama model, so "Paid from" follows the model (BOS-3335).
     const sources = [{ id: "s1", name: "Ollama Cloud", kind: "api_payg", provider: "ollama" }];
     vi.stubGlobal(
       "fetch",
@@ -65,13 +66,21 @@ describe("unpriced model warning (BOS-3384)", () => {
     );
     render(<Agents company={company} onChanged={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
-    const funding = await screen.findByLabelText("Paid from");
-    await waitFor(() => expect(funding.querySelectorAll("option").length).toBe(2));
-    fireEvent.change(funding, { target: { value: "s1" } });
-    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/kimi-k3.1-pro" } });
-    expect(screen.getByText("Boss Man has no price for this model: its cost won't be counted.")).toBeTruthy();
+    // Only the Ollama source can pay for an Ollama model, so "Paid from" is a read-only line (BOS-3335).
+    const funding = await waitFor(() => {
+      const label = screen.getByText("Paid from", { selector: "label" });
+      return label.nextElementSibling as HTMLElement;
+    });
+    expect(funding.tagName).toBe("P");
+    expect(funding.textContent).toBe("No funding source");
+    // The warning follows the model and the source it derives (BOS-3384 read with BOS-3335's automatic pick).
+    const warning = () => screen.queryByText(/has no price for this model/);
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
+    expect(funding.textContent).toBe("Ollama Cloud");
+    expect(warning()).toBeTruthy();
+    // A priced model on the same source has no warning.
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
-    expect(screen.queryByText(/has no price for this model/)).toBeNull();
+    expect(warning()).toBeNull();
   });
 });
 

@@ -19,6 +19,7 @@ import {
   type SyntheticQuota,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
+import { notRecorded, servedBy } from "./served-account.js";
 import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, quotaSamples, runs, secretGrants, settings } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
@@ -412,24 +413,16 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   }
 
   /**
-   * The runs this account served (BOS-3385): the account the scheduler started the run on, else the account its own
-   * cost rows were booked to. Never the agent's configured "Paid from": after a switch to another account that would
-   * show the other account's runs here. A run with neither record is on no account's list (see `notRecordedRuns`).
-   */
-  function servedBy(id: string): SQL {
-    return sql`(${runs.fundingSourceId} = ${id} or (${runs.fundingSourceId} is null and ${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null)))`;
-  }
-
-  /**
-   * Runs of the last `days` days with no record of which account served them (no account on the run, no cost row)
+   * Runs of the last `days` days with no record of which account served them (served-account.ts: "not recorded")
    * whose agent is set to pay from this source: the card says so rather than counting them on the agent's setting.
+   * The one place a run query reads the agent's setting, and only to say "these may be yours, nobody recorded it".
    */
   async function notRecordedRuns(id: string, since: Date) {
     const [row] = await db
       .select({ runs: count(), tokens: sql<number>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)::float8` })
       .from(runs)
       .innerJoin(agents, eq(agents.id, runs.agentId))
-      .where(and(gte(runs.startedAt, since), isNull(runs.fundingSourceId), eq(agents.fundingSourceId, id), sql`${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)`));
+      .where(and(gte(runs.startedAt, since), notRecorded(), eq(agents.fundingSourceId, id)));
     return { runs: Number(row?.runs ?? 0), tokens: Number(row?.tokens ?? 0) };
   }
 
