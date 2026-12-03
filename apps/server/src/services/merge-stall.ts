@@ -4,21 +4,21 @@
 // Two stalls, each read from the train's own clocks (merge-train.ts facts()), never from notes:
 // - empty_seat: a seat has been free for EMPTY_SEAT_MS while a ticket that could take it waits (the restart seed wait excluded);
 // - no_landing: nothing has landed for NO_LANDING_MS while tickets are in the train.
-// The CEO is woken at once, once per stall (a "waiting" class wake, never dropped), with the live facts and the cause when it is
-// known (a ticket held to land alone, with the ticket it clashed with and the files). The owner gets one notification if the
-// stall still stands OWNER_AFTER_MS (fix A's 15 minutes) after the CEO was told; it is marked read when the stall clears.
+// BOS-3247 (DR-085): a stall is raised as a fault on the stuck-work ledger (kind merge-line-stalled), once while it stands, with
+// the live facts and the cause when it is known (a ticket held to land alone, with the ticket it clashed with and the files). Its
+// fixer is the CEO and it reaches the owner only through a fault that blocks them (a ledger rule), not by this alarm's own 15-minute
+// page. Only empty_seat and thrash are raised from here: the 45-minute no_landing stall is the ledger's stored `no-landing` kind.
 //
 // Trains live in memory on the server in charge, so this runs there (the sweep's pass). A restart rebuilds the train and resets
-// its clocks: that errs toward fewer alarms, never more. Episodes are kept in settings (merge_stall:<projectId>:<cause>) so a
-// stall is told once across passes; one whose project has no train any more is cleared.
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+// its clocks: that errs toward fewer alarms, never more. The fault closes itself (clearWhen mergeStallGone) when the train no
+// longer has the stall.
+import { eq, inArray } from "drizzle-orm";
 import { ageWords, ticketRef } from "@boss-man/shared";
+import { and } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { checkJobs, companies, notifications, projects, settings, tickets } from "../db/schema.js";
+import { checkJobs, companies, projects, tickets } from "../db/schema.js";
 import { clashWords } from "./merge-line.js";
 import { TRAIN_RESTACK_BACKOFF_MAX_MS, trainFacts, trainProjects, type TrainFacts } from "./merge-train.js";
-import { OWNER_AFTER_MS } from "./priority-watch.js";
-import { tellOnce, type Told } from "./tell-once.js";
 
 export const MERGE_STALL_REASON = "merge line stalled";
 export const EMPTY_SEAT_MS = 3 * 60_000;
@@ -117,17 +117,18 @@ export async function mergeTrainStatus(db: Db, companyId: string, facts: (projec
   return out;
 }
 
-type Episode = { since: number; toldAt: string; ownerTold: boolean; ownerNotificationId: string | null };
 const KEY = (projectId: string, cause: StallCause) => `merge_stall:${projectId}:${cause}`;
 
 export function mergeStallService(
   db: Db,
   deps: {
-    /** Wakes the company's CEO on the ticket, on a wake that is never dropped. */
-    tellCeo: (input: { companyId: string; ticketId: string; note: string }) => Promise<Told>;
-    notify: (input: { companyId: string; level: "note" | "flag" | "page"; title: string; body: string; link: string; kind?: "merge_stuck" }) => Promise<{ id: string; level: string } | null>;
+    /**
+     * BOS-3247: raises the stall as a ledger fault (kind merge-line-stalled, key merge-stall:<project>:<cause>), once while it
+     * stands; null when the ledger took nothing (the hourly cap). Replaces the CEO wake and the owner's page of BOS-1515.
+     */
+    fault: (input: { companyId: string; projectId: string; ticketId: string; cause: StallCause; words: string }) => Promise<unknown>;
     now?: () => Date;
-    /** Where a tell that did not get through is logged (BOS-2632); it is tried again on the next pass. */
+    /** Where a fault that did not go through is logged; it is tried again on the next pass. */
     log?: (message: string) => void;
     /** The trains to watch; the live ones by default (tests pass their own, on a fake clock). */
     trains?: () => Array<{ projectId: string; facts: TrainFacts }>;
@@ -150,11 +151,6 @@ export function mergeStallService(
     const facts = trainFacts(projectId);
     return facts ? [{ projectId, facts }] : [];
   }));
-
-  async function clear(key: string, e: Episode | null, at: Date) {
-    if (e?.ownerNotificationId) await db.update(notifications).set({ readAt: at }).where(and(eq(notifications.id, e.ownerNotificationId), isNull(notifications.readAt)));
-    await db.delete(settings).where(eq(settings.key, key));
-  }
 
   /** The stall in words, from the live facts: seats, who is seated and who waits, the cause, and the running check for a no-landing. */
   async function describe(cause: StallCause, f: TrainFacts, since: number, n: Map<string, Named>, at: number): Promise<string> {
@@ -190,65 +186,38 @@ export function mergeStallService(
       // BOS-1841: a deliberate pause on new checks (the soft hold) raises no empty-seat or no-landing stall, and its time is not counted.
       const paused = deps.paused ? await deps.paused().catch(() => false) : false;
       if (paused) pauseFloor = at;
-      const raw = new Map<string, number>();
-      // Projects whose empty-seat and no-landing stalls are on hold this pass: all while paused, else those with a red main.
-      const held = new Set<string>();
       for (const { projectId, facts } of live) {
         const red = deps.mainRed ? await deps.mainRed(projectId).catch(() => false) : false;
         if (red) redFloor.set(projectId, at);
-        if (paused || red) held.add(projectId);
         const pause = { on: paused || red, floor: Math.max(pauseFloor, redFloor.get(projectId) ?? 0) };
-        for (const s of stalls(facts, at)) raw.set(KEY(projectId, s.cause), s.since);
         for (const s of stalls(facts, at, pause)) standing.set(KEY(projectId, s.cause), { projectId, facts, ...s });
       }
-      // Episodes that no longer stand (cleared, a new start, or no train any more) go, with the owner's notification.
-      const kept = await db.select({ key: settings.key, value: settings.value }).from(settings).where(sql`${settings.key} like 'merge_stall:%'`);
-      const episodes = new Map<string, Episode>();
-      for (const row of kept) {
-        const e = row.value as Episode | null;
-        const s = standing.get(row.key);
-        // An episode raised before the pause stays as it is: not cleared during it, and not re-told after it for the same start.
-        const pausable = row.key.endsWith(":empty_seat") || row.key.endsWith(":no_landing");
-        const keyProject = row.key.slice("merge_stall:".length, row.key.lastIndexOf(":"));
-        if (e && pausable && (paused || held.has(keyProject) || raw.get(row.key) === e.since)) {
-          episodes.set(row.key, e);
-          if (s) s.since = e.since;
-          continue;
-        }
-        if (s && e && e.since === s.since) {
-          episodes.set(row.key, e);
-          continue;
-        }
-        await clear(row.key, e, t).catch(() => undefined);
-        out.cleared++;
-      }
-      for (const [key, s] of standing) {
+      // BOS-3247: a stall is a fault now. One card per project and cause on the ledger's ladder (the fixer is the CEO, the owner
+      // only through a fault that blocks them), told once while it stands and closed by `mergeStallGone` when the train no longer
+      // has it. The 45-minute no-landing stall is the ledger's stored `no-landing` kind (its clock lived here, in the train's
+      // memory, and a takeover reset it), so it is not raised from here any more.
+      for (const [, s] of standing) {
+        if (s.cause === "no_landing") continue;
         try {
           const n = await names(db, idsOf(s.facts));
-          // The CEO is woken on a ticket: the one holding the line, else the first waiting, else the head.
+          // The fault is about a ticket: the one holding the line, else the first waiting, else the head.
           const on = s.facts.heldAlone.find((h) => h.holdsLine)?.ticketId ?? s.facts.waiting[0] ?? s.facts.seated[0];
           const companyId = on ? n.get(on)?.companyId : undefined;
           if (!on || !companyId) continue;
-          let e = episodes.get(key) ?? null;
-          if (!e) {
-            const note = `${await describe(s.cause, s.facts, s.since, n, at)} Get the line moving (send back or move the ticket in the way), or say why it is right to wait.`;
-            // BOS-2632: no episode is saved until the CEO's wake got through, so a failed one is logged and tried again next pass.
-            if (!(await tellOnce(`merge stall CEO ${key}`, () => deps.tellCeo({ companyId, ticketId: on, note }), deps.log))) continue;
-            e = { since: s.since, toldAt: t.toISOString(), ownerTold: false, ownerNotificationId: null };
-            out.told++;
-          } else if (!e.ownerTold && at - new Date(e.toldAt).getTime() >= OWNER_AFTER_MS) {
-            const body = `${await describe(s.cause, s.facts, s.since, n, at)} The CEO was told ${ageWords(at - new Date(e.toldAt).getTime())} ago and it has not moved.`;
-            const sent = await tellOnce(`merge stall owner ${key}`, () => deps.notify({ companyId, level: "flag", title: s.cause === "empty_seat" ? "The merge line has an empty seat it isn't using" : s.cause === "thrash" ? "The merge line is stuck in a loop" : "Nothing has merged for a long time", body, link: `#/merge-queue/${companyId}`, kind: "merge_stuck" }), deps.log);
-            if (!sent) continue;
-            e = { ...e, ownerTold: true, ownerNotificationId: sent };
-            out.ownerTold++;
-          } else continue;
-          await db.insert(settings).values({ key, value: e }).onConflictDoUpdate({ target: settings.key, set: { value: e } });
-        } catch {
-          // An alarm must never stop the line, nor the other projects' alarms.
+          const words = `${await describe(s.cause, s.facts, s.since, n, at)} Get the line moving (send back or move the ticket in the way), or say why it is right to wait.`;
+          if (await deps.fault({ companyId, projectId: s.projectId, ticketId: on, cause: s.cause, words })) out.told++;
+        } catch (err) {
+          // An alarm must never stop the line, nor the other projects' alarms; say so in the log so a broken one does not vanish.
+          deps.log?.(`merge stall fault ${s.projectId}/${s.cause} failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
       return out;
     },
   };
+}
+
+/** Whether the live train of a project still has this stall (merge-stall's own test, no pause applied): the fault's closer reads it. */
+export function stallStanding(projectId: string, cause: string, at: number, facts: (projectId: string) => TrainFacts | null = trainFacts): boolean {
+  const f = facts(projectId);
+  return !!f && stalls(f, at).some((s) => s.cause === cause);
 }

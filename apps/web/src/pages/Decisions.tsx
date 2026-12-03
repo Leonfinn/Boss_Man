@@ -503,7 +503,7 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
   const fitProblem = modelFitProblem(form.harness, form.provider, form.model);
   // BOS-3384: the proposed (or, while editing, the edited) setup, checked for a price before the owner approves.
   const checked = editing ? form : proposed;
-  const unpriced = unpricedModelWarning(checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.kind : undefined, checked.model);
+  const unpriced = unpricedModelWarning(checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.kind : undefined, checked.model, checked.fundingSourceId ? sources.data?.find((s) => s.id === checked.fundingSourceId)?.provider : undefined);
   const paidFrom = (c: ModelConfigView) => c.fundingSourceName ?? sources.data?.find((s) => s.id === c.fundingSourceId)?.name ?? c.fundingSourceId;
   // The same automatic pick as the Agents page (BOS-3335): the model lists the sources that can pay for it, one is set, several
   // are a short list, none says so and blocks saving.
@@ -1512,7 +1512,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     {role ? <span className="muted"> · {role}</span> : null}
                                     {h.reason ? <span style={{ display: "block" }}>{h.reason}</span> : null}
                                     {h.fundingSourceKind === "subscription" && h.fundingSourceName ? <span className="muted" style={{ display: "block" }}>On your {h.fundingSourceName}: no extra cost</span> : payg ? <span className="muted" style={{ display: "block" }}>Pay as you go: you pay for the time they work</span> : null}
-                                    {unpricedModelWarning(h.fundingSourceKind, h.model) && <span className="error" style={{ display: "block" }}>{unpricedModelWarning(h.fundingSourceKind, h.model)}</span>}
+                                    {unpricedModelWarning(h.fundingSourceKind, h.model, h.provider) && <span className="error" style={{ display: "block" }}>{unpricedModelWarning(h.fundingSourceKind, h.model, h.provider)}</span>}
                                     {h.skills?.length ? <span className="muted" style={{ display: "block" }}>Gets from the start: {h.skills.join(", ")}</span> : null}
                                     {(h.harness || h.provider || h.model || h.fundingSourceName) && (
                                       <details style={{ marginTop: 2 }}>

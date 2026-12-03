@@ -29,6 +29,8 @@
 //          --out FILE (required) --dist DIR (default apps/web/dist) --api FILE
 //          --click SELECTOR (repeatable: after --wait, each is waited for until visible, within --timeout, then
 //          clicked, in the order given; for a state behind a button, tab or fold, BOS-2547)
+//          --attach FILE (repeatable: after --wait, all files are put into the page's file input, as a person picking
+//          them would; for a state with attachments, BOS-3426)
 //          --wait-after SELECTOR (waited for after the clicks, before the shot)
 //          --key NAME (repeatable: a Playwright key, e.g. Tab or Control+k, pressed after the clicks and before
 //          --wait-after; for a state a keyboard brings up, BOS-2690)
@@ -49,7 +51,7 @@ import { addPngText, SCREENSHOT_MARKER_KEY, SCREENSHOT_MARKER_SEEDED } from "./p
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export function parseArgs(argv) {
-  const o = { route: "#board/p1", width: 1280, height: 900, ratio: 1, touch: false, fullPage: false, timeout: 20000, dist: join(repoRoot, "apps/web/dist"), clicks: [], keys: [] };
+  const o = { route: "#board/p1", width: 1280, height: 900, ratio: 1, touch: false, fullPage: false, timeout: 20000, dist: join(repoRoot, "apps/web/dist"), clicks: [], keys: [], attach: [] };
   const num = (k, v) => {
     const n = Number(v);
     if (!Number.isFinite(n) || n <= 0) fail(`${k} needs a positive number, got "${v}"`);
@@ -69,6 +71,7 @@ export function parseArgs(argv) {
     else if (a === "--timeout") o.timeout = num(a, val());
     else if (a === "--wait") o.wait = val();
     else if (a === "--click") o.clicks.push(val());
+    else if (a === "--attach") o.attach.push(resolve(val()));
     else if (a === "--key") o.keys.push(val());
     else if (a === "--wait-after") o.waitAfter = val();
     else if (a === "--out") o.out = val();
@@ -248,6 +251,14 @@ export async function afterLoad(page, o, target) {
     }
   };
   await visible(o.wait, "");
+  // --attach: all files go into the page's first file input at once, no chooser needed.
+  if (o.attach?.length) {
+    try {
+      await page.setInputFiles('input[type="file"]', o.attach, { timeout: o.timeout });
+    } catch (e) {
+      fail(`--attach could not fill a file input at ${target}: ${String(e.message).split("\n")[0]}`);
+    }
+  }
   for (const sel of o.clicks) {
     await visible(sel, "--click ");
     try {
@@ -317,6 +328,11 @@ async function main() {
     }
     const page = await browser.newPage({ viewport: { width: o.width, height: o.height }, deviceScaleFactor: o.ratio, hasTouch: o.touch, isMobile: o.touch });
     if (!o.url) await page.route("**/api/**", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(api[new URL(r.request().url()).pathname] ?? {}) }));
+    // BOS-3426: an attached picture's address is /api/ticket-images/<id>; answer it with the app's own icon so a thumbnail shows, unless --api has that path.
+    if (!o.url) {
+      const icon = join(repoRoot, "apps/web/public/app-icons/boss-mark-192.png");
+      await page.route("**/api/ticket-images/**", (r) => (new URL(r.request().url()).pathname in api || !existsSync(icon) ? r.fallback() : r.fulfill({ status: 200, contentType: "image/png", body: readFileSync(icon) })));
+    }
     // A page error is how a missing fixture shows up ("Cannot read properties of undefined"): say which API paths fell back to {}.
     page.on("pageerror", (e) => console.error(`screenshot: page error: ${String(e.message).split("\n")[0]}`));
     page.on("request", (r) => {

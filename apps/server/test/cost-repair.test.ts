@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, fundingWindowSummaries, projects, quotaSamples, runnerEvents, runners, runs, settings, tickets } from "../src/db/schema.js";
-import { approveHeldCostRepair, COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_HELD, costRowAudit, refundQuotaHolds, repriceResumedSessions, RESUME_FIX_CUTOFF, runCostRepairOnce, splitRunMicros, trueSessionCosts } from "../src/services/cost-repair.js";
+import { approveHeldCostRepair, COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_FIGURES, COST_REPAIR_HELD, costRowAudit, refundQuotaHolds, repairReadout, repriceResumedSessions, RESUME_FIX_CUTOFF, runCostRepairOnce, splitRunMicros, trueSessionCosts } from "../src/services/cost-repair.js";
 
 let ctx: Awaited<ReturnType<typeof openPglite>> | undefined;
 beforeEach(async () => {
@@ -371,6 +371,10 @@ describe("runCostRepairOnce (BOS-3206)", () => {
     expect(lines.join("\n")).toContain("held");
     // Nothing changed, and no approval marker yet, so there is nothing for the owner to approve until it is held.
     expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_HELD)))).toHaveLength(1);
+    // The hold stored the dry run's figures, which list rows still "to change".
+    const [heldFigures] = await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+    expect(heldFigures).toBeTruthy();
+    expect((heldFigures!.value as { runsChanged: number }).runsChanged).toBe(2);
     // Approving records the figure; the approval marker names the held November figure.
     const approved = await approveHeldCostRepair(db());
     expect(approved.approved).toBe(true);
@@ -387,6 +391,13 @@ describe("runCostRepairOnce (BOS-3206)", () => {
     expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_HELD)))).toHaveLength(0);
     expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_APPROVED)))).toHaveLength(0);
     expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_DONE)))).toHaveLength(1);
+    // The apply replaced the hold's stale figures (runs still to change) instead of leaving them: the page now reads
+    // the correction's own report, with its rows no longer listed as pending.
+    const [appliedFigures] = await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+    expect(appliedFigures).toBeTruthy();
+    expect((appliedFigures!.value as { runsChanged: number }).runsChanged).toBe(2);
+    expect((appliedFigures!.value as { runs: unknown[] }).runs).toHaveLength(2);
+    expect((appliedFigures!.value as { at: string }).at).not.toBe((heldFigures!.value as { at: string }).at);
     // A second start changes nothing: the done marker stops it and no new log line or card appears.
     lines.length = 0;
     await runCostRepairOnce(db(), (m) => lines.push(m), raise);
@@ -434,5 +445,63 @@ describe("refundQuotaHolds (BOS-3206)", () => {
     const [still] = await db().select().from(quotaSamples).where(eq(quotaSamples.id, inflated!.id));
     expect(still!.utilization).toBeCloseTo(0.16, 5);
     expect(still!.utilizationRecorded).toBeCloseTo(0.8, 5);
+  });
+});
+
+// BOS-3415: the readout page re-ran the full dry run on every request and never answered on the live database. The
+// figures it showed are stored once the correction is done (or held), so the page reads them instead.
+describe("repairReadout (BOS-3415)", () => {
+  it("stores the dry run's figures when the correction is held, and reads them back instead of re-running the scan", async () => {
+    const s = await setup();
+    // A held correction: November's token-priced total is 0, outside the bounds.
+    await s.cost(await s.run({ sessionId: "ceo-1", startedAt: "2026-11-03T10:00:00Z", tokens: { inputTokens: 500_000, outputTokens: 0 } }), 1_000_000, "2026-11-03T10:00:00Z");
+    await runCostRepairOnce(db(), () => {});
+    const [stored] = await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES));
+    expect(stored).toBeTruthy();
+    // A request for the stored months reads them back: no scan, and the same month figures and timestamp.
+    const read = await repairReadout(db());
+    expect(read.figuresAt).toBe((stored!.value as { at: string }).at);
+    expect(read.report.months).toEqual((stored!.value as { months: unknown }).months);
+    expect(read.report.monthsRecordedMicros).toBe(1_000_000);
+    expect(read.report.dryRun).toBe(true);
+  });
+
+  it("does a dry run when nothing is stored, and for months the stored figures do not cover", async () => {
+    const s = await setup();
+    await s.cost(null, 2_000_000, "2026-10-05T10:00:00Z");
+    const fresh = await repairReadout(db());
+    expect(fresh.figuresAt).toBeNull();
+    expect(fresh.report.months.find((m) => m.month === "2026-10")!.recordedMicros).toBe(2_000_000);
+    // Stored figures are for the months they name: a request for another month still does a dry run.
+    await db().insert(settings).values({ key: COST_REPAIR_FIGURES, value: { at: new Date("2026-12-01T00:00:00Z").toISOString(), months: [{ month: "2026-10", recordedMicros: 2_000_000, correctedMicros: 2_000_000, tokenPricedMicros: 2_000_000, rows: 1 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [] } });
+    const other = await repairReadout(db(), ["2026-09"]);
+    expect(other.figuresAt).toBeNull();
+    expect((await repairReadout(db(), ["2026-10"])).figuresAt).toBe("2026-12-01T00:00:00.000Z");
+  });
+
+  // Twin states on the live server: it passed the point where the figures are written before this code shipped. The
+  // marker is there but the figures row is not, so the page must fill one in from the marker, never re-run the scan.
+  it("fills the figures in from a done marker that has no figures row, so the page never re-runs the dry run", async () => {
+    const s = await setup();
+    // A row whose scan would be slow to prove the readout does not do it: the figures come from the marker instead.
+    await s.cost(await s.run({ sessionId: "ceo-1", startedAt: "2026-10-03T10:00:00Z", tokens: { inputTokens: 5_000_000, outputTokens: 0 } }), 35_000_000, "2026-10-03T10:00:00Z");
+    await db().insert(settings).values({ key: COST_REPAIR_DONE, value: { at: "2026-11-20T00:00:00Z", runsChanged: 2, rowsChanged: 2, months: [{ month: "2026-10", recordedMicros: 210_000_000, correctedMicros: 110_000_000, tokenPricedMicros: 110_000_000, rows: 2 }, { month: "2026-11", recordedMicros: 15_000_000_000, correctedMicros: 15_000_000_000, tokenPricedMicros: 15_000_000_000, rows: 0 }] } });
+    const read = await repairReadout(db());
+    expect(read.figuresAt).toBe("2026-11-20T00:00:00Z");
+    // The page shows the marker's stored figures, not a fresh scan of the row above (which would read 35M recorded).
+    expect(read.report.months.find((m) => m.month === "2026-10")!.recordedMicros).toBe(210_000_000);
+    // Filling in does not write a second row: the marker is the source until the correction next runs.
+    expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES)))).toHaveLength(0);
+  });
+
+  it("fills the figures in from a held marker that has no figures row, so the page never re-runs the dry run", async () => {
+    const s = await setup();
+    await s.cost(await s.run({ sessionId: "ceo-1", startedAt: "2026-11-03T10:00:00Z", tokens: { inputTokens: 500_000, outputTokens: 0 } }), 1_000_000, "2026-11-03T10:00:00Z");
+    const months = [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 1_000_000, correctedMicros: 1_000_000, tokenPricedMicros: 0, rows: 0 }];
+    await db().insert(settings).values({ key: COST_REPAIR_HELD, value: { at: "2026-11-20T00:00:00Z", novMicros: 0, months } });
+    const read = await repairReadout(db());
+    expect(read.figuresAt).toBe("2026-11-20T00:00:00Z");
+    expect(read.report.months).toEqual(months);
+    expect((await db().select().from(settings).where(eq(settings.key, COST_REPAIR_FIGURES)))).toHaveLength(0);
   });
 });

@@ -42,21 +42,29 @@ describe("the unpriced-model fault, from a run's end", () => {
     const c = (ctx = await setup());
     const [credit] = await c.db.insert(fundingSources).values({ name: "Ollama credit", kind: "api_credit", provider: "ollama", monthlyGrantMicros: 60_000_000, cycleAnchor: new Date("2026-11-01T00:00:00Z") }).returning();
 
+    // BOS-3377 prices Ollama Cloud's own models from Ollama's table, so an Ollama run is not the unpriced case.
     await c.endRun(credit!.id, "kimi-k3.1-pro");
+    expect(await c.faults()).toHaveLength(0);
+
+    // A model with no price on that source is: tokens recorded, no cost, and no row in the Ollama table.
+    await c.endRun(credit!.id, "unpriced-model-one");
     const first = await c.faults();
     expect(first).toHaveLength(1);
-    expect(first[0]!.question).toContain("kimi-k3.1-pro");
+    expect(first[0]!.question).toContain("unpriced-model-one");
     expect(first[0]!.question).toContain('"Ollama credit"');
     expect(first[0]!.status).toBe("open");
-    expect((first[0]!.context as { fault: { key: string } }).fault.key).toBe(`unpriced_model:${credit!.id}:kimi-k3.1-pro`);
-    expect((first[0]!.context as { clearWhen: unknown[] }).clearWhen).toEqual([{ kind: "unpricedModelGone", fundingSourceId: credit!.id, model: "kimi-k3.1-pro", sourceKind: "api_credit" }]);
+    expect((first[0]!.context as { fault: { key: string } }).fault.key).toBe(`unpriced_model:${credit!.id}:unpriced-model-one`);
+    expect((first[0]!.context as { clearWhen: unknown[] }).clearWhen).toEqual([{ kind: "unpricedModelGone", fundingSourceId: credit!.id, model: "unpriced-model-one", sourceKind: "api_credit" }]);
 
     // The same source and model again: the open card takes it, there is no second card.
-    await c.endRun(credit!.id, "kimi-k3.1-pro");
+    await c.endRun(credit!.id, "unpriced-model-one");
     expect(await c.faults()).toHaveLength(1);
 
-    // Another model on the same source is its own fault (a mixed card: some runs priced, some not).
+    // Another unpriced model on the same source is its own fault (a mixed card: some runs priced, some not). A model
+    // in Ollama's table (glm-5.2) is priced, so it adds nothing.
     await c.endRun(credit!.id, "glm-5.2");
+    expect(await c.faults()).toHaveLength(1);
+    await c.endRun(credit!.id, "unpriced-model-two");
     expect(await c.faults()).toHaveLength(2);
   });
 

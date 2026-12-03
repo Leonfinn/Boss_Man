@@ -10,7 +10,8 @@ import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@b
 import type { Db } from "../db/client.js";
 import { hashFiles, scriptFilesOf, sha256 } from "./skill-files.js";
 import { agentSkills, agents, companies, skillProposals, skills } from "../db/schema.js";
-import { BUILTIN_SKILLS, builtinSkill, type BuiltinSkill } from "./builtin-skills.js";
+import { BUILTIN_SKILLS, builtinSkill, skillAllowed, skillTemplates, type BuiltinSkill } from "./builtin-skills.js";
+import { readPurpose, togglesOf } from "./purpose.js";
 
 // Per skill, and per agent: a run carries its agent's skills in one message to the runner.
 // Skills may ship many example assets (e.g. cathrynlavery/diagram-design has 200+), so the caps are generous.
@@ -187,7 +188,11 @@ const BUILTIN_AT = new Date("2026-11-26T00:00:00.000Z");
 export async function seedBuiltins(db: Db, companyId: string) {
   const have = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), inArray(skills.name, BUILTIN_SKILLS.map((s) => s.name))));
   const present = new Set(have.map((r) => r.name));
-  const missing = BUILTIN_SKILLS.filter((s) => !present.has(s.name));
+  // BOS-3259: a skill gated on a purpose toggle (the code lesson skills, the homelab skills) joins the library only
+  // when the company has that toggle on, so a documents company's library isn't filled with code habits. A CEO can
+  // still give one by name (ensureBuiltin), which adds it on demand.
+  const toggles = togglesOf((await readPurpose(db, companyId))?.toggles);
+  const missing = BUILTIN_SKILLS.filter((s) => !present.has(s.name) && skillAllowed(s, toggles));
   if (!missing.length) return;
   const sizeOf = (s: BuiltinSkill) => s.files.reduce((n, f) => n + Buffer.from(f.content, "base64").length, 0);
   await db
@@ -219,10 +224,14 @@ export async function ensureBuiltin(db: Db, companyId: string, name: string) {
 async function giveBuiltinsToTemplates(db: Db, companyId: string, names: string[]) {
   for (const name of names) {
     const skill = builtinSkill(name);
-    if (!skill?.template) continue;
+    // BOS-3259: a skill gated on a purpose toggle goes to new hires only; agents already hired are never given one.
+    if (!skill || skill.when) continue;
+    const templates = skillTemplates(skill);
+    if (!templates.length) continue;
     const [row] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, name)));
     if (!row) continue;
-    const holders = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.template, skill.template), isNull(agents.retiredAt)));
+    // The CEO is created with no template (its role is "ceo"), so the "ceo" template means the agent in that role.
+    const holders = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt), or(inArray(agents.template, templates), templates.includes("ceo") ? eq(agents.role, "ceo") : undefined)));
     for (const a of holders) await db.insert(agentSkills).values({ agentId: a.id, skillId: row.id, assignedByAgentId: null }).onConflictDoNothing();
   }
 }
@@ -236,8 +245,10 @@ async function giveBuiltinsToTemplates(db: Db, companyId: string, names: string[
  */
 export async function giveBuiltinsToAgent(db: Db, companyId: string, agentId: string, template: string | null | undefined) {
   if (!template) return;
+  // BOS-3259: the company's purpose toggles decide which gated skills (code lessons, homelab) a new hire starts with.
+  const toggles = togglesOf((await readPurpose(db, companyId))?.toggles);
   for (const skill of BUILTIN_SKILLS) {
-    if (skill.template !== template) continue;
+    if (!skillTemplates(skill).includes(template) || !skillAllowed(skill, toggles)) continue;
     // Seeding is per matching skill, not the whole built-in set: hiring an engineer must not pull the
     // product manager's skills into the company's library.
     if (!(await ensureBuiltin(db, companyId, skill.name))) continue;

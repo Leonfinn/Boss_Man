@@ -39,7 +39,7 @@ async function setup() {
   const companyId = (await app.inject({ method: "POST", url: "/api/companies", headers: { cookie }, payload: { name: "App Co" } })).json().company.id as string;
   const fundingId = (await app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie }, payload: { name: "API credit", kind: "api_credit", provider: "anthropic", monthlyGrantUsd: 200, cycleAnchor: new Date(Date.now() - 86_400_000).toISOString() } })).json().id as string;
   const reg = (await app.inject({ method: "POST", url: `/api/companies/${companyId}/runner`, headers: { cookie } })).json() as { runnerId: string; token: string };
-  return { app, db, close, built, url: `ws://127.0.0.1:${port}/api/runner/connect`, companyId, fundingId, reg };
+  return { app, db, close, built, url: `ws://127.0.0.1:${port}/api/runner/connect`, companyId, fundingId, reg, cookie };
 }
 
 beforeEach(async () => {
@@ -171,6 +171,70 @@ describe("runner protocol (R31)", () => {
     expect(costs.map((c) => c.costMicros)).toEqual([3_000_000]);
     const [run] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
     expect(run!.costCheck).toBe("ok");
+    conn.stop();
+  });
+
+  // BOS-3377: an Ollama Cloud run's cost is checked and kept against Ollama's published prices, so its card shows real
+  // spend instead of a bare $0.00.
+  it("checks an Ollama Cloud run against Ollama's own prices, not Anthropic's", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const ollamaId = (await ctx.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: ctx.cookie }, payload: { name: "Ollama", kind: "subscription", provider: "ollama" } })).json().id as string;
+    const runId = randomUUID();
+    // kimi-k3.1-pro is $2.00 in and $10.00 out per million (ollama.com/pricing, read 2 Dec 2026): $3.00 for these tokens.
+    const usage = { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 };
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ollamaId, startedAt: new Date() });
+    conn.emit({ type: "run.started", runId, agentId: null, acpSessionId: "s-ollama", model: "ollama/kimi-k3.1-pro" });
+    conn.emit({ type: "run.cost", runId, fundingSourceId: ollamaId, costMicrosDelta: 3_000_000, model: "ollama/kimi-k3.1-pro" });
+    conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage });
+    await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+    const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
+    expect(costs.map((c) => c.costMicros)).toEqual([3_000_000]);
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(run!.costCheck).toBe("ok");
+    conn.stop();
+  });
+
+  // BOS-3377 review: the owner's own agents launch Ollama Cloud as "ollama-cloud/<model>" (Credentials.tsx), and OpenCode
+  // does not price it, so the run can end with no run.cost event at all. The server must fill the cost in from the run's
+  // tokens at Ollama's prices, or the card still reads $0.00 with no "cost not counted" line.
+  it("fills in an ollama-cloud/<model> run's cost from its tokens when no cost event was recorded", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const ollamaId = (await ctx.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie: ctx.cookie }, payload: { name: "Ollama", kind: "subscription", provider: "ollama" } })).json().id as string;
+    const runId = randomUUID();
+    // kimi-k3.1-pro is $2.00 in and $10.00 out per million: $3.00 for these tokens, with no run.cost sent.
+    const usage = { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 };
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ollamaId, startedAt: new Date() });
+    conn.emit({ type: "run.started", runId, agentId: null, acpSessionId: "s-ollama-cloud", model: "ollama-cloud/kimi-k3.1-pro" });
+    conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage });
+    await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+    const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
+    expect(costs.map((c) => c.costMicros)).toEqual([3_000_000]);
+    expect(costs[0]!.fundingSourceId).toBe(ollamaId);
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(run!.costCheck).toBe("ok");
+    conn.stop();
+  });
+
+  // BOS-3377 review: the fill-in is only for Ollama Cloud, whose tool records no cost row. A Claude run that ends with
+  // tokens and no cost row keeps no figure (BOS-3208: a tokens-only plan run is tokens only), so no synthetic cost is
+  // added to a Claude subscription or budget total.
+  it("writes no cost event for a Claude run that ended with tokens and no cost row", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const runId = randomUUID();
+    // 1M in, 100k out of claude-sonnet-5-5 would be $3.00 at list price, but the counter recorded nothing.
+    const usage = { inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 };
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() });
+    conn.emit({ type: "run.started", runId, agentId: null, acpSessionId: "s-claude-no-cost", model: "claude-sonnet-5-5" });
+    conn.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null, usage });
+    await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+    const costs = await ctx.db.select().from(costEvents).where(eq(costEvents.runId, runId));
+    expect(costs).toEqual([]);
     conn.stop();
   });
 

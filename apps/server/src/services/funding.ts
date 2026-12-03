@@ -12,7 +12,11 @@ import {
   formatDate,
   parseClaudeRateLimit,
   parseCodexRateLimits,
+  parseOpenRouterCredits,
+  parseOpenRouterKeyUsage,
   parseSyntheticQuota,
+  PROVIDER_USAGE_ENV,
+  type ProviderUsage,
   windowBounds,
   type BudgetWindow,
   type QuotaSample,
@@ -20,9 +24,11 @@ import {
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { notRecorded, servedBy } from "./served-account.js";
-import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, quotaSamples, runs, secretGrants, settings } from "../db/schema.js";
+import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
+/** One row of provider_usage_readings. */
+type UsageReadingRow = typeof providerUsageReadings.$inferSelect;
 type PolicyRow = typeof budgetPolicies.$inferSelect;
 /** Used and limit for a provider's own quota endpoint; null used/limit means the reading is unknown. */
 export type ProviderQuota = { used: number | null; limit: number | null; renewsAt: string | null; measure: "weekly" | "requests" };
@@ -112,6 +118,20 @@ export function providerQuotaPeriod(renewsAt: string | null, weekly = false): st
   return new Date(Math.floor(ms / 3_600_000) * 3_600_000).toISOString();
 }
 
+/**
+ * The provider's own usage figure beside Boss Man's own count (BOS-3337): what it measures, the figure,
+ * how old the reading is. It is cached like Synthetic's; null for a provider with no read-only endpoint
+ * or with no key, so the card shows nothing rather than a wrong number.
+ */
+export type ProviderUsageView = {
+  /** "key" (one API key, all time) or "account" (whole account, all time): never the same period as Boss Man's. */
+  scope: "key" | "account";
+  usedMicros: number;
+  limitMicros: number | null;
+  /** Seconds since the reading was taken from the provider. */
+  ageSeconds: number;
+};
+
 export type ProviderQuotaView = {
   /** The current reading, or null counts when there is none and Synthetic couldn't be reached. */
   used: number | null;
@@ -162,6 +182,94 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
 
   /** Don't re-ask Synthetic within this window after a failed call (BOS-239, review round 2). */
   const PROVIDER_QUOTA_FAIL_BACKOFF_MS = 60_000;
+
+  /** How long a provider's own usage figure is served before it is read again, the same 5 minutes as Synthetic's. */
+  const PROVIDER_USAGE_REFRESH_MS = PROVIDER_QUOTA_REFRESH_MS;
+
+  /**
+   * The secret that holds this source's provider key: the one attached to the source, else the company
+   * grant under the provider's env name (Settings → Secrets), the same lookup Synthetic's uses.
+   */
+  async function providerKey(source: FundingRow): Promise<string | null> {
+    if (!deps.reveal) return null;
+    if (source.secretId) return deps.reveal(source.secretId);
+    const envName = PROVIDER_USAGE_ENV[source.provider];
+    if (!envName) return null;
+    const [granted] = await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(eq(secretGrants.envName, envName));
+    return granted ? deps.reveal(granted.secretId) : null;
+  }
+
+  /**
+   * One read-only call to the provider's own usage endpoint (BOS-3337). Only OpenRouter has a read-only
+   * figure a plain API key may read: its key endpoint reports the key's all-time usage, and its credits
+   * endpoint the account's all-time usage, used only when the key endpoint sends no usage. OpenAI needs an
+   * admin key and Anthropic an Admin key, so those stay hidden rather than guess. Never throws, never logs.
+   */
+  async function callProviderUsage(source: FundingRow): Promise<ProviderUsage | null> {
+    if (source.provider !== "openrouter") return null;
+    try {
+      const key = await providerKey(source);
+      if (!key) return null;
+      const headers = { authorization: `Bearer ${key}` };
+      const get = async (url: string) => {
+        const res = await http(url, { headers, signal: AbortSignal.timeout(10_000) });
+        return res.ok ? res.json() : null;
+      };
+      const fromKey = parseOpenRouterKeyUsage(await get("https://openrouter.ai/api/v1/key"));
+      if (fromKey) return fromKey;
+      return parseOpenRouterCredits(await get("https://openrouter.ai/api/v1/credits"));
+    } catch {
+      return null;
+    }
+  }
+
+  /** A source's failure entry for the provider-usage path, kept apart from Synthetic's own. */
+  const usageFailedKey = (id: string) => `usage:${id}`;
+
+  /** The newest stored usage reading for a source. */
+  async function newestUsage(fundingSourceId: string): Promise<UsageReadingRow | null> {
+    const [row] = await db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, fundingSourceId)).orderBy(desc(providerUsageReadings.takenAt)).limit(1);
+    return row ?? null;
+  }
+
+  /** Reads the provider again when the stored reading is stale, keeping the last good one when a call fails. */
+  async function refreshProviderUsage(source: FundingRow): Promise<void> {
+    if (source.provider !== "openrouter") return;
+    const takenAt = now();
+    const reading = await callProviderUsage(source);
+    if (!reading || reading.usedMicros === null) {
+      // Store nothing on failure, so remember the attempt: the next few loads reuse the old reading
+      // instead of each waiting on the provider again (BOS-3337, review).
+      lastFailed.set(usageFailedKey(source.id), takenAt.getTime());
+      return;
+    }
+    await db.insert(providerUsageReadings).values({ fundingSourceId: source.id, scope: reading.scope, usedMicros: reading.usedMicros, limitMicros: reading.limitMicros, takenAt });
+    await db.delete(providerUsageReadings).where(and(eq(providerUsageReadings.fundingSourceId, source.id), lt(providerUsageReadings.takenAt, new Date(takenAt.getTime() - PROVIDER_QUOTA_HISTORY_MS))));
+    lastFailed.delete(usageFailedKey(source.id));
+  }
+
+  /**
+   * The cached provider figure to show beside Boss Man's own count, or null when there is no endpoint, no
+   * key, or no reading yet (a failed call keeps the last good one, marked with its age).
+   */
+  async function providerUsage(source: FundingRow): Promise<ProviderUsageView | null> {
+    if (source.provider !== "openrouter") return null;
+    const latest = await newestUsage(source.id);
+    const stale = !latest || now().getTime() - latest.takenAt.getTime() >= PROVIDER_USAGE_REFRESH_MS;
+    // As with Synthetic, don't make every load wait on the provider again during an outage: reuse the
+    // old reading until the backoff passes. With no reading to fall back on, still try.
+    const failedAt = lastFailed.get(usageFailedKey(source.id));
+    const backingOff = !!latest && failedAt !== undefined && now().getTime() - failedAt < PROVIDER_QUOTA_FAIL_BACKOFF_MS;
+    if (stale && !backingOff) await refreshProviderUsage(source);
+    const at = (await newestUsage(source.id)) ?? null;
+    if (!at) return null;
+    return {
+      scope: at.scope === "account" ? "account" : "key",
+      usedMicros: Number(at.usedMicros),
+      limitMicros: at.limitMicros === null ? null : Number(at.limitMicros),
+      ageSeconds: Math.max(0, Math.round((now().getTime() - at.takenAt.getTime()) / 1000)),
+    };
+  }
 
   /** One call to Synthetic; never throws and never logs the request or the key. */
   async function callProviderQuota(source: FundingRow): Promise<ProviderQuota> {
@@ -515,6 +623,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         forecasts,
         /** Synthetic's own used/limit reading, its age and its history; null for other providers. */
         providerQuota: await providerQuota(source),
+        /** The provider's own read-only usage figure beside Boss Man's count (BOS-3337); null when it has no endpoint or key. */
+        providerUsage: await providerUsage(source),
         daily: await this.daily(id, now, timeZone),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
@@ -523,6 +633,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now),
         whoUsedIt: await this.whoUsedIt(id, now),
+        unpricedRuns: await this.unpricedRuns(id, now),
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -538,6 +649,31 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
       if (!source) return null;
       return { source, ...(await quotaForecasts(source, now)) };
+    },
+
+    /**
+     * Runs this source paid for in the last `days` whose model has no price, so their cost is not counted (BOS-3377). The
+     * card says so ("78 runs, no price known for kimi-k3.1-pro: cost not counted") instead of a bare $0.00 and a full bar
+     * (BOS-3208 never guesses a price). A run is unpriced when its own end check says `skipped:no_list_price`; the source
+     * is the one its cost events name, or the agent's source for a run with no cost event (a tokens-only run).
+     */
+    async unpricedRuns(id: string, now = new Date(), days = 7) {
+      const since = new Date(now.getTime() - days * 86_400_000);
+      const rows = await db
+        .select({ model: runs.model, input: runs.inputTokens, output: runs.outputTokens })
+        .from(runs)
+        .leftJoin(agents, eq(agents.id, runs.agentId))
+        .where(
+          and(
+            gte(runs.startedAt, since),
+            lt(runs.startedAt, now),
+            eq(runs.costCheck, "skipped:no_list_price"),
+            sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null) or (${agents.fundingSourceId} = ${id} and ${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)))`,
+          ),
+        );
+      if (!rows.length) return { runs: 0, models: [] as string[], tokens: 0 };
+      const models = [...new Set(rows.map((r) => r.model ?? "unknown model"))].sort();
+      return { runs: rows.length, models, tokens: rows.reduce((n, r) => n + Number(r.input ?? 0) + Number(r.output ?? 0), 0) };
     },
 
     /**

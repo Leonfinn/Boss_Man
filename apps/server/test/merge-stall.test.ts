@@ -2,14 +2,13 @@
 // (CEO once per stall, the owner once 15 minutes later, read again when it clears), and a replay of the 14 Nov jam.
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { companies, notifications, settings } from "../src/db/schema.js";
+import { companies } from "../src/db/schema.js";
 import { MergeTrain, TRAIN_THRASH_QUICK } from "../src/services/merge-train.js";
-import { EMPTY_SEAT_MS, MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, NO_LANDING_MS, stalls } from "../src/services/merge-stall.js";
+import { EMPTY_SEAT_MS, mergeStallService, mergeTrainStatus, NO_LANDING_MS, stallStanding, stalls } from "../src/services/merge-stall.js";
 import { OWNER_AFTER_MS } from "../src/services/priority-watch.js";
-import { WAKE_CLASS } from "../src/services/wake-classes.js";
 import { NOV14_GAP, NOV14_ROWS, NOV14_SCRIPT, at } from "./fixtures/merge-line-14-nov.js";
 
 const MIN = 60_000;
@@ -129,9 +128,6 @@ describe("merge train: held-alone and stall facts (BOS-1515)", () => {
     expect(stalls({ ...base, thrashSince: 0 }, SEC)).toEqual([{ cause: "thrash", since: 0 }]);
   });
 
-  it("its wake reason is a waiting-class wake (never dropped)", () => {
-    expect(WAKE_CLASS[MERGE_STALL_REASON]).toBe("waiting");
-  });
 });
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -143,12 +139,10 @@ afterAll(async () => {
   await ctx.close();
 });
 beforeEach(async () => {
-  await ctx.db.delete(settings).where(sql`${settings.key} like 'merge_stall:%'`);
   ctx.told.length = 0;
-  ctx.sent.length = 0;
+  ctx.open.clear();
   ctx.logs.length = 0;
-  ctx.fail.ceo = 0;
-  ctx.fail.owner = 0;
+  ctx.fail.fault = 0;
 });
 
 async function setup() {
@@ -169,33 +163,32 @@ async function setup() {
     refs.set(who, `${(await db.select({ p: companies.ticketPrefix }).from(companies).where(eq(companies.id, company.id)))[0]!.p}-${t.number}`);
   }
   const told: Array<{ ticketId: string; note: string; at: number }> = [];
-  const sent: Array<{ id: string; title: string; body: string; at: number }> = [];
-  // BOS-2632: how many of the next CEO wakes / owner notifications fail (a throw, then a null), and what was logged.
-  const fail = { ceo: 0, owner: 0 };
+  // BOS-3247: the stall is raised as a ledger fault, one open card per project and cause. `open` stands in for the ledger's
+  // one-card-per-key (stuck-line-kinds.test.ts runs the real ledger); a test clears it where the card would have closed.
+  const open = new Set<string>();
+  // How many of the next faults fail to raise (a throw), and what was logged.
+  const fail = { fault: 0 };
   const logs: string[] = [];
   const service = (clock: { t: number }, trains: () => Array<{ projectId: string; facts: ReturnType<MergeTrain["facts"]> }>, paused?: () => boolean, mainRed?: (projectId: string) => boolean) =>
     mergeStallService(db, {
-      tellCeo: async ({ ticketId, note }) => {
-        if (fail.ceo > 0 && fail.ceo--) throw new Error("wake insert failed");
-        return { id: String(told.push({ ticketId, note, at: clock.t })) };
+      fault: async ({ projectId, cause, ticketId, words }) => {
+        if (fail.fault > 0 && fail.fault--) throw new Error("fault insert failed");
+        const key = `${projectId}:${cause}`;
+        if (open.has(key)) return null;
+        open.add(key);
+        return { id: String(told.push({ ticketId, note: words, at: clock.t })) };
       },
       log: (m) => logs.push(m),
-      notify: async (input) => {
-        if (fail.owner > 0 && fail.owner--) return null;
-        const row = await built.notes.notify(input);
-        if (row) sent.push({ id: row.id, title: input.title, body: input.body, at: clock.t });
-        return row;
-      },
       now: () => new Date(clock.t),
       trains,
       ...(paused ? { paused: async () => paused() } : {}),
       ...(mainRed ? { mainRed: async (projectId: string) => mainRed(projectId) } : {}),
     });
-  return { ...built, db, close, company, project, ids, refs, told, sent, service, fail, logs };
+  return { ...built, db, close, company, project, ids, refs, told, open, service, fail, logs };
 }
 
 describe("merge stall alarm (BOS-1515)", () => {
-  it("tells the CEO once per stall, the owner once 15 minutes later, reads the owner's notification when it clears, and alarms again on a new stall", async () => {
+  it("raises the stall as one fault from 3 minutes, naming the cause; never pages the owner; a new stall after it clears is raised again (BOS-3247)", async () => {
     const clock = { t: at("12:00:00") };
     const tr = new MergeTrain({ seats: () => 2, now: () => clock.t });
     const id = (w: string) => ctx.ids.get(w)!;
@@ -215,7 +208,7 @@ describe("merge stall alarm (BOS-1515)", () => {
     clock.t += EMPTY_SEAT_MS - SEC;
     expect(await svc.run()).toMatchObject({ told: 0 });
     clock.t += SEC;
-    expect(await svc.run()).toMatchObject({ told: 1, ownerTold: 0 });
+    expect(await svc.run()).toMatchObject({ told: 1 });
     expect(ctx.told).toHaveLength(1);
     expect(ctx.told[0]!.ticketId).toBe(id("h"));
     const note = ctx.told[0]!.note;
@@ -224,24 +217,19 @@ describe("merge stall alarm (BOS-1515)", () => {
     // The cause, with the ticket h clashed with and the files.
     expect(note).toContain(`${ctx.refs.get("h")} is held to land on main alone: it clashed with ${ctx.refs.get("a")} in 2 files (src/a.ts, src/b.ts), and 2 tickets have passed it`);
 
-    clock.t += 5 * MIN;
-    expect(await svc.run()).toMatchObject({ told: 0, ownerTold: 0 });
-    clock.t += OWNER_AFTER_MS - 5 * MIN;
-    expect(await svc.run()).toMatchObject({ ownerTold: 1 });
-    clock.t += MIN;
-    expect(await svc.run()).toMatchObject({ ownerTold: 0, told: 0 });
-    expect(ctx.sent).toHaveLength(1);
-    expect(ctx.sent[0]!.title).toBe("The merge line has an empty seat it isn't using");
-    expect(ctx.sent[0]!.body).toContain("The CEO was told 15 minutes ago");
+    // Still standing 15 minutes on: the fault is the ledger's one open card; this alarm adds nothing and pages nobody.
+    clock.t += OWNER_AFTER_MS;
+    expect(await svc.run()).toMatchObject({ told: 0 });
+    expect(ctx.told).toHaveLength(1);
 
-    // a lands: h is seated, the stall clears, the owner's notification is read.
+    // a lands: h is seated and the stall is over (the ledger's closer, mergeStallGone, reads stallStanding).
     tr.landed(id("a"));
     tr.seated(id("h"));
-    expect(await svc.run()).toMatchObject({ cleared: 1 });
-    const [n] = await ctx.db.select().from(notifications).where(eq(notifications.id, ctx.sent[0]!.id));
-    expect(n!.readAt).not.toBeNull();
+    expect(await svc.run()).toMatchObject({ told: 0 });
+    expect(stallStanding(ctx.project.id, "empty_seat", clock.t, () => tr.facts())).toBe(false);
+    ctx.open.clear();
 
-    // A new stall later is a new episode: told again.
+    // A new stall later is a new episode: raised again.
     expect(tr.seatedIds()).toEqual([id("h"), id("b")]);
     tr.join(id("C"), { priority: 1, place: 20, headOnly: true });
     tr.landed(id("b"));
@@ -257,63 +245,65 @@ describe("merge stall alarm (BOS-1515)", () => {
     expect(await svc.run()).toMatchObject({ told: 1 });
   });
 
-  it("no landing for 45 minutes names the running check, so a long check reads as one", async () => {
+  it("the 45-minute no-landing stall is not raised from here any more: its clock is the ledger's stored no-landing row (BOS-3247)", async () => {
     const clock = { t: at("12:00:00") };
     const tr = new MergeTrain({ seats: () => 1, now: () => clock.t });
     tr.join(ctx.ids.get("S")!, { priority: 1, place: 1 });
     tr.seated(ctx.ids.get("S")!);
     tr.join(ctx.ids.get("B")!, { priority: 1, place: 2 });
     const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }]);
-    clock.t += NO_LANDING_MS - SEC;
+    clock.t += NO_LANDING_MS + 10 * MIN;
     expect(await svc.run()).toMatchObject({ told: 0 });
-    clock.t += SEC;
-    expect(await svc.run()).toMatchObject({ told: 1 });
-    expect(ctx.told[0]!.note).toContain("nothing has landed for 45 minutes");
-    expect(ctx.told[0]!.note).toContain("No merge check is running.");
+    expect(ctx.told).toEqual([]);
+    // The train still knows it (the banner and server_status read it): the detection code is kept.
+    expect(stalls(tr.facts(), clock.t).map((s) => s.cause)).toContain("no_landing");
   });
 
-  it("BOS-2632: a CEO wake or owner notification that fails is logged, saves no episode, and is sent on the next pass, once", async () => {
+  it("a fault that fails to raise is logged and raised on the next pass, once (BOS-2632, now through the ledger)", async () => {
     const clock = { t: at("12:00:00") };
-    const tr = new MergeTrain({ seats: () => 1, now: () => clock.t });
-    tr.join(ctx.ids.get("S")!, { priority: 1, place: 1 });
-    tr.seated(ctx.ids.get("S")!);
-    tr.join(ctx.ids.get("B")!, { priority: 1, place: 2 });
+    const tr = new MergeTrain({ seats: () => 2, now: () => clock.t });
+    const id = (w: string) => ctx.ids.get(w)!;
+    tr.join(id("a"), { priority: 1, place: 1 });
+    tr.seated(id("a"));
+    tr.join(id("h"), { priority: 1, place: 2, headOnly: true, clash: { with: [id("a")], files: ["src/a.ts"], at: clock.t } });
+    for (const w of ["E", "F"]) {
+      tr.join(id(w), { priority: 1, place: 3 });
+      tr.seated(id(w));
+      tr.landed(id(w));
+    }
+    tr.join(id("b"), { priority: 1, place: 9 });
+    tr.seated(id("b"));
     const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }]);
-    ctx.fail.ceo = 1;
-    clock.t += NO_LANDING_MS;
+    ctx.fail.fault = 1;
+    clock.t += EMPTY_SEAT_MS;
     expect(await svc.run()).toMatchObject({ told: 0 });
-    expect(ctx.logs.join("\n")).toContain("wake insert failed");
-    expect(await ctx.db.select().from(settings).where(sql`${settings.key} like 'merge_stall:%'`)).toEqual([]);
+    expect(ctx.logs.join("\n")).toContain("fault insert failed");
     clock.t += MIN;
     expect(await svc.run()).toMatchObject({ told: 1 });
     clock.t += MIN;
     expect(await svc.run()).toMatchObject({ told: 0 });
-    expect(ctx.told).toHaveLength(1);
-    // The owner's notification: one not saved, then sent on the next pass, then never again.
-    ctx.fail.owner = 1;
-    clock.t += OWNER_AFTER_MS;
-    expect(await svc.run()).toMatchObject({ ownerTold: 0 });
-    expect(ctx.logs).toHaveLength(2);
-    clock.t += MIN;
-    expect(await svc.run()).toMatchObject({ ownerTold: 1 });
-    clock.t += MIN;
-    expect(await svc.run()).toMatchObject({ ownerTold: 0, told: 0 });
-    expect(ctx.sent).toHaveLength(1);
     expect(ctx.told).toHaveLength(1);
   });
 
-  it("a stall whose train is gone (a restart) is cleared, never left standing", async () => {
+  it("stallStanding is what closes the fault: true while the train has the stall, false when it is over or the train is gone", () => {
     const clock = { t: at("12:00:00") };
-    const tr = new MergeTrain({ seats: () => 1, now: () => clock.t });
-    tr.join(ctx.ids.get("S")!, { priority: 1, place: 1 });
-    tr.seated(ctx.ids.get("S")!);
-    let live = true;
-    const svc = ctx.service(clock, () => (live ? [{ projectId: ctx.project.id, facts: tr.facts() }] : []));
-    clock.t += NO_LANDING_MS;
-    expect(await svc.run()).toMatchObject({ told: 1 });
-    live = false;
-    expect(await svc.run()).toMatchObject({ cleared: 1, told: 0 });
-    expect(await ctx.db.select().from(settings).where(sql`${settings.key} like 'merge_stall:%'`)).toEqual([]);
+    const tr = new MergeTrain({ seats: () => 2, now: () => clock.t });
+    const id = (w: string) => ctx.ids.get(w)!;
+    tr.join(id("a"), { priority: 1, place: 1 });
+    tr.seated(id("a"));
+    tr.join(id("h"), { priority: 1, place: 2, headOnly: true, clash: { with: [id("a")], files: ["src/a.ts"], at: clock.t } });
+    for (const w of ["E", "F"]) {
+      tr.join(id(w), { priority: 1, place: 3 });
+      tr.seated(id(w));
+      tr.landed(id(w));
+    }
+    tr.join(id("b"), { priority: 1, place: 9 });
+    tr.seated(id("b"));
+    clock.t += EMPTY_SEAT_MS;
+    const facts = (p: string) => (p === ctx.project.id ? tr.facts() : null);
+    expect(stallStanding(ctx.project.id, "empty_seat", clock.t, facts)).toBe(true);
+    expect(stallStanding(ctx.project.id, "thrash", clock.t, facts)).toBe(false);
+    expect(stallStanding("some-other-project", "empty_seat", clock.t, facts)).toBe(false);
   });
 
   it("server_status mergeTrain shows the held-alone ticket by ref with its clash and files", async () => {
@@ -381,7 +371,7 @@ async function replay(trial: boolean) {
     if (tr.facts().emptySeatSince !== null) empties.push(t);
     await svc.run();
   }
-  return { seatedAt, empties, told: [...ctx.told], sent: [...ctx.sent] };
+  return { seatedAt, empties, told: [...ctx.told] };
 }
 
 describe("merge stall alarm during a deliberate pause (BOS-1841)", () => {
@@ -419,29 +409,6 @@ describe("merge stall alarm during a deliberate pause (BOS-1841)", () => {
     clock.t += EMPTY_SEAT_MS;
     expect(await svc.run()).toMatchObject({ told: 1 });
     expect(ctx.told).toHaveLength(before + 1);
-    expect(ctx.sent).toHaveLength(0);
-  });
-
-  it("raises no no-landing stall while paused, and counts from when the pause ended", async () => {
-    const clock = { t: at("14:00:00") };
-    const tr = new MergeTrain({ seats: () => 1, now: () => clock.t });
-    tr.join(ctx.ids.get("S")!, { priority: 1, place: 1 });
-    tr.seated(ctx.ids.get("S")!);
-    tr.join(ctx.ids.get("B")!, { priority: 1, place: 2 });
-    let paused = true;
-    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }], () => paused);
-    clock.t += NO_LANDING_MS + 10 * MIN;
-    expect(await svc.run()).toMatchObject({ told: 0, ownerTold: 0 });
-    clock.t += NO_LANDING_MS;
-    expect(await svc.run()).toMatchObject({ told: 0, ownerTold: 0 });
-    expect(ctx.told).toHaveLength(0);
-    expect(ctx.sent).toHaveLength(0);
-    paused = false;
-    clock.t += NO_LANDING_MS - SEC;
-    expect(await svc.run()).toMatchObject({ told: 0 });
-    clock.t += SEC;
-    expect(await svc.run()).toMatchObject({ told: 1 });
-    expect(ctx.told[0]!.note).toContain("nothing has landed");
   });
 
   it("still tells a restack loop (thrash) at once while paused", async () => {
@@ -470,94 +437,15 @@ describe("merge stall alarm during a deliberate pause (BOS-1841)", () => {
     expect(await svc.run()).toMatchObject({ told: 1 });
     paused = true;
     clock.t += 5 * MIN;
-    expect(await svc.run()).toMatchObject({ told: 0, cleared: 0 });
+    expect(await svc.run()).toMatchObject({ told: 0 });
     paused = false;
     clock.t += MIN;
-    expect(await svc.run()).toMatchObject({ told: 0, cleared: 0 });
+    expect(await svc.run()).toMatchObject({ told: 0 });
   });
 });
 
-// BOS-3192 criterion 3: with seats taken and no landing for 60 minutes (not main-red, paused or update-held), the CEO is
-// alerted once. The alarm fires at 45 minutes (NO_LANDING_MS), inside the hour; these pass the sweep every minute.
-describe("no landing for an hour: the CEO is told once (BOS-3192)", () => {
-  const busyTrain = (clock: { t: number }) => {
-    const tr = new MergeTrain({ seats: () => 2, now: () => clock.t });
-    for (const [w, place] of [["S", 1], ["B", 2]] as const) {
-      tr.join(ctx.ids.get(w)!, { priority: 1, place });
-      tr.seated(ctx.ids.get(w)!);
-    }
-    return tr;
-  };
-  /** One sweep pass a minute for `minutes`; returns how many CEO tells there were. */
-  const sweep = async (clock: { t: number }, svc: ReturnType<typeof ctx.service>, minutes: number) => {
-    let told = 0;
-    for (let i = 0; i < minutes; i++) {
-      clock.t += MIN;
-      told += (await svc.run()).told;
-    }
-    return told;
-  };
-
-  it("criterion 3: two seats taken and nothing landed for 60 minutes: the CEO is told exactly once, by minute 45", async () => {
-    const clock = { t: at("09:00:00") };
-    const tr = busyTrain(clock);
-    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }], () => false, () => false);
-    expect(await sweep(clock, svc, 44)).toBe(0);
-    expect(await sweep(clock, svc, 1)).toBe(1);
-    expect(await sweep(clock, svc, 15)).toBe(0);
-    expect(ctx.told).toHaveLength(1);
-    expect(ctx.told[0]!.note).toContain("nothing has landed for 45 minutes");
-  });
-
-  it("no alarm while main is red, and the red spell is not counted: told 45 minutes after main went green", async () => {
-    const clock = { t: at("10:00:00") };
-    const tr = busyTrain(clock);
-    let red = true;
-    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }], () => false, (p) => red && p === ctx.project.id);
-    expect(await sweep(clock, svc, 90)).toBe(0);
-    red = false;
-    expect(await sweep(clock, svc, 44)).toBe(0);
-    expect(await sweep(clock, svc, 16)).toBe(1);
-    expect(ctx.told).toHaveLength(1);
-  });
-
-  it("a red main on another project doesn't quiet this one", async () => {
-    const clock = { t: at("11:00:00") };
-    const tr = busyTrain(clock);
-    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }], () => false, (p) => p !== ctx.project.id);
-    expect(await sweep(clock, svc, 60)).toBe(1);
-  });
-
-  it("a stall that spans a server restart is still told: the rebuilt train is seeded from the database (busy since, last landing)", async () => {
-    const clock = { t: at("12:00:00") };
-    const first = busyTrain(clock);
-    let live = first;
-    const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: live.facts() }], () => false, () => false);
-    expect(await sweep(clock, svc, 30)).toBe(0);
-    // 12:30, an update: the train is rebuilt empty. The merge jobs still live were queued at 12:00; the last landing was at 11:20.
-    const rebuilt = new MergeTrain({ seats: () => 2, now: () => clock.t });
-    rebuilt.seedClocks({ busySince: at("12:00:00"), lastLandingAt: at("11:20:00") });
-    // The sweep may read the new train before anyone re-joins: an empty line, no stall, and the seed is kept for the join.
-    live = rebuilt;
-    expect(await sweep(clock, svc, 1)).toBe(0);
-    for (const [w, place] of [["S", 1], ["B", 2]] as const) {
-      rebuilt.join(ctx.ids.get(w)!, { priority: 1, place });
-      rebuilt.seated(ctx.ids.get(w)!);
-    }
-    expect(rebuilt.facts().noLandingSince).toBe(at("12:00:00"));
-    // 12:31 → 12:44: still under 45 minutes; 12:45: told, once.
-    expect(await sweep(clock, svc, 13)).toBe(0);
-    expect(await sweep(clock, svc, 1)).toBe(1);
-    expect(await sweep(clock, svc, 15)).toBe(0);
-    // Unseeded (before this ticket), the same rebuild would have counted from 12:31 and said nothing until 13:16.
-    const unseeded = new MergeTrain({ seats: () => 2, now: () => clock.t });
-    clock.t = at("12:31:00");
-    unseeded.join(ctx.ids.get("S")!, { priority: 1, place: 1 });
-    unseeded.seated(ctx.ids.get("S")!);
-    clock.t = at("13:00:00");
-    expect(stalls(unseeded.facts(), clock.t)).toEqual([]);
-  });
-});
+// BOS-3192 criterion 3 (no landing for 45 minutes: not main-red, paused or update-held; told once; across a restart) moved to the
+// stuck-work ledger's stored `no-landing` kind (BOS-3247, stuck-line-kinds.test.ts): its clock is a row, not this train's memory.
 
 describe("14 Nov replay (BOS-1511)", () => {
   it("without the trial on main: B, C and D pass P1, the seats freed at 20:30:45 and 20:38:00 stay empty, and the CEO hears by 20:33:45", async () => {
@@ -579,9 +467,6 @@ describe("14 Nov replay (BOS-1511)", () => {
     expect(empty[0]!.ticketId).toBe(ctx.ids.get("P1"));
     expect(empty[0]!.note).toContain("in 2 files (apps/server/src/services/check-queue.ts, apps/server/src/services/review.ts)");
     expect(empty[0]!.note).toContain("3 tickets have passed it");
-    // Still empty 15 minutes after the CEO was told: the owner hears once.
-    expect(r.sent).toHaveLength(1);
-    expect(r.sent[0]!.at).toBeGreaterThanOrEqual(empty[0]!.at + OWNER_AFTER_MS);
   });
 
   it("with the trial on main: P1 goes back when L lands at 20:22:55, no seat stays empty, and nobody is alarmed", async () => {
@@ -593,7 +478,7 @@ describe("14 Nov replay (BOS-1511)", () => {
     expect(r.seatedAt.get("F")).toBe(NOV14_SCRIPT.emptySeats[1]);
   });
 
-  it("the 50-minute gap with no landing (19:24:30 to 20:14:23) alarms at 20:09:30, not before", async () => {
+  it("the 50-minute gap with no landing (19:24:30 to 20:14:23): the train still reads it from 20:09:30, and the ledger's no-landing row raises it (stuck-line-kinds.test.ts)", async () => {
     const clock = { t: NOV14_GAP.lastLanding - 30 * SEC };
     const tr = new MergeTrain({ seats: () => 1, now: () => clock.t });
     const id = (w: string) => ctx.ids.get(w)!;
@@ -605,13 +490,10 @@ describe("14 Nov replay (BOS-1511)", () => {
     tr.seated(id("S"));
     const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }]);
     clock.t = at("20:09:29.278");
-    expect(await svc.run()).toMatchObject({ told: 0 });
+    expect(stalls(tr.facts(), clock.t).map((s) => s.cause)).not.toContain("no_landing");
     clock.t = at("20:09:30.278");
-    expect(await svc.run()).toMatchObject({ told: 1 });
-    expect(ctx.told[0]!.note).toContain("nothing has landed for 45 minutes");
-    // The next landing ends it.
-    clock.t = NOV14_GAP.nextLanding;
-    tr.landed(id("S"));
-    expect(await svc.run()).toMatchObject({ cleared: 1 });
+    expect(stalls(tr.facts(), clock.t).map((s) => s.cause)).toContain("no_landing");
+    // This alarm no longer raises it (BOS-3247).
+    expect(await svc.run()).toMatchObject({ told: 0 });
   });
 });

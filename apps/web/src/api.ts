@@ -415,6 +415,15 @@ export type FundingStatus = {
     /** The warnings the owner has had this period (80, 100). */
     warned: number[];
   } | null;
+  /** The provider's own read-only usage figure beside Boss Man's count (BOS-3337); null with no endpoint or key. */
+  providerUsage?: {
+    /** "key" is one API key's all-time usage, "account" the whole account's; never the same period as Boss Man's. */
+    scope: "key" | "account";
+    usedMicros: number;
+    limitMicros: number | null;
+    /** Seconds since the reading was taken from the provider. */
+    ageSeconds: number;
+  } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). */
   daily: Array<{ day: string; runs: number; inputTokens: number; outputTokens: number; costMicros: number }>;
   /** The zone the days are cut in: the server's own. */
@@ -444,6 +453,11 @@ export type FundingStatus = {
     holds: Array<{ window: string; startedAt: string; endedAt: string | null; ms: number }>;
   }>;
   totalSpentMicros: number;
+  /**
+   * Runs this source paid for in the last 7 days whose model Boss Man has no price for, so their cost is not counted
+   * (BOS-3377, BOS-3208): the card says so instead of showing a bare $0.00. Empty when every run was priced.
+   */
+  unpricedRuns?: { runs: number; models: string[]; tokens: number };
   coverage: string;
 };
 export type BudgetRow = {

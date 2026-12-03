@@ -179,7 +179,7 @@ rm "$S/state/rev_ghcr.io_vc_boss-man-launcher_0.1.0-beta.2"
 if vc 0.1.0-beta.2 >/dev/null 2>"$S/err"; then fail "a tagged image with no revision label must fail, not guess"; fi
 grep -q "no org.opencontainers.image.revision label" "$S/err" || fail "the missing label must be named"
 # release.yml resolves the commit after the registry login (private images), and a blank box uses version-commit.
-awk '/registry: ghcr.io/{if(!l)l=NR} /scripts\/publish-images.sh version-commit/{if(!v)v=NR} END{exit !(l && v && l < v)}' .github/workflows/release.yml || fail "release.yml must call version-commit after the ghcr login"
+awk '/DOCKER_LOGIN_REGISTRY: ghcr.io/{if(!l)l=NR} /scripts\/publish-images.sh version-commit/{if(!v)v=NR} END{exit !(l && v && l < v)}' .github/workflows/release.yml || fail "release.yml must call version-commit after the ghcr login"
 # BOS-3376: every job that boots setup-buildx pre-pulls the BuildKit image first (with retries) and then pins
 # setup-buildx to that same tag, so a Docker Hub timeout cannot fail the build on its own single pull.
 # BOS-2300: a branch that edits workflows runs GitHub's before-review CI on MAIN's workflow files (the edit first runs

@@ -6,7 +6,7 @@ import type { Db } from "../db/client.js";
 import { agents, projects, settings, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
 import type { gitHostService } from "./git-hosts.js";
 import type { workService } from "./work.js";
-import { LESSONS_CAP, LESSONS_HEADING, addLesson, liveWikiPage, lessonLine, lessonsFrom, removeLessonLine, serialiseWrite, splitSections } from "./wiki.js";
+import { LESSONS_CAP, LESSONS_HEADING, addLesson, liveWikiPage, lessonsFrom, removeLessonLine, serialiseWrite, splitSections, withStarterLessons } from "./wiki.js";
 
 // The lessons helpers and their decision answers live in wiki.ts beside the section parsing
 // (the brief-write guard needs them there); re-exported so callers find them at the brief.
@@ -37,7 +37,8 @@ export async function writeLesson(db: Db, ctx: { companyId: string; projectId: s
     // The page change and its version are one transaction, so neither lands without the other (BOS-496).
     await db.transaction(async (tx) => {
       if (!page) {
-        const body = `${STUB_FIRST_LINE}\n\n## ${LESSONS_HEADING}\n\n${lessonLine(lesson)}\n`;
+        // A brief made by its first approved lesson starts with the starter lessons too (BOS-3259), like any new brief.
+        const body = addLesson(withStarterLessons(STUB_FIRST_LINE), lesson);
         const [p] = await tx
           .insert(wikiPages)
           .values({ companyId: ctx.companyId, slug: briefSlug(ctx.projectId), folder: briefFolder(ctx.projectName), title: briefTitle(ctx.projectName), body })

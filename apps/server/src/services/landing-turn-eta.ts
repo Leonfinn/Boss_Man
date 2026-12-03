@@ -121,8 +121,6 @@ export function turnOverdue(sinceMs: number, usualMs: number | null, nowMs: numb
   return usualMs !== null && nowMs - sinceMs > TURN_ALERT_FACTOR * usualMs;
 }
 
-export const landingTurnAlertKey = (companyId: string, ticketId: string) => `landing-turn-late:${companyId}:${ticketId}`;
-
 export type HeldTurn = { projectId: string; ticketId: string; ref: string | null; title: string | null; sinceMs: number; waitingFor: string };
 
 /**
@@ -133,7 +131,8 @@ export function landingTurnAlertSweep(deps: {
   companies: () => Promise<string[]>;
   held: (companyId: string) => Promise<HeldTurn[]>;
   usual: (companyId: string) => Promise<{ ms: number; samples: number } | null>;
-  alert: (input: Record<string, unknown>) => Promise<unknown>;
+  /** BOS-3247: raises the late turn as a ledger fault (kind landing-turn-late, key landing-turn:<ticket>); closes itself when the turn ends. */
+  fault: (input: { companyId: string; ticketId: string; words: string; heldMin: number; usualMin: number }) => Promise<unknown>;
   now: () => Date;
 }) {
   return {
@@ -149,16 +148,12 @@ export function landingTurnAlertSweep(deps: {
           const heldMin = Math.round((t - h.sinceMs) / 60_000);
           const usualMin = Math.round(usual.ms / 60_000);
           const who = h.ref ?? (h.title ? `"${h.title}"` : "A ticket");
-          await deps.alert({
+          await deps.fault({
             companyId,
-            kind: "landing_turn_late",
-            question: `${who} has held the landing turn for ${heldMin} minutes; a landing usually waits about ${usualMin} minutes. It is waiting for ${h.waitingFor}. Look at the Merge queue page and the ticket before anything is retried: a GitHub run can simply be slow. This closes by itself when the turn ends.`,
-            from: "ceo",
-            why: "a landing turn held far past its usual wait is the CEO's to look at, not the owner's",
-            dedupeKey: landingTurnAlertKey(companyId, h.ticketId),
-            clearWhen: [{ kind: "landingTurnEnded", companyId, ticketId: h.ticketId }],
-            about: [],
-            context: { type: "question", landingTurn: { ticketId: h.ticketId, heldMin, usualMin } },
+            ticketId: h.ticketId,
+            words: `${who} has held the landing turn for ${heldMin} minutes; a landing usually waits about ${usualMin} minutes. It is waiting for ${h.waitingFor}. Look at the Merge queue page and the ticket before anything is retried: a GitHub run can simply be slow. This closes by itself when the turn ends.`,
+            heldMin,
+            usualMin,
           });
           raised++;
         }
