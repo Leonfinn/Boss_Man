@@ -485,7 +485,7 @@ When several approved tickets fail the same way at the merge gate, in tests thei
 1. Collect the failures: which tickets, which test, which message. If they match, call it one problem.
 2. Check whether main itself fails the same way. If it does, the fix belongs to whoever owns main, not to these tickets.
 3. Open one ticket for the cause, or one card if only the owner can fix it, with the evidence in one place.
-4. Mark the fix ticket as fixing the merge check (fixesMergeCheck: true on create_ticket or update_ticket). Do not add waits-on links by hand: a plain link releases at merge, before a runner fix is live. Boss Man holds every other approved ticket in review as "Passed, held", keeps their approvals, and releases them by itself once the fix is merged and live. Set the mark only for a real gate fault, never for one branch's own failure.
+4. Ask the CEO or a manager to mark the fix ticket as fixing the merge check (update_ticket with fixesMergeCheck: true). Only they can set it: a worker's own call is refused and create_ticket has no such input, so name the fix ticket and the evidence in your nudge. Do not add waits-on links by hand: a plain link releases at merge, before a runner fix is live. Boss Man holds every other approved ticket in review as "Passed, held", keeps their approvals, and releases them by itself once the fix is merged and live. Set the mark only for a real gate fault, never for one branch's own failure.
 5. Do not re-open reviews, push new commits to the affected branches, or rerun the gate by hand to "see if it clears".
 6. When the cause is fixed and live, the held tickets retry. Check one of them.
 

@@ -115,9 +115,11 @@ import { runCapabilities } from "./run-capabilities.js";
 
 /**
  * (BOS-2382) The Answered list's kind of card: a plan card is "plan" whatever its type; a merge review is "merge",
- * a model change "model", the deploy cards "deploy"; every other card keeps its context type.
+ * a model change "model", Boss Man's own update cards (and the wait-to-update card) "self_deploy", a production deploy
+ * "deploy"; every other card keeps its context type. (BOS-3433) The two update kinds are apart so the Answered list
+ * names them as their open tags do ("Boss Man update", "Production deploy").
  */
-const ANSWERED_KIND = sql<string>`case when ${decisions.context}->>'plan' = 'true' then 'plan' when ${decisions.context}->>'type' = 'risk_review' then 'merge' when ${decisions.context}->>'type' = 'model_change' then 'model' when ${decisions.context}->>'type' in ('self_deploy', 'deploy_wait', 'deploy') then 'deploy' else coalesce(${decisions.context}->>'type', ${decisions.kind}::text) end`;
+const ANSWERED_KIND = sql<string>`case when ${decisions.context}->>'plan' = 'true' then 'plan' when ${decisions.context}->>'type' = 'risk_review' then 'merge' when ${decisions.context}->>'type' = 'model_change' then 'model' when ${decisions.context}->>'type' in ('self_deploy', 'deploy_wait') then 'self_deploy' else coalesce(${decisions.context}->>'type', ${decisions.kind}::text) end`;
 /** The CEO's own answers (a settled card carrying the settler's name). */
 const ANSWERED_BY_CEO = sql`(${decisions.status} = 'answered' and ${decisions.context}->'settled'->>'name' is not null)`;
 const ANSWERED_BY_AUTO = sql`(${decisions.status} = 'answered' and ${decisions.context}->'settled'->>'name' is null and ${decisions.context}->'settledByRepeat' is not null)`;
@@ -3018,6 +3020,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                 join tickets b on b.id = d.blocked_ticket_id
                where d.blocker_ticket_id in (${sql.join(seed.map((id) => sql`${id}`), sql`, `)})
                  and k.system_state <> 'done' and b.system_state <> 'done'
+                 -- BOS-3474: a merged (or Watching) ticket is held by its after-merge check, not by what waits on it: those waits end at the merge, so the card holds nothing below it.
+                 and k.system_state <> 'watching' and k.merge_commit is null
               union
               select d.id, d.blocker_ticket_id, d.blocked_ticket_id, c.depth + 1
                 from ticket_dependencies d
@@ -3025,6 +3029,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                 join tickets k on k.id = d.blocker_ticket_id
                 join tickets b on b.id = d.blocked_ticket_id
                where c.depth < 10 and k.system_state <> 'done' and b.system_state <> 'done'
+                 and k.system_state <> 'watching' and k.merge_commit is null
             )
             -- One row per edge, carrying the smallest dependency row that made it, so the consumer's
             -- order is the same on every run and every database.

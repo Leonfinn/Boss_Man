@@ -230,9 +230,12 @@ reads: (none)
 
 ## #/settings/<company>/company
 sections: 
+  - Applied from this list
   - Purpose
+  - Recommended setup
   - Toggles
-reads: (none)
+reads: 
+  - /api/companies/:id/recommended-setup
 
 ## #/settings/<company>/devices
 sections: 
