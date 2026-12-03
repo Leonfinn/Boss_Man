@@ -15,7 +15,7 @@ import { fail } from "./mcp-common.js";
  */
 const READ_TOOLS: ReadonlySet<string> = new Set([
   "agent_instructions", "board", "devices", "features", "list_my_work", "model_options", "open_attachment", "owner_answers",
-  "server_status", "sizing_guide", "tickets", "whats_new", "permission_report", "merge_line_records", "workflow_scorecard",
+  "server_status", "sizing_guide", "tickets", "whats_new", "permission_report", "company_settings", "merge_line_records", "workflow_scorecard",
 ]);
 const READ_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["wiki", new Set(["list", "read", "history"])],

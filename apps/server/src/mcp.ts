@@ -91,6 +91,7 @@ import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
+import { registerCompanySettings } from "./mcp-company-settings.js";
 import type { Embedder } from "./services/wiki-semantic.js";
 
 export { TREE_REASON, TREE_ROOT_LINE };
@@ -270,6 +271,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerSecurityAlert(server, db, services.githubWatch, scope);
   registerGithubReply(server, services.githubWatch, scope);
   registerPermissionReport(server, db, scope);
+  registerCompanySettings(server, db, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   return server;
 }
