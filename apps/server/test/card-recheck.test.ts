@@ -150,7 +150,7 @@ describe("the validity table closes a dead card by itself (BOS-1193)", () => {
     const runId = randomUUID();
     await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId, startedAt: new Date() });
     const requestId = randomUUID();
-    await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: `For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\n${planText}` } as never);
+    await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: `For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\n${planText}` } as never);
     const [card] = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`));
     return card!;
   }

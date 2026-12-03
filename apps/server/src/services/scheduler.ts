@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
 import { dueChatReport } from "./chat-report-back.js";
@@ -282,7 +282,7 @@ export function planFirstText(agentKind: string): string {
 }
 
 /** BOS-3339 (DR-086): every plan opens with the planner's plain words; both plan doors refuse a plan without them. */
-const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences what the change does for the owner and what they would notice: no file names, code words or ticket jargon, and not the ticket's title. The plan is refused without it, and the owner reads it first on the plan card.`;
+const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences what the change does for the owner and what they would notice: no file names, code words or ticket jargon, and not the ticket's title. The plan is refused without it, and the owner reads it first on the plan card. Straight after it, put the ${OUTCOME_SKILL} skill's Outcome check block, starting with a line "${OUTCOME_LABEL} When this works, the owner …" (or "${OUTCOME_LABEL} no visible change" for a change the owner does not see): the plan is refused without that line too (BOS-3491).`;
 
 /** BOS-1571: the plan approver reads how the owner lives with a feature before any code is written. */
 const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end the plan with a "${REAL_USE_LABEL}" walk-through: day 1, after routine updates and restarts, a week on, the owner away, and every step the owner repeats with how often. ${OUTGOING_LINE}`;
