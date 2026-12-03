@@ -115,9 +115,11 @@ import { runCapabilities } from "./run-capabilities.js";
 
 /**
  * (BOS-2382) The Answered list's kind of card: a plan card is "plan" whatever its type; a merge review is "merge",
- * a model change "model", the deploy cards "deploy"; every other card keeps its context type.
+ * a model change "model", Boss Man's own update cards (and the wait-to-update card) "self_deploy", a production deploy
+ * "deploy"; every other card keeps its context type. (BOS-3433) The two update kinds are apart so the Answered list
+ * names them as their open tags do ("Boss Man update", "Production deploy").
  */
-const ANSWERED_KIND = sql<string>`case when ${decisions.context}->>'plan' = 'true' then 'plan' when ${decisions.context}->>'type' = 'risk_review' then 'merge' when ${decisions.context}->>'type' = 'model_change' then 'model' when ${decisions.context}->>'type' in ('self_deploy', 'deploy_wait', 'deploy') then 'deploy' else coalesce(${decisions.context}->>'type', ${decisions.kind}::text) end`;
+const ANSWERED_KIND = sql<string>`case when ${decisions.context}->>'plan' = 'true' then 'plan' when ${decisions.context}->>'type' = 'risk_review' then 'merge' when ${decisions.context}->>'type' = 'model_change' then 'model' when ${decisions.context}->>'type' in ('self_deploy', 'deploy_wait') then 'self_deploy' else coalesce(${decisions.context}->>'type', ${decisions.kind}::text) end`;
 /** The CEO's own answers (a settled card carrying the settler's name). */
 const ANSWERED_BY_CEO = sql`(${decisions.status} = 'answered' and ${decisions.context}->'settled'->>'name' is not null)`;
 const ANSWERED_BY_AUTO = sql`(${decisions.status} = 'answered' and ${decisions.context}->'settled'->>'name' is null and ${decisions.context}->'settledByRepeat' is not null)`;

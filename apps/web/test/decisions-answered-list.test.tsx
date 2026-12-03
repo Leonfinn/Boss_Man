@@ -122,7 +122,7 @@ describe("Answered list", () => {
     details.open = true;
     fireEvent(details, new Event("toggle"));
     await screen.findByText("Question 1");
-    expect(screen.getByTestId("ceo-week").textContent).toContain("This week the CEO answered 3 cards for you: 2 merges, 1 plan.");
+    expect(screen.getByTestId("ceo-week").textContent).toContain("This week the CEO answered 3 cards for you: 2 sign-offs, 1 plan.");
     expect(screen.getByTestId("ceo-reason").textContent).toContain("Looked safe");
     expect(screen.getByTestId("ceo-outcome").textContent).toContain("merged");
     expect(new URL(calls[0]!, "http://x").searchParams.get("weeks")).toBe("8");
