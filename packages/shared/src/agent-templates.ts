@@ -28,6 +28,9 @@ export function templateInstructions(tpl: { instructions: string; codeLines?: st
   return [...lines, ...tpl.codeLines, ...(last ? [last] : [])].join("\n");
 }
 
+/** The starter lines several templates share (BOS-3259). The recommended-setup checklist (BOS-3265) offers them to an agent hired before they existed. */
+export const STARTER_TEMPLATE_LINES: readonly string[] = [REVIEWS_FIRST, PROVE_THE_CAUSE];
+
 export const AGENT_TEMPLATES: AgentTemplate[] = [
   {
     id: "engineer",
