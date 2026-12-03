@@ -1988,6 +1988,13 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .upd-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; margin-top: 8px; }
 .upd-col { min-width: 0; }
 .upd-row { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: baseline; }
+/* BOS-3435: the recorded reason under a Failed or Switched back row: one line cut with an ellipsis, a tap opens the rest.
+   The shared fold-out rules draw the arrow; the phone rule makes a summary a 44 px flex box, which can't cut text with
+   an ellipsis, so this line is a block again, a line high (as .lane-watch-help does). */
+.upd-why { grid-column: 1 / -1; min-width: 0; }
+.upd-why > summary { display: block; min-height: 0; padding: 2px 0; font-size: 13px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upd-why[open] > summary { white-space: normal; overflow-wrap: anywhere; }
+@media (pointer: coarse), (max-width: 640px) { .upd-why > summary { display: block; min-height: 0; } }
 .upd-other { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 @media (max-width: 640px) {
   .upd-cols { grid-template-columns: minmax(0, 1fr); }

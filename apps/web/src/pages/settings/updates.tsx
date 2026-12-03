@@ -591,6 +591,28 @@ export function historyTag(r: HistoryRow, swap?: RunnerProgress | null): { tag: 
 }
 export const historyWhat = (r: HistoryRow) => (r.target === "runner" ? "Runners, all companies" : r.result === "cancelled" ? "Server: cancelled, nothing was sent" : r.result === "not_sent" ? "Server: not sent, the machine was short of memory" : r.result === "by_hand" ? "Server: approved, waiting for you to apply it by hand" : r.result === "unknown" ? "Server: no record of how this ended" : r.result === "rejected" && isReplaced(r.message) ? "Server: not sent, a newer update replaced it" : r.result === "replaced" ? `Server${r.changes ? `, ${plural(r.changes, "change", "changes")}` : ""}: replaced by a newer update${r.replacedBy ? ` (${r.replacedBy})` : ""}` : r.changes ? `Server, ${plural(r.changes, "change", "changes")}${r.shown !== undefined && r.shown < r.changes ? ` (showing ${r.shown} of ${r.changes})` : ""}` : "Server");
 
+/**
+ * P20: the reason a Failed or Switched back row recorded, in plain words, or null when the row has none to show.
+ * The recorded text is the server's own message (it can be raw tool output), so it is labelled as what Boss Man
+ * recorded rather than worded as a finding; line breaks fold into spaces so it reads as one line.
+ */
+export function historyReason(r: HistoryRow): string | null {
+  const failed = r.result === "failed" || r.result === "rolled_back" || (r.result === "rejected" && !isReplaced(r.message));
+  const text = (r.message ?? "").replace(/\s+/g, " ").trim();
+  return failed && text ? `Boss Man recorded: ${text}` : null;
+}
+
+/** P20: the recorded reason under a Failed or Switched back row: one line cut with an ellipsis, and a tap opens the whole text (no hover-only text). */
+export function HistoryReason({ r }: { r: HistoryRow }) {
+  const why = historyReason(r);
+  if (!why) return null;
+  return (
+    <details className="upd-why muted" data-testid="history-reason">
+      <summary>{why}</summary>
+    </details>
+  );
+}
+
 /** The live state of one company's runner, leading the panel: connected or not, and since when. */
 export function LiveState({ r, progress }: { r: LiveRow; progress?: RunnerProgress | null }) {
   const connected = r.registered && r.connected;
