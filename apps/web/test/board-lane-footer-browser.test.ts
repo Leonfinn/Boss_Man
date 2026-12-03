@@ -120,7 +120,7 @@ describe.skipIf(skip)("board lane header and card footer (BOS-2509, real page)",
         });
         expect(r.name).toBe("In review");
         expect(r.oldest).toBe("oldest 17 h");
-        const texts = r.ages.map((a) => a.text);
+        const texts = r.ages.map((a: { text: string }) => a.text);
         expect(texts).toContain("under an hour in review");
         expect(texts).toContain("17 h in review");
         expect(texts).toContain("4 h in progress");
@@ -137,8 +137,8 @@ describe.skipIf(skip)("board lane header and card footer (BOS-2509, real page)",
     const page = await open(1667, 724, true, renamed);
     try {
       const names = await page.evaluate(() => Array.from(document.querySelectorAll(".lane-head")).map((x) => ({ n: x.querySelector("h2")?.textContent ?? "", o: x.querySelector(".lane-oldest")?.textContent ?? "" })));
-      expect(names.find((x) => x.n === "Needs eyes")?.o).toBe("oldest under an hour");
-      expect(names.some((x) => x.n === "In review")).toBe(false);
+      expect(names.find((x: { n: string; o: string }) => x.n === "Needs eyes")?.o).toBe("oldest under an hour");
+      expect(names.some((x: { n: string; o: string }) => x.n === "In review")).toBe(false);
     } finally {
       await page.close();
     }
