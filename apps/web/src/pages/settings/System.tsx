@@ -600,7 +600,7 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
           )}
           {wrap && (
             <div>
-              <button type="button" className="btn" disabled={act.busy} onClick={() => void act.run(async () => { await api("/api/maintenance/cancel-wrap", { method: "POST", body: {} }); maint.reload(); return "Wrap-up cancelled: runs already told still end by themselves; an update keeps waiting for them."; })}>
+              <button type="button" className="btn" disabled={act.busy} onClick={() => void act.run(async () => { await api("/api/maintenance/cancel-wrap", { method: "POST", body: {} }); maint.reload(); return cancelWrapLine(wrap.kind !== "wrapup"); })}>
                 Cancel wrap-up
               </button>
             </div>
@@ -771,17 +771,38 @@ function RecentUpdates({ rows, liveRows, older, progress, wait, maint, queued }:
       )}
       <ShowOlder older={older} />
       <PastWaits />
-      <p style={{ fontSize: 13 }}><a href="#/decisions">All updates</a></p>
+      <p style={{ fontSize: 13 }}><a href="#/decisions">Update questions and answers, on the Decisions page</a></p>
     </div>
   );
 }
 
 /** BOS-2408: what each runner-update wait did, kept in the database so a restart doesn't erase it. */
 export type PastWait = { id: string; startedAt: string; kind: string; endedAt: string | null; endOk: boolean | null; endTitle: string | null; swapTries: { slug: string; n: number; at: string; outcome: string; error?: string }[]; events: { at: string; text: string }[] };
+/** BOS-3437: what each kind of hold is called on screen (the server's kinds are update, settings, wrapup and building). */
+export function pastWaitKindLabel(kind: string): string {
+  switch (kind) {
+    case "update": return "Runner update";
+    case "settings": return "Setting change";
+    case "wrapup": return "Wrap-up";
+    case "building": return "Runner image build";
+    default: return "Update";
+  }
+}
 export function pastWaitLine(w: PastWait): string {
   const failed = w.swapTries.filter((t) => t.outcome === "failed").length;
-  const how = w.endedAt ? (w.endTitle ?? "ended") : "still going";
-  return `${how}${failed ? `, ${failed} swap ${failed === 1 ? "try" : "tries"} failed` : ""}${w.events.length ? `, ${w.events.length} noted ${w.events.length === 1 ? "moment" : "moments"}` : ""}`;
+  const how = w.endedAt ? (w.endTitle ?? "finished") : "still waiting";
+  return `${how}${failed ? `, ${failed} ${failed === 1 ? "attempt" : "attempts"} to switch a runner failed` : ""}${w.events.length ? `, ${w.events.length} ${w.events.length === 1 ? "note" : "notes"}` : ""}`;
+}
+/** One attempt to switch a company's runner to the new image, in words (BOS-3437). */
+export function swapTryLine(t: { slug: string; n: number; outcome: string; error?: string }): string {
+  const result = t.outcome === "recreated" ? "worked" : t.outcome === "failed" ? "failed" : t.outcome;
+  return `Switching ${t.slug}'s runner, attempt ${t.n}: ${result}${t.error ? ` (${t.error})` : ""}`;
+}
+/** What the page says after "Cancel wrap-up": who was told what, and what happens to the update next (BOS-3437). */
+export function cancelWrapLine(updateWaiting: boolean): string {
+  return updateWaiting
+    ? "Wrap-up cancelled. The agents that were asked to wrap up are not asked again: they carry on and finish by themselves. The runner update is still waiting for them to finish, and goes ahead once they have. New runs start again after it."
+    : "Wrap-up cancelled. New runs start again. The agents that were asked to wrap up carry on and finish by themselves.";
 }
 function PastWaits() {
   const view = usePoll((signal) => api<{ holds: PastWait[] }>("/api/maintenance/history?limit=10", { signal }), 60_000, "maintenance-history");
@@ -789,12 +810,15 @@ function PastWaits() {
   if (!holds.length) return null;
   return (
     <details data-testid="past-waits" style={{ fontSize: 13, margin: "6px 0" }}>
-      <summary>Past update waits ({holds.length})</summary>
+      <summary>Earlier waits for work to finish before an update ({holds.length})</summary>
+      <p className="muted" style={{ margin: "6px 0 0" }}>
+        Before Boss Man switches a company's runner to a new version, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
+      </p>
       <ul style={{ margin: 0, padding: 0 }}>
         {holds.map((w) => (
           <li key={w.id} style={{ listStyle: "none", marginTop: 6 }}>
-            <strong>{when(w.startedAt)}</strong> ({w.kind}): {pastWaitLine(w)}
-            {[...w.swapTries.map((t) => ({ at: t.at, text: `${t.slug} try ${t.n}: ${t.outcome}${t.error ? ` (${t.error})` : ""}` })), ...w.events]
+            <strong>{when(w.startedAt)}</strong> {pastWaitKindLabel(w.kind)}: {pastWaitLine(w)}
+            {[...w.swapTries.map((t) => ({ at: t.at, text: swapTryLine(t) })), ...w.events]
               .sort((a, b) => a.at.localeCompare(b.at))
               .map((e, i) => (
                 <div key={i} className="muted">{atTime(e.at)} {e.text}</div>
