@@ -23,6 +23,7 @@ import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
+import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -110,6 +111,8 @@ export type ClearWhen =
   | { kind: "featureReleased"; featureId: string }
   /** DR-085 (BOS-3249): a pile that was up more than 30% week on week is no longer up (trend-up's fault). */
   | { kind: "stuckTrendCalm"; pile: string }
+  /** DR-085 (BOS-3392): a Claude account's booked use and its own quota reading agree again on the last complete day (funding-figure-mismatch's fault). */
+  | { kind: "fundingFiguresAgree"; sourceId: string }
   /**
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
@@ -228,6 +231,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "stuckTrendCalm":
         if (typeof c.pile === "string") out.push({ kind: "stuckTrendCalm", pile: c.pile });
+        break;
+      case "fundingFiguresAgree":
+        if (typeof c.sourceId === "string") out.push({ kind: "fundingFiguresAgree", sourceId: c.sourceId });
         break;
       default:
         break;
@@ -450,6 +456,11 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "stuckTrendCalm": {
         const up = await trendUpReason(db, card.companyId, c.pile, now());
         return up ? null : "the pile is no longer up on a week ago";
+      }
+      case "fundingFiguresAgree": {
+        const v = await fundingFigureVerdict(db, c.sourceId, now());
+        if (!v) return "the account is no longer on record";
+        return v.verdict === "agree" ? `the account's booked use and its own quota reading agree for ${v.day}` : null;
       }
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
