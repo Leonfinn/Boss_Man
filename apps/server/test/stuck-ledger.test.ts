@@ -454,6 +454,7 @@ describe("the four old detectors raise through raiseFault (BOS-3249 criterion 3)
   it("cost_out_of_band, spend_reconcile, host_warning and daily_backup_stale are wired into the ledger's raiseFault", () => {
     const app = src("app.ts");
     expect(app).toContain('ledger.raiseFault({ kind: "cost_out_of_band"');
+    expect(app).toContain('ledger.raiseFault({ kind: "unpriced_model"');
     expect(app).toContain('ledger.raiseFault({ kind: "daily_backup_stale"');
     expect(app).toContain('ledger.raiseFault({ kind: "host_warning"');
     expect(app).toContain('ledger.raiseFault({ kind: kind as "spend_reconcile"');
