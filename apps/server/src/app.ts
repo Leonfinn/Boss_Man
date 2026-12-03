@@ -2643,7 +2643,7 @@ export async function buildApp(opts: AppOptions) {
         void launch.start(done.companyId).catch((err) =>
           notes.notify({ companyId: done.companyId, agentId: null, level: "flag", title: `${done.name}'s runner didn't start`, body: (err as Error).message, link: "#/settings" }).catch(() => {}),
         );
-      return reply.code(201).send({ companyId: done.companyId, name: done.name, checklist: done.checklist });
+      return reply.code(201).send({ companyId: done.companyId, name: done.name, checklist: done.checklist, notesCame: done.notesCame, notesSkipped: done.notesSkipped });
     });
 
     // The home screen (R74).
