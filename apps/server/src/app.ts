@@ -920,7 +920,7 @@ export async function buildApp(opts: AppOptions) {
           // The same run error again and again means the agent is going round in circles (R50).
           if (!event.error || event.interrupted) return;
           const [run] = await db.select().from(runsTable).where(eq(runsTable.id, event.runId));
-          if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, text: event.error, what: "An agent run" });
+          if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, runId: run.id, text: event.error, what: "An agent run" });
           // A run the account refused for a usage limit goes back in the queue, held to the real reset, once per window (BOS-1438).
           // A second refusal in the same window is the account card instead.
           const requeued = await limitRequeues.afterRun(event.runId);
@@ -1154,11 +1154,6 @@ export async function buildApp(opts: AppOptions) {
     limits: opts.loopLimits,
     now: opts.now,
     alert: (input) => alerts.raise(input),
-    fundingSourceFor: async (agentId) => {
-      if (!agentId) return null;
-      const [row] = await db.select({ id: fundingSources.id, name: fundingSources.name, provider: fundingSources.provider }).from(fundingSources).innerJoin(agents, eq(agents.fundingSourceId, fundingSources.id)).where(eq(agents.id, agentId));
-      return row ?? null;
-    },
   });
   // The Scrum Master watchdog (BOS-58): its sweep runs on the leader's timer (main.ts), its actions through the Scrum Master's MCP tool.
   const watchdog = watchdogService(db, {

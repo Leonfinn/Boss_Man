@@ -4,6 +4,7 @@ import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, costEvents, decisions, fundingSources, notifications, runners as runnersTable, runs, tickets, wakes } from "../db/schema.js";
 import { liveRuns, runOriginQuery } from "./runs.js";
+import { servedByKind } from "./served-account.js";
 import { cantMoveSql, isWorkingRun, waitsOnCheckFor } from "./agent-wip.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { blockedSplit, parkedByDateSql, watchCounts } from "./go-live-note.js";
@@ -160,11 +161,13 @@ export function dashboardService(
         .from(costEvents)
         .innerJoin(fundingSources, eq(fundingSources.id, costEvents.fundingSourceId))
         .where(and(eq(costEvents.companyId, companyId), gte(costEvents.occurredAt, monthStart), ne(fundingSources.kind, "subscription")));
-      // A run was on the subscription if its costs went there, or its agent is paid that way.
-      // Only this month's runs are counted, so only cost events from then on can name one (BOS-672: the
-      // unbounded lookup read every cost event ever). The day of slack covers a runner clock behind the server's.
+      // A run was on the subscription if the account that served it is one (served-account.ts, BOS-3390): its own
+      // account, else the one its costs were booked to; never its agent's setting, which after a move to another account
+      // says nothing about the runs before it. Only this month's runs are counted, so only cost events from then on can
+      // name one (BOS-672: the unbounded lookup read every cost event ever). The day of slack covers a runner clock
+      // behind the server's.
       const costsFrom = new Date(monthStart.getTime() - 86_400_000);
-      const onSubscription = sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} inner join ${fundingSources} on ${fundingSources.id} = ${costEvents.fundingSourceId} where ${fundingSources.kind} = 'subscription' and ${costEvents.runId} is not null and ${costEvents.occurredAt} >= ${costsFrom}) or ${agents.fundingSourceId} in (select ${fundingSources.id} from ${fundingSources} where ${fundingSources.kind} = 'subscription'))`;
+      const onSubscription = servedByKind("subscription", costsFrom);
       const [tokens] = await db
         .select({
           input: sql<string>`coalesce(sum(${runs.inputTokens}), 0)`,
@@ -173,7 +176,6 @@ export function dashboardService(
           unrecorded: sql<number>`count(*) filter (where ${runs.inputTokens} is null and ${runs.endedAt} is not null)::int`,
         })
         .from(runs)
-        .leftJoin(agents, eq(agents.id, runs.agentId))
         .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart), onSubscription));
       const live = await liveRuns(db, companyId);
 
