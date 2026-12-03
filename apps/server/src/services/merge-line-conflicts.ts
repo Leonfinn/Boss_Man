@@ -126,6 +126,19 @@ export async function inMergeLine(db: Db, ticketId: string): Promise<{ inLine: b
 }
 
 /**
+ * BOS-3414: true when a ticket that already has a merge on main (`mergedAt`, from its earlier pass through the line) was
+ * approved again after that merge and has not landed again. Its stored merge commit is then the OLD merge: for work that
+ * waits on this ticket "until merged" (the same-file hold), the merge it waits for has not happened. A ticket that is
+ * landing right now (merge commit just stored, approval older than the merge) is not pending. With no merge time
+ * recorded the answer is false: the stored commit counts as the merge, as before.
+ */
+export async function remergePending(db: Db, ticketId: string, mergedAt: Date | null): Promise<boolean> {
+  if (!mergedAt) return false;
+  const line = await inMergeLine(db, ticketId);
+  return line.inLine && !!line.approvedAt && line.approvedAt.getTime() > mergedAt.getTime();
+}
+
+/**
  * Every ticket of the project that is approved and in the merge line right now, oldest approval first. That is all
  * approved work still waiting to land, not only what is already on main: members of the merge train, tickets
  * waiting for a train seat, ones held for the owner's sign-off, and approved work blocked on a waits-on link

@@ -184,8 +184,9 @@ describe("the repeated-failure card (BOS-1461)", () => {
     const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
     const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "T" })).json() as { id: string };
     const fail = (reason: "conflict" | "restart") =>
-      recordFailedAttempt(db, { alert: (i) => built.alerts.raise(i as Parameters<typeof built.alerts.raise>[0]), now: clock }, { id: ticket.id, companyId: company.id }, reason);
-    const open = async () => (await db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("merge-failures:") && d.status === "open");
+      recordFailedAttempt(db, { fault: (kind, f) => built.ledger.found(kind, f), now: clock }, { id: ticket.id, companyId: company.id }, reason);
+    // BOS-3247: the card is a ledger fault now (key merge:<reason>), still one card per company and reason.
+    const open = async () => (await db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith(`fault:${company.id}:merge:`) && d.status === "open");
     const sweep = () => req("POST", "/api/sweep");
     return { built, db, close, company, fail, open, sweep, advance: (ms: number) => (offset += ms) };
   }

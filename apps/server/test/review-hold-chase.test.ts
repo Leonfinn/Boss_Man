@@ -6,8 +6,9 @@ import { and, eq } from "drizzle-orm";
 import { SENIOR_DEV_TEMPLATE, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, decisions, reviewHolds, reviewRequests, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, decisions, detectorTallies, reviewHolds, reviewRequests, tickets, wakes } from "../src/db/schema.js";
 import { HOLD_ESCALATE_MS, HOLD_REMIND_MS, holdView } from "../src/services/review-holds.js";
+import { reviewHoldKey } from "../src/services/stuck-ledger-detectors.js";
 
 const MIN = 60_000;
 const DIFF: WorkspaceDiff = { baseCommit: "a".repeat(40), head: "b".repeat(40), commits: [{ sha: "b".repeat(40), subject: "Add it" }], files: [{ path: "src/a.ts", added: 1, removed: 0 }], diff: "diff --git a/src/a.ts b/src/a.ts\n+x", truncated: false };
@@ -68,7 +69,7 @@ async function setup() {
   return { ...built, db, close, req, company, ceo, worker, reviewer, ticket, heldOn, merge, holdWakes, launchAll, advance, clock };
 }
 
-const cardsFor = async (ticketId: string) => (await ctx.db.select().from(decisions)).filter((d) => JSON.stringify(d.context).includes(ticketId) && (d.dedupeKey ?? "").startsWith("review-hold-unreleased:"));
+const cardsFor = async (ticketId: string) => (await ctx.db.select().from(decisions)).filter((d) => JSON.stringify(d.context).includes(ticketId) && (d.dedupeKey ?? "").includes(":review-hold-unreleased:")); // BOS-3345: the ledger's fold key, fault:<company>:review-hold-unreleased:<hold id>
 
 describe("a ready hold wakes its holder once (BOS-2870 criterion 2)", () => {
   it("the CEO holding a review is woken exactly once when the wait merges, and the ticket page says it waits for the CEO", async () => {
@@ -171,6 +172,11 @@ describe("no held ticket sits silently (BOS-2870 criterion 3)", () => {
     expect(cards[0]!.status).toBe("open");
     expect(cards[0]!.question).toMatch(/held by Reviewer/);
     expect(cards[0]!.question).toMatch(/release_hold/);
+    // BOS-3345: it is a ledger fault card (CEO is the fixer, it stops with the CEO) keyed by the hold, with the old "why" line.
+    const [hold] = await ctx.db.select().from(reviewHolds).where(eq(reviewHolds.ticketId, id));
+    expect(cards[0]!.dedupeKey).toBe(`fault:${ctx.company.id}:review-hold-unreleased:${hold!.id}`);
+    expect(cards[0]!.context).toMatchObject({ decisionsKind: "alert:fault", fault: { kind: "review-hold-unreleased", key: `review-hold-unreleased:${hold!.id}` }, ladder: { rung: "ceo", topRung: "ceo" } });
+    expect(await ctx.db.select().from(detectorTallies).where(eq(detectorTallies.kind, "review-hold-unreleased"))).toMatchObject([{ found: 1, raised: 1 }]);
     expect((await ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "review_hold_escalated"))))).toHaveLength(1);
     // The hold is released (the release's own merge is review-holds.test.ts's): the card closes by itself on the next pass.
     await ctx.db.update(reviewHolds).set({ status: "released", closedBy: "CEO", closedAt: ctx.clock() }).where(eq(reviewHolds.ticketId, id));
@@ -196,11 +202,39 @@ describe("no held ticket sits silently (BOS-2870 criterion 3)", () => {
     expect(cards[0]!.tier).toBe("owner");
     expect(cards[0]!.question).toMatch(/held by CEO/);
     expect(cards[0]!.question).toMatch(/Release hold/);
+    // BOS-3345: the card starts with the owner (the CEO holds it): a fault_owner card at the owner rung, nobody woken for it.
+    expect(cards[0]!.context).toMatchObject({ decisionsKind: "alert:fault_owner", ladder: { rung: "owner" } });
     // No third wake and no second card on later passes.
     ctx.advance(3 * HOLD_ESCALATE_MS);
     await ctx.sweeps.run();
     expect(await ctx.holdWakes(ctx.ceo.id)).toHaveLength(2);
     expect(await cardsFor(id)).toHaveLength(1);
+  });
+
+  // BOS-3345 (done when): one card per key, and a second find of the same key folds into the open card.
+  it("one fault card per hold: two holds are two cards, and a second find of one hold folds into its card without waking anyone", async () => {
+    ctx = await setup();
+    const a = await ctx.heldOn(ctx.reviewer.id, "Reviewer");
+    const b = await ctx.heldOn(ctx.reviewer.id, "Reviewer");
+    await ctx.merge(a.waited);
+    await ctx.merge(b.waited);
+    await ctx.sweeps.run();
+    await ctx.launchAll();
+    ctx.advance(HOLD_ESCALATE_MS + MIN);
+    await ctx.sweeps.run();
+    const cardsA = await cardsFor(a.id);
+    const cardsB = await cardsFor(b.id);
+    expect(cardsA).toHaveLength(1);
+    expect(cardsB).toHaveLength(1);
+    expect(cardsA[0]!.id).not.toBe(cardsB[0]!.id);
+    // The same hold found again (the detector's claim lost, or called twice): same card, one more item, no new wake.
+    const [hold] = await ctx.db.select().from(reviewHolds).where(eq(reviewHolds.ticketId, a.id));
+    const wakesBefore = (await ctx.db.select().from(wakes)).length;
+    const again = await ctx.ledger.raiseDetected({ companyId: ctx.company.id, kind: "review-hold-unreleased", key: reviewHoldKey(hold!.id), ticketId: a.id, evidence: "found again", why: "the CEO can release any hold", clearWhen: { kind: "holdClosed", holdId: hold!.id } });
+    expect(again!.id).toBe(cardsA[0]!.id);
+    expect(await cardsFor(a.id)).toHaveLength(1);
+    expect(((await cardsFor(a.id))[0]!.context as { items: unknown[] }).items).toHaveLength(2);
+    expect((await ctx.db.select().from(wakes)).length).toBe(wakesBefore);
   });
 
   it("a hold whose wait is still open is never chased, however old", async () => {

@@ -430,8 +430,21 @@ export type FundingStatus = {
     /** The warnings the owner has had this period (80, 100). */
     warned: number[];
   } | null;
-  /** The last 7 days, oldest first (UTC days). */
+  /** The provider's own read-only usage figure beside Boss Man's count (BOS-3337); null with no endpoint or key. */
+  providerUsage?: {
+    /** "key" is one API key's all-time usage, "account" the whole account's; never the same period as Boss Man's. */
+    scope: "key" | "account";
+    usedMicros: number;
+    limitMicros: number | null;
+    /** Seconds since the reading was taken from the provider. */
+    ageSeconds: number;
+  } | null;
+  /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). */
   daily: Array<{ day: string; runs: number; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** The zone the days are cut in: the server's own. */
+  timeZone?: string;
+  /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
+  notRecorded?: { runs: number; tokens: number };
   /** The last 7 days per company, biggest first. */
   byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: number; costMicros: number }>;
   /** The last 7 days by agent and by project: plan tokens, pay-as-you-go spend and share of the source's total. */
@@ -455,11 +468,23 @@ export type FundingStatus = {
     holds: Array<{ window: string; startedAt: string; endedAt: string | null; ms: number }>;
   }>;
   totalSpentMicros: number;
+  /**
+   * Runs this source paid for in the last 7 days whose model Boss Man has no price for, so their cost is not counted
+   * (BOS-3377, BOS-3208): the card says so instead of showing a bare $0.00. Empty when every run was priced.
+   */
+  unpricedRuns?: { runs: number; models: string[]; tokens: number };
   coverage: string;
 };
 export type BudgetRow = {
   policy: { id: string; scopeKind: string; scopeId: string; windowKind: string; limitMicros: number; onLimit: string };
-  status: { usedMicros: number; limitMicros: number; fractionUsed: number; state: string };
+  status: {
+    usedMicros: number;
+    limitMicros: number;
+    fractionUsed: number;
+    state: string;
+    /** Runs in the window whose model has no price, so their cost isn't counted (BOS-3382). Empty when all are priced. */
+    unpriced?: { runs: number; models: string[] };
+  };
 };
 export type ActiveRun = RunRow;
 

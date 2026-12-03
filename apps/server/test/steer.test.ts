@@ -113,7 +113,7 @@ describe("finished-run history through MCP", () => {
       const rows = JSON.parse(textOf(await m.callTool(hist({}))));
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ id: finished!.id, agent: "Engineer", model: "m1", outcome: "done", seconds: 90, inputTokens: 10, outputTokens: null, cachedReadTokens: 500, cachedWriteTokens: 70, costMicros: 1_750_000, costCheck: null });
-      expect(Object.keys(rows[0]).sort()).toEqual(["account", "agent", "cachedReadTokens", "cachedWriteTokens", "costCheck", "costMicros", "endedAt", "id", "inputTokens", "model", "origin", "outcome", "outputTokens", "seconds", "startedAt", "stopReason", "ticket"]);
+      expect(Object.keys(rows[0]).sort()).toEqual(["account", "agent", "cachedReadTokens", "cachedWriteTokens", "changedAnything", "costCheck", "costMicros", "endedAt", "id", "inputTokens", "model", "origin", "outcome", "outputTokens", "seconds", "startedAt", "stopReason", "ticket", "wakeReason"]);
       await m.close();
     }
     const m = await c.mcp(analyst!.id);
@@ -132,6 +132,8 @@ describe("finished-run history through MCP", () => {
     const [flagged] = await add("out_of_band", "claude-opus-4-1");
     const [inBand] = await add("ok", "claude-sonnet-5-5");
     const [unpriced] = await add("skipped:no_list_price", "qwen3:8b");
+    const [older] = await add("out_of_band", "claude-opus-4-1");
+    await c.db.update(runs).set({ startedAt: new Date(at.getTime() - 60_000), endedAt: new Date(at.getTime()) }).where(eq(runs.id, older!.id));
     const m = await c.mcp(analyst!.id);
     const hist = (args: object) => ({ name: "runs", arguments: { action: "history", ...args } });
 
@@ -142,8 +144,14 @@ describe("finished-run history through MCP", () => {
     expect(byId.get(unpriced!.id)).toBe("skipped:no_list_price");
 
     const only = JSON.parse(textOf(await m.callTool(hist({ costCheck: "out_of_band" }))));
-    expect(only.map((r: { id: string }) => r.id)).toEqual([flagged!.id]);
+    expect(only.map((r: { id: string }) => r.id)).toEqual([flagged!.id, older!.id]);
     expect(only[0].costCheck).toBe("out_of_band");
+
+    // A page past one limit reaches the rows behind it, so a list longer than the page size can be read to its end (BOS-3210).
+    const paged = JSON.parse(textOf(await m.callTool(hist({ costCheck: "out_of_band", limit: 1 }))));
+    const rest = JSON.parse(textOf(await m.callTool(hist({ costCheck: "out_of_band", limit: 1, offset: 1 }))));
+    expect(paged.map((r: { id: string }) => r.id)).toEqual([flagged!.id]);
+    expect(rest.map((r: { id: string }) => r.id)).toEqual([older!.id]);
     await m.close();
   });
 });

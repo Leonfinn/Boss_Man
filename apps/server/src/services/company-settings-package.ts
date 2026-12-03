@@ -25,6 +25,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "watchdog-trip": "an alert marker",
   account: "an alert marker per funding source",
   "quota-held": "an alert marker per funding source",
+  "google-signin": "an alert marker per funding source (BOS-3379: the Google sign-in card); the sign-in itself stays in agy on the runner",
   "spare-capacity": "an alert marker",
   "fence-default": "a once-only card marker",
   "fence-unavailable": "an alert marker",
@@ -43,6 +44,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   spend_rate_alerted: "an alert marker",
   spend_reconcile_raised: "an alert marker",
   "unblocked-catchup": "a card marker",
+  queue_readings: "this server's check-queue length readings for the stuck-work ledger (BOS-3247)",
+  line_pause_floor: "the last moment this server's merge line was paused, per project (BOS-3247)",
   "starter-job": "a once-only marker naming the standing ticket this company's server made for a starter job (BOS-3264)",
   // Not settings rows: rate counters and card keys that happen to be shaped like one.
   act: "a portal rate counter, not a setting",

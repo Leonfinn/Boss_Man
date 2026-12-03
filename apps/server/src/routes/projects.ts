@@ -15,7 +15,7 @@ import { record } from "../services/activity.js";
 import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks, listFlaggedRuns } from "../services/cost-check.js";
-import { approveHeldCostRepair, costRowAudit, COST_REPAIR_HELD, refundQuotaHolds, repriceResumedSessions, REPAIR_MONTHS, runCostRepairOnce } from "../services/cost-repair.js";
+import { approveHeldCostRepair, costRowAudit, COST_REPAIR_HELD, refundQuotaHolds, REPAIR_MONTHS, repairReadout, runCostRepairOnce } from "../services/cost-repair.js";
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
 import { validZone } from "../services/spend-report.js";
 import type { checkPolicy as checkPolicyIn } from "../services/review-policy.js";
@@ -302,7 +302,11 @@ export function projectRoutes(
     // the owner or the CEO can see on the page that it is waiting, not silently skipped.
     const [held] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_HELD));
     const heldOut = (held?.value as { at?: string; novMicros?: number } | undefined) ?? null;
-    return { report: await repriceResumedSessions(db, { dryRun: true, months }), audit: await costRowAudit(db), quota: await refundQuotaHolds(db, { dryRun: true }), held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
+    // BOS-3415: this page hung for minutes on the live database because it re-ran the full dry run on every request. The
+    // correction has already run, and its dry-run figures never change again, so they are read from the settings row it
+    // wrote (cost_repair_3206_figures) instead; a database that has no stored figures yet still does one dry run here.
+    const [quotasHeld, figures] = await Promise.all([refundQuotaHolds(db, { dryRun: true }), repairReadout(db, months)]);
+    return { report: figures.report, audit: await costRowAudit(db), quota: quotasHeld, figuresAt: figures.figuresAt, held: heldOut ? { at: heldOut.at ?? null, novMicros: heldOut.novMicros ?? null } : null };
   });
 
   // The owner-only apply route for a held correction (BOS-3206 review, round 5): a held correction cannot be released

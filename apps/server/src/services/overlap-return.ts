@@ -45,6 +45,16 @@ export type OverlapReturnDeps = {
   now?: () => Date;
 };
 
+/**
+ * BOS-3363: the state note the return writes. The hold wrote "Held before review: waits for X to merge" (overlap-hold.ts)
+ * and the return used to leave it, so on 2 Dec a reviewer was woken on two tickets whose note still said they were held.
+ */
+export const returnedNote = (head: string, at: Date) => ({
+  stateNote: `Back in review by itself: the ticket it was held behind has merged, and this branch (${head.slice(0, 8)}) is unchanged since its passing quick check and merges cleanly with main.`,
+  stateNoteAt: at,
+  stateNoteStaleAt: null,
+});
+
 /** True when the ticket went back to review by itself and its author needs no wake. Never throws. */
 export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapReturnDeps): Promise<boolean> {
   try {
@@ -71,7 +81,7 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     if (!last || last.state !== "passed" || last.commit !== head) return false;
     if (!(await d.cleanWithMain(ticketId))) return false;
     const at = d.now?.() ?? new Date();
-    const moved = await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at }, now: at }).then((r) => r.changed, () => false);
+    const moved = await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at) }, now: at }).then((r) => r.changed, () => false);
     if (!moved) return false;
     await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `The ticket it was held behind has merged. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man put it back in review itself. You need to do nothing.` });
     await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_RETURN_KIND, summary: `Back in review by itself: the same-file hold lifted, head ${head.slice(0, 8)} unchanged since its passing quick check.`, at });

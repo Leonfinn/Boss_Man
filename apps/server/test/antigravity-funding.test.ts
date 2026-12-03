@@ -166,7 +166,7 @@ describe("agy's readings", () => {
       cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
     }
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.question).toMatch(/Settings → Funding → Google AI Pro → Sign in/);
+    expect(cards[0]!.question).toMatch(/Settings → Funding → Funding sources, press Sign in to Google on the Google AI Pro card/);
     await c.reading(true, { "gemini.weekly": 0.9 });
     let open = cards[0]!.status;
     while (open === "open" && Date.now() < deadline) {

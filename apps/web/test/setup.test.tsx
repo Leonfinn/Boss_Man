@@ -394,6 +394,8 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     { name: "Ollama Cloud API key", cost: "Pay as you go", needs: "Browser only" },
     { name: "Synthetic", cost: "Pay as you go, or a fixed monthly plan", needs: "Browser only" },
     { name: "OpenRouter", cost: "Pay as you go", needs: "Browser only" },
+    // BOS-3379: the sign-in runs in the browser (Google's page, then the code pasted on the Funding card).
+    { name: "Google AI subscription (Antigravity)", cost: "Fixed monthly", needs: "Browser only" },
     { name: "Other API provider", cost: "Pay as you go", needs: "Browser only" },
   ];
 

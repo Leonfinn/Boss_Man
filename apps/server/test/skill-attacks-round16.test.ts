@@ -11,7 +11,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { DEFAULT_REVIEW_POLICY } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -133,7 +133,8 @@ describe("round 16: what the cards show about a retro playbook", () => {
     expect(stored).toContain(MARKER);
     await c.svc.recordVerdict(c.company.id, c.reviewer.id, proposal.id, { bundleHash: proposal.bundleHash, verdict: "recommend", summary: "Fine." });
     await c.svc.decide(c.company.id, proposal.id, SKILL_ADD, "leon");
-    const [installed] = await c.db.select().from(skills).where(eq(skills.companyId, c.company.id));
+    // Hiring the engineers seeds the built-in lesson skills (BOS-3259), so pick the one the retro added by its source.
+    const [installed] = await c.db.select().from(skills).where(and(eq(skills.companyId, c.company.id), ne(skills.source, "builtin")));
     const text = Buffer.from(installed!.files[0]!.content, "base64").toString("utf8");
     expect(text).toContain(MARKER);
     // And it reaches the agents the retro picked.

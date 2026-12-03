@@ -119,6 +119,21 @@ type Maintenance = { on: false } | { on: true; kind?: "update" | "settings" | "w
 
 /** On every page while a runner update is draining (docs/09-self-deploy.md): nothing new starts until the runs below finish. */
 function UpdateBanner({ m }: { m: Maintenance | null }) {
+  // BOS-3365: on a phone the text is cut to two lines with a More/Less button, and runs as one block
+  // (the link used to become its own flex column, squeezed to one word per line).
+  const [open, setOpen] = useState(false);
+  if (!m?.on) return null;
+  return (
+    <div className="update-banner" data-open={open ? "yes" : "no"}>
+      <UpdateBannerText m={m} />
+      <button type="button" className="linkish update-banner-toggle" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {open ? "Less" : "More"}
+      </button>
+    </div>
+  );
+}
+
+function UpdateBannerText({ m }: { m: Maintenance | null }) {
   if (!m?.on) return null;
   if (m.kind === "wrapup")
     return (

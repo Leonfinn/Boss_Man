@@ -1394,6 +1394,10 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
           </dl>
           </details>
           <dl>
+            {/* BOS-3434: draw the row only when it has something in it (a form, a booked check, or the Schedule button);
+                otherwise a blocked or unassigned ticket showed the label "Check again" beside nothing. */}
+            {(mon || t.monitorAt || ((t.systemState === "in_progress" || t.systemState === "review") && t.assigneeAgentId)) && (
+            <>
             <dt>Check again</dt>
             <dd>
               {mon ? (
@@ -1421,6 +1425,8 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 )
               )}
             </dd>
+            </>
+            )}
             <dt>Project</dt>
             <dd>
               <a href={`#/board/${t.projectId}`}>{t.project}</a>

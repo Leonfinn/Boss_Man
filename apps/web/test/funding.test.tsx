@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Funding, Settings } from "../src/pages/Settings";
 import { ProjectBudgets } from "../src/pages/settings/Funding";
+import { FundingCards } from "../src/pages/Funding";
 
 afterEach(() => {
   cleanup();
@@ -97,5 +98,57 @@ describe("Settings → Funding → Budgets load error", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText(/No projects yet/);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+})
+
+// BOS-3377: a provider whose model has no price says so, and its tokens still show, instead of a bare $0.00 and a full bar.
+describe("unpriced provider on the funding card", () => {
+  const card = (status: unknown) => {
+    const source = (status as { source: unknown }).source;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const body = url.includes("/status") ? status : url.startsWith("/api/funding-sources") ? [source] : [];
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    }));
+    return render(<FundingCards />);
+  };
+  const base = {
+    credit: null,
+    quota: [],
+    windowsSeen: [],
+    forecasts: {},
+    daily: [{ day: "2026-12-02", runs: 3, inputTokens: 9000, outputTokens: 1000, costMicros: 0 }],
+    byCompany: [],
+    totalSpentMicros: 0,
+    coverage: "boss_man_runs_only",
+  };
+
+  it("says 'no price known, cost not counted' for a source whose runs have no price, and shows its tokens", async () => {
+    card({
+      ...base,
+      source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
+      unpricedRuns: { runs: 3, models: ["ollama/brand-new-model"], tokens: 10_000 },
+    });
+    const line = await screen.findByText(/3 runs, no price known for ollama\/brand-new-model: cost not counted/);
+    expect(line.textContent).toContain("10k tokens");
+    // The tokens are still shown under the days and who-used-it, so an unused-looking card is not mistaken for no work.
+    expect(screen.getByText("Last 7 days, tokens per day")).toBeTruthy();
+  });
+
+  it("shows an Ollama card's real spend and the price source when its runs are priced", async () => {
+    card({
+      ...base,
+      source: { id: "s2", name: "Ollama Pro", kind: "subscription", provider: "ollama" },
+      totalSpentMicros: 4_250_000,
+      unpricedRuns: { runs: 0, models: [], tokens: 0 },
+      whoUsedIt: { days: 7, totalTokens: 10_000, totalMicros: 4_250_000, agents: [{ id: "a", name: "Freddy", tokens: 10_000, costMicros: 4_250_000, share: 1, engagement: false }], projects: [] },
+    });
+    expect(await screen.findByText("$4.25")).toBeTruthy();
+    expect(screen.getByText(/spent through Boss Man on Ollama Cloud/)).toBeTruthy();
+    expect(screen.getByText(/ollama\.com\/pricing, read 2 Dec 2026/)).toBeTruthy();
+    // "Who used it" names Freddy, the agent on the plan.
+    fireEvent.click(screen.getByText("Who used it, last 7 days"));
+    expect(await screen.findByText("Freddy")).toBeTruthy();
+    // Nothing unpriced, so no "cost not counted" line.
+    expect(screen.queryByText(/cost not counted/)).toBeNull();
   });
 });

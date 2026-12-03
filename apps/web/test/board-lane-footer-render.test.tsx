@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi, type Page } from "./real-page";
@@ -37,9 +37,9 @@ const board = {
   ],
 };
 
-async function open(width: number, height: number, touch: boolean): Promise<Page> {
+async function open(width: number, height: number, touch: boolean, theBoard: unknown = board): Promise<Page> {
   const page = (await browser!.newPage({ viewport: { width, height }, deviceScaleFactor: touch ? 3 : 1, hasTouch: touch, isMobile: touch })) as Page;
-  const api = { ...API, "/api/projects/p1/board": board, "/api/companies": [{ ...(API["/api/companies"] as any[])[0], agents: [{ ...(API["/api/companies"] as any[])[0].agents[0], name: "Bungle - Web Developer" }] }] };
+  const api = { ...API, "/api/projects/p1/board": theBoard, "/api/companies": [{ ...(API["/api/companies"] as any[])[0], agents: [{ ...(API["/api/companies"] as any[])[0].agents[0], name: "Bungle - Web Developer" }] }] };
   await stubApi(page, api);
   await page.goto(`${server!.resolvedUrls.local[0]}#board/p1`, { waitUntil: "networkidle" });
   await page.waitForSelector(".board-scroll .ticket h3", { timeout: 15_000 });
@@ -67,10 +67,16 @@ function measure(page: Page) {
   });
 }
 
+// Render test (BOS-2511): the page is served by Vite with the real src/styles.css, so the geometry below is measured on that stylesheet.
+const stylesCss = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const skip = !browser || !server;
 const sizes: Array<[string, number, number, boolean]> = [["desktop-1440", 1440, 900, false], ["brave-1667-touch", 1667, 724, true], ["phone-380", 380, 800, true]];
 
 describe.skipIf(skip)("board lane header and card footer (BOS-2509, real page)", () => {
+  it("the stylesheet the page loads lets the card foot row wrap", () => {
+    expect(stylesCss).toMatch(/\.ticket \.row \{[^}]*flex-wrap: wrap/);
+  });
+
   for (const [label, w, h, touch] of sizes) {
     it(`${label}: lane name on one line, age unbroken under the title, footer clear of the picture, age shown once`, async () => {
       const page = await open(w, h, touch);
@@ -100,4 +106,47 @@ describe.skipIf(skip)("board lane header and card footer (BOS-2509, real page)",
       }
     }, 60_000);
   }
+
+  // BOS-3432: the age says what it counts as visible text (touch screens have no hover), a card under an hour old reads
+  // "under an hour", and the review lane uses the ticket page's word; an owner-renamed lane keeps its own name.
+  for (const [label, w, h, touch] of sizes) {
+    it(`${label}: card age is visible text with its state, "under an hour", lane named "In review", nothing overflows`, async () => {
+      const young = { ...board, columns: board.columns.map((c) => (c.systemState === "review" ? { ...c, tickets: [card("v2", "review", 8, 0.2), ...c.tickets] } : c)) };
+      const page = await open(w, h, touch, young);
+      try {
+        const dir = process.env.BOSSMAN_SCRATCH;
+        if (dir) {
+          mkdirSync(dir, { recursive: true });
+          await page.screenshot({ path: path.join(dir, `bos-3432-${process.env.BOS_3432_TAG ?? "after"}-${label}.png`), fullPage: false });
+        }
+        const r = await page.evaluate(() => {
+          const lane = Array.from(document.querySelectorAll(".lane-head")).find((x) => /review/i.test(x.querySelector("h2")?.textContent ?? ""))!;
+          const ages = Array.from(document.querySelectorAll(".ticket .state-age")).map((e) => ({ text: e.textContent ?? "", fits: e.getBoundingClientRect().right <= (e.closest(".ticket") as Element).getBoundingClientRect().right + 0.5, wide: e.scrollWidth <= e.clientWidth + 1 }));
+          return { name: lane.querySelector("h2")!.textContent, oldest: lane.querySelector(".lane-oldest")?.textContent ?? "", ages };
+        });
+        expect(r.name).toBe("In review");
+        expect(r.oldest).toBe("oldest 17 h");
+        const texts = r.ages.map((a: { text: string }) => a.text);
+        expect(texts).toContain("under an hour in review");
+        expect(texts).toContain("17 h in review");
+        expect(texts).toContain("4 h in progress");
+        expect(texts).toContain("3 d blocked");
+        for (const a of r.ages) { expect(a.fits, `${a.text} stays inside its card`).toBe(true); expect(a.wide, `${a.text} is not cut off`).toBe(true); }
+      } finally {
+        await page.close();
+      }
+    }, 60_000);
+  }
+
+  it("a lane the owner renamed keeps its own name, and a lane with only a young card says 'oldest under an hour'", async () => {
+    const renamed = { ...board, columns: board.columns.map((c) => (c.systemState === "review" ? { ...c, name: "Needs eyes", tickets: [card("v3", "review", 9, 0.1)] } : c)) };
+    const page = await open(1667, 724, true, renamed);
+    try {
+      const names = await page.evaluate(() => Array.from(document.querySelectorAll(".lane-head")).map((x) => ({ n: x.querySelector("h2")?.textContent ?? "", o: x.querySelector(".lane-oldest")?.textContent ?? "" })));
+      expect(names.find((x: { n: string; o: string }) => x.n === "Needs eyes")?.o).toBe("oldest under an hour");
+      expect(names.some((x: { n: string; o: string }) => x.n === "In review")).toBe(false);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
 });

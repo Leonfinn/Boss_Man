@@ -884,8 +884,16 @@ export const runs = pgTable("runs", {
    * What started the run, in plain words, for runs with no ticket: "nudge", "wiki upkeep",
    * "owner_chat" and so on (the wake's reason). It may name a ticket the run was about
    * without being on it (a nudge that passed one); that link is `runTicketId`.
+   * The scheduler stores it for every run it launches, ticket runs included (BOS-118); only the run list hid it for runs on a
+   * ticket until BOS-3441. `runs wakes` reads it, falling back to the reason on the run's wake row (`wakes.run_id`).
    */
   origin: text("origin"),
+  /**
+   * BOS-3441: whether the run changed anything, worked out when it ended from its own records (run-changes.ts): a ticket move,
+   * a reply, a nudge, a card raised or answered, a commit, a wiki write, a check request, a review. Null: the run has not
+   * ended, ended before this was kept, or its end was never recorded. False is a run that only looked.
+   */
+  changedAnything: boolean("changed_anything"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
@@ -987,7 +995,11 @@ export const costEvents = pgTable(
     basis: costBasis("basis").notNull().default("list_estimate"),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("cost_events_source_time").on(t.fundingSourceId, t.occurredAt)],
+  (t) => [
+    index("cost_events_source_time").on(t.fundingSourceId, t.occurredAt),
+    // BOS-3441: "runs wakes" adds up a window's cost per run; without this every such read scans the whole table.
+    index("cost_events_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 export const quotaSamples = pgTable(
@@ -1026,6 +1038,27 @@ export const providerQuotaReadings = pgTable(
     takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("provider_quota_readings_source_time").on(t.fundingSourceId, t.takenAt)],
+);
+
+/**
+ * One read of a provider's own usage endpoint with the key from Secrets (BOS-3337), per funding source:
+ * the newest row is the figure shown beside Boss Man's own count on the Funding card. The key is never
+ * stored; only the provider's numbers are. Pruned after 30 days like Synthetic's readings.
+ */
+export const providerUsageReadings = pgTable(
+  "provider_usage_readings",
+  {
+    id: id(),
+    fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** What the figure measures: "key" (one API key, all time) or "account" (whole account, all time). */
+    scope: text("scope").notNull(),
+    usedMicros: bigint("used_micros", { mode: "number" }).notNull(),
+    /** The key's spending limit, only when the provider reported one. */
+    limitMicros: bigint("limit_micros", { mode: "number" }),
+    /** When the reading was taken from the provider (not when it was read from this table). */
+    takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("provider_usage_readings_source_time").on(t.fundingSourceId, t.takenAt)],
 );
 
 /** A warning the owner already had about a provider's quota, so the same one isn't repeated (BOS-239). */
@@ -1259,7 +1292,11 @@ export const reviewRequests = pgTable(
     createdAt: createdAt(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
   },
-  (t) => [uniqueIndex("review_requests_slot").on(t.ticketId, t.round, t.kind)],
+  (t) => [
+    uniqueIndex("review_requests_slot").on(t.ticketId, t.round, t.kind),
+    // BOS-3441: the run-end reading looks up "did this reviewer decide a review since the run started".
+    index("review_requests_reviewer_decided").on(t.reviewerAgentId, t.decidedAt),
+  ],
 );
 
 /**
@@ -1430,6 +1467,8 @@ export const checkJobs = pgTable(
     index("check_jobs_ticket").on(t.ticketId, t.queuedAt),
     index("check_jobs_project_tree").on(t.projectId, t.tree),
     index("check_jobs_worker_state").on(t.workerId, t.state),
+    // BOS-3441: the run-end reading looks up "did this agent request a check since the run started".
+    index("check_jobs_requester_queued").on(t.requestedBy, t.queuedAt),
   ],
 );
 
@@ -1705,7 +1744,12 @@ export const ownerChatMessages = pgTable(
     infoAskCardId: uuid("info_ask_card_id"),
     createdAt: createdAt(),
   },
-  (t) => [index("owner_chat_company_time").on(t.companyId, t.createdAt), index("owner_chat_agent_time").on(t.agentId, t.createdAt)],
+  (t) => [
+    index("owner_chat_company_time").on(t.companyId, t.createdAt),
+    index("owner_chat_agent_time").on(t.agentId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run answer in the chat" by run id.
+    index("owner_chat_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /**
@@ -1824,7 +1868,11 @@ export const ticketMessages = pgTable(
     delivery: text("delivery"),
     createdAt: createdAt(),
   },
-  (t) => [index("ticket_messages_ticket_time").on(t.ticketId, t.createdAt)],
+  (t) => [
+    index("ticket_messages_ticket_time").on(t.ticketId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run reply" by run id.
+    index("ticket_messages_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /**
@@ -2145,7 +2193,11 @@ export const wikiRevisions = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
-  (t) => [index("wiki_revisions_page_time").on(t.pageId, t.createdAt)],
+  (t) => [
+    index("wiki_revisions_page_time").on(t.pageId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run write a page" by run id.
+    index("wiki_revisions_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /** Per company: optional semantic wiki search. Off by default; the API key is a secret in the encrypted store. */
@@ -2248,7 +2300,12 @@ export const ticketArtifacts = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
-  (t) => [index("ticket_artifacts_ticket").on(t.ticketId), uniqueIndex("ticket_artifacts_one_page").on(t.ticketId, t.wikiPageId)],
+  (t) => [
+    index("ticket_artifacts_ticket").on(t.ticketId),
+    uniqueIndex("ticket_artifacts_one_page").on(t.ticketId, t.wikiPageId),
+    // BOS-3441: the run-end reading looks up "did this run attach something" by run id.
+    index("ticket_artifacts_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /** A short log of what changed in a company, for the brief every agent gets at a wake (R83). */
@@ -2273,6 +2330,8 @@ export const activity = pgTable(
     index("activity_company_at").on(t.companyId, t.at),
     // A ticket's merge-line timeline (BOS-769): each event reads the ticket's last row to close an open hold.
     index("activity_merge_line").on(t.ticketId, t.at).where(sql`${t.kind} = 'merge_line'`),
+    // A run's cost read asks whether a cost event was lost (BOS-3313), by the run id inside the detail.
+    index("activity_run_cost_lost").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_cost_lost'`),
   ],
 );
 
@@ -2338,7 +2397,12 @@ export const watchdogActions = pgTable(
     undoneByActionId: uuid("undone_by_action_id"),
     createdAt: createdAt(),
   },
-  (t) => [index("watchdog_actions_company_at").on(t.companyId, t.createdAt), index("watchdog_actions_ticket").on(t.ticketId)],
+  (t) => [
+    index("watchdog_actions_company_at").on(t.companyId, t.createdAt),
+    index("watchdog_actions_ticket").on(t.ticketId),
+    // BOS-3441: the run-end reading looks up "did this run act as Scrum Master" by run id.
+    index("watchdog_actions_run").on(t.actorRunId).where(sql`${t.actorRunId} is not null`),
+  ],
 );
 
 // ---------- Skills (R71) ----------
@@ -2466,6 +2530,26 @@ export const mcpServers = pgTable(
     createdAt: createdAt(),
   },
   (t) => [uniqueIndex("mcp_servers_company_name").on(t.companyId, t.name)],
+);
+
+/**
+ * BOS-3267: an extra home-network address (host:port) the owner opened for one company's runners, beside the tool servers
+ * and git hosts Boss Man opens by itself. One row per host:port. Owner-written only, never part of a company package.
+ */
+export const companyNetworkExtras = pgTable(
+  "company_network_extras",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** host:port, as the launcher takes it (checked by services/netguard-extras.ts). */
+    address: text("address").notNull(),
+    /** The owner's own words on what it is ("TrueNAS API"), 80 characters at most. */
+    note: text("note").notNull().default(""),
+    /** The address resolved to private addresses only when it was added, so the guard keeps them for it (the tool server rule, BOS-708). */
+    allowPrivate: boolean("allow_private").notNull().default(false),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex("company_network_extras_company_address").on(t.companyId, t.address)],
 );
 
 /** The picture the owner uploaded for an agent: png, jpeg or webp bytes, checked on upload. Kept apart so agent rows stay small. */

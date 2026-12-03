@@ -87,6 +87,7 @@ reads:
   - /api/companies/:id/dashboard
   - /api/companies/:id/import-checklist
   - /api/companies/:id/merge-queue
+  - /api/companies/:id/models
   - /api/companies/:id/setup-checklist
   - /api/companies/:id/skill-proposals/:id
   - /api/companies/:id/start-block
@@ -351,6 +352,7 @@ reads:
 ## #/settings/<company>/server
 sections: 
   - Allowed automatically
+  - Extra addresses for a company
   - Extra lines from your.env
   - Facts only you can give
   - Network guard
@@ -362,6 +364,7 @@ reads:
   - /api/health
   - /api/host-facts
   - /api/netguard-allow
+  - /api/netguard-extras
 
 ## #/settings/<company>/team
 sections: 

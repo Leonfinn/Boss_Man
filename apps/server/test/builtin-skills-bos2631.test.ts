@@ -14,7 +14,12 @@ import { openPglite } from "../src/db/client.js";
 import { agents, agentSkills, decisions, runs, skills } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { exportCompany } from "../src/services/company-export.js";
-import { BUILTIN_SKILL_NAMES, BUILTIN_SKILLS } from "../src/services/builtin-skills.js";
+import { BUILTIN_SKILLS, skillTemplates } from "../src/services/builtin-skills.js";
+
+// BOS-3259 added the starter lesson skills, so a company's library holds every ungated built-in (the three product-manager
+// skills and the five lesson skills), and a product manager holds the three plus the two lesson skills its template names.
+const BUILTIN_SKILL_NAMES = BUILTIN_SKILLS.filter((s) => !s.when).map((s) => s.name);
+const PM_SKILL_NAMES = BUILTIN_SKILLS.filter((s) => !s.when && skillTemplates(s).includes("product-manager")).map((s) => s.name);
 import { seedBuiltins, skillsForRun } from "../src/services/skills.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -71,7 +76,7 @@ describe("built-in product-manager skills (BOS-2631)", () => {
       "pm-roadmap-and-portal": "506937bc26b5abece2fe668699567dc72bd395df7e6cbb471bbdc114fe3834b4",
       "pm-milestones": "72f3cca8f63202f934956d71a0f2aad88a3d3d06f5d748e8cc2a659769f314a4",
     };
-    for (const skill of BUILTIN_SKILLS) {
+    for (const skill of BUILTIN_SKILLS.filter((s) => s.template === "product-manager")) {
       const md = skill.files.find((f) => f.path === "SKILL.md")!;
       expect(createHash("sha256").update(Buffer.from(md.content, "base64")).digest("hex"), skill.name).toBe(installed[skill.name]);
     }
@@ -94,13 +99,13 @@ describe("built-in product-manager skills (BOS-2631)", () => {
     const pm = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Pip", template: "product-manager" })).json() as { id: string };
     // The first run loads them, even though nobody opened the Skills page or gave anything.
     const forRun = await skillsForRun(c.db, pm.id);
-    expect(forRun.give.map((s) => s.name).sort()).toEqual([...BUILTIN_SKILL_NAMES].sort());
+    expect(forRun.give.map((s) => s.name).sort()).toEqual([...PM_SKILL_NAMES].sort());
     const rows = await c.db.select().from(skills).where(eq(skills.companyId, c.company.id));
     expect(rows.map((r) => r.name).sort()).toEqual([...BUILTIN_SKILL_NAMES].sort());
     expect(rows.every((r) => r.source === "builtin")).toBe(true);
     // Listed on the Skills page for the owner, labelled as built in.
     const list = (await c.req("GET", `/api/companies/${c.company.id}/skills`)).json() as Array<{ name: string; source: string; agents: Array<{ name: string }> }>;
-    expect(list.filter((s) => BUILTIN_SKILL_NAMES.includes(s.name))).toHaveLength(3);
+    expect(list.filter((s) => BUILTIN_SKILL_NAMES.includes(s.name))).toHaveLength(BUILTIN_SKILL_NAMES.length);
     expect(list.find((s) => s.name === "pm-milestones")!.agents.map((a) => a.name)).toEqual(["Pip"]);
   });
 
@@ -119,7 +124,7 @@ describe("built-in product-manager skills (BOS-2631)", () => {
     expect((await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Hire" })).statusCode).toBe(200);
     const [pip] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.name, "Pip")));
     const held = await c.db.select({ name: skills.name }).from(agentSkills).innerJoin(skills, eq(skills.id, agentSkills.skillId)).where(eq(agentSkills.agentId, pip!.id));
-    expect(held.map((h) => h.name).sort()).toEqual([...BUILTIN_SKILL_NAMES].sort());
+    expect(held.map((h) => h.name).sort()).toEqual([...PM_SKILL_NAMES].sort());
   });
 
   it("an existing company's CEO can give a built-in with skills give, with no proposal", async () => {
@@ -151,9 +156,9 @@ describe("built-in product-manager skills (BOS-2631)", () => {
     await seedBuiltins(c.db, c.company.id);
     const pm = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Pip", template: "product-manager" })).json() as { id: string };
     const held = await c.db.select({ name: skills.name }).from(agentSkills).innerJoin(skills, eq(skills.id, agentSkills.skillId)).where(eq(agentSkills.agentId, pm.id));
-    expect(held.map((h) => h.name).sort()).toEqual([...BUILTIN_SKILL_NAMES].sort());
+    expect(held.map((h) => h.name).sort()).toEqual([...PM_SKILL_NAMES].sort());
     // And its first run loads them.
-    expect((await skillsForRun(c.db, pm.id)).give.map((s) => s.name).sort()).toEqual([...BUILTIN_SKILL_NAMES].sort());
+    expect((await skillsForRun(c.db, pm.id)).give.map((s) => s.name).sort()).toEqual([...PM_SKILL_NAMES].sort());
   });
 
   it("a company package cannot relabel a skill as built in, so a built-in can never be smuggled in", async () => {

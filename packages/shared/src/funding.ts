@@ -360,6 +360,17 @@ export function connectValueHint(option: ConnectOption): string | null {
   return option.secret && option.valueStarts ? `${option.secret.kind === "claude_oauth_token" ? "The token" : "The key"} starts with "${shownStart(option.valueStarts)}".` : null;
 }
 
+/**
+ * What a new Synthetic subscription does once its weekly allowance is used (BOS-3424). Synthetic tracks use by
+ * its weekly credits, and the account may carry paid top-up credit, so a Synthetic plan carries on past 100% by
+ * default: `urgent` holds routine work at the hold level, keeps chats and reviews running and spends top-up
+ * credit on urgent tickets. The owner can choose "pause" or "all" on the Funding page. Other plans keep the
+ * server's own default (pause). Null when the kind is not a Synthetic plan.
+ */
+export function defaultQuotaOverage(kind: string, provider: string): "pause" | "urgent" | "all" | null {
+  return kind === "subscription" && provider === "synthetic" ? "urgent" : null;
+}
+
 /** A subscription is a Claude, ChatGPT, Ollama Cloud, Synthetic or Google AI plan, so only those providers can have one. */
 export function fundingComboError(kind: string, provider: string): string | null {
   if (kind === "subscription" && provider !== "anthropic" && provider !== "openai" && provider !== "ollama" && provider !== "synthetic" && provider !== "google") return "A subscription can only be Anthropic (Claude Pro/Max), OpenAI (ChatGPT plan), Ollama (Ollama Cloud plan), Synthetic (standard plan) or Google (Google AI plan, through Antigravity). Use an API kind for this provider.";
@@ -367,6 +378,58 @@ export function fundingComboError(kind: string, provider: string): string | null
   if (provider === "google" && kind !== "subscription") return "Google can only be added as a subscription: agents run on it through Google's own Antigravity tool, signed in on the runner.";
   return null;
 }
+
+/** A funding source as the automatic "paid from" pick needs it: who it pays, and which models it can run. */
+export type FundingFit = {
+  id: string;
+  name: string;
+  kind: string;
+  provider: string;
+  /** Position in the owner's ordered accounts (1 = first, BOS-383); null when not in the list. */
+  fallbackRank?: number | null;
+  /** Whether this source is the runner's reported models' own account (it may pay for any model of its provider). */
+  accountsForModels?: boolean;
+  /** The models an API key has listed; undefined or empty when the list isn't known, so the fit can't be judged here. */
+  models?: string[];
+};
+
+/**
+ * The funding sources that can pay for this model (BOS-3335), in the order the owner would pick them.
+ * The rule is the same one validateModelConfig and modelFitProblem use (BOS-477): a source whose provider
+ * serves the model (Anthropic → Claude, Synthetic → its own, and so on), or a source whose reported model
+ * list has it (a gateway, Bedrock, Foundry, a Kinetic key). The current source comes first when it fits,
+ * then the runner's reported-model account, then a subscription (a plan, no extra cost) by account order,
+ * then the rest by name. Empty means no source can pay for this model.
+ */
+export function fitsFundingSources(harness: string, model: string, sources: readonly FundingFit[], currentId?: string | null): FundingFit[] {
+  if (!model.trim()) return [];
+  const fits = (s: FundingFit) => {
+    const listed = s.models ?? [];
+    // A known model list judges it: the model must be on it (Infinite mode is offered on top, BOS-279).
+    if (listed.length) return listed.includes(model) || (s.provider === "synthetic" && isInfiniteModel(model));
+    // No list to judge by: the provider's own rule (modelFitProblem) decides a bare ID.
+    return modelFitProblem(harness, s.provider, model) === null;
+  };
+  const ranked = sources.filter(fits);
+  const order = (s: FundingFit) => (s.id === currentId ? 0 : s.accountsForModels ? 1 : s.kind === "subscription" ? 2 : 3);
+  return [...ranked].sort((a, b) => order(a) - order(b) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name));
+}
+
+/**
+ * The line under "Paid from" on a form (BOS-3335): the only source, the changed one, or that none fits.
+ * Plain words, no company names; `picked` is the source it would use now, `before` the source already set.
+ */
+export function fundingPickLine(fits: readonly FundingFit[], picked: FundingFit | null, before: FundingFit | null, model: string): string {
+  if (!model.trim()) return "";
+  if (!fits.length) return "No funding source can pay for this model. Add one in Settings → Funding, or pick another model.";
+  if (!picked) return "";
+  if (before && before.id === picked.id) return fits.length === 1 ? `Paid from: ${picked.name}, the only source for this model.` : `Paid from: ${picked.name}.`;
+  if (before) return `Paid from changed: ${before.name} → ${picked.name}.`;
+  return fits.length === 1 ? `Paid from: ${picked.name}, the only source for this model.` : `Paid from: ${picked.name}.`;
+}
+
+/** Whether moving to this source goes from a subscription (a plan) to a pay-as-you-go one (API credit), which the owner must confirm (BOS-3335). */
+export const movesToPayAsYouGo = (before: FundingFit | null, after: FundingFit | null): boolean => before?.kind === "subscription" && after?.kind !== "subscription" && !!after;
 
 /**
  * Synthetic's Infinite mode (BOS-279, Big plan): the model alias `infinite:small:vision` doesn't spend the

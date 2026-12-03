@@ -120,14 +120,17 @@ describe("a main fix that keeps failing wakes the CEO once with quarantine-or-re
     const c = (ctx = await setup());
     const fixId = await c.fix({ suspects: [suspect] });
     await c.approved("Web change", ["apps/web/src/page.tsx"]);
-    const sentBack = () => tellCeoLineHolderSentBack(c.db, (agentId, input) => c.wake({ agentId, ...input }), { id: fixId, companyId: c.company.id, assigneeAgentId: c.dev.id }, "GitHub CI failed");
+    // BOS-3247: each send-back is raised as a fault of kind line-holder-sent-back (one card per ticket, the ledger folds the repeats).
+    const faults: Array<{ kind: string; subject: string; words: string }> = [];
+    const sentBack = () =>
+      tellCeoLineHolderSentBack(c.db, async (kind, f) => (faults.push({ kind, subject: f.subject, words: String(f.ref.words) }), { id: "card" }), { id: fixId, companyId: c.company.id, assigneeAgentId: c.dev.id }, "GitHub CI failed");
     for (let i = 0; i < 3; i++) expect(await sentBack()).toBe(true);
-    expect(c.wakes.map((w) => w.agentId)).toEqual([c.ceo.id, c.ceo.id, c.ceo.id]);
-    expect(c.wakes[0]!.note).not.toContain("Quarantine");
-    expect(c.wakes[1]!.note).toContain("sent back 2 times");
-    expect(c.wakes[1]!.note).toContain("Quarantine: set the failing test aside");
-    expect(c.wakes[1]!.note).toContain(`Or revert ${"c".repeat(8)} "Merge test change" (changed test/page.test.tsx)`);
-    expect(c.wakes[2]!.note).not.toContain("Quarantine");
+    expect(faults.map((w) => [w.kind, w.subject])).toEqual([["line-holder-sent-back", fixId], ["line-holder-sent-back", fixId], ["line-holder-sent-back", fixId]]);
+    expect(faults[0]!.words).not.toContain("Quarantine");
+    expect(faults[1]!.words).toContain("sent back 2 times");
+    expect(faults[1]!.words).toContain("Quarantine: set the failing test aside");
+    expect(faults[1]!.words).toContain(`Or revert ${"c".repeat(8)} "Merge test change" (changed test/page.test.tsx)`);
+    expect(faults[2]!.words).not.toContain("Quarantine");
     // The 2-hour sweep finds it already escalated: still one choice in all.
     const later = new Date(Date.now() + 3 * HOUR);
     expect(await escalateStuckLineHolders(c.db, later, c.wake)).toBe(0);

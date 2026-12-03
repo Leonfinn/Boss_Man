@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus } from "../api";
 import { usePoll } from "../hooks";
-import { GOOGLE_NO_CREDITS, isMadeUpReading, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -43,10 +43,30 @@ function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][strin
   );
 }
 
+/**
+ * The runs this source paid for whose model has no price, so their cost is not counted (BOS-3377, BOS-3208). Without this
+ * an unpriced provider's card reads as a bare $0.00 and a full bar, as if nothing was used. The owner banner names the
+ * models; it is never a guess at a price. It applies to every provider, not only Ollama.
+ */
+function UnpricedRuns({ s }: { s: FundingStatus }) {
+  const u = s.unpricedRuns;
+  if (!u || u.runs <= 0) return null;
+  const models = u.models.join(", ");
+  const tokens = u.tokens > 0 ? ` (${compact(u.tokens)} tokens)` : "";
+  return (
+    <span role="status" style={{ fontSize: 13, color: "var(--amber-ink)" }}>
+      {u.runs} run{u.runs === 1 ? "" : "s"}, no price known for {models}: cost not counted{tokens}.
+    </span>
+  );
+}
+
 /** Use per day over the last week (R78): tokens on a subscription, money otherwise. */
 function Daily({ s }: { s: FundingStatus }) {
-  if (!s.daily.some((d) => d.runs > 0 || d.costMicros > 0)) return null;
   const sub = s.source.kind === "subscription";
+  const lost = s.notRecorded && s.notRecorded.runs > 0 ? s.notRecorded : null;
+  if (!s.daily.some((d) => d.runs > 0 || d.costMicros > 0)) {
+    return lost ? <NotRecorded lost={lost} sub={sub} /> : null;
+  }
   const value = (d: FundingStatus["daily"][number]) => (sub ? d.inputTokens + d.outputTokens : d.costMicros);
   const top = Math.max(1, ...s.daily.map(value));
   return (
@@ -70,7 +90,21 @@ function Daily({ s }: { s: FundingStatus }) {
           );
         })}
       </ul>
+      <span className="muted" style={{ fontSize: 12 }}>
+        Counts the runs this account served. Days follow the server's time zone{s.timeZone ? ` (${s.timeZone})` : ""}.
+      </span>
+      {lost && <NotRecorded lost={lost} sub={sub} />}
     </figure>
+  );
+}
+
+/** Runs no record ties to an account: kept out of the bars and totals, never counted on the agent's setting (BOS-3385). */
+function NotRecorded({ lost, sub }: { lost: { runs: number; tokens: number }; sub: boolean }) {
+  return (
+    <span className="muted" style={{ fontSize: 12 }}>
+      Account not recorded: {lost.runs} run{lost.runs === 1 ? "" : "s"}
+      {sub && lost.tokens > 0 ? `, ${compact(lost.tokens)} tokens` : ""} in the last 7 days, set to pay from this account but not counted above.
+    </span>
   );
 }
 
@@ -529,7 +563,29 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
   );
 }
 
-function SourceCard({ s }: { s: FundingStatus }) {
+/** The provider's own name for its usage figure (BOS-3337): "OpenRouter says: $x used". */
+const providerName = (p: string) => (p === "openrouter" ? "OpenRouter" : p.charAt(0).toUpperCase() + p.slice(1));
+
+/**
+ * The provider's own read-only figure beside Boss Man's count (BOS-3337). It is never the same period:
+ * a key endpoint reports the key's all-time usage and a credits endpoint the account's, so the line says
+ * which, and the card never reads it as this cycle's spend. A key with a spending limit says how much is
+ * left of it.
+ */
+function ProviderUsageLine({ s }: { s: FundingStatus }) {
+  const u = s.providerUsage;
+  if (!u) return null;
+  const name = providerName(s.source.provider);
+  const what = u.scope === "account" ? "your whole account, all time" : "this API key, all time";
+  return (
+    <span className="muted" style={{ fontSize: 12 }} data-testid="provider-usage-line">
+      {name} says: {usd(u.usedMicros)} used ({what}
+      {u.limitMicros !== null ? `, of a ${usd(u.limitMicros)} limit on the key` : ""}; as of {ago(u.ageSeconds) || "now"}). It isn't the same period as Boss Man's figure above.
+    </span>
+  );
+}
+
+export function SourceCard({ s }: { s: FundingStatus }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
     <section className="card source-card" aria-labelledby={`fs-${s.source.id}`}>
@@ -602,14 +658,23 @@ function SourceCard({ s }: { s: FundingStatus }) {
           );
         })
       ) : s.source.kind === "subscription" ? (
-        // A subscription isn't paid per run, so there's no money to show; its quota appears after its first run.
-        <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
+        // A subscription isn't paid per run. Ollama Cloud's plan includes a dollar allowance of usage credits, so its
+        // spend through Boss Man is real money; any other plan's figure is its own (tokens below, quota when it reports).
+        s.source.provider === "ollama" ? (
+          <span className="big">
+            {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
+          </span>
+        ) : (
+          <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
+        )
       ) : (
         <span className="big">
           {usd(s.totalSpentMicros)} <small>spent through Boss Man</small>
         </span>
       )}
+      <ProviderUsageLine s={s} />
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
+      <UnpricedRuns s={s} />
       <Daily s={s} />
       <ByCompany s={s} />
       <WhoUsedIt s={s} />
@@ -628,6 +693,16 @@ function SourceCard({ s }: { s: FundingStatus }) {
           {ownerTerm("wiki-search-embeddings")?.meaning} {ownerTerm("permission-second-opinion")?.meaning}
         </span>
       )}
+      {s.source.provider === "ollama" && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
+          bill. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
+          <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">
+            ollama.com
+          </a>
+          .
+        </span>
+      )}
     </section>
   );
 }
@@ -637,8 +712,8 @@ export function FundingCards() {
   const sources = usePoll(
     async (signal) => {
       const list = await api<FundingSource[]>("/api/funding-sources", { signal });
-      const tz = encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone);
-      return Promise.all(list.map((s) => api<FundingStatus>(`/api/funding-sources/${s.id}/status?tz=${tz}`, { signal })));
+      // No zone sent: the server cuts the days in its own zone and says which (BOS-3385).
+      return Promise.all(list.map((s) => api<FundingStatus>(`/api/funding-sources/${s.id}/status`, { signal })));
     },
     30_000,
     "sources-status",
@@ -689,6 +764,11 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
                     <td>{b.policy.windowKind.replace(/_/g, " ")}</td>
                     <td className="mono" style={{ color: b.status.state === "ok" ? undefined : "var(--amber-ink)" }}>
                       {usd(b.status.usedMicros)} / {usd(b.status.limitMicros)} · {pct(b.status.fractionUsed)}
+                      {b.status.unpriced && b.status.unpriced.runs > 0 && (
+                        <div className="muted" style={{ fontSize: 12, color: "var(--amber-ink)", marginTop: 2 }}>
+                          Not measurable for {b.status.unpriced.runs} {b.status.unpriced.runs === 1 ? "run" : "runs"}: no price known for {b.status.unpriced.models.join(", ") || "a model"}, so their cost isn't counted.
+                        </div>
+                      )}
                     </td>
                     <td>{b.policy.onLimit === "pause" ? "Pause" : "Ask me"}</td>
                   </tr>

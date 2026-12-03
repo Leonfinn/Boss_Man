@@ -17,6 +17,7 @@ import { SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { leftLineSince, lineEvent, type CheckWay } from "./merge-line.js";
 import { tellCeoLineHolderSentBack } from "./line-holder.js";
+import { logFailureKey } from "./check-failure-key.js";
 import { landingTurns } from "./landing-turn.js";
 import { checkNeverFinished, checkQueueStuck, checkWaitedForLock, FULL_CHECK_NEXT, gateBounceRecord, INFRA_CAUSE_TEXT, INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, MERGE_ACTIVITY_MS, MERGE_WAIT_MS, NOTHING_CHANGED, ReviewError, RUNNER_WAIT_MS, type CarriedInfo, type InfraCause, type LandOptions } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -69,7 +70,7 @@ export type MergeAttempt = {
 };
 
 export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown }> {
-  const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, afterMergeLeft, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, refuseIfHeld } = ctx;
+  const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, afterMergeLeft, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
   const { t, repoUrl, defaultBranch, verifyCommand, deepVerifyCommand, landing, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
   // An answer to an older "merge stuck" ask can arrive after the ticket merged: nothing to do again.
   if (t.systemState === "done") return { outcome: "done", delivered: null, detail: { note: "It was already finished, so nothing ran again." } };
@@ -128,7 +129,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const sendBack = async (text: string, reason: string, what?: string) => {
     await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
     const delivered = await tellAgent({ ...t, systemState: "in_progress" }, text, reason, causedByRunId);
-    await tellCeoLineHolderSentBack(db, reviewState.wake, t, what ?? reason);
+    await tellCeoLineHolderSentBack(db, deps.fault, t, what ?? reason);
     return delivered;
   };
   // BOS-1723: the bounce's record in the ticket's conversation, kept after the wake note is gone. Never stops the bounce.
@@ -362,6 +363,13 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     // is the gate's until that fix is in force, so the ticket stays approved and held, not sent back or counted.
     const waiting = await holdForWaits(ticketId);
     if (waiting) throw waiting;
+    // BOS-3247: the same failing line on other tickets whose branches don't touch what it names is one fault for the infra
+    // engineer, not this author's to chase: hold the ticket on it (tried again when it closes) instead of sending it back.
+    const failKey = logFailureKey(v.output);
+    if (failKey) {
+      const shared = await holdForSharedFailure(ticketId, { ...failKey, source: "gate_check", ...(v.keptLog ? { jobId: v.keptLog.jobId } : {}) });
+      if (shared) throw shared;
+    }
     // The same failing check again and again means the agent is going round in circles (R50).
     const loop = await deps.loops.failure({ companyId: t.companyId, ticketId, agentId: t.assigneeAgentId, text: v.timedOut ? `timeout: ${command}` : v.output, what: "The check" });
     const facts = checkFailureFacts(v.output);

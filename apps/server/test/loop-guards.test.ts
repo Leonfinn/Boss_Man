@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, like } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { DIFFERENT_APPROACH, loopGuards } from "../src/services/loop-guards.js";
 import { kindRow } from "../src/services/alert-kinds.js";
-import { budgetPolicies, costEvents, decisions, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { agents, budgetPolicies, costEvents, decisions, fundingSources, runners, runs, tickets, wakes } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -98,9 +98,12 @@ describe("circular failures (R50)", () => {
   });
 });
 
-describe("a refused Claude token (BOS-2825)", () => {
-  // The guards alone, with a stub that records what would reach the alert ladder and who it names as the account.
-  async function guardRuns(texts: string[], source: { id: string; name: string; provider?: string } | null) {
+describe("a refused Claude token (BOS-2825) and the account an alert names (BOS-3395)", () => {
+  type Account = { name: string; provider: "anthropic" | "openai" };
+  // The guards alone, with a stub that records what would reach the alert ladder and who it names as the account. Each
+  // failure is a real run stored on `served` (or with no account of its own when `served` is null); `moveTo` then sets the
+  // agent's own account to another one before the failures are recorded, as an owner does after a run has failed.
+  async function guardRuns(texts: string[], served: Account | null, moveTo?: Account) {
     const { db, close } = await openPglite();
     const raised: Array<Record<string, unknown>> = [];
     const c = (await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" })).app;
@@ -108,35 +111,58 @@ describe("a refused Claude token (BOS-2825)", () => {
     const cookie = `bm_session=${s.cookies.find((x) => x.name === "bm_session")!.value}`;
     const { company } = (await c.inject({ method: "POST", url: "/api/companies", headers: { cookie }, payload: { name: "App Co" } })).json();
     const agentId = (await c.inject({ method: "POST", url: `/api/companies/${company.id}/agents`, headers: { cookie }, payload: { name: "Engineer" } })).json().id;
-    const loops = loopGuards(db, { alert: async (input) => (raised.push(input as unknown as Record<string, unknown>), { id: "card" }), fundingSourceFor: async () => source });
-    for (const text of texts) await loops.failure({ companyId: company.id, ticketId: null, agentId, text, what: "An agent run" });
+    const account = async (a: Account) => (await db.insert(fundingSources).values({ name: a.name, kind: "subscription", provider: a.provider }).returning({ id: fundingSources.id }))[0]!.id;
+    const servedId = served ? await account(served) : null;
+    const movedId = moveTo ? await account(moveTo) : null;
+    const runIds: string[] = [];
+    for (let i = 0; i < texts.length; i++) runIds.push((await db.insert(runs).values({ companyId: company.id, agentId, fundingSourceId: servedId }).returning({ id: runs.id }))[0]!.id);
+    await db.update(agents).set({ fundingSourceId: movedId ?? servedId }).where(eq(agents.id, agentId));
+    const loops = loopGuards(db, { alert: async (input) => (raised.push(input as unknown as Record<string, unknown>), { id: "card" }) });
+    for (const [i, text] of texts.entries()) await loops.failure({ companyId: company.id, ticketId: null, agentId, runId: runIds[i]!, text, what: "An agent run" });
     await c.close();
     await close();
-    return raised;
+    return { raised, servedId, movedId };
   }
-  const CLAUDE = { id: "fs-claude", name: "App Co Claude" };
+  const CLAUDE: Account = { name: "App Co Claude", provider: "anthropic" };
+
+  it("names the account stored on the failing run, not the one the agent is set to by the time the alert is raised (BOS-3395)", async () => {
+    const limit = "App Co Claude: weekly limit reached";
+    const { raised, servedId, movedId } = await guardRuns([limit, limit, limit], CLAUDE, { name: "Second Claude", provider: "anthropic" });
+    expect(movedId).not.toBeNull();
+    expect(raised).toHaveLength(1);
+    expect(raised[0]!.kind).toBe("account_limit");
+    expect(raised[0]!.cause).toMatchObject({ account: { fundingSourceId: servedId, name: "App Co Claude" } });
+    expect((raised[0]!.cause as { account: { fundingSourceId: string } }).account.fundingSourceId).not.toBe(movedId);
+  });
+
+  it("a run with no record of an account is not given the agent's setting: the card is the company's (BOS-3395)", async () => {
+    const limit = "Some Account: weekly limit reached";
+    const { raised, movedId } = await guardRuns([limit, limit, limit], null, { name: "Second Claude", provider: "anthropic" });
+    expect(movedId).not.toBeNull();
+    expect(raised[0]!.cause).toMatchObject({ account: { fundingSourceId: "company", name: "Some Account" } });
+  });
 
   it("reads as a refused token with the two steps, not as a usage limit", async () => {
-    const raised = await guardRuns(["App Co Claude: invalid api key: authentication failed", "App Co Claude: invalid api key: authentication failed", "App Co Claude: invalid api key: authentication failed"], CLAUDE);
+    const { raised, servedId } = await guardRuns(["App Co Claude: invalid api key: authentication failed", "App Co Claude: invalid api key: authentication failed", "App Co Claude: invalid api key: authentication failed"], CLAUDE);
     expect(raised).toHaveLength(1);
     const q = String(raised[0]!.question);
     expect(q).toContain("Claude refused the account's token: make a new one and paste it in Settings → Secrets → Add, choose Claude setup-token");
     expect(q).toContain("isn't a usage limit and waiting won't clear it");
     expect(q).not.toContain("usage limit or auth error");
-    expect(raised[0]!.cause).toMatchObject({ account: { auth: true, fundingSourceId: "fs-claude" } });
+    expect(raised[0]!.cause).toMatchObject({ account: { auth: true, fundingSourceId: servedId } });
   });
 
   it("keeps the usage-limit words for a real limit on the same account", async () => {
-    const raised = await guardRuns(["App Co Claude: weekly limit reached", "App Co Claude: weekly limit reached", "App Co Claude: weekly limit reached"], CLAUDE);
+    const { raised, servedId } = await guardRuns(["App Co Claude: weekly limit reached", "App Co Claude: weekly limit reached", "App Co Claude: weekly limit reached"], CLAUDE);
     const q = String(raised[0]!.question);
     expect(q).not.toContain("Claude refused the account's token");
     expect(q).toContain("Last output:");
-    expect(raised[0]!.cause).toMatchObject({ account: { window: "the weekly limit", fundingSourceId: "fs-claude" } });
+    expect(raised[0]!.cause).toMatchObject({ account: { window: "the weekly limit", fundingSourceId: servedId } });
     expect((raised[0]!.cause as { account: { auth?: boolean } }).account.auth).toBeUndefined();
   });
 
   it("keeps the plain auth wording for an account that isn't Claude's", async () => {
-    const raised = await guardRuns(["OpenAI Pro: invalid api key", "OpenAI Pro: invalid api key", "OpenAI Pro: invalid api key"], { id: "fs-openai", name: "OpenAI Pro", provider: "openai" });
+    const { raised } = await guardRuns(["OpenAI Pro: invalid api key", "OpenAI Pro: invalid api key", "OpenAI Pro: invalid api key"], { name: "OpenAI Pro", provider: "openai" });
     expect(String(raised[0]!.question)).not.toContain("Claude refused the account's token");
   });
 
@@ -263,6 +289,48 @@ describe("spend caps (R53)", () => {
     await c.db.update(runs).set({ endedAt: new Date() });
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "once more" });
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0, deferred: 1 });
+  });
+});
+
+// BOS-3382: a cap whose agents ran an unpriced model can't be measured by summing priced cost, so it must not read "ok".
+describe("budget caps with unpriced runs (BOS-3382)", () => {
+  const unpriced = (c: Awaited<ReturnType<typeof setup>>, model: string, at = new Date()) =>
+    c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: c.ticket.id, model, inputTokens: 1000, outputTokens: 0, costCheck: "skipped:no_list_price", startedAt: at, endedAt: at });
+
+  it("a project cap whose agents have unpriced runs reports 'not measurable for N runs', and a priced run over the cap still trips it", async () => {
+    const c = (ctx = await setup());
+    await c.req("POST", "/api/budget-policies", { scopeKind: "project", scopeId: c.project.id, windowKind: "calendar_month", limitUsd: 5, onLimit: "pause" });
+    // Two runs on a model no one prices, in this month's window.
+    await unpriced(c, "brand-new-model");
+    await unpriced(c, "brand-new-model");
+    let row = ((await c.req("GET", "/api/budgets")).json() as Array<{ status: { state: string; action: string | null; unpriced?: { runs: number; models: string[] } } }>)[0]!;
+    expect(row.status.state).toBe("not measurable");
+    expect(row.status.action).toBeNull();
+    expect(row.status.unpriced).toEqual({ runs: 2, models: ["brand-new-model"] });
+
+    // Priced spend over the cap still trips it: the priced sum outranks "not measurable".
+    const fs = (await c.req("POST", "/api/funding-sources", { name: "API", kind: "api_payg", provider: "anthropic" })).json();
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId: c.ticket.id, endedAt: new Date() });
+    await c.db.insert(costEvents).values({ fundingSourceId: fs.id, companyId: c.company.id, projectId: c.project.id, runId, costMicros: 6_000_000 });
+    row = ((await c.req("GET", "/api/budgets")).json() as Array<{ status: { state: string; action: string | null } }>)[0]!;
+    expect(row.status).toMatchObject({ state: "exceeded", action: "pause" });
+  });
+
+  it("raises the 'not measurable' card once per cap and window, to the CEO first", async () => {
+    const c = (ctx = await setup());
+    await c.req("POST", "/api/budget-policies", { scopeKind: "project", scopeId: c.project.id, windowKind: "calendar_month", limitUsd: 5, onLimit: "ask" });
+    await unpriced(c, "brand-new-model");
+    await c.scheduler.slow();
+    const cards = () => c.db.select().from(decisions).where(like(decisions.dedupeKey, "budget-not-measurable:%"));
+    const first = await cards();
+    expect(first).toHaveLength(1);
+    expect(first[0]!.tier).toBe("ceo");
+    expect(String(first[0]!.question)).toContain("can't be measured");
+    expect(String(first[0]!.question)).toContain("1 run used brand-new-model");
+    // A second sweep in the same window raises nothing more.
+    await c.scheduler.slow();
+    expect(await cards()).toHaveLength(1);
   });
 });
 

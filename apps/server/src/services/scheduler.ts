@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { antigravityModelGroup, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, harnessLoadsSkills, currentReportSamples, agentIdentity, BUILT_IN_RULES, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { antigravityModelGroup, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
 import { dueChatReport } from "./chat-report-back.js";
@@ -40,11 +40,13 @@ import type { fundingService } from "./funding.js";
 import type { runnersService } from "./runners.js";
 import { ceoNotesLines } from "./agent-notes.js";
 import { skillsForRun } from "./skills.js";
+import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
+import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, duringUpdate, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
@@ -110,7 +112,7 @@ export const CEO_REPLY_REASON = "ceo reply";
  */
 export const UPDATE_ALERT_REASON = "update alert";
 /** Wakes that start a short reply-lane run (purpose "reply"). */
-export const REPLY_LANE_REASONS: readonly string[] = [CEO_REPLY_REASON, UPDATE_ALERT_REASON];
+export const REPLY_LANE_REASONS: readonly string[] = [CEO_REPLY_REASON, UPDATE_ALERT_REASON, HOST_WARNING_REASON];
 export const isReplyLane = (reason: string) => REPLY_LANE_REASONS.includes(reason);
 export const REPLY_PURPOSE = "reply";
 /** BOS-2088: the prompt line of a run an update hold let through because its ticket is urgent or fixes a live problem. */
@@ -851,7 +853,8 @@ export function schedulerService(
     // rather than the chapter's frozen directive, so a note saved mid-chapter shows on the next run.
     const notes = agent.role === "ceo" ? await ceoNotesLines(db, agent.companyId, agent.id) : [];
     // The built-in rules sit in the trusted prompt, ahead of the brief whose standing rules add to them (BOS-754).
-    const lines = [`You are ${me.who}, working through Boss Man.`, ...me.instructions, ...notes, "", ...BUILT_IN_RULES, "", await buildBrief(db, { companyId: agent.companyId, agentId: agent.id, role: agent.role, since: agent.briefSeenAt, now: briefAt })];
+    // The starter rules (BOS-3259) are built in the same way: every company's generic ones, and the code rules when its purpose turns them on.
+    const lines = [`You are ${me.who}, working through Boss Man.`, ...me.instructions, ...notes, "", ...builtInRulesFor(togglesOf((await readPurpose(db, agent.companyId))?.toggles)), "", await buildBrief(db, { companyId: agent.companyId, agentId: agent.id, role: agent.role, since: agent.briefSeenAt, now: briefAt })];
     const toolServers = await toolServersFor(agent);
     if (toolServers.length)
       lines.push(
@@ -940,6 +943,11 @@ export function schedulerService(
       lines.push(
         "",
         "This is a short run about an update that is waiting (it started while the update holds other work, so keep it short: the swap may happen while you work). Read server_status's updateWaits, decide whether anything needs doing (cancel or go ahead with the update, tell the owner, or nothing), do it, and stop. Don't start other work, edit files or run long commands.",
+      );
+    if (w.reason === HOST_WARNING_REASON)
+      lines.push(
+        "",
+        "This is a short run about a warning on Settings → This host (it may have started while an update holds other work, so keep it short). Read the card named below with the decisions tool, find out what is behind the warning (host facts, server_status, the open tickets), then answer the card with a note saying whether it matters, or open a ticket with the warning's exact key in it. Don't take over other work, edit files or run long commands.",
       );
     if (passedHold.has(w.id)) lines.push("", w.reason === FAILED_UPDATE_REASON ? PASSED_HOLD_FAILED_UPDATE_LINE : PASSED_UPDATE_HOLD_LINE);
     if (w.reason === CEO_REPLY_REASON)
@@ -1101,6 +1109,10 @@ export function schedulerService(
   async function currentHolderInstead(agentId: string, ticketId: string): Promise<string | null> {
     const [t] = await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
     if (!t?.assignee || t.assignee === agentId || t.state === "done") return null;
+    // BOS-3429: the CEO and managers are always reachable. A follow-up comes to one of them before it is assigned (so it holds an
+    // "assigned" wake), but they triage it, they don't work it; refusing the nudge left an agent no way to reach the CEO.
+    const [target] = await db.select({ role: agents.role }).from(agents).where(eq(agents.id, agentId));
+    if (target?.role === "ceo" || target?.role === "manager") return null;
     const [review] = await db.select({ id: reviewRequests.id }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, ticketId), eq(reviewRequests.reviewerAgentId, agentId))).limit(1);
     if (review) return null;
     // Held the ticket once: it was woken as its assignee. A colleague who only worked on it (a helper, a nudged peer) was not.
@@ -1278,7 +1290,7 @@ export function schedulerService(
     // the wrong ticket.
     const origin = w.reason;
     const aboutTicket = onTicket ? null : w.reason === "nudge" ? await ticketNamedIn(w.note, w.companyId) : null;
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? agent.fundingSourceId ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
@@ -1396,6 +1408,59 @@ export function schedulerService(
         context: { type: "budget_limit", policyId: policy.id },
       })
       .onConflictDoNothing();
+  }
+
+  /**
+   * BOS-3382: a cap whose agents ran a model Boss Man has no price for can't be measured by summing priced cost: those
+   * runs add $0, so the cap reads "ok" and can never trip. When a policy's window holds unpriced runs we raise one card
+   * per cap and window (the dedupe key), to the CEO first and on to the owner if unanswered, so it isn't repeated every
+   * sweep. It's a heads-up to put a price on the model; the priced spend is still checked against the cap as usual. The
+   * company is the policy's own owner: a company cap's company, a project cap's project's company, an agent cap's agent's
+   * company, else Boss Man's own (the oldest) for an instance cap.
+   */
+  async function budgetCoverageNotices(t: Date) {
+    let budgets: Awaited<ReturnType<ReturnType<typeof fundingService>["budgetStatuses"]>>;
+    try {
+      budgets = await deps.funding.budgetStatuses(t);
+    } catch {
+      return; // budget admission already fails closed elsewhere; only the notice is skipped here
+    }
+    for (const b of budgets) {
+      const { policy, status } = b;
+      if (!status.unpriced || status.unpriced.runs === 0) continue;
+      const companyId =
+        policy.scopeKind === "company"
+          ? policy.scopeId
+          : policy.scopeKind === "project"
+            ? (await db.select({ c: projects.companyId }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.c
+            : policy.scopeKind === "agent"
+              ? (await db.select({ c: agents.companyId }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.c
+              : (await db.select({ c: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.c;
+      if (!companyId) continue;
+      const named =
+        policy.scopeKind === "instance"
+          ? "The spending cap for all companies"
+          : policy.scopeKind === "company"
+            ? `The spending cap for ${(await db.select({ n: companies.name }).from(companies).where(eq(companies.id, policy.scopeId)))[0]?.n ?? "a company"}`
+            : policy.scopeKind === "project"
+              ? `The spending cap for the project "${(await db.select({ n: projects.name }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.n ?? "?"}"`
+              : `The spending cap for ${(await db.select({ n: agents.name }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.n ?? "an agent"}`;
+      const window = { billing_cycle: "this billing cycle", calendar_month: "this month", rolling_days: `the last ${policy.rollingDays ?? "?"} days`, lifetime: "in total" }[policy.windowKind] ?? policy.windowKind;
+      const models = status.unpriced.models.length ? status.unpriced.models.join(", ") : "a model with no price";
+      await deps.alert(
+        companyId,
+        `${named} can't be measured ${window}: ${status.unpriced.runs} run${status.unpriced.runs === 1 ? "" : "s"} used ${models}, which Boss Man has no price for, so their cost isn't counted and the cap can't tell how much is really left. Add a price for the model, or move its agent to a plan that's measured by tokens or an allowance. Priced spend is still checked against the cap as before.`,
+        {
+          kind: "owner",
+          from: "ceo",
+          why: "the CEO checks whether a price can be added before it reaches the owner, who set the cap",
+          options: ["Got it"],
+          recommended: "Got it",
+          dedupeKey: `budget-not-measurable:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}`,
+          cause: { companyId },
+        },
+      );
+    }
   }
 
   /**
@@ -1875,7 +1940,8 @@ export function schedulerService(
         const [tk] = await db.select({ id: tickets.id, companyId: tickets.companyId, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, from.companyId)));
         if (!tk) return { ok: false, error: "No ticket with that ID in your company." };
         // BOS-2309: a nudge about a ticket goes to whoever holds it now, never to the agent it was reassigned away from.
-        const holder = await currentHolderInstead(to.id, ticketId);
+        // BOS-3429: not when the sender holds the ticket now: the one working it can always ask a colleague about it.
+        const holder = tk.assigneeAgentId === from.id ? null : await currentHolderInstead(to.id, ticketId);
         if (holder) return { ok: false, error: `${to.name} no longer holds this ticket: ${holder} does now. Nudge ${holder} instead, or write it on the ticket with ticket_reply.` };
         // An open skill-review ticket is a gate: the proposal's author must not nudge the reviewer into a verdict.
         const refusal = await reviewTicketWriteRefusal(db, tk.companyId, ticketId, from.id);
@@ -1964,6 +2030,7 @@ export function schedulerService(
         if (await globallyPaused()) return;
         await watchDue();
         await monitorDue();
+        await budgetCoverageNotices(now()).catch((err) => deps.log?.(`budget coverage notices failed: ${(err as Error).message}`));
         await quotaNotices(now()).catch((err) => deps.log?.(`quota notices failed: ${(err as Error).message}`));
       }));
       lane = pass.catch(() => undefined);
@@ -2355,7 +2422,7 @@ export function schedulerService(
           // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
           // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
           if (source?.provider === "google" && source.signinState !== "signed_in") {
-            await defer(`Google sign-in needed: ${source.name} is ${source.signinState === "unknown" ? "not readable on the runner" : "signed out on the runner"} (Settings → Funding → Sign in)`, null);
+            await defer(`Google sign-in needed: ${source.name} is ${source.signinState === "unknown" ? "not readable on the runner" : "signed out on the runner"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
             continue;
           }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the

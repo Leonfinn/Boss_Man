@@ -173,6 +173,11 @@ export function mainCiService(
     gitToken: (companyId: string) => Promise<string | undefined>;
     /** work.createTicket. */
     createTicket: (projectId: string, input: { title: string; body: string; assigneeAgentId: string | null; urgent?: boolean; risk?: "medium"; state?: "ready" }) => Promise<{ id: string }>;
+    /**
+     * BOS-3247: a failing step on main joins an open shared-check fault with the same workflow, job and step (check-failure-key.ts
+     * joinMainCiFailure). It never opens one and never counts as a ticket. Called once per run that shows the failure.
+     */
+    joinFault?: (p: { companyId: string; mainKey: string; url: string; line: string }) => Promise<unknown>;
     /** Wakes the assignee on the new ticket (scheduler.notify). */
     notify?: (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
     now?: () => Date;
@@ -459,6 +464,8 @@ export function mainCiService(
         delete state.open[key];
       }
       for (const f of found) {
+        // BOS-3247: an open shared-check fault for this workflow, job and step takes main's failure as one more finding.
+        if (bad && deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: f.key, url: run.url, line: `Main's CI failed at ${f.job} → ${f.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
         const known = state.open[f.key];
         if (known && (await ticketOpen(known.ticketId))) {
           if (!known.runs.includes(run.url)) {

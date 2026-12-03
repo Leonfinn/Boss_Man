@@ -1,5 +1,5 @@
 {
-  "id": "027cb5ec-659a-4590-a47e-d077ed07955a",
+  "id": "14bf2a4b-f751-4e93-8004-a34d644b920e",
   "prevId": "af7d6519-f0e5-4711-a7fe-191fc37632c7",
   "version": "7",
   "dialect": "postgresql",
@@ -2529,12 +2529,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "caller": {
-          "name": "caller",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "engagement_id": {
           "name": "engagement_id",
           "type": "uuid",
@@ -2609,6 +2603,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "caller": {
+          "name": "caller",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -5165,18 +5165,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
-        },
-        "signin_state": {
-          "name": "signin_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "signin_checked_at": {
-          "name": "signin_checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_at": {
           "name": "created_at",
@@ -11125,66 +11113,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.stuck_counts": {
-      "name": "stuck_counts",
-      "schema": "",
-      "columns": {
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "kind": {
-          "name": "kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "value": {
-          "name": "value",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "stuck_counts_company_id_companies_id_fk": {
-          "name": "stuck_counts_company_id_companies_id_fk",
-          "tableFrom": "stuck_counts",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "stuck_counts_company_id_kind_day_pk": {
-          "name": "stuck_counts_company_id_kind_day_pk",
-          "columns": [
-            "company_id",
-            "kind",
-            "day"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.ticket_artifacts": {
       "name": "ticket_artifacts",
       "schema": "",
@@ -14590,6 +14518,155 @@
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
+    },
+    "public.stuck_counts": {
+      "name": "stuck_counts",
+      "schema": "",
+      "columns": {
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "day": {
+          "name": "day",
+          "type": "date",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "value": {
+          "name": "value",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "stuck_counts_company_id_companies_id_fk": {
+          "name": "stuck_counts_company_id_companies_id_fk",
+          "tableFrom": "stuck_counts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "stuck_counts_company_id_kind_day_pk": {
+          "name": "stuck_counts_company_id_kind_day_pk",
+          "columns": [
+            "company_id",
+            "kind",
+            "day"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.company_network_extras": {
+      "name": "company_network_extras",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "address": {
+          "name": "address",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "note": {
+          "name": "note",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "allow_private": {
+          "name": "allow_private",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "company_network_extras_company_address": {
+          "name": "company_network_extras_company_address",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "address",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "company_network_extras_company_id_companies_id_fk": {
+          "name": "company_network_extras_company_id_companies_id_fk",
+          "tableFrom": "company_network_extras",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
     }
   },
   "enums": {
@@ -14822,8 +14899,7 @@
         "gateway",
         "openrouter",
         "ollama",
-        "synthetic",
-        "google"
+        "synthetic"
       ]
     },
     "public.quota_overage_mode": {
