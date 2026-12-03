@@ -87,7 +87,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the commit input is checked against the history of main
+      # Pull the BuildKit image the builder runs, with retries (BOS-3376), then boot from the cached image so
+      # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
+      - name: Pull BuildKit (retries a network drop; BOS-3376)
+        run: scripts/pull-buildkit.sh
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1
       - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
         run: scripts/install-cosign.sh v2.4.1
       - name: Read and check the publishing settings (fails loudly when Docker Hub is on and a secret is missing)
@@ -335,7 +341,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # Pull the BuildKit image the builder runs, with retries (BOS-3376), then boot from the cached image so
+      # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
+      - name: Pull BuildKit (retries a network drop; BOS-3376)
+        run: scripts/pull-buildkit.sh
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1
       - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
         run: scripts/install-cosign.sh v2.4.1
       - name: Read the publishing settings

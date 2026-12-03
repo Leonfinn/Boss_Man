@@ -3,8 +3,9 @@
 // ended wakes the agent again on the same ticket with the message instead.
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
+import { agents, companies, costEvents, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
+import { servedAccounts } from "./served-account.js";
 import type { runnersService } from "./runners.js";
 
 /**
@@ -181,13 +182,11 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
           ? sql`${tickets.number} = ${Number(ref[2])} and upper(coalesce((select ${companies.ticketPrefix} from ${companies} where ${companies.id} = ${tickets.companyId}), 'T')) = ${ref[1]!.toUpperCase()}`
           : sql`${tickets.title} ilike ${`%${text.replace(/[\\%_]/g, "\\$&")}%`}`;
       const rows = await db
-        .select({ id: runs.id, companyId: runs.companyId, agent: agents.name, agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, model: runs.model, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome , purpose: runs.purpose, reason: wakes.reason, note: wakes.note, ...runOriginQuery("runs"), inputTokens: runs.inputTokens, outputTokens: runs.outputTokens, cachedReadTokens: runs.cachedReadTokens, cachedWriteTokens: runs.cachedWriteTokens, fundingKind: fundingSources.kind })
+        .select({ id: runs.id, companyId: runs.companyId, agent: agents.name, agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, model: runs.model, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome , purpose: runs.purpose, reason: wakes.reason, note: wakes.note, ...runOriginQuery("runs"), inputTokens: runs.inputTokens, outputTokens: runs.outputTokens, cachedReadTokens: runs.cachedReadTokens, cachedWriteTokens: runs.cachedWriteTokens, fundingSourceId: runs.fundingSourceId })
         .from(runs)
         .leftJoin(agents, eq(agents.id, runs.agentId))
         .leftJoin(tickets, eq(tickets.id, runs.ticketId))
         .leftJoin(wakes, eq(wakes.runId, runs.id))
-        // How the agent is paid for decides whether the page shows tokens or money (R67).
-        .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
         .where(
           and(
             isNotNull(runs.endedAt),
@@ -209,7 +208,10 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
             .groupBy(costEvents.runId)
         : [];
       const byRun = new Map(costs.map((c) => [c.runId, Number(c.micros)]));
-      return rows.map((r) => ({ ...r, costMicros: byRun.get(r.id) ?? 0 }));
+      // How the account that SERVED the run is paid for decides whether the page shows tokens or money (R67), BOS-3390:
+      // not the agent's setting, which after a move to another account says nothing about the runs before it.
+      const served = await servedAccounts(db, rows);
+      return rows.map(({ fundingSourceId: _own, ...r }) => ({ ...r, costMicros: byRun.get(r.id) ?? 0, fundingKind: served.get(r.id)?.kind ?? null }));
     },
 
     /**
@@ -218,14 +220,11 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
      */
     async transcript(runId: string, opts: { after?: number; limit?: number } = {}) {
       const { run } = await load(runId);
-      const [agent] = run.agentId
-        ? await db.select({ name: agents.name, fundingKind: fundingSources.kind }).from(agents).leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.id, run.agentId))
-        : [];
+      const [agent] = run.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, run.agentId)) : [];
       const [ticket] = run.ticketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, run.ticketId)) : [];
-      // The account the run was paid from (BOS-1943): the one picked at launch, else the agent's own.
-      const [launchAccount] = run.fundingSourceId ? await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId)) : [];
-      const [agentAccount] = !launchAccount && run.agentId ? await db.select({ name: fundingSources.name }).from(agents).innerJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.id, run.agentId)) : [];
-      const account = launchAccount ?? agentAccount;
+      // The account that served the run (BOS-1943, BOS-3390): the one stored on it, else the one its costs were booked
+      // to; a run with neither shows no account ("not recorded"), never the agent's setting.
+      const account = (await servedAccounts(db, [run])).get(run.id);
       const limit = Math.min(Math.max(opts.limit ?? 500, 1), 1000);
       const rows = await db
         .select({ id: runnerEvents.id, seq: runnerEvents.seq, type: runnerEvents.type, payload: runnerEvents.payload, at: runnerEvents.occurredAt })
@@ -241,7 +240,7 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
         .limit(limit);
       const [spent] = await db.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
       return {
-        run: { id: run.id, companyId: run.companyId, agent: agent?.name ?? null, account: account?.name ?? null, ticketId: run.ticketId, ticket: ticket?.title ?? null, model: run.model, startedAt: run.startedAt, endedAt: run.endedAt, outcome: run.outcome, costMicros: Number(spent?.micros ?? 0), inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens, fundingKind: agent?.fundingKind ?? null },
+        run: { id: run.id, companyId: run.companyId, agent: agent?.name ?? null, account: account?.name ?? null, ticketId: run.ticketId, ticket: ticket?.title ?? null, model: run.model, startedAt: run.startedAt, endedAt: run.endedAt, outcome: run.outcome, costMicros: Number(spent?.micros ?? 0), inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens, fundingKind: account?.kind ?? null },
         items: rows.map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload })),
         next: rows.at(-1)?.seq ?? opts.after ?? 0,
         more: rows.length === limit,

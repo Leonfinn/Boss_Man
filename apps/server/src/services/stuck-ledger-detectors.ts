@@ -27,7 +27,8 @@ export type DetectedFault = {
   ticketId: string | null;
   /** The card's question, word for word as the detector wrote it before. */
   evidence: string;
-  clearWhen: ClearWhen;
+  /** One closer, or several (BOS-3397: the owner's idle-slots notice also closes when the CEO's card is answered). */
+  clearWhen: ClearWhen | ClearWhen[];
   /** The card's "why" line, as the detector wrote it before. */
   why: string;
   /** Agents the card is about (the ladder never hands it to them). */
@@ -45,12 +46,17 @@ export const idleSlotsStretchOwnerKey = (companyId: string, since: string) => `i
 /** The ladder's own fold key for a fault: its open card holds it (alert-kinds.ts faultGroup). */
 export const faultFoldKey = (companyId: string, key: string) => `fault:${companyId}:${key}`;
 
-/** Whether a fault card with this key is open now: the detectors raise only when it is not, so one stretch is not raised each pass. */
-export async function faultOpen(db: Db, companyId: string, key: string): Promise<boolean> {
+/** The open fault card with this key (its id and when it was raised), or undefined. BOS-3397 needs the id: the owner notice that follows it closes when it is answered. */
+export async function openFault(db: Db, companyId: string, key: string): Promise<{ id: string; createdAt: Date } | undefined> {
   const [d] = await db
-    .select({ id: decisions.id })
+    .select({ id: decisions.id, createdAt: decisions.createdAt })
     .from(decisions)
     .where(and(eq(decisions.companyId, companyId), eq(decisions.dedupeKey, faultFoldKey(companyId, key)), eq(decisions.status, "open")))
     .limit(1);
-  return !!d;
+  return d;
+}
+
+/** Whether a fault card with this key is open now: the detectors raise only when it is not, so one stretch is not raised each pass. */
+export async function faultOpen(db: Db, companyId: string, key: string): Promise<boolean> {
+  return !!(await openFault(db, companyId, key));
 }
