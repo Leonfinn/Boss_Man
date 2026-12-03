@@ -123,7 +123,7 @@ describe.skipIf(!browser)("recommended setup rows in a real browser (BOS-3265)",
       await page.setContent(html(none), { waitUntil: "load" });
       const got = await page.evaluate(read);
       expect(got.rows).toHaveLength(0);
-      expect(got.text).toContain("There is nothing to apply.");
+      expect(got.text).toContain("Matches the recommended setup.");
       const path = await shotPath("empty-380");
       if (path) await page.screenshot({ path, fullPage: true });
     } finally {

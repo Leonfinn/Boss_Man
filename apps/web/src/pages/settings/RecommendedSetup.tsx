@@ -48,7 +48,7 @@ export function RecommendedRows({ setup, busy, working, onPress }: { setup: Setu
   );
   return (
     <>
-      {todo.length === 0 && <p className="muted" style={{ margin: 0 }}>This company already has the recommended setup. There is nothing to apply.</p>}
+      {todo.length === 0 && <p className="muted" style={{ margin: 0 }}>Matches the recommended setup. There is nothing to apply.</p>}
       {todo.length > 0 && <ul className="rec-list" aria-label="Parts of the recommended setup to apply">{todo.map(row)}</ul>}
       {done.length > 0 && (
         <>
