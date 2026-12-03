@@ -84,6 +84,8 @@ logged "pnpm --filter @boss-man/web exec vitest related --run src/a.ts" "web"
 logged "pnpm --filter @boss-man/web build" "web"
 notlogged "@boss-man/server" "web"
 notlogged "check-shell" "web"
+# BOS-3411: a web-only branch picks no server test for a changed route.
+! grep -q "server tests that call a route" "$t/out" || fail "web-only branch got a route pick: $(cat "$t/out")"
 # BOS-3241: the log names this machine's awk, so a stale check machine can be told from broken code.
 grep -q "^check machine: awk is " "$t/out" || fail "awk header line: $(cat "$t/out")"
 # BOS-2732: every branch checks its added proof files, and a failure names the step.
