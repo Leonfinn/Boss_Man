@@ -2,7 +2,7 @@
 // Each test here fails on the code before it: the export had no notes file and only the watchdog's switch.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { DEFAULT_WATCHDOG } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
@@ -44,36 +44,40 @@ describe("a company package carries the way of working (BOS-3464)", () => {
     const { req, db, exportOf, importZip, notesOf } = await setup();
     const { company } = (await req("POST", "/api/companies", { name: "Moving Co" })).json() as { company: { id: string } };
     const cid = company.id;
-    const ceo = (await req("POST", `/api/companies/${cid}/agents`, { name: "Maple", template: "engineer" })).json() as { id: string };
+    // A new company starts with its CEO; the CEO holds 3 notes and a second agent holds 1.
+    const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, cid), eq(agents.role, "ceo")));
     const eng = (await req("POST", `/api/companies/${cid}/agents`, { name: "Rhoda", template: "engineer" })).json() as { id: string };
     await db.insert(agentNotes).values([
-      { companyId: cid, agentId: ceo.id, ...note("Keep replies short"), reviewBy: "2027-01-15" },
-      { companyId: cid, agentId: ceo.id, ...note("Name the ticket", { source: "owner" }) },
+      { companyId: cid, agentId: ceo!.id, ...note("Keep replies short"), reviewBy: "2027-01-15" },
+      { companyId: cid, agentId: ceo!.id, ...note("Name the ticket", { source: "owner" }) },
+      { companyId: cid, agentId: ceo!.id, ...note("Ask before spending") },
       { companyId: cid, agentId: eng.id, ...note("Run the quick check", { source: "ticket" }) },
     ]);
     expect((await req("PATCH", `/api/companies/${cid}/watchdog`, { inProgressHours: 5, alertMinutes: 45, maxNudgesPerHour: 20, recordOnly: true })).statusCode).toBe(200);
 
     const files = await exportOf(cid);
     const written = JSON.parse(strFromU8(files["agent-notes.json"]!)) as Array<{ agent: string; name: string; role: string; title: string }>;
-    expect(written.map((n) => `${n.name}/${n.role}/${n.agent}/${n.title}`).sort()).toEqual(["Maple/worker/maple/Keep replies short", "Maple/worker/maple/Name the ticket", "Rhoda/worker/rhoda/Run the quick check"]);
+    expect(written.map((n) => `${n.name}/${n.role}/${n.agent}/${n.title}`).sort()).toEqual([`${ceo!.name}/ceo/ceo/Ask before spending`, `${ceo!.name}/ceo/ceo/Keep replies short`, `${ceo!.name}/ceo/ceo/Name the ticket`, "Rhoda/worker/rhoda/Run the quick check"]);
     expect(JSON.parse(strFromU8(files["company.json"]!)).watchdog).toMatchObject({ inProgressHours: 5, alertMinutes: 45, maxNudgesPerHour: 20 });
 
     const { res, body } = await importZip(files, "Arrived Co");
     expect(res.statusCode).toBe(201);
-    expect(body.notesCame).toBe(3);
+    expect(body.notesCame).toBe(4);
     expect(body.notesSkipped).toEqual([]);
-    expect(body.checklist.some((l) => l.startsWith("3 lasting notes came in for 2 agents."))).toBe(true);
+    expect(body.checklist.some((l) => l.startsWith("4 lasting notes came in for 2 agents."))).toBe(true);
 
     // Each note is on the agent of the same name, with its words, its source and its review day.
+    const who = ceo!.name;
     expect((await notesOf(body.companyId)).map((n) => ({ ...n, ticketId: undefined, requestedBy: undefined }))).toEqual([
-      { agent: "Maple", title: "Keep replies short", text: "Always keep replies short.", why: 'The owner said: "please keep replies short every time"', source: "chat", reviewBy: "2027-01-15", ticketId: undefined, requestedBy: undefined },
-      { agent: "Maple", title: "Name the ticket", text: "Always name the ticket.", why: 'The owner said: "please name the ticket every time"', source: "owner", reviewBy: null, ticketId: undefined, requestedBy: undefined },
+      { agent: who, title: "Ask before spending", text: "Always ask before spending.", why: 'The owner said: "please ask before spending every time"', source: "chat", reviewBy: null, ticketId: undefined, requestedBy: undefined },
+      { agent: who, title: "Keep replies short", text: "Always keep replies short.", why: 'The owner said: "please keep replies short every time"', source: "chat", reviewBy: "2027-01-15", ticketId: undefined, requestedBy: undefined },
+      { agent: who, title: "Name the ticket", text: "Always name the ticket.", why: 'The owner said: "please name the ticket every time"', source: "owner", reviewBy: null, ticketId: undefined, requestedBy: undefined },
       { agent: "Rhoda", title: "Run the quick check", text: "Always run the quick check.", why: 'The owner said: "please run the quick check every time"', source: "ticket", reviewBy: null, ticketId: undefined, requestedBy: undefined },
     ]);
     // Nothing points at a ticket or agent of the old server.
     expect((await notesOf(body.companyId)).every((n) => n.ticketId === null && n.requestedBy === null)).toBe(true);
     // The old company's notes are untouched.
-    expect(await notesOf(cid)).toHaveLength(3);
+    expect(await notesOf(cid)).toHaveLength(4);
 
     // The limits came in; the rehearsal switch is a safeguard and stayed at its default.
     const [made] = await db.select({ w: companies.watchdog }).from(companies).where(eq(companies.id, body.companyId));
@@ -102,6 +106,21 @@ describe("a company package carries the way of working (BOS-3464)", () => {
     ]);
     for (const line of body.notesSkipped) expect(body.checklist).toContain(line);
     expect((await notesOf(body.companyId)).map((n) => `${n.agent}/${n.title}`)).toEqual(["Rhoda/Run the quick check"]);
+  });
+
+  it("exports a company with no notes and default limits as before, apart from the two new fields named here", async () => {
+    const { req, exportOf } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Plain Co" })).json() as { company: { id: string } };
+    const files = await exportOf(company.id);
+    // The one new file is empty, and the watchdog part of company.json is the defaults it always meant (only the switch was written before).
+    expect(JSON.parse(strFromU8(files["agent-notes.json"]!))).toEqual([]);
+    const { watchdog, ...rest } = JSON.parse(strFromU8(files["company.json"]!));
+    expect(watchdog).toEqual(DEFAULT_WATCHDOG);
+    expect(Object.keys(rest).sort()).toEqual(["goalCheckDays", "mission", "name", "ownerApprovesEngagements", "reviewPolicy", "ticketPrefix"]);
+    // Every other file is one the export wrote before.
+    expect(Object.keys(files).filter((f) => !["agent-notes.json", "company.json"].includes(f)).sort()).toEqual(
+      ["agents/ceo/INSTRUCTIONS.md", "agents/ceo/agent.json", "agents/wiki-maintainer/agent.json", "deploy-targets.json", "manifest.json", "permission-rules.json", "plan.json", "secrets.json", "settings.json", "skills.json", "tool-servers.json"],
+    );
   });
 
   it("still imports a package made before this change, with no notes file and only the watchdog's switch", async () => {

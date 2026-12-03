@@ -11,6 +11,8 @@ import { checkReviewBy, NOTE_LIMITS } from "./agent-notes.js";
 
 /** The notes file at the package's root. A package made before BOS-3464 has none. */
 export const AGENT_NOTES_FILE = "agent-notes.json";
+/** Tables beside the settings table that a package carries, by the file that holds each (the settings test reads this list). */
+export const CARRIED_TABLES = { agent_notes: AGENT_NOTES_FILE } as const;
 /** Most entries read from one file; the rest are counted as skipped, so a package can't make the import chew through a huge list. */
 const MAX_ENTRIES = 2000;
 const MAX_SKIPPED_LINES = 30;
