@@ -39,6 +39,7 @@ export function agentSettingReads(text: string): number {
 const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
   "app.ts": { reads: 1, why: "the held-ticket banner names the account the assignee will be paid from; no run is counted by it" },
   "services/agents.ts": { reads: 2, why: "the Agents page and the agent card show the account the agent is set to pay from; their month figures are per agent, not per account" },
+  "services/company-settings-read.ts": { reads: 1, why: "the CEO's Settings read lists which agents each funding source is set to pay for; a saved setting, no run is counted by it" },
   "services/dashboard.ts": { reads: 2, why: "a held wake names the account its agent waits on; the team list shows each agent's own setting; no run is counted by it" },
   "services/funding.ts": { reads: 4, why: "agents paid from this account (names, counts), and the 'not recorded' line: both name the agent's source only for runs with NO cost event (a tokens-only run), never for runs whose cost rows book them elsewhere. The 'no price known' line now reads pricedCoverage over servedBy(id) (BOS-3381), so it no longer touches the agent's setting" },
   "services/import-checklist.ts": { reads: 1, why: "the import checklist checks each imported agent has an account set" },
