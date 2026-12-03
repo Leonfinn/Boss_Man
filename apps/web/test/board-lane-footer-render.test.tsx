@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi, type Page } from "./real-page";
@@ -67,10 +67,16 @@ function measure(page: Page) {
   });
 }
 
+// Render test (BOS-2511): the page is served by Vite with the real src/styles.css, so the geometry below is measured on that stylesheet.
+const stylesCss = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const skip = !browser || !server;
 const sizes: Array<[string, number, number, boolean]> = [["desktop-1440", 1440, 900, false], ["brave-1667-touch", 1667, 724, true], ["phone-380", 380, 800, true]];
 
 describe.skipIf(skip)("board lane header and card footer (BOS-2509, real page)", () => {
+  it("the stylesheet the page loads lets the card foot row wrap", () => {
+    expect(stylesCss).toMatch(/\.ticket \.row \{[^}]*flex-wrap: wrap/);
+  });
+
   for (const [label, w, h, touch] of sizes) {
     it(`${label}: lane name on one line, age unbroken under the title, footer clear of the picture, age shown once`, async () => {
       const page = await open(w, h, touch);
