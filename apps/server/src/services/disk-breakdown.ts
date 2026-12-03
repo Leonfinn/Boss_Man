@@ -25,6 +25,7 @@ const SAME_DISK_TOLERANCE = 0.02;
  * size of the folders of runners on a different disk, which are not part of this disk's used space and are listed apart.
  */
 export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number } {
+  // not state: a local of this one call, built from the reports passed in and dropped when it returns.
   const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean }>();
   let elsewhereBytes = 0;
   for (const r of runnerReports) {
