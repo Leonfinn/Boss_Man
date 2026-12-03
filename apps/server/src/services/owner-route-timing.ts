@@ -61,6 +61,7 @@ export function ownerRouteTiming(opts: OwnerRouteTimingOptions) {
   const since = wallNow().toISOString();
   let slow = 0;
   let timedOut = 0;
+  // lost on restart, harmless because these are "since start" counts for server_status (the `since` field says so) and every slow request is also in the log; bounded by the number of owner GET route patterns.
   const routes = new Map<string, { count: number; maxMs: number }>();
   const recent: SlowOwnerRequest[] = [];
 
