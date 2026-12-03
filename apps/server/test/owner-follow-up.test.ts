@@ -40,7 +40,8 @@ const insertCard = (now: () => Date) => async (i: Record<string, unknown>) => {
 const answer = (id: string, note = "On it: opened a ticket.") => db.update(decisions).set({ status: "answered", answer: note, dedupeKey: null, answeredAt: new Date() }).where(eq(decisions.id, id));
 const ownerCards = () => db.select().from(decisions).where(and(eq(decisions.kind, "question"), eq(decisions.dedupeKey, hostWarningOwnerKey(KEY))));
 
-function hostSetup() {
+/** `realLookup`: the ticket lookup is app.ts's own (openTicketNaming with the company the service passes), not a stub. */
+function hostSetup(realLookup = false) {
   let now = T0;
   let ticket: WarningTicket | null = null;
   let ceoRan = false;
@@ -53,7 +54,7 @@ function hostSetup() {
     isOpen: async (k) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, k), eq(decisions.status, "open")))).length > 0,
     card: async (k) => (await db.select().from(decisions).where(eq(decisions.dedupeKey, k)))[0] ?? null,
     cardById: async (id) => (await db.select().from(decisions).where(eq(decisions.id, id)))[0] ?? null,
-    ticketFor: async () => ticket,
+    ticketFor: async (k, cid) => (realLookup ? openTicketNaming(db, k, cid) : ticket),
     ceoRanSince: async () => ceoRan,
     raise,
   });
@@ -130,6 +131,23 @@ describe("host_warning_owner follows the CEO's card (BOS-3397)", () => {
     const [gone] = await db.select().from(decisions).where(eq(decisions.status, "withdrawn"));
     expect(JSON.stringify(gone!.context)).toContain("BOS-3364 is open for it");
     expect(await t.pass(50)).toEqual([]); // and it is not raised again
+    expect(await ownerCards()).toHaveLength(0);
+  });
+
+  it("a ticket in another company that quotes the key neither stops the notice nor withdraws it (security review, round 1)", async () => {
+    const [other] = await db.insert(companies).values({ name: "Other" }).returning();
+    const [p] = await db.insert(projects).values({ companyId: other!.id, name: "Elsewhere" }).returning();
+    await db.insert(tickets).values({ companyId: other!.id, projectId: p!.id, title: `Quote of ${KEY}`, systemState: "in_progress" });
+    const t = hostSetup(true);
+    await t.pass(0);
+    await t.pass(1);
+    expect(await t.pass(31)).toEqual([`${KEY} (owner)`]); // raised despite the other company's ticket
+    expect(await t.pass(40)).toEqual([]);
+    expect(await ownerCards()).toHaveLength(1); // and still there: not withdrawn by it
+    // A ticket of the home company that names the key does withdraw it, through the same lookup.
+    const [hp] = await db.insert(projects).values({ companyId, name: "Home" }).returning();
+    await db.insert(tickets).values({ companyId, projectId: hp!.id, title: `Look at ${KEY}`, systemState: "in_progress" });
+    await t.pass(41);
     expect(await ownerCards()).toHaveLength(0);
   });
 

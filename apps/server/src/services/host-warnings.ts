@@ -60,8 +60,12 @@ export type HostWarningDeps = {
   card?: (dedupeKey: string) => Promise<Card | null>;
   /** BOS-3369: the card by id, answered or not (an answered card's dedupe key is freed, so `card` no longer finds it). */
   cardById?: (id: string) => Promise<Card | null>;
-  /** The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737). */
-  ticketFor?: (key: string) => Promise<WarningTicket | null>;
+  /**
+   * The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737).
+   * With `companyId` only that company's tickets count: the owner notice is gated on it, so another company's ticket must not
+   * suppress or withdraw it. Without one, the panel's display-only view across the install.
+   */
+  ticketFor?: (key: string, companyId?: string) => Promise<WarningTicket | null>;
   raise: (input: Record<string, unknown>) => Promise<unknown>;
   /** BOS-3369, the receipt: whether a CEO run with the host-warning wake reason started at or after `since`. */
   ceoRanSince?: (companyId: string, since: Date) => Promise<boolean>;
@@ -188,7 +192,8 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
         afterMs: HOST_WARNING_OWNER_AFTER_MS,
         ownerKey: hostWarningOwnerKey(k),
         // An open ticket that names the key means the CEO has already dealt with it, even when the card is not answered.
-        ticket: (await deps.ticketFor?.(k).catch(() => null)) ?? null,
+        // Only this company's tickets: the notice is gated on it (a ticket in another company that quotes the key must not hide it).
+        ticket: (await deps.ticketFor?.(k, companyId).catch(() => null)) ?? null,
         ceoRan: card.status === "open" ? await deps.ceoRanSince?.(companyId, card.createdAt).catch(() => undefined) : undefined,
         question: (handling) =>
           `Settings → This host still shows "${k}" = "${value}", and the CEO's alert (raised ${card.createdAt.toISOString().slice(11, 16)} UTC) has been open for over 30 minutes. ${handling} Nothing for you to do unless you want to look: this closes by itself when the CEO answers the alert, a ticket for it is opened, or the host stops reporting it.`,

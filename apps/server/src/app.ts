@@ -1302,7 +1302,7 @@ export async function buildApp(opts: AppOptions) {
       if (ceo) await scheduler.notify(ceo.id, { reason: HOST_WARNING_REASON, ticketId: null, priority: 4, note });
     },
     // BOS-2737 / BOS-3397: the open ticket that names the key, with its assignee and first work run (owner-follow-up.ts).
-    ticketFor: (key) => openTicketNaming(db, key),
+    ticketFor: (key, companyId) => openTicketNaming(db, key, companyId),
     raise: async (input) => {
       const r = await alerts.raise(input as Parameters<typeof alerts.raise>[0]);
       if (r) await notes.syncDecisions();
