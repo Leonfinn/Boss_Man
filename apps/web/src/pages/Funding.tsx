@@ -448,6 +448,28 @@ function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota
   );
 }
 
+/** The provider's own name for its usage figure (BOS-3337): "OpenRouter says: $x used". */
+const providerName = (p: string) => (p === "openrouter" ? "OpenRouter" : p.charAt(0).toUpperCase() + p.slice(1));
+
+/**
+ * The provider's own read-only figure beside Boss Man's count (BOS-3337). It is never the same period:
+ * a key endpoint reports the key's all-time usage and a credits endpoint the account's, so the line says
+ * which, and the card never reads it as this cycle's spend. A key with a spending limit says how much is
+ * left of it.
+ */
+function ProviderUsageLine({ s }: { s: FundingStatus }) {
+  const u = s.providerUsage;
+  if (!u) return null;
+  const name = providerName(s.source.provider);
+  const what = u.scope === "account" ? "your whole account, all time" : "this API key, all time";
+  return (
+    <span className="muted" style={{ fontSize: 12 }} data-testid="provider-usage-line">
+      {name} says: {usd(u.usedMicros)} used ({what}
+      {u.limitMicros !== null ? `, of a ${usd(u.limitMicros)} limit on the key` : ""}; as of {ago(u.ageSeconds) || "now"}). It isn't the same period as Boss Man's figure above.
+    </span>
+  );
+}
+
 export function SourceCard({ s }: { s: FundingStatus }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
@@ -531,6 +553,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           {usd(s.totalSpentMicros)} <small>spent through Boss Man</small>
         </span>
       )}
+      <ProviderUsageLine s={s} />
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
       <UnpricedRuns s={s} />
       <Daily s={s} />

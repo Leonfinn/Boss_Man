@@ -32,6 +32,7 @@ import { HANDOVER_KINDS, HANDOVER_RULES, startHandoverKinds, type HandoverKind }
 import { RUN_KINDS, RUN_RULES, startRunKinds, type RunKind } from "./stuck-ledger-runs.js";
 import { DETECTOR_ACT_BY_MIN, type DetectedFault, type DetectorKind } from "./stuck-ledger-detectors.js";
 import { READBACK_KINDS, READBACK_RULES, readbackStart, startForFeatures, startReadbackKinds, trendUp, trendUpReason, type ReadbackKind } from "./stuck-ledger-readback.js";
+import { FUNDING_KINDS, FUNDING_RULES, fundingFigureMismatch, type FundingKind } from "./stuck-ledger-funding.js";
 
 /** A detector that keeps its own code but raises through the ledger's one writer (design 3.2, BOS-3249). */
 export type DetectorFaultKind = "cost_out_of_band" | "unpriced_model" | "spend_reconcile" | "host_warning" | "daily_backup_stale";
@@ -39,8 +40,8 @@ export type DetectorFaultKind = "cost_out_of_band" | "unpriced_model" | "spend_r
 export const READBACK_MAX_MS = 3 * 86_400_000;
 
 // BOS-3248 adds the hand-over kinds (stuck-ledger-handover.ts); BOS-3249 the readback ones (stuck-ledger-readback.ts).
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started" | HandoverKind | RunKind | ReadbackKind;
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS];
+export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started" | HandoverKind | RunKind | ReadbackKind | FundingKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS];
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
@@ -232,6 +233,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
   ...HANDOVER_RULES,
   ...RUN_RULES,
   ...READBACK_RULES,
+  ...FUNDING_RULES,
 };
 
 /** Writes a deadline. Writing the same start twice is a no-op (unique index), so the event and the reconcile can both write it. */
@@ -621,9 +623,11 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         capped,
         tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add),
       }).catch(() => 0);
+      // BOS-3392: once a day, each Claude account's booked use against its own quota reading (one CEO fault per account).
+      const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
       const climbed = await receipts(t);
       await notFaults();
-      return { started, checked: due.checked, raised: due.raised + waitFaults + trendFaults, climbed };
+      return { started, checked: due.checked, raised: due.raised + waitFaults + trendFaults + fundingFaults, climbed };
     },
   };
 }

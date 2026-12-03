@@ -47,6 +47,7 @@ import { raiseCostAlert, raiseUnpricedAlert } from "./services/cost-check.js";
 import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons.js";
 import { probeColours } from "./services/bluegreen.js";
 import { createStallMonitor } from "./services/stall-monitor.js";
+import { isHandlerTimeout, ownerRouteTiming, timeoutReply } from "./services/owner-route-timing.js";
 import { dailyBackupService } from "./services/daily-backup.js";
 import { tokenExpiryService } from "./services/token-expiry.js";
 import { hostWarningService } from "./services/host-warnings.js";
@@ -212,6 +213,8 @@ export type AppOptions = {
   trustedProxies?: string[];
   /** Fastify's logger: on, off, or options (tests pass a stream to read what is logged). */
   logger?: FastifyServerOptions["logger"];
+  /** BOS-3416: when an owner GET counts as slow and its time limit (defaults 5 s and 60 s); tests lower them. */
+  ownerGetTiming?: { slowMs?: number; limitMs?: number };
   /** Quiet time before a wiki page is embedded after a write. Default 30s. */
   semanticDebounceMs?: number;
   /** Runner heartbeat interval; tests shorten it. */
@@ -353,6 +356,8 @@ export async function buildApp(opts: AppOptions) {
     stalls.requestStarted(req, `${req.method} ${req.routeOptions.url ?? "unmatched"}`);
     reply.raw.once("close", () => stalls.requestEnded(req));
   });
+  // BOS-3416: owner GETs over 5 s are logged and counted for server_status, and each has a 60 s limit (registered on the owner group below).
+  const ownerTiming = ownerRouteTiming({ ...opts.ownerGetTiming, log: (line) => app.log.warn(line) });
 
   const secretsSvc = secretsService(db, master, opts.liveValidator);
   const mailer = mailerService(db, { reveal: (id) => secretsSvc.reveal(id), tlsOptions: opts.mailTlsOptions });
@@ -778,6 +783,7 @@ export async function buildApp(opts: AppOptions) {
     swapping: (companyId) => runnerReport.swappingFor(companyId),
     errors: errorBuffer,
     stalls: () => stalls.summary(),
+    slowOwnerRoutes: () => ownerTiming.summary(),
     cpuReserve: () => launch.cpuReserve(),
     permissions: (companyId: string) => permLog.summary(companyId),
     // Synthetic's cached quota, for the CEO's server_status in chat and runs (BOS-239).
@@ -920,7 +926,7 @@ export async function buildApp(opts: AppOptions) {
           // The same run error again and again means the agent is going round in circles (R50).
           if (!event.error || event.interrupted) return;
           const [run] = await db.select().from(runsTable).where(eq(runsTable.id, event.runId));
-          if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, text: event.error, what: "An agent run" });
+          if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, runId: run.id, text: event.error, what: "An agent run" });
           // A run the account refused for a usage limit goes back in the queue, held to the real reset, once per window (BOS-1438).
           // A second refusal in the same window is the account card instead.
           const requeued = await limitRequeues.afterRun(event.runId);
@@ -1154,11 +1160,6 @@ export async function buildApp(opts: AppOptions) {
     limits: opts.loopLimits,
     now: opts.now,
     alert: (input) => alerts.raise(input),
-    fundingSourceFor: async (agentId) => {
-      if (!agentId) return null;
-      const [row] = await db.select({ id: fundingSources.id, name: fundingSources.name, provider: fundingSources.provider }).from(fundingSources).innerJoin(agents, eq(agents.fundingSourceId, fundingSources.id)).where(eq(agents.id, agentId));
-      return row ?? null;
-    },
   });
   // The Scrum Master watchdog (BOS-58): its sweep runs on the leader's timer (main.ts), its actions through the Scrum Master's MCP tool.
   const watchdog = watchdogService(db, {
@@ -1708,7 +1709,7 @@ export async function buildApp(opts: AppOptions) {
   // The feedback portal's public API, on this listener too, so the owner can try it here.
   await portalRoutes(app, { feedback, secureCookies: opts.secureCookies ?? true, limits: opts.portalLimits, now: opts.now ? () => opts.now!().getTime() : undefined, mailer, portalUrl: opts.portalUrl });
 
-  app.setErrorHandler((err, _req, reply) => {
+  app.setErrorHandler((err, req, reply) => {
     // `message` is what the web app shows, so it names the first problem and its field.
     if (err instanceof ZodError) {
       const i = err.issues[0];
@@ -1720,6 +1721,8 @@ export async function buildApp(opts: AppOptions) {
     if (code === "23505") return reply.code(409).send({ error: "already_exists" });
     if (code === "23503") return reply.code(422).send({ error: "unknown_reference" });
     if (code === "23514") return reply.code(422).send({ error: "constraint_violated" });
+    // A route's time limit (BOS-3416): a plain 503, not an internal error; the slow line is logged by owner-route-timing.
+    if (isHandlerTimeout(err)) return reply.code(503).send(timeoutReply(req.routeOptions.handlerTimeout || ownerTiming.limitMs));
     if ((err as { statusCode?: number }).statusCode && (err as { statusCode: number }).statusCode < 500) return reply.send(err);
     app.log.error(err);
     return reply.code(500).send({ error: "internal_error" });
@@ -1871,6 +1874,7 @@ export async function buildApp(opts: AppOptions) {
 
   await app.register(async (owner) => {
     owner.addHook("preHandler", requireOwner);
+    ownerTiming.register(owner);
     /** Blue/green at a glance: each colour's own /api/health over the compose network, or down when it doesn't answer. */
     owner.get("/api/bluegreen", async () => probeColours(colour(), build));
     /** The daily database backup (BOS-2176): when the newest automatic backup was saved, for Settings → Server. */
@@ -2585,7 +2589,8 @@ export async function buildApp(opts: AppOptions) {
     policyRoutes(owner, db, { scheduler, secretsSvc, rules });
 
     // The company as one file (docs/11): set-up always; wiki and tickets when asked. Read-only.
-    owner.get("/api/companies/:id/export", async (req, reply) => {
+    // A whole-company zip (wiki and every ticket) can honestly take over a minute, so it gets 5 minutes, not the owner GET 60 s (BOS-3416).
+    owner.get("/api/companies/:id/export", { handlerTimeout: 300_000 }, async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const q = z.object({ wiki: z.enum(["0", "1"]).optional(), tickets: z.enum(["none", "open", "all"]).optional() }).parse(req.query);
       const out = await exportCompany(db, id, { wiki: q.wiki === "1", tickets: q.tickets ?? "none" });

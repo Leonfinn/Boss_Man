@@ -5,7 +5,8 @@
 import { and, count, eq, gt } from "drizzle-orm";
 import { failureSignature, findingFingerprint, movableFailures, readCriteria, type ReviewComment } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { decisions, failureSignatures, ticketReviews, tickets } from "../db/schema.js";
+import { decisions, failureSignatures, fundingSources, runs, ticketReviews, tickets } from "../db/schema.js";
+import { servedAccounts } from "./served-account.js";
 import { addTicketDependency } from "./ticket-links.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { MOVE_AFTER_MERGE } from "./decisions.js";
@@ -45,12 +46,25 @@ export function loopGuards(
     limits?: Partial<LoopLimits>;
     now?: () => Date;
     alert?: (input: AlertInput) => Promise<{ id: string } | null>;
-    /** The funding source an agent's runs use, so a limit card is per account (DR-017 B, BOS-469 point 3). */
-    fundingSourceFor?: (agentId: string | null) => Promise<{ id: string; name: string; provider?: string } | null>;
   } = {},
 ) {
   const limits = { ...DEFAULT_LOOP_LIMITS, ...opts.limits };
   const now = opts.now ?? (() => new Date());
+
+  /**
+   * The account that served the failing run, as that run records it (BOS-3395), so a limit card is per account (DR-017 B,
+   * BOS-469 point 3) and names the right one even after the agent is moved to another account. Never the agent's setting.
+   * A failure with no run (a failed check) or a run with no record of an account has none: the card is the company's.
+   */
+  async function servingSource(runId: string | null | undefined): Promise<{ id: string; name: string; provider?: string } | null> {
+    if (!runId) return null;
+    const [run] = await db.select({ id: runs.id, fundingSourceId: runs.fundingSourceId }).from(runs).where(eq(runs.id, runId));
+    if (!run) return null;
+    const served = (await servedAccounts(db, [run])).get(run.id);
+    if (!served) return null;
+    const [account] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, served.id));
+    return { id: served.id, name: served.name, ...(account ? { provider: account.provider } : {}) };
+  }
 
   return {
     limits,
@@ -103,9 +117,9 @@ export function loopGuards(
     /**
      * Records a failure. The third time the same signature turns up for a ticket (or, without a
      * ticket, for an agent) within the window, the owner is told once and the caller is told to
-     * ask for a different approach.
+     * ask for a different approach. `runId` is the failing run, when the failure is a run's: it says which account to name.
      */
-    async failure(input: { companyId: string; ticketId: string | null; agentId: string | null; text: string; what: string }): Promise<{ count: number; circular: boolean }> {
+    async failure(input: { companyId: string; ticketId: string | null; agentId: string | null; runId?: string | null; text: string; what: string }): Promise<{ count: number; circular: boolean }> {
       const signature = failureSignature(input.text);
       await db.insert(failureSignatures).values({ companyId: input.companyId, ticketId: input.ticketId, agentId: input.agentId, signature, sample: input.text.slice(-1000), createdAt: now() });
       const since = new Date(now().getTime() - limits.circularWindowMs);
@@ -118,7 +132,7 @@ export function loopGuards(
       // (DR-015 D, DR-017 B, BOS-469 point 3): the same failure for three agents on one plan is one problem,
       // not three cards and three CEO runs.
       const named = accountOutage(input.text);
-      const source: { id: string; name: string; provider?: string } | null = named ? ((opts.fundingSourceFor ? await opts.fundingSourceFor(input.agentId) : null) ?? { id: "company", name: named.name }) : null;
+      const source: { id: string; name: string; provider?: string } | null = named ? ((await servingSource(input.runId)) ?? { id: "company", name: named.name }) : null;
       // A refused Claude token reads as its own problem, not as a usage limit (BOS-2825): the owner's next step is a
       // new token, and saying "usage limit or auth error" would send them to wait for room that never comes.
       const refused = !!named?.auth && refusedClaude(source);

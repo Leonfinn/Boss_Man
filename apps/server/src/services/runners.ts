@@ -478,6 +478,20 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
             detail: { seq: entry.seq, type: entry.event.type, error: skipped, attempts: tried },
             at,
           });
+          // A lost cost event is silent otherwise: the run's recorded cost is just short and no tool can say why.
+          // BOS-3313 makes the missing per-turn row visible on the run itself, not only in this log.
+          if (entry.event.type === "run.cost" || entry.event.type === "run.ended") {
+            const runId = (entry.event as { runId?: unknown }).runId;
+            if (typeof runId === "string") {
+              await record(tx, {
+                companyId: runner.companyId,
+                kind: "run_cost_lost",
+                summary: `A ${entry.event.type} event for run ${runId} could not be recorded (${skipped}), so its cost or turn figures are short.`,
+                detail: { seq: entry.seq, type: entry.event.type, runId, error: skipped },
+                at,
+              });
+            }
+          }
         });
         await clearAttempts(runner.id, entry.seq);
         return true;
