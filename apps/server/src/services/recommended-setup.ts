@@ -1,4 +1,4 @@
-// Recommended setup for existing companies (BOS-3265, from the BOS-3229 spec, "Existing companies"). Settings → Company
+// Recommended setup for existing companies (BOS-3265, from the BOS-3229 spec, "Existing companies"). the Company group of Settings
 // lists each part of the recommended setup that differs from the company today, and the owner applies it, or undoes it,
 // one row at a time. Nothing is changed by listing, and nothing turns on an extra model or provider: every hire runs on
 // the model the CEO already runs on (setup.hireStarterTeam).

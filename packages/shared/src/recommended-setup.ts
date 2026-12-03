@@ -1,4 +1,4 @@
-// Recommended setup (BOS-3265): the checklist an existing company gets in Settings → Company. Nothing here changes a
+// Recommended setup (BOS-3265): the checklist an existing company gets in the Company group of Settings. Nothing here changes a
 // company; these are the pure rules for what counts as "differs from the recommended setup", and the shapes the server
 // and the screen share. The server applies each item only when the owner presses Apply.
 import { AGENT_TEMPLATES, STARTER_TEMPLATE_LINES, type AgentTemplate } from "./agent-templates.js";

@@ -349,7 +349,7 @@ export function projectRoutes(
     return r;
   });
 
-  // BOS-3265: Settings → Company → Recommended setup. Listing changes nothing; a row changes only when its Apply is pressed.
+  // BOS-3265: the Recommended setup section of Settings. Listing changes nothing; a row changes only when its Apply is pressed.
   owner.get("/api/companies/:id/recommended-setup", async (req, reply) => (await deps.recommended.list(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
   for (const verb of ["apply", "undo"] as const) {
     owner.post(`/api/companies/:id/recommended-setup/${verb}`, async (req, reply) => {
