@@ -19,7 +19,7 @@ Variables: repository Settings → Secrets and variables → Actions → Variabl
 
 | Name | Kind | Meaning |
 |---|---|---|
-| `IMAGE_PREFIXES` | variable | Space- or comma-separated `<registry>/<namespace>` list; the first is pushed to, the others get a copy. Empty means `ghcr.io/<repository owner>`. Only `ghcr.io` and `docker.io` have a login step. |
+| `IMAGE_PREFIXES` | variable | Space- or comma-separated `<registry>/<namespace>` list; the first is pushed to, the others get a copy. Empty means `ghcr.io/<repository owner>`. Only `ghcr.io` and `docker.io` have a login step. The login (`scripts/docker-login.sh`) is retried on a transient failure (BOS-3366), so a bad minute at the registry's token service does not fail the run. |
 | `DOCKERHUB_PUBLISH` | variable | `true` turns Docker Hub on. Once on, a `docker.io/<namespace>` entry must be in the list and both secrets must exist, or the run **fails** (it never skips). Off: `docker.io` entries are ignored. |
 | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` | secrets of the **`publish` environment** | Docker Hub account name and a read-and-write access token. Keep them in the `publish` environment (limited to `main`), never as ordinary repository secrets: agent branches run Actions too and could read a repository secret. |
 | `PUBLISH_IMAGES` | variable | Image names to publish. Default: `boss-man-server boss-man-launcher boss-man-netguard`. A release that an installed updater can move to lists all five: add `boss-man-runner` and `boss-man-updater`. |

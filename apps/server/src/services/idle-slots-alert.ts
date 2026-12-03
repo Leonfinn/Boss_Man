@@ -7,9 +7,11 @@
 import { and, asc, desc, eq, inArray, isNull, like, notInArray } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, runs, settings, tickets, wakes } from "../db/schema.js";
+import { agents, companies, runs, settings, tickets, wakes } from "../db/schema.js";
+import type { ClearWhen } from "./alert-clearing.js";
 import { isWorkingRun, ticketIsBlocked } from "./agent-wip.js";
 import { openTicketNaming, ownerFollowUp } from "./owner-follow-up.js";
+import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, openFault, type DetectedFault } from "./stuck-ledger-detectors.js";
 
 export const NOTHING_RUNNING_AFTER_MS = 15 * 60_000;
 /** How long the CEO card has stood before the owner gets a notice. */
@@ -18,8 +20,6 @@ const CLOCK_KEY = "idle_slots_since:";
 /** BOS-3397: the word the CEO's card asks to be put in a ticket about the alert; an open ticket with it means the CEO has dealt with it. */
 export const IDLE_SLOTS_CAUSE = "idle-slots-cause";
 
-export const idleSlotsKey = (companyId: string) => `idle-slots:${companyId}`;
-export const idleSlotsOwnerKey = (companyId: string) => `idle-slots-owner:${companyId}`;
 
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 
@@ -79,14 +79,13 @@ export async function idleSlotsGoneReason(db: Db, companyId: string, now: Date =
 export function idleSlotsSweep(
   db: Db,
   opts: {
-    alert: (input: Record<string, unknown>) => Promise<unknown>;
+    /** BOS-3345: raises the card through the stuck-work ledger (stuck-ledger.ts raiseDetected), one key per stretch. */
+    fault: (input: DetectedFault) => Promise<unknown>;
     /** Why new runs are held right now (an update hold), or null; named on the card so a hold isn't silent. */
     holdReason?: () => Promise<string | null>;
     now: () => Date;
   },
 ) {
-  const openCard = async (key: string) => (await db.select({ id: decisions.id, createdAt: decisions.createdAt }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1))[0];
-  const followUp = ownerFollowUp(db, { now: opts.now, raise: opts.alert });
   return {
     /** One pass: at most one CEO card per company, and later one owner notice. Returns how many it raised. */
     run: async (): Promise<{ raised: number }> => {
@@ -102,7 +101,8 @@ export function idleSlotsSweep(
         holding.push(c.id);
         const key = `${CLOCK_KEY}${c.id}`;
         const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
-        const since = Date.parse((row?.value as { since?: string } | undefined)?.since ?? "");
+        const sinceAt = (row?.value as { since?: string } | undefined)?.since ?? "";
+        const since = Date.parse(sinceAt);
         if (!Number.isFinite(since)) {
           await db.insert(settings).values({ key, value: { since: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { since: t.toISOString() } } });
           continue;
@@ -119,29 +119,46 @@ export function idleSlotsSweep(
           facts.waiting.length > lines.length ? `...and ${facts.waiting.length - lines.length} more.` : "",
         ].filter(Boolean);
         // The CEO card first.
-        const ceoCard = await openCard(idleSlotsKey(c.id));
+        // BOS-3345: one fault key per stretch (the stretch starts when its clock does), one for the CEO's card and one for the
+        // owner's notice. A card open under the key stops repeats; the ledger folds a second find into it all the same.
+        const ceoKey = idleSlotsStretchKey(c.id, sinceAt);
+        const ceoCard = await openFault(db, c.id, ceoKey);
         if (!ceoCard) {
-          await opts.alert({
+          await opts.fault({
             companyId: c.id,
-            kind: "idle_slots",
-            question: [...body, `Wake the agent that should carry on, fix what holds it, or move the ticket. If it needs a ticket, put the exact word ${IDLE_SLOTS_CAUSE} in its title or body, so the owner is not also told. This closes by itself once a work run starts.`].join("\n"),
-            from: "ceo",
+            kind: "idle-slots",
+            key: ceoKey,
+            ticketId: null,
+            evidence: [...body, `Wake the agent that should carry on, fix what holds it, or move the ticket. If it needs a ticket, put the exact word ${IDLE_SLOTS_CAUSE} in its title or body, so the owner is not also told. This closes by itself once a work run starts.`].join("\n"),
             why: "nothing running while work waits is the CEO's to settle first",
-            dedupeKey: idleSlotsKey(c.id),
-            clearWhen: [{ kind: "idleSlotsGone", companyId: c.id }],
-            about: [],
-            context: { type: "question" },
+            clearWhen: { kind: "idleSlotsGone", companyId: c.id },
           });
           raised++;
           continue;
         }
         // BOS-3397: still true 30 minutes after the CEO's card, with that card still open and no ticket naming the cause:
         // one info notice on the owner's queue. It shows what is happening now, and closes when the card is answered or a ticket opens.
+        // The notice is a ledger fault card (BOS-3345): its fold key is the one the open card is found by, and the raise goes through `fault`.
+        const ownerFaultKey = idleSlotsStretchOwnerKey(c.id, sinceAt);
+        const followUp = ownerFollowUp(db, {
+          now: opts.now,
+          raise: (input) =>
+            opts.fault({
+              companyId: c.id,
+              kind: "idle-slots",
+              key: ownerFaultKey,
+              ticketId: null,
+              evidence: String(input.question),
+              why: String(input.why),
+              toOwner: true,
+              clearWhen: input.clearWhen as ClearWhen[],
+            }),
+        });
         const owner = await followUp({
           companyId: c.id,
           ceoCard: { id: ceoCard.id, status: "open", createdAt: ceoCard.createdAt, answer: null },
           afterMs: NOTHING_RUNNING_OWNER_AFTER_MS,
-          ownerKey: idleSlotsOwnerKey(c.id),
+          ownerKey: faultFoldKey(c.id, ownerFaultKey),
           ticket: await openTicketNaming(db, IDLE_SLOTS_CAUSE, c.id),
           question: (handling) =>
             [
@@ -153,7 +170,7 @@ export function idleSlotsSweep(
             ]
               .filter(Boolean)
               .join("\n"),
-          alert: { kind: "idle_slots_owner", why: "still nothing running after the CEO was told, so the owner should know", clearWhen: [{ kind: "idleSlotsGone", companyId: c.id }], about: [] },
+          alert: { kind: "idle_slots_owner", why: "still nothing running after the CEO was told, so the owner should know", clearWhen: [{ kind: "idleSlotsGone", companyId: c.id }] },
         });
         if (owner === "raised") raised++;
       }

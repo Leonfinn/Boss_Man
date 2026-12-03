@@ -67,11 +67,14 @@ describe("a lifted same-file hold goes back to review by itself (BOS-3143)", () 
     expect((await row(b.id)).systemState).toBe("blocked");
     await merge(a);
     // The real scheduler had no runner to ask, so it woke the author once; reset to test the function alone.
-    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    // The note the hold wrote (overlap-hold.ts).
+    await ctx.db.update(tickets).set({ systemState: "blocked", stateNote: "Held before review: waits for BOS-1 to merge (same files). Its reviews open after that." }).where(eq(tickets.id, b.id));
     await ctx.db.delete(wakes).where(eq(wakes.ticketId, b.id));
     expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(true);
     const after = await row(b.id);
     expect(after.systemState).toBe("review");
+    // BOS-3363: the hold's note is replaced, so the reviewer woken next doesn't read "Held before review".
+    expect(after.stateNote).toMatch(/^Back in review by itself: the ticket it was held behind has merged, and this branch \(1111111a\)/);
     expect(after.checkHoldAt).not.toBeNull();
     expect(await unblocked(b.id)).toEqual([]);
     expect(settled).toEqual([b.id]);

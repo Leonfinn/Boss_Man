@@ -10,7 +10,8 @@ import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { ALERT_KINDS } from "../src/services/alert-kinds.js";
 import type { HostFactsRecord } from "../src/services/host-facts.js";
 import { hostWarningAlertKey, hostWarningOwnerKey, hostWarningService, type WarningTicket } from "../src/services/host-warnings.js";
-import { IDLE_SLOTS_CAUSE, idleSlotsKey, idleSlotsOwnerKey, idleSlotsSweep } from "../src/services/idle-slots-alert.js";
+import { IDLE_SLOTS_CAUSE, idleSlotsSweep } from "../src/services/idle-slots-alert.js";
+import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, type DetectedFault } from "../src/services/stuck-ledger-detectors.js";
 import { ceoCardAnsweredReason, handlingLine, openTicketNaming } from "../src/services/owner-follow-up.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
@@ -174,11 +175,16 @@ describe("idle_slots_owner follows the CEO's card (BOS-3397)", () => {
     ivyId = ivy!.id;
     await db.insert(tickets).values({ companyId, projectId, title: "Next", systemState: "ready", assigneeAgentId: ivyId });
   });
+  // The ledger's stand-in (BOS-3345): a fault becomes an open card under its fold key, with its closers, stamped with the clock's time.
   const sweep = (mins: number) => {
     const now = at(mins);
-    return idleSlotsSweep(db, { alert: insertCard(() => now), now: () => now });
+    const fault = async (f: DetectedFault) =>
+      insertCard(() => now)({ question: f.evidence, dedupeKey: faultFoldKey(f.companyId, f.key), clearWhen: [f.clearWhen].flat() });
+    return idleSlotsSweep(db, { fault, now: () => now });
   };
-  const ownerNotices = () => db.select().from(decisions).where(eq(decisions.dedupeKey, idleSlotsOwnerKey(companyId)));
+  // The stretch's clock starts at the first sweep (minute 0).
+  const ceoKey = () => faultFoldKey(companyId, idleSlotsStretchKey(companyId, at(0).toISOString()));
+  const ownerNotices = () => db.select().from(decisions).where(eq(decisions.dedupeKey, faultFoldKey(companyId, idleSlotsStretchOwnerKey(companyId, at(0).toISOString()))));
 
   it("raises the notice 30 minutes after the CEO's card while nothing names the cause, with its handling in the text", async () => {
     await sweep(0).run();
@@ -211,7 +217,7 @@ describe("idle_slots_owner follows the CEO's card (BOS-3397)", () => {
     // The ticket is done: the notice may be raised again, then the CEO answers the card and the closer takes it back.
     await sweep(47).run();
     expect(await ownerNotices()).toHaveLength(1);
-    const [card] = await db.select().from(decisions).where(eq(decisions.dedupeKey, idleSlotsKey(companyId)));
+    const [card] = await db.select().from(decisions).where(eq(decisions.dedupeKey, ceoKey()));
     await answer(card!.id);
     const closer = alertClearing(db, { isConnected: () => false, hasRoom: async () => true, now: () => at(48) });
     expect(await closer.check()).toBe(1);
