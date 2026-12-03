@@ -12,6 +12,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, decisions, detectorTallies, expectations, features, runs, settings, stuckCounts, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { READBACK_MAX_MS, recordFaultPlan, startForFeatures, startReadback } from "../src/services/stuck-ledger.js";
+import { HOLD_REASON, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
 import { submitReply } from "../src/services/host-fact-gate.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -168,16 +169,40 @@ describe("receipts and climbs (criterion 4)", () => {
     return card!;
   }
 
-  it("a delivering wake held (an update hold or any other) climbs to the CEO in the same pass", async () => {
+  it("a delivering wake held (other than by an update hold) climbs to the CEO in the same pass", async () => {
     const card = await raised();
     const [w] = await ctx.faultWakes();
-    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "server update in progress" }).where(eq(wakes.id, w!.id));
+    await ctx.db.update(wakes).set({ status: "deferred", statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
     await ctx.built.ledger.pass();
     const l = await ctx.ladderOf(card.id);
     expect(l.rung).toBe("ceo");
-    expect(l.hops.at(-1)!.why).toContain("held (server update in progress)");
+    expect(l.hops.at(-1)!.why).toContain("held (budget check failed)");
     const ceoWakes = (await ctx.faultWakes()).filter((x) => x.agentId === ctx.ceo.id);
     expect(ceoWakes).toHaveLength(1);
+  });
+
+  it("BOS-3363: a wake an update hold keeps queued is not a failed delivery; it gets its 10 minutes once the hold lifts", async () => {
+    const card = await raised();
+    const [w] = await ctx.faultWakes();
+    // What scheduler.ts writes on a wake a runner update (or a wrap-up) holds.
+    await ctx.db.update(wakes).set({ status: "queued", statusReason: HOLD_REASON }).where(eq(wakes.id, w!.id));
+    for (let i = 0; i < 4; i++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+      expect((await ctx.ladderOf(card.id)).rung).toBe("fixer");
+    }
+    await ctx.db.update(wakes).set({ statusReason: WRAPUP_HOLD_REASON }).where(eq(wakes.id, w!.id));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("fixer");
+    // The hold lifts; the wake still sits queued (its agent busy, say): the usual 10 minutes, counted from the lift.
+    await ctx.db.update(wakes).set({ statusReason: null }).where(eq(wakes.id, w!.id));
+    ctx.advance(9);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("fixer");
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect((await ctx.ladderOf(card.id)).rung).toBe("ceo");
   });
 
   it("a dropped wake climbs at once", async () => {
@@ -273,6 +298,9 @@ describe("update-wait-overdue (the adapter)", () => {
     expect(cards).toHaveLength(1);
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
     expect(cards[0]!.question).toContain("agents to wrap up their work");
+    // BOS-3363: a fault about the update itself wakes under "update fault", the one fault reason an update hold passes.
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).map((w) => w.reason)).toEqual(["update fault"]);
+    expect(await ctx.faultWakes()).toHaveLength(0);
     await ctx.db.delete(settings).where(eq(settings.key, "maintenance"));
     await ctx.built.alerts.sweep();
     expect((await ctx.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("withdrawn");
@@ -455,6 +483,7 @@ describe("the four old detectors raise through raiseFault (BOS-3249 criterion 3)
   it("cost_out_of_band, spend_reconcile, host_warning and daily_backup_stale are wired into the ledger's raiseFault", () => {
     const app = src("app.ts");
     expect(app).toContain('ledger.raiseFault({ kind: "cost_out_of_band"');
+    expect(app).toContain('ledger.raiseFault({ kind: "unpriced_model"');
     expect(app).toContain('ledger.raiseFault({ kind: "daily_backup_stale"');
     expect(app).toContain('ledger.raiseFault({ kind: "host_warning"');
     expect(app).toContain('ledger.raiseFault({ kind: kind as "spend_reconcile"');
