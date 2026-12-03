@@ -1134,7 +1134,8 @@ report_env_block() {
     for k in REPO BOSSMAN_BACKUP_DIR BOSSMAN_DATA DOCKER_HOST NTFY_BASE_URL REPO_PROBE_SECONDS COMPOSE_FILE \
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
-      BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES; do
+      BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES \
+      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
@@ -1171,6 +1172,24 @@ report_netguard_facts() {
     done < <(grep -E '^[[:space:]]*(export[[:space:]]+)?BOSSMAN_NETGUARD_ALLOW[[:space:]]*=' || true)
     BOSSMAN_REPORT_NETGUARD_ENV=found BOSSMAN_REPORT_NETGUARD_LINES="$out"
   } 2>/dev/null <"$REPO/.env" || true
+  return 0
+}
+# BOS-3364: whether this host runs blue/green and which colour leads, as the deployer itself reads them (COMPOSE_FILE from
+# its environment or the checkout's .env, and the proxy include it wrote). The reporter of a root-owned checkout runs as
+# `nobody` and cannot open a private .env, so it saw "not blue/green", had no live colour, and counted the idle colour
+# (stopped by the swap, exit 137) as a stopped container: a host warning for a normal state. Root hands over two values:
+#   BOSSMAN_REPORT_BLUEGREEN=yes       the compose files name the blue/green overlay (empty otherwise)
+#   BOSSMAN_REPORT_LIVE_COLOUR=<c>     blue or green, or empty when the include names none
+# Sets both (never fails).
+report_bluegreen_facts() {
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
+  BOSSMAN_REPORT_BLUEGREEN="" BOSSMAN_REPORT_LIVE_COLOUR=""
+  if bluegreen_enabled; then
+    # shellcheck disable=SC2034 # as above
+    BOSSMAN_REPORT_BLUEGREEN=yes
+    # shellcheck disable=SC2034 # as above
+    BOSSMAN_REPORT_LIVE_COLOUR="$(live_colour 2>/dev/null || true)"
+  fi
   return 0
 }
 report_env() { # $@ = a command; runs it with the reporter's short environment: PATH, the settings it reads, the facts' block
@@ -1387,6 +1406,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_NETGUARD_ENV="" BOSSMAN_REPORT_NETGUARD_LINES=""
   ((root_owned == 0)) || report_netguard_facts # sets both (empty when nothing is handed over)
+  report_bluegreen_facts # BOS-3364: root's own reading of blue/green and the live colour, whoever the reporter runs as
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then

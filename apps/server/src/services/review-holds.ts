@@ -13,6 +13,7 @@ import { goLiveWaitOf } from "./go-live-wait.js";
 import { mainCiFailures } from "./main-ci.js";
 import { releaseWindowHold } from "./release-window.js";
 import { openSignoffCard } from "./signoff.js";
+import { reviewHoldKey, type DetectedFault } from "./stuck-ledger-detectors.js";
 import { openHoldingCard, ticketBlockerFinished } from "./ticket-links.js";
 
 export type ReviewHold = typeof reviewHolds.$inferSelect;
@@ -485,7 +486,8 @@ const hoursSince = (from: Date, now: Date) => {
   return h < 1 ? `${Math.max(1, Math.round(h * 60))} minutes` : `${Math.floor(h)} hour${Math.floor(h) === 1 ? "" : "s"}`;
 };
 
-export type HoldAlert = { companyId: string; kind: "review_hold_unreleased" | "review_hold_unreleased_owner"; question: string; ticketId: string; about: string[]; from: "ceo" | "owner"; why: string; dedupeKey: string; clearWhen: Array<{ kind: "holdClosed"; holdId: string }> };
+/** BOS-3345: the card goes through the stuck-work ledger (stuck-ledger.ts raiseDetected), keyed by the hold. */
+export type HoldFault = DetectedFault & { kind: "review-hold-unreleased"; ticketId: string; clearWhen: { kind: "holdClosed"; holdId: string } };
 
 /**
  * The safety net under wakeReadyHolds (BOS-2870). BOS-2713 sat held for 22 hours after what it waited on had merged:
@@ -499,7 +501,7 @@ export type HoldAlert = { companyId: string; kind: "review_hold_unreleased" | "r
 export async function chaseReadyHolds(
   db: Db,
   now: Date,
-  deps: { wake: (input: { agentId: string; reason: string; ticketId: string; note: string; priority: number }) => Promise<unknown>; alert: (input: HoldAlert) => Promise<unknown> },
+  deps: { wake: (input: { agentId: string; reason: string; ticketId: string; note: string; priority: number }) => Promise<unknown>; fault: (input: HoldFault) => Promise<unknown> },
 ): Promise<{ reminded: number; escalated: number }> {
   const open = await db.select().from(reviewHolds).where(and(eq(reviewHolds.status, "open"), isNotNull(reviewHolds.wokenAt), isNull(reviewHolds.escalatedAt)));
   const out = { reminded: 0, escalated: 0 };
@@ -525,7 +527,8 @@ export async function chaseReadyHolds(
         ? `Open the task and press Release hold to let it merge, or Cancel hold and review again.`
         : `Release it (review tool, action release_hold) or cancel it (action cancel_hold), or ask ${holderName} why it is still held.`;
       const question = `${ref} "${t.title}" has been held by ${holderName} for ${hoursSince(since, now)} after what it waited on (${what}) was done. ${holderName} was asked to re-check and release it at ${hhmm(since)}${reminded}, and hasn't. Its reviews passed, so nothing else is in the way of its merge. ${act} This card closes by itself once the hold is released or cancelled.`;
-      await deps.alert({ companyId: t.companyId, kind: toOwner ? "review_hold_unreleased_owner" : "review_hold_unreleased", question, ticketId: t.id, about: holder ? [holder.id] : [], from: toOwner ? "owner" : "ceo", why: toOwner ? "the CEO holds it, so only the owner is above it" : "the CEO can release any hold", dedupeKey: `review-hold-unreleased:${h.id}`, clearWhen: [{ kind: "holdClosed", holdId: h.id }] });
+      // BOS-3345: one fault key per hold (the hold's own id); the CEO gets the card, or the owner when the CEO holds it.
+      await deps.fault({ companyId: t.companyId, kind: "review-hold-unreleased", key: reviewHoldKey(h.id), evidence: question, ticketId: t.id, about: holder ? [holder.id] : [], toOwner, why: toOwner ? "the CEO holds it, so only the owner is above it" : "the CEO can release any hold", clearWhen: { kind: "holdClosed", holdId: h.id } });
       await record(db, { companyId: t.companyId, ticketId: t.id, agentId: h.reviewerAgentId, kind: "review_hold_escalated", summary: `The hold was still not released ${hoursSince(since, now)} after its wait was done, so a card went to ${toOwner ? "the owner" : "the CEO"}.` });
       out.escalated++;
       continue;
