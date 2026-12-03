@@ -692,14 +692,16 @@ describe("model change cards (BOS-128)", () => {
     const fetch = vi.fn(async (url: string) => {
       if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
-        { id: "f2", name: "Ollama Cloud", kind: sourceKind.current, provider: "ollama" },
+        // BOS-3377 prices Ollama Cloud's models, so a Synthetic model (no first-party price) is the unpriced case.
+        { id: "f2", name: "Synthetic", kind: sourceKind.current, provider: "synthetic" },
+        { id: "f4", name: "Ollama Cloud", kind: "api_payg", provider: "ollama" },
       ]), { status: 200, headers: { "content-type": "application/json" } });
       if (String(url).endsWith("/models")) return new Response(JSON.stringify({ runner: {}, api: [] }), { status: 200, headers: { "content-type": "application/json" } });
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetch);
     const warning = "Boss Man has no price for this model: its cost won't be counted.";
-    const card = modelChange({ context: { type: "model_change", before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1" }, proposed: { harness: "opencode", provider: "ollama", model: "kimi-k3.1-pro", fundingSourceId: "f2" } } });
+    const card = modelChange({ context: { type: "model_change", before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1" }, proposed: { harness: "opencode", provider: "synthetic", model: "synthetic/kimi-k3.1-pro", fundingSourceId: "f2" } } });
     render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(screen.getByText(warning)).toBeTruthy());
     // Editing the model re-picks "Paid from" (BOS-3335), so the source and the warning follow the new model.
@@ -709,6 +711,9 @@ describe("model change cards (BOS-128)", () => {
     expect(screen.queryByText(warning)).toBeNull();
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
     expect(screen.getByText(warning)).toBeTruthy();
+    // BOS-3377: an Ollama Cloud model the Ollama table prices is quiet, now that the warning sees the source's provider.
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/kimi-k3.1-pro" } });
+    expect(screen.queryByText(warning)).toBeNull();
   });
 
   it("refuses an edited model the account can't serve before sending it (BOS-477)", async () => {
