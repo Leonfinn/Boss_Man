@@ -101,7 +101,7 @@ describe("the CEO builds the team (R62)", () => {
     const c = (ctx = await setup());
     const client = await c.mcp(c.ceo.id);
     const options = JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: {} })));
-    expect(options.harnesses).toEqual([{ value: "claude", label: "Claude Code" }, { value: "codex", label: "Codex" }, { value: "opencode", label: "OpenCode" }]);
+    expect(options.harnesses).toEqual([{ value: "claude", label: "Claude Code" }, { value: "codex", label: "Codex" }, { value: "opencode", label: "OpenCode" }, { value: "antigravity", label: "Antigravity (Google)" }]);
     expect(options.providers).toEqual(expect.arrayContaining([{ value: "anthropic", label: "Anthropic" }, { value: "ollama", label: "Ollama" }, { value: "synthetic", label: "Synthetic" }]));
     expect(options.fundingSources).toEqual([expect.objectContaining({ id: c.funding.id, name: "Claude Max", provider: "anthropic" })]);
 
