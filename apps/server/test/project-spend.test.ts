@@ -59,6 +59,17 @@ describe("projectSpendMicros", () => {
     expect(await projectSpendMicros(db(), s.project.id)).toBe(1_000_000);
   });
 
+  // BOS-3424 criterion 3: a Synthetic source is a subscription (tracked by its weekly allowance %), so its runs are
+  // left out of the dollar totals rather than counted as $0; a dollar source's cost is still counted beside it.
+  it("leaves a Synthetic subscription's runs out of the dollar spend rather than counting them as $0", async () => {
+    const s = await setup();
+    const [synthetic] = await db().insert(fundingSources).values({ name: "Synthetic", kind: "subscription", provider: "synthetic" }).returning();
+    // An unpriced Synthetic run: no cost recorded (costMicros 0), as the Funding card would otherwise read as $0.
+    await db().insert(costEvents).values({ runId: await s.run(s.ticket.id), fundingSourceId: synthetic!.id, companyId: s.company.id, costMicros: 0 });
+    await s.cost(await s.run(s.ticket.id), s.api.id, 2_000_000);
+    expect(await projectSpendMicros(db(), s.project.id)).toBe(2_000_000);
+  });
+
   it("leaves out older costs when since is given", async () => {
     const s = await setup();
     const old = new Date("2026-01-15T12:00:00Z");

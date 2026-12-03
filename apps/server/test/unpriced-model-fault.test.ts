@@ -140,4 +140,10 @@ describe("unpricedGoneReason", () => {
     await db.delete(fundingSources).where(eq(fundingSources.id, credit.id));
     expect(await unpricedGoneReason(db, cond())).toBe("the funding source was removed");
   });
+
+  // BOS-3424: a card raised on a source that is (or has become) an allowance kind is moot, since that source is
+  // tracked by its own allowance %, not dollars. This is what closes the live Synthetic card after the fix.
+  it("closes it when the source is an allowance kind, even though it matches the kind stored on the card", async () => {
+    expect(await unpricedGoneReason(db, { fundingSourceId: plan.id, model: "kimi-k3.1-pro", sourceKind: "subscription" })).toMatch(/"Synthetic plan" is tracked by allowance, not dollars/);
+  });
 });

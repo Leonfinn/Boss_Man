@@ -133,12 +133,18 @@ export async function raiseUnpricedAlert(raise: (input: Record<string, unknown>)
   }
 }
 
-/** Why the unpriced-model fault can close (BOS-3383), or null while it must stay: a price now exists, or the source is gone or has changed kind. */
+/**
+ * Why the unpriced-model fault can close (BOS-3383), or null while it must stay: a price now exists, the source is
+ * gone, the source changed kind, or the source is not measured in dollars (BOS-3424). An allowance-kind source such
+ * as a subscription reads by its own allowance percent, so its $0 is expected and the fault is moot even when it was
+ * raised while the source still matched the kind stored on the card.
+ */
 export async function unpricedGoneReason(db: Db, c: { fundingSourceId: string; model: string; sourceKind: string }): Promise<string | null> {
   if (listPriceFor(c.model) !== null) return `Boss Man now has a price for ${c.model}`;
   const [source] = await db.select({ kind: fundingSources.kind, name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.id, c.fundingSourceId));
   if (!source) return "the funding source was removed";
   if (source.kind !== c.sourceKind) return `"${source.name}" is now a ${source.kind.replace(/_/g, " ")} source`;
+  if (!DOLLAR_KINDS.includes(source.kind)) return `"${source.name}" is tracked by allowance, not dollars, so its runs are not counted as $0`;
   return null;
 }
 
