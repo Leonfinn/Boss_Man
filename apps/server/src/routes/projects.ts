@@ -14,7 +14,7 @@ import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
 import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
-import { summarizeCostChecks, listFlaggedRuns } from "../services/cost-check.js";
+import { summarizeCostChecks, listFlaggedRuns, pricedCoverage } from "../services/cost-check.js";
 import { approveHeldCostRepair, costRowAudit, COST_REPAIR_HELD, refundQuotaHolds, REPAIR_MONTHS, repairReadout, runCostRepairOnce } from "../services/cost-repair.js";
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
 import { validZone } from "../services/spend-report.js";
@@ -169,6 +169,9 @@ export function projectRoutes(
         unsized: Number(r.unsized),
         finishedLast30Days: Number(r.finished),
         monthMicros: await projectSpendMicros(db, r.projectId, monthStart),
+        // BOS-3381: how much of this month's run money has a price, so a project row in the Projects list never shows a
+        // bare total that leaves out runs with no price.
+        monthPricedCoverage: await pricedCoverage(db, and(sql`${runsTable.ticketId} in (select ${tickets.id} from ${tickets} where ${tickets.projectId} = ${r.projectId})`, gte(runsTable.startedAt, monthStart))),
         monthlyCapMicros: r.monthlyCap,
         lastMergeAt: r.lastMergeAt ? new Date(r.lastMergeAt).toISOString() : null,
       });
@@ -283,7 +286,12 @@ export function projectRoutes(
     // Month by month for the last 6 months, in the owner's time zone (the browser sends ?tz=, as the Spend page does; BOS-2369).
     const tz = (req.query as { tz?: string }).tz;
     const months = await projectMonthlyTrend(db, id, { timeZone: validZone(typeof tz === "string" ? tz : undefined), now: t });
-    return { months, costCheck, flaggedRuns, tokens, monthMicros: month, totalMicros: all, ticketCostCapMicros: p.cap, monthlyCapMicros: p.monthlyCap, monthStart: monthStart.toISOString(), plan, topTickets: top.map((r) => ({ id: r.id, title: r.title, micros: Number(r.micros), planMicros: Number(r.planMicros) })) };
+    // BOS-3381: how much of this project's run money has a price, for the whole project and for this month, so neither
+    // "This month" nor "All time" reads as a complete total when some runs on it have no price.
+    const projectRuns = sql`${runsTable.ticketId} in (select ${tickets.id} from ${tickets} where ${tickets.projectId} = ${id})`;
+    const coverage = await pricedCoverage(db, projectRuns);
+    const monthCoverage = await pricedCoverage(db, and(projectRuns, gte(runsTable.startedAt, monthStart)));
+    return { months, costCheck, flaggedRuns, tokens, monthMicros: month, totalMicros: all, pricedCoverage: coverage, monthPricedCoverage: monthCoverage, ticketCostCapMicros: p.cap, monthlyCapMicros: p.monthlyCap, monthStart: monthStart.toISOString(), plan, topTickets: top.map((r) => ({ id: r.id, title: r.title, micros: Number(r.micros), planMicros: Number(r.planMicros) })) };
   });
 
   // The cost-data repair (BOS-3206), read-only: the dry run's figures and the step-0 checks, so the owner or the CEO can

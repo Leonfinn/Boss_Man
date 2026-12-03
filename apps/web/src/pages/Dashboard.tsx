@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS } from "@boss-man/shared";
 import { setCompanyPause } from "./settings/Team";
-import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
+import { api, type Company, type Decision, type DecisionTally, type PricedCoverage, type RunRow } from "../api";
+import { MoneyFigure, moneyText } from "../components/MoneyFigure";
 import { NoCompany } from "../components/NoCompany";
 import { raisedAgo } from "../age";
 import { dayWords } from "../dates";
@@ -31,7 +32,7 @@ type AgentCard = {
 type Day = { day: string } & Record<string, number | string>;
 type DashboardData = {
   agents: AgentCard[];
-  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
+  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; /** BOS-3381: how much of the month's API money has a price; missing from an older server. */ monthCostCoverage?: PricedCoverage; monthSubscriptionTokens: { input: number; output: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
   runsByDay: Day[];
   ticketsByDay: Day[];
   recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string; /** BOS-3162: the date a repeating job is parked until (so it is not tagged Blocked); missing otherwise and from an older server. */ parkedUntil?: string | null }>;
@@ -301,7 +302,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
                 {[
                   tokens > 0 ? `${compact(s.monthSubscriptionTokens.input)} in, ${compact(s.monthSubscriptionTokens.output)} out` : null,
                   s.monthSubscriptionUnrecorded > 0 ? `${s.monthSubscriptionUnrecorded} earlier run${s.monthSubscriptionUnrecorded === 1 ? "" : "s"} not counted` : null,
-                  s.monthCostMicros > 0 ? `plus $${(s.monthCostMicros / 1_000_000).toFixed(2)} on API` : null,
+                  s.monthCostMicros > 0 ? `plus ${moneyText(s.monthCostMicros, s.monthCostCoverage)} on API` : null,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
@@ -309,7 +310,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
             </>
           ) : (
             <>
-              <strong>${(s.monthCostMicros / 1_000_000).toFixed(2)}</strong>
+              <strong><MoneyFigure micros={s.monthCostMicros} coverage={s.monthCostCoverage} /></strong>
               <span>API spend this month</span>
               <small className="muted">API credit and pay-as-you-go · where it went</small>
             </>

@@ -5,6 +5,7 @@ import { and, asc, eq, gte, inArray, isNotNull, lte, ne, or, sql } from "drizzle
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, decisions, features, reviewRequests, runs, ticketDependencies, ticketReviews, ticketTransitions, tickets, watchdogFlags } from "../db/schema.js";
+import { pricedCoverage } from "./cost-check.js";
 
 const DAY = 86_400_000;
 /** Durations for the critical path and the tail flag come from this window, whatever the scorecard's window is. */
@@ -442,6 +443,9 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
 
       // The whole team over the same window: a company-wide middle time can't be summed from the roles.
       const overall = stats(done, flagRows.length, answeredRows.length, answeredRows.filter((x) => x.answer !== x.recommended).length, () => true);
+      // BOS-3381: how much of the cost behind the finished tickets has a price, so a cost-per-done figure never reads
+      // as complete when some of those runs have no price. The runs are the ones on the window's finished tickets.
+      const costCoverage = windowIds.length ? await pricedCoverage(db, inArray(runs.ticketId, windowIds)) : { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [] as string[], unpricedTokens: 0 };
       // ----- Week by week: the last 8 whole weeks (Monday 00:00 UTC), oldest first, then the part-week so far -----
       const dow = (t.getUTCDay() + 6) % 7;
       const thisMonday = Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate()) - dow * DAY;
@@ -484,7 +488,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
         return times ? [{ id: r.id, ref: ticketRef(company?.prefix, r.number), title: r.title, times }] : [];
       });
       const stateWaits = { ...whereTicketsWait(timed), timed: timed.length, leftOut: waitRows.length - timed.length };
-      return { days, since: since.toISOString(), costBasis, trend, overall, byRole, byAgent, handoffs, features: featureRows, sizes, sizeNotes, sizeExamples: examples, stateWaits };
+      return { days, since: since.toISOString(), costBasis, trend, overall, byRole, byAgent, handoffs, features: featureRows, sizes, sizeNotes, sizeExamples: examples, stateWaits, pricedCoverage: costCoverage };
     },
     /** The scorecard plus `previous`: the whole team's figures and the handoffs for the same length of time just before (as the retro builds its earlier period). */
     async scorecardWithPrevious(companyId: string, days: number) {

@@ -6,6 +6,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
 import { servedAccounts } from "./served-account.js";
+import { coverageFromRows, pricedCoverage } from "./cost-check.js";
 import type { runnersService } from "./runners.js";
 
 /**
@@ -176,9 +177,16 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
         .where(where)
         .groupBy(wakes.reason);
       const costOf = new Map(costs.map((c) => [c.reason, Number(c.micros)]));
+      // BOS-3381: how much of each reason's money has a price, so the cost column never reads as a complete total.
+      const checkRows = await db
+        .select({ reason: wakes.reason, check: runs.costCheck, model: runs.model, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+        .from(runs)
+        .leftJoin(wakes, eq(wakes.runId, runs.id))
+        .where(where)
+        .groupBy(wakes.reason, runs.costCheck, runs.model);
       const total = counts.reduce((n, r) => n + r.runs, 0);
       return counts
-        .map((r) => ({ reason: r.reason, runs: r.runs, costMicros: costOf.get(r.reason) ?? 0, share: total ? r.runs / total : 0 }))
+        .map((r) => ({ reason: r.reason, runs: r.runs, costMicros: costOf.get(r.reason) ?? 0, share: total ? r.runs / total : 0, coverage: coverageFromRows(checkRows.filter((x) => x.reason === r.reason)) }))
         .sort((a, b) => b.runs - a.runs || b.costMicros - a.costMicros);
     },
 
@@ -192,7 +200,7 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
           ? sql`${tickets.number} = ${Number(ref[2])} and upper(coalesce((select ${companies.ticketPrefix} from ${companies} where ${companies.id} = ${tickets.companyId}), 'T')) = ${ref[1]!.toUpperCase()}`
           : sql`${tickets.title} ilike ${`%${text.replace(/[\\%_]/g, "\\$&")}%`}`;
       const rows = await db
-        .select({ id: runs.id, companyId: runs.companyId, agent: agents.name, agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, model: runs.model, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome , purpose: runs.purpose, reason: wakes.reason, note: wakes.note, ...runOriginQuery("runs"), inputTokens: runs.inputTokens, outputTokens: runs.outputTokens, cachedReadTokens: runs.cachedReadTokens, cachedWriteTokens: runs.cachedWriteTokens, fundingSourceId: runs.fundingSourceId })
+        .select({ id: runs.id, companyId: runs.companyId, agent: agents.name, agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, model: runs.model, startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome , purpose: runs.purpose, reason: wakes.reason, note: wakes.note, ...runOriginQuery("runs"), inputTokens: runs.inputTokens, outputTokens: runs.outputTokens, cachedReadTokens: runs.cachedReadTokens, cachedWriteTokens: runs.cachedWriteTokens, fundingSourceId: runs.fundingSourceId, costCheck: runs.costCheck })
         .from(runs)
         .leftJoin(agents, eq(agents.id, runs.agentId))
         .leftJoin(tickets, eq(tickets.id, runs.ticketId))
@@ -221,7 +229,26 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
       // How the account that SERVED the run is paid for decides whether the page shows tokens or money (R67), BOS-3390:
       // not the agent's setting, which after a move to another account says nothing about the runs before it.
       const served = await servedAccounts(db, rows);
-      return rows.map(({ fundingSourceId: _own, ...r }) => ({ ...r, costMicros: byRun.get(r.id) ?? 0, fundingKind: served.get(r.id)?.kind ?? null }));
+      const list = rows.map(({ fundingSourceId: _own, ...r }) => ({ ...r, costMicros: byRun.get(r.id) ?? 0, fundingKind: served.get(r.id)?.kind ?? null }));
+      // BOS-3381: how much of the money in these rows has a price, so the Runs page never shows a bare total over the
+      // same window it listed. The filter is the same as the rows' (the reason filter needs the wakes join, so this reads
+      // its own grouped rows the same way the list query does and shares the one `coverageFromRows` rule).
+      const checkRows = await db
+        .select({ model: runs.model, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+        .from(runs)
+        .leftJoin(wakes, eq(wakes.runId, runs.id))
+        .where(
+          and(
+            isNotNull(runs.endedAt),
+            companyId ? eq(runs.companyId, companyId) : undefined,
+            filter.agentId ? eq(runs.agentId, filter.agentId) : undefined,
+            filter.before ? lt(runs.endedAt, filter.before) : undefined,
+            filter.result ? resultWhere(filter.result) : undefined,
+            filter.reason ? eq(wakes.reason, filter.reason) : undefined,
+          ),
+        )
+        .groupBy(runs.model, runs.costCheck);
+      return { runs: list, pricedCoverage: coverageFromRows(checkRows) };
     },
 
     /**
@@ -249,8 +276,10 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
         .orderBy(asc(runnerEvents.seq))
         .limit(limit);
       const [spent] = await db.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
+      // BOS-3381: how much of this run's money has a price, so the run page says "no price known" instead of a bare $0.
+      const coverage = await pricedCoverage(db, eq(runs.id, runId));
       return {
-        run: { id: run.id, companyId: run.companyId, agent: agent?.name ?? null, account: account?.name ?? null, ticketId: run.ticketId, ticket: ticket?.title ?? null, model: run.model, startedAt: run.startedAt, endedAt: run.endedAt, outcome: run.outcome, costMicros: Number(spent?.micros ?? 0), inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens, fundingKind: account?.kind ?? null },
+        run: { id: run.id, companyId: run.companyId, agent: agent?.name ?? null, account: account?.name ?? null, ticketId: run.ticketId, ticket: ticket?.title ?? null, model: run.model, startedAt: run.startedAt, endedAt: run.endedAt, outcome: run.outcome, costMicros: Number(spent?.micros ?? 0), inputTokens: run.inputTokens, outputTokens: run.outputTokens, cachedReadTokens: run.cachedReadTokens, cachedWriteTokens: run.cachedWriteTokens, fundingKind: account?.kind ?? null, pricedCoverage: coverage },
         items: rows.map((r) => ({ seq: r.seq, type: r.type, at: r.at, event: r.payload })),
         next: rows.at(-1)?.seq ?? opts.after ?? 0,
         more: rows.length === limit,

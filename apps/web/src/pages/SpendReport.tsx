@@ -2,7 +2,8 @@
 // day split by agent, feature or project, a table of totals with each one's share, and a CSV of the same figures.
 // Subscription use isn't money, so it is not in here (the Dashboard counts it in tokens).
 import { useState } from "react";
-import { api, usd, type Company } from "../api";
+import { api, usd, type Company, type PricedCoverage } from "../api";
+import { MoneyFigure } from "../components/MoneyFigure";
 import { NoCompany } from "../components/NoCompany";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
@@ -61,6 +62,8 @@ export type SpendData = {
   models?: SpendModelRow[];
   modelDays?: SpendModelRow[];
   reconciliation?: PeriodReconcile;
+  /** BOS-3381: how much of the period's run money has a price, so the total never reads as complete; missing from an older server. */
+  pricedCoverage?: PricedCoverage;
 };
 export type Split = "agent" | "feature" | "project" | "model";
 
@@ -282,7 +285,7 @@ export function SpendTable({ data, by }: { data: SpendData; by: Split }) {
           ))}
           <tr>
             <th scope="row">Total</th>
-            <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}>{usd(data.totalMicros)}</td>
+            <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}><MoneyFigure micros={data.totalMicros} coverage={data.pricedCoverage} /></td>
             <td />
             {prev ? <td className="mono" style={{ textAlign: "right" }}>{usd(prev.totalMicros)}</td> : null}
             {prev ? <td className="mono" style={{ textAlign: "right" }}>{changeText(data.totalMicros, prev.totalMicros)}</td> : null}
@@ -450,7 +453,7 @@ export function SpendReport({ company }: { company: Company | undefined }) {
         <>
           {data.previous ? (
             <p style={{ margin: 0 }} data-testid="spend-headline">
-              <strong>{usd(data.totalMicros)}</strong> of real spend in the last {days} days.{" "}
+              <strong><MoneyFigure micros={data.totalMicros} coverage={data.pricedCoverage} /></strong> of real spend in the last {days} days.{" "}
               {headlineText(data.totalMicros, data.previous)}
               {data.previous.totalMicros > 0 ? ` (${usd(data.previous.totalMicros)})` : ""}.
             </p>

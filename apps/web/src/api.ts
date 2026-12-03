@@ -502,11 +502,26 @@ export type RunRow = {
   cachedWriteTokens?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
+  /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */
+  costCheck?: string | null;
   /** The funding account the run was paid from, by name (BOS-1943). */
   account?: string | null;
 };
+/**
+ * How much of a run-derived money total has a price (BOS-3381, the same shape the server's `pricedCoverage` returns).
+ * A run on a model Boss Man has no price for is stored at $0 (BOS-3208), so a screen shows this beside the total and
+ * never a bare figure when `unpricedRuns > 0`. When it is absent (an endpoint that predates it), the total is treated
+ * as fully priced: that keeps every older read working, while every money screen this ticket touches sends it.
+ */
+export type PricedCoverage = { runs: number; pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; unpricedTokens: number };
 export type TranscriptItem = { seq: number; type: string; at: string; event: Record<string, unknown> & { update?: Record<string, unknown> } };
-export type Transcript = { run: RunRow & { endedAt: string | null; outcome: string | null; costMicros: number }; items: TranscriptItem[]; next: number; more: boolean };
+export type Transcript = { run: RunRow & { endedAt: string | null; outcome: string | null; costMicros: number; pricedCoverage?: PricedCoverage }; items: TranscriptItem[]; next: number; more: boolean };
+/** `GET /api/runs/recent` (BOS-3381): the rows, plus how much of their money has a price. */
+export type RecentRuns = { runs: RunRow[]; pricedCoverage?: PricedCoverage };
+/** The rows of a recent-runs read, whether the server sent the object (BOS-3381) or a bare array (an older server). */
+export const recentRows = (d: RecentRuns | RunRow[] | null | undefined): RunRow[] => (Array.isArray(d) ? d : (d?.runs ?? []));
+/** The coverage of a recent-runs read (BOS-3381); none from an older server that sent a bare array. */
+export const recentCoverage = (d: RecentRuns | RunRow[] | null | undefined): PricedCoverage | undefined => (d && !Array.isArray(d) ? d.pricedCoverage : undefined);
 
 export type EngagementSummary = {
   openByState: Record<string, number>;

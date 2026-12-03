@@ -54,14 +54,14 @@ describe("runsService.reasonSummary", () => {
 
 describe("runsService.recent with reason", () => {
   it("lists only runs started for that reason", async () => {
-    expect((await svc.recent(50, companyId, { reason: "verify failed" })).length).toBe(2);
-    expect((await svc.recent(50, companyId, { reason: "review" })).length).toBe(1);
-    expect((await svc.recent(50, companyId, { reason: "nothing" })).length).toBe(0);
+    expect((await svc.recent(50, companyId, { reason: "verify failed" })).runs.length).toBe(2);
+    expect((await svc.recent(50, companyId, { reason: "review" })).runs.length).toBe(1);
+    expect((await svc.recent(50, companyId, { reason: "nothing" })).runs.length).toBe(0);
   });
 
   it("still pages with before", async () => {
-    const all = await svc.recent(50, companyId, { reason: "verify failed" });
-    const older = await svc.recent(50, companyId, { reason: "verify failed", before: all[0]!.endedAt! });
+    const all = (await svc.recent(50, companyId, { reason: "verify failed" })).runs;
+    const older = (await svc.recent(50, companyId, { reason: "verify failed", before: all[0]!.endedAt! })).runs;
     expect(older.map((r) => r.id)).toEqual([all[1]!.id]);
   });
 });

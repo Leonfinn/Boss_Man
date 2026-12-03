@@ -4,6 +4,7 @@ import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, costEvents, decisions, fundingSources, notifications, runners as runnersTable, runs, tickets, wakes } from "../db/schema.js";
 import { liveRuns, runOriginQuery } from "./runs.js";
+import { pricedCoverage } from "./cost-check.js";
 import { servedByKind } from "./served-account.js";
 import { cantMoveSql, isWorkingRun, waitsOnCheckFor } from "./agent-wip.js";
 import { passedReviewTickets } from "./review-kinds.js";
@@ -251,6 +252,8 @@ export function dashboardService(
           oldestBlocked: blockedCounts.oldest ? { at: blockedCounts.oldest.at.toISOString(), ticketId: blockedCounts.oldest.ticketId, ref: blockedCounts.oldest.ref } : null,
           decisionsWaiting,
           monthCostMicros: Number(spent?.micros ?? 0),
+          // BOS-3381: how much of this month's run money has a price, so the "Spent" stat never reads as a complete total.
+          monthCostCoverage: await pricedCoverage(db, and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart))),
           monthSubscriptionTokens: { input: Number(tokens?.input ?? 0), output: Number(tokens?.output ?? 0) },
           // Subscription runs this month, and how many ended before tokens were recorded.
           monthSubscriptionRuns: tokens?.runs ?? 0,

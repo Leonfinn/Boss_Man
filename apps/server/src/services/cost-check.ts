@@ -12,6 +12,12 @@ export const BACK_IN_BAND_RUNS = 5;
 
 export const costCheckKey = (companyId: string) => `cost-out-of-band:${companyId}`;
 
+/** The one string the cost check stores for "this run's model has no list price", so its cost is not counted (BOS-3208). */
+export const NO_LIST_PRICE_CHECK = "skipped:no_list_price";
+
+/** Whether a run's stored check says its model has no price, so its cost is not counted. One rule, used by every reader. */
+export const isUnpricedCheck = (check: string | null | undefined): boolean => check === NO_LIST_PRICE_CHECK;
+
 type Handle = Pick<Db, "select" | "update">;
 
 /**
@@ -112,7 +118,7 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
       .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
       .leftJoin(agents, eq(agents.id, runs.agentId))
       .where(eq(runs.id, runId));
-    if (!run || run.check !== "skipped:no_list_price" || !run.model || !run.sourceId || !run.sourceName || !run.sourceKind) return null;
+    if (!run || !isUnpricedCheck(run.check) || !run.model || !run.sourceId || !run.sourceName || !run.sourceKind) return null;
     if (Number(run.tokens) <= 0) return null;
     const [spent] = await tx.select({ micros: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` }).from(costEvents).where(eq(costEvents.runId, runId));
     if (Number(spent?.micros ?? 0) !== 0) return null;
@@ -185,6 +191,62 @@ export async function summarizeCostChecks(db: Db, where: ReturnType<typeof and>)
     if (r.check === "ok" || r.check === "out_of_band") out.checked += n;
     else if (r.check?.startsWith("skipped:")) out.skipped.push({ model: r.model ?? "unknown model", reason: COST_SKIP_TEXT[r.check.slice(8)] ?? r.check.slice(8), runs: n });
   }
+  return out;
+}
+
+/**
+ * How much of a run-derived money total has a price (BOS-3381, class fix item 1). A run on a model Boss Man has no
+ * price for is stored at $0 (BOS-3208, rightly), so a plain total over runs counts it as free and reads as complete.
+ * Every endpoint that returns such a total returns this beside it, and every money figure is written with it. One
+ * function for the fact (the 30 Nov "one function per fact" rule), so a screen can't hold a fourth copy of the rule.
+ */
+export type PricedCoverage = {
+  /** Runs in the window. */
+  runs: number;
+  /** Runs the cost check could price (`ok` or `out_of_band`): their cost is counted. */
+  pricedRuns: number;
+  /** Runs whose model has no price (`skipped:no_list_price`): their cost is not counted. */
+  unpricedRuns: number;
+  /** The distinct models of the unpriced runs, sorted, so the page can name them. */
+  unpricedModels: string[];
+  /** The unpriced runs' tokens, so a subscription card can still say how much work they were. */
+  unpricedTokens: number;
+};
+
+/**
+ * The coverage of a run-derived money total (BOS-3381): runs, the priced/unpriced split, the unpriced models and their
+ * tokens, read from `runs.costCheck` (BOS-1866/3208 write it when a run ends). `where` narrows the window (company,
+ * project, agent, period) exactly as the caller's money query does, so the two count the same runs. A run with no check
+ * yet (`null`, still running or ended before the check) counts in `runs` but in neither split: it cannot be vouched for
+ * as priced or named as unpriced.
+ */
+export async function pricedCoverage(db: Db, where: ReturnType<typeof and>): Promise<PricedCoverage> {
+  const rows = await db
+    .select({ model: runs.model, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+    .from(runs)
+    .where(where)
+    .groupBy(runs.model, runs.costCheck);
+  return coverageFromRows(rows);
+}
+
+/**
+ * The same coverage from rows already grouped by `(model, costCheck)` with a count and token sum, so a caller that reads
+ * many groups in one query (the Agents page, one row per agent and check) can still use the one rule instead of a copy.
+ */
+export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; check: string | null; n: number | string; tokens: number | string }>): PricedCoverage {
+  const out: PricedCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
+  const models = new Set<string>();
+  for (const r of rows) {
+    const n = Number(r.n);
+    out.runs += n;
+    if (r.check === "ok" || r.check === "out_of_band") out.pricedRuns += n;
+    else if (isUnpricedCheck(r.check)) {
+      out.unpricedRuns += n;
+      out.unpricedTokens += Number(r.tokens ?? 0);
+      models.add(r.model ?? "unknown model");
+    }
+  }
+  out.unpricedModels = [...models].sort();
   return out;
 }
 

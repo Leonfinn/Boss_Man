@@ -9,6 +9,7 @@ import { and, eq, gte, isNull, lt, max, sql } from "drizzle-orm";
 import { expectedCostMicros, isInfiniteModel, listPriceFor, RECONCILE_BAND, type RunTokens } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, runs, settings } from "../db/schema.js";
+import { isUnpricedCheck, pricedCoverage } from "./cost-check.js";
 
 /**
  * Below these the figures are not compared: a few cents of rounding or short-run overhead is not a wrong figure.
@@ -143,6 +144,7 @@ export async function reconcileMonths(db: Db, companyId: string, opts: { since: 
       agentId: runs.agentId,
       agent: agents.name,
       model: runs.model,
+      check: runs.costCheck,
       startedAt: runs.startedAt,
       input: runs.inputTokens,
       output: runs.outputTokens,
@@ -159,7 +161,7 @@ export async function reconcileMonths(db: Db, companyId: string, opts: { since: 
     if (p) {
       g.lo += p.lo;
       g.hi += p.hi;
-    } else if (recordedByRun.has(r.id)) g.unpriced = true; // only a run that cost something can look unpriced on a bill
+    } else if (recordedByRun.has(r.id) && isUnpricedCheck(r.check)) g.unpriced = true; // only a run marked unpriced that cost something can look unpriced on a bill
   }
 
   const out: ReconcileMonth[] = [];
@@ -167,7 +169,11 @@ export async function reconcileMonths(db: Db, companyId: string, opts: { since: 
     const list = [...groups.values()].map(finishAgent).sort((a, b) => b.recordedMicros - a.recordedMicros || a.agent.localeCompare(b.agent));
     const recordedMicros = list.reduce((n, a) => n + a.recordedMicros, 0);
     const pricedMicros = list.reduce((n, a) => n + a.pricedMicros, 0);
-    const unpriced = list.some((a) => a.unpriced);
+    // The month's unpriced runs read from the one `pricedCoverage` rule (BOS-3381): a run whose own end check says its
+    // model has no price. One month's window, the same the figures above sum.
+    const [y, m] = month.split("-").map(Number) as [number, number];
+    const coverage = await pricedCoverage(db, and(eq(runs.companyId, companyId), gte(runs.startedAt, new Date(Date.UTC(y, m - 1, 1))), lt(runs.startedAt, new Date(Date.UTC(y, m, 1)))));
+    const unpriced = coverage.unpricedRuns > 0;
     const notTiedToRunMicros = [...groups.values()].reduce((n, g) => n + g.notTiedToRun, 0);
     out.push({ month, recordedMicros, pricedMicros, ratio: ratioOf(recordedMicros, pricedMicros), unpriced, flagged: !unpriced && outOfBand(recordedMicros, pricedMicros), notTiedToRunMicros, agents: list });
   }
@@ -217,7 +223,7 @@ export async function reconcilePeriod(db: Db, companyId: string, opts: { since: 
     }
   }
   const priced = await db
-    .select({ id: runs.id, agentId: runs.agentId, agent: agents.name, model: runs.model, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
+    .select({ id: runs.id, agentId: runs.agentId, agent: agents.name, model: runs.model, check: runs.costCheck, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
     .from(runs)
     .leftJoin(agents, eq(agents.id, runs.agentId))
     .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, opts.since), lt(runs.startedAt, opts.until)));
@@ -229,7 +235,7 @@ export async function reconcilePeriod(db: Db, companyId: string, opts: { since: 
     if (p) {
       g.lo += p.lo;
       g.hi += p.hi;
-    } else g.unpriced = true;
+    } else if (isUnpricedCheck(r.check)) g.unpriced = true;
   }
   const list = [...groups.values()].map(finishAgent).filter((a) => a.recordedMicros > 0 || a.pricedMicros > 0).sort((a, b) => b.recordedMicros - a.recordedMicros || a.agent.localeCompare(b.agent));
   const recordedMicros = list.reduce((n, a) => n + a.recordedMicros, 0);

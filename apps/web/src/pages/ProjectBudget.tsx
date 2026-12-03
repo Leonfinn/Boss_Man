@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
-import { api, usd, type Project } from "../api";
+import { api, usd, type PricedCoverage, type Project } from "../api";
+import { MoneyFigure, moneyText } from "../components/MoneyFigure";
 import { buildCsv, download } from "../csv";
 import { useAction } from "./settings/shared";
 import { usePoll } from "../hooks";
@@ -22,7 +23,7 @@ function BudgetForecastLine({ monthMicros, monthStart, capMicros }: { monthMicro
 
 type Tokens = { input: number; output: number; cacheRead?: number; cacheWrite?: number };
 type FlaggedRun = { id: string; agent: string | null; ticket: string | null; model: string | null; recordedMicros: number; endedAt: string | null };
-type Spend = { months?: ProjectMonth[]; costCheck?: { outOfBand: number; checked: number; skipped: { model: string; reason: string; runs: number }[] }; flaggedRuns?: FlaggedRun[]; tokens?: { month: Tokens; total: Tokens }; monthMicros: number; totalMicros: number; ticketCostCapMicros: number | null; monthlyCapMicros: number | null; monthStart: string; plan?: { provider: string; monthRuns: number; totalRuns: number; monthMicros: number; totalMicros: number }[]; topTickets: { id: string; title: string; micros: number; planMicros: number }[] };
+type Spend = { months?: ProjectMonth[]; costCheck?: { outOfBand: number; checked: number; skipped: { model: string; reason: string; runs: number }[] }; flaggedRuns?: FlaggedRun[]; tokens?: { month: Tokens; total: Tokens }; monthMicros: number; totalMicros: number; /** BOS-3381: how much of the run money has a price, so the totals never read as complete; missing from an older server. */ pricedCoverage?: PricedCoverage; monthPricedCoverage?: PricedCoverage; ticketCostCapMicros: number | null; monthlyCapMicros: number | null; monthStart: string; plan?: { provider: string; monthRuns: number; totalRuns: number; monthMicros: number; totalMicros: number; coverage?: PricedCoverage }[]; topTickets: { id: string; title: string; micros: number; planMicros: number }[] };
 const PROVIDER_NAMES: Record<string, string> = { anthropic: "Claude", openai: "Codex", synthetic: "Synthetic" };
 
 const n = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
@@ -102,8 +103,8 @@ export function ProjectBudget({ project }: { project: Project }) {
         <section aria-label="Pay-as-you-go spend" style={{ flex: "1 1 280px" }}>
           <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>Pay-as-you-go spend</h2>
           <dl style={{ display: "flex", gap: 32, flexWrap: "wrap", margin: 0 }}>
-            <div><dt className="muted">This month</dt><dd style={{ fontSize: 24, margin: 0 }}>{usd(s.monthMicros)}</dd></div>
-            <div><dt className="muted">All time</dt><dd style={{ fontSize: 24, margin: 0 }}>{usd(s.totalMicros)}</dd></div>
+            <div><dt className="muted">This month</dt><dd style={{ fontSize: 24, margin: 0 }}><MoneyFigure micros={s.monthMicros} coverage={s.monthPricedCoverage} /></dd></div>
+            <div><dt className="muted">All time</dt><dd style={{ fontSize: 24, margin: 0 }}><MoneyFigure micros={s.totalMicros} coverage={s.pricedCoverage} /></dd></div>
           </dl>
           <BudgetForecastLine monthMicros={s.monthMicros} monthStart={s.monthStart} capMicros={s.monthlyCapMicros} />
           <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }}>Estimates at list prices, from the accounts you pay per use (such as OpenRouter or Ollama credit). <a href={`#/spend/${project.companyId}`}>See spend by day, agent and feature</a>.</p>
@@ -117,7 +118,9 @@ export function ProjectBudget({ project }: { project: Project }) {
                   <dt className="muted">{PROVIDER_NAMES[p.provider] ?? p.provider}, this month</dt>
                   <dd style={{ margin: 0 }}>
                     {p.monthRuns} {p.monthRuns === 1 ? "run" : "runs"}
-                    {p.totalMicros > 0 ? <> · <span className="muted">about </span><span className="mono">{usd(p.monthMicros)}</span> <span className="muted">at list prices</span></> : p.totalRuns > 0 ? <span className="muted"> · no price reported by this agent tool, so no estimate</span> : null}
+                    {p.coverage && p.coverage.unpricedRuns > 0 ? (
+                      <> · <MoneyFigure micros={p.monthMicros} coverage={p.coverage} mono /> <span className="muted">at list prices</span></>
+                    ) : p.totalMicros > 0 ? <> · <span className="muted">about </span><span className="mono">{usd(p.monthMicros)}</span> <span className="muted">at list prices</span></> : p.totalRuns > 0 ? <span className="muted"> · no price reported by this agent tool, so no estimate</span> : null}
                   </dd>
                 </div>
               ))}
@@ -131,7 +134,7 @@ export function ProjectBudget({ project }: { project: Project }) {
       <p style={{ margin: "8px 0 0" }}><span className="muted">Cap per task (pay-as-you-go and subscription runs together): </span><strong>{s.ticketCostCapMicros ? usd(s.ticketCostCapMicros) : "None"}</strong></p>
       {s.monthlyCapMicros ? (
         <div>
-          <label htmlFor="month-cap">{usd(s.monthMicros)} of the {usd(s.monthlyCapMicros)} monthly cap (API and credit runs only)</label>
+          <label htmlFor="month-cap"><MoneyFigure micros={s.monthMicros} coverage={s.monthPricedCoverage} /> of the {usd(s.monthlyCapMicros)} monthly cap (API and credit runs only)</label>
           <progress id="month-cap" style={{ display: "block", width: "100%" }} max={s.monthlyCapMicros} value={Math.min(s.monthMicros, s.monthlyCapMicros)} />
           {s.monthMicros >= s.monthlyCapMicros && <small role="status">Cap reached: no new runs start for this project until next month or you raise it.</small>}
         </div>

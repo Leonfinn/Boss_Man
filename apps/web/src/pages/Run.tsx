@@ -1,7 +1,8 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Fragment, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { isInfiniteModel } from "@boss-man/shared";
-import { api, usd, type Company, type RunRow, type Transcript, type TranscriptItem } from "../api";
+import { api, recentRows, usd, type Company, type RecentRuns, type RunRow, type Transcript, type TranscriptItem } from "../api";
+import { moneyText, runCoverage } from "../components/MoneyFigure";
 import { ticketSiblings, type Siblings } from "../run-siblings";
 import { LoadError } from "../components/LoadError";
 import { download } from "../csv";
@@ -157,9 +158,11 @@ const CUT = 2_000;
  * The run's model, token counts and cost as one line (BOS-2367). A count the agent didn't report reads
  * "not reported", never 0; a plan (subscription) run costs allowance, so it says "plan use" not money.
  */
-export function runFigures(run: Pick<Transcript["run"], "model" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cachedWriteTokens" | "fundingKind" | "costMicros">): string {
+export function runFigures(run: Pick<Transcript["run"], "model" | "inputTokens" | "outputTokens" | "cachedReadTokens" | "cachedWriteTokens" | "fundingKind" | "costMicros" | "pricedCoverage">): string {
   const part = (n: number | null | undefined, what: string) => (n == null ? `${what} not reported` : `${tokens(n)} ${what}`);
-  const cost = run.fundingKind === "subscription" ? "plan use" : usd(run.costMicros ?? 0);
+  // BOS-3381: a run on a model with no price is stored at $0; say so, never a bare $0.00.
+  const c = run.pricedCoverage;
+  const cost = run.fundingKind === "subscription" ? "plan use" : c && c.unpricedRuns > 0 ? moneyText(run.costMicros ?? 0, c) : usd(run.costMicros ?? 0);
   return [
     run.model ?? "default model",
     part(run.inputTokens, "in"),
@@ -274,7 +277,7 @@ export function SiblingRunsFold({ runId, sibs, error, onRetry }: { runId: string
                 <td>{r.agent ?? "An agent"}</td>
                 <td>{outcomeTag(r.endedAt ? (r.outcome ?? "end_turn") : null)}</td>
                 <td className="mono">{r.endedAt ? spanWords(Date.parse(r.endedAt) - Date.parse(r.startedAt)) : "running"}</td>
-                <td className="mono">{r.fundingKind === "subscription" ? "plan use" : usd(r.costMicros ?? 0)}</td>
+                <td className="mono">{r.fundingKind === "subscription" ? "plan use" : moneyText(r.costMicros ?? 0, runCoverage(r))}</td>
                 <td>{r.id === runId && <strong>This run</strong>}</td>
               </tr>
             ))}
@@ -289,7 +292,7 @@ export function Run({ runId, companies }: { runId: string; companies: Company[] 
   const { run, items, dropped, error } = useTranscript(runId);
   const sibQuery = run?.ticketId ? (run.runTicketRef ?? run.ticket ?? "") : "";
   const sibRes = usePoll(
-    async (signal) => (run?.ticketId && sibQuery ? ticketSiblings(await api<RunRow[]>(`/api/runs/recent?q=${encodeURIComponent(sibQuery)}&limit=200`, { signal }), run) : null),
+    async (signal) => (run?.ticketId && sibQuery ? ticketSiblings(recentRows(await api<RecentRuns | RunRow[]>(`/api/runs/recent?q=${encodeURIComponent(sibQuery)}&limit=200`, { signal })), run) : null),
     60_000,
     `siblings:${runId}:${run?.ticketId ?? ""}`,
   );

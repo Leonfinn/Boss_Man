@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { runLabel, type RunOrigin } from "@boss-man/shared";
-import { api, usd, type Company, type RunRow } from "../api";
+import { api, recentRows, type Company, type PricedCoverage, type RecentRuns, type RunRow } from "../api";
+import { MoneyFigure, moneyText, runCoverage } from "../components/MoneyFigure";
 import { hashQuery, usePoll } from "../hooks";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
@@ -88,7 +89,8 @@ export const tokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n 
 
 /** On a subscription a run costs allowance, not money, so it shows tokens; API credit shows cost (R67). */
 export function usage(r: RunRow) {
-  if (r.fundingKind !== "subscription") return { text: usd(r.costMicros ?? 0), title: undefined };
+  // BOS-3381: a run on a model with no price is stored at $0; say so for that row instead of a bare $0.00.
+  if (r.fundingKind !== "subscription") return { text: moneyText(r.costMicros ?? 0, runCoverage(r)), title: r.costCheck === "skipped:no_list_price" ? `No price known for ${r.model ?? "this model"}: cost not counted` : undefined };
   // Runs from before token counts were recorded (R67) still show what paid for them.
   if (r.inputTokens == null || r.outputTokens == null) return { text: "Subscription", title: "Paid by the subscription. This run's token use wasn't recorded." };
   return {
@@ -370,7 +372,7 @@ const FILTER_KEY = "bm.runs.filter";
 type Filter = { companyId: string; agentId: string; result: "" | "finished" | "failed" | "interrupted"; q: string; reason: string };
 const NO_FILTER: Filter = { companyId: "", agentId: "", result: "", q: "", reason: "" };
 
-type ReasonRow = { reason: string | null; runs: number; costMicros: number; share: number };
+type ReasonRow = { reason: string | null; runs: number; costMicros: number; share: number; /** BOS-3381: how much of this reason's money has a price; missing from an older server. */ coverage?: PricedCoverage };
 
 /** The wake reasons the page has a plain label for, as the Reason select's options. */
 const REASON_OPTIONS = Object.keys(REASON_LABEL);
@@ -405,7 +407,7 @@ export function ReasonSummary({ rows, onPick }: { rows: ReasonRow[]; onPick: (re
                   </td>
                   <td className="mono" style={{ textAlign: "right" }}>{r.runs}</td>
                   <td className="mono" style={{ textAlign: "right" }}>{Math.round(r.share * 100)}%</td>
-                  <td className="mono" style={{ textAlign: "right" }}>{usd(r.costMicros)}</td>
+                  <td className="mono" style={{ textAlign: "right" }}><MoneyFigure micros={r.costMicros} coverage={r.coverage} /></td>
                 </tr>
               ))}
             </tbody>
@@ -513,7 +515,7 @@ export function Runs({ companies }: { companies: Company[] }) {
     return `/api/runs/recent?${p.toString()}${extra}`;
   };
   const active = usePoll((signal) => api<RunRow[]>("/api/runs", { signal }), 5_000, "active");
-  const recent = usePoll((signal) => api<RunRow[]>(query(), { signal }), 15_000, `recent:${filterKey}`);
+  const recent = usePoll((signal) => api<RecentRuns | RunRow[]>(query(), { signal }), 15_000, `recent:${filterKey}`);
   const reasons = usePoll((signal) => api<ReasonRow[]>(`/api/runs/reasons${company ? `?companyId=${company.id}` : ""}`, { signal }), 60_000, `reasons:${company?.id ?? ""}`);
   // Waiting to start (BOS-2320): one request per company shown, merged in launch order (the server sorts each company's own).
   const waitingIds = (company ? [company] : companies).map((c) => c.id);
@@ -526,16 +528,18 @@ export function Runs({ companies }: { companies: Company[] }) {
     `waiting:${waitingIds.join(",")}`,
   );
   const olderRows = older.key === filterKey ? older.rows : [];
-  const seen = new Set((recent.data ?? []).map((r) => r.id));
-  const shown = recent.data ? [...recent.data, ...olderRows.filter((r) => !seen.has(r.id))] : null;
-  const canMore = !!shown && (recent.data?.length ?? 0) >= PAGE && !(older.key === filterKey && older.done);
+  const recentPage = recentRows(recent.data);
+  const seen = new Set(recentPage.map((r) => r.id));
+  const shown = recent.data ? [...recentPage, ...olderRows.filter((r) => !seen.has(r.id))] : null;
+  const canMore = !!shown && recentPage.length >= PAGE && !(older.key === filterKey && older.done);
   const showMore = async () => {
     const last = shown?.[shown.length - 1];
     if (!last?.endedAt) return;
     setLoadingMore(true);
     setMoreError(null);
     try {
-      const rows = await api<RunRow[]>(query(`&before=${encodeURIComponent(last.endedAt)}`));
+      const page = await api<RecentRuns | RunRow[]>(query(`&before=${encodeURIComponent(last.endedAt)}`));
+      const rows = recentRows(page);
       setOlder({ key: filterKey, rows: [...olderRows, ...rows], done: rows.length < PAGE });
     } catch (err) {
       setMoreError((err as Error).message);

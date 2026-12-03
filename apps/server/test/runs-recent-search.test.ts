@@ -30,7 +30,7 @@ beforeAll(async () => {
 });
 afterAll(async () => close?.());
 
-const found = async (q?: string, extra: { before?: Date } = {}) => (await svc.recent(50, companyId, { q, ...extra })).map((r) => r.id);
+const found = async (q?: string, extra: { before?: Date } = {}) => (await svc.recent(50, companyId, { q, ...extra })).runs.map((r) => r.id);
 
 describe("runsService.recent with q", () => {
   it("returns every run with no q", async () => {

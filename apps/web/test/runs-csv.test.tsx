@@ -52,7 +52,7 @@ describe("Download CSV button", () => {
   });
 
   it("downloads the rows shown", async () => {
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.startsWith("/api/runs/recent") ? [run({})] : []), { status: 200 })));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.startsWith("/api/runs/recent") ? { runs: [run({})] } : []), { status: 200 })));
     let saved: Blob | null = null;
     URL.createObjectURL = ((b: Blob) => ((saved = b), "blob:x")) as typeof URL.createObjectURL;
     URL.revokeObjectURL = () => {};
@@ -70,7 +70,7 @@ describe("Download CSV button", () => {
       vi.fn(async (url: string) => {
         if (url.startsWith("/api/runs/recent")) urls.push(url);
         // Only a request carrying the search gets the one matching run.
-        return new Response(JSON.stringify(url.startsWith("/api/runs/recent") ? (url.includes("q=BOS-2250") ? [run({ id: "match", ticketId: "t1", ticket: "Matching ticket" })] : [run({ id: "other", ticketId: "t2", ticket: "Other ticket" })]) : []), { status: 200 });
+        return new Response(JSON.stringify(url.startsWith("/api/runs/recent") ? { runs: url.includes("q=BOS-2250") ? [run({ id: "match", ticketId: "t1", ticket: "Matching ticket" })] : [run({ id: "other", ticketId: "t2", ticket: "Other ticket" })] } : []), { status: 200 });
       }),
     );
     let saved: Blob | null = null;

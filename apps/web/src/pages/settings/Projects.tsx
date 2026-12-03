@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, usd, type Agent, type Company, type Project } from "../../api";
+import { api, usd, type Agent, type Company, type PricedCoverage, type Project } from "../../api";
+import { moneyText } from "../../components/MoneyFigure";
 import { hashQuery, usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
 import { Loader } from "../../components/Loader";
@@ -343,12 +344,13 @@ export function ProjectBrief({ p }: { p: Project }) {
  * One project as a collapsed row: name, star, Kanban button and a one-line summary. "Edit settings" opens the form.
  * The form stays mounted while collapsed (just hidden), so unsaved edits are never lost by collapsing.
  */
-export type ProjectSummary = { projectId: string; open: number; inReview: number; blocked?: number; pointsLeft: number; unsized: number; finishedLast30Days: number; monthMicros: number; monthlyCapMicros: number | null; lastMergeAt: string | null };
+export type ProjectSummary = { projectId: string; open: number; inReview: number; blocked?: number; pointsLeft: number; unsized: number; finishedLast30Days: number; monthMicros: number; /** BOS-3381: how much of this month's run money has a price; missing from an older server. */ monthPricedCoverage?: PricedCoverage; monthlyCapMicros: number | null; lastMergeAt: string | null };
 
 /** The second line of a project row (BOS-2421): open work, points left, finished lately, this month's spend and the last merge. */
 export function projectSummaryLine(s: ProjectSummary): string {
   const points = `${s.pointsLeft} point${s.pointsLeft === 1 ? "" : "s"} left${s.unsized ? ` (${s.unsized} unsized)` : ""}`;
-  const spend = `${usd(s.monthMicros)} ${s.monthlyCapMicros ? `of ${usd(s.monthlyCapMicros)} this month` : "this month, no cap"}`;
+  // BOS-3381: this month's spend with its coverage, so an unpriced model's runs don't read as a complete total.
+  const spend = `${moneyText(s.monthMicros, s.monthPricedCoverage)} ${s.monthlyCapMicros ? `of ${usd(s.monthlyCapMicros)} this month` : "this month, no cap"}`;
   const merge = s.lastMergeAt ? `last merge ${new Date(s.lastMergeAt).toLocaleDateString()}` : "last merge: never";
   // BOS-2463: said only when something is stuck, so a healthy project's line stays as it was.
   const blocked = s.blocked ? `, ${s.blocked} blocked` : "";

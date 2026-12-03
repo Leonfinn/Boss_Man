@@ -5,7 +5,8 @@ import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { Star } from "lucide-react";
 import { DAY_NAMES, describeRoles, fitsFundingSources, fundingPickLine, HARNESSES, isInfiniteModel, movesToPayAsYouGo, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, unpricedModelWarning, type FundingFit, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
-import { api, usd, type Company, type FundingSource, type ReviewPolicy } from "../api";
+import { api, usd, type Company, type FundingSource, type PricedCoverage, type ReviewPolicy } from "../api";
+import { MoneyFigure } from "../components/MoneyFigure";
 import { Avatar } from "../components/Avatar";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
@@ -53,7 +54,7 @@ export type AgentRow = {
   beingChecked?: number;
   nextUp?: number;
   pa: { posted: number; escalated: number; wrong: number } | null;
-  month: { costMicros: number; runs: number; tokens: number };
+  month: { costMicros: number; runs: number; tokens: number; /** BOS-3381: how much of this month's money has a price; missing from an older server. */ costCoverage?: PricedCoverage };
 };
 type Change = { c: { id: string; field: string; before: unknown; after: unknown; undoneAt: string | null; createdAt: string; byAgentId: string | null }; by: string | null };
 
@@ -1094,7 +1095,9 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
   const srcs = sources.data ?? [];
   const row = (a: AgentRow) => {
     const [label, tone] = STATUS[a.status];
-    const used = a.fundingKind === "subscription" || !a.month.costMicros ? `${compact(a.month.tokens)} tokens` : usd(a.month.costMicros);
+    // A subscription shows tokens; otherwise the month's money with its coverage (BOS-3381), so an unpriced model's
+    // months don't read as a complete $0.
+    const used = a.fundingKind === "subscription" || !a.month.costMicros ? `${compact(a.month.tokens)} tokens` : <MoneyFigure micros={a.month.costMicros} coverage={a.month.costCoverage} />;
     return (
       <li key={a.id} className="card agent-card">
         <div

@@ -15,6 +15,7 @@ import { shrinkPicture } from "./picture-shrink.js";
 import { MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT, TEAM_HIRE, TEAM_NOT_NOW, type AgentModelConfig, type HireProposal, type TeamHire } from "./decisions.js";
 import type { ModelChoice } from "./models.js";
 import { getStandingRules, normalizeStandingRules, setStandingRules, standingRulesError, StandingRulesError } from "./standing-rules.js";
+import { coverageFromRows, type PricedCoverage } from "./cost-check.js";
 
 export class AgentError extends Error {
   constructor(
@@ -747,6 +748,14 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .select({ total: sql<number>`count(*)::int`, posted: sql<number>`(count(*) filter (where ${paAnswers.outcome} = 'posted'))::int`, wrong: sql<number>`(count(*) filter (where ${paAnswers.verdict} = 'wrong'))::int` })
         .from(paAnswers)
         .where(eq(paAnswers.companyId, companyId));
+      // BOS-3381: how much of each agent's month money has a price, so the "this month" figure names unpriced runs
+      // instead of counting them as $0. One query for every agent's month window, split in code by the one rule.
+      const perAgentCostCheck = await db
+        .select({ agentId: runs.agentId, check: runs.costCheck, model: runs.model, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+        .from(runs)
+        .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart)))
+        .groupBy(runs.agentId, runs.costCheck, runs.model);
+      const coverageOf = (agentId: string | null): PricedCoverage => coverageFromRows(perAgentCostCheck.filter((r) => r.agentId === agentId));
       return rows
         .map(({ a, funding, fundingKind }) => {
           const working = live.find((r) => r.agentId === a.id && isWorkingRun(r));
@@ -771,6 +780,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
               costMicros: Number(money.find((m) => m.agentId === a.id)?.micros ?? 0),
               runs: used.find((u) => u.agentId === a.id)?.runs ?? 0,
               tokens: Number(used.find((u) => u.agentId === a.id)?.tokens ?? 0),
+              // BOS-3381: how much of this agent's month money has a price, so the figure never shows an incomplete total.
+              costCoverage: coverageOf(a.id),
             },
           };
         })
