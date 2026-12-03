@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { windowHasReset } from "@boss-man/shared";
-import { engagements, costEvents, fundingSources, quotaSamples, runs } from "../src/db/schema.js";
+import { engagements, costEvents, fundingSources, quotaSamples, runs, tickets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp;
@@ -46,14 +46,20 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     const appCo = await company("App Co");
     const payg = (await post("/api/funding-sources", { name: "Ollama", kind: "api_payg", provider: "ollama" })).json();
     const idle = (await post("/api/funding-sources", { name: "Idle", kind: "api_payg", provider: "ollama" })).json();
-    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 3, inputTokens: 600, outputTokens: 200 });
-    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 1, inputTokens: 100, outputTokens: 100 });
-    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 50, inputTokens: 5000, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
+    // Tokens come from the runs; spend from their cost rows (BOS-3425).
+    const [run1] = await t.db.insert(runs).values({ companyId: appCo, fundingSourceId: payg.id, inputTokens: 600, outputTokens: 200 }).returning();
+    const [run2] = await t.db.insert(runs).values({ companyId: appCo, fundingSourceId: payg.id, inputTokens: 100, outputTokens: 100 }).returning();
+    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 3, runId: run1!.id });
+    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 1, runId: run2!.id });
+    // Outside the 7 days: on no figure.
+    const [oldRun] = await t.db.insert(runs).values({ companyId: appCo, fundingSourceId: payg.id, inputTokens: 5000, startedAt: new Date(Date.now() - 9 * 86_400_000) }).returning();
+    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 50, runId: oldRun!.id, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
     const who = (await get(`/api/funding-sources/${payg.id}/status`)).json().whoUsedIt;
     expect(who.totalMicros).toBe(4_000_000);
     expect(who.totalTokens.total).toBe(1000);
     expect(who.agents).toHaveLength(1);
-    expect(who.agents[0]).toMatchObject({ tokens: tokens(700, 300), costMicros: 4_000_000, share: 1 });
+    expect(who.agents[0]).toMatchObject({ name: "Unknown agent", costMicros: 4_000_000 });
+    expect(who.agents[0].tokens).toEqual(tokens(700, 300));
     expect(who.projects[0]).toMatchObject({ name: "No project", company: "App Co", share: 1 });
     const none = (await get(`/api/funding-sources/${idle.id}/status`)).json().whoUsedIt;
     expect(none).toMatchObject({ totalTokens: { total: 0 }, totalMicros: 0, agents: [], projects: [] });
@@ -68,19 +74,20 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     const agentIds: string[] = [];
     for (let i = 1; i <= 7; i++) agentIds.push((await post(`/api/companies/${provider}/agents`, { name: `Agent ${i}` })).json().id);
     const [eng] = await t.db.insert(engagements).values({ requesterCompanyId: appCo, requesterProjectId: project, providerCompanyId: provider, title: "Help", scope: "Help" }).returning();
-    // Agent i uses i * 100 tokens, no money: a plan-only source. Agent 7's work is an engagement charged to App Co.
+    // A ticket in the provider's project, so an ordinary run's tokens land under "Provider work".
+    const [ownTicket] = await t.db.insert(tickets).values({ companyId: provider, projectId: providerProject, title: "Provider task" }).returning();
+    // Agent i uses i * 100 tokens, no money: a plan-only source. Agent 7's run is an engagement charged to App Co.
     for (let i = 1; i <= 7; i++) {
-      await post("/api/cost-events", {
-        fundingSourceId: src.id,
+      await t.db.insert(runs).values({
         companyId: provider,
-        projectId: providerProject,
+        fundingSourceId: src.id,
         agentId: agentIds[i - 1],
-        costUsd: 0,
         inputTokens: i * 100,
-        ...(i === 7 ? { engagementId: eng!.id, chargedCompanyId: appCo, chargedProjectId: project } : {}),
+        ...(i === 7 ? { engagementId: eng!.id } : { ticketId: ownTicket!.id }),
       });
     }
-    await post("/api/cost-events", { fundingSourceId: src.id, companyId: provider, agentId: agentIds[0], costUsd: 0, inputTokens: 9999, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
+    // Outside the 7 days: on no figure.
+    await t.db.insert(runs).values({ companyId: provider, fundingSourceId: src.id, agentId: agentIds[0], inputTokens: 9999, startedAt: new Date(Date.now() - 9 * 86_400_000) });
     const who = (await get(`/api/funding-sources/${src.id}/status`)).json().whoUsedIt;
     expect(who.totalTokens.total).toBe(2800);
     expect(who.totalMicros).toBe(0);
@@ -101,9 +108,9 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     const appCo = await company("App Co");
     const router = (await post("/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json();
     const [source] = await t.db.select().from(fundingSources).where(eq(fundingSources.id, router.id));
-    const [run] = await t.db.insert(runs).values({ companyId: appCo, model: "gpt-5" }).returning();
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, fundingSourceId: router.id, model: "gpt-5", inputTokens: 100, outputTokens: 100 }).returning();
     // One agent run, and two calls Boss Man made itself.
-    await post("/api/cost-events", { fundingSourceId: router.id, companyId: appCo, costUsd: 1, runId: run!.id, inputTokens: 100, outputTokens: 100 });
+    await post("/api/cost-events", { fundingSourceId: router.id, companyId: appCo, costUsd: 1, runId: run!.id });
     await t.db.insert(costEvents).values({ fundingSourceId: source!.id, companyId: appCo, caller: "wiki_embeddings", model: "google/gemini-embedding-001", inputTokens: 4000, costMicros: 600 });
     await t.db.insert(costEvents).values({ fundingSourceId: source!.id, companyId: appCo, caller: "second_opinion", model: "some/model", inputTokens: 900, outputTokens: 100, costMicros: 1_200 });
     const status = (await get(`/api/funding-sources/${router.id}/status`)).json();
@@ -127,8 +134,10 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     const a = (await post(`/api/companies/${co}/agents`, { name: "Agent A" })).json().id as string;
     const b = (await post(`/api/companies/${co}/agents`, { name: "Agent B" })).json().id as string;
     // A: 90% of tokens, 10% of spend. B: 10% of tokens, 90% of spend.
-    await post("/api/cost-events", { fundingSourceId: src.id, companyId: co, agentId: a, costUsd: 1, inputTokens: 900 });
-    await post("/api/cost-events", { fundingSourceId: src.id, companyId: co, agentId: b, costUsd: 9, inputTokens: 100 });
+    const [runA] = await t.db.insert(runs).values({ companyId: co, fundingSourceId: src.id, agentId: a, inputTokens: 900 }).returning();
+    const [runB] = await t.db.insert(runs).values({ companyId: co, fundingSourceId: src.id, agentId: b, inputTokens: 100 }).returning();
+    await post("/api/cost-events", { fundingSourceId: src.id, companyId: co, agentId: a, costUsd: 1, runId: runA!.id });
+    await post("/api/cost-events", { fundingSourceId: src.id, companyId: co, agentId: b, costUsd: 9, runId: runB!.id });
     const who = (await get(`/api/funding-sources/${src.id}/status`)).json().whoUsedIt;
     expect(who.agents.map((r: { name: string }) => r.name)).toEqual(["Agent B", "Agent A"]);
     expect(who.agents[0].share).toBeCloseTo(0.9, 6);

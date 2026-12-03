@@ -20,7 +20,7 @@ import {
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { notRecorded, servedBy } from "./served-account.js";
-import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, quotaSamples, runs, secretGrants, settings } from "../db/schema.js";
+import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
 type PolicyRow = typeof budgetPolicies.$inferSelect;
@@ -646,53 +646,81 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     },
 
     /**
-     * "Who used it": this source's last 7 days from its cost events, split by agent and by project. Each row has plan
-     * tokens (all four kinds, BOS-3425), pay-as-you-go spend and its share of the source's total; the top 5 of each
-     * split show and "everyone else" sums the rest. Engagement work counts under the charged company and project (R26).
-     * Boss Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, by what made the call, and
-     * kept out of the agent and project splits so no agent looks like it spent them.
-     *
-     * The token figure here is the cost rows' own (a run's cost row carries no token counts, so a run's cache tokens do
-     * not appear here unless a token-less cost row is filled from its run). The card's headline totals come from the
-     * runs (the chart and by-company), which do carry all four kinds.
+     * "Who used it": this source's last 7 days, split by agent and by project. The run token figures come from the
+     * runs themselves (all four kinds, BOS-3425), through `servedBy` so each run is counted on the account that served
+     * it (BOS-3385) — a run's cost row carries no token counts, so reading them from cost rows left every agent at 0
+     * tokens and left Synthetic/Ollama agents (no cost rows since BOS-3208) out entirely (Brains's trace). Pay-as-you-go
+     * spend still comes from the cost rows. Engagement work counts under the charged company and project (R26). Boss
+     * Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, from their cost rows, by what made
+     * the call, and kept out of the agent and project splits so no agent looks like it spent them.
      */
     async whoUsedIt(id: string, now = new Date(), days = 7, top = 5) {
       const since = new Date(now.getTime() - days * 86_400_000);
       const micros = sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8`;
-      const engaged = sql<boolean>`coalesce(bool_or(${costEvents.engagementId} is not null), false)`;
-      const where = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lt(costEvents.occurredAt, now));
-      const [total] = await db.select({ ...costTokensExpr(), micros }).from(costEvents).where(where);
-      const totalTokens = tokensFromRow(total);
-      const totalMicros = Number(total?.micros ?? 0);
-      if (totalTokens.total <= 0 && totalMicros <= 0) return { days, totalTokens: ZERO_TOKENS(), totalMicros: 0, agents: [], projects: [], bossCalls: [] };
+      const costWhere = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lt(costEvents.occurredAt, now));
+      const runWhere = and(gte(runs.startedAt, since), lt(runs.startedAt, now), servedBy(id));
+      // Spend as before: every cost row on the source, Boss Man's own calls included (they are part of the total).
+      const [spend] = await db.select({ micros }).from(costEvents).where(costWhere);
+      const totalMicros = Number(spend?.micros ?? 0);
       // Boss Man's own calls (BOS-3334): held apart from the agent and project splits, grouped by what made them.
       const bossRows = await db
         .select({ caller: costEvents.caller, ...costTokensExpr(), micros })
         .from(costEvents)
-        .where(and(where, isNotNull(costEvents.caller)))
+        .where(and(costWhere, isNotNull(costEvents.caller)))
         .groupBy(costEvents.caller);
-      // The agent and project splits count only agent-run cost: a caller-labelled row would otherwise land under "No project".
-      const runWhere = and(where, isNull(costEvents.caller));
+      // Tokens from the runner's own runs (all four kinds) plus Boss Man's own calls, so the total is everything the
+      // source used and the shares add to 100%. The agent and project splits read only the runs.
+      const [runTotals] = await db.select(runTokensExpr()).from(runs).where(runWhere);
+      const totalTokens = bossRows.reduce((acc, r) => (addTokens(acc, tokensFromRow(r)), acc), tokensFromRow(runTotals));
+      if (totalTokens.total <= 0 && totalMicros <= 0) return { days, totalTokens: ZERO_TOKENS(), totalMicros: 0, agents: [], projects: [], bossCalls: [] };
+      // Spend per agent and per project, from the agent-run cost rows (a caller row would otherwise land under "No project").
+      const runCostWhere = and(costWhere, isNull(costEvents.caller), isNotNull(costEvents.runId));
+      const spendByAgent = await db
+        .select({ key: costEvents.agentId, micros })
+        .from(costEvents)
+        .where(runCostWhere)
+        .groupBy(costEvents.agentId);
+      // Spend per project is keyed by project AND charged company, so two companies' "No project" rows never share a key
+      // (and the spend one shows is not counted on the other).
+      const chargedProject = sql<string | null>`coalesce(${costEvents.chargedProjectId}, ${costEvents.projectId})`;
+      const chargedCompanyId = sql<string | null>`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId})`;
+      const spendByProject = await db
+        .select({ key: chargedProject, companyId: chargedCompanyId, micros })
+        .from(costEvents)
+        .where(runCostWhere)
+        .groupBy(chargedProject, chargedCompanyId);
+      // Tokens per agent, from the runs.
       const agentRows = await db
-        .select({ key: costEvents.agentId, name: agents.name, ...costTokensExpr(), micros, engaged })
-        .from(costEvents)
-        .leftJoin(agents, eq(agents.id, costEvents.agentId))
+        .select({ key: runs.agentId, name: agents.name, ...runTokensExpr(), engaged: sql<boolean>`coalesce(bool_or(${runs.engagementId} is not null), false)` })
+        .from(runs)
+        .leftJoin(agents, eq(agents.id, runs.agentId))
         .where(runWhere)
-        .groupBy(costEvents.agentId, agents.name);
-      const projectKey = sql<string | null>`coalesce(${costEvents.chargedProjectId}, ${costEvents.projectId})`;
+        .groupBy(runs.agentId, agents.name);
+      // Tokens per project. Engagement work is charged to the requester's company and project (R26), as its spend is; any
+      // other run sits under its ticket's project and its own company. A run with neither is "No project".
+      const runProject = sql<string | null>`coalesce(${engagements.requesterProjectId}, ${tickets.projectId})`;
+      const runCompany = sql<string | null>`coalesce(${engagements.requesterCompanyId}, ${runs.companyId})`;
       const projectRows = await db
-        .select({ key: projectKey, name: projects.name, company: companies.name, ...costTokensExpr(), micros, engaged })
-        .from(costEvents)
-        .leftJoin(projects, eq(projects.id, projectKey))
-        .leftJoin(companies, eq(companies.id, sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId})`))
+        .select({ key: runProject, companyId: runCompany, name: projects.name, company: companies.name, ...runTokensExpr(), engaged: sql<boolean>`coalesce(bool_or(${runs.engagementId} is not null), false)` })
+        .from(runs)
+        .leftJoin(tickets, eq(tickets.id, runs.ticketId))
+        .leftJoin(engagements, eq(engagements.id, runs.engagementId))
+        .leftJoin(projects, eq(projects.id, runProject))
+        .leftJoin(companies, eq(companies.id, runCompany))
         .where(runWhere)
-        .groupBy(projectKey, projects.name, companies.name);
+        .groupBy(runProject, runCompany, projects.name, companies.name);
       // One basis for order and share, so the column adds to 100%: spend when the source has any, else tokens.
       const bySpend = totalMicros > 0;
       const share = (r: { tokens: TokenBreakdown; micros: number }) => (bySpend ? Number(r.micros) / totalMicros : r.tokens.total / totalTokens.total);
-      const shape = (rows: Array<{ key: string | null; name: string | null; company?: string | null; input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null; micros: number; engaged: boolean }>, unknown: string) => {
+      const composite = (key: string | null, companyId: string | null | undefined) => `${key ?? ""}|${companyId ?? ""}`;
+      const spendOf = (rows: Array<{ key: string | null; companyId?: string | null; micros: number }>, key: string | null, companyId: string | null) => Number(rows.find((r) => composite(r.key, r.companyId) === composite(key, companyId))?.micros ?? 0);
+      const shape = (
+        rows: Array<{ key: string | null; name: string | null; company?: string | null; companyId?: string | null; input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null; engaged: boolean }>,
+        spendRows: Array<{ key: string | null; companyId?: string | null; micros: number }>,
+        unknown: string,
+      ) => {
         const sorted = rows
-          .map((r) => ({ id: r.key, name: r.name ?? unknown, company: r.company ?? null, tokens: tokensFromRow(r), costMicros: Number(r.micros), engagement: r.engaged }))
+          .map((r) => ({ id: r.key, name: r.name ?? unknown, company: r.company ?? null, tokens: tokensFromRow(r), costMicros: spendOf(spendRows, r.key, r.companyId ?? null), engagement: r.engaged }))
           .sort((a, b) => (bySpend ? b.costMicros - a.costMicros || b.tokens.total - a.tokens.total : b.tokens.total - a.tokens.total || b.costMicros - a.costMicros));
         const list = sorted.slice(0, top).map((r) => ({ ...r, share: share({ tokens: r.tokens, micros: r.costMicros }) }));
         const rest = sorted.slice(top);
@@ -701,8 +729,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           : null;
         return { rows: list, others: others && { ...others, share: share({ tokens: others.tokens, micros: others.costMicros }) } };
       };
-      const a = shape(agentRows, "Unknown agent");
-      const p = shape(projectRows, "No project");
+      const a = shape(agentRows, spendByAgent, "Unknown agent");
+      const p = shape(projectRows, spendByProject, "No project");
       const bossCalls = bossRows
         .map((r) => ({ caller: r.caller!, label: bossCallerLabel(r.caller) ?? r.caller!, tokens: tokensFromRow(r), costMicros: Number(r.micros), share: share({ tokens: tokensFromRow(r), micros: Number(r.micros) }) }))
         .sort((x, y) => (bySpend ? y.costMicros - x.costMicros : y.tokens.total - x.tokens.total));

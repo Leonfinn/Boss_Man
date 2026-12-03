@@ -149,14 +149,16 @@ describe("the Funding cards add up (BOS-3391)", () => {
     expect(sumCards((s) => total(s.byCompany.map((x: { runs: number }) => x.runs)) + s.notRecorded.runs), "by-company runs").toBe(fixtureRuns);
     expect(sumTokens((s) => s.byCompany.map((x: { tokens: Breakdown }) => x.tokens).reduce(add, add(zero(), s.notRecorded.tokens))), "by-company tokens").toEqual(fixtureTokens);
 
-    // "Who used it" is the cost rows: their spend, and the tokens they carry, add up over every card, each row once.
-    const costRows = [
-      ...fixture.filter((r) => r.counted && r.spendMicros).map((r) => ({ micros: r.spendMicros!, tokens: 0 })),
-      { micros: 600, tokens: 4000 },
-    ];
+    // "Who used it" takes spend from the cost rows and tokens from the runs (BOS-3425), so each adds up over every card
+    // exactly once. Its tokens are the served runs' four kinds (the "not recorded" run is on no account, so not here)
+    // plus Boss Man's own wiki-embeddings call's tokens (the only cost row with tokens).
+    const costMicros = [...fixture.filter((r) => r.counted && r.spendMicros).map((r) => r.spendMicros!), 600];
+    const servedTokens = fixtureTokens; // every counted fixture run is served except the "not recorded" one, removed below
+    const unrecordedTokens = unrecorded.reduce((a, r) => add(a, tokensOf(r)), zero());
+    const whoTokens = add(add(servedTokens, { ...unrecordedTokens, total: -unrecordedTokens.total, input: -unrecordedTokens.input, output: -unrecordedTokens.output, cacheRead: -unrecordedTokens.cacheRead, cacheWrite: -unrecordedTokens.cacheWrite }), { input: 4000, output: 0, cacheRead: 0, cacheWrite: 0, total: 4000 });
     const who = (s: { whoUsedIt: { totalMicros: number; totalTokens: Breakdown } }) => s.whoUsedIt;
-    expect(sumCards((s) => who(s).totalMicros), "Who used it spend").toBe(total(costRows.map((r) => r.micros)));
-    expect(sumCards((s) => who(s).totalTokens.total), "Who used it tokens on cost rows").toBe(total(costRows.map((r) => r.tokens)));
+    expect(sumCards((s) => who(s).totalMicros), "Who used it spend").toBe(total(costMicros));
+    expect(sumCards((s) => who(s).totalTokens.total), "Who used it tokens").toBe(whoTokens.total);
     // Within one card the splits add up to the card's total: agents + others + Boss Man's own calls.
     for (const [id, name] of Object.entries(sources)) {
       const w = cards.get(id)!.whoUsedIt;
