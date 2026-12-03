@@ -124,7 +124,10 @@ export type BudgetPolicy = {
   warnAt?: number;
 };
 
-export type BudgetState = "ok" | "warning" | "exceeded";
+export type BudgetState = "ok" | "warning" | "exceeded" | "not measurable";
+
+/** Runs in a budget's window whose model has no price, so their cost isn't counted (BOS-3382). */
+export type UnpricedCoverage = { runs: number; models: string[] };
 
 export type BudgetStatus = {
   usedMicros: number;
@@ -134,19 +137,28 @@ export type BudgetStatus = {
   /** Set only when exceeded: what the scheduler must do. */
   action: "ask" | "pause" | null;
   bounds: Bounds;
+  /**
+   * Unpriced runs in the window (BOS-3382). Present when any exist: the used figure leaves them out, so the
+   * cap can't be measured truthfully. The priced sum is still compared to the cap as usual (a priced run over
+   * a pause cap still stops work), but a cap with unpriced runs never reads a plain "ok".
+   */
+  unpriced?: UnpricedCoverage;
 };
 
 /**
  * A policy's use against its window. `used` is the window's total: a caller with many cost rows
  * sums it in SQL over `windowBounds` instead of handing every row over (BOS-671). Without it, the
- * given events are summed here.
+ * given events are summed here. Pass `unpriced` when the caller has counted runs in the window whose
+ * model has no price: the state then says "not measurable" rather than a false "ok" (BOS-3382).
  */
-export function budgetStatus(policy: BudgetPolicy, events: Iterable<SpendEvent>, now: Date, used?: number): BudgetStatus {
+export function budgetStatus(policy: BudgetPolicy, events: Iterable<SpendEvent>, now: Date, used?: number, unpriced?: UnpricedCoverage): BudgetStatus {
   const bounds = windowBounds(policy.window, now);
   const usedMicros = used ?? sumSpend(events, bounds);
   const fractionUsed = policy.limitMicros > 0 ? usedMicros / policy.limitMicros : usedMicros > 0 ? Infinity : 0;
   const warnAt = policy.warnAt ?? 0.9;
-  const state: BudgetState = fractionUsed >= 1 ? "exceeded" : fractionUsed >= warnAt ? "warning" : "ok";
+  // A priced sum over the cap is a real breach and outranks "not measurable": the cap still trips as before.
+  const priced: BudgetState = fractionUsed >= 1 ? "exceeded" : fractionUsed >= warnAt ? "warning" : "ok";
+  const state: BudgetState = priced === "exceeded" ? "exceeded" : unpriced && unpriced.runs > 0 ? "not measurable" : priced;
   return {
     usedMicros,
     limitMicros: policy.limitMicros,
@@ -154,5 +166,6 @@ export function budgetStatus(policy: BudgetPolicy, events: Iterable<SpendEvent>,
     state,
     action: state === "exceeded" ? policy.onLimit : null,
     bounds,
+    ...(unpriced && unpriced.runs > 0 ? { unpriced } : {}),
   };
 }

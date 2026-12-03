@@ -23,6 +23,7 @@ import type { runnersService } from "../services/runners.js";
 import type { secretsService } from "../services/secrets.js";
 import type { setupService } from "../services/setup.js";
 import { importChecklist } from "../services/import-checklist.js";
+import { RecommendedError, type recommendedSetupService } from "../services/recommended-setup.js";
 import { WorkError, type workService } from "../services/work.js";
 
 const Uuid = z.string().uuid();
@@ -38,6 +39,8 @@ export function projectRoutes(
     launch: ReturnType<typeof launcherService>;
     gitHosts: ReturnType<typeof gitHostService>;
     setup: ReturnType<typeof setupService>;
+    /** BOS-3265: the recommended-setup checklist for existing companies. */
+    recommended: ReturnType<typeof recommendedSetupService>;
     runners: ReturnType<typeof runnersService>;
     secretsSvc: ReturnType<typeof secretsService>;
     /** The company review-policy check, bound to the db (app.ts uses it for the company routes too). */
@@ -353,6 +356,22 @@ export function projectRoutes(
     }
     return r;
   });
+
+  // BOS-3265: the Recommended setup section of Settings. Listing changes nothing; a row changes only when its Apply is pressed.
+  owner.get("/api/companies/:id/recommended-setup", async (req, reply) => (await deps.recommended.list(IdParam.parse(req.params).id)) ?? reply.code(404).send({ error: "not_found" }));
+  for (const verb of ["apply", "undo"] as const) {
+    owner.post(`/api/companies/:id/recommended-setup/${verb}`, async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const { key } = z.object({ key: z.string().min(1).max(100) }).parse(req.body);
+      try {
+        await deps.recommended[verb](id, key);
+      } catch (err) {
+        if (err instanceof RecommendedError) return reply.code(err.status).send({ error: "recommended_setup", message: err.message });
+        throw err;
+      }
+      return deps.recommended.list(id);
+    });
+  }
 
   // BOS-3269: "Finish moving in", the one ordered list an import leaves the owner, each step ticked from live facts.
   // Null (404) for a company that wasn't imported after this change, so an older company never grows a new list.

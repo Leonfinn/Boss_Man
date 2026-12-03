@@ -167,6 +167,20 @@ describe("answered cards list (BOS-2187)", () => {
     expect((await q("by=ceo")).items.find((i) => i.question === "Merge it")).toMatchObject({ kind: "merge" });
   });
 
+  it("keeps Boss Man update cards apart from production deploys (BOS-3433)", async () => {
+    ctx = await setup();
+    const row = { companyId: ctx.companyId, options: [], recommendedOption: "a", status: "answered" as const, answer: "a", answeredAt: new Date(), kind: "approval" as const };
+    await ctx.db.insert(decisions).values([
+      { ...row, question: "Update Boss Man", context: { type: "self_deploy", target: "server", commit: "a".repeat(40), fromCommit: "b".repeat(40) } },
+      { ...row, question: "Wait to update", context: { type: "deploy_wait", approvedAt: "x" } },
+      { ...row, question: "Deploy the shop", context: { type: "deploy", deployId: "00000000-0000-4000-8000-000000000001" } },
+    ]);
+    type R = { items: Array<{ question: string; kind: string }> };
+    const q = async (s: string) => ((await ctx!.get(`/api/decisions/answered?${s}`)).json() as R);
+    expect((await q("kind=self_deploy")).items.map((i) => i.question).sort()).toEqual(["Update Boss Man", "Wait to update"]);
+    expect((await q("kind=deploy")).items.map((i) => i.question)).toEqual(["Deploy the shop"]);
+  });
+
   it("is refused without the owner's session", async () => {
     ctx = await setup();
     const r = await ctx.app.inject({ method: "GET", url: "/api/decisions/answered" });
