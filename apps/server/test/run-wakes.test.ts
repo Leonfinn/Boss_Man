@@ -305,7 +305,7 @@ describe("runs wakes", () => {
       // Most expensive first.
       expect(out.summary[0]).toMatchObject({ agent: "CEO", reason: "hourly check" });
       // The wake rows: the reason, status, agent, ticket and run id.
-      const row = out.wakes.find((w: { runId: string | null }) => w.runId !== null && w.reason === "assigned");
+      const row = out.wakes.find((w: { runId: string | null; reason: string }) => w.runId !== null && w.reason === "assigned");
       expect(row).toMatchObject({ reason: "assigned", status: "launched", statusReason: null, agent: "Engineer", ticket: expect.stringMatching(/\d+$/), createdAt: expect.any(String) });
       expect(out.wakes).toHaveLength(14);
       // A page past the limit reaches the rows behind it; the summary still covers the whole window.
