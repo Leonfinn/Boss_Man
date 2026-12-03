@@ -75,6 +75,11 @@ export const REVERT_CHANGE = "Revert";
 /** Done tickets that start a retro, days that start one if anything was done, and what the very first one waits for. */
 export const RETRO_EVERY_DONE = 20;
 export const RETRO_EVERY_DAYS = 7;
+/**
+ * The 20-ticket start also waits this long after the last retro started (BOS-3438 9.5): at a busy pace 20 tickets
+ * finish several times a day, and each retro costs about $1. Counted from the stored row, so it holds across restarts.
+ */
+export const RETRO_MIN_GAP_MS = 24 * 3_600_000;
 export const RETRO_FIRST_DONE = 5;
 const MAX_PROPOSALS = 3;
 const MAX_FINDINGS = 12;
@@ -326,7 +331,8 @@ export function retroService(
       if (done < 1) return { started: false, reason: "Nothing has been finished since the last retro." };
       if (!opts.force) {
         if (!last && done < RETRO_FIRST_DONE) return { started: false, reason: `The first retro waits for ${RETRO_FIRST_DONE} finished tickets.` };
-        if (done < RETRO_EVERY_DONE && t.getTime() - since.getTime() < RETRO_EVERY_DAYS * DAY) return { started: false, reason: "Not due yet." };
+        const byCount = done >= RETRO_EVERY_DONE && (!last || t.getTime() - last.startedAt.getTime() >= RETRO_MIN_GAP_MS);
+        if (!byCount && t.getTime() - since.getTime() < RETRO_EVERY_DAYS * DAY) return { started: false, reason: "Not due yet." };
       }
       const r = await runner(companyId);
       if (!r) return { started: false, reason: "The company has no agent to run it." };

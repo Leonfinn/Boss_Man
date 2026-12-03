@@ -76,7 +76,7 @@ describe("every run-usage figure reads the run's served account (BOS-3390)", () 
     const data = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json();
     // Claude Max 2 (1100) and the booked older row (220). Not the pay-as-you-go run (5), and not the run nothing records (33),
     // although the agent is set to a pay-as-you-go account here and, with a subscription setting, would have counted it.
-    expect(data.stats.monthSubscriptionTokens).toEqual({ input: 1200, output: 120 });
+    expect(data.stats.monthSubscriptionTokens).toEqual({ input: 1200, output: 120, cacheRead: 0, cacheWrite: 0 });
     expect(data.stats.monthSubscriptionRuns).toBe(2);
   });
 

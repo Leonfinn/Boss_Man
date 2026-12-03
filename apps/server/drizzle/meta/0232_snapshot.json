@@ -10060,6 +10060,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "changed_anything": {
+          "name": "changed_anything",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": false
+        },
         "run_ticket_id": {
           "name": "run_ticket_id",
           "type": "uuid",

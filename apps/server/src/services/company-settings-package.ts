@@ -43,6 +43,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   spend_rate_alerted: "an alert marker",
   spend_reconcile_raised: "an alert marker",
   "unblocked-catchup": "a card marker",
+  "recommended-setup": "what the owner applied from the recommended setup, with the ids an undo needs on this server (BOS-3265)",
   queue_readings: "this server's check-queue length readings for the stuck-work ledger (BOS-3247)",
   line_pause_floor: "the last moment this server's merge line was paused, per project (BOS-3247)",
   "starter-job": "a once-only marker naming the standing ticket this company's server made for a starter job (BOS-3264)",
