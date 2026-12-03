@@ -4,9 +4,11 @@
  *
  *  - `update-cancelled-unattended` (C1): a card whose update ended "cancelled" by someone other than the owner's press. The
  *    owner's press stamps `by: "owner"` (deploy-wait.ts cancel). Today nothing else stamps "cancelled"; this is the tripwire
- *    for the day something does (and `CardEnd` now requires a `by` on a cancel, so a new caller cannot leave it out).
- *  - `card-closed-not-live` (C2): a card that closed as "deployed" while the server that is running is not on its commit. The
- *    ledger gives the swap 10 minutes (the old server keeps answering for a moment after the host says deployed).
+ *    for the day something does (and `CardEnd` now requires a `by` on a cancel, so a new caller cannot leave it out). A cancel
+ *    with no `by` counts as the owner's only when it carries the owner's press wording; otherwise it is unattended.
+ *  - `card-closed-not-live` (C2): a card that closed (deployed, partial, failed, rolled back or refused) while the server that is
+ *    running is not on its commit and no newer update has started. The ledger gives the swap 10 minutes (the old server keeps
+ *    answering for a moment after the host says deployed).
  *
  * Both start a row in `expectations` (once: the unique start) at the time the card ended; the rules in stuck-ledger.ts check them.
  */
@@ -17,6 +19,11 @@ import { commitIsLive } from "./go-live-wait.js";
 
 /** How far back the reconcile reads: an end older than this was dealt with or is history. */
 const LOOK_BACK_MS = 24 * 3_600_000;
+
+/** The owner's own Cancel wording (deploy-wait.ts), the only cancel that existed before `by` was stamped. */
+const OWNER_PRESS_WORDS = /^cancelled by the owner\b/i;
+/** The results that close a server update card (self-deploy.ts `finished`) with the commit possibly not running. */
+const CLOSED_RESULTS = new Set(["deployed", "partial", "failed", "rolled_back", "rejected"]);
 
 type EndedCard = { id: string; companyId: string; commit: string | null; target: string | null; result: string; message: string; by: string | null; at: Date };
 
@@ -45,13 +52,17 @@ export type StartExpectation = (e: { companyId: string; kind: "update-cancelled-
 export async function startUpdateCardExpectations(db: Db, t: Date, start: StartExpectation): Promise<number> {
   let n = 0;
   for (const c of await endedCards(db, new Date(t.getTime() - LOOK_BACK_MS))) {
-    // The owner's own press is the one cancel that is not a fault. A cancel with no `by` is a record from before the field existed.
-    if (c.result === "cancelled" && c.by && c.by !== "owner") {
-      await start({ companyId: c.companyId, kind: "update-cancelled-unattended", subject: c.id, ref: { commit: c.commit, by: c.by, message: c.message.slice(0, 200) }, startedAt: c.at });
+    // The owner's own press is the one cancel that is not a fault. A cancel with no `by` is a record from before the field
+    // existed (or one a caller wrote without it): it is the owner's only when it carries the owner's press wording, which was the
+    // one cancel there was. Anything else, a missing `by` included, is unattended.
+    if (c.result === "cancelled" && !(c.by === "owner" || (!c.by && OWNER_PRESS_WORDS.test(c.message)))) {
+      await start({ companyId: c.companyId, kind: "update-cancelled-unattended", subject: c.id, ref: { commit: c.commit, by: c.by ?? "no one recorded", message: c.message.slice(0, 200) }, startedAt: c.at });
       n++;
     }
-    if (c.result === "deployed" && c.target === "server" && c.commit) {
-      await start({ companyId: c.companyId, kind: "card-closed-not-live", subject: c.id, ref: { commit: c.commit, closedAt: c.at.toISOString() }, startedAt: c.at });
+    // Every end that closes the card with the server not on its commit: the swap said deployed, or the update failed, was
+    // only partly done, was rolled back or was refused. `nothing_new` and `running` are not ends that leave a loose commit.
+    if (CLOSED_RESULTS.has(c.result) && c.target === "server" && c.commit) {
+      await start({ companyId: c.companyId, kind: "card-closed-not-live", subject: c.id, ref: { commit: c.commit, result: c.result, closedAt: c.at.toISOString() }, startedAt: c.at });
       n++;
     }
   }

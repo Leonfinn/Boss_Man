@@ -4,15 +4,8 @@ import { openPglite, openPostgres } from "./db/client.js";
 import { buildApp } from "./app.js";
 import { createLeader } from "./leader.js";
 import { createBackground, type Loop } from "./background.js";
-import { HOST_REPORT_JOB } from "./services/job-heartbeats.js";
+import { HOST_REPORT_JOB, passOutcome } from "./services/job-heartbeats.js";
 import { HOST_REPORT_STALE_MS } from "./services/host-facts.js";
-
-/** One plain line for a heartbeat's `result`: how many steps of a pass failed when the pass says so, else "ok". */
-function describePass(result: unknown): string {
-  const failed = (result as { failedSteps?: unknown } | null)?.failedSteps;
-  const n = Array.isArray(failed) ? failed.length : typeof failed === "number" ? failed : 0;
-  return n > 0 ? `ended, ${n} step${n === 1 ? "" : "s"} failed` : "ok";
-}
 import { buildPortalApp } from "./portal.js";
 import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
@@ -186,12 +179,11 @@ const bg = createBackground(
   bgLoops,
   (err, name) => app.log.error({ err }, `${name} failed`),
   // BOS-3246: the end of every pass of a `beat` loop is one heartbeat row (success or the error that ended it).
-  ({ loop, ok, result, error }) =>
-    jobBeats.record(loop.name, {
-      ok,
-      result: ok ? describePass(result) : `error: ${error instanceof Error ? error.message : String(error)}`,
-      intervalMs: loop.everyMs,
-      ...(loop.beat?.dueMs ? { dueMs: loop.beat.dueMs } : {}),
+  (end) =>
+    jobBeats.record(end.loop.name, {
+      ...passOutcome(end), // a pass that returned with failed steps is not a good pass (the sweep catches its steps' errors)
+      intervalMs: end.loop.everyMs,
+      ...(end.loop.beat?.dueMs ? { dueMs: end.loop.beat.dueMs } : {}),
     }),
 );
 // What the watcher judges: each `beat` loop, and the host report (written when a new report is folded in; judged only once one has arrived).

@@ -363,7 +363,8 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     faultKey: (row) => `card-closed-not-live:${row.subject}`,
     async words(_db, row) {
       const ref = asRef(row.subjectRef);
-      return `The update card for ${short7(ref.commit)} was closed as deployed at ${hhmm(row.startedAt)}, but ten minutes later the server that is running is not on that version.`;
+      const how = ({ partial: "partly done", failed: "failed", rolled_back: "rolled back", rejected: "refused" } as Record<string, string>)[str(ref.result)] ?? "deployed";
+      return `The update card for ${short7(ref.commit)} was closed as ${how} at ${hhmm(row.startedAt)}, but ten minutes later the server that is running is not on that version and no newer update has started.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
   },

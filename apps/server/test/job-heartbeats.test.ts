@@ -9,7 +9,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, jobHeartbeats, wakes } from "../src/db/schema.js";
 import { createBackground } from "../src/background.js";
-import { jobHeartbeatService } from "../src/services/job-heartbeats.js";
+import { jobHeartbeatService, passOutcome } from "../src/services/job-heartbeats.js";
 
 type Db = Awaited<ReturnType<typeof openPglite>>["db"];
 let clock: Date;
@@ -105,6 +105,38 @@ describe("job-overdue: the watcher outside the sweep", () => {
     expect((await ctx.built.ledger.watchJobs()).raised).toBe(0);
     expect(await ctx.faultCards()).toHaveLength(1);
     expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "fault"))).toHaveLength(1);
+  });
+
+  it("a sweep that returns every minute with failed steps (the real shape: sweepStepGuard catches each step) is not a good pass, so it raises and /api/health answers 503", async () => {
+    ctx.built.jobBeats.markBackgroundStarted();
+    // The same hook main.ts hands createBackground: passOutcome decides `ok` from what the pass returned.
+    const beat = (result: unknown) => {
+      const o = passOutcome({ ok: true, result });
+      return ctx.built.jobBeats.record("sweep", { ...o, intervalMs: MIN });
+    };
+    await beat({ failedSteps: [] });
+    expect((await ctx.built.jobBeats.row("sweep"))!.result).toBe("ok");
+    for (let i = 0; i < 6; i++) {
+      ctx.advance(1);
+      await beat({ failedSteps: ["milestone at risk"] });
+    }
+    const row = (await ctx.built.jobBeats.row("sweep"))!;
+    expect(row.result).toBe("ended, 1 step failed: milestone at risk");
+    expect(row.finishedAt.getTime()).toBe(clock.getTime()); // every pass ended, none was good
+    expect((await ctx.built.ledger.watchJobs()).raised).toBe(1);
+    expect((await ctx.faultCards())[0]!.question).toContain("milestone at risk");
+    expect((await ctx.health()).status).toBe(503);
+    // One clean pass is enough: the next good pass moves okAt and the server reads healthy again.
+    await beat({ failedSteps: [] });
+    expect((await ctx.health()).status).toBe(200);
+  });
+
+  it("passOutcome: a throw and a pass with failed steps are not ok; a clean pass, and a pass that returns nothing, are", () => {
+    expect(passOutcome({ ok: false, result: undefined, error: new Error("boom") })).toEqual({ ok: false, result: "error: boom" });
+    expect(passOutcome({ ok: true, result: { failedSteps: ["a", "b"] } })).toEqual({ ok: false, result: "ended, 2 steps failed: a, b" });
+    expect(passOutcome({ ok: true, result: { failedSteps: 3 } }).ok).toBe(false);
+    expect(passOutcome({ ok: true, result: { failedSteps: [] } })).toEqual({ ok: true, result: "ok" });
+    expect(passOutcome({ ok: true, result: undefined })).toEqual({ ok: true, result: "ok" });
   });
 
   it("a sweep that throws every minute still raises: finishedAt is fresh but the last good pass is old (the 28 Nov shape)", async () => {

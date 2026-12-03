@@ -445,11 +445,33 @@ describe("the update faults (C1, C2)", () => {
     expect((await ctx.faultCards())[0]!.status).toBe("withdrawn");
   });
 
-  it("C1: the owner's own press (by owner), and a cancel from before the field existed, raise nothing", async () => {
+  it("C1: the owner's own press (by owner), and an old owner cancel that carries no `by` but the owner's wording, raise nothing", async () => {
     await card({ result: "cancelled", by: "owner", message: "Cancelled by the owner before it was sent", at: clock.toISOString() });
-    await card({ result: "cancelled", message: "old record", at: clock.toISOString() }, { commit: "1111111111111111111111111111111111111111" });
+    await card({ result: "cancelled", message: "Cancelled by the owner before it was sent", at: clock.toISOString() }, { commit: "1111111111111111111111111111111111111111" });
     await ctx.ledgerOf().pass();
     expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("C1: a cancel with no `by` and no owner wording is unattended and raises, keyed on the commit (BOS-3246 adversarial review)", async () => {
+    await card({ result: "cancelled", message: "Gave up waiting", at: clock.toISOString() });
+    await ctx.ledgerOf().pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("no one recorded");
+    expect((cards[0]!.context as { fault: { key: string } }).fault.key).toBe(`update-cancelled:${COMMIT}`);
+  });
+
+  it("C2: a card closed failed or rolled back, with the commit not running and nothing newer started, raises and says how it ended", async () => {
+    // Same creation time on all three, so none is "a newer update" of another (that rule is the one the C2 case above ends on).
+    await card({ result: "failed", message: "Build failed", at: clock.toISOString() });
+    await card({ result: "rolled_back", message: "Rolled back", at: clock.toISOString() }, { commit: "2222222222222222222222222222222222222222" });
+    await card({ result: "nothing_new", message: "Nothing new", at: clock.toISOString() }, { commit: "3333333333333333333333333333333333333333" });
+    ctx.advance(11);
+    await ctx.ledgerOf().pass();
+    const questions = (await ctx.faultCards()).map((c) => c.question);
+    expect(questions).toHaveLength(2);
+    expect(questions.some((q) => q.includes("abcdef01") && q.includes("failed"))).toBe(true);
+    expect(questions.some((q) => q.includes("2222222") && q.includes("rolled back"))).toBe(true);
   });
 
   it("C2: a card closed as deployed whose commit is not running 10 minutes later raises to the owner's rung; running it, or a swap in progress, does not", async () => {

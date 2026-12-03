@@ -41,7 +41,22 @@ export type JobWatch = { name: string; intervalMs: number; dueMs?: number; rowOn
 
 export type JobAge = { name: string; ageMs: number; dueMs: number; ok: boolean; result: string; lastFinishedAt: string | null };
 
-export const dueFor = (intervalMs: number, own?: number) => own ?? Math.max(2 * intervalMs, DUE_FLOOR_MS);
+/**
+ * How one finished pass is recorded. A pass that returns (the minute sweep catches every step's error and timeout and returns
+ * `failedSteps`) is only a good pass when no step failed: a sweep whose steps fail every minute is the 28 Nov shape and must
+ * not keep `okAt` fresh. One failed step in one pass costs nothing (the next clean pass moves `okAt`); the deadline only
+ * trips when no pass has been clean for the whole of it.
+ */
+export function passOutcome(end: { ok: boolean; result: unknown; error?: unknown }): { ok: boolean; result: string } {
+  if (!end.ok) return { ok: false, result: `error: ${end.error instanceof Error ? end.error.message : String(end.error)}` };
+  const failed = (end.result as { failedSteps?: unknown } | null | undefined)?.failedSteps;
+  const names = Array.isArray(failed) ? failed.map(String) : [];
+  const n = names.length || (typeof failed === "number" ? failed : 0);
+  if (n === 0) return { ok: true, result: "ok" };
+  return { ok: false, result: `ended, ${n} step${n === 1 ? "" : "s"} failed${names.length ? `: ${names.slice(0, 5).join(", ")}` : ""}` };
+}
+
+export const dueFor =(intervalMs: number, own?: number) => own ?? Math.max(2 * intervalMs, DUE_FLOOR_MS);
 
 export function jobHeartbeatService(db: Db, deps: { now?: () => Date; log?: (m: string) => void; staleMs?: () => number }) {
   const now = deps.now ?? (() => new Date());
