@@ -23,6 +23,7 @@ import {
   type SyntheticQuota,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
+import { notRecorded, servedBy } from "./served-account.js";
 import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
@@ -222,6 +223,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     }
   }
 
+  /** A source's failure entry for the provider-usage path, kept apart from Synthetic's own. */
+  const usageFailedKey = (id: string) => `usage:${id}`;
+
   /** The newest stored usage reading for a source. */
   async function newestUsage(fundingSourceId: string): Promise<UsageReadingRow | null> {
     const [row] = await db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, fundingSourceId)).orderBy(desc(providerUsageReadings.takenAt)).limit(1);
@@ -233,9 +237,15 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     if (source.provider !== "openrouter") return;
     const takenAt = now();
     const reading = await callProviderUsage(source);
-    if (!reading || reading.usedMicros === null) return;
+    if (!reading || reading.usedMicros === null) {
+      // Store nothing on failure, so remember the attempt: the next few loads reuse the old reading
+      // instead of each waiting on the provider again (BOS-3337, review).
+      lastFailed.set(usageFailedKey(source.id), takenAt.getTime());
+      return;
+    }
     await db.insert(providerUsageReadings).values({ fundingSourceId: source.id, scope: reading.scope, usedMicros: reading.usedMicros, limitMicros: reading.limitMicros, takenAt });
     await db.delete(providerUsageReadings).where(and(eq(providerUsageReadings.fundingSourceId, source.id), lt(providerUsageReadings.takenAt, new Date(takenAt.getTime() - PROVIDER_QUOTA_HISTORY_MS))));
+    lastFailed.delete(usageFailedKey(source.id));
   }
 
   /**
@@ -245,7 +255,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   async function providerUsage(source: FundingRow): Promise<ProviderUsageView | null> {
     if (source.provider !== "openrouter") return null;
     const latest = await newestUsage(source.id);
-    if (!latest || now().getTime() - latest.takenAt.getTime() >= PROVIDER_USAGE_REFRESH_MS) await refreshProviderUsage(source);
+    const stale = !latest || now().getTime() - latest.takenAt.getTime() >= PROVIDER_USAGE_REFRESH_MS;
+    // As with Synthetic, don't make every load wait on the provider again during an outage: reuse the
+    // old reading until the backoff passes. With no reading to fall back on, still try.
+    const failedAt = lastFailed.get(usageFailedKey(source.id));
+    const backingOff = !!latest && failedAt !== undefined && now().getTime() - failedAt < PROVIDER_QUOTA_FAIL_BACKOFF_MS;
+    if (stale && !backingOff) await refreshProviderUsage(source);
     const at = (await newestUsage(source.id)) ?? null;
     if (!at) return null;
     return {
@@ -506,24 +521,16 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   }
 
   /**
-   * The runs this account served (BOS-3385): the account the scheduler started the run on, else the account its own
-   * cost rows were booked to. Never the agent's configured "Paid from": after a switch to another account that would
-   * show the other account's runs here. A run with neither record is on no account's list (see `notRecordedRuns`).
-   */
-  function servedBy(id: string): SQL {
-    return sql`(${runs.fundingSourceId} = ${id} or (${runs.fundingSourceId} is null and ${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null)))`;
-  }
-
-  /**
-   * Runs of the last `days` days with no record of which account served them (no account on the run, no cost row)
+   * Runs of the last `days` days with no record of which account served them (served-account.ts: "not recorded")
    * whose agent is set to pay from this source: the card says so rather than counting them on the agent's setting.
+   * The one place a run query reads the agent's setting, and only to say "these may be yours, nobody recorded it".
    */
   async function notRecordedRuns(id: string, since: Date) {
     const [row] = await db
       .select({ runs: count(), tokens: sql<number>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)::float8` })
       .from(runs)
       .innerJoin(agents, eq(agents.id, runs.agentId))
-      .where(and(gte(runs.startedAt, since), isNull(runs.fundingSourceId), eq(agents.fundingSourceId, id), sql`${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)`));
+      .where(and(gte(runs.startedAt, since), notRecorded(), eq(agents.fundingSourceId, id)));
     return { runs: Number(row?.runs ?? 0), tokens: Number(row?.tokens ?? 0) };
   }
 

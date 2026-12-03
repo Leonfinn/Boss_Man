@@ -448,7 +448,7 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   return (
     <span className="muted" style={{ fontSize: 12 }} data-testid="provider-usage-line">
       {name} says: {usd(u.usedMicros)} used ({what}
-      {u.limitMicros !== null ? `, of a ${usd(u.limitMicros)} limit on the key` : ""}; as of {ago(u.ageSeconds) || "now"}). It isn't the same period as Boss Man's figure below.
+      {u.limitMicros !== null ? `, of a ${usd(u.limitMicros)} limit on the key` : ""}; as of {ago(u.ageSeconds) || "now"}). It isn't the same period as Boss Man's figure above.
     </span>
   );
 }

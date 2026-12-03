@@ -1,8 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { mcpServers } from "../src/db/schema.js";
 import { screenExtras, type Package } from "../src/services/company-import.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -30,7 +32,7 @@ async function setup() {
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
-  return { req };
+  return { req, db };
 }
 
 describe("company import (docs/11, step 2)", () => {
@@ -784,6 +786,31 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
 
     // Network had nothing private in this package, so it starts ticked.
     expect(await step("network")).toBe(true);
+  });
+
+  // BOS-3322: the network step must tick once the owner allows the address under Settings → Network guard → Extra addresses
+  // (BOS-3267), not only while the import tick's allowPrivate is set on the service's own row.
+  it("ticks the network step once the owner allows the address as an Extra address (BOS-3322)", async () => {
+    const { req, db } = await setup();
+    const server = (name: string, url: string) => ({ name, url, transport: "http" });
+    const pack = (servers: unknown[]) => Buffer.from(zipSync({ "manifest.json": strToU8('{"format":"bossman-company/1"}'), "company.json": strToU8('{"name":"Network Co"}'), "tool-servers.json": strToU8(JSON.stringify(servers)) })).toString("base64");
+    // A LAN tool server the import flagged; ticked, so it comes in trusted and the step starts done.
+    const res = await req("POST", "/api/companies/import", { zip: pack([server("nas", "http://192.168.1.50:8080/mcp")]), name: "Network Co", allowStackServices: true });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const step = async () => ((await req("GET", `/api/companies/${companyId}/import-checklist`)).json() as { steps: Array<{ id: string; done: boolean; lines: string[] }> }).steps.find((s) => s.id === "network")!;
+    const first = await step();
+    expect(first.lines).toEqual(["nas (192.168.1.50:8080)"]);
+    expect(first.done).toBe(true);
+
+    // The tick's allowPrivate never took on the row (Rex's case: it only recomputes when the URL is edited): the step is open again.
+    await db.update(mcpServers).set({ allowPrivate: false }).where(eq(mcpServers.companyId, companyId));
+    expect((await step()).done).toBe(false);
+
+    // The owner allows the same host:port under Extra addresses: the step ticks by itself, with no skip.
+    const add = await req("POST", `/api/companies/${companyId}/netguard-extras`, { address: "192.168.1.50:8080", note: "NAS API" });
+    expect(add.statusCode).toBe(201);
+    expect((await step()).done).toBe(true);
   });
 
   it("shows no list (404) for a company that wasn't imported after this change", async () => {

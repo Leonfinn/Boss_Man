@@ -149,6 +149,8 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   [ "$g_wake" -eq 0 ] || step "guard: wake classes (every wake reason has a class)" scripts/check-guards.sh wake-classes
   # BOS-2058: same trigger (any server source): every update wait has a rule, and no new file reads an update hold.
   [ "$g_wake" -eq 0 ] || step "guard: update waits (every wait has an end and words)" scripts/check-guards.sh update-waits
+  # BOS-3390: same trigger: no run-usage query reads the agent's set account instead of the run's own.
+  [ "$g_wake" -eq 0 ] || step "guard: served account (usage reads the run's account)" scripts/check-guards.sh served-account
   [ "$g_owner" -eq 0 ] || step "guard: owner controls (every button and field is listed)" scripts/check-guards.sh owner-controls
   [ "$g_screen" -eq 0 ] || step "guard: screen inventory (screen-inventory.txt is current)" scripts/check-guards.sh screen-inventory
 fi

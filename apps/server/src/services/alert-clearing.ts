@@ -15,12 +15,13 @@ import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { ADDON_LABELS, ADDONS, type Addon, type AddonFacts } from "./addons.js";
 import { FAILURE_WINDOW_MS, failedSince } from "./merge-failures.js";
-import { backInBandReason } from "./cost-check.js";
+import { backInBandReason, unpricedGoneReason } from "./cost-check.js";
 import { reconcileClosedReason } from "./spend-reconcile.js";
 import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import type { ActiveWait } from "./update-waits.js";
 
@@ -95,6 +96,8 @@ export type ClearWhen =
   /** A failing sweep step's card (BOS-2160): the step ran without an error in the last pass. */
   | { kind: "sweepStepOk"; step: string }
   | { kind: "hostWarningGone"; key: string }
+  /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
+  | { kind: "ceoCardAnswered"; decisionId: string }
   /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
@@ -106,7 +109,12 @@ export type ClearWhen =
   /** DR-085 (BOS-3249): a feature whose tickets were all done is now marked Released. */
   | { kind: "featureReleased"; featureId: string }
   /** DR-085 (BOS-3249): a pile that was up more than 30% week on week is no longer up (trend-up's fault). */
-  | { kind: "stuckTrendCalm"; pile: string };
+  | { kind: "stuckTrendCalm"; pile: string }
+  /**
+   * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
+   * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
+   */
+  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -176,6 +184,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "costBackInBand":
         if (typeof c.companyId === "string") out.push({ kind: "costBackInBand", companyId: c.companyId });
         break;
+      case "unpricedModelGone":
+        if (typeof c.fundingSourceId === "string" && typeof c.model === "string" && typeof c.sourceKind === "string") out.push({ kind: "unpricedModelGone", fundingSourceId: c.fundingSourceId, model: c.model, sourceKind: c.sourceKind });
+        break;
       case "spendReconcileClosed":
         if (typeof c.companyId === "string" && typeof c.month === "string") out.push({ kind: "spendReconcileClosed", companyId: c.companyId, month: c.month });
         break;
@@ -187,6 +198,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "hostWarningGone":
         if (typeof c.key === "string") out.push({ kind: "hostWarningGone", key: c.key });
+        break;
+      case "ceoCardAnswered":
+        if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
         break;
       case "secretReplaced":
         if (typeof c.secretId === "string" && typeof c.version === "number") out.push({ kind: "secretReplaced", secretId: c.secretId, version: c.version });
@@ -388,6 +402,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
+      case "unpricedModelGone":
+        return unpricedGoneReason(db, c);
       case "spendReconcileClosed":
         return reconcileClosedReason(db, c.companyId, c.month, now());
       case "costRepairReleased": {
@@ -401,6 +417,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return sweepStepOkReason(db, c.step);
       case "hostWarningGone":
         return hostWarningGoneReason(db, c.key);
+      case "ceoCardAnswered":
+        return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {
         const [s] = await db.select({ version: secrets.version, name: secrets.name }).from(secrets).where(eq(secrets.id, c.secretId));
         if (!s) return "the secret is no longer on record";

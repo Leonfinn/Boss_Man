@@ -114,5 +114,15 @@ describe("the provider's own usage figure (BOS-3337)", () => {
     c.answers[CREDITS_URL] = { status: 500, body: {} };
     c.clock.at = new Date(c.clock.at.getTime() + 6 * 60_000);
     expect((await status(c, source.id)).providerUsage).toMatchObject({ usedMicros: 2_750_000, ageSeconds: 360 });
+
+    // The failed call is remembered: within the next minute the card reuses the old reading instead of
+    // waiting on the provider again, then tries once more after the backoff passes.
+    const before = c.calls.filter((u) => u === KEY_URL).length;
+    c.clock.at = new Date(c.clock.at.getTime() + 30_000);
+    await status(c, source.id);
+    expect(c.calls.filter((u) => u === KEY_URL)).toHaveLength(before);
+    c.clock.at = new Date(c.clock.at.getTime() + 60_000);
+    await status(c, source.id);
+    expect(c.calls.filter((u) => u === KEY_URL)).toHaveLength(before + 1);
   });
 });
