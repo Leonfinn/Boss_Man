@@ -6,7 +6,7 @@ import { AddonReport, isInfiniteModel, recordsPlanCost, type JournalEntry, type 
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
-import { checkEndedRun, reconcileRunCost } from "./cost-check.js";
+import { checkEndedRun, checkUnpricedRun, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { redact } from "./error-buffer.js";
@@ -43,6 +43,7 @@ export const RUNNER_SETTLE_MS = 10 * 60_000;
 export function runnersService(db: Db, funding: ReturnType<typeof fundingService>) {
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
+  let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -302,7 +303,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
         // The cost sanity check (BOS-1866): stored with the run's end; the CEO alert goes out after the commit.
         const costAlert = await checkEndedRun(tx, event.runId);
-        return costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : [];
+        // A model with no price on a dollar-measured source (BOS-3383): the first such run raises one fault per source and model.
+        const unpriced = await checkUnpricedRun(tx, event.runId);
+        return [...(costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : []), ...(unpriced && onUnpricedAlert ? [async () => onUnpricedAlert?.(unpriced)] : [])];
       case "run.cost": {
         if (event.costMicrosDelta === 0) return [];
         const [run] = await tx.select().from(runs).where(eq(runs.id, event.runId));
@@ -712,6 +715,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** Where the cost sanity check's CEO alert goes (BOS-1866); app.ts gives it the alert ladder. */
     setCostAlertHook(hook: (alert: { companyId: string; question: string }) => Promise<unknown>) {
       onCostAlert = hook;
+    },
+    /** Where the unpriced-model fault goes (BOS-3383); app.ts gives it the stuck-work ledger's fault writer. */
+    setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
+      onUnpricedAlert = hook;
     },
     setPermissionHook(hook: PermissionHook) {
       onPermission = hook;
