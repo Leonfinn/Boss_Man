@@ -7,6 +7,7 @@ import { isFailingCheck } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import { HOST_FACTS_KEY, HOST_REPORT_FRESH_MS, type HostFactsRecord } from "./host-facts.js";
+import { ownerFollowUp } from "./owner-follow-up.js";
 
 const STREAK_KEY = "host_warning_streaks";
 /** Reports in a row that show the same warning before the CEO is told. */
@@ -59,8 +60,12 @@ export type HostWarningDeps = {
   card?: (dedupeKey: string) => Promise<Card | null>;
   /** BOS-3369: the card by id, answered or not (an answered card's dedupe key is freed, so `card` no longer finds it). */
   cardById?: (id: string) => Promise<Card | null>;
-  /** The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737). */
-  ticketFor?: (key: string) => Promise<WarningTicket | null>;
+  /**
+   * The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737).
+   * With `companyId` only that company's tickets count: the owner notice is gated on it, so another company's ticket must not
+   * suppress or withdraw it. Without one, the panel's display-only view across the install.
+   */
+  ticketFor?: (key: string, companyId?: string) => Promise<WarningTicket | null>;
   raise: (input: Record<string, unknown>) => Promise<unknown>;
   /** BOS-3369, the receipt: whether a CEO run with the host-warning wake reason started at or after `since`. */
   ceoRanSince?: (companyId: string, since: Date) => Promise<boolean>;
@@ -123,10 +128,15 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
           const id = next[k]!.cardId ? undefined : (await deps.card?.(hostWarningAlertKey(k)))?.id;
           if (id) (next[k]!.cardId = id), (tagged = true);
           await this.rewake(companyId, k);
-          await this.escalate(companyId, k, rec.facts[k]!.value.trim(), raised);
+          await this.escalate(companyId, k, rec.facts[k]!.value.trim(), raised, next[k]!.cardId);
           continue;
         }
-        if (next[k]!.cardId) continue; // the CEO answered this streak's card: it stays the one until the warning goes
+        if (next[k]!.cardId) {
+          // The CEO answered this streak's card: it stays the one until the warning goes. A notice already out closes by its
+          // ceoCardAnswered condition; one whose ticket now exists is withdrawn here (BOS-3397).
+          await this.escalate(companyId, k, rec.facts[k]!.value.trim(), raised, next[k]!.cardId);
+          continue;
+        }
         const value = rec.facts[k]!.value.trim();
         const card = await deps.raise({
           companyId,
@@ -171,23 +181,25 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
      * BOS-2721: the CEO's card has sat open and unanswered for 30 minutes. The ceiling of the card is the CEO, so it
      * never climbs by itself; one info notice goes to the owner's queue instead, and closes with the warning.
      */
-    async escalate(companyId: string, k: string, value: string, raised: string[]): Promise<void> {
-      const card = await deps.card?.(hostWarningAlertKey(k));
-      if (!card || card.status !== "open") return;
-      const waited = deps.now().getTime() - card.createdAt.getTime();
-      if (waited < HOST_WARNING_OWNER_AFTER_MS) return;
-      if (await deps.isOpen(hostWarningOwnerKey(k))) return;
-      const sent = await deps.raise({
+    async escalate(companyId: string, k: string, value: string, raised: string[], cardId?: string): Promise<void> {
+      // BOS-3397: the streak's own card by id, so an answered card is seen as answered (its key is freed); else the open card by key.
+      const card = (cardId && deps.cardById ? await deps.cardById(cardId).catch(() => null) : null) ?? (await deps.card?.(hostWarningAlertKey(k)));
+      const id = card?.id ?? cardId;
+      if (!card || !id) return;
+      const result = await ownerFollowUp(db, { now: deps.now, raise: deps.raise })({
         companyId,
-        kind: "host_warning_owner",
-        question: `Settings → This host still shows "${k}" = "${value}", and the CEO has not answered the alert raised ${Math.round(waited / 60_000)} minutes ago. Nothing for you to do unless you want to look: this closes by itself when the host stops reporting it.`,
-        from: "owner",
-        why: "the CEO has not answered a host warning in 30 minutes, so the owner should know",
-        dedupeKey: hostWarningOwnerKey(k),
-        clearWhen: [{ kind: "hostWarningGone", key: k }],
-        context: { hostWarning: { key: k, value } },
+        ceoCard: { id, status: card.status, createdAt: card.createdAt, answer: card.answer },
+        afterMs: HOST_WARNING_OWNER_AFTER_MS,
+        ownerKey: hostWarningOwnerKey(k),
+        // An open ticket that names the key means the CEO has already dealt with it, even when the card is not answered.
+        // Only this company's tickets: the notice is gated on it (a ticket in another company that quotes the key must not hide it).
+        ticket: (await deps.ticketFor?.(k, companyId).catch(() => null)) ?? null,
+        ceoRan: card.status === "open" ? await deps.ceoRanSince?.(companyId, card.createdAt).catch(() => undefined) : undefined,
+        question: (handling) =>
+          `Settings → This host still shows "${k}" = "${value}", and the CEO's alert (raised ${card.createdAt.toISOString().slice(11, 16)} UTC) has been open for over 30 minutes. ${handling} Nothing for you to do unless you want to look: this closes by itself when the CEO answers the alert, a ticket for it is opened, or the host stops reporting it.`,
+        alert: { kind: "host_warning_owner", why: "the CEO has not answered a host warning in 30 minutes, so the owner should know", clearWhen: [{ kind: "hostWarningGone", key: k }], context: { hostWarning: { key: k, value } } },
       });
-      if (sent) {
+      if (result === "raised") {
         raised.push(`${k} (owner)`);
         deps.log?.(`host warning: ${k} unanswered for 30 minutes, told the owner`);
       }
