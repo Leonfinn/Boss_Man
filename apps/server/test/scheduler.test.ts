@@ -5,7 +5,7 @@ import { BUILT_IN_RULES, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { appCache, sharedDatabase } from "./helpers/shared-server.js";
-import { activity, decisions, fundingQuotaHolds, fundingSources, notifications, nudges, quotaSamples, runners, runTokens, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, decisions, fundingQuotaHolds, fundingSources, notifications, nudges, quotaSamples, runners, runTokens, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { hashToken } from "../src/auth.js";
 import { isReplyLane, noCheckoutNote, type Limits } from "../src/services/scheduler.js";
 
@@ -558,6 +558,37 @@ describe("scheduler", () => {
     expect(w!.status).toBe("dropped");
     expect(w!.statusReason).toContain("Engineer B");
     expect(ctx.commands.slice(before).every((c) => !/Queued before the hand-over/.test(c.prompt))).toBe(true);
+  });
+
+  it("a nudge about a follow-up ticket still reaches the CEO or a manager who held it first, and the assignee can nudge anyone (BOS-3429)", async () => {
+    ctx = await setup({ agent: 5 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const b = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer B" })).json();
+    const lead = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Team Lead" })).json();
+    await ctx.db.update(agents).set({ role: "manager" }).where(eq(agents.id, lead.id));
+    const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Follow-up that came to the CEO first", assigneeAgentId: a.id })).json();
+    await ctx.db.delete(wakes);
+    // The CEO and the manager were woken as its assignee before it was handed to A; so was B (an engineer who held it and lost it).
+    for (const id of [ctx.ceo.id, lead.id, b.id]) await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: id, ticketId: t.id, reason: "assigned", status: "launched", priority: 2 });
+    // A, the current assignee, reaches the CEO and the manager (before the fix: refused, "no longer holds this ticket").
+    expect(await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: a.id, to: ctx.ceo.id, ticketId: t.id, why: "Need a criteria edit only you can make." })).toMatchObject({ ok: true });
+    expect(await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: a.id, to: lead.id, ticketId: t.id, why: "Need a hand." })).toMatchObject({ ok: true });
+    // A third colleague (not the assignee) still reaches the CEO, because the CEO is never a former holder.
+    const c = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer C" })).json();
+    expect(await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: c.id, to: ctx.ceo.id, ticketId: t.id, why: "Status?" })).toMatchObject({ ok: true });
+    // A queued nudge to the CEO is not dropped as "given to someone else" either.
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: ctx.ceo.id, ticketId: t.id, reason: "assigned", status: "launched", priority: 2 });
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: ctx.ceo.id, ticketId: t.id, reason: "nudge", priority: 2, note: "Criteria edit please." });
+    await ctx.tick();
+    const [queued] = await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.ceo.id), eq(wakes.reason, "nudge")));
+    expect(queued!.status).not.toBe("dropped");
+    // An engineer who held it and lost it is still not nudged by a bystander...
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: b.id, ticketId: t.id, reason: "assigned", status: "launched", priority: 2 });
+    const refused = await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: c.id, to: b.id, ticketId: t.id, why: "Status?" });
+    expect(refused).toMatchObject({ ok: false });
+    // ...but the current assignee may nudge them.
+    expect(await ctx.scheduler.nudge({ runId: randomUUID(), fromAgentId: a.id, to: b.id, ticketId: t.id, why: "What did you try?" })).toMatchObject({ ok: true });
   });
 
   it("drops a ticketless nudge that waited over two hours, but starts a fresh one (BOS-1136)", async () => {
