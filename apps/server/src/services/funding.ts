@@ -24,6 +24,44 @@ import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundi
 
 type FundingRow = typeof fundingSources.$inferSelect;
 type PolicyRow = typeof budgetPolicies.$inferSelect;
+
+/**
+ * A run's tokens, all four kinds (BOS-3425). A card's token figure must include cache reads and cache writes, or it
+ * shows only the few thousand input+output tokens a run spends and reads about 100 times too low next to the plan's
+ * usage % and list price. On a Claude run the cache read alone is more than 99% of the tokens. `total` is the sum of
+ * the four; a figure the source leaves out is 0.
+ */
+export type TokenBreakdown = { total: number; input: number; output: number; cacheRead: number; cacheWrite: number };
+
+const ZERO_TOKENS = (): TokenBreakdown => ({ total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+const addTokens = (b: TokenBreakdown, t: TokenBreakdown) => {
+  b.input += t.input;
+  b.output += t.output;
+  b.cacheRead += t.cacheRead;
+  b.cacheWrite += t.cacheWrite;
+  b.total += t.total;
+};
+/** The four kinds summed, as one `TokenBreakdown`. */
+const makeTokens = (input: number, output: number, cacheRead: number, cacheWrite: number): TokenBreakdown => ({ input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite });
+
+/** A `select` of a run's four token kinds summed (BOS-3425), for one card's totals. Nulls count as 0. */
+const runTokensExpr = () => ({
+  input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)::float8`,
+  output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)::float8`,
+  cacheRead: sql<number>`coalesce(sum(${runs.cachedReadTokens}), 0)::float8`,
+  cacheWrite: sql<number>`coalesce(sum(${runs.cachedWriteTokens}), 0)::float8`,
+});
+
+/** A `select` of a cost row's four token kinds summed (BOS-3425); a cost row carries tokens only for Boss Man's own calls. */
+const costTokensExpr = () => ({
+  input: sql<number>`coalesce(sum(${costEvents.inputTokens}), 0)::float8`,
+  output: sql<number>`coalesce(sum(${costEvents.outputTokens}), 0)::float8`,
+  cacheRead: sql<number>`coalesce(sum(${costEvents.cacheReadTokens}), 0)::float8`,
+  cacheWrite: sql<number>`coalesce(sum(${costEvents.cacheWriteTokens}), 0)::float8`,
+});
+
+type TokensRow = { input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null };
+const tokensFromRow = (r: TokensRow | undefined): TokenBreakdown => makeTokens(Number(r?.input ?? 0), Number(r?.output ?? 0), Number(r?.cacheRead ?? 0), Number(r?.cacheWrite ?? 0));
 /** Used and limit for a provider's own quota endpoint; null used/limit means the reading is unknown. */
 export type ProviderQuota = { used: number | null; limit: number | null; renewsAt: string | null; measure: "weekly" | "requests" };
 
@@ -419,11 +457,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    */
   async function notRecordedRuns(id: string, since: Date) {
     const [row] = await db
-      .select({ runs: count(), tokens: sql<number>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)::float8` })
+      .select({ runs: count(), ...runTokensExpr() })
       .from(runs)
       .innerJoin(agents, eq(agents.id, runs.agentId))
       .where(and(gte(runs.startedAt, since), notRecorded(), eq(agents.fundingSourceId, id)));
-    return { runs: Number(row?.runs ?? 0), tokens: Number(row?.tokens ?? 0) };
+    return { runs: Number(row?.runs ?? 0), tokens: tokensFromRow(row) };
   }
 
   /**
@@ -551,18 +589,21 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const dates = Array.from({ length: days }, (_, i) => new Date(Date.UTC(y, m - 1, d - (days - 1 - i))).toISOString().slice(0, 10));
       const since = new Date(now.getTime() - (days + 1) * 86_400_000);
       const runsHere = await db
-        .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens })
+        .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
         .from(runs)
         .where(and(gte(runs.startedAt, since), servedBy(id)));
       const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since)));
       // One pass per row, not one per row per day (BOS-643: a week of runs froze the server).
-      const byDay = new Map(dates.map((d) => [d, { day: d, runs: 0, inputTokens: 0, outputTokens: 0, costMicros: 0 }]));
+      // `tokens` is all four kinds (BOS-3425); `inputTokens`/`outputTokens` are kept for older readers.
+      const byDay = new Map(dates.map((d) => [d, { day: d, runs: 0, tokens: ZERO_TOKENS(), inputTokens: 0, outputTokens: 0, costMicros: 0 }]));
       for (const r of runsHere) {
         const b = byDay.get(dateIn(r.startedAt, timeZone));
         if (!b) continue;
         b.runs++;
-        b.inputTokens += r.input ?? 0;
-        b.outputTokens += r.output ?? 0;
+        const t = makeTokens(r.input ?? 0, r.output ?? 0, r.cacheRead ?? 0, r.cacheWrite ?? 0);
+        addTokens(b.tokens, t);
+        b.inputTokens += t.input;
+        b.outputTokens += t.output;
       }
       for (const m of money) {
         const b = byDay.get(dateIn(m.occurredAt, timeZone));
@@ -578,7 +619,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     async byCompany(id: string, now = new Date(), days = 7) {
       const since = new Date(now.getTime() - days * 86_400_000);
       const used = await db
-        .select({ companyId: runs.companyId, runs: count(), input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)`, output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)` })
+        .select({ companyId: runs.companyId, runs: count(), ...runTokensExpr() })
         .from(runs)
         .where(and(gte(runs.startedAt, since), servedBy(id)))
         .groupBy(runs.companyId);
@@ -592,51 +633,55 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       return ids
         .map((companyId) => {
           const u = used.find((x) => x.companyId === companyId);
+          const tokens = tokensFromRow(u);
           return {
             companyId,
             name: names.find((n) => n.id === companyId)?.name ?? "Deleted company",
             runs: Number(u?.runs ?? 0),
-            tokens: Number(u?.input ?? 0) + Number(u?.output ?? 0),
+            tokens, // all four kinds (BOS-3425); `tokens.total` is the card's figure
             costMicros: Number(money.find((m) => m.companyId === companyId)?.micros ?? 0),
           };
         })
-        .sort((a, b) => b.costMicros - a.costMicros || b.tokens - a.tokens);
+        .sort((a, b) => b.costMicros - a.costMicros || b.tokens.total - a.tokens.total);
     },
 
     /**
      * "Who used it": this source's last 7 days from its cost events, split by agent and by project. Each row has plan
-     * tokens (input + output), pay-as-you-go spend and its share of the source's total; the top 5 of each split show
-     * and "everyone else" sums the rest. Engagement work counts under the charged company and project (R26).
+     * tokens (all four kinds, BOS-3425), pay-as-you-go spend and its share of the source's total; the top 5 of each
+     * split show and "everyone else" sums the rest. Engagement work counts under the charged company and project (R26).
      * Boss Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, by what made the call, and
      * kept out of the agent and project splits so no agent looks like it spent them.
+     *
+     * The token figure here is the cost rows' own (a run's cost row carries no token counts, so a run's cache tokens do
+     * not appear here unless a token-less cost row is filled from its run). The card's headline totals come from the
+     * runs (the chart and by-company), which do carry all four kinds.
      */
     async whoUsedIt(id: string, now = new Date(), days = 7, top = 5) {
       const since = new Date(now.getTime() - days * 86_400_000);
-      const tokens = sql<number>`coalesce(sum(coalesce(${costEvents.inputTokens}, 0) + coalesce(${costEvents.outputTokens}, 0)), 0)::float8`;
       const micros = sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8`;
       const engaged = sql<boolean>`coalesce(bool_or(${costEvents.engagementId} is not null), false)`;
       const where = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lt(costEvents.occurredAt, now));
-      const [total] = await db.select({ tokens, micros }).from(costEvents).where(where);
-      const totalTokens = Number(total?.tokens ?? 0);
+      const [total] = await db.select({ ...costTokensExpr(), micros }).from(costEvents).where(where);
+      const totalTokens = tokensFromRow(total);
       const totalMicros = Number(total?.micros ?? 0);
-      if (totalTokens <= 0 && totalMicros <= 0) return { days, totalTokens: 0, totalMicros: 0, agents: [], projects: [], bossCalls: [] };
+      if (totalTokens.total <= 0 && totalMicros <= 0) return { days, totalTokens: ZERO_TOKENS(), totalMicros: 0, agents: [], projects: [], bossCalls: [] };
       // Boss Man's own calls (BOS-3334): held apart from the agent and project splits, grouped by what made them.
       const bossRows = await db
-        .select({ caller: costEvents.caller, tokens, micros })
+        .select({ caller: costEvents.caller, ...costTokensExpr(), micros })
         .from(costEvents)
         .where(and(where, isNotNull(costEvents.caller)))
         .groupBy(costEvents.caller);
       // The agent and project splits count only agent-run cost: a caller-labelled row would otherwise land under "No project".
       const runWhere = and(where, isNull(costEvents.caller));
       const agentRows = await db
-        .select({ key: costEvents.agentId, name: agents.name, tokens, micros, engaged })
+        .select({ key: costEvents.agentId, name: agents.name, ...costTokensExpr(), micros, engaged })
         .from(costEvents)
         .leftJoin(agents, eq(agents.id, costEvents.agentId))
         .where(runWhere)
         .groupBy(costEvents.agentId, agents.name);
       const projectKey = sql<string | null>`coalesce(${costEvents.chargedProjectId}, ${costEvents.projectId})`;
       const projectRows = await db
-        .select({ key: projectKey, name: projects.name, company: companies.name, tokens, micros, engaged })
+        .select({ key: projectKey, name: projects.name, company: companies.name, ...costTokensExpr(), micros, engaged })
         .from(costEvents)
         .leftJoin(projects, eq(projects.id, projectKey))
         .leftJoin(companies, eq(companies.id, sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId})`))
@@ -644,21 +689,23 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .groupBy(projectKey, projects.name, companies.name);
       // One basis for order and share, so the column adds to 100%: spend when the source has any, else tokens.
       const bySpend = totalMicros > 0;
-      const share = (r: { tokens: number; micros: number }) => (bySpend ? Number(r.micros) / totalMicros : Number(r.tokens) / totalTokens);
-      const shape = (rows: Array<{ key: string | null; name: string | null; company?: string | null; tokens: number; micros: number; engaged: boolean }>, unknown: string) => {
+      const share = (r: { tokens: TokenBreakdown; micros: number }) => (bySpend ? Number(r.micros) / totalMicros : r.tokens.total / totalTokens.total);
+      const shape = (rows: Array<{ key: string | null; name: string | null; company?: string | null; input: number | null; output: number | null; cacheRead: number | null; cacheWrite: number | null; micros: number; engaged: boolean }>, unknown: string) => {
         const sorted = rows
-          .map((r) => ({ id: r.key, name: r.name ?? unknown, company: r.company ?? null, tokens: Number(r.tokens), costMicros: Number(r.micros), engagement: r.engaged }))
-          .sort((a, b) => (bySpend ? b.costMicros - a.costMicros || b.tokens - a.tokens : b.tokens - a.tokens || b.costMicros - a.costMicros));
+          .map((r) => ({ id: r.key, name: r.name ?? unknown, company: r.company ?? null, tokens: tokensFromRow(r), costMicros: Number(r.micros), engagement: r.engaged }))
+          .sort((a, b) => (bySpend ? b.costMicros - a.costMicros || b.tokens.total - a.tokens.total : b.tokens.total - a.tokens.total || b.costMicros - a.costMicros));
         const list = sorted.slice(0, top).map((r) => ({ ...r, share: share({ tokens: r.tokens, micros: r.costMicros }) }));
         const rest = sorted.slice(top);
-        const others = rest.length ? { tokens: rest.reduce((n, r) => n + r.tokens, 0), costMicros: rest.reduce((n, r) => n + r.costMicros, 0), count: rest.length } : null;
+        const others = rest.length
+          ? { tokens: rest.reduce((acc, r) => (addTokens(acc, r.tokens), acc), ZERO_TOKENS()), costMicros: rest.reduce((n, r) => n + r.costMicros, 0), count: rest.length }
+          : null;
         return { rows: list, others: others && { ...others, share: share({ tokens: others.tokens, micros: others.costMicros }) } };
       };
       const a = shape(agentRows, "Unknown agent");
       const p = shape(projectRows, "No project");
       const bossCalls = bossRows
-        .map((r) => ({ caller: r.caller!, label: bossCallerLabel(r.caller) ?? r.caller!, tokens: Number(r.tokens), costMicros: Number(r.micros), share: share({ tokens: Number(r.tokens), micros: Number(r.micros) }) }))
-        .sort((x, y) => (bySpend ? y.costMicros - x.costMicros : y.tokens - x.tokens));
+        .map((r) => ({ caller: r.caller!, label: bossCallerLabel(r.caller) ?? r.caller!, tokens: tokensFromRow(r), costMicros: Number(r.micros), share: share({ tokens: tokensFromRow(r), micros: Number(r.micros) }) }))
+        .sort((x, y) => (bySpend ? y.costMicros - x.costMicros : y.tokens.total - x.tokens.total));
       return { days, totalTokens, totalMicros, agents: a.rows, agentsOthers: a.others, projects: p.rows, projectsOthers: p.others, bossCalls };
     },
 

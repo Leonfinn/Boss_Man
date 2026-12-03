@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus } from "../api";
+import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
 import { isMadeUpReading, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
@@ -15,7 +15,37 @@ const dayAndTime = (iso: string) => {
   return `${day} at ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
 };
 
-const compact = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+/**
+ * A token count in full, with thousands separators, and a short form (BOS-3425): "1,892,340,551 (1.9B)". The full
+ * figure is what can be checked against the plan's usage % and list price, so it is shown, not just the "1.9B".
+ */
+/** A token count short: "1.9B", "60M", "20k", "1,000". A whole number loses its ".0" (60M, not 60.0M). */
+const shortTokens = (n: number) => {
+  const unit: [number, string] | null = n >= 1e9 ? [1e9, "B"] : n >= 1e6 ? [1e6, "M"] : n >= 1e3 ? [1e3, "k"] : null;
+  if (!unit) return Math.round(n).toLocaleString();
+  const v = Number((n / unit[0]).toFixed(1));
+  return `${v}${unit[1]}`;
+};
+const tokensFull = (n: number) => {
+  const short = shortTokens(n);
+  const full = Math.round(n).toLocaleString();
+  return full === short ? full : `${full} (${short})`;
+};
+
+/**
+ * A breakdown of all four token kinds, biggest first, so the total adds up on the page (BOS-3425):
+ * "1.8B cached read · 60M cached write · 4M output · 0.1M input". Kinds under 0.1% of the total are left out.
+ */
+const tokenBreakdown = (t: Tokens) => {
+  const parts: Array<[string, number]> = [
+    ["cached read", t.cacheRead],
+    ["cached write", t.cacheWrite],
+    ["output", t.output],
+    ["input", t.input],
+  ];
+  const shown = parts.filter(([, n]) => n >= Math.max(1, t.total * 0.001));
+  return shown.map(([label, n]) => `${shortTokens(n)} ${label}`).join(" · ");
+};
 
 /** A rate in % an hour: one decimal under 10% (0.3% and 1.5% must not read as 0% and 2%). */
 const rateText = (perHour: number) => {
@@ -46,11 +76,9 @@ function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][strin
 /** Use per day over the last week (R78): tokens on a subscription, money otherwise. */
 function Daily({ s }: { s: FundingStatus }) {
   const sub = s.source.kind === "subscription";
-  const lost = s.notRecorded && s.notRecorded.runs > 0 ? s.notRecorded : null;
-  if (!s.daily.some((d) => d.runs > 0 || d.costMicros > 0)) {
-    return lost ? <NotRecorded lost={lost} sub={sub} /> : null;
-  }
-  const value = (d: FundingStatus["daily"][number]) => (sub ? d.inputTokens + d.outputTokens : d.costMicros);
+  // "Not recorded" is said once, at the top of the card (CardTokens), so it is not repeated here.
+  if (!s.daily.some((d) => d.runs > 0 || d.costMicros > 0)) return null;
+  const value = (d: FundingStatus["daily"][number]) => (sub ? d.tokens.total : d.costMicros);
   const top = Math.max(1, ...s.daily.map(value));
   return (
     <figure style={{ margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
@@ -59,7 +87,7 @@ function Daily({ s }: { s: FundingStatus }) {
       </figcaption>
       <ul className="day-bars">
         {s.daily.map((d) => {
-          const amount = `${sub ? `${compact(value(d))} tokens` : usd(d.costMicros)}, ${d.runs} run${d.runs === 1 ? "" : "s"}`;
+          const amount = `${sub ? `${shortTokens(value(d))} tokens (${tokenBreakdown(d.tokens)})` : usd(d.costMicros)}, ${d.runs} run${d.runs === 1 ? "" : "s"}`;
           return (
             <li key={d.day} className="day-bar" title={`${d.day}: ${amount}`}>
               <span className="sr-only">
@@ -74,19 +102,18 @@ function Daily({ s }: { s: FundingStatus }) {
         })}
       </ul>
       <span className="muted" style={{ fontSize: 12 }}>
-        Counts the runs this account served. Days follow the server's time zone{s.timeZone ? ` (${s.timeZone})` : ""}.
+        Counts the runs this account served, cache reads and writes included. Days follow the server's time zone{s.timeZone ? ` (${s.timeZone})` : ""}.
       </span>
-      {lost && <NotRecorded lost={lost} sub={sub} />}
     </figure>
   );
 }
 
 /** Runs no record ties to an account: kept out of the bars and totals, never counted on the agent's setting (BOS-3385). */
-function NotRecorded({ lost, sub }: { lost: { runs: number; tokens: number }; sub: boolean }) {
+function NotRecorded({ lost, sub }: { lost: { runs: number; tokens: Tokens }; sub: boolean }) {
   return (
     <span className="muted" style={{ fontSize: 12 }}>
       Account not recorded: {lost.runs} run{lost.runs === 1 ? "" : "s"}
-      {sub && lost.tokens > 0 ? `, ${compact(lost.tokens)} tokens` : ""} in the last 7 days, set to pay from this account but not counted above.
+      {sub && lost.tokens.total > 0 ? `, ${shortTokens(lost.tokens.total)} tokens` : ""} in the last 7 days, set to pay from this account but not counted above.
     </span>
   );
 }
@@ -173,7 +200,7 @@ function ByCompany({ s }: { s: FundingStatus }) {
           <li key={r.companyId}>
             <span>{r.name}</span>
             <span className="mono nowrap">
-              {sub ? `${compact(r.tokens)} tokens` : usd(r.costMicros)} · {r.runs} run{r.runs === 1 ? "" : "s"}
+              {sub ? `${shortTokens(r.tokens.total)} tokens` : usd(r.costMicros)} · {r.runs} run{r.runs === 1 ? "" : "s"}
             </span>
           </li>
         ))}
@@ -186,7 +213,7 @@ function ByCompany({ s }: { s: FundingStatus }) {
 function WhoUsedIt({ s }: { s: FundingStatus }) {
   const w = s.whoUsedIt;
   if (!w) return null;
-  type Row = { name: string; tokens: number; costMicros: number; share: number; engagement?: boolean; company?: string | null };
+  type Row = { name: string; tokens: Tokens; costMicros: number; share: number; engagement?: boolean; company?: string | null };
   const line = (r: Row, key: string) => (
     <li key={key}>
       <span>
@@ -195,11 +222,11 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
         {r.engagement ? <span className="muted"> (engagement work, charged here)</span> : null}
       </span>
       <span className="mono nowrap">
-        {[w.totalTokens > 0 ? `${compact(r.tokens)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
+        {[w.totalTokens.total > 0 ? `${shortTokens(r.tokens.total)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
       </span>
     </li>
   );
-  const list = (title: string, rows: Row[], others: { tokens: number; costMicros: number; share: number; count: number } | null | undefined) => (
+  const list = (title: string, rows: Row[], others: { tokens: Tokens; costMicros: number; share: number; count: number } | null | undefined) => (
     <div>
       <span className="muted">{title}</span>
       <ul>
@@ -211,7 +238,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
   return (
     <details className="weeks">
       <summary>Who used it, last 7 days</summary>
-      {w.totalTokens <= 0 && w.totalMicros <= 0 ? (
+      {w.totalTokens.total <= 0 && w.totalMicros <= 0 ? (
         <span className="muted">Not used in the last 7 days</span>
       ) : (
         <>
@@ -227,7 +254,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
                   <li key={r.caller}>
                     <span>{r.label}</span>
                     <span className="mono nowrap">
-                      {[w.totalTokens > 0 ? `${compact(r.tokens)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
+                      {[w.totalTokens.total > 0 ? `${shortTokens(r.tokens.total)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
                     </span>
                   </li>
                 ))}
@@ -431,6 +458,40 @@ function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota
   );
 }
 
+/**
+ * The card's token figure for the last 7 days: all four kinds added up, with the breakdown under it (BOS-3425), so it
+ * can be checked against the plan's usage % and list price. Runs the account served and runs no record ties to it (said
+ * apart) are added; the chart and the by-company totals show the same runs, so the figures agree.
+ */
+function CardTokens({ s }: { s: FundingStatus }) {
+  // Add up the same runs the chart and by-company rows count, so nothing shows twice.
+  const total: Tokens = { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const d of s.daily) {
+    total.total += d.tokens.total;
+    total.input += d.tokens.input;
+    total.output += d.tokens.output;
+    total.cacheRead += d.tokens.cacheRead;
+    total.cacheWrite += d.tokens.cacheWrite;
+  }
+  const lost = s.notRecorded && s.notRecorded.runs > 0 ? s.notRecorded : null;
+  if (total.total <= 0 && !lost) return null;
+  const runs = s.daily.reduce((n, d) => n + d.runs, 0);
+  return (
+    <div className="card-tokens" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+      <span style={{ fontSize: 15 }}>
+        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days
+        {runs > 0 ? <span className="muted"> · {runs.toLocaleString()} run{runs === 1 ? "" : "s"}</span> : null}
+      </span>
+      {total.total > 0 && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          {tokenBreakdown(total)} (cache reads and writes are most of a run's tokens and most of what the plan is charged for)
+        </span>
+      )}
+      {lost && <NotRecorded lost={lost} sub={s.source.kind === "subscription"} />}
+    </div>
+  );
+}
+
 function SourceCard({ s }: { s: FundingStatus }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
@@ -445,6 +506,7 @@ function SourceCard({ s }: { s: FundingStatus }) {
           {kind} · {s.source.provider}
         </span>
       </div>
+      <CardTokens s={s} />
       {s.credit ? (
         <>
           <span className="big">

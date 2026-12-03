@@ -21,6 +21,9 @@ async function company(name: string): Promise<string> {
   return (await post("/api/companies", { name })).json().company.id;
 }
 
+/** A four-kind token object (BOS-3425); the kinds left out are 0. */
+const tokens = (input: number, output: number, cacheRead = 0, cacheWrite = 0) => ({ input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite });
+
 describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () => {
   it("reports the remaining monthly credit for the current cycle", async () => {
     const appCo = await company("App Co");
@@ -48,12 +51,12 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 50, inputTokens: 5000, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
     const who = (await get(`/api/funding-sources/${payg.id}/status`)).json().whoUsedIt;
     expect(who.totalMicros).toBe(4_000_000);
-    expect(who.totalTokens).toBe(1000);
+    expect(who.totalTokens.total).toBe(1000);
     expect(who.agents).toHaveLength(1);
-    expect(who.agents[0]).toMatchObject({ tokens: 1000, costMicros: 4_000_000, share: 1 });
+    expect(who.agents[0]).toMatchObject({ tokens: tokens(700, 300), costMicros: 4_000_000, share: 1 });
     expect(who.projects[0]).toMatchObject({ name: "No project", company: "App Co", share: 1 });
     const none = (await get(`/api/funding-sources/${idle.id}/status`)).json().whoUsedIt;
-    expect(none).toMatchObject({ totalTokens: 0, totalMicros: 0, agents: [], projects: [] });
+    expect(none).toMatchObject({ totalTokens: { total: 0 }, totalMicros: 0, agents: [], projects: [] });
   });
 
   it("lists the top 5 of 7 agents, sums the rest as everyone else, drops older events and counts engagement work under the charged company and project", async () => {
@@ -79,16 +82,19 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     }
     await post("/api/cost-events", { fundingSourceId: src.id, companyId: provider, agentId: agentIds[0], costUsd: 0, inputTokens: 9999, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
     const who = (await get(`/api/funding-sources/${src.id}/status`)).json().whoUsedIt;
-    expect(who.totalTokens).toBe(2800);
+    expect(who.totalTokens.total).toBe(2800);
     expect(who.totalMicros).toBe(0);
     expect(who.agents.map((a: { name: string }) => a.name)).toEqual(["Agent 7", "Agent 6", "Agent 5", "Agent 4", "Agent 3"]);
-    expect(who.agentsOthers).toMatchObject({ count: 2, tokens: 300 });
+    expect(who.agentsOthers).toMatchObject({ count: 2 });
+    expect(who.agentsOthers.tokens.total).toBe(300);
     const shares = who.agents.reduce((n: number, a: { share: number }) => n + a.share, 0) + who.agentsOthers.share;
     expect(shares).toBeCloseTo(1, 6);
     const charged = who.projects.find((p: { name: string }) => p.name === "Customer app");
-    expect(charged).toMatchObject({ company: "App Co", tokens: 700, engagement: true });
+    expect(charged).toMatchObject({ company: "App Co", engagement: true });
+    expect(charged.tokens.total).toBe(700);
     const own = who.projects.find((p: { name: string }) => p.name === "Provider work");
-    expect(own).toMatchObject({ company: "Provider Co", tokens: 2100, engagement: false });
+    expect(own).toMatchObject({ company: "Provider Co", engagement: false });
+    expect(own.tokens.total).toBe(2100);
   });
 
   it("shows Boss Man's own calls outside an agent run under their labels, in the total and out of the agent split (BOS-3334)", async () => {
@@ -103,14 +109,15 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     const status = (await get(`/api/funding-sources/${router.id}/status`)).json();
     expect(status.totalSpentMicros).toBe(1_001_800);
     const who = status.whoUsedIt;
-    expect(who.totalTokens).toBe(5_200);
+    expect(who.totalTokens.total).toBe(5_200);
     expect(who.bossCalls.map((r: { caller: string; label: string; costMicros: number }) => [r.caller, r.label, r.costMicros])).toEqual([
       ["second_opinion", "Permission second opinion", 1_200],
       ["wiki_embeddings", "Wiki search embeddings", 600],
     ]);
     // The agent and project splits hold only the agent run, so no agent looks like it made those calls.
     expect(who.agents).toHaveLength(1);
-    expect(who.agents[0]).toMatchObject({ tokens: 200, costMicros: 1_000_000 });
+    expect(who.agents[0]).toMatchObject({ costMicros: 1_000_000 });
+    expect(who.agents[0].tokens.total).toBe(200);
     expect(who.projects).toHaveLength(1);
   });
 
@@ -138,8 +145,8 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     await post("/api/cost-events", { fundingSourceId: payg.id, companyId: holiday, costUsd: 9, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
     const status = (await get(`/api/funding-sources/${payg.id}/status`)).json();
     expect(status.byCompany).toEqual([
-      { companyId: holiday, name: "HolidayHours", runs: 0, tokens: 0, costMicros: 1_800_000 },
-      { companyId: appCo, name: "App Co", runs: 0, tokens: 0, costMicros: 500_000 },
+      { companyId: holiday, name: "HolidayHours", runs: 0, tokens: tokens(0, 0), costMicros: 1_800_000 },
+      { companyId: appCo, name: "App Co", runs: 0, tokens: tokens(0, 0), costMicros: 500_000 },
     ]);
   });
 });

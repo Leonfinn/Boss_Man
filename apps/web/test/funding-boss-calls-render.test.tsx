@@ -13,6 +13,8 @@ import { FundingCards } from "../src/pages/Funding";
 // no browser is installed (the merge gate supplies one).
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
+/** A four-kind token object (BOS-3425); kinds left out are 0. */
+const tokens = (input: number, output: number, cacheRead = 0, cacheWrite = 0) => ({ input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite });
 const status = {
   source: { id: "f1", name: "OpenRouter", kind: "api_payg", provider: "openrouter", monthlyGrantMicros: null, cycleAnchor: null },
   credit: null,
@@ -26,13 +28,13 @@ const status = {
   coverage: "boss_man_runs_only",
   whoUsedIt: {
     days: 7,
-    totalTokens: 5_900,
+    totalTokens: tokens(5_900, 0),
     totalMicros: 1_800_000,
-    agents: [{ id: "a1", name: "Zippy - Developer", tokens: 1_000, costMicros: 1_000_000, share: 0.55, engagement: false }],
-    projects: [{ id: "p1", name: "Development", company: "Boss Man Co", tokens: 1_000, costMicros: 1_000_000, share: 0.55, engagement: false }],
+    agents: [{ id: "a1", name: "Zippy - Developer", tokens: tokens(1_000, 0), costMicros: 1_000_000, share: 0.55, engagement: false }],
+    projects: [{ id: "p1", name: "Development", company: "Boss Man Co", tokens: tokens(1_000, 0), costMicros: 1_000_000, share: 0.55, engagement: false }],
     bossCalls: [
-      { caller: "second_opinion", label: "Permission second opinion", tokens: 900, costMicros: 1_200_000, share: 0.67 },
-      { caller: "wiki_embeddings", label: "Wiki search embeddings", tokens: 4_000, costMicros: 600_000, share: 0.33 },
+      { caller: "second_opinion", label: "Permission second opinion", tokens: tokens(900, 0), costMicros: 1_200_000, share: 0.67 },
+      { caller: "wiki_embeddings", label: "Wiki search embeddings", tokens: tokens(4_000, 0), costMicros: 600_000, share: 0.33 },
     ],
   },
 };
