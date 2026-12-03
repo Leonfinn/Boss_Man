@@ -3,7 +3,8 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, 
 import cookie from "@fastify/cookie";
 import fastifyStatic from "@fastify/static";
 import websocket from "@fastify/websocket";
-import { and, asc, count, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { HOST_WARNING_REASON } from "./services/alert-kinds.js";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
 import { RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
@@ -42,7 +43,7 @@ import { createErrorBuffer, logCompany, logMessage } from "./services/error-buff
 import { serverStatusService } from "./services/server-status.js";
 import { WRAP_LINE } from "./services/watch-triggers.js";
 import { failuresForStatus } from "./services/merge-failures.js";
-import { raiseCostAlert } from "./services/cost-check.js";
+import { raiseCostAlert, raiseUnpricedAlert } from "./services/cost-check.js";
 import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons.js";
 import { probeColours } from "./services/bluegreen.js";
 import { createStallMonitor } from "./services/stall-monitor.js";
@@ -1223,6 +1224,8 @@ export async function buildApp(opts: AppOptions) {
   // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert, through
   // the ledger's one fault writer (BOS-3249, design 3.2) so it carries a fault key.
   runners.setCostAlertHook((a) => raiseCostAlert((input) => ledger.raiseFault({ kind: "cost_out_of_band", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
+  // BOS-3383: the first run on a funding source whose model has no list price raises one fault per source and model.
+  runners.setUnpricedAlertHook((a) => raiseUnpricedAlert((input) => ledger.raiseFault({ kind: "unpriced_model", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
   // The GitHub watcher (BOS-1393): main.ts runs runDue() on the leader's timer; the owner's routes save the setting and check now.
   const githubWatch = githubWatchService(db, {
     fetch: opts.fetch,
@@ -1298,7 +1301,15 @@ export async function buildApp(opts: AppOptions) {
     facts: () => hostFacts.sync(),
     homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
-    card: async (dedupeKey) => (await db.select({ status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).limit(1))[0] ?? null,
+    card: async (dedupeKey) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).orderBy(desc(decisions.createdAt)).limit(1))[0] ?? null,
+    // BOS-3369: the streak's own card by id (answering frees the key), the receipt and the re-wake.
+    cardById: async (id) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.id, id)).limit(1))[0] ?? null,
+    ceoRanSince: async (companyId, since) =>
+      (await db.select({ id: runsTable.id }).from(runsTable).innerJoin(agents, eq(agents.id, runsTable.agentId)).where(and(eq(runsTable.companyId, companyId), eq(agents.role, "ceo"), eq(runsTable.origin, HOST_WARNING_REASON), gte(runsTable.startedAt, since))).limit(1)).length > 0,
+    wakeCeo: async (companyId, note) => {
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      if (ceo) await scheduler.notify(ceo.id, { reason: HOST_WARNING_REASON, ticketId: null, priority: 4, note });
+    },
     ticketFor: async (key) => {
       const [t] = await db
         .select({ id: tickets.id, title: tickets.title, number: tickets.number, prefix: companies.ticketPrefix, agentId: tickets.assigneeAgentId, agent: agents.name })
@@ -2363,7 +2374,7 @@ export async function buildApp(opts: AppOptions) {
 
     owner.get("/api/funding-sources/:id/status", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      // Days follow the viewer's timezone (the browser sends it), else the server's.
+      // Days follow the server's own zone (TZ), the same on every screen; the page says which (BOS-3385). `tz` is an override for tests and scripts only.
       const { tz } = z.object({ tz: z.string().max(64).optional() }).parse(req.query);
       return (await funding.status(id, new Date(), timeZoneOr(tz, OWNER_TZ))) ?? reply.code(404).send({ error: "not_found" });
     });

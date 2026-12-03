@@ -79,12 +79,12 @@ describe("limit estimate and daily use (R78)", () => {
     const now = new Date();
     const yesterday = new Date(now.getTime() - 86_400_000);
     await c.db.insert(runs).values([
-      { companyId: c.company.id, agentId: agent.id, startedAt: now, inputTokens: 1000, outputTokens: 200 },
-      { companyId: c.company.id, agentId: agent.id, startedAt: yesterday, inputTokens: 500, outputTokens: 50 },
+      { companyId: c.company.id, agentId: agent.id, fundingSourceId: c.sub.id, startedAt: now, inputTokens: 1000, outputTokens: 200 },
+      { companyId: c.company.id, agentId: agent.id, fundingSourceId: c.sub.id, startedAt: yesterday, inputTokens: 500, outputTokens: 50 },
       // Another source's run: not counted here.
-      { companyId: c.company.id, agentId: other.id, startedAt: now, inputTokens: 9999, outputTokens: 9999 },
+      { companyId: c.company.id, agentId: other.id, fundingSourceId: credit.id, startedAt: now, inputTokens: 9999, outputTokens: 9999 },
       // Too old for the week.
-      { companyId: c.company.id, agentId: agent.id, startedAt: new Date(now.getTime() - 9 * 86_400_000), inputTokens: 7, outputTokens: 7 },
+      { companyId: c.company.id, agentId: agent.id, fundingSourceId: c.sub.id, startedAt: new Date(now.getTime() - 9 * 86_400_000), inputTokens: 7, outputTokens: 7 },
     ]);
     const [paid] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: other.id, startedAt: now, inputTokens: 10, outputTokens: 5 }).returning();
     await c.db.insert(costEvents).values({ fundingSourceId: credit.id, companyId: c.company.id, runId: paid!.id, costMicros: 1_500_000, occurredAt: now });
@@ -114,7 +114,7 @@ describe("limit estimate and daily use (R78)", () => {
     const agent = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.sub.id })).json() as { id: string };
     // 00:30 on 16 Oct in London (BST, UTC+1) is 23:30 on 15 Oct UTC.
     const now = new Date("2026-10-16T12:00:00Z");
-    await c.db.insert(runs).values({ companyId: c.company.id, agentId: agent.id, startedAt: new Date("2026-10-15T23:30:00Z"), inputTokens: 100, outputTokens: 10 });
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: agent.id, fundingSourceId: c.sub.id, startedAt: new Date("2026-10-15T23:30:00Z"), inputTokens: 100, outputTokens: 10 });
     const london = await c.funding.daily(c.sub.id, now, "Europe/London");
     expect(london.map((d) => d.day)).toEqual(["2026-10-10", "2026-10-11", "2026-10-12", "2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16"]);
     expect(london.at(-1)).toMatchObject({ day: "2026-10-16", runs: 1, inputTokens: 100 });
@@ -125,13 +125,55 @@ describe("limit estimate and daily use (R78)", () => {
     expect((await c.req("GET", `/api/funding-sources/${c.sub.id}/status?tz=Not%2FAZone`)).statusCode).toBe(200);
   });
 
+  // BOS-3385: the owner's Claude app showed no use today on Claude Max while its chart showed a normal day, because
+  // runs a switch had moved to Claude Max 2 were still added up under the agent's configured account.
+  it("counts each run on the account that served it, and shows a run with no account record apart", async () => {
+    const c = (ctx = await setup());
+    const max2 = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    // Every agent is set to Claude Max (c.sub), as on the owner's server.
+    const agent = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.sub.id })).json() as { id: string };
+    const now = new Date();
+    const base = { companyId: c.company.id, agentId: agent.id, startedAt: now };
+    await c.db.insert(runs).values([
+      { ...base, fundingSourceId: c.sub.id, inputTokens: 100, outputTokens: 10 },
+      // Switched to Claude Max 2 when Claude Max reached its hold level.
+      { ...base, fundingSourceId: max2.id, inputTokens: 5000, outputTokens: 500 },
+      { ...base, fundingSourceId: max2.id, inputTokens: 5000, outputTokens: 500 },
+      // Older record shape: no account on the run, but its cost row was booked to Claude Max 2.
+      { ...base, fundingSourceId: null, inputTokens: 700, outputTokens: 70 },
+      // No record of the account at all.
+      { ...base, fundingSourceId: null, inputTokens: 300, outputTokens: 30 },
+    ]);
+    const [booked] = await c.db.select().from(runs).where(eq(runs.inputTokens, 700));
+    await c.db.insert(costEvents).values({ fundingSourceId: max2.id, companyId: c.company.id, runId: booked!.id, costMicros: 1, occurredAt: now });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    try {
+      const max = (await c.req("GET", `/api/funding-sources/${c.sub.id}/status?tz=UTC`)).json();
+      expect(max.daily.at(-1)).toMatchObject({ runs: 1, inputTokens: 100, outputTokens: 10 });
+      expect(max.byCompany).toEqual([expect.objectContaining({ runs: 1, tokens: 110 })]);
+      // The run nothing records is told apart, not added to the configured account's bars.
+      expect(max.notRecorded).toEqual({ runs: 1, tokens: 330 });
+      expect(max.timeZone).toBe("UTC");
+
+      const two = (await c.req("GET", `/api/funding-sources/${max2.id}/status?tz=UTC`)).json();
+      expect(two.daily.at(-1)).toMatchObject({ runs: 3, inputTokens: 10_700, outputTokens: 1070 });
+      expect(two.byCompany).toEqual([expect.objectContaining({ runs: 3, tokens: 11_770 })]);
+      // No agent is set to Claude Max 2, so no run is left unrecorded there.
+      expect(two.notRecorded).toEqual({ runs: 0, tokens: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // BOS-643: daily() built a date formatter per row per day; a busy week (~8,000 runs) froze the
   // server for 3-4 s on every quota reading. Today's code takes ~3 s here; the fix takes milliseconds.
   it("adds up a busy week quickly", async () => {
     const c = (ctx = await setup());
     const agent = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.sub.id })).json() as { id: string };
     const now = new Date("2026-10-16T12:00:00Z");
-    const rows = Array.from({ length: 6000 }, (_, i) => ({ companyId: c.company.id, agentId: agent.id, startedAt: new Date(now.getTime() - (i % 7) * 86_400_000 - i * 1000), inputTokens: 10, outputTokens: 1 }));
+    const rows = Array.from({ length: 6000 }, (_, i) => ({ companyId: c.company.id, agentId: agent.id, fundingSourceId: c.sub.id, startedAt: new Date(now.getTime() - (i % 7) * 86_400_000 - i * 1000), inputTokens: 10, outputTokens: 1 }));
     for (let i = 0; i < rows.length; i += 1000) await c.db.insert(runs).values(rows.slice(i, i + 1000));
     await c.funding.daily(c.sub.id, now, "Europe/London"); // warm up the query
     const t = performance.now();

@@ -15,7 +15,7 @@ import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { ADDON_LABELS, ADDONS, type Addon, type AddonFacts } from "./addons.js";
 import { FAILURE_WINDOW_MS, failedSince } from "./merge-failures.js";
-import { backInBandReason } from "./cost-check.js";
+import { backInBandReason, unpricedGoneReason } from "./cost-check.js";
 import { reconcileClosedReason } from "./spend-reconcile.js";
 import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
@@ -118,7 +118,12 @@ export type ClearWhen =
   /** the project's main is no longer red (main-red). */
   | { kind: "mainGreen"; projectId: string }
   /** the check queue is no longer growing (queue-growing). */
-  | { kind: "queueGrowthOver"; companyId: string };
+  | { kind: "queueGrowthOver"; companyId: string }
+  /**
+   * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
+   * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
+   */
+  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -187,6 +192,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "costBackInBand":
         if (typeof c.companyId === "string") out.push({ kind: "costBackInBand", companyId: c.companyId });
+        break;
+      case "unpricedModelGone":
+        if (typeof c.fundingSourceId === "string" && typeof c.model === "string" && typeof c.sourceKind === "string") out.push({ kind: "unpricedModelGone", fundingSourceId: c.fundingSourceId, model: c.model, sourceKind: c.sourceKind });
         break;
       case "spendReconcileClosed":
         if (typeof c.companyId === "string" && typeof c.month === "string") out.push({ kind: "spendReconcileClosed", companyId: c.companyId, month: c.month });
@@ -417,6 +425,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
+      case "unpricedModelGone":
+        return unpricedGoneReason(db, c);
       case "spendReconcileClosed":
         return reconcileClosedReason(db, c.companyId, c.month, now());
       case "costRepairReleased": {

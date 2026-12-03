@@ -77,7 +77,7 @@ const handRaise = (input: Parameters<typeof ctx.alerts.raise>[0]) => ctx.alerts.
 const ownerRaise = (why = "only the owner can act on it") =>
   handRaise({ companyId: ctx.companyId, kind: "owner", question: `Owner card: ${why}`, ticketId: ctx.ticket.id, from: "scrum_master", options: ["Got it"] });
 const ladderOf = async (id: string) => ((await ctx.db.select().from(decisions).where(eq(decisions.id, id)))[0]!.context as { ladder: Ladder; triedFirst?: string; steps?: string[] });
-const alertWakes = () => ctx.db.select().from(wakes).where(inArray(wakes.reason, ["alert", "decision", "ceo reply"]));
+const alertWakes = () => ctx.db.select().from(wakes).where(inArray(wakes.reason, ["alert", "decision", "ceo reply", "host warning"]));
 const ownerNotified = async (id: string) => {
   await ctx.notes.syncDecisions();
   return ctx.db.select().from(notifications).where(eq(notifications.decisionId, id));
@@ -400,7 +400,8 @@ describe("the alert ladder (BOS-64)", () => {
     expect(d.rung).toBe("ceo");
     const ws = await alertWakes();
     expect(ws.map((w) => w.agentId)).toEqual([ctx.ceo.id]);
-    expect(ws[0]).toMatchObject({ reason: "ceo reply", status: "queued" });
+    // BOS-3369: its own reply-lane reason, which passes update holds (host-warning-wake.test.ts runs it through one).
+    expect(ws[0]).toMatchObject({ reason: "host warning", status: "queued", ticketId: null });
   });
 
   it("the CEO rung has an hourly cap; past it an owner-ceiling alert goes to the owner", async () => {
