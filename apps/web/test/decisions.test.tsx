@@ -694,6 +694,7 @@ describe("model change cards (BOS-128)", () => {
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
         // BOS-3377 prices Ollama Cloud's models, so a Synthetic model (no first-party price) is the unpriced case.
         { id: "f2", name: "Synthetic", kind: sourceKind.current, provider: "synthetic" },
+        { id: "f4", name: "Ollama Cloud", kind: "api_payg", provider: "ollama" },
       ]), { status: 200, headers: { "content-type": "application/json" } });
       if (String(url).endsWith("/models")) return new Response(JSON.stringify({ runner: {}, api: [] }), { status: 200, headers: { "content-type": "application/json" } });
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
@@ -710,6 +711,9 @@ describe("model change cards (BOS-128)", () => {
     expect(screen.queryByText(warning)).toBeNull();
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
     expect(screen.getByText(warning)).toBeTruthy();
+    // BOS-3377: an Ollama Cloud model the Ollama table prices is quiet, now that the warning sees the source's provider.
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/kimi-k3.1-pro" } });
+    expect(screen.queryByText(warning)).toBeNull();
   });
 
   it("refuses an edited model the account can't serve before sending it (BOS-477)", async () => {
