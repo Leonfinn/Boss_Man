@@ -81,7 +81,7 @@ describe("the provider's own usage figure (BOS-3337)", () => {
     expect(c.calls).toContain(CREDITS_URL);
   });
 
-  it("shows nothing when the key has no spending limit, rather than showing 0", async () => {
+  it("reports the key's all-time usage with no limit when the key has no spending limit, not 0", async () => {
     const c = (ctx = await setup().build());
     const { secret } = (await c.req("POST", "/api/secrets", { name: "OpenRouter key", kind: "generic", value: "sk-or-secret" })).json();
     const source = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter", secretId: secret.id })).json() as { id: string };
