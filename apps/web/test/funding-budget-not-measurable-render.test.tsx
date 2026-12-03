@@ -8,6 +8,10 @@ import { readFileSync } from "node:fs";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi } from "./real-page";
 
+// The app loads its real stylesheet (apps/web/src/styles.css) when Vite serves it. Read it too, so the check proves the
+// page is styled by the same sheet a person sees, not a bare document with browser defaults.
+const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+
 const brave = (JSON.parse(readFileSync(new URL("./device-profiles/owner-brave-foldable.json", import.meta.url), "utf8")) as {
   readings: Array<{ width: number; height: number; pixelRatio: number; coarsePointer: boolean; units: { vh: number } }>;
 }).readings[0]!;
@@ -61,6 +65,9 @@ const devices = [
 ];
 
 describe.skipIf(!browser || !vite)("Spending limits: a cap with unpriced runs (BOS-3382)", () => {
+  it("is styled by the real stylesheet, so the geometry below reflects the page a person sees", () => {
+    expect(styles).toMatch(/\.table-wrap\s*\{/);
+  });
   for (const d of devices) {
     it(`${d.name}: says "Not measurable for 78 runs" with the model, inside its cell, and doesn't scroll sideways`, async () => {
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch as boolean | undefined, isMobile: d.isMobile });
