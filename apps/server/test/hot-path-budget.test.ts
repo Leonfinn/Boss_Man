@@ -20,8 +20,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { runners } from "../src/db/schema.js";
+import { runners, settings } from "../src/db/schema.js";
 import { pruneRunnerEvents } from "../src/services/housekeeping.js";
+import { refundQuotaHolds, repairReadout } from "../src/services/cost-repair.js";
 
 // 100 ms on the owner's host and at the merge gate. GitHub's shared runners read 2.5-5x slower (funding status 121 ms and
 // recent runs 127 ms there, 49 ms and 25 ms on a dev machine; board is 45 ms here), so CI gets 300 ms: still a tenth of
@@ -37,6 +38,9 @@ const KNOWN_SLOW_CEILING_MS = 1000;
 const KNOWN_SLOW: Record<string, string> = {
   // Three heavy reads (tickets by created_at 66 ms, latest run per agent 38 ms, token sums 34 ms): 100-115 ms.
   "route: dashboard": "BOS-672",
+  // The readout's audit scans every cost event by run three ways (duplicates, orphans, mismatches), 220-290 ms here.
+  // Its dry run is gone (BOS-3415); the audit is read-only and not on the owner's polling path, so it stays held, not fixed.
+  "route: cost-repair readout": "BOS-3415",
 };
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -62,6 +66,11 @@ async function setup() {
   const source = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runner] = await db.select().from(runners);
+  // BOS-3415: the cost-repair readout serves these stored figures; without them it would run its one-off dry run in the measurement.
+  await db.insert(settings).values({ key: "cost_repair_3206_figures", value: { at: new Date().toISOString(), months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [] } });
+  // The reader's whole "nothing was ever resumed" answer, which the readout's quota part asks first: it reads the resumed
+  // run.update events from the runner_events JSONB. A correction that has run has none left in the recent history.
+  await db.insert(settings).values({ key: "cost_repair_3206", value: { at: new Date().toISOString(), runsChanged: 0, rowsChanged: 0, months: [] } });
   return { ...built, db, close, req, company, project, source, runner: runner!, reg };
 }
 
@@ -278,6 +287,14 @@ function items(): Record<string, () => Promise<unknown>> {
     "route: notifications": get("/api/notifications"),
     "route: live runs": get("/api/runs"),
     "route: recent runs": get("/api/runs/recent"),
+    // BOS-3415: the cost-repair readout once hung for minutes because it re-ran the whole Oct/Nov dry run per request.
+    // It must read the stored figures (settings cost_repair_3206_figures) and stay cheap: the setup writes them, so this
+    // measures the served path, not the one-off dry run a database with no figures still does. Its audit scans every
+    // cost event by run, which cannot fit the 100 ms budget on the test's 50k rows (see KNOWN_SLOW).
+    "route: cost-repair readout": get(`/api/projects/${ctx.project.id}/cost-repair`),
+    // The same readout's pieces, one per item, so the report names what the route spends its time on.
+    "cost-repair: stored figures read": () => repairReadout(ctx.db),
+    "cost-repair: quota check": () => refundQuotaHolds(ctx.db, { dryRun: true }),
     // runner-event handlers
     "event: run.cost": () => ingest({ type: "run.cost", runId: crypto.randomUUID(), fundingSourceId: ctx.source.id, costMicrosDelta: 1234, model: "claude-sonnet" }),
     "event: run.quota": () =>
