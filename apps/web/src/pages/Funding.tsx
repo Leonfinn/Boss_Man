@@ -492,7 +492,7 @@ function CardTokens({ s }: { s: FundingStatus }) {
   );
 }
 
-function SourceCard({ s }: { s: FundingStatus }) {
+export function SourceCard({ s }: { s: FundingStatus }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
     <section className="card source-card" aria-labelledby={`fs-${s.source.id}`}>
