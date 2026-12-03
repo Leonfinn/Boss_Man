@@ -64,8 +64,9 @@ describe("projectSpendMicros", () => {
   it("leaves a Synthetic subscription's runs out of the dollar spend rather than counting them as $0", async () => {
     const s = await setup();
     const [synthetic] = await db().insert(fundingSources).values({ name: "Synthetic", kind: "subscription", provider: "synthetic" }).returning();
-    // An unpriced Synthetic run: no cost recorded (costMicros 0), as the Funding card would otherwise read as $0.
-    await db().insert(costEvents).values({ runId: await s.run(s.ticket.id), fundingSourceId: synthetic!.id, companyId: s.company.id, costMicros: 0 });
+    // A nonzero cost on the Synthetic source would be counted as $0 on the card if the source-kind exclusion were
+    // removed, so recording a real figure pins the exclusion rather than passing on a cost that is already 0.
+    await s.cost(await s.run(s.ticket.id), synthetic!.id, 3_000_000);
     await s.cost(await s.run(s.ticket.id), s.api.id, 2_000_000);
     expect(await projectSpendMicros(db(), s.project.id)).toBe(2_000_000);
   });
