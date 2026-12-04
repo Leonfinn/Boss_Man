@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { replyState, splitDetails, TicketActivity } from "../src/components/TicketActivity";
 import { Ticket } from "../src/pages/Ticket";
+import { waitMs } from "./load-scaled-wait";
 
 Element.prototype.scrollIntoView = () => {};
 afterEach(() => {
@@ -133,7 +134,7 @@ describe("approve and merge", () => {
     expect(await screen.findByText(/Checking and merging\./)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Approve and merge" })).toBeNull();
     landing = { state: "finished", outcome: "verify_failed", text: "Approved, but not merged: the check failed (exit code 1). It's gone back to Engineer to fix; the check's output is in the conversation below.", url: null, finishedAt: "x" };
-    expect(await screen.findByText(/the check failed \(exit code 1\)\. It's gone back to Engineer/, undefined, { timeout: 4000 })).toBeTruthy();
+    expect(await screen.findByText(/the check failed \(exit code 1\)\. It's gone back to Engineer/, undefined, { timeout: waitMs() })).toBeTruthy();
     await waitFor(() => expect(screen.queryByText(/Running the pre-merge check/)).toBeNull());
   });
 

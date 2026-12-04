@@ -128,6 +128,14 @@ The warning card's levels on the server are the same defaults; a runner given ot
 
 The runner hit its limit of processes and threads. Raise `BOSSMAN_RUNNER_PIDS` (see the table below).
 
+### A check takes far longer than usual, or a browser test times out
+
+Read the last lines of the check's log: `check-all: cpu: this check used 412 CPU-s in 9.5 min (0.7 cores on average, thread budget 4); the rest of this container (agent sessions, other checks) used 1900 CPU-s (3.3 cores); tasks here waited for a CPU 31% of the last minute (24% of the last 5); machine load 21.5 on 12 cores`. It is printed with the memory line when the heavy part of a check ends, on any host that has the cgroup files (a host without them still gets the first figure).
+
+- **"This check" is small and "the rest of this container" is large**: the check is not the cause. One runner hosts all of a company's agents and its checks, so a check slows down when many agents or both check slots are busy at once. Lower "Agents at once" or "Checks at once" in Settings → Server and runner → Limits and checks, or give the host more CPUs.
+- **"Tasks here waited for a CPU" above about 20%**: the CPUs are full. A test with a fixed time limit (a browser test waiting 4 seconds for a page) then fails although nothing in the code is wrong; the same check passes when the host is quiet.
+- **Do not lower the thread budget to fix it.** Measured 4 Dec on a 12-CPU VM with the host loaded: the same batch of work took 17.8 s with 2 workers and 5.9 s with 12, because Linux shares the CPUs by thread, so fewer threads get a smaller share of a busy host. The budget (`BOSSMAN_CHECK_THREADS`, from the CPUs and check slots, see `scripts/check-threads.mjs`) only stops one check taking a whole host.
+
 ## Backups: where they are saved
 
 Every script that makes a backup writes it straight into your backup folder, which is `<install-dir>` (`$B`), next to `src`. The file names tell you which script made them:

@@ -84,6 +84,8 @@ export const OWNER_CONTROLS = {
     "Download CSV", "Preparing",
     // The Answered list's button for the next 50 older cards (BOS-2187).
     "Show older",
+    // (BOS-3513) An answer the owner gave by mistake is taken back within 30 minutes from the Answered list.
+    "Take back this answer", "Taking it back",
     // Under each command in a step (the label is set in code, so the test can't read it).
     "Copy",
   ],

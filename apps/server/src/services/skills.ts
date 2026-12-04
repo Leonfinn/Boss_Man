@@ -18,6 +18,9 @@ import { readPurpose, togglesOf } from "./purpose.js";
 export const LIMITS = { files: 1000, bytes: 16 * 1024 * 1024, skillsPerLink: 50, perAgentBytes: 40 * 1024 * 1024 };
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+/** How each skill source reads to people: the same words the Skills page shows (apps/web/src/pages/Skills.tsx SOURCE). BOS-3522: the agent tool shows them too. */
+export const SKILL_SOURCE_LABEL: Record<"link" | "written" | "upload" | "retro" | "builtin", string> = { link: "From a link", written: "Written here", upload: "Uploaded", retro: "From a workflow retro", builtin: "Built in to Boss Man" };
+
 export class SkillError extends Error {
   constructor(
     readonly status: number,

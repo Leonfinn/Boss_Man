@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { afterAll, describe, expect, it } from "vitest";
 import type { TraceBody } from "@boss-man/shared";
+import { waitMs } from "./load-scaled-wait";
 
 // A real-browser render of the Thinking trace above an agent reply (BOS-1368, design BOS-1367): the
 // closed one-line summary, the opened steps in order with their kinds, a step opened to its detail,
@@ -120,7 +121,7 @@ async function open(width: number, height: number, hasTouch: boolean, live?: Tra
     });
   });
   await page.goto(`${server!.local}#/chat/c1/a1`, { waitUntil: "networkidle" });
-  await page.waitForSelector(".messenger .chat-log .chat-msg", { timeout: 15_000 });
+  await page.waitForSelector(".messenger .chat-log .chat-msg", { timeout: waitMs() });
   return page;
 }
 
@@ -138,13 +139,13 @@ describe.skipIf(!browser || !server)("the Thinking trace in a real browser (BOS-
       expect(await page.evaluate(() => document.querySelectorAll(".chat-msg.assistant .trace-steps").length)).toBe(0);
       // Open it: the steps show in order, by kind.
       await page.evaluate(() => (document.querySelector(".chat-msg.assistant.has-trace .trace-head") as HTMLElement).click());
-      await page.waitForSelector(".chat-msg.assistant.has-trace .trace-steps .step-row", { timeout: 5000 });
+      await page.waitForSelector(".chat-msg.assistant.has-trace .trace-steps .step-row", { timeout: waitMs() });
       const rows = await page.evaluate(() => [...document.querySelectorAll(".chat-msg.assistant.has-trace .step-row")].map((el) => ({ cls: el.className, text: el.querySelector(".sum")?.textContent })));
       expect(rows.map((r: { cls: string }) => r.cls)).toEqual([expect.stringContaining("k-think"), expect.stringContaining("k-look"), expect.stringContaining("k-run")]);
       expect(rows[1]!.text).toContain("Read ticket BOS-1276");
       // Open a step: its detail shows.
       await page.evaluate(() => (document.querySelector(".chat-msg.assistant.has-trace .step-row.k-run") as HTMLElement).click());
-      await page.waitForSelector(".chat-msg.assistant.has-trace .step-detail", { timeout: 5000 });
+      await page.waitForSelector(".chat-msg.assistant.has-trace .step-detail", { timeout: waitMs() });
       const detail = await page.evaluate(() => document.querySelector(".chat-msg.assistant.has-trace .step-detail")?.textContent ?? "");
       expect(detail).toContain("Command");
       expect(detail).toContain("pnpm test");
@@ -159,7 +160,7 @@ describe.skipIf(!browser || !server)("the Thinking trace in a real browser (BOS-
   it("desktop: the live trace shows while the agent works", async () => {
     const page = await open(desktop.width, desktop.height, desktop.touch, liveTrace);
     try {
-      await page.waitForSelector(".chat-msg.live .trace-head", { timeout: 5000 });
+      await page.waitForSelector(".chat-msg.live .trace-head", { timeout: waitMs() });
       const head = await page.evaluate(() => document.querySelector(".chat-msg.live .trace-head")?.textContent ?? "");
       expect(head).toMatch(/Thinking · \d+ s · Step 2: /);
       // The loader mark is shown (decorative) and the live reply is on the page.
@@ -179,7 +180,7 @@ describe.skipIf(!browser || !server)("the Thinking trace in a real browser (BOS-
       expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
       // Open it: rows show, and the time column is hidden at this width.
       await page.evaluate(() => (document.querySelector(".chat-msg.assistant.has-trace .trace-head") as HTMLElement).click());
-      await page.waitForSelector(".chat-msg.assistant.has-trace .step-row", { timeout: 5000 });
+      await page.waitForSelector(".chat-msg.assistant.has-trace .step-row", { timeout: waitMs() });
       const timeHidden = await page.evaluate(() => {
         const t = document.querySelector(".chat-msg.assistant.has-trace .step-row .time") as HTMLElement;
         return getComputedStyle(t).display === "none";
