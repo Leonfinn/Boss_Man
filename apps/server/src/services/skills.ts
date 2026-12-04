@@ -270,11 +270,41 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   // A test that injects its own fetch never touches the network, so it needs no real DNS; production resolves every host.
   const lookup = deps.lookup ?? (deps.fetch ? undefined : realLookup);
 
-  /** True for loopback, private, link-local and other addresses a public skill link has no business on. */
-  async function privateHost(host: string) {
+  /**
+   * BOS-3610: what the guard found out about a host. A failed DNS lookup is not the same as a private answer: the old
+   * code read both as "isn't a public address", so one slow lookup among the hundreds a big skill makes refused a real
+   * public host. A lookup that still fails after retries stays refused (fail closed), but says so.
+   */
+  type HostVerdict = { ok: true } | { ok: false; why: "private"; address: string } | { ok: false; why: "lookup"; code: string };
+  // A public verdict is kept for a minute so a 200-file skill asks DNS once, not once per file. Only "public" is kept,
+  // never a refusal, so a fixed DNS answer counts at once. Lost on restart; no row depends on it.
+  const publicHosts = new Map<string, number>();
+  const HOST_TTL_MS = 60_000;
+  const LOOKUP_TRIES = 3;
+  const NO_RETRY = new Set(["ENOTFOUND", "ENODATA"]);
+
+  /** Loopback, private, link-local and other addresses a public skill link has no business on; names the first one found. */
+  async function checkHost(host: string): Promise<HostVerdict> {
     const h = host.replace(/^\[|\]$/g, "");
-    const addrs = isIP(h) ? [h] : lookup ? await lookup(h) : [];
-    return addrs.some(isPrivateAddress);
+    if (!isIP(h) && (publicHosts.get(h) ?? 0) > Date.now()) return { ok: true };
+    let addrs: string[] = [];
+    if (isIP(h)) addrs = [h];
+    else if (lookup) {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          addrs = await lookup(h);
+          break;
+        } catch (e) {
+          const code = String((e as { code?: unknown }).code ?? (e instanceof Error ? e.message : "error")).slice(0, 40);
+          if (attempt >= LOOKUP_TRIES || NO_RETRY.has(code)) return { ok: false, why: "lookup", code };
+          await new Promise((r) => setTimeout(r, 200 * attempt));
+        }
+      }
+    }
+    const bad = addrs.find(isPrivateAddress);
+    if (bad !== undefined) return { ok: false, why: "private", address: bad };
+    if (!isIP(h) && lookup) publicHosts.set(h, Date.now() + HOST_TTL_MS);
+    return { ok: true };
   }
 
   /** Fetches an https address: no private hosts (also after each redirect), redirects followed by hand, and the body read with a cap. */
@@ -284,7 +314,12 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     for (let hop = 0; hop <= 5; hop++) {
       const u = new URL(at);
       if (u.protocol !== "https:") throw new SkillError(400, "Only https links are supported.");
-      if (await privateHost(u.hostname).catch(() => true)) throw new SkillError(400, `${u.host} isn't a public address; skill links must point to the public internet.`);
+      const verdict = await checkHost(u.hostname);
+      if (!verdict.ok && verdict.why === "private") {
+        const literal = isIP(u.hostname.replace(/^\[|\]$/g, ""));
+        throw new SkillError(400, `${u.host} isn't a public address${literal ? "" : ` (it resolves to ${verdict.address}, a private or reserved address; a DNS proxy that answers with made-up addresses can cause this)`}; skill links must point to the public internet.`);
+      }
+      if (!verdict.ok) throw new SkillError(502, NO_RETRY.has(verdict.code) ? `${u.host} has no address (${verdict.code}); check the link.` : `Couldn't look up ${u.host} (${verdict.code}), so it wasn't fetched. That is a DNS problem on this server, not the link; try again in a minute.`);
       // Checked on every hop: a redirect to any other host (codeload, a CDN, anyone's server) goes without the token.
       const token = auth?.token && TOKEN_HOSTS.has(u.hostname) && !u.port ? auth.token : null;
       const headers: Record<string, string> = { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*", ...(token ? { authorization: `Bearer ${token}` } : {}) };
