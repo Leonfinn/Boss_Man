@@ -630,7 +630,6 @@ function CardTokens({ s }: { s: FundingStatus }) {
         </span>
       )}
       {lost && <NotRecorded lost={lost} sub={s.source.kind === "subscription"} />}
->>>>>>> origin/main
     </div>
   );
 }
