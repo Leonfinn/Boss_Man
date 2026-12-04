@@ -93,6 +93,7 @@ reads:
   - /api/companies/:id/start-block
   - /api/companies/:id/weekly-summary/view
   - /api/decisions/answered
+  - /api/decisions/can-take-back
   - /api/decisions/tally
   - /api/funding-sources
   - /api/runs/:id/transcript
