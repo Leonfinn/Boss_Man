@@ -26,6 +26,8 @@ import { getHold, type maintenanceService } from "../services/maintenance.js";
 import { MERGE_TURN_MAX_MIN, type reviewService } from "../services/review.js";
 import type { runnersService } from "../services/runners.js";
 import { DEFAULT_LIMITS, type schedulerService } from "../services/scheduler.js";
+import { serverCompanyView, setServerCompany } from "../services/server-company.js";
+import { record } from "../services/activity.js";
 
 const Uuid = z.string().uuid();
 /** BOS-1602: what a machine takes and how many of its slots are kept for merges (only with "both"). */
@@ -290,5 +292,16 @@ export function settingsLimitsRoutes(
     if (body.turnMinutes !== undefined) await review.setMergeTurnMinutes(body.turnMinutes);
     if (body.refresh !== undefined) await review.setMergeRetarget(body.refresh);
     return mergeCarryView();
+  });
+  // BOS-3461: Settings → Server and runner → This server: the company whose CEO gets every server-level card and alert.
+  owner.get("/api/settings/server-company", async () => serverCompanyView(db));
+  owner.put("/api/settings/server-company", async (req) => {
+    const { companyId } = z.object({ companyId: Uuid.nullable() }).parse(req.body);
+    if (!(await setServerCompany(db, companyId))) throw Object.assign(new Error("That company no longer exists. Reload the page and choose again."), { statusCode: 400 });
+    const view = await serverCompanyView(db);
+    // Logged on the company that now gets the cards, so its Activity says when and why they started arriving there.
+    const used = view.companies.find((c) => c.id === view.inUse);
+    if (used) await record(db, { companyId: used.id, kind: "settings", summary: companyId ? `Owner chose ${used.name} to look after this server: server cards and alerts now go to its CEO` : `Owner went back to the default: server cards and alerts go to the oldest company, ${used.name}` });
+    return view;
   });
 }

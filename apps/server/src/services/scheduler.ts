@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
 import { dueChatReport } from "./chat-report-back.js";
@@ -162,11 +162,13 @@ const LOOP_EXCHANGES = 4;
 export const CARRY_ON_MS = 15 * 60_000;
 export { CARRY_ON_NOTE } from "./check-wording.js";
 import { CARRY_ON_NOTE, DAILY_WATCH_NOTE } from "./check-wording.js";
+import { describeWait, eventWaitsPass, openWaitFor, type WaitSpec } from "./event-waits.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { overlapHold } from "./overlap-hold.js";
+import { serverCompany } from "./server-company.js";
 
 /**
  * True while the agent has its own check job queued or running on the ticket (request_check, DR-003).
@@ -205,7 +207,7 @@ const CLOSED_TICKET_REASON = "the ticket was already finished, so there was noth
  * there is nothing left (the retro's BOS-2129, BOS-2132, BOS-1984), and a closed ticket's booking and note
  * are already cleared or no longer flagged (monitorDue, ownerActed skip done tickets).
  */
-const REPLAY_REASONS = new Set(["woken by owner", "nudge", "message", "chased", "assigned", "unblocked", "check due", "check_result", "checking an old card"]);
+const REPLAY_REASONS = new Set(["woken by owner", "nudge", "message", "chased", "assigned", "unblocked", "check due", "event arrived", "check_result", "checking an old card"]);
 
 /**
  * Whether this waiting wake has nothing to act on any more (BOS-256): it is a replay, the ticket is
@@ -231,8 +233,9 @@ const CHECK_RESULT_REASON = "check_result";
 export const NUDGE_DROPPED_REASON = "nudge dropped";
 /** Reasons whose older unstarted copies for one agent and ticket are dropped for the newest (BOS-1555). */
 const SUPERSEDED_REASONS = [CHECK_RESULT_REASON, "check due", "checking an old card"];
+// Not "event arrived": each one names its own event, and an older unstarted copy is not replaced by a newer, different one.
 /** BOS-1791: wakes that hand a ticket to its assignee; dropped when the ticket was parked or reassigned after they were queued. */
-const PARKED_DROP_REASONS = new Set(["assigned", "check due", CHECK_RESULT_REASON, "unblocked", "chased", "idle slot", "idle agents", "spare capacity", "urgent idle"]);
+const PARKED_DROP_REASONS = new Set(["assigned", "check due", "event arrived", CHECK_RESULT_REASON, "unblocked", "chased", "idle slot", "idle agents", "spare capacity", "urgent idle"]);
 /** BOS-2309: sent to a run still working a ticket that has just finished, and put in the prompt of a run started for a finished ticket. */
 const FINISHED_TICKET_MESSAGE = "Message from Boss Man (ticket finished): this ticket is now done. Unless you owe a review or hold another ticket, record a one-line note, then end your run now: your run slot is needed for other work.";
 const SUPERSEDED_WAKE_REASON = "replaced by a newer wake for the same ticket";
@@ -282,7 +285,7 @@ export function planFirstText(agentKind: string): string {
 }
 
 /** BOS-3339 (DR-086): every plan opens with the planner's plain words; both plan doors refuse a plan without them. */
-const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences what the change does for the owner and what they would notice: no file names, code words or ticket jargon, and not the ticket's title. The plan is refused without it, and the owner reads it first on the plan card.`;
+const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences what the change does for the owner and what they would notice: no file names, code words or ticket jargon, and not the ticket's title. The plan is refused without it, and the owner reads it first on the plan card. Straight after it, put the ${OUTCOME_SKILL} skill's Outcome check block, starting with a line "${OUTCOME_LABEL} When this works, the owner …" (or "${OUTCOME_LABEL} no visible change" for a change the owner does not see): the plan is refused without that line too (BOS-3491).`;
 
 /** BOS-1571: the plan approver reads how the owner lives with a feature before any code is written. */
 const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end the plan with a "${REAL_USE_LABEL}" walk-through: day 1, after routine updates and restarts, a week on, the owner away, and every step the owner repeats with how often. ${OUTGOING_LINE}`;
@@ -793,6 +796,13 @@ export function schedulerService(
         await log("Cleared the scheduled check: the ticket is no longer being worked");
         continue;
       }
+      // BOS-3450: the time of a "wake me when X" wait is a deadline, not a re-check. Nobody is woken to look: the stuck-work
+      // ledger raises one fault for the open wait (stuck-ledger-event-waits.ts), and the wait stays open until the event or a new booking.
+      const ew = await openWaitFor(db, x.id);
+      if (ew && ew.agentId === x.assigneeAgentId && ew.deadlineAt.getTime() === x.monitorAt!.getTime()) {
+        await log(`The deadline for the wait for ${describeWait(ew.event, (ew.spec ?? {}) as WaitSpec)} passed with it not recorded; the stuck-work ledger raises it once. No re-check wake.`);
+        continue;
+      }
       // Only Boss Man's own carry-on wake gives way to a live check; a check the agent set itself still fires.
       if (x.monitorNote === CARRY_ON_NOTE && (await ownCheckLive(db, x.id, x.assigneeAgentId))) {
         await log("Skipped the carry-on wake: the agent's own check is still queued or running, and its result will wake them");
@@ -899,7 +909,7 @@ export function schedulerService(
         if (t.t.systemState === "in_progress")
           lines.push(
             "",
-            `If you are waiting on CI, a deploy, a review or an outside service, call schedule_check rather than ending without a plan. If your ticket has to wait for another ticket, say so with update_ticket waitsOn (until merged, the default, or done), not only in a note: nothing acts on a note, and the link wakes you when that point is reached. If you stop with work still to do (the next batch of a long job), call schedule_check for when to carry on and say when in your state note; if you set nothing, Boss Man wakes you ${CARRY_ON_MS / 60_000} minutes after a run that made progress.`,
+            `If you are waiting on CI, a deploy, a review or an outside service, call schedule_check rather than ending without a plan: use waitFor (a reply, a state change, a merge, a check result or a card answered) so Boss Man wakes you when it is recorded, and your time is only the deadline; a time-only re-check needs outside, one line saying what Boss Man cannot see. If your ticket has to wait for another ticket, say so with update_ticket waitsOn (until merged, the default, or done), not only in a note: nothing acts on a note, and the link wakes you when that point is reached. If you stop with work still to do (the next batch of a long job), call schedule_check for when to carry on and say when in your state note; if you set nothing, Boss Man wakes you ${CARRY_ON_MS / 60_000} minutes after a run that made progress.`,
           );
         lines.push("", PLAIN_SUMMARY_RULE);
         lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
@@ -1394,6 +1404,59 @@ export function schedulerService(
         context: { type: "budget_limit", policyId: policy.id },
       })
       .onConflictDoNothing();
+  }
+
+  /**
+   * BOS-3382: a cap whose agents ran a model Boss Man has no price for can't be measured by summing priced cost: those
+   * runs add $0, so the cap reads "ok" and can never trip. When a policy's window holds unpriced runs we raise one card
+   * per cap and window (the dedupe key), to the CEO first and on to the owner if unanswered, so it isn't repeated every
+   * sweep. It's a heads-up to put a price on the model; the priced spend is still checked against the cap as usual. The
+   * company is the policy's own owner: a company cap's company, a project cap's project's company, an agent cap's agent's
+   * company, else the company looking after the server (serverCompany, the oldest by default) for an instance cap.
+   */
+  async function budgetCoverageNotices(t: Date) {
+    let budgets: Awaited<ReturnType<ReturnType<typeof fundingService>["budgetStatuses"]>>;
+    try {
+      budgets = await deps.funding.budgetStatuses(t);
+    } catch {
+      return; // budget admission already fails closed elsewhere; only the notice is skipped here
+    }
+    for (const b of budgets) {
+      const { policy, status } = b;
+      if (!status.unpriced || status.unpriced.runs === 0) continue;
+      const companyId =
+        policy.scopeKind === "company"
+          ? policy.scopeId
+          : policy.scopeKind === "project"
+            ? (await db.select({ c: projects.companyId }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.c
+            : policy.scopeKind === "agent"
+              ? (await db.select({ c: agents.companyId }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.c
+              : await serverCompany(db); // BOS-3461: an instance cap's card goes to the company the owner chose to look after the server
+      if (!companyId) continue;
+      const named =
+        policy.scopeKind === "instance"
+          ? "The spending cap for all companies"
+          : policy.scopeKind === "company"
+            ? `The spending cap for ${(await db.select({ n: companies.name }).from(companies).where(eq(companies.id, policy.scopeId)))[0]?.n ?? "a company"}`
+            : policy.scopeKind === "project"
+              ? `The spending cap for the project "${(await db.select({ n: projects.name }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.n ?? "?"}"`
+              : `The spending cap for ${(await db.select({ n: agents.name }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.n ?? "an agent"}`;
+      const window = { billing_cycle: "this billing cycle", calendar_month: "this month", rolling_days: `the last ${policy.rollingDays ?? "?"} days`, lifetime: "in total" }[policy.windowKind] ?? policy.windowKind;
+      const models = status.unpriced.models.length ? status.unpriced.models.join(", ") : "a model with no price";
+      await deps.alert(
+        companyId,
+        `${named} can't be measured ${window}: ${status.unpriced.runs} run${status.unpriced.runs === 1 ? "" : "s"} used ${models}, which Boss Man has no price for, so their cost isn't counted and the cap can't tell how much is really left. Add a price for the model, or move its agent to a plan that's measured by tokens or an allowance. Priced spend is still checked against the cap as before.`,
+        {
+          kind: "owner",
+          from: "ceo",
+          why: "the CEO checks whether a price can be added before it reaches the owner, who set the cap",
+          options: ["Got it"],
+          recommended: "Got it",
+          dedupeKey: `budget-not-measurable:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}`,
+          cause: { companyId },
+        },
+      );
+    }
   }
 
   /**
@@ -1961,7 +2024,9 @@ export function schedulerService(
       const pass = lane.then(() => laneWatch.run("slow checks", async () => {
         if (await globallyPaused()) return;
         await watchDue();
+        await eventWaitsPass(db, now(), (agentId, input) => self.notify(agentId, input));
         await monitorDue();
+        await budgetCoverageNotices(now()).catch((err) => deps.log?.(`budget coverage notices failed: ${(err as Error).message}`));
         await quotaNotices(now()).catch((err) => deps.log?.(`quota notices failed: ${(err as Error).message}`));
       }));
       lane = pass.catch(() => undefined);
@@ -2536,6 +2601,36 @@ export function schedulerService(
     },
 
     /**
+     * BOS-3480: a ticket that waits on this one "until done" is told, once, at this one's merge, that the merge happened
+     * and done may be a long way off (an after-merge watch), so its assignee can confirm done is still needed or switch
+     * the link to merged. The row is stamped before the wake, so a second merge of the same ticket (or a second pass) wakes
+     * nobody; nothing here runs on a clock. A waiting ticket already done, or with no assignee, is left alone (the
+     * stamp is still set, so it is never told later).
+     */
+    async confirmDoneLinks(blockerId: string, causedByRunId?: string | null) {
+      const stamped = await db
+        .update(ticketDependencies)
+        .set({ doneConfirmWokenAt: now() })
+        .where(and(eq(ticketDependencies.blockerTicketId, blockerId), eq(ticketDependencies.until, "done"), isNull(ticketDependencies.doneConfirmWokenAt)))
+        .returning({ id: ticketDependencies.id, blockedId: ticketDependencies.blockedTicketId, reason: ticketDependencies.untilReason });
+      if (!stamped.length) return 0;
+      const [blocker] = await db.select({ title: tickets.title, state: tickets.systemState }).from(tickets).where(eq(tickets.id, blockerId));
+      let woken = 0;
+      for (const s of stamped) {
+        const [w] = await db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, s.blockedId));
+        if (!w?.assigneeAgentId || w.state === "done") continue;
+        await this.notify(w.assigneeAgentId, {
+          ticketId: w.id,
+          reason: "unblocked",
+          causedByRunId,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is ${blocker?.state === "done" ? "done" : "not done yet"}, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+        });
+        woken++;
+      }
+      return woken;
+    },
+
+    /**
      * After a ticket's branch merges (BOS-989): dependents that wait on it "until merged" are released the same
      * way as when it is done, so their assignee is woken (BOS-603/742). A dependent waiting until done is left alone
      * by releaseIfUnblocked, which still sees the blocker unfinished.
@@ -2543,6 +2638,7 @@ export function schedulerService(
     async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
       for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
+      await this.confirmDoneLinks(ticketId, causedByRunId);
       // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
       // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
       await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);

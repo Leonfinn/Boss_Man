@@ -37,6 +37,13 @@ describe("normalizeStandingRules", () => {
 });
 
 describe("standingRulesError", () => {
+  it("holds 6,000 characters (BOS-3463), and the brief carries the whole text", () => {
+    expect(STANDING_RULES_MAX).toBe(6000);
+    const text = "r".repeat(5999);
+    expect(standingRulesError(text)).toBeNull();
+    expect(standingRulesSection({ text, by: "CEO", at: null }).join("\n")).toContain(text);
+  });
+
   it("accepts text up to and including the limit", () => {
     expect(standingRulesError("")).toBeNull();
     expect(standingRulesError("x".repeat(STANDING_RULES_MAX))).toBeNull();

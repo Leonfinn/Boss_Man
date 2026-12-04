@@ -20,6 +20,8 @@ const WAKE_TABLE = {
   message: "waiting",
   "rule request": "waiting",
   "decision answered": "waiting",
+  // BOS-3513: the owner took back an answer they gave by mistake; the raiser must treat it as not given. Never dropped.
+  "decision taken back": "waiting",
   "deploy approved": "waiting",
   "deploy rejected": "waiting",
   "staging deploy finished": "waiting",
@@ -75,6 +77,8 @@ const WAKE_TABLE = {
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
   "check due": "scheduled",
+  // BOS-3450: the event an agent asked schedule_check to wake them for (waitFor) was recorded. Boss Man's own, never dropped.
+  "event arrived": "scheduled",
   "missed work": "scheduled",
   "urgent idle": "scheduled",
   "idle slot": "scheduled",

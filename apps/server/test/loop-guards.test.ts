@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, like } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -289,6 +289,48 @@ describe("spend caps (R53)", () => {
     await c.db.update(runs).set({ endedAt: new Date() });
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "once more" });
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0, deferred: 1 });
+  });
+});
+
+// BOS-3382: a cap whose agents ran an unpriced model can't be measured by summing priced cost, so it must not read "ok".
+describe("budget caps with unpriced runs (BOS-3382)", () => {
+  const unpriced = (c: Awaited<ReturnType<typeof setup>>, model: string, at = new Date()) =>
+    c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: c.ticket.id, model, inputTokens: 1000, outputTokens: 0, costCheck: "skipped:no_list_price", startedAt: at, endedAt: at });
+
+  it("a project cap whose agents have unpriced runs reports 'not measurable for N runs', and a priced run over the cap still trips it", async () => {
+    const c = (ctx = await setup());
+    await c.req("POST", "/api/budget-policies", { scopeKind: "project", scopeId: c.project.id, windowKind: "calendar_month", limitUsd: 5, onLimit: "pause" });
+    // Two runs on a model no one prices, in this month's window.
+    await unpriced(c, "brand-new-model");
+    await unpriced(c, "brand-new-model");
+    let row = ((await c.req("GET", "/api/budgets")).json() as Array<{ status: { state: string; action: string | null; unpriced?: { runs: number; models: string[] } } }>)[0]!;
+    expect(row.status.state).toBe("not measurable");
+    expect(row.status.action).toBeNull();
+    expect(row.status.unpriced).toEqual({ runs: 2, models: ["brand-new-model"] });
+
+    // Priced spend over the cap still trips it: the priced sum outranks "not measurable".
+    const fs = (await c.req("POST", "/api/funding-sources", { name: "API", kind: "api_payg", provider: "anthropic" })).json();
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId: c.ticket.id, endedAt: new Date() });
+    await c.db.insert(costEvents).values({ fundingSourceId: fs.id, companyId: c.company.id, projectId: c.project.id, runId, costMicros: 6_000_000 });
+    row = ((await c.req("GET", "/api/budgets")).json() as Array<{ status: { state: string; action: string | null } }>)[0]!;
+    expect(row.status).toMatchObject({ state: "exceeded", action: "pause" });
+  });
+
+  it("raises the 'not measurable' card once per cap and window, to the CEO first", async () => {
+    const c = (ctx = await setup());
+    await c.req("POST", "/api/budget-policies", { scopeKind: "project", scopeId: c.project.id, windowKind: "calendar_month", limitUsd: 5, onLimit: "ask" });
+    await unpriced(c, "brand-new-model");
+    await c.scheduler.slow();
+    const cards = () => c.db.select().from(decisions).where(like(decisions.dedupeKey, "budget-not-measurable:%"));
+    const first = await cards();
+    expect(first).toHaveLength(1);
+    expect(first[0]!.tier).toBe("ceo");
+    expect(String(first[0]!.question)).toContain("can't be measured");
+    expect(String(first[0]!.question)).toContain("1 run used brand-new-model");
+    // A second sweep in the same window raises nothing more.
+    await c.scheduler.slow();
+    expect(await cards()).toHaveLength(1);
   });
 });
 

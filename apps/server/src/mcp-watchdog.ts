@@ -1,6 +1,7 @@
 // The workflow retro agent's tools and the Scrum Master's watchdog tools, moved out of mcp.ts unchanged
 // (BOS-298 step 15). Registered in the same places and order as before, so each run sees the same tools.
 import { z } from "zod";
+import { actsNext } from "@boss-man/shared";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WatchdogError } from "./services/watchdog.js";
 import { FindingsShape, ProposeShape, RetroError } from "./services/retro.js";
@@ -127,7 +128,7 @@ export function registerWatchdog(server: McpServer, watchdog: Services["watchdog
           case "pass_alert": {
             need("alertId");
             const r = await alerts.pass(companyId, agentId, { alertId: input.alertId!, reason });
-            return text(`Passed on: it's with ${r.to === "ceo" ? "the CEO" : "the owner"} now.`);
+            return text(`Passed on: it's with ${actsNext({ open: true, rung: r.to }, new Date()).label} now.`);
           }
         }
       } catch (err) {

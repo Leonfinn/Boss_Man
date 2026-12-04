@@ -7,6 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agentSkills, agents, decisions, fundingSources, notifications, projects, settings, skills, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { builtinSkillsForTemplate } from "../src/services/builtin-skills.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -124,6 +125,56 @@ describe("the CEO builds the team (R62)", () => {
     // A real move: a Claude agent hired onto Claude Max 2 instead of Claude Max.
     const claude2 = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "G", fundingSourceId: claude2.id }) }))).toMatch(/waiting for the owner's approval/);
+    await client.close();
+  });
+
+  it("accepts an Ollama Cloud model on the Ollama account, never on OpenRouter (BOS-3526)", async () => {
+    // The live shape of the bug: Freddy runs OpenCode on ollama-cloud/mistral-large-4, the company has an
+    // Ollama plan and OpenRouter, and neither has a readable API model list. The form showed, and saved,
+    // "paid from OpenRouter, the only source"; and propose_model_change with the Ollama provider was refused.
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const ollama = (await c.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json() as { id: string };
+    const openrouter = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    const model = "ollama-cloud/mistral-large-4";
+    // The runner names Ollama Cloud that way, so its reported list has the model the owner picked.
+    await c.db.insert(settings).values({ key: `models:${c.company.id}:opencode`, value: { models: [{ value: model, name: "Mistral Large 4" }], observedAt: new Date().toISOString() } });
+
+    const change = { agent: "Engineer", harness: "opencode", provider: "ollama", model, fundingSourceId: ollama.id, reason: "Move Freddy back to Ollama Cloud." };
+    expect(textOf(await client.callTool({ name: "propose_model_change", arguments: change }))).toMatch(/waiting for the owner/);
+    const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change");
+    expect(d!.question).toContain("Model: ollama-cloud/mistral-large-4 · Paid from: Ollama Cloud");
+
+    // Without a named source, the hire derives the Ollama account, never OpenRouter.
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: { ...setupArgs(c, { name: "Ollama Dev" }), harness: "opencode", provider: "ollama", model, fundingSourceId: undefined } }))).toMatch(/waiting for the owner's approval/);
+    const hired = (await c.db.select().from(decisions)).filter((x) => x.kind === "approval" && x.question.includes("Ollama Dev"))[0]!;
+    expect(hired.question).toContain("Paid from: Ollama Cloud");
+
+    // The wrong pairing is still refused: OpenRouter can't run an Ollama Cloud model.
+    const wrong = await client.callTool({ name: "propose_model_change", arguments: { ...change, fundingSourceId: openrouter.id } });
+    expect(textOf(wrong)).toContain("pays with OpenRouter, not Ollama");
+
+    // model_options for the Ollama source lists the Ollama Cloud models the runner offers (BOS-3526).
+    const opts = JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: { paidFrom: ollama.id } })));
+    const listed = (opts.models.byFundingSource as Array<{ fundingSourceId: string; models: Array<{ value: string }> }>).find((m) => m.fundingSourceId === ollama.id);
+    expect(listed?.models.map((m) => m.value)).toContain(model);
+    // OpenRouter, whose list isn't read, is not given the Ollama Cloud model by name.
+    const orOpts = (opts.models.byFundingSource as Array<{ fundingSourceId: string; models: Array<{ value: string }> }>).find((m) => m.fundingSourceId === openrouter.id);
+    expect(orOpts?.models.map((m) => m.value) ?? []).not.toContain(model);
+    await client.close();
+  });
+
+  it("accepts a bare OpenAI model on an OpenAI account, never as Ollama's (BOS-3526)", async () => {
+    // The review regression: modelProvider claimed every bare name for Ollama, so gpt-5 on an OpenAI account was
+    // refused as "Ollama's model" by propose_hire, propose_model_change and the owner's save. A bare OpenAI name
+    // is the OpenAI account's by its own list, and Ollama's only when an Ollama account pulls it.
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const openai = (await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "subscription", provider: "openai" })).json() as { id: string };
+    const hired = await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "Codex Dev", harness: "codex", provider: "openai", model: "gpt-5", fundingSourceId: openai.id }) });
+    expect(textOf(hired)).toMatch(/waiting for the owner's approval/);
+    const change = await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", harness: "codex", provider: "openai", model: "o3", fundingSourceId: openai.id, reason: "Move to o3 on the OpenAI plan." } });
+    expect(textOf(change)).toMatch(/waiting for the owner/);
     await client.close();
   });
 
@@ -426,9 +477,11 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire" })).statusCode).toBeLessThan(300);
     const [ada] = await c.db.select().from(agents).where(eq(agents.name, "Ada"));
     const held = (await c.db.select().from(agentSkills).where(eq(agentSkills.agentId, ada!.id))).length;
-    expect(held).toBe(2);
+    // The hire also gets whatever the template gives by default (BOS-2631, BOS-3494), then the two named here.
+    const defaults = builtinSkillsForTemplate("qa");
+    expect(held).toBe(defaults.length + 2);
     const list = (await c.req("GET", `/api/companies/${c.company.id}/skills`)).json() as Array<{ name: string; agents: Array<{ name: string }> }>;
-    expect(list.filter((s) => s.agents.some((a) => a.name === "Ada")).map((s) => s.name).sort()).toEqual(["copy", "triage"]);
+    expect(list.filter((s) => s.agents.some((a) => a.name === "Ada")).map((s) => s.name).sort()).toEqual([...defaults, "copy", "triage"].sort());
     await client.close();
   });
 
@@ -455,7 +508,11 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire" })).statusCode).toBeLessThan(300);
     const adas = await c.db.select().from(agents).where(eq(agents.name, "Ada"));
     expect(adas).toHaveLength(1);
-    expect(await c.db.select().from(agentSkills).where(eq(agentSkills.agentId, adas[0]!.id))).toHaveLength(1);
+    // The template's default skills, plus triage exactly once (the earlier refusal hired nobody, so no duplicate).
+    const triageSkill = (await c.db.select({ id: skills.id }).from(skills).where(eq(skills.name, "triage")))[0]!;
+    const adasSkills = await c.db.select().from(agentSkills).where(eq(agentSkills.agentId, adas[0]!.id));
+    expect(adasSkills).toHaveLength(builtinSkillsForTemplate("qa").length + 1);
+    expect(adasSkills.filter((s) => s.skillId === triageSkill.id)).toHaveLength(1);
     await client.close();
   });
 

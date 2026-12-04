@@ -6,6 +6,7 @@
 import { DEFAULT_TOGGLES, type PurposeToggles, type PurposeToggle } from "@boss-man/shared";
 import type { SkillFile } from "./skills.js";
 import { STARTER_SKILLS, starterSkillMd } from "./builtin-starter-skills.js";
+import { OUTCOME_FIRST_DESIGN_FILES } from "./builtin-outcome-first-design.js";
 
 export type BuiltinSkill = {
   name: string;
@@ -132,6 +133,13 @@ export const BUILTIN_SKILLS: BuiltinSkill[] = [
   { name: "pm-align-work-to-features", description: "Decide whether work deserves its own feature, attach it to an existing one, or leave it without one, and record the call.", files: [skillMd(PM_ALIGN_WORK_TO_FEATURES)], template: "product-manager" },
   { name: "pm-roadmap-and-portal", description: "Place every feature on the roadmap, keep its status true, and decide what the public feedback portal shows.", files: [skillMd(PM_ROADMAP_AND_PORTAL)], template: "product-manager" },
   { name: "pm-milestones", description: "Create milestones under objectives, fill them with the right tickets, and keep their dates honest.", files: [skillMd(PM_MILESTONES)], template: "product-manager" },
+  // BOS-3494: the outcome-first-design skill (BOS-3486) for whoever writes or reviews plans and designs.
+  {
+    name: "outcome-first-design",
+    description: "Before you write or review a plan, design, spec or fix the owner sees, write the outcome in their terms and test at least two designs against it.",
+    files: OUTCOME_FIRST_DESIGN_FILES,
+    templates: ["senior-dev", "engineer", "senior-infra", "product-manager", "designer", "security-reviewer", "adversarial-reviewer", "qa", "ceo"],
+  },
   // BOS-3259: the starter lesson skills and the homelab starter skills (builtin-starter-skills.ts).
   ...STARTER_SKILLS.map((s): BuiltinSkill => ({ name: s.name, description: s.description, files: [skillMd(starterSkillMd(s))], templates: s.templates, ...(s.when ? { when: s.when } : {}) })),
 ];

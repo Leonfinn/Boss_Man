@@ -10,15 +10,16 @@
 // is an absolute time and its card is keyed on that deadline, so a restart neither resets the wait nor asks twice.
 // Nothing ever sends by itself without room: after 30 minutes the owner gets one card (keep waiting, update now
 // anyway, cancel), and a soft hold older than 3 hours lifts itself with a page so work can't stay capped for ever.
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, decisions, settings } from "../db/schema.js";
+import { decisions, settings } from "../db/schema.js";
 import { AnswerError, CANCEL_UPDATE, KEEP_WAITING_MORE, UPDATE_NOW_ANYWAY, markDecisionNotificationRead } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import type { Available, DeployStatus, Headroom } from "./self-deploy.js";
 import { DEPLOY_WAIT_KEY, quietRuns as envQuietRuns, softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES } from "./update-waits.js";
 import { stampCardEnd } from "./card-end.js";
+import { serverCompany } from "./server-company.js";
 
 export { DEPLOY_WAIT_KEY, SOFT_HOLD_MAX_MS } from "./deploy-wait-hold.js";
 export const WAIT_MINUTES = 30;
@@ -199,9 +200,9 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     await db.update(decisions).set({ context: { ...(todo.context as object), quiet } }).where(eq(decisions.id, todo.id));
   }
 
+  /** BOS-3461: the card goes to the company the owner chose to look after this server (the oldest by default). */
   async function homeCompany() {
-    const [c] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
-    return c?.id ?? null;
+    return serverCompany(db, { notify: deps.notify });
   }
 
   /** One card per deadline. Its key names the deadline, so "Keep waiting" earns a new card at the next one, and a restart none. */

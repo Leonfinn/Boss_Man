@@ -90,7 +90,7 @@ afterAll(async () => {
 
 // A board as full as the owner's on 19 Nov: 13 in Backlog, 1 in Ready, 19 in progress, 19 blocked
 // plus 16 merged and waiting for a live check (their own lane, with its long description), an empty
-// "Awaiting review" lane, 8 approved and merging, 2 waiting on the owner ("Your review" lane and the
+// "In review" lane, 8 approved and merging, 2 waiting on the owner ("Your review" lane and the
 // banner at the top), Done, and the "Working on other projects" banner.
 const agent = { id: "a1", name: "Bungle - Web Developer", role: "engineer", status: "idle" };
 const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, ticketPrefix: "BOS", agents: [agent] };

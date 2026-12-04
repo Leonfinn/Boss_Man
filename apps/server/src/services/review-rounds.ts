@@ -128,6 +128,20 @@ export async function needsChanges(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
   return !!d && !d.commits.length && !d.files.length;
 }
 
+/**
+ * BOS-3481: why the ticket's copy holds work the merge would never see, or null. The runner's diff sets `unsynced` when
+ * the copy's HEAD isn't in its shared repo: the copy is on another branch (a reopened ticket's fix committed on a side
+ * branch) or detached, and only the ticket's own branch is merged. A move to review on that would be approved, then
+ * "merged" with nothing. Null when the diff can't be read (an offline runner never blocks a move), or has no such flag.
+ */
+export async function unsyncedReason(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
+  const { ticketWithRepo } = ctx;
+  const { t, repoUrl } = await ticketWithRepo(ticketId, companyId);
+  if (!repoUrl || t.noCode || !t.branch) return null;
+  const d = await this.diff(ticketId, companyId).catch(() => null);
+  return d?.unsynced ?? null;
+}
+
 /** One file of a ticket's work, from the runner that holds its repo (R77). */
 export async function readFile(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, file: string, companyId?: string): Promise<{ text: string; truncated: boolean; from: "worktree" | "branch" }> {
   const { db, deps, ticketWithRepo } = ctx;

@@ -38,13 +38,14 @@ const week = (i: number, extra: object = {}) => ({
 
 describe("Who used it fold on a funding card", () => {
   it("lists agents and projects with shares, and says so when unused", async () => {
+    const t = (n: number) => ({ input: n, output: 0, cacheRead: 0, cacheWrite: 0, total: n });
     const who = {
       days: 7,
-      totalTokens: 1000,
+      totalTokens: t(1000),
       totalMicros: 0,
-      agents: [{ id: "a", name: "Zippy", tokens: 800, costMicros: 0, share: 0.8, engagement: false }],
-      agentsOthers: { tokens: 200, costMicros: 0, share: 0.2, count: 2 },
-      projects: [{ id: "p", name: "Web", company: "Acme", tokens: 1000, costMicros: 0, share: 1, engagement: true }],
+      agents: [{ id: "a", name: "Zippy", tokens: t(800), costMicros: 0, share: 0.8, engagement: false }],
+      agentsOthers: { tokens: t(200), costMicros: 0, share: 0.2, count: 2 },
+      projects: [{ id: "p", name: "Web", company: "Acme", tokens: t(1000), costMicros: 0, share: 1, engagement: true }],
     };
     stub([], who);
     render(<FundingCards />);
@@ -55,7 +56,7 @@ describe("Who used it fold on a funding card", () => {
     // A plan-only source shows tokens and share but no money figure.
     expect(screen.getByText("800 tokens · 80%")).toBeTruthy();
     cleanup();
-    stub([], { days: 7, totalTokens: 0, totalMicros: 0, agents: [], projects: [] });
+    stub([], { days: 7, totalTokens: t(0), totalMicros: 0, agents: [], projects: [] });
     render(<FundingCards />);
     expect(await screen.findByText("Not used in the last 7 days")).toBeTruthy();
   });

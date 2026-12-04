@@ -179,6 +179,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/SlotSplit.tsx": "Server and runner",
   "pages/settings/Team.tsx": "Team and CEO",
   "pages/settings/ThisHost.tsx": "Server and runner",
+  // BOS-3461: the company that looks after this server, on This server.
+  "pages/settings/ServerCompany.tsx": "Server and runner",
   "pages/settings/Tools.tsx": "Tools and deploys",
   "pages/settings/Transfer.tsx": "Import and export",
   "pages/settings/Account.tsx": "Account",
@@ -186,6 +188,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/KeyboardShortcuts.tsx": "Account",
   "pages/settings/Watchdog.tsx": "Watchdog",
   "pages/settings/Purpose.tsx": "Settings",
+  "pages/settings/RecommendedSetup.tsx": "Settings",
   "pages/settings/shared.tsx": "Any screen",
   "pages/Setup.tsx": "Setup",
   "pages/SetupClaude.tsx": "Setup",
@@ -217,6 +220,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>ServerPanel": "Server and runner",
   "pages/Settings.tsx>SelfDeploy": "Server and runner",
   "pages/Settings.tsx>ThisHost": "Server and runner",
+  "pages/Settings.tsx>ServerCompany": "Server and runner",
   "pages/Settings.tsx>NetguardAllow": "Server and runner",
   "pages/Settings.tsx>RunLimits": "Server and runner",
   "pages/Settings.tsx>WipLimits": "Server and runner",
@@ -253,6 +257,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>SecondOpinionSetting": "Permissions",
   "pages/Settings.tsx>Watchdog": "Watchdog",
   "pages/Settings.tsx>PurposeSetting": "Settings",
+  "pages/Settings.tsx>RecommendedSetup": "Settings",
   "pages/Settings.tsx>WorkflowRetros": "Team and CEO",
   "pages/Settings.tsx>Chapters": "Team and CEO",
 };

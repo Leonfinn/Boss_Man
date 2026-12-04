@@ -57,6 +57,7 @@ export type PreflightDeps = {
  * BOS-3262: GitHub's CI before review only for the company whose merges this server deploys. Which files need it
  * (touchesGithubOnlyJobs) is a list of Boss Man's own folders and images; another company's repo has its own CI, which
  * its merge gate already waits for. Another company gets no context, so its project can't run the early jobs.
+ * BOS-3461: stays on the oldest company (Boss Man's own repo), not the company the owner chose to get server alerts.
  */
 export function homeCompanyOnly<T>(db: Db, context: (t: { id: string; companyId: string; projectId: string }) => Promise<T | null>) {
   return async (t: { id: string; companyId: string; projectId: string }): Promise<T | null> => ((await serverIsGoLive(db, t.companyId)) ? context(t) : null);

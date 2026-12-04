@@ -452,6 +452,36 @@ describe("nothing can start: free slots and idle agents, but every open ticket w
     expect(await c.db.select().from(settings).where(eq(settings.key, key))).toEqual([]);
   });
 
+  it("a parked ticket beside the waiting ones is no reason to go quiet: the clock runs and the CEO is told after 30 minutes (BOS-3430, the hole of 3 Dec)", async () => {
+    const c = (ctx = await setup());
+    const ann = await c.hire("Ann");
+    const bob = await c.hire("Bob");
+    const [gandalf] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.role, "ceo")));
+    const release = await c.working("The release", bob.id, 0);
+    await c.run(bob.id, release, { lastEventAgoMs: MIN });
+    // Every unassigned ticket waits on the release, and the only other open ticket is one parked in Backlog for idle Ann: before
+    // this fix that combination left the company out of the "still judging" set, so the clock was deleted on every pass.
+    const waiting = await c.working("Needs the release", ann.id, 0, { systemState: "backlog", assigneeAgentId: null });
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting, blockerTicketId: release });
+    await c.working("Ann's parked work", ann.id, 0, { systemState: "backlog" });
+    const key = `nothing_startable_since:${c.company.id}`;
+
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.db.select().from(settings).where(eq(settings.key, key))).toHaveLength(1);
+    // A second pass keeps the clock (it used to be deleted here), and 31 minutes on the CEO is told once.
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.db.select().from(settings).where(eq(settings.key, key))).toHaveLength(1);
+    await c.db.update(settings).set({ value: { since: new Date(Date.now() - 31 * MIN).toISOString() } }).where(eq(settings.key, key));
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 1 });
+    const asks = await c.wakesOf(NOTHING_STARTABLE_REASON);
+    expect(asks).toHaveLength(1);
+    expect(asks[0]).toMatchObject({ agentId: gandalf!.id });
+    expect(await c.wakesOf(IDLE_AGENTS_REASON)).toEqual([]);
+    // The same list is not sent again on the next pass.
+    expect((await c.sweeps.run()).idleSlots).toMatchObject({ asked: 0 });
+    expect(await c.wakesOf(NOTHING_STARTABLE_REASON)).toHaveLength(1);
+  });
+
   it("an empty board (nothing open, nothing waiting) is no alarm", async () => {
     const c = (ctx = await setup());
     await c.hire("Ann");

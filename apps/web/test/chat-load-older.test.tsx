@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { ChatPage } from "../src/pages/Chat";
+import { testMs, waitMs } from "./load-scaled-wait";
 
 // BOS-2167: "Load older messages" for chats longer than the newest 200.
 Element.prototype.scrollIntoView = () => {};
@@ -52,10 +53,10 @@ describe("chat: Load older messages (BOS-2167)", () => {
     await screen.findByText("msg-0");
     tail = [msg(250)];
     // the 5 s poll is real time; a reload happens through the send path, so trigger a focus-free wait for it
-    await screen.findByText("msg-250", {}, { timeout: 8000 });
+    await screen.findByText("msg-250", {}, { timeout: waitMs() });
     expect(screen.getByText("msg-0")).toBeTruthy();
     expect([...container.querySelectorAll(".chat-msg p")].at(-1)?.textContent).toBe("msg-250");
-  }, 15000);
+  }, testMs(15000));
 
   it("shows no button for a chat under 200 messages", async () => {
     stub(() => range(0, 5), false);

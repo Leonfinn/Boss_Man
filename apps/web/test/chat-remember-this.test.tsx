@@ -14,14 +14,14 @@ afterEach(() => {
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const company = { id: "c1", name: "App Co", agents: [{ id: "a1", name: "Radagast", role: "ceo" }] } as unknown as Company;
 
-function show(appendReply: () => Response = () => json({ text: "x", max: 2000 })) {
+function show(appendReply: () => Response = () => json({ text: "x", max: 6000 })) {
   const posts: Array<{ url: string; body: unknown }> = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === "POST") {
         posts.push({ url, body: init.body ? JSON.parse(String(init.body)) : undefined });
-        return String(url).endsWith("/append") ? appendReply() : json({ text: "", max: 2000 });
+        return String(url).endsWith("/append") ? appendReply() : json({ text: "", max: 6000 });
       }
       if (url.includes("/chat/threads")) return json([{ id: "a1", name: "Radagast", role: "ceo", duty: null, state: "idle", last: null }]);
       if (url.includes("/chat?"))
@@ -58,13 +58,13 @@ describe("Chat: Remember this (BOS-2184)", () => {
   });
 
   it("Cancel adds nothing, and a refusal (too long) is shown and keeps the box open", async () => {
-    const posts = show(() => json({ error: "invalid_standing_rules", message: "That doesn't fit: the standing rules are capped at 2000 characters." }, 400));
+    const posts = show(() => json({ error: "invalid_standing_rules", message: "That doesn't fit: the standing rules are capped at 6000 characters." }, 400));
     fireEvent.click(await screen.findByRole("button", { name: "Remember this" }));
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(posts).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Remember this" }));
     fireEvent.click(screen.getByRole("button", { name: "Add to standing rules" }));
-    await screen.findByText(/capped at 2000 characters/);
+    await screen.findByText(/capped at 6000 characters/);
     expect(screen.getByRole("button", { name: "Add to standing rules" })).toBeTruthy();
   });
 });

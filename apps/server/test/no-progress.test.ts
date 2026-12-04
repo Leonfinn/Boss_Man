@@ -9,6 +9,7 @@ import { openPglite } from "../src/db/client.js";
 import { decisions, failureSignatures, runs, wakes } from "../src/db/schema.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_CHAT, HELD_COMPANY } from "../src/services/fair-share.js";
 import { likelyCause, NO_PROGRESS_QUIET_MS } from "../src/services/no-progress.js";
+import { setServerCompany } from "../src/services/server-company.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -136,6 +137,22 @@ describe("no progress while work waits (BOS-593)", () => {
     await ctx.ran(hh, 0, "end_turn");
     await ctx.sweep();
     expect((await ctx.cards()).map((c) => c.status)).toEqual(["withdrawn", "withdrawn"]);
+  });
+
+  it("BOS-3461: the platform copy goes to the company the owner chose to look after the server, not the oldest", async () => {
+    ctx = await setup();
+    const hh = await ctx.company("HolidayHours");
+    const tools = await ctx.company("Tools Co");
+    expect(await setServerCompany(ctx.db, tools.id)).toBe(true);
+    await ctx.waiting(hh, 18 * 60 * MIN);
+    await ctx.ran(ctx.home, 5 * MIN, "end_turn");
+    await ctx.ran(tools, 5 * MIN, "end_turn");
+    await ctx.sweep();
+    expect(await ctx.cards(hh.id)).toHaveLength(1);
+    expect(await ctx.cards(ctx.home.id)).toHaveLength(0);
+    const copy = await ctx.cards(tools.id);
+    expect(copy).toHaveLength(1);
+    expect(copy[0]!.question).toMatch(/Another company, HolidayHours, is making no progress/);
   });
 
   it("an offline runner is named, and is platform-side", async () => {

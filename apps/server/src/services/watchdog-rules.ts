@@ -226,6 +226,26 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
   return trips;
 }
 
+/**
+ * BOS-3448 (BOS-3438 design 9.3): rules with one fixed step. The sweep takes that step itself the
+ * first time the flag comes due, once per open flag, writes it on the flag, and wakes nobody to decide; a
+ * flag still open after it stays on the board and the daily summary, and one that clears and opens again
+ * gets the step again. Only a step that can't be taken (nobody assigned, no pending reviewer, the wake
+ * dropped) goes to the Scrum Master.
+ * `owner_decision_waiting` is not here: Boss Man already reminds the owner and never hands it on.
+ * The other three rules (unassigned, run_ended_unmoved, review_loop) need a choice and always go to him.
+ */
+export const FIXED_STEP: Partial<Record<WatchdogRule, "wake" | "nudge" | "chase_review" | "tell_ceo">> = {
+  run_crashed: "wake",
+  idle_agent: "wake",
+  unstarted: "wake",
+  stale_in_progress: "nudge",
+  stale_blocked: "nudge",
+  blocked_until_passed: "nudge",
+  stale_review: "chase_review",
+  check_line_backed_up: "tell_ceo",
+};
+
 /** How long a handled flag stays quiet before it can be handed on again: the rule's own limit. */
 export function ruleLimitMs(rule: WatchdogRule, s: WatchdogSettings) {
   switch (rule) {

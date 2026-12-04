@@ -391,6 +391,8 @@ describe("stale requests (BOS-123)", () => {
 
 /** BOS-3339: every plan opens with the planner's plain words. */
 const SUMMARY_PARA = "For the owner: The new check notices a stuck job within a minute. You will see one plain card for it instead of finding it hours later.";
+/** BOS-3491: and the outcome-first-design skill's Outcome line straight after it. */
+const OUTCOME_LINE = "Outcome: When this works, the owner hears of every stuck job within a minute, with nobody watching.";
 
 describe("submit_plan (BOS-531)", () => {
   it("saves the plan on a plan-first ticket and approving the card sets planApprovedAt", async () => {
@@ -398,7 +400,7 @@ describe("submit_plan (BOS-531)", () => {
     const t = await c.ticket("Plan me", c.worker.id);
     await c.db.update(tickets).set({ planFirst: true }).where(eq(tickets.id, t.id));
     const client = await c.mcp(c.worker.id);
-    const plan1 = `${SUMMARY_PARA}\n\nStep 1: do the thing.`;
+    const plan1 = `${SUMMARY_PARA}\n\n${OUTCOME_LINE}\n\nStep 1: do the thing.`;
     const r = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: plan1 } });
     expect(isError(r), textOf(r)).toBe(false);
     const [mid] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
@@ -408,7 +410,7 @@ describe("submit_plan (BOS-531)", () => {
     expect(card!.question).toContain("Step 1: do the thing.");
     await c.decisions.answer(card!.id, "Keep planning");
     expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.planApprovedAt).toBeNull();
-    const plan2 = `${SUMMARY_PARA}\n\nStep 1 revised.`;
+    const plan2 = `${SUMMARY_PARA}\n\nOutcome: no visible change; the check is easier to read.\n\nStep 1 revised.`;
     const again = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: plan2 } });
     expect(isError(again), textOf(again)).toBe(false);
     const [card2] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
@@ -427,6 +429,8 @@ describe("submit_plan (BOS-531)", () => {
       ["a copy of the title", "For the owner: Plan me\n\nStep 1: do the thing.", /only repeats the ticket's title/],
       ["four sentences", "For the owner: The check runs every minute. It reads each job. It raises a card for a stuck one. It closes the card when the job moves.\n\nStep 1.", /too long/],
       ["a file name", "For the owner: The check reads decisions.ts every minute and tells you when a job is stuck.\n\nStep 1.", /engineer wording/],
+      // BOS-3491: a good summary but no Outcome line; the refusal names the skill and gives the block's first lines.
+      ["no Outcome line", `${SUMMARY_PARA}\n\nStep 1: do the thing.`, /no line starting "Outcome:"[\s\S]*outcome-first-design skill[\s\S]*## Outcome check\nOutcome: When this works, the owner …/],
     ];
     for (const [name, plan, why] of bad) {
       const r = await client.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan } });
@@ -441,10 +445,26 @@ describe("submit_plan (BOS-531)", () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Plan me", c.worker.id);
     await c.db.update(tickets).set({ planFirst: true }).where(eq(tickets.id, t.id));
-    const r = await (await c.mcp(c.worker.id)).callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `${SUMMARY_PARA}\n\nStep 1: do the thing.` } });
+    const r = await (await c.mcp(c.worker.id)).callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `${SUMMARY_PARA}\n${OUTCOME_LINE}\n\nStep 1: do the thing.` } });
     expect(isError(r), textOf(r)).toBe(false);
     const [card] = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
     expect((card!.context as { ownerSummary?: string }).ownerSummary).toBe(SUMMARY_PARA.replace("For the owner: ", ""));
+  });
+  it("leaves a plan stored before the Outcome line rule alone: its open card is still approved as before (BOS-3491)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Plan me", c.worker.id);
+    // An existing plan row and its open card, as submit_plan left them before this change: no Outcome line.
+    const oldPlan = `${SUMMARY_PARA}\n\nStep 1: do the thing.`;
+    await c.db.update(tickets).set({ planFirst: true, plan: oldPlan }).where(eq(tickets.id, t.id));
+    const d = await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: `Plan for "Plan me": approve it?\n\n${oldPlan}`, options: ["Approve plan", "Keep planning"], recommended: "Approve plan", blocksTicketId: t.id, plan: oldPlan, ownerSummary: SUMMARY_PARA.replace("For the owner: ", "") });
+    await c.decisions.answer(d.id, "Approve plan");
+    const [after] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
+    expect(after!.planApprovedAt).not.toBeNull();
+    expect(after!.plan).toBe(oldPlan);
+    // And a later submit_plan on it is refused only because it is approved, not re-checked for the Outcome line.
+    const again = await (await c.mcp(c.worker.id)).callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: oldPlan } });
+    expect(textOf(again)).toMatch(/already approved/);
+    expect(textOf(again)).not.toMatch(/Outcome/);
   });
   it("refuses a ticket that is not plan-first", async () => {
     const c = (ctx = await setup());

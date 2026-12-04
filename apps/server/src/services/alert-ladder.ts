@@ -14,7 +14,7 @@
 // reason, it parks on the CEO's rung with its clock stopped and is offered again when the reason
 // is gone. Only a kind allowed to reach the owner goes past the CEO.
 import { and, asc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { readWatchdogSettings, sinceHours, splitOwnerSteps, untrusted } from "@boss-man/shared";
+import { actsNext, readWatchdogSettings, sinceHours, splitOwnerSteps, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runs, watchdogActions } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -35,7 +35,9 @@ export type Rung = AlertRung;
 // Scrum Master's rung: the rule already names who fixes it, and the next step up is the CEO (design 3.3).
 const RUNGS: Rung[] = ["fixer", "scrum_master", "ceo", "owner"];
 const RANK: Record<Rung, number> = { fixer: 0, scrum_master: 1, ceo: 2, owner: 3 };
-const LABEL: Record<Rung, string> = { fixer: "the agent named to fix it", scrum_master: "the Scrum Master", ceo: "the CEO", owner: "the owner" };
+// BOS-3447: who holds a rung is actsNext's answer (packages/shared/src/acts-next.ts), here without a name: the card's own
+// forAgentId is not at hand where a hop or a refusal names a rung. The guard (acts-next-guard.test.ts) refuses another writer.
+const LABEL = Object.fromEntries(RUNGS.map((r) => [r, actsNext({ open: true, rung: r }, new Date(0)).label])) as Record<Rung, string>;
 export const GOT_IT = "Got it";
 /** A skip that only happens because the watchdog is rehearsing (BOS-166). */
 const RECORD_SKIP = /record-only/i;
@@ -69,6 +71,8 @@ export type Ladder = {
   delivery?: { wakeId: string; rung: Rung; at: string; /** Set when the receipt failed on a rung it can't climb from. */ failed?: string } | null;
   /** DR-085: the time the holder said its plan is done by (the `fault` tool); it is the rung's new deadline. */
   planBy?: string;
+  /** BOS-3447: the rung the plan was made on; actsNext shows a plan only while the card is still on that rung. */
+  planRung?: Rung;
   hops: Array<{ to: Rung; at: string; why: string }>;
 };
 
@@ -289,7 +293,7 @@ export function alertLadder(
         ladder.ticketId
           ? "This run on the ticket already closes the fault: carry on with the ticket's work. If it really has to wait, put it in Blocked with a waits-on link or a blocked-until date and say why on the ticket."
           : "Look into it now: the fault closes by itself as soon as its cause is gone.",
-        `If nothing changes within ${minutes} minutes it goes to the CEO.`,
+        `If nothing changes within ${minutes} minutes it goes to ${LABEL.ceo}.`,
       ].join("\n");
     }
     if (rung === "ceo" && isFaultLadder(ladder)) {
@@ -312,7 +316,7 @@ export function alertLadder(
             "Settle it if you can, then answer it with the decisions tool (action answer).",
             "If only the owner can settle it (a secret, host access, sign-off, an owner-only choice), use the decisions tool's action escalate (id, triedFirst: what you and the team tried, steps: what the owner must do).",
           ];
-    return [head, untrusted("Boss Man alert", d.question), ...how, `If nothing happens within ${minutes} minutes it moves up to ${rung === "scrum_master" ? "the CEO" : "the owner"}.`].join("\n");
+    return [head, untrusted("Boss Man alert", d.question), ...how, `If nothing happens within ${minutes} minutes it moves up to ${rung === "scrum_master" ? LABEL.ceo : LABEL.owner}.`].join("\n");
   }
 
   /**

@@ -170,6 +170,16 @@ export function durationWatchEndsAt(t: { watchUntil?: Date | string | null; live
 }
 /** DR-080: the result Boss Man writes on a duration watch that ended with nothing reported. Not a fail. No . ; or , (one verdict). */
 export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the watch and covered by the merged tests (DR-080)";
+/**
+ * BOS-3119: the Merged lane's two counts, from the lane's own cards and the Board's rule (watchGroup), so a reported count
+ * matches the lane the owner reads. One watch is one entry: a check ticket whose build is itself in the lane counts with the
+ * build. `passes` is the Board's filter (search, feature), so the figure follows what is shown; omitted, every card counts.
+ */
+export function mergedLaneCounts<T extends MergedLaneCard>(tickets: readonly T[], passes: (t: T) => boolean = () => true): { goLive: number; watching: number } {
+  const counted = tickets.filter(passes);
+  return { goLive: counted.filter((t) => watchGroup(t) === "go-live").length, watching: counted.filter((t) => watchGroup(t) === "watching").length };
+}
+export type MergedLaneCard = { systemState: string; mergeCommit?: string | null; checksParentMerged?: boolean | null; goLiveWaiting?: boolean | null; countedWithParent?: boolean | null };
 /** BOS-2288: events Boss Man knows that can wake a ticket in "Merged, watching" (set_ticket_state watch_trigger). */
 export const WATCH_TRIGGERS = ["gate_ci_failed", "github_main_failed", "host_script_live", "server_update", "runner_update"] as const;
 export type WatchTrigger = (typeof WATCH_TRIGGERS)[number];

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -75,7 +75,7 @@ const iconProps = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", 
 function age(iso: string | undefined, now = Date.now()) {
   return iso ? ageShort(now - new Date(iso).getTime()) : "";
 }
-const STATE_AGE_WORDS: Record<string, string> = { in_progress: "in progress", review: "in Review", blocked: "blocked" };
+const STATE_AGE_WORDS: Record<string, string> = { in_progress: "in progress", review: "in review", blocked: "blocked" };
 /** BOS-2400: how long a ticket has sat in its state ("2 d", "5 h"). Only in progress, review and blocked show one. */
 export function stateAge(t: { systemState: string; stateChangedAt?: string }, now = Date.now()): { text: string; label: string; days: number; old: boolean } | null {
   const word = STATE_AGE_WORDS[t.systemState];
@@ -84,8 +84,8 @@ export function stateAge(t: { systemState: string; stateChangedAt?: string }, no
   if (Number.isNaN(ms)) return null;
   const hours = Math.floor(ms / 3_600_000);
   const days = Math.floor(ms / 86_400_000);
-  const text = hours < 24 ? `${hours} h` : `${days} d`;
-  return { text, label: `${word} ${text}`, days: ms / 86_400_000, old: ms > 3 * 86_400_000 };
+  const text = hours < 1 ? "under an hour" : hours < 24 ? `${hours} h` : `${days} d`;
+  return { text, label: `${text} ${word}`, days: ms / 86_400_000, old: ms > 3 * 86_400_000 };
 }
 /** The lane header's "oldest 4 d": the longest-sitting card shown in the lane. */
 export function oldestAge(ts: Array<{ systemState: string; stateChangedAt?: string }>, now = Date.now()): string | null {
@@ -877,7 +877,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
             }
             const sa = stateAge(t);
             // The time in state already says how long; the last-activity age beside it would show the age twice.
-            return <>{(!sa || t.dueDate || (t.working?.length ?? 0) > 0) && <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>}{sa ? <span className={`mono state-age${sa.old ? " old" : ""}`} title={sa.old ? `${sa.label}: more than 3 days in this state` : `Time in this state: ${sa.label}`} style={sa.old ? { color: "var(--amber-ink)" } : undefined}>{sa.text}</span> : null}</>;
+            return <>{(!sa || t.dueDate || (t.working?.length ?? 0) > 0) && <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>}{sa ? <span className={`mono state-age${sa.old ? " old" : ""}`} title={sa.old ? `${sa.label}: more than 3 days in this state` : `Time in this state: ${sa.label}`} style={sa.old ? { color: "var(--amber-ink)" } : undefined}>{sa.label}</span> : null}</>;
           })()}
           {(titleCut || noteCut || waitsCut || open) && (
             <button type="button" className="icon-btn expand" aria-expanded={open} aria-controls={bodyId} aria-label={`${open ? "Show less of" : "Show all of"} ${ticketRefText}`} onClick={() => setOpen(!open)}>
@@ -1025,7 +1025,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   // The review column is three lanes (BOS-667): still with its reviewers, approved by all of them and
   // only merging, and every ticket, from any column, whose next step is the owner's. Approved work used
   // to sit with the work awaiting review, so a long merge line read as a reviewer shortage.
-  const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "Awaiting review" : c.name);
+  const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "In review" : c.name);
   const waiting = (board.data?.columns ?? []).flatMap((c) => c.tickets.filter((t) => t.waitingOnOwner));
   // BOS-3106: one clock read per render, so every lane and the strip agree on what is parked.
   const nowMs = Date.now();
@@ -1085,8 +1085,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     // BOS-2934: the lane in two counts, each watch once (a check ticket counts with its build while that is in the lane too).
     // BOS-3156: a Blocked or Watching task that waits on the owner sits in "Your review", not in its lane, but the Dashboard
     // counts it (the server counts by state), so the strip adds those too: both screens give the same numbers.
-    waitingGoLive: (lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "go-live").length ?? 0) + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "go-live").length,
-    watching: (lanes.find((l) => l.liveCheck)?.tickets.filter((t) => passes(t) && watchGroup(t) === "watching").length ?? 0) + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "watching").length,
+    // BOS-3119: each count is from the lane's own cards by the shared rule, so the figure is the lane's.
+    waitingGoLive: mergedLaneCounts(lanes.find((l) => l.liveCheck)?.tickets ?? [], passes).goLive + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "go-live").length,
+    watching: mergedLaneCounts(lanes.find((l) => l.liveCheck)?.tickets ?? [], passes).watching + ownerWaitingIn("watching").filter((t) => watchGroup(t) === "watching").length,
     // BOS-3106: really blocked (the heading's number) and recurring jobs parked until a date, each ticket once; merged work is neither.
     blocked: lanes.filter((l) => l.col.systemState === "blocked" && !l.liveCheck && !l.parkedUntil).reduce((n, l) => n + l.tickets.filter(passes).length, 0) + ownerWaitingIn("blocked").filter((t) => blockBucket(t, nowMs) === "waiting").length,
     parkedUntil: lanes.find((l) => l.parkedUntil)?.tickets.filter(passes).length ?? 0,

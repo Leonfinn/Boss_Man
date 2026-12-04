@@ -56,6 +56,26 @@ export async function writeLesson(db: Db, ctx: { companyId: string; projectId: s
   });
 }
 
+/**
+ * Changes a project's existing brief through `edit` (BOS-3265: the checklist adds or takes out the starter lessons),
+ * keeping the old text as a revision. Returns false when there is no live brief or nothing changed.
+ */
+export async function editBriefBody(db: Db, ctx: { companyId: string; projectId: string }, edit: (body: string) => string): Promise<boolean> {
+  let changed = false;
+  await serialiseWrite(async () => {
+    const page = await lessonsPageRow(db, ctx.companyId, ctx.projectId);
+    if (!page || page.deletedAt) return;
+    const body = edit(page.body);
+    if (body === page.body) return;
+    await db.transaction(async (tx) => {
+      await tx.update(wikiPages).set({ body, updatedAt: new Date() }).where(eq(wikiPages.id, page.id));
+      await tx.insert(wikiRevisions).values({ pageId: page.id, title: page.title, body });
+    });
+    changed = true;
+  });
+  return changed;
+}
+
 /** Stable across renames: the page is found by project id, never by name. */
 export const briefSlug = (projectId: string) => `brief-${projectId}`;
 export const briefFolder = (name: string) => `Projects/${name}`;

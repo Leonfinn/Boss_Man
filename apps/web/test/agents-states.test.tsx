@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Agents } from "../src/pages/Agents";
+import { waitMs } from "./load-scaled-wait";
 
 afterEach(() => {
   cleanup();
@@ -136,8 +137,8 @@ describe("History and CEO notes: loading and failed loads (BOS-2279)", () => {
     expect(screen.queryByText("No changes yet.")).toBeNull();
     expect(screen.queryByText("No notes yet.")).toBeNull();
     // The words appear after the Loader's one-second delay; the deadline only bounds the wait.
-    expect(await screen.findByText(/Loading history/, {}, { timeout: 5000 })).toBeTruthy();
-    expect(await screen.findByText(/Loading CEO notes/, {}, { timeout: 5000 })).toBeTruthy();
+    expect(await screen.findByText(/Loading history/, {}, { timeout: waitMs() })).toBeTruthy();
+    expect(await screen.findByText(/Loading CEO notes/, {}, { timeout: waitMs() })).toBeTruthy();
     expect(screen.queryByText("No changes yet.")).toBeNull();
     expect(screen.queryByText("No notes yet.")).toBeNull();
   });

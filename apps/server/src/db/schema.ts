@@ -250,6 +250,9 @@ export const runners = pgTable("runners", {
   /** Disk use of the runner's workspaces from its last clean-up pass (R54). */
   diskUsedBytes: bigint("disk_used_bytes", { mode: "number" }),
   diskCheckedAt: timestamp("disk_checked_at", { withTimezone: true }),
+  /** BOS-3455: the whole size of each folder the runner keeps on the host's disk, from its last report that had them (null until then),
+   * with the total size of the disk those folders are on, so the server counts them only when that is the server's own data disk. */
+  diskFolders: jsonb("disk_folders").$type<{ totalBytes: number | null; folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean }[] }>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
@@ -769,6 +772,10 @@ export const ticketDependencies = pgTable(
     blockerDecisionId: uuid("blocker_decision_id").references(() => decisions.id, { onDelete: "cascade" }),
     /** When a ticket blocker counts as finished: its merge commit on main ("merged") or its done state ("done", BOS-989). */
     until: text("until", { enum: ["merged", "done"] }).notNull().default("done"),
+    /** BOS-3480: why an "until done" link waits on a ticket with an after-merge watch of a day or more (one line). */
+    untilReason: text("until_reason"),
+    /** BOS-3480: when the waiting ticket's assignee was woken once, at the blocker's merge, to confirm an "until done" link. */
+    doneConfirmWokenAt: timestamp("done_confirm_woken_at", { withTimezone: true }),
   },
   (t) => [
     check(
@@ -886,8 +893,16 @@ export const runs = pgTable("runs", {
    * What started the run, in plain words, for runs with no ticket: "nudge", "wiki upkeep",
    * "owner_chat" and so on (the wake's reason). It may name a ticket the run was about
    * without being on it (a nudge that passed one); that link is `runTicketId`.
+   * The scheduler stores it for every run it launches, ticket runs included (BOS-118); only the run list hid it for runs on a
+   * ticket until BOS-3441. `runs wakes` reads it, falling back to the reason on the run's wake row (`wakes.run_id`).
    */
   origin: text("origin"),
+  /**
+   * BOS-3441: whether the run changed anything, worked out when it ended from its own records (run-changes.ts): a ticket move,
+   * a reply, a nudge, a card raised or answered, a commit, a wiki write, a check request, a review. Null: the run has not
+   * ended, ended before this was kept, or its end was never recorded. False is a run that only looked.
+   */
+  changedAnything: boolean("changed_anything"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
@@ -982,7 +997,11 @@ export const costEvents = pgTable(
     basis: costBasis("basis").notNull().default("list_estimate"),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("cost_events_source_time").on(t.fundingSourceId, t.occurredAt)],
+  (t) => [
+    index("cost_events_source_time").on(t.fundingSourceId, t.occurredAt),
+    // BOS-3441: "runs wakes" adds up a window's cost per run; without this every such read scans the whole table.
+    index("cost_events_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 export const quotaSamples = pgTable(
@@ -1275,7 +1294,11 @@ export const reviewRequests = pgTable(
     createdAt: createdAt(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
   },
-  (t) => [uniqueIndex("review_requests_slot").on(t.ticketId, t.round, t.kind)],
+  (t) => [
+    uniqueIndex("review_requests_slot").on(t.ticketId, t.round, t.kind),
+    // BOS-3441: the run-end reading looks up "did this reviewer decide a review since the run started".
+    index("review_requests_reviewer_decided").on(t.reviewerAgentId, t.decidedAt),
+  ],
 );
 
 /**
@@ -1446,6 +1469,8 @@ export const checkJobs = pgTable(
     index("check_jobs_ticket").on(t.ticketId, t.queuedAt),
     index("check_jobs_project_tree").on(t.projectId, t.tree),
     index("check_jobs_worker_state").on(t.workerId, t.state),
+    // BOS-3441: the run-end reading looks up "did this agent request a check since the run started".
+    index("check_jobs_requester_queued").on(t.requestedBy, t.queuedAt),
   ],
 );
 
@@ -1721,7 +1746,12 @@ export const ownerChatMessages = pgTable(
     infoAskCardId: uuid("info_ask_card_id"),
     createdAt: createdAt(),
   },
-  (t) => [index("owner_chat_company_time").on(t.companyId, t.createdAt), index("owner_chat_agent_time").on(t.agentId, t.createdAt)],
+  (t) => [
+    index("owner_chat_company_time").on(t.companyId, t.createdAt),
+    index("owner_chat_agent_time").on(t.agentId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run answer in the chat" by run id.
+    index("owner_chat_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /**
@@ -1840,7 +1870,11 @@ export const ticketMessages = pgTable(
     delivery: text("delivery"),
     createdAt: createdAt(),
   },
-  (t) => [index("ticket_messages_ticket_time").on(t.ticketId, t.createdAt)],
+  (t) => [
+    index("ticket_messages_ticket_time").on(t.ticketId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run reply" by run id.
+    index("ticket_messages_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /**
@@ -2161,7 +2195,11 @@ export const wikiRevisions = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
-  (t) => [index("wiki_revisions_page_time").on(t.pageId, t.createdAt)],
+  (t) => [
+    index("wiki_revisions_page_time").on(t.pageId, t.createdAt),
+    // BOS-3441: the run-end reading looks up "did this run write a page" by run id.
+    index("wiki_revisions_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /** Per company: optional semantic wiki search. Off by default; the API key is a secret in the encrypted store. */
@@ -2264,7 +2302,12 @@ export const ticketArtifacts = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
-  (t) => [index("ticket_artifacts_ticket").on(t.ticketId), uniqueIndex("ticket_artifacts_one_page").on(t.ticketId, t.wikiPageId)],
+  (t) => [
+    index("ticket_artifacts_ticket").on(t.ticketId),
+    uniqueIndex("ticket_artifacts_one_page").on(t.ticketId, t.wikiPageId),
+    // BOS-3441: the run-end reading looks up "did this run attach something" by run id.
+    index("ticket_artifacts_run").on(t.runId).where(sql`${t.runId} is not null`),
+  ],
 );
 
 /** A short log of what changed in a company, for the brief every agent gets at a wake (R83). */
@@ -2356,7 +2399,12 @@ export const watchdogActions = pgTable(
     undoneByActionId: uuid("undone_by_action_id"),
     createdAt: createdAt(),
   },
-  (t) => [index("watchdog_actions_company_at").on(t.companyId, t.createdAt), index("watchdog_actions_ticket").on(t.ticketId)],
+  (t) => [
+    index("watchdog_actions_company_at").on(t.companyId, t.createdAt),
+    index("watchdog_actions_ticket").on(t.ticketId),
+    // BOS-3441: the run-end reading looks up "did this run act as Scrum Master" by run id.
+    index("watchdog_actions_run").on(t.actorRunId).where(sql`${t.actorRunId} is not null`),
+  ],
 );
 
 // ---------- Skills (R71) ----------
@@ -2684,6 +2732,9 @@ export const serverSizeReadings = pgTable("server_size_readings", {
   /** BOS-2919 criterion 3: Boss Man's own ticket workspaces on the runner that day, from its last disk report (null on
    * rows from before, or when no runner reported one that day). Part of the same biggest-7-day-grower comparison. */
   workspacesBytes: bigint("workspaces_bytes", { mode: "number" }),
+  /** BOS-3455: the other parts of the used figure that day, by key (runner folders and the daily backups, in bytes), so the card can show
+   * each one's 7-day change. Null on rows from before, or when none was measured that day. */
+  parts: jsonb("parts").$type<Record<string, number>>(),
   recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -2727,6 +2778,36 @@ export const expectations = pgTable(
     uniqueIndex("expectations_one_start").on(t.companyId, t.kind, t.subject, t.startedAt),
     index("expectations_open_due").on(t.dueAt).where(sql`${t.metAt} is null and ${t.faultId} is null`),
   ],
+);
+
+/**
+ * BOS-3450 (design BOS-3438 9.4): "wake me when X". schedule_check's `waitFor` stores one row here instead of a timed re-check.
+ * Code reads the named event from its own records every pass (event-waits.ts) and wakes the agent when it is there; the
+ * time given is `deadline_at`, and the ledger kind `event-wait-overdue` raises one fault if the row is still open then.
+ * A row is open until `closed_at` is set: the event came (closed_reason starts "event"), or the agent replaced or cleared
+ * the wait, or the ticket stopped being theirs.
+ */
+export const eventWaits = pgTable(
+  "event_waits",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    /** The agent that waits, and is woken. */
+    agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    /** reply | state_change | merge | check_result | card_answered. */
+    event: text("event").notNull(),
+    /** What the event names: { fromAgentId?, from?, ticketId?, state?, decisionId? }. */
+    spec: jsonb("spec").notNull().default({}),
+    note: text("note").notNull(),
+    /** Only events recorded after this count. */
+    since: timestamp("since", { withTimezone: true }).notNull(),
+    deadlineAt: timestamp("deadline_at", { withTimezone: true }).notNull(),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    closedReason: text("closed_reason"),
+    createdAt: createdAt(),
+  },
+  (t) => [index("event_waits_open").on(t.ticketId).where(sql`${t.closedAt} is null`)],
 );
 
 /** DR-085 (BOS-3245): per kind and UTC day, what the ledger checked, found, raised, and what the CEO closed as not a fault. */

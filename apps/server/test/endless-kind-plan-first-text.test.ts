@@ -74,6 +74,15 @@ describe("planFirstText (BOS-531)", () => {
     }
   });
 
+  it("tells every harness to follow with the outcome-first-design Outcome line, refused without it (BOS-3491)", () => {
+    for (const kind of ["claude", "opencode"]) {
+      const text = planFirstText(kind);
+      expect(text, kind).toContain("outcome-first-design skill's Outcome check block");
+      expect(text, kind).toContain('"Outcome: When this works, the owner …"');
+      expect(text, kind).toContain("refused without that line too");
+    }
+  });
+
   it("includes the usability-gate walk-through line for every harness", () => {
     for (const kind of ["claude", "opencode"]) {
       const text = planFirstText(kind);

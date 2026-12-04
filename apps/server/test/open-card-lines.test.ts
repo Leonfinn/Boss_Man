@@ -82,6 +82,16 @@ describe("openCardLines", () => {
     ]);
   });
 
+  // BOS-3447: the line reads actsNext. While the CEO's plan stands, the card sits with the CEO until the plan time; once that has
+  // passed, or when the plan was made on another rung, it is the ladder's own time again.
+  it("sits with the CEO until the plan time while the CEO's plan stands, and goes back to the ladder's time after", () => {
+    const planned = card({ id: "p", tier: "ceo", context: { ladder: { rung: "ceo", since: "2026-12-01T08:55:00Z", minutes: 30, planBy: "2026-12-01T09:40:00Z", planRung: "ceo" } } });
+    expect(openCardLines([planned], AT)[0]).toContain("with the CEO until 09:40 UTC");
+    expect(openCardLines([planned], new Date("2026-12-01T09:50:00Z"))[0]).toContain("with the CEO until 09:25 UTC");
+    const fixersPlan = card({ id: "q", tier: "ceo", context: { ladder: { rung: "ceo", since: "2026-12-01T08:55:00Z", minutes: 30, planBy: "2026-12-01T09:40:00Z", planRung: "fixer" } } });
+    expect(openCardLines([fixersPlan], AT)[0]).toContain("with the CEO until 09:25 UTC");
+  });
+
   it("uses the first non-empty line, skipping the record line, and trims it", () => {
     const [line] = openCardLines(
       [card({ question: "  Boss Man's record says this ticket is merged\n   Which host should the report run on?  \nMore detail." })],

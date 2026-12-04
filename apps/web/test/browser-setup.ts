@@ -22,7 +22,12 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { beforeAll, expect } from "vitest";
+import { beforeAll, expect, vi } from "vitest";
+import { testMs } from "./load-scaled-wait";
+
+// BOS-3508: the default test timeout (30 s in vite.config.ts) grows with the machine's load, so a load-scaled wait
+// (waitMs) is never cut short by vitest's own limit.
+vi.setConfig({ testTimeout: testMs(30_000) });
 
 export const LAUNCH_DEADLINE_MS = 45_000;
 export const LAUNCH_ATTEMPTS = 3;

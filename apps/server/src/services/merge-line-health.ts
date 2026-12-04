@@ -5,7 +5,7 @@
 // The Merge queue view carries the answer (`line`), and the Dashboard/Decisions banner and the jam notifier both read it,
 // so they can never disagree. Before this, any approved ticket that had waited an hour counted as "stuck", so a line
 // that landed every 15 to 30 minutes with 17 tickets behind 3 slots paged the owner.
-import { figureText, slowLineCounts } from "@boss-man/shared";
+import { figureText, slowEstimateClause, slowLineCounts, type EstimateUnreliable } from "@boss-man/shared";
 import type { MergeQueueView } from "./merge-queue.js";
 import { PHASE_LABEL, waitedText } from "./merge-queue.js";
 import { faultFixText, type LineFault } from "./line-faults.js";
@@ -69,6 +69,10 @@ export type SlowLine = {
   etaMinutes: number | null;
   /** BOS-2505: the same estimate as a time (ISO): when the last one is expected to land. Null with etaMinutes. */
   etaAt?: string | null;
+  /** BOS-3477: how many tickets the time covers (running checks, those queued for a slot or seat, those on GitHub); the rest of the line has no time. Absent when not known. */
+  covered?: number;
+  /** BOS-3477: the last recorded estimates were off by too much, so etaAt/etaMinutes are null on purpose and the words say so. */
+  unreliable?: EstimateUnreliable | null;
   lastLandedAt: string | null;
   /** What adds capacity, or null when nothing would (every slot is in use, or the install can't tell). */
   advice: string | null;
@@ -108,6 +112,10 @@ export type HealthOpts = {
   faults?: LineFault[] | null;
   /** BOS-2505: when the last ticket of the line is expected to land (epoch ms, from lineClearAt); null/absent when it can't be told yet. */
   clearAt?: number | null;
+  /** BOS-3477: how many tickets clearAt covers (merge-queue.ts counts the ones lineClearAt used). */
+  covered?: number;
+  /** BOS-3477: the recorded estimates' verdict (merge-estimates.ts): set when the last ones were off by more than 15 minutes on average. */
+  estimateUnreliable?: EstimateUnreliable | null;
 };
 
 const fixName = (f: HeldFix) => f.ref ?? `"${f.title}"`;
@@ -231,7 +239,10 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
     // inQueue: the sidebar badge's figure, mergeQueue.inLine (R43: everything on the Merges tab, waiting or running);
     // `waiting` is mergeQueue.forBossMan, only those Boss Man itself has to move.
     const inLine = waiting.length + (view.running ?? []).length;
-    return { state: "over_capacity", waiting: mergeable.length, ...(inLine !== mergeable.length ? { inQueue: inLine } : {}), etaMinutes: eta, etaAt: clearAt === null ? null : new Date(clearAt).toISOString(), lastLandedAt: lastLanded === null ? null : new Date(lastLanded).toISOString(), advice };
+    // BOS-3477: when the last recorded estimates were far off, no time is given at all (the verdict still shows, with the words).
+    const unreliable = opts.estimateUnreliable ?? null;
+    const shown = unreliable ? null : clearAt;
+    return { state: "over_capacity", waiting: mergeable.length, ...(inLine !== mergeable.length ? { inQueue: inLine } : {}), ...(opts.covered !== undefined ? { covered: opts.covered } : {}), ...(unreliable ? { unreliable } : {}), etaMinutes: shown === null ? null : eta, etaAt: shown === null ? null : new Date(shown).toISOString(), lastLandedAt: lastLanded === null ? null : new Date(lastLanded).toISOString(), advice };
   }
   return { state: "healthy" };
 }
@@ -271,7 +282,7 @@ export function startBrakeText(b: StartBrakeOff): string {
 
 /** "Merging, but slowly: ..." as one plain sentence; `clock` turns the last landing into HH:MM (the server uses UTC). */
 export function slowText(s: SlowLine, clock: (iso: string) => string): string {
-  const eta = s.etaAt ? `, the last one expected by about ${clock(s.etaAt)}` : ", no estimate yet";
+  const eta = slowEstimateClause(s, clock);
   const last = s.lastLandedAt ? `, last landed ${clock(s.lastLandedAt)}` : "";
   // R43: the counts in the shared words the web's banner also uses.
   return `Merging, but slowly: ${slowLineCounts(s)}${eta}${last}.${s.advice ? ` ${s.advice}` : ""}`;

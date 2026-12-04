@@ -336,6 +336,18 @@ function PastVersions({ companyId, busy, reloadKey, onPutBack }: { companyId: st
   );
 }
 
+/** The live "N of 6,000" line under the rules editor (BOS-3463). Counts the text the way it is saved: trimmed, one newline per line break. */
+export function RulesCounter({ text, max }: { text: string; max: number }) {
+  const used = text.replace(/\r\n/g, "\n").trim().length;
+  const over = used - max;
+  return (
+    <p className={over > 0 ? "error" : "muted"} style={{ fontSize: 13, margin: "4px 0 0" }} data-testid="rules-counter">
+      {used.toLocaleString("en-US")} of {max.toLocaleString("en-US")}
+      {over > 0 ? `: ${over.toLocaleString("en-US")} too many, shorten it before saving` : ""}
+    </p>
+  );
+}
+
 /** Standing rules (BOS-353): what every agent reads at the start of every run. The owner can edit, clear or undo them here; agents cannot. */
 export function StandingRules({ company, onChanged }: { company: Company; onChanged: () => void }) {
   type Rules = { text: string; by: string | null; at: string | null; max: number };
@@ -368,7 +380,7 @@ export function StandingRules({ company, onChanged }: { company: Company; onChan
   return (
     <Section id="standing-rules-h" title="Standing rules">
       <p className="muted" style={{ fontSize: 14 }}>
-        The rules every agent reads at the start of every run. Your CEO can set them, and so can you; no other agent can change them. They are capped at {rules?.max ?? 2000} characters.
+        The rules every agent reads at the start of every run. Your CEO can set them, and so can you; no other agent can change them. They are capped at {(rules?.max ?? 6000).toLocaleString("en-US")} characters.
       </p>
       {failed ? (
         <p className="muted">Couldn't load the standing rules.</p>
@@ -377,9 +389,11 @@ export function StandingRules({ company, onChanged }: { company: Company; onChan
       ) : open ? (
         <>
           <DraftTextarea draftKey={draftKey} aria-label="Standing rules" value={shown} onChange={(text) => { setShown(text); setKept(text); }} rows={8} style={{ width: "100%", boxSizing: "border-box", fontFamily: "inherit", fontSize: 14 }} />
+          <RulesCounter text={shown} max={rules.max} />
           <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 8 }}>
             <SaveButton
               dirty={shown !== rules.text}
+              disabled={shown.replace(/\r\n/g, "\n").trim().length > rules.max}
               saved={false}
               busy={act.busy}
               onClick={() =>

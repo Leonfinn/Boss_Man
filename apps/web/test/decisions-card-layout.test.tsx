@@ -52,7 +52,8 @@ describe("the line under each button", () => {
     show(decision({ options: ["Approve and merge", "Send it back"], recommendedOption: "Approve and merge", context: { type: "risk_review", ticketId: "t1", builder: "Parsley" } }));
     expect(screen.getByText("Boss Man runs the full check and merges it. If the check fails, it goes back to Parsley, not to you.")).toBeTruthy();
     expect(screen.getByText("It goes back to Parsley with your note. The reviews start again when it comes back.")).toBeTruthy();
-    expect(screen.getByText("Sign-off")).toBeTruthy();
+    // The card's kind tag; the Answered list's Kind filter has a "Sign-off" option too (BOS-3433), so leave options out.
+    expect(screen.getByText("Sign-off", { ignore: "option, script, style" })).toBeTruthy();
     // The note box names the builder and the button that sends it.
     expect(screen.getByLabelText('Note for Parsley, sent with "Send it back"')).toBeTruthy();
   });

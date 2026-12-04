@@ -14,6 +14,7 @@ import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { runCostRepairOnce } from "./services/cost-repair.js";
+import { repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 
 const env = process.env;
@@ -197,6 +198,10 @@ leader.onPromote(async () => {
   // Runs after startBackground() so it never delays or holds up the background loops.
   // A skip is never silent: it raises one CEO card, so the alert ladder is passed too (BOS-3206 review).
   void runCostRepairOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "cost repair failed"));
+  // BOS-3377: once after this ships, cost the runs an unpriced model left at $0 now that its price is known (Ollama
+  // Cloud's table), so an owner's past runs stop reading as free. Guarded by a setting so it runs once; a failure leaves
+  // the guard unset for the next start. Runs after startBackground() so it never delays the loops.
+  void repriceUnpricedRunsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpriced reprice failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.

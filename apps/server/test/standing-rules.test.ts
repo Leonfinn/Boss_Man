@@ -55,6 +55,23 @@ describe("standing rules (BOS-353)", () => {
     }
   });
 
+  // BOS-3463: the cap is 6,000; 5,900 characters (far past the old 2,000) are saved and reach every run whole.
+  it("saves 5,900 characters, shows them whole in the brief, and refuses 6,001 naming the 6,000 limit on the form route and the CEO tool", async () => {
+    const text = Array.from({ length: 62 }, (_, i) => `Rule ${String(i).padStart(2, "0")}: ${"b".repeat(90)}`).join("\n").slice(0, 5900).trim();
+    expect(text.length).toBeGreaterThan(2000);
+    expect((await ctx.req("PUT", `/api/companies/${ctx.company.id}/standing-rules`, { text })).statusCode).toBe(200);
+    expect(await briefFor(ctx.dev.id, "worker")).toContain(text);
+    expect(await briefFor(ctx.ceo.id, "ceo")).toContain(text);
+
+    const tooLong = await ctx.req("PUT", `/api/companies/${ctx.company.id}/standing-rules`, { text: "x".repeat(6001) });
+    expect(tooLong.statusCode).toBe(400);
+    expect(tooLong.json().message).toContain("6000 characters");
+    const ceo = await ctx.mcp(ctx.ceo.id);
+    const viaTool = await ceo.callTool({ name: "standing_rules", arguments: { action: "write", text: "x".repeat(6001) } });
+    expect((viaTool as { isError?: boolean }).isError).toBe(true);
+    expect(textOf(viaTool)).toContain("6000 characters");
+  });
+
   it("shows the text, last editor and time on the settings route", async () => {
     await ctx.req("PUT", `/api/companies/${ctx.company.id}/standing-rules`, { text: "Be kind." });
     const got = (await ctx.req("GET", `/api/companies/${ctx.company.id}/standing-rules`)).json() as { text: string; by: string | null; at: string | null; max: number };

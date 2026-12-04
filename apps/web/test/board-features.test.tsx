@@ -154,7 +154,7 @@ describe("board lanes", () => {
     const strip = await screen.findByRole("link", { name: /2 tasks are waiting on you/ });
     expect(strip.textContent).toContain("Needs your sign-off");
     expect(strip.getAttribute("href")).toBe("#your-review");
-    const agent = screen.getByRole("region", { name: "Awaiting review" });
+    const agent = screen.getByRole("region", { name: "In review" });
     expect(within(agent).getByText("Agent still reviewing")).toBeTruthy();
     expect(within(agent).queryByText("Needs your sign-off")).toBeNull();
     // BOS-667: approved work only waiting to merge is in its own lane, not counted as awaiting review.

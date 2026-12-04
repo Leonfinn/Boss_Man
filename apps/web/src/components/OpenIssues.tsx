@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { actsNext } from "@boss-man/shared";
 import { api } from "../api";
 import { buildCsv, download } from "../csv";
 import { hashQuery, usePoll } from "../hooks";
@@ -22,14 +23,15 @@ export type OpenIssue = {
   openedAt: string;
 };
 
-const HOLDER: Record<OpenIssue["holder"], string> = { scrum_master: "the Scrum Master", ceo: "the CEO", owner: "you" };
-const HOLDER_CSV: Record<OpenIssue["holder"], string> = { scrum_master: "Scrum Master", ceo: "CEO", owner: "you" };
+// BOS-3447: who has the warning is actsNext's answer for the rung it is on; the page words nothing of its own.
+const holderLabel = (h: OpenIssue["holder"]): string => actsNext({ open: true, rung: h, viewer: "owner" }, new Date()).label;
+const holderCsv = (h: OpenIssue["holder"]): string => holderLabel(h).replace(/^the /, "");
 
 /** The warnings as a spreadsheet: one row each, in the order shown. */
 export function openIssuesCsv(rows: OpenIssue[]): string {
   return buildCsv(
     ["ticket", "title", "warning", "with", "since", "done so far", "next", "next at"],
-    rows.map((i) => [i.ticketRef ?? "", i.ticketTitle, i.warning, HOLDER_CSV[i.holder], i.since, i.done.map((d) => `${d.label} at ${d.at}: ${d.reason}`).join("; "), i.nextText, i.nextAt ?? ""]),
+    rows.map((i) => [i.ticketRef ?? "", i.ticketTitle, i.warning, holderCsv(i.holder), i.since, i.done.map((d) => `${d.label} at ${d.at}: ${d.reason}`).join("; "), i.nextText, i.nextAt ?? ""]),
   );
 }
 
@@ -81,7 +83,7 @@ export function OpenIssues({ companyId }: { companyId: string }) {
                   {issue.warning}
                 </span>
               </div>
-              <p style={{ margin: "4px 0" }}>With {HOLDER[issue.holder]} since {when(issue.since)}.</p>
+              <p style={{ margin: "4px 0" }}>With {holderLabel(issue.holder)} since {when(issue.since)}.</p>
               <p style={{ margin: "4px 0" }}>
                 Done so far: {issue.done.length ? issue.done.map((d) => `${d.label} at ${when(d.at)}: ${d.reason}`).join("; ") : "nothing yet."}
               </p>

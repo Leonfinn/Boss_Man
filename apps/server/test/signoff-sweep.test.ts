@@ -427,21 +427,21 @@ describe("a signed-off head may only sit in review (BOS-1879)", () => {
     await c.signedOffCard(t.id, "b".repeat(40));
     const client = await c.mcp(c.worker.id);
     // In review a check may be booked; the move out is refused.
-    expect(textOf(await client.callTool({ name: "schedule_check", arguments: { ticketId: t.id, note: "poll", inMinutes: 60 } }))).not.toContain(OUT);
+    expect(textOf(await client.callTool({ name: "schedule_check", arguments: { ticketId: t.id, note: "poll", outside: "an outside service", inMinutes: 60 } }))).not.toContain(OUT);
     const v = (await c.row(t.id)).version;
     const out = await client.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "in_progress", expected_version: v } });
     expect(textOf(out)).toContain(OUT);
     expect((await c.row(t.id)).systemState).toBe("review");
     // Outside review a booked check is refused (polling only makes it look active).
     await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, t.id));
-    expect(textOf(await client.callTool({ name: "schedule_check", arguments: { ticketId: t.id, note: "poll", inMinutes: 60 } }))).toContain(OUT);
+    expect(textOf(await client.callTool({ name: "schedule_check", arguments: { ticketId: t.id, note: "poll", outside: "an outside service", inMinutes: 60 } }))).toContain(OUT);
     await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
     const blocked = await client.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "blocked", summary: "waiting", blocked_until: new Date(Date.now() + 3_600_000).toISOString(), expected_version: v } });
     expect(textOf(blocked)).toContain(OUT);
     // A signed-off card for another commit does not cover the head: the move is allowed.
     const t2 = await c.approvedHighRisk();
     await c.signedOffCard(t2.id, "9".repeat(40));
-    const ok = await client.callTool({ name: "schedule_check", arguments: { ticketId: t2.id, note: "poll", inMinutes: 60 } });
+    const ok = await client.callTool({ name: "schedule_check", arguments: { ticketId: t2.id, note: "poll", outside: "an outside service", inMinutes: 60 } });
     expect(textOf(ok)).not.toContain(OUT);
   });
 

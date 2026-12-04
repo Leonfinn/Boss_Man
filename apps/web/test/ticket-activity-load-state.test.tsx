@@ -4,6 +4,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TicketActivity } from "../src/components/TicketActivity";
+import { waitMs } from "./load-scaled-wait";
 
 Element.prototype.scrollIntoView = () => {};
 afterEach(() => {
@@ -34,7 +35,7 @@ describe("ticket Activity load states (BOS-2278)", () => {
     server({ messages: "hang", runs: "ok" });
     render(<TicketActivity ticketId="t-hang" assignee="Engineer" />);
     // The Loader shows its label after its own delay (about 1 s); this is a deadline, not a speed limit.
-    await screen.findByText(/Loading the conversation/, undefined, { timeout: 5000 });
+    await screen.findByText(/Loading the conversation/, undefined, { timeout: waitMs() });
     expect(screen.queryByText(/No activity yet/)).toBeNull();
   });
 

@@ -22,7 +22,9 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
     limits,
 
     async onReport(runner: { id: string; companyId: string }, report: DiskReport, at: Date) {
-      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at }).where(eq(runners.id, runner.id));
+      // BOS-3455: the folder sizes ride on only some reports; a report without them keeps the last ones.
+      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders } : undefined;
+      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders }).where(eq(runners.id, runner.id));
 
       // Release worktrees whose ticket is long done, or gone.
       const ids = report.tickets.map((t) => t.ticketId);

@@ -1,6 +1,6 @@
 // Starter rules (BOS-3259, from the BOS-3229 spec): the habits that came from real failures, shipped as built-in
 // guidance every agent reads, like the four built-in rules (built-in-rules.ts). They are not the company's own
-// standing rules, so they don't use its 2,000-character rules box and the owner doesn't have to write them.
+// standing rules, so they don't use its 6,000-character rules box and the owner doesn't have to write them.
 // Generic wording only: no company, agent, ticket-number or script names, so they hold for any company and repo.
 import { BUILT_IN_RULES } from "./built-in-rules.js";
 import { DEFAULT_TOGGLES, type PurposeToggles } from "./purpose.js";

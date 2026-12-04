@@ -9,6 +9,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, decisions, notifications, quotaSamples, runners, runs, tickets, wakes, watchdogActions } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { alertLadder, type Ladder } from "../src/services/alert-ladder.js";
+import { mergeContext } from "../src/services/decision-context.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 const clients: Client[] = [];
@@ -352,6 +353,22 @@ describe("the alert ladder (BOS-64)", () => {
     await ctx.alerts.sweep();
     expect(await queue()).toContain(d.id);
     expect(await team()).toEqual([]);
+  });
+
+  // BOS-3447: who the list names comes from actsNext. While the CEO's plan stands the line carries the plan time; once the time
+  // passes, or the alert has moved on, it is the holder alone again.
+  it("being handled: a standing CEO plan shows its time, and the line goes back to the holder when the time passes", async () => {
+    await ctx.switchOn();
+    const d = (await ownerRaise())!;
+    ctx.advance(31);
+    await ctx.alerts.sweep();
+    const team = async () => ((await ctx.req("GET", "/api/decisions/with-team")).json() as Array<{ id: string; holder: string; plan?: string | null }>).find((t) => t.id === d.id);
+    expect(await team()).toMatchObject({ holder: "the CEO", plan: null });
+    const planBy = new Date(ctx.now().getTime() + 20 * 60_000);
+    await ctx.db.update(decisions).set({ context: mergeContext({ ladder: { ...(await ladderOf(d.id)).ladder, planBy: planBy.toISOString(), planRung: "ceo" } }) }).where(eq(decisions.id, d.id));
+    expect((await team())?.plan).toBe(`The CEO plans to act by ${planBy.toISOString().slice(11, 16)} UTC.`);
+    ctx.advance(21);
+    expect(await team()).toMatchObject({ holder: "the CEO", plan: null });
   });
 
   it("being handled: shows the alert's owner line, or its own first line whole, never cut at 300 (BOS-3075)", async () => {

@@ -47,7 +47,7 @@ function answer(p: string): unknown {
   if (p === "/api/devices") return [];
   if (p === "/api/funding-sources") return [];
   if (p === "/api/companies/c1/projects") return [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false }];
-  if (p === "/api/companies/c1/standing-rules") return { text: RULES, by: "CEO", at: now(), max: 2000 };
+  if (p === "/api/companies/c1/standing-rules") return { text: RULES, by: "CEO", at: now(), max: 6000 };
   if (p === "/api/companies/c1/chapters") return [];
   if (p === "/api/companies/c1/retro-settings") return { hasPm: false, nextAt: null, finishedSince: 0 };
   if (p === "/api/companies/c1/merge-queue") return { waitingCount: 0, stuckCount: 0 };

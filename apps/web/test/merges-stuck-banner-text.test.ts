@@ -183,6 +183,18 @@ describe("slowText", () => {
     );
   });
 
+  it("BOS-3477: says the time covers only the tickets Boss Man handles, and the rest of the line has no time yet", () => {
+    expect(slowText({ ...base, waiting: 3, inQueue: 10, covered: 3, etaMinutes: 43, etaAt })).toBe(
+      `Merging, but slowly: 3 for Boss Man to merge (10 in the merge line; the rest are merging now or with an agent or you), the last one Boss Man is checking or merging expected by about ${clock(etaAt)}; the other 7 are still in review or with an agent or you, so no time for those yet.`,
+    );
+  });
+
+  it("BOS-3477: after estimates that were far off it gives no time, and says so", () => {
+    expect(slowText({ ...base, waiting: 3, covered: 3, unreliable: { count: 10, avgGapMin: 23 } })).toBe(
+      "Merging, but slowly: 3 for Boss Man to merge, no reliable estimate yet (the last 10 were off by 23 min on average).",
+    );
+  });
+
   it("leaves the merge-line note out when nothing extra is in the line", () => {
     expect(slowText({ ...base, inQueue: 17 })).toBe("Merging, but slowly: 17 for Boss Man to merge, no estimate yet.");
     expect(slowText({ ...base, inQueue: 5 })).toBe("Merging, but slowly: 17 for Boss Man to merge, no estimate yet.");

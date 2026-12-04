@@ -92,6 +92,25 @@ export function starterJobsService(db: Db, deps: StarterJobsDeps) {
       return { made };
     },
 
+    /** The starter jobs this company already has a record for (BOS-3265), with the ticket each made. */
+    async made(companyId: string): Promise<Map<StarterJobKey, string | null>> {
+      const out = new Map<StarterJobKey, string | null>();
+      for (const job of STARTER_JOBS) {
+        const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, claimKey(companyId, job.key)));
+        if (row) out.set(job.key, (row.value as { ticketId?: string | null }).ticketId ?? null);
+      }
+      return out;
+    },
+
+    /**
+     * Undoes one job the checklist started (BOS-3265): the standing ticket stops reopening and is cancelled, and the
+     * company's record is freed so the job can be started again from the checklist. The log page is left as it is.
+     */
+    async undo(companyId: string, key: StarterJobKey, ticketId: string | null): Promise<void> {
+      if (ticketId) await deps.work.updateTicket(ticketId, { recurSchedule: null, state: "done", outcome: "cancelled" });
+      await db.delete(settings).where(eq(settings.key, claimKey(companyId, key)));
+    },
+
     /** The weekly cock-ups review goes to the senior developer once one is hired, if the CEO still holds it. */
     async handOverCockUps(companyId: string, team?: Team) {
       const members = team ?? (await db.select({ id: agents.id, role: agents.role, template: agents.template }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt))));

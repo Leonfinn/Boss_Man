@@ -7,7 +7,6 @@ import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions, fundingSources, runners, runs } from "../src/db/schema.js";
-import { unpricedGoneReason } from "../src/services/cost-check.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -69,15 +68,10 @@ describe("the unpriced-model fault, from a run's end", () => {
     expect(await c.faults()).toHaveLength(2);
   });
 
-  it("raises for a Synthetic plan's unpriced model too, and the card closes when the model gets a price (criterion 2)", async () => {
+  it("raises nothing for a Synthetic plan's unpriced model, since it is tracked by its allowance % (BOS-3424)", async () => {
     const c = (ctx = await setup());
     const [plan] = await c.db.insert(fundingSources).values({ name: "Synthetic plan", kind: "subscription", provider: "synthetic" }).returning();
     await c.endRun(plan!.id, "kimi-k3.1-pro");
-    const [card] = await c.faults();
-    expect(card!.status).toBe("open");
-    // Boss Man learns a price: the same condition now reads as met, so the clearing pass closes the card.
-    const cond = (card!.context as { clearWhen: Array<{ fundingSourceId: string; model: string; sourceKind: string }> }).clearWhen[0]!;
-    expect(await unpricedGoneReason(c.db, cond)).toBeNull();
-    expect(await unpricedGoneReason(c.db, { ...cond, model: "claude-sonnet-5-5" })).toMatch(/now has a price/);
+    expect(await c.faults()).toHaveLength(0);
   });
 });

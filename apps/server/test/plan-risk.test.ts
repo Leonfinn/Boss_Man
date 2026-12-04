@@ -9,7 +9,7 @@ import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 vi.hoisted(() => { process.env.BOSSMAN_CHECK_JOB_POLL_MS = "20"; });
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, deploys, deployTargets, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, deploys, deployTargets, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
 
@@ -65,7 +65,8 @@ async function setup(opts: { listen?: boolean; answers?: { verify?: (command: st
 
 // BOS-3339: every plan opens with the planner's plain words, or the plan door sends it back.
 const SUMMARY = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.";
-const PLAN = `${SUMMARY}\n\n1. Read the limiter.\n2. Add the window test.`;
+// BOS-3491: and the outcome-first-design skill's Outcome line straight after it.
+const PLAN = `${SUMMARY}\n\nOutcome: When this works, the owner sees fewer slow moments under a burst.\n\n1. Read the limiter.\n2. Add the window test.`;
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
 
 describe("the plan door needs a plain-words summary (BOS-3339, DR-086)", () => {
@@ -107,6 +108,27 @@ describe("the plan door needs a plain-words summary (BOS-3339, DR-086)", () => {
       expect(c.sent[1]).toMatchObject({ type: "permission.decide", verdict: "deny" });
     }
     expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(0);
+  });
+
+  it("sends back a plan with a good summary but no Outcome line, naming the skill and the block's first lines (BOS-3491)", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true });
+    const runId = await present(c, t.id, `${SUMMARY}\n\n1. Read the limiter.`, "o1");
+    expect(c.sent.map((x) => x.type)).toEqual(["run.message", "permission.decide"]);
+    const text = (c.sent[0] as { text: string }).text;
+    expect(text).toContain('no line starting "Outcome:"');
+    expect(text).toContain("outcome-first-design skill");
+    expect(text).toContain("## Outcome check\nOutcome: When this works, the owner …");
+    expect(text).toContain("present the plan again with ExitPlanMode");
+    expect(c.sent[1]).toMatchObject({ runId, requestId: "o1", verdict: "deny" });
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(0);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.plan).toBeNull();
+    // The ticket's history says what was missing, in plain words.
+    const rows = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "plan_summary_refused")));
+    expect(rows.map((r) => r.summary)).toEqual([expect.stringContaining("no Outcome line")]);
+    // The short form for a change the owner does not see is enough.
+    await present(c, t.id, `${SUMMARY}\n\nOutcome: no visible change\n\n1. Read the limiter.`, "o2");
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(1);
   });
 
   it("raises the card with the summary stored on it, and tells the CEO the planner's words", async () => {
@@ -198,7 +220,7 @@ describe("plan-first tickets (R40)", () => {
     await c.db.update(tickets).set({ plan: PLAN, planApprovedAt: at }).where(eq(tickets.id, t.id));
     const runId = randomUUID();
     await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId: t.id });
-    await c.emit({ type: "run.permission_request", runId, requestId: "k1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: `${SUMMARY}\n\nA different plan.` });
+    await c.emit({ type: "run.permission_request", runId, requestId: "k1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: `${SUMMARY}\n\nOutcome: no visible change.\n\nA different plan.` });
     const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
     c.sent.length = 0;
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Keep planning" });

@@ -19,7 +19,8 @@ A zip, `<company-slug>.bossman.zip`, with a `manifest.json` (`format: "bossman-c
 
 | Part | Files | Always? |
 |---|---|---|
-| Company | `company.json`: name, mission, review policy, goal-check interval, whether the owner approves engagements, ticket prefix, standing rules, and whether the watchdog is on | yes |
+| Company | `company.json`: name, mission, review policy, goal-check interval, whether the owner approves engagements, ticket prefix, standing rules, and the watchdog's switch and limits (BOS-3464) | yes |
+| Lasting notes | `agent-notes.json` (BOS-3464): each agent's notes (title, text, why, source, review-by day), each naming its agent by folder name, name and role. Never the ticket, run or requesting agent a note came from | yes |
 | Agents | `agents/<slug>/agent.json` (name, role, title, template, duty, reports-to, agent kind, model) and `agents/<slug>/INSTRUCTIONS.md`, plus `avatar.*` if uploaded | yes |
 | Skills | `skills/<name>/…`, the full folder as stored, plus `skills.json` (source, pin, pack, and which agents have each skill) | yes |
 | Projects | `projects/<slug>/project.json`: repo URL, default branch, checks, landing, caps, columns, review-policy override | yes |
@@ -47,6 +48,10 @@ The company's own settings (BOS-2242) travel in `settings.json` (always written;
 | Commit and PR message templates | `gitTemplates` (`commit`, `pr`) | As in the package, with the same length limits as the form. The preview and checklist print each template in full, because agents get it as an instruction on every commit and PR |
 | Who runs workflow retros | `retroAgent`: the agent's folder name, like `reportsTo` | Pointed at the new agent; if that agent isn't in the package the default runs them, and the checklist says so |
 | Second opinion on permission cards | `secondOpinion`: address, model and the key's secret **name** (never its value or id) | Always **switched off**, with the address and model filled in, since it can allow cards; the checklist says to check it and switch it on in Settings → Permissions → Second opinion. Secrets are server-wide and the package names both the address and the secret, so an existing secret with that name is picked only when this server already sends it to the same host (another company's second opinion or wiki search); the preview then says which secret goes to which host. A name that matches but a host that doesn't leaves the key unpicked, and the checklist names the secret and the host so the owner can pick it on purpose. No secret by that name: the checklist says to add it |
+
+**The way of working (BOS-3464).** Code: `apps/server/src/services/company-way-of-working.ts`.
+- *Lasting notes.* A note goes onto the package agent with the same name and role (the one in its own folder when two share both). It is held to the owner's own limits (20 per agent, title 80, text 500, why 300 characters, no repeated title, no password or key). A note that fails any of that, or whose agent isn't in the package, is **skipped**: it is named in the preview's warnings, in the import checklist and in the import reply's `notesSkipped`, and is never given to another agent. `notesCame` counts those kept. A package without `agent-notes.json` imports as before.
+- *Watchdog limits.* Every limit comes in if it is inside the range the Settings → Watchdog form allows; one outside it keeps its default and the checklist names it. The switch, rehearsal (record-only) mode and the progress contract are safeguards: the package may tighten them, never loosen them, so a new company has the watchdog on, rehearsal off and the progress contract on whatever the package says. A package that only has the switch imports with the default limits.
 
 The preview lists one line per setting. A setting the package holds in a shape Boss Man can't use is left out with a warning, and the default is used. Left out on purpose: the weekly summary's email address (personal data; the mail server is set up per server), the model lists the runner observed, and alert and once-only marker keys.
 

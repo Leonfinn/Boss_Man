@@ -8,10 +8,13 @@ import type { BoardTicket } from "../api";
 
 type LaneTicket = Pick<BoardTicket, "systemState" | "goLiveWaiting" | "countedWithParent">;
 
-const counts = (tickets: ReadonlyArray<LaneTicket>) => ({
+/** The lane's two counts (BOS-2934): one rule for the heading, the counts line, the Board strip and the Report readout. */
+export const watchLaneCounts = (tickets: ReadonlyArray<LaneTicket>) => ({
   goLive: tickets.filter((t) => watchGroup(t) === "go-live").length,
   watching: tickets.filter((t) => watchGroup(t) === "watching").length,
 });
+
+const counts = watchLaneCounts;
 
 /**
  * The lane's hint under the counts. BOS-3159: one line, so the first card shows without scrolling on a phone; the rest

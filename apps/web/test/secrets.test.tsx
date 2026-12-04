@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Secrets } from "../src/pages/Secrets";
 import { Credentials } from "../src/pages/Settings";
+import { waitMs } from "./load-scaled-wait";
 
 afterEach(() => {
   cleanup();
@@ -38,7 +39,7 @@ describe("secrets page", () => {
     let release: (r: Response) => void = () => {};
     vi.stubGlobal("fetch", vi.fn((url: string) => (url === "/api/secrets" ? new Promise<Response>((res) => (release = res)) : Promise.resolve(json([])))));
     render(<Secrets companies={[company]} companyId="c1" />);
-    expect(await screen.findByText(/Loading the stored secrets/, undefined, { timeout: 4000 })).toBeTruthy();
+    expect(await screen.findByText(/Loading the stored secrets/, undefined, { timeout: waitMs() })).toBeTruthy();
     expect(screen.queryByText(/No secrets yet/)).toBeNull();
     release(json([]));
     expect(await screen.findByText(/No secrets yet/)).toBeTruthy();
@@ -68,7 +69,7 @@ describe("secrets page", () => {
     let release: (r: Response) => void = () => {};
     vi.stubGlobal("fetch", vi.fn((url: string) => (url === "/api/companies/c1/grants" ? new Promise<Response>((res) => (release = res)) : Promise.resolve(json([])))));
     render(<Credentials company={company} />);
-    expect(await screen.findByText(/Loading the credentials/, undefined, { timeout: 4000 })).toBeTruthy();
+    expect(await screen.findByText(/Loading the credentials/, undefined, { timeout: waitMs() })).toBeTruthy();
     expect(screen.queryByText(/No credentials yet/)).toBeNull();
     release(json([]));
     expect(await screen.findByText(/No credentials yet/)).toBeTruthy();
@@ -111,7 +112,7 @@ describe("secrets page", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Stored one/ }));
     expect(await screen.findByText(/Couldn't load who gets this secret/)).toBeTruthy();
     // The Loader prints its words only after LOADER_DELAY_MS (1 s), so wait past that, with a deadline.
-    expect(await screen.findByText(/Loading the recent use/, undefined, { timeout: 5000 })).toBeTruthy();
+    expect(await screen.findByText(/Loading the recent use/, undefined, { timeout: waitMs() })).toBeTruthy();
     expect(screen.queryByText(/Not granted to any company/)).toBeNull();
     expect(screen.queryByText(/No run has been given it yet/)).toBeNull();
     failGrants = false;

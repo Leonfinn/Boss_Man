@@ -42,7 +42,8 @@ async function setup() {
   const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
   const board = async () => ((await req("GET", `/api/projects/${project.id}/board`)).json() as { columns: { tickets: { id: string; wipExempt?: string | null }[] }[] }).columns.flatMap((c) => c.tickets);
   const switchOn = async () => {
-    const r = await req("PATCH", `/api/companies/${company.id}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true });
+    // Read through the Scrum Master's hand-off, so Boss Man's own fixed steps (BOS-3448) are off here.
+    const r = await req("PATCH", `/api/companies/${company.id}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true, fixedSteps: false });
     expect(r.statusCode).toBe(200);
   };
   const smWakes = () => db.select().from(wakes).where(and(eq(wakes.agentId, sm.id), eq(wakes.reason, WATCHDOG_REASON)));

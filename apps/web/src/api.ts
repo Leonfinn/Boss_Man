@@ -171,7 +171,7 @@ export type AdvisedDecision = {
   withdrawn?: { by: string; note: string; /** The closed-card notice a card Boss Man closed by itself left (BOS-740). */ notice?: string; /** A plan card a newer plan replaced (BOS-1219): the newer card, its author (null if unknown) and when. */ newer?: { id: string; author: string | null; at: string } };
 };
 /** BOS-3075: `question` is the card's first line, written to the team; `ownerLine`, when the alert has one, is written to the owner. */
-export type TeamAlert = { id: string; companyId: string; question: string; ownerLine?: string | null; holder: string; since: string };
+export type TeamAlert = { id: string; companyId: string; question: string; ownerLine?: string | null; holder: string; /** BOS-3447: actsNext's plan line while the holder's plan stands ("The CEO plans to act by 14:30 UTC."); absent from an older server. */ plan?: string | null; since: string };
 /** A card Boss Man closed by itself in the last couple of hours (BOS-739): the notice, and the steps it showed. */
 export type ClosedNotice = {
   /** "closed": Boss Man closed it by its own check (its ticket finished, a plan approved elsewhere; BOS-1691). */
@@ -391,6 +391,11 @@ export type BoardTicket = Omit<Ticket, "plan"> & { hasPlan: boolean };
 export type Board = { project: Project; workingAgents: number; withoutTicket: UnticketedRun[]; otherProjects?: OtherProjectRun[]; /** All done tickets in the project; the board sends only the newest unless asked for all. */ doneTotal?: number; columns: Array<{ id: string; name: string; systemState: string; wipLimit: number | null; tickets: BoardTicket[] }> };
 
 export type FundingSource = { id: string; name: string; kind: string; provider: string; monthlyGrantMicros: number | null; cycleAnchor?: string | null; quotaHoldAt?: number; quotaOverage?: "pause" | "urgent" | "all"; quotaDisabledWindows?: string[]; secretId?: string | null; fallbackRank?: number | null };
+/**
+ * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,
+ * with the breakdown shown under it, so the figure checks out against the plan's usage % and list price.
+ */
+export type TokenBreakdown = { total: number; input: number; output: number; cacheRead: number; cacheWrite: number };
 export type FundingStatus = {
   source: FundingSource;
   credit: { grantMicros: number; spentMicros: number; remainingMicros: number; fractionUsed: number; cycleStart: string; cycleEnd: string } | null;
@@ -424,25 +429,25 @@ export type FundingStatus = {
     /** Seconds since the reading was taken from the provider. */
     ageSeconds: number;
   } | null;
-  /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). */
-  daily: Array<{ day: string; runs: number; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
+  daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
-  notRecorded?: { runs: number; tokens: number };
-  /** The last 7 days per company, biggest first. */
-  byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: number; costMicros: number }>;
-  /** The last 7 days by agent and by project: plan tokens, pay-as-you-go spend and share of the source's total. */
+  notRecorded?: { runs: number; tokens: TokenBreakdown };
+  /** The last 7 days per company, biggest first; `tokens` is all four kinds (BOS-3425). */
+  byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: TokenBreakdown; costMicros: number }>;
+  /** The last 7 days by agent and by project: plan tokens (all four kinds), pay-as-you-go spend and share of the source's total. */
   whoUsedIt?: {
     days: number;
-    totalTokens: number;
+    totalTokens: TokenBreakdown;
     totalMicros: number;
-    agents: Array<{ id: string | null; name: string; tokens: number; costMicros: number; share: number; engagement: boolean }>;
-    agentsOthers?: { tokens: number; costMicros: number; share: number; count: number } | null;
-    projects: Array<{ id: string | null; name: string; company: string | null; tokens: number; costMicros: number; share: number; engagement: boolean }>;
-    projectsOthers?: { tokens: number; costMicros: number; share: number; count: number } | null;
+    agents: Array<{ id: string | null; name: string; tokens: TokenBreakdown; costMicros: number; share: number; engagement: boolean }>;
+    agentsOthers?: { tokens: TokenBreakdown; costMicros: number; share: number; count: number } | null;
+    projects: Array<{ id: string | null; name: string; company: string | null; tokens: TokenBreakdown; costMicros: number; share: number; engagement: boolean }>;
+    projectsOthers?: { tokens: TokenBreakdown; costMicros: number; share: number; count: number } | null;
     /** Boss Man's own calls outside an agent run (BOS-3334), by what made them: wiki embeddings, the second opinion. */
-    bossCalls?: Array<{ caller: string; label: string; tokens: number; costMicros: number; share: number }>;
+    bossCalls?: Array<{ caller: string; label: string; tokens: TokenBreakdown; costMicros: number; share: number }>;
   };
   /** The last 8 weeks, newest first: plan use at each reset, spend and the times work was held for this source's quota. */
   weeks?: Array<{
@@ -462,7 +467,14 @@ export type FundingStatus = {
 };
 export type BudgetRow = {
   policy: { id: string; scopeKind: string; scopeId: string; windowKind: string; limitMicros: number; onLimit: string };
-  status: { usedMicros: number; limitMicros: number; fractionUsed: number; state: string };
+  status: {
+    usedMicros: number;
+    limitMicros: number;
+    fractionUsed: number;
+    state: string;
+    /** Runs in the window whose model has no price, so their cost isn't counted (BOS-3382). Empty when all are priced. */
+    unpriced?: { runs: number; models: string[] };
+  };
 };
 export type ActiveRun = RunRow;
 

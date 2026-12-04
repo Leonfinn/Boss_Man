@@ -100,6 +100,21 @@ describe("decision queue", () => {
     expect(screen.queryByText("Skills:", { exact: false })).toBeNull();
   });
 
+  it("says what numbered cards are without a hover, and that they come before newest first (BOS-3433)", () => {
+    const cards = [
+      // Two unrelated kinds: a Boss Man update and a newsletter to-do.
+      decision({ id: "o1", step: 1, kind: "approval", question: "Update Boss Man.", options: ["Deploy", "Not now"], recommendedOption: "Deploy", context: { type: "self_deploy", target: "server" }, createdAt: new Date(Date.now() - 3_600_000).toISOString() }),
+      decision({ id: "o2", step: 2, kind: "question", question: "Send the newsletter.", options: ["Done", "Not yet"], recommendedOption: "Done", context: { type: "question", steps: ["Open the mail tool and press Send."] }, createdAt: new Date(Date.now() - 7_200_000).toISOString() }),
+      decision({ id: "n1", question: "A newer card." }),
+    ];
+    render(<Decisions decisions={cards} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getAllByTestId("step-tag").map((t) => t.textContent)).toEqual(["Do in order: 1", "Do in order: 2"]);
+    // The meaning is on screen (touch screens show no title), and says they are separate jobs.
+    expect(screen.getAllByTestId("step-tag").every((t) => !t.getAttribute("title"))).toBe(true);
+    expect(screen.getByTestId("step-order-note").textContent).toContain("They are separate jobs");
+    expect(screen.getByText(`3 need you in ${company.name}, the 2 cards to do in order first, then newest first.`, { exact: false })).toBeTruthy();
+  });
+
   it("shows the score, what it blocks and the recommendation, and answers with one click", async () => {
     const fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
     vi.stubGlobal("fetch", fetch);

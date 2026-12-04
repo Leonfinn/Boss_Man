@@ -3,13 +3,13 @@
 // asked, the wiki and tickets. Never in it: secret values or hints, owner login, runs, costs.
 import { and, asc, eq, inArray, isNull, ne } from "drizzle-orm";
 import { strToU8, zipSync } from "fflate";
-import { readWatchdogSettings } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { liveTagOf, type TargetRules } from "./deploys.js";
 import { readingsFor } from "./key-result-readings.js";
 import { agentAvatars, agentSkills, agents, companies, deployTargets, policyRules, features, keyResults, mcpServers, milestones, objectives, projects, secretGrantAgents, secretGrants, secrets, skills, ticketDependencies, ticketMessages, tickets, wikiPages, workflowColumns } from "../db/schema.js";
 import { liveWikiPage, slugify } from "./wiki.js";
 import { exportSettings } from "./company-settings-package.js";
+import { AGENT_NOTES_FILE, exportAgentNotes, exportWatchdog } from "./company-way-of-working.js";
 
 export const EXPORT_FORMAT = "bossman-company/1";
 export type ExportOptions = { wiki: boolean; tickets: "none" | "open" | "all" };
@@ -34,9 +34,9 @@ export async function exportCompany(db: Db, companyId: string, opts: ExportOptio
   if (!c) return null;
   const files: Record<string, Uint8Array> = {};
 
-  // The watchdog's switch travels with the company (BOS-762), so a package can ask for it and the
-  // import can say in plain words when it kept it on anyway. Its limits are left out and take the defaults.
-  files["company.json"] = json({ name: c.name, mission: c.mission, reviewPolicy: c.reviewPolicy, goalCheckDays: c.goalCheckDays, ownerApprovesEngagements: c.ownerApprovesEngagements, ticketPrefix: c.ticketPrefix, ...(c.standingRules?.trim() ? { standingRules: c.standingRules } : {}), watchdog: { enabled: readWatchdogSettings(c.watchdog).enabled } });
+  // The watchdog's switch travels with the company (BOS-762), so a package can ask for it and the import can say in plain
+  // words when it kept it on anyway. Its limits travel too (BOS-3464); an older package without them takes the defaults.
+  files["company.json"] = json({ name: c.name, mission: c.mission, reviewPolicy: c.reviewPolicy, goalCheckDays: c.goalCheckDays, ownerApprovesEngagements: c.ownerApprovesEngagements, ticketPrefix: c.ticketPrefix, ...(c.standingRules?.trim() ? { standingRules: c.standingRules } : {}), watchdog: exportWatchdog(c.watchdog) });
 
   // Agents, by a folder name other files refer to them by.
   const team = await db.select().from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt))).orderBy(asc(agents.createdAt));
@@ -151,6 +151,9 @@ export async function exportCompany(db: Db, companyId: string, opts: ExportOptio
   // The company's own choices kept in the settings table (BOS-2242): agent approvals, git templates, the retro agent and
   // the second opinion. The second opinion's key travels by its secret's name only.
   files["settings.json"] = json(await exportSettings(db, companyId, agentSlug));
+
+  // Each agent's lasting notes (BOS-3464), by the agent's folder name, name and role; the import puts them back on the same agent.
+  files[AGENT_NOTES_FILE] = json(await exportAgentNotes(db, team, agentSlug));
 
   if (opts.wiki) {
     const pages = await db.select().from(wikiPages).where(and(eq(wikiPages.companyId, companyId), liveWikiPage)).orderBy(asc(wikiPages.slug));

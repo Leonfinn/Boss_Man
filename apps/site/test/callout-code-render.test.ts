@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { readGuides } from "../scripts/build.mjs";
 import { renderMarkdown } from "../scripts/markdown.mjs";
 
@@ -33,10 +33,11 @@ afterAll(async () => {
   await browser?.close();
 });
 
-const pageHtml = (source, file) => {
-  const { html } = renderMarkdown(source, { name: file, repo: "https://github.com/o/r" });
-  return `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="wrap guide"><main id="main" class="g-main">${html}</main></div></body></html>`;
-};
+// The page shell (the site's stylesheet and the guide's wrapper) is loaded once per width; each guide's HTML is then
+// swapped into <main> (BOS-3502). Loading a whole document 37 times per width made a starved GitHub machine time out
+// at the limit below (run 47237936402); the layout measured is the same, since the styles and wrapper don't change.
+const shellHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="wrap guide"><main id="main" class="g-main"></main></div></body></html>`;
+const guideHtml = (source, file) => renderMarkdown(source, { name: file, repo: "https://github.com/o/r" }).html;
 
 // Runs in the page: every code block in a callout, and its callout, measured against the callout's own edge.
 const measure = () => {
@@ -53,13 +54,25 @@ const measure = () => {
 };
 
 describe.skipIf(!browser)("Code blocks stay inside their callout on every guide (BOS-3065)", () => {
+  // Where the walk is. A timeout alone says only "timed out in 30000ms" (run 47237936402 gave no more); this puts the
+  // step it was stuck at in the log, so the next one shows whether the browser, a page load or one guide stalled.
+  let step = "";
+  afterEach((ctx) => {
+    if (ctx.task.result?.state === "fail") console.error(`callout-code-render: failed or timed out at: ${step}`);
+  });
   for (const width of [1440, 390]) {
     it(`${width}px: every code block in a callout sits inside its box`, async () => {
+      step = `${width}px: opening a page`;
       const page = await browser.newPage({ viewport: { width, height: 900 } });
       try {
         let sawCode = 0;
+        step = `${width}px: loading the page shell`;
+        await page.setContent(shellHtml, { waitUntil: "load" });
         for (const guide of guides) {
-          await page.setContent(pageHtml(guide.source, guide.file), { waitUntil: "load" });
+          step = `${width}px: ${guide.file}`;
+          await page.evaluate((html) => {
+            document.getElementById("main").innerHTML = html;
+          }, guideHtml(guide.source, guide.file));
           sawCode += await page.evaluate(() => document.querySelectorAll(".check .g-code, .note .g-code").length);
           expect(await page.evaluate(measure), `${guide.file} at ${width}px`).toEqual([]);
         }

@@ -189,7 +189,7 @@ describe("plans and review texts carry the gate", () => {
     const refused = await dev.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: "Build the worker image and the compose file." } });
     expect(isError(refused)).toBe(true);
     expect(textOf(refused)).toMatch(/Real use:/);
-    const ok = await dev.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `For the owner: Check workers keep running after every update. You will not have to restart them by hand.\n\nBuild the worker image.\n${WALK}` } });
+    const ok = await dev.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `For the owner: Check workers keep running after every update. You will not have to restart them by hand.\n\nOutcome: When this works, the owner never restarts a check worker.\n\nBuild the worker image.\n${WALK}` } });
     expect(textOf(ok)).toMatch(/Plan card/);
   });
 
@@ -199,7 +199,7 @@ describe("plans and review texts carry the gate", () => {
       const runId = randomUUID();
       await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId, startedAt: new Date() });
       const requestId = randomUUID();
-      await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: `For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\n${planText}` } as never);
+      await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: `For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\n${planText}` } as never);
       return (await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`)))[0]!;
     };
     const gated = await c.raw({ featureId: c.feature.id, planFirst: true });

@@ -7,6 +7,8 @@ import { inForceHeadline, inForceReason, type LimitInForce } from "../../limit-i
 import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
+import { Breakdown } from "../../components/Breakdown";
+import type { Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { when } from "../Runs";
 import { DraftTextarea } from "../../components/DraftTextarea";
@@ -82,10 +84,15 @@ type ServerHealthView = {
   diskTrend?: { perDayBytes: number; growthPercent7d: number; daysToFull: number | null } | null;
   /** BOS-2919: Docker's disk use by category, with the size 7 days ago when a week-old reading exists. */
   docker?: { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null }[];
+  /** BOS-3455: the used space as parts that add up to it, with "Not itemised" as the rest. Absent from an older server. */
+  breakdown?: DiskBreakdownView | null;
+  /** BOS-3455: the database's biggest tables today. */
+  biggestTables?: { name: string; bytes: number }[];
   limits: { statementTimeouts: number; poolFull: number };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
 };
+type DiskBreakdownView = BreakdownData;
 const healthGb = (b: number | null) => (b === null ? "not available" : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(1)} GB`);
 const healthChange = (diff: number) => `${diff < 0 ? "−" : "+"}${healthGb(Math.abs(diff))}`;
 const DAY_MS = 86_400_000;
@@ -191,6 +198,38 @@ export function DockerLine({ docker }: { docker: ServerHealthView["docker"] }) {
   );
 }
 
+/**
+ * BOS-3455: where the used space on the data disk goes, as lines that add up to it: every part Boss Man can measure, then
+ * "Other" (the used figure minus those), then the used figure itself. A part that another line already holds (the database,
+ * which the standard install keeps in a Docker volume) is listed apart, so nobody adds it twice.
+ */
+export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | null | undefined }) {
+  if (!breakdown) return null;
+  return (
+    <li data-testid="health-breakdown">
+      Where the {healthGb(breakdown.total)} used goes:
+      <Breakdown
+        id="health"
+        breakdown={breakdown}
+        format={healthGb}
+        change={(value, weekAgo) => `${healthChange(value - weekAgo)} in 7 days`}
+        totalLabel="Used on the disk"
+        remainderNote="Not broken down above: the host's own files, other apps on this disk, Boss Man's update backups and any Boss Man folder Boss Man does not measure yet."
+      />
+    </li>
+  );
+}
+
+/** BOS-3455: the database's biggest tables, so a growing database says what grew. */
+export function BiggestTables({ tables }: { tables: { name: string; bytes: number }[] | undefined }) {
+  if (!tables?.length) return null;
+  return (
+    <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-tables">
+      Biggest tables now: {tables.map((t) => `${t.name} ${healthGb(t.bytes)}`).join(", ")}.
+    </p>
+  );
+}
+
 /** BOS-2380: the server's own disk, database size and query limits, read when the page loads. Read-only: no buttons. */
 export function ServerHealth() {
   const view = usePoll((signal) => api<ServerHealthView>("/api/data-health", { signal }), 60_000, "data-health");
@@ -199,7 +238,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
+        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
@@ -208,10 +247,12 @@ export function ServerHealth() {
           ))}
           <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
+            <DiskBreakdown breakdown={v.breakdown} />
             <DockerLine docker={v.docker} />
             <li data-testid="health-db">
               Database: {healthGb(v.database.bytes)}. 1 day ago {healthGb(v.database.dayAgoBytes)}, 7 days ago {healthGb(v.database.weekAgoBytes)}
               {v.database.growthPercent7d !== null ? ` (growth: ${v.database.growthPercent7d > 0 ? "+" : ""}${v.database.growthPercent7d}% in 7 days)` : " (growth: not enough history yet)"}. Earlier days fill in as the server keeps one reading a day.
+              <BiggestTables tables={v.biggestTables} />
               <DbHistory history={v.history} />
             </li>
             <li data-testid="health-limits">Last 24 hours (since the server started, if less): {v.limits.statementTimeouts} queries cut off for running too long, {v.limits.poolFull} times the connection pool was full.</li>

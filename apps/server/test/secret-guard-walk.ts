@@ -7,7 +7,7 @@ const key = ["sk", "ant", "api03"].join("-") + "-aB3dE5gH7jK9mN1pQ3sT5vX7zC2fG4h
 /** Tools that only read: the only ones the secret check may skip whole. A tool that writes text must never be added here. */
 const NAMED_READ_ONLY: ReadonlySet<string> = new Set([
   "agent_instructions", "board", "devices", "features", "list_my_work", "model_options", "open_attachment", "owner_answers",
-  "server_status", "sizing_guide", "tickets", "whats_new", "permission_report", "merge_line_records", "workflow_scorecard",
+  "server_status", "sizing_guide", "tickets", "whats_new", "permission_report", "company_settings", "merge_line_records", "workflow_scorecard",
 ]);
 
 /**

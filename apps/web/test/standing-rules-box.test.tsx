@@ -20,7 +20,7 @@ const renderRules = async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) => {
-      const body = String(url).includes("standing-rules") ? { text: RULES, by: "CEO", at: new Date().toISOString(), max: 2000 } : [];
+      const body = String(url).includes("standing-rules") ? { text: RULES, by: "CEO", at: new Date().toISOString(), max: 6000 } : [];
       return new Response(JSON.stringify(body), { status: 200 });
     }),
   );
@@ -46,5 +46,19 @@ describe("standing rules box (BOS-1050)", () => {
     expect(editor.tagName).toBe("TEXTAREA");
     expect((editor as HTMLTextAreaElement).value).toContain("Second rule");
     expect(screen.queryByText("First rule", { selector: "pre" })).toBeNull();
+  });
+
+  it("shows a live 'N of 6,000' counter under the editor and blocks Save past the cap (BOS-3463)", async () => {
+    await renderRules();
+    expect(screen.getByText(/capped at 6,000 characters/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const editor = await screen.findByRole("textbox", { name: "Standing rules" });
+    expect(screen.getByTestId("rules-counter").textContent).toBe(`${RULES.length.toLocaleString("en-US")} of 6,000`);
+    fireEvent.change(editor, { target: { value: "x".repeat(5000) } });
+    expect(screen.getByTestId("rules-counter").textContent).toBe("5,000 of 6,000");
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.change(editor, { target: { value: `  ${"x".repeat(6001)}  ` } });
+    expect(screen.getByTestId("rules-counter").textContent).toBe("6,001 of 6,000: 1 too many, shorten it before saving");
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

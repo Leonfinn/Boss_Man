@@ -1,0 +1,181 @@
+import { randomBytes } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { and, eq } from "drizzle-orm";
+import { STARTER_LESSONS, STARTER_RULES_ALL } from "@boss-man/shared";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, companies, fundingSources, projects, tickets, wikiPages } from "../src/db/schema.js";
+import { briefSlug } from "../src/services/project-brief.js";
+import { lessonsFrom } from "../src/services/wiki.js";
+
+// BOS-3265: Settings → Company → Recommended setup. An existing company is never changed silently: the list shows what
+// differs, and each row changes things only when its Apply is pressed, and can be undone.
+
+let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+afterEach(async () => {
+  await ctx?.app.close();
+  await ctx?.close();
+  ctx = undefined;
+});
+
+type Item = { key: string; kind: string; title: string; lines: string[]; status: "todo" | "applied"; canApply: boolean; blockedBy?: string };
+
+async function setup() {
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false });
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const company = async (name: string) => {
+    const r = (await req("POST", "/api/companies", { name })).json() as { company: { id: string }; ceo: { id: string } };
+    return { id: r.company.id, ceoId: r.ceo.id };
+  };
+  const list = async (id: string) => ((await req("GET", `/api/companies/${id}/recommended-setup`)).json() as { purpose: string | null; items: Item[] }).items;
+  const apply = (id: string, key: string) => req("POST", `/api/companies/${id}/recommended-setup/apply`, { key });
+  const undo = (id: string, key: string) => req("POST", `/api/companies/${id}/recommended-setup/undo`, { key });
+  const withModel = async (co: { id: string; ceoId: string }) => {
+    const f = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    await req("PATCH", `/api/agents/${co.ceoId}`, { agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: f.id });
+  };
+  return { ...built, db, close, req, company, list, apply, undo, withModel };
+}
+
+describe("recommended setup for existing companies (BOS-3265)", () => {
+  it("lists only 'pick a purpose' for a company with no purpose, and changes nothing by listing", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Old Co");
+    const before = await c.db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, co.id));
+    const items = await c.list(co.id);
+    expect(items.find((i) => i.kind === "purpose")).toMatchObject({ status: "todo", canApply: false });
+    expect(items.some((i) => i.kind === "team" || i.kind === "toggle")).toBe(false);
+    expect((await c.apply(co.id, "purpose")).statusCode).toBe(409);
+    expect((await c.db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, co.id))).length).toBe(before.length);
+  });
+
+  it("offers the starter team after a purpose is picked, hires it on the CEO's model only on Apply, and undoes it", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Code Co");
+    await c.withModel(co);
+    const sourcesBefore = (await c.db.select().from(fundingSources)).length;
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    const team = (await c.list(co.id)).find((i) => i.key === "team")!;
+    expect(team.status).toBe("todo");
+    expect(team.lines.join(" ")).toContain("Scrum Master");
+    // listing hired nobody
+    expect((await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.template, "scrum-master")))).length).toBe(0);
+    expect((await c.apply(co.id, "team")).statusCode).toBe(200);
+    const hired = await c.db.select({ id: agents.id, model: agents.model, retiredAt: agents.retiredAt }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.template, "scrum-master")));
+    expect(hired.length).toBe(1);
+    expect(hired[0]!.model).toBe("claude-opus-4-5");
+    expect((await c.db.select().from(fundingSources)).length).toBe(sourcesBefore);
+    expect((await c.list(co.id)).find((i) => i.key === "team")!.status).toBe("applied");
+    // a second Apply makes no second copy
+    await c.apply(co.id, "team");
+    expect((await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.template, "scrum-master")))).length).toBe(1);
+    expect((await c.undo(co.id, "team")).statusCode).toBe(200);
+    const after = await c.db.select({ retiredAt: agents.retiredAt }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.template, "scrum-master")));
+    expect(after[0]!.retiredAt).not.toBeNull();
+    expect((await c.list(co.id)).find((i) => i.key === "team")!.status).toBe("todo");
+  });
+
+  it("shows the template lines an agent lacks, adds them at the end on Apply, and takes exactly those out on Undo", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Lines Co");
+    await c.withModel(co);
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    await c.apply(co.id, "team");
+    const [senior] = await c.db.select({ id: agents.id, instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.template, "senior-dev")));
+    // an agent hired before the lines existed: they are missing, and the owner's own line stays
+    const old = (senior!.instructions ?? "").split("\n").filter((l) => !l.startsWith("- Reviews come first") && !l.startsWith("- Prove the cause")).concat("- My own house rule.").join("\n");
+    await c.db.update(agents).set({ instructions: old }).where(eq(agents.id, senior!.id));
+    const row = (await c.list(co.id)).find((i) => i.key === `lines:${senior!.id}`)!;
+    expect(row.lines.length).toBeGreaterThanOrEqual(2);
+    const before = (await c.db.select({ i: agents.instructions }).from(agents).where(eq(agents.id, senior!.id)))[0]!.i;
+    expect(before).toBe(old);
+    expect((await c.apply(co.id, row.key)).statusCode).toBe(200);
+    const applied = (await c.db.select({ i: agents.instructions }).from(agents).where(eq(agents.id, senior!.id)))[0]!.i!;
+    for (const l of row.lines) expect(applied).toContain(l);
+    expect(applied).toContain("- My own house rule.");
+    expect((await c.undo(co.id, row.key)).statusCode).toBe(200);
+    expect((await c.db.select({ i: agents.instructions }).from(agents).where(eq(agents.id, senior!.id)))[0]!.i).toBe(old);
+  });
+
+  it("adds the 4 starter lessons to a brief that lacks them on Apply, and removes them on Undo", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Brief Co");
+    const [project] = await c.db.insert(projects).values({ companyId: co.id, name: "App", defaultBranch: "main" }).returning();
+    await c.db.insert(wikiPages).values({ companyId: co.id, slug: briefSlug(project!.id), folder: "Projects/App", title: "App — project brief", body: "Describes commit abc1234 on main.\n\n## Lessons\n\n- Check the migration number first.\n" });
+    const key = `lessons:${project!.id}`;
+    const row = (await c.list(co.id)).find((i) => i.key === key)!;
+    expect(row.lines).toEqual([...STARTER_LESSONS]);
+    const body = async () => (await c.db.select({ b: wikiPages.body }).from(wikiPages).where(eq(wikiPages.slug, briefSlug(project!.id))))[0]!.b;
+    expect(lessonsFrom(await body())).toEqual(["Check the migration number first."]);
+    expect((await c.apply(co.id, key)).statusCode).toBe(200);
+    expect(lessonsFrom(await body())).toEqual(["Check the migration number first.", ...STARTER_LESSONS]);
+    expect((await c.undo(co.id, key)).statusCode).toBe(200);
+    expect(lessonsFrom(await body())).toEqual(["Check the migration number first."]);
+  });
+
+  it("starts a starter job only on Apply, and Undo cancels it and frees it to start again", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Jobs Co");
+    const noProject = (await c.list(co.id)).find((i) => i.key === "job:spend-check")!;
+    expect(noProject.canApply).toBe(false);
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    const pm = (await c.list(co.id)).find((i) => i.key === "job:feature-review")!;
+    expect(pm.canApply).toBe(false);
+    expect(pm.blockedBy).toContain("Product Manager");
+    const row = (await c.list(co.id)).find((i) => i.key === "job:spend-check")!;
+    expect(row.canApply).toBe(true);
+    expect((await c.db.select().from(tickets).where(eq(tickets.companyId, co.id))).some((t) => t.title === "Monthly spend check")).toBe(false);
+    expect((await c.apply(co.id, row.key)).statusCode).toBe(200);
+    const made = (await c.db.select().from(tickets).where(eq(tickets.companyId, co.id))).filter((t) => t.title === "Monthly spend check");
+    expect(made.length).toBe(1);
+    expect(made[0]!.recurSchedule).not.toBeNull();
+    expect((await c.undo(co.id, row.key)).statusCode).toBe(200);
+    const after = (await c.db.select().from(tickets).where(eq(tickets.id, made[0]!.id)))[0]!;
+    expect(after.recurSchedule).toBeNull();
+    expect(after.systemState).toBe("done");
+    expect((await c.list(co.id)).find((i) => i.key === row.key)!.status).toBe("todo");
+  });
+
+  it("lists a purpose toggle that differs from its preset and sets it back on Apply, then restores it on Undo", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Toggle Co");
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    await c.req("PATCH", `/api/companies/${co.id}`, { purposeToggles: { codeRules: false } });
+    const row = (await c.list(co.id)).find((i) => i.key === "toggle:codeRules")!;
+    expect(row.status).toBe("todo");
+    const read = async () => (await c.db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, co.id)))[0]!.t!.codeRules;
+    expect(await read()).toBe(false);
+    await c.apply(co.id, row.key);
+    expect(await read()).toBe(true);
+    await c.undo(co.id, row.key);
+    expect(await read()).toBe(false);
+  });
+
+  it("lists a company rule that repeats built-in guidance, removes only that line on Apply, and puts it back on Undo", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Rules Co");
+    const dup = STARTER_RULES_ALL[0]!.slice(2);
+    const own = "Always greet the owner by first name in chat.";
+    const text = `${own}\n${dup}\nNever deploy on a Friday.`;
+    await c.req("PUT", `/api/companies/${co.id}/standing-rules`, { text });
+    const items = await c.list(co.id);
+    const rows = items.filter((i) => i.kind === "rule");
+    expect(rows.length).toBe(1);
+    expect(rows[0]!.lines[0]).toBe(dup);
+    const read = async () => (await c.db.select({ t: companies.standingRules }).from(companies).where(eq(companies.id, co.id)))[0]!.t;
+    expect((await c.apply(co.id, rows[0]!.key)).statusCode).toBe(200);
+    expect(await read()).toBe(`${own}\nNever deploy on a Friday.`);
+    expect((await c.undo(co.id, rows[0]!.key)).statusCode).toBe(200);
+    expect(await read()).toBe(text);
+  });
+
+  it("refuses an item that is not on the list", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Nothing Co");
+    expect((await c.apply(co.id, "toggle:codeRules")).statusCode).toBe(404);
+    expect((await c.undo(co.id, "team")).statusCode).toBe(404);
+  });
+});

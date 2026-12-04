@@ -6,6 +6,7 @@ import { CompanyReviews } from "../components/ReviewPolicy";
 
 import { Section, useAction } from "./settings/shared";
 import { PurposeSetting } from "./settings/Purpose";
+import { RecommendedSetup } from "./settings/RecommendedSetup";
 import { Runner } from "./settings/Runner";
 import { Credentials } from "./settings/Credentials";
 import { ToolServers, DeployTargets, PenpotSettings } from "./settings/Tools";
@@ -17,6 +18,7 @@ import { CeoApprovals, CompanyPause, GoalCheck,StandingRules, Chapters, AdviceTi
 import { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
 import { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, MainCiSetting, PrivateDetails, StopAllWork, SelfDeploy, ServerHealth } from "./settings/System";
 import { ServerPanel, ThisHost, NetguardAllow } from "./settings/ThisHost";
+import { ServerCompany } from "./settings/ServerCompany";
 import { Devices } from "./settings/Devices";
 import { Account } from "./settings/Account";
 import { NotificationSettings } from "./settings/Notifications";
@@ -98,7 +100,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
       { id: "limits", label: "Limits and checks", hint: "Agents at once, tickets in progress, checks", help: "How many agents, tickets and checks run at once.", allCompanies: true },
       { id: "runner", label: "Runner", hint: "The runner, and the disk for agents' work", help: "The company's runner: its state, its token and add-ons, and the disk for agents' work." },
       { id: "email", label: "Email", hint: "The server that sends Boss Man's email", help: "The outgoing mail server Boss Man sends its email through.", allCompanies: true },
-      { id: "server", label: "This server", hint: "Version, this host, the network guard", help: "This server's version and role, the facts only you can give about its host, and the network guard.", allCompanies: true },
+      { id: "server", label: "This server", hint: "Version, who looks after it, this host, the network guard", help: "This server's version and role, the company that looks after it, the facts only you can give about its host, and the network guard.", allCompanies: true },
       { id: "devices", label: "Devices and privacy", hint: "Your screens, and private details to block", help: "The screens you use Boss Man on, and details agents must never put in public text.", allCompanies: true },
       { id: "transfer", label: "Import and export", hint: "Move a company in or out as one file", help: "Move a company in or out of Boss Man as one file: a backup, a copy for another Boss Man, or a template.", allCompanies: true },
     ],
@@ -118,6 +120,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
         jump: [
           { id: "purpose-h", label: "Purpose" },
           { id: "purpose-toggles-h", label: "Toggles" },
+          { id: "recommended-setup-h", label: "Recommended setup" },
         ],
       },
     ],
@@ -312,6 +315,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
     company: company ? (
       <div key={company.id} style={{ display: "contents" }}>
         <PurposeSetting company={company} onChanged={onChanged} />
+        <RecommendedSetup company={company} onChanged={onChanged} />
       </div>
     ) : (
       line
@@ -414,6 +418,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
     server: (
       <>
         <ServerPanel />
+        <ServerCompany />
         <ThisHost />
         <NetguardAllow />
       </>

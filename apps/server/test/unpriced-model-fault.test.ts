@@ -51,9 +51,14 @@ describe("checkUnpricedRun", () => {
     expect(found!.question).toMatch(/tokens or allowance/);
   });
 
-  it("finds a run on a pay-as-you-go source too (every kind of source, not only credit)", async () => {
+  it("finds a run on a pay-as-you-go source too (a dollar-measured source, not only credit)", async () => {
     const [payg] = await db.insert(fundingSources).values({ name: "Gateway", kind: "api_payg", provider: "gateway" }).returning();
     expect(await checkUnpricedRun(db, await endedRun({ source: payg! }))).not.toBeNull();
+  });
+
+  it("finds a run on a usage-credits source too, since it is measured in dollars", async () => {
+    const [credits] = await db.insert(fundingSources).values({ name: "Top-up", kind: "usage_credits", provider: "ollama" }).returning();
+    expect(await checkUnpricedRun(db, await endedRun({ source: credits! }))).not.toBeNull();
   });
 
   it("finds nothing for a priced model", async () => {
@@ -61,8 +66,8 @@ describe("checkUnpricedRun", () => {
     expect(await checkUnpricedRun(db, id)).toBeNull();
   });
 
-  it("finds a run on a subscription too (a Synthetic model): its $0 still feeds the spend figures and caps", async () => {
-    expect(await checkUnpricedRun(db, await endedRun({ source: plan }))).toMatchObject({ fundingSourceId: plan.id, sourceKind: "subscription" });
+  it("finds nothing on a subscription (a Synthetic plan): the source reads by its allowance %, so a $0 is expected (BOS-3424)", async () => {
+    expect(await checkUnpricedRun(db, await endedRun({ source: plan }))).toBeNull();
   });
 
   it("finds nothing when the run used no tokens, or recorded a real cost, or has no source or model", async () => {
@@ -125,6 +130,12 @@ describe("unpricedGoneReason", () => {
     expect(await unpricedGoneReason(db, { ...cond(), model: "claude-sonnet-5-5" })).toMatch(/now has a price for claude-sonnet-5-5/);
   });
 
+  // BOS-3377 round 3: an Ollama Cloud model is priced from Ollama's own table, not Anthropic's list, so a bare
+  // "kimi-k3.1-pro" on the Ollama source must close the fault too (the old check read only the Claude list price).
+  it("closes it once Ollama's table prices the model on an Ollama source", async () => {
+    expect(await unpricedGoneReason(db, { ...cond(), model: "kimi-k3.1-pro" })).toMatch(/now has a price for kimi-k3\.1-pro/);
+  });
+
   it("closes it when the source changes kind", async () => {
     await db.update(fundingSources).set({ kind: "subscription" }).where(eq(fundingSources.id, credit.id));
     expect(await unpricedGoneReason(db, cond())).toMatch(/"Ollama credit" is now a subscription source/);
@@ -134,5 +145,11 @@ describe("unpricedGoneReason", () => {
     await db.delete(runs);
     await db.delete(fundingSources).where(eq(fundingSources.id, credit.id));
     expect(await unpricedGoneReason(db, cond())).toBe("the funding source was removed");
+  });
+
+  // BOS-3424: a card raised on a source that is (or has become) an allowance kind is moot, since that source is
+  // tracked by its own allowance %, not dollars. This is what closes the live Synthetic card after the fix.
+  it("closes it when the source is an allowance kind, even though it matches the kind stored on the card", async () => {
+    expect(await unpricedGoneReason(db, { fundingSourceId: plan.id, model: "kimi-k3.1-pro", sourceKind: "subscription" })).toMatch(/"Synthetic plan" is tracked by allowance, not dollars/);
   });
 });

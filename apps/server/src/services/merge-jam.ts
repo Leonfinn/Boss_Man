@@ -8,6 +8,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { companies, notifications, settings } from "../db/schema.js";
 import type { MergeQueueView } from "./merge-queue.js";
+import type { EstimateObservation } from "./merge-estimates.js";
 import { mergeLineHealth, slowText, startBrakeText, type MergeLineHealth, type StuckLine } from "./merge-line-health.js";
 
 /** The loud reminder comes this long after the first alert, never sooner. */
@@ -64,6 +65,8 @@ export function mergeJamService(
     notify: (input: { companyId: string; level: "note" | "flag" | "page"; title: string; body: string; link: string }) => Promise<{ id: string; level: string } | null>;
     /** Wakes the company's CEO on a ticket with a note (BOS-1078: a card holding a merge looks stale); without it nothing is sent. */
     tellCeo?: (input: { companyId: string; ticketId: string; note: string; /** The wake's reason; the stale-card reason when absent. */ reason?: string }) => Promise<unknown>;
+    /** BOS-3477: records the line's "last one expected by" time against the real landings (merge-estimates.ts). Absent: nothing is recorded. */
+    observeEstimate?: (companyId: string, o: EstimateObservation) => Promise<void>;
     now?: () => Date;
   },
 ) {
@@ -177,6 +180,19 @@ export function mergeJamService(
         const view = await deps.view(companyId).catch(() => null);
         if (!view) continue;
         await flagStaleHolds(companyId, view);
+        // BOS-3477: every estimate is recorded, shown or not, and settled against the real landing. A failed write is skipped; the next pass tries again.
+        if (deps.observeEstimate) {
+          await deps
+            .observeEstimate(companyId, {
+              now: t,
+              lineIds: [...view.running, ...view.waiting].map((r) => r.ticketId),
+              covered: view.clearTickets ?? [],
+              // No new prediction while new checks are paused on purpose (a server update): the time assumes checks are running.
+              clearAt: view.line?.state === "paused" ? null : (view.clearAt ?? null),
+              landed: (view.recent ?? []).filter((r) => r.result === "merged").map((r) => ({ ticketId: r.ticketId, at: r.at })),
+            })
+            .catch(() => undefined);
+        }
         await brakeOffEpisode(companyId, paused ? { ...view, startBrakeOff: null } : view).catch(() => undefined);
         const health = lineOf(view, t);
         // R44: a deliberate pause raises no alarm and ends none: leave any episode as it is until the normal verdicts return.

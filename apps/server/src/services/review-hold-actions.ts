@@ -75,6 +75,7 @@ export async function releaseGoLiveWaiters(this: ReviewSelf, ctx: ReviewCtx, com
  * BOS-1345: the CEO of a company that puts its own work live says a merged ticket is live, with evidence (a commit
  * sha or a short note). The wait ends as at a server go-live: the assignee is woken with the after-merge checks.
  * Refused for the home company, whose go-live is the server update. The role check is the caller's (CEO only).
+ * BOS-3461: "home" is the oldest company (Boss Man's own repo), not the company chosen to get server alerts.
  */
 export async function markLive(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId: string, input: { evidence: string; by: string }) {
   const { db, releaseGoLive } = ctx;

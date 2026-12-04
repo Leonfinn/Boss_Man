@@ -83,7 +83,7 @@ export async function quickCheckRefusal(db: Db, ticketId: string, diff: (t: type
   // BOS-3050 (N4b): the dispatcher wakes the job's requester with the result (check-dispatcher.ts ended), nobody else.
   if (mover && requestedBy === mover) return `${why} It wakes you when it finishes; move to review then.`;
   // A job with no requester is a review hold's (holdForReview clears it): its result settles the hold, it books no wake.
-  return `${why} Its result ${requestedBy ? "wakes the agent that asked for it" : "goes to the ticket's review hold"}, not you: nothing will wake you, so call schedule_check to look again later.`;
+  return `${why} Its result ${requestedBy ? "wakes the agent that asked for it" : "goes to the ticket's review hold"}, not you: nothing will wake you, so call schedule_check with waitFor { event: "check_result" } to be woken when it is recorded.`;
 }
 
 export function checkRequestService(db: Db, deps: CheckRequestDeps) {

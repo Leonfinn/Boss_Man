@@ -82,6 +82,21 @@ describe("budgetStatus", () => {
     const s = budgetStatus({ limitMicros: 0, window: { kind: "lifetime" }, onLimit: "pause" }, spend(0.01), now);
     expect(s.state).toBe("exceeded");
   });
+  // BOS-3382: unpriced runs in the window mean the priced sum can't measure the cap, so it never reads a plain "ok".
+  it("says not measurable when the window has unpriced runs, even under the limit", () => {
+    const s = budgetStatus({ limitMicros: usdToMicros(60), window: { kind: "billing_cycle", anchor }, onLimit: "ask" }, spend(30), now, undefined, { runs: 78, models: ["kimi-k3.1-pro"] });
+    expect(s).toMatchObject({ state: "not measurable", action: null, unpriced: { runs: 78, models: ["kimi-k3.1-pro"] } });
+  });
+  it("still trips a priced sum over the cap, whatever unpriced runs exist", () => {
+    // The priced sum is past the cap: a real breach outranks "not measurable", and the cap still stops or asks.
+    const pause = budgetStatus({ limitMicros: usdToMicros(10), window: { kind: "lifetime" }, onLimit: "pause" }, spend(11), now, undefined, { runs: 3, models: ["kimi-k3.1-pro"] });
+    expect(pause).toMatchObject({ state: "exceeded", action: "pause" });
+  });
+  it("stays ok when every run in the window is priced", () => {
+    const s = budgetStatus({ limitMicros: usdToMicros(60), window: { kind: "billing_cycle", anchor }, onLimit: "ask" }, spend(30), now, undefined, { runs: 0, models: [] });
+    expect(s.state).toBe("ok");
+    expect(s.unpriced).toBeUndefined();
+  });
 });
 
 describe("windowBounds", () => {

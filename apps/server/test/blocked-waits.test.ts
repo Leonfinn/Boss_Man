@@ -293,7 +293,7 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     await c.scheduler.tick();
     const start = c.sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start")!;
     expect((await c.row(t.id)).systemState).toBe("in_progress");
-    await c.emit({ type: "run.permission_request", runId: start.runId, requestId: "p1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "allow_always", "reject_once"], detail: "For the owner: This change finishes the work you asked for. You will see it on the board when it is done.\n\n1. Do it." });
+    await c.emit({ type: "run.permission_request", runId: start.runId, requestId: "p1", title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "allow_always", "reject_once"], detail: "For the owner: This change finishes the work you asked for. You will see it on the board when it is done.\n\nOutcome: When this works, the owner sees the work on the board.\n\n1. Do it." });
     expect((await c.row(t.id)).systemState).toBe("blocked");
     const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Approve plan" });

@@ -5,13 +5,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { DEFAULT_REVIEW_POLICY, afterMergeLint, cardAnswerLine, carriedCriteria, carryFailedOver, criteriaForCard, failedAfterMerge, isAfterMerge, mentionsCriterion, missingVerdicts, readCriteria, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
+import { DEFAULT_REVIEW_POLICY, afterMergeLint, cardAnswerLine, carriedCriteria, carryFailedOver, criteriaForCard, criterionText, failedAfterMerge, isAfterMerge, mentionsCriterion, missingVerdicts, readCriteria, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, decisions, projects, reviewRequests, settings, ticketDependencies, ticketImages, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkTicketLinks, companies, decisions, projects, reviewRequests, settings, ticketDependencies, ticketImages, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { landingText } from "../src/services/review.js";
-import { type OpenCheck, holdableUnreported, tiedCriteria, unreportedUntied } from "../src/services/after-merge-check-tickets.js";
+import { type OpenCheck, holdableUnreported, reportFoldedChecks, tiedCriteria, unreportedUntied } from "../src/services/after-merge-check-tickets.js";
 import { type StandInReplies, standInRunner } from "./helpers/stand-in-runner.js";
 
 let server: Awaited<ReturnType<typeof boot>>;
@@ -327,6 +327,44 @@ describe("after-merge criteria", () => {
     expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.assigneeAgentId, x.systemState])).toEqual([[2, [WATCH], dev.id, "watching"]]);
     const deps = await db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, checks[0]!.id));
     expect(deps.map((d) => [d.blockerTicketId, d.until])).toEqual([[t.id, "done"]]);
+  });
+
+  // BOS-3503: BOS-3119's followUps handed criterion 4 to BOS-3495 before it merged, and the merge still opened BOS-3498
+  // for it. On the old code this test's merge opened a check ticket beside the follow-up.
+  it("a criterion carried over at merge that a followUps ticket already carries opens no check, and the follow-up reports it", { timeout: 120_000 }, async () => {
+    const { db, req, co, dev, project } = ctx;
+    await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
+    const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
+    const refused = standInRunner(ctx.runners, reg.runnerId, mergeReplies("e".repeat(40)));
+    const WATCH = "Usability gate: the owner reads the Board without asking; day 1 and a week on";
+    const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Handed on before merge", assigneeAgentId: dev.id, acceptanceCriteria: [BEFORE, WATCH] })).json() as { id: string };
+    await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "in_progress" }).where(eq(tickets.id, t.id));
+    // A ticket that links the build but carries another criterion is not a carrier.
+    await ctx.ticket({ title: "Unrelated follow-up", systemState: "backlog", body: `See [build](#/tickets/${t.id}).`, acceptanceCriteria: ["Something else entirely"] });
+    // The close hands criterion 2 on through followUps, as BOS-3119's move to review did.
+    const c = await ctx.agent(dev.id);
+    const moved = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "1 pass; 2 fail: the week-on half is due 10 Dec", followUps: [{ title: "Week-on Board check", assignee: "CEO", why: "The week-on half can only be read on 10 Dec.", criterion: 2, size: 1 }] } });
+    expect((await ctx.row(t.id)).systemState, textOf(moved)).toBe("review");
+    const [followUp] = await db.select().from(tickets).where(eq(tickets.title, "Week-on Board check"));
+    expect(readCriteria(followUp!.acceptanceCriteria).map(criterionText)).toContain(WATCH);
+    const r = await ctx.review.landVisible(t.id, "the owner");
+    expect(r.outcome).toBe("merged");
+    expect(refused).toEqual([]);
+    // Criterion 2 is carried over at merge, as BOS-3119's criterion 4 was; on the old code that opened a check here.
+    expect(readCriteria((await ctx.row(t.id)).acceptanceCriteria).map(isAfterMerge)).toEqual([false, true]);
+    expect(await db.select().from(tickets).where(eq(tickets.checksTicketId, t.id))).toEqual([]);
+    const own = readCriteria(followUp!.acceptanceCriteria).findIndex((k) => criterionText(k) === WATCH) + 1;
+    const links = await db.select().from(checkTicketLinks).where(eq(checkTicketLinks.ticketId, t.id));
+    expect(links.map((l) => [l.checkTicketId, l.ownCriterion, l.criterion, l.appended])).toEqual([[followUp!.id, own, 2, false]]);
+    const after = await ctx.row(t.id);
+    expect(after.stateNote).toContain(`No check ticket opened for criterion 2: open ticket`);
+    expect(after.stateNote).toContain(`#/tickets/${followUp!.id}`);
+    expect(after.systemState).toBe("watching");
+    // The tie carries the result back: the follow-up's own verdict on the criterion lands on the build's criterion 2.
+    const verdicts = readCriteria(followUp!.acceptanceCriteria).map((_, i) => `${i + 1} pass: every column says what it waits on`).join("; ");
+    await db.update(tickets).set({ systemState: "done", outcome: "completed", stateNote: verdicts }).where(eq(tickets.id, followUp!.id));
+    await reportFoldedChecks(db, followUp!.id);
+    expect(readVerdicts(readCriteria((await ctx.row(t.id)).acceptanceCriteria), (await ctx.row(t.id)).stateNote)[1]!.verdict).toBe("pass");
   });
 
   it("the owner's answer on the linked card records the after-merge criterion, so the ticket can close", { timeout: 120_000 }, async () => {

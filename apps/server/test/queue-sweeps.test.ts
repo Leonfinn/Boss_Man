@@ -1392,6 +1392,19 @@ describe("queue reads only what the open cards reach (BOS-413)", () => {
     expect(mine).toEqual(old);
   });
 
+  it("holds no chain below a merged ticket: a card on it blocks that ticket and nothing more (BOS-3474)", async () => {
+    ctx = await setup();
+    const merged = await ctx.ticket({ title: "Merged build" });
+    await ctx.db.update(tickets).set({ systemState: "watching", mergeCommit: "abc1234" }).where(eq(tickets.id, merged.id));
+    const waiting = await ctx.ticket({ title: "Waits for the merge", state: "blocked" });
+    await ctx.req("POST", `/api/tickets/${waiting.id}/dependencies`, { ticketId: merged.id, until: "merged" });
+    const card = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.ceo.id, question: "Is it live?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: merged.id });
+
+    const row = ((await ctx.queue()) as unknown as Array<Record<string, unknown> & { id: string; reasons: string[]; blocks: Array<{ ticketId: string }> }>).find((r) => r.id === card.id)!;
+    expect(row.blocks.map((b) => b.ticketId)).toEqual([merged.id]);
+    expect(row.reasons.join(" ")).not.toMatch(/more down the chain/);
+  });
+
   it("returns the same queue as the old whole-table walk on a fixture with chained dependencies", async () => {
     ctx = await setup();
     const chain = async (prefix: string, length: number) => {

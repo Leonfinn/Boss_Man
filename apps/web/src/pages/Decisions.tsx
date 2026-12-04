@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -815,6 +815,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const kindChoice = queueView.kind && summary.kinds.some((k) => k.key === queueView.kind) ? queueView.kind : null;
   const byKind = kindChoice ? openCards.filter((d) => kindKeyOf(d) === kindChoice) : openCards;
   const queueCards = queueView.oldestFirst ? [...byKind].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()) : byKind;
+  // (BOS-3433) The server puts the numbered hands-on cards first; the rest follow newest first. Say so, and what the number means.
+  const orderedCount = queueCards.filter((d) => d.step).length;
   // (BOS-3070) Every card of this company the project chip or the kind link keeps off the page, counted from the same
   // queue the server sends, so the page always accounts for each card the CEO's record says the owner sees.
   const hiddenByFilter = decisions.filter((d) => !filter || d.companyId === filter).length - shown.length + (openCards.length - byKind.length);
@@ -952,7 +954,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           <p className="sub">
             {figureText("decisions.needYou", counts.open)}
             {counts.waiting > 0 ? ` · ${figureText("decisions.withTeam", counts.waiting)}` : ""}
-            {filter ? "" : companies.length === 1 ? ` in ${companies[0]!.name}` : " across all companies"}, {queueView.oldestFirst ? "oldest first" : "newest first"}.
+            {filter ? "" : companies.length === 1 ? ` in ${companies[0]!.name}` : " across all companies"}, {queueView.oldestFirst ? "oldest first" : orderedCount > 0 ? `the ${orderedCount === 1 ? "card" : `${orderedCount} cards`} to do in order first, then newest first` : "newest first"}.
           </p>
           {elsewhere.length > 0 && (
             <p className="sub">
@@ -1012,7 +1014,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter(teamAlertNeedsOwner).map((a) => (
               <li key={a.id} data-testid="with-team-row-owner">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1026,7 +1028,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {withTeam.filter((a) => !teamAlertNeedsOwner(a)).map((a) => (
               <li key={a.id} data-testid="with-team-row">
                 {teamAlertLine(a)}{" "}
-                <span className="muted">· with {a.holder} since {when(a.since)}</span>
+                <span className="muted">· with {a.holder} since {when(a.since)}{a.plan ? ` · ${a.plan}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -1087,6 +1089,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           )}
           {queueCards.length > 0 && (
           <>
+          {orderedCount > 0 && <StepOrderNote />}
           <ol className="queue">
             {queueCards.map((d) => {
               const k = kindOf(d);
@@ -1106,11 +1109,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                 <li className={`decision${d.id === linkedId ? " linked" : ""}`} id={`decision-${d.id}`} key={d.id} data-shortcut-card tabIndex={-1} onPointerDown={() => markOpened(d.id)} onFocusCapture={() => markOpened(d.id)} style={asking ? { opacity: 0.7 } : undefined} aria-busy={asking || undefined} aria-current={d.id === linkedId ? "true" : undefined}>
                   <div className="body">
                     <div className="head-line">
-                      {d.step ? (
-                        <span className="tag blue" title="Do this next, in this order" aria-label={`Step ${d.step}`}>
-                          Step {d.step}
-                        </span>
-                      ) : null}
+                      {d.step ? <StepTag step={d.step} /> : null}
                       <ProjectLabel d={d} />
                       <span className={`tag ${k.tone}`}>{k.label}</span>
                       {d.about?.map((t) => (
@@ -1119,7 +1118,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       <span className="muted" style={{ fontSize: 13 }}>
                         {d.companyName}
                         {d.agentName ? ` · ${d.agentName}` : ""}
-                        {d.tier === "ceo" ? ` · for ${d.forAgentName ?? "the CEO"}` : ""}
+                        {d.tier === "ceo" ? ` · for ${actsNext({ open: true, rung: d.forAgentName ? "scrum_master" : "ceo", forAgentName: d.forAgentName }, new Date()).label}` : ""}
                         {" · "}
                         <time dateTime={d.createdAt} title={when(d.createdAt)}>{raisedAgo(d.createdAt)}</time>
                       </span>
@@ -1873,28 +1872,49 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         </section>
       )}
       <ClosedGroup notices={shownNotices} advised={advised} />
-      <AnsweredList companyId={filter} linkedId={loaded && linkedId && !decisions.some((d) => d.id === linkedId) ? linkedId : null} />
+      <AnsweredList companyId={filter} companies={companies.map((c) => c.id)} linkedId={loaded && linkedId && !decisions.some((d) => d.id === linkedId) ? linkedId : null} />
     </>
   );
 }
 
-type AnsweredItem = { id: string; question: string; status: "answered" | "withdrawn"; answer: string | null; by: "owner" | "ceo" | "auto" | "withdrawn"; byName: string | null; companyName?: string; note?: string | null; at: string; askedAt?: string; ticket: { id: string; title: string; ref: string | null } | null; kind?: string; outcome?: "merged" | "closed" | "open" | null; state?: string | null };
+type AnsweredItem = { id: string; /** (BOS-3513) The card's company, so a take-back can name it per row. */ companyId?: string; question: string; status: "answered" | "withdrawn"; answer: string | null; by: "owner" | "ceo" | "auto" | "withdrawn"; byName: string | null; companyName?: string; note?: string | null; at: string; askedAt?: string; ticket: { id: string; title: string; ref: string | null } | null; kind?: string; outcome?: "merged" | "closed" | "open" | null; state?: string | null };
 type CeoWeek = { total: number; byKind: Array<{ kind: string; count: number }> };
 
-/** (BOS-2382) The kinds of card the Answered filter offers, by the key the server sends. */
+/**
+ * (BOS-3433) The tag on a card the server numbered (a hands-on card in its do-this-next order). It used to read "Step N"
+ * with the meaning only in a hover title, so two unrelated cards read as two halves of one job and touch screens never
+ * showed why; the words and the note above the list now say it without a hover.
+ */
+export function StepTag({ step }: { step: number }) {
+  return <span className="tag blue" data-testid="step-tag">Do in order: {step}</span>;
+}
+
+export function StepOrderNote() {
+  return (
+    <p className="muted" data-testid="step-order-note" style={{ margin: "0 0 8px" }}>
+      "Do in order" cards are updates, deploys and set-up steps only you can do; take them by their number. They are separate jobs, numbered so that one doesn't undo another.
+    </p>
+  );
+}
+
+/**
+ * (BOS-2382) The kinds of card the Answered filter offers, by the key the server sends. (BOS-3433) Named as the open
+ * cards' tags name them (KIND).
+ */
 const ANSWERED_KINDS: Array<[string, string, string]> = [
-  ["merge", "Merge", "merges"],
+  ["merge", "Sign-off", "sign-offs"],
   ["plan", "Plan", "plans"],
   ["hire", "Hire", "hires"],
   ["permission", "Permission", "permissions"],
   ["model", "Model", "model changes"],
   ["question", "Question", "questions"],
-  ["deploy", "Deploy", "deploys"],
+  ["self_deploy", "Boss Man update", "Boss Man updates"],
+  ["deploy", "Production deploy", "production deploys"],
   ["skill", "Skill", "skills"],
   ["engagement", "Engagement", "engagements"],
   ["stale_blocker", "Stale blocker", "stale blockers"],
   ["lesson", "Lesson", "lessons"],
-  ["rule_proposal", "Rule", "rules"],
+  ["rule_proposal", "Proposed rule", "proposed rules"],
 ];
 const kindPlural = (k: string) => ANSWERED_KINDS.find((x) => x[0] === k)?.[2] ?? k.replace(/_/g, " ") + " cards";
 const outcomeText = (i: AnsweredItem) => (i.outcome === "merged" ? "The ticket merged." : i.outcome === "closed" ? "The ticket was closed without a merge." : i.outcome === "open" ? `The ticket is still open${i.state ? ` (${i.state.replace(/_/g, " ")})` : ""}.` : null);
@@ -1953,7 +1973,10 @@ export function answeredToCsv(rows: AnsweredItem[]): string {
  * (BOS-2187) Past answers, newest first, 50 at a time. Read when the owner opens it, so the page costs nothing until then.
  * A search box narrows it to questions containing the text.
  */
-export function AnsweredList({ companyId, linkedId }: { companyId?: string | null; linkedId?: string | null }) {
+export function AnsweredList({ companyId, companies = [], linkedId }: { companyId?: string | null; /** BOS-3513: every company's id, so a take-back can name one when the list shows all */ companies?: string[]; linkedId?: string | null }) {
+  // (BOS-3513) A take-back names the card's own company when the server gives it; otherwise the filter, or the only
+  // company the page knows about.
+  const takeBackCompany = (i: AnsweredItem) => i.companyId ?? companyId ?? (companies.length === 1 ? companies[0]! : null);
   // (BOS-2326) A #/decisions/<id> link to a closed card (the search box sends these) opens this list on that one
   // card; the "Show all answered" link goes back to #/decisions, which drops it and shows the whole list.
   const pinned = linkedId ?? null;
@@ -1969,6 +1992,10 @@ export function AnsweredList({ companyId, linkedId }: { companyId?: string | nul
   const [done, setDone] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  // (BOS-3513) Question cards answered by the owner in the last 30 minutes get "Take back this answer".
+  const [takeBackable, setTakeBackable] = useState<Set<string>>(new Set());
+  const [takingBack, setTakingBack] = useState<Record<string, boolean>>({});
+  const [takeBackError, setTakeBackError] = useState<string | null>(null);
   // (BOS-2382) Who answered and what kind of card; the list reaches back 8 weeks.
   const [by, setBy] = useState("");
   const [kind, setKind] = useState("");
@@ -2029,6 +2056,46 @@ export function AnsweredList({ companyId, linkedId }: { companyId?: string | nul
   useEffect(() => {
     if (pinned && items.some((i) => i.id === pinned)) document.getElementById(`decision-${pinned}`)?.scrollIntoView?.({ block: "center" });
   }, [pinned, items]);
+  // (BOS-3513) Which of the cards shown can still be taken back; read once the list has cards, so opening Answered
+  // reads the cards first (the page's other reads rely on that order) and the server checks again when a button is
+  // pressed. A filter names one company; with all shown, ask each company the page knows.
+  const takeBackKey = items.map((i) => i.id).join(",");
+  useEffect(() => {
+    if (!opened || !items.length) return;
+    let live = true;
+    const cids = companyId ? [companyId] : companies;
+    void Promise.all(
+      cids.map((cid) =>
+        api<{ ids: string[] }>(`/api/decisions/can-take-back?companyId=${encodeURIComponent(cid)}`)
+          .then((r) => r.ids ?? [])
+          .catch(() => [] as string[]),
+      ),
+    ).then((all) => live && setTakeBackable(new Set(all.flat())));
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opened, companyId, companies.join(","), takeBackKey]);
+  const takeBack = async (i: AnsweredItem) => {
+    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${i.question.split("\n")[0]}"? The card goes back on your list unanswered, and the agent that asked is told to treat the answer as not given. It may already have acted on your answer.`)) return;
+    setTakingBack((t) => ({ ...t, [i.id]: true }));
+    setTakeBackError(null);
+    try {
+      const cid = takeBackCompany(i);
+      if (!cid) throw new Error("Open one company's Decisions page first, then press the button again.");
+      await api(`/api/decisions/${i.id}/take-back`, { method: "POST", body: { companyId: cid } });
+      setTakeBackable((s) => {
+        const n = new Set(s);
+        n.delete(i.id);
+        return n;
+      });
+      setItems((prev) => prev.filter((x) => x.id !== i.id));
+    } catch (e) {
+      setTakeBackError(e instanceof Error ? e.message : "The answer could not be taken back.");
+    } finally {
+      setTakingBack((t) => ({ ...t, [i.id]: false }));
+    }
+  };
   return (
     <details data-testid="answered-list" style={{ marginTop: 16 }} open={opened} onToggle={(e) => setOpened((e.currentTarget as HTMLDetailsElement).open)}>
       <summary style={{ fontSize: 15, fontWeight: 600, cursor: "pointer" }}>Answered</summary>
@@ -2080,31 +2147,10 @@ export function AnsweredList({ companyId, linkedId }: { companyId?: string | nul
         {done && items.length === 0 && !error && <p className="muted">{pinned ? "That card is not among the answered cards." : text.trim() ? "No answered card matches that." : "No card has been answered yet."}</p>}
         <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
           {items.map((i) => (
-            <li key={i.id} id={`decision-${i.id}`} className={`strip stack-narrow strip-cols${i.id === pinned ? " linked" : ""}`} aria-current={i.id === pinned ? "true" : undefined} style={{ fontSize: 14 }}>
-              <RolledTitle text={i.question} />
-              <div>
-                {i.status === "answered" ? (
-                  <>
-                    <strong>{i.answer ?? "Answered"}</strong> · {answeredBy(i)}
-                  </>
-                ) : (
-                  <span className="muted">{answeredBy(i)}</span>
-                )}{" "}
-                <span className="muted">· {answeredWhen(i.at)}</span>
-                {waitedMinutes(i) !== null && <span className="muted" data-testid="answered-wait"> · answered after {waitText(waitedMinutes(i)!)}</span>}
-              </div>
-              {i.by === "ceo" && i.note && <div className="muted" data-testid="ceo-reason">Reason: {i.note}</div>}
-              {i.ticket && (
-                <div>
-                  <a href={`#/tickets/${i.ticket.id}`} title={i.ticket.title}>
-                    {i.ticket.ref ? <strong>{i.ticket.ref}</strong> : null} {i.ticket.title}
-                  </a>
-                  {i.by === "ceo" && outcomeText(i) && <span className="muted" data-testid="ceo-outcome"> · {outcomeText(i)}</span>}
-                </div>
-              )}
-            </li>
+            <AnsweredRow key={i.id} item={i} pinned={i.id === pinned} canTakeBack={takeBackable.has(i.id)} takingBack={!!takingBack[i.id]} onTakeBack={() => void takeBack(i)} />
           ))}
         </ul>
+        {takeBackError && <p role="alert" className="muted" data-testid="take-back-error">{takeBackError}</p>}
         {busy && <Loader label="Loading answered cards" size={16} />}
         {next && !busy && (
           <button type="button" className="btn" onClick={() => void load(next, text)}>
@@ -2113,6 +2159,47 @@ export function AnsweredList({ companyId, linkedId }: { companyId?: string | nul
         )}
       </div>
     </details>
+  );
+}
+
+/**
+ * (BOS-3513) One row of the Answered list. A question card the owner answered in the last 30 minutes shows "Take back
+ * this answer" (with one confirm); the rest show the answer and who gave it. Exported so the render test can mount it
+ * with the real styles.css and measure that the button and its note sit inside the row at every device width.
+ */
+export function AnsweredRow({ item: i, pinned, canTakeBack, takingBack, onTakeBack }: { item: AnsweredItem; pinned?: boolean; canTakeBack?: boolean; takingBack?: boolean; onTakeBack?: () => void }) {
+  return (
+    <li id={`decision-${i.id}`} className={`strip stack-narrow strip-cols${pinned ? " linked" : ""}`} aria-current={pinned ? "true" : undefined} style={{ fontSize: 14 }} data-answered-row>
+      <RolledTitle text={i.question} />
+      <div>
+        {i.status === "answered" ? (
+          <>
+            <strong>{i.answer ?? "Answered"}</strong> · {answeredBy(i)}
+          </>
+        ) : (
+          <span className="muted">{answeredBy(i)}</span>
+        )}{" "}
+        <span className="muted">· {answeredWhen(i.at)}</span>
+        {waitedMinutes(i) !== null && <span className="muted" data-testid="answered-wait"> · answered after {waitText(waitedMinutes(i)!)}</span>}
+      </div>
+      {i.by === "ceo" && i.note && <div className="muted" data-testid="ceo-reason">Reason: {i.note}</div>}
+      {i.ticket && (
+        <div>
+          <a href={`#/tickets/${i.ticket.id}`} title={i.ticket.title}>
+            {i.ticket.ref ? <strong>{i.ticket.ref}</strong> : null} {i.ticket.title}
+          </a>
+          {i.by === "ceo" && outcomeText(i) && <span className="muted" data-testid="ceo-outcome"> · {outcomeText(i)}</span>}
+        </div>
+      )}
+      {i.by === "owner" && canTakeBack && (
+        <div data-take-back>
+          <button type="button" className="btn small" disabled={!!takingBack} onClick={() => onTakeBack?.()} data-testid={`take-back-${i.id}`}>
+            {takingBack ? "Taking it back…" : "Take back this answer"}
+          </button>
+          <span className="muted"> Only for 30 minutes after you answered.</span>
+        </div>
+      )}
+    </li>
   );
 }
 

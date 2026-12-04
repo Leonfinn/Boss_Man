@@ -132,7 +132,8 @@ describe("starter skills by purpose (BOS-3259)", () => {
     const { company } = await c.company("Docs Co", "documents");
     for (const [name, template] of [["Ina", "senior-infra"], ["Dev", "engineer"], ["Rev", "security-reviewer"], ["Des", "designer"], ["Qi", "qa"]] as const) {
       const a = await c.hire(company.id, name, template);
-      expect(await c.held(a.id), template).toEqual([]);
+      // BOS-3494: the ungated outcome-first-design reaches every listed template; no code or homelab skill does.
+      expect(await c.held(a.id), template).toEqual(["outcome-first-design"]);
     }
   });
 
@@ -167,7 +168,7 @@ describe("starter skills by purpose (BOS-3259)", () => {
     // Homelab leaves out the code habits of K3 to K5.
     for (const k of [...K3, ...K4, ...K5]) expect(held, k).not.toContain(k);
     // A homelab company's engineer is the only role that gets them: an engineer hired there holds nothing gated.
-    expect(await c.held((await c.hire(home.company.id, "Dev", "engineer")).id)).toEqual([]);
+    expect(await c.held((await c.hire(home.company.id, "Dev", "engineer")).id)).toEqual(["outcome-first-design"]);
     const code = await c.company("Code Co", "code");
     const codeInfra = await c.hire(code.company.id, "Ina", "senior-infra");
     const codeHeld = await c.held(codeInfra.id);
@@ -178,7 +179,7 @@ describe("starter skills by purpose (BOS-3259)", () => {
     const c = (ctx = await setup());
     const code = await c.company("Code Co", "code");
     expect((await c.req("PATCH", `/api/companies/${code.company.id}`, { purposeToggles: { codeLessonSkills: false } })).statusCode).toBe(200);
-    expect(await c.held((await c.hire(code.company.id, "Dev", "engineer")).id)).toEqual([]);
+    expect(await c.held((await c.hire(code.company.id, "Dev", "engineer")).id)).toEqual(["outcome-first-design"]);
     const docs = await c.company("Docs Co", "documents");
     expect((await c.req("PATCH", `/api/companies/${docs.company.id}`, { purposeToggles: { homelabSkills: true } })).statusCode).toBe(200);
     expect(await c.held((await c.hire(docs.company.id, "Ina", "senior-infra")).id)).toEqual(expect.arrayContaining(HOMELAB));
@@ -221,8 +222,12 @@ describe("template lines and existing agents (BOS-3259)", () => {
     expect(after.find((a) => a.id === eng.id)!.instructions).toBe(AGENT_TEMPLATES.find((t) => t.id === "engineer")!.instructions);
     expect(after.find((a) => a.id === ceo.id)!.instructions).toBe(CEO_TEMPLATE.instructions);
     expect(after.find((a) => a.id === old!.id)!.instructions).toBe("You are the old senior developer.\nHand off to: nobody.");
-    // No gated skill arrives for an agent already hired; the checklist offers it.
-    for (const a of [eng, rev, infra, old!]) expect(await c.held(a.id)).toEqual([]);
+    // No gated skill arrives for an agent already hired; the ungated outcome-first-design (BOS-3494) may,
+    // and nothing else.
+    for (const a of [eng, rev, infra, old!]) {
+      const held = await c.held(a.id);
+      expect(held.filter((n) => n !== "outcome-first-design")).toEqual([]);
+    }
   });
 });
 

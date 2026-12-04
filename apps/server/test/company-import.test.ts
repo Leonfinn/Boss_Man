@@ -111,9 +111,25 @@ describe("company import (docs/11, step 2)", () => {
     expect(copy.text).toBe("Never write a token to a file.");
 
     // Too long, or holding a credential: left out with a warning, import still works.
-    const bad = { ...files, "company.json": strToU8(JSON.stringify({ ...JSON.parse(strFromU8(files["company.json"]!)), standingRules: "x".repeat(2001) })) };
+    const bad = { ...files, "company.json": strToU8(JSON.stringify({ ...JSON.parse(strFromU8(files["company.json"]!)), standingRules: "x".repeat(6001) })) };
     const pre = (await req("POST", "/api/companies/import/preview", { zip: Buffer.from(zipSync(bad)).toString("base64") })).json();
     expect(pre.warnings.join(" ")).toContain("standing rules");
+    expect(pre.warnings.join(" ")).toContain("6000 characters");
+  });
+
+  // BOS-3463: a rules text of 5,900 characters (over the old 2,000 cap) survives a package round-trip unchanged.
+  it("carries a 5,900-character rules text through export and import unchanged", async () => {
+    const { req } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Long Rules Co" })).json() as { company: { id: string } };
+    const long = Array.from({ length: 62 }, (_, i) => `Rule ${String(i).padStart(2, "0")}: ${"a".repeat(90)}`).join("\n");
+    expect(long.length).toBeGreaterThanOrEqual(5900);
+    const text = long.slice(0, 5900).trim();
+    expect((await req("PUT", `/api/companies/${company.id}/standing-rules`, { text })).statusCode).toBe(200);
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload);
+    const res = await req("POST", "/api/companies/import", { zip: zip.toString("base64"), name: "Long Rules Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    expect(((await req("GET", `/api/companies/${companyId}/standing-rules`)).json() as { text: string }).text).toBe(text);
   });
 
   // BOS-2169: deploy targets and the company's own permission rules travel; Allow comes back as Ask me.
@@ -506,11 +522,11 @@ describe("deploy targets and permission rules in a package (BOS-2169)", () => {
     const enabledOf = async (companyId: string) => ((await req("GET", `/api/companies/${companyId}/watchdog`)).json() as { settings: { enabled: boolean } }).settings.enabled;
     const exportOf = async (companyId: string) => unzipSync(new Uint8Array((await req("GET", `/api/companies/${companyId}/export`)).rawPayload));
 
-    // A new company starts with the watchdog on, and its export carries that switch.
+    // A new company starts with the watchdog on, and its export carries that switch (and, since BOS-3464, its limits).
     const { company } = (await req("POST", "/api/companies", { name: "Watched Co" })).json() as { company: { id: string } };
     expect(await enabledOf(company.id)).toBe(true);
     const files = await exportOf(company.id);
-    expect(JSON.parse(strFromU8(files["company.json"]!)).watchdog).toEqual({ enabled: true });
+    expect(JSON.parse(strFromU8(files["company.json"]!)).watchdog).toMatchObject({ enabled: true });
 
     // A package whose owner switched it off imports with it on, and the checklist says so in plain words.
     const co = JSON.parse(strFromU8(files["company.json"]!));
@@ -566,6 +582,7 @@ describe("screenExtras, the pure rule behind the preview and the import (BOS-246
     deployTargets: [],
     permissionRules: [],
     settings: {},
+    agentNotes: { keep: [], skipped: [], problem: null },
     wiki: [],
     tickets: [],
     notes: [],
