@@ -1,0 +1,92 @@
+// BOS-3455: where the data disk's used space goes, as parts that add up. The Server health card used to list only what
+// Docker and the database report, so on a host that keeps the runner's folders outside Docker volumes (253 GB used, about
+// 50 GB listed) most of the disk was shown nowhere. This adds every part Boss Man can measure and lets the shared
+// `breakdown()` close the list with "Not itemised" (used minus the parts counted), so it always reconciles with the figure above it.
+import { breakdown, type Breakdown, type BreakdownPart } from "@boss-man/shared";
+import type { DockerCategory } from "./data-health.js";
+
+export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
+export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean }[] };
+export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean };
+
+const DOCKER_LABEL: Record<DockerCategory["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Docker volumes", containers: "Docker containers" };
+const FOLDER_LABEL: Record<FolderKey, { label: string; note: string }> = {
+  workspaces: { label: "Runner workspaces", note: "ticket checkouts, shared repositories, kept scratch folders and the package cache" },
+  runnerData: { label: "Runner working data", note: "each agent's home folder and the OpenCode clean-up backups" },
+  claude: { label: "Claude run history", note: "transcripts of Claude runs" },
+  opencode: { label: "OpenCode run history", note: "OpenCode's session database" },
+};
+const FOLDER_ORDER: FolderKey[] = ["workspaces", "runnerData", "opencode", "claude"];
+/** A runner counts for this disk when the disk it reports is within this share of the server's data disk's size. */
+const SAME_DISK_TOLERANCE = 0.02;
+
+/**
+ * The runner folders that are on this server's data disk, added up per folder (two runners on this host add together), and the
+ * size of the folders of runners on a different disk, which are not part of this disk's used space and are listed apart.
+ */
+export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number } {
+  // not state: a local of this one call, built from the reports passed in and dropped when it returns.
+  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean }>();
+  let elsewhereBytes = 0;
+  for (const r of runnerReports) {
+    const same = r.totalBytes !== null && dataDiskTotal > 0 && Math.abs(r.totalBytes - dataDiskTotal) / dataDiskTotal <= SAME_DISK_TOLERANCE;
+    if (!same) {
+      // A runner that sent no disk size is not known to be on this disk either, so it is apart too.
+      elsewhereBytes += r.folders.reduce((a, f) => a + f.bytes, 0);
+      continue;
+    }
+    for (const f of r.folders) {
+      const cur = sum.get(f.key);
+      // A key is a Docker volume only when every runner's copy is: one host folder among them is outside Docker's figures.
+      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume });
+    }
+  }
+  return { here: FOLDER_ORDER.flatMap((key) => (sum.has(key) ? [{ key, ...sum.get(key)! }] : [])), elsewhereBytes };
+}
+
+export type DiskBreakdown = Breakdown;
+
+export function diskBreakdown(input: {
+  usedBytes: number;
+  docker: DockerCategory[];
+  folders: Folder[];
+  /** Runner folders on another disk: shown apart, never added. */
+  elsewhereBytes: number;
+  /** Space the filesystem keeps back for root (bfree − bavail): not used by any file, but the card's used figure (total − available) counts it. 0 where there is none (ZFS). */
+  reservedBytes: number;
+  /** The daily database backups' total size, from the backup service's last status row (null: none recorded). */
+  backupsBytes: number | null;
+  databaseBytes: number | null;
+  /** Each non-Docker part's size 7 days ago, by part key (null: no week-old reading). */
+  weekAgoParts: Record<string, number> | null;
+}): DiskBreakdown {
+  const parts: BreakdownPart[] = [];
+  const apart: BreakdownPart[] = [];
+  for (const c of input.docker) {
+    parts.push({
+      key: c.key,
+      label: DOCKER_LABEL[c.key],
+      value: c.sizeBytes,
+      weekAgo: c.weekAgoBytes,
+      note: c.key === "buildCache" ? "pieces Docker keeps to speed up building a server update; safe to clear" : null,
+    });
+  }
+  for (const f of input.folders) {
+    const meta = FOLDER_LABEL[f.key];
+    // A folder this host keeps in a Docker volume is already inside "Docker volumes" above: shown, not added a second time.
+    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : meta.note });
+  }
+  if (input.backupsBytes !== null) {
+    parts.push({ key: "backups", label: "Daily database backups", value: input.backupsBytes, weekAgo: input.weekAgoParts?.backups ?? null, note: "the newest daily copies of the database that the backup service keeps" });
+  }
+  if (input.reservedBytes > 0) {
+    parts.push({ key: "reserved", label: "Reserved by the filesystem", value: input.reservedBytes, note: "space the disk keeps back for the system administrator; no file uses it, but it is not available, so it counts as used here" });
+  }
+  if (input.databaseBytes !== null) {
+    apart.push({ key: "database", label: "Database", value: input.databaseBytes, note: "the standard install keeps it in a Docker volume, so it is inside Docker volumes above" });
+  }
+  if (input.elsewhereBytes > 0) {
+    apart.push({ key: "otherDisk", label: "Runner folders on another disk", value: input.elsewhereBytes, note: "a runner on a different disk than the server's data disk; not part of this disk's used space" });
+  }
+  return breakdown(input.usedBytes, parts, { apart });
+}

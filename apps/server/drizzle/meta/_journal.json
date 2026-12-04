@@ -1520,6 +1520,13 @@
       "when": 1796337760712,
       "tag": "0235_event_waits",
       "breakpoints": true
+    },
+    {
+      "idx": 236,
+      "version": "7",
+      "when": 1796337760713,
+      "tag": "0236_ambitious_living_lightning",
+      "breakpoints": true
     }
   ]
 }
