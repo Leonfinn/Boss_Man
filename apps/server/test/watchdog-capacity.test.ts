@@ -28,8 +28,9 @@ async function setup() {
   const ago = (minutes: number) => new Date(clock.getTime() - minutes * 60_000);
   const ticket = async (patch: Partial<typeof tickets.$inferInsert> = {}) =>
     (await db.insert(tickets).values({ companyId, projectId: project.id, title: "Add rate limiting", systemState: "ready", assigneeAgentId: dev.id, stateChangedAt: ago(10), ...patch }).returning())[0]!;
+  // These tests read the rules through the Scrum Master's hand-off, so Boss Man's own fixed steps (BOS-3448) are off here.
   const switchOn = async (extra: Record<string, unknown> = {}) => {
-    const r = await req("PATCH", `/api/companies/${companyId}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true, ...extra });
+    const r = await req("PATCH", `/api/companies/${companyId}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true, fixedSteps: false, ...extra });
     expect(r.statusCode).toBe(200);
     return r.json();
   };

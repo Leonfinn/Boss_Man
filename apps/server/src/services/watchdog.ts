@@ -29,7 +29,7 @@ import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
 import { dayFacts, dayLines } from "./weekly-summary.js";
-import { backoffGapMs, evaluate, ruleLimitMs, type SnapHold, type Snapshot, type SnapRun, type SnapTicket, type Trip } from "./watchdog-rules.js";
+import { backoffGapMs, evaluate, FIXED_STEP, ruleLimitMs, type SnapHold, type Snapshot, type SnapRun, type SnapTicket, type Trip } from "./watchdog-rules.js";
 
 /** Why the Scrum Master is woken: the note lists the due flags. */
 export const WATCHDOG_REASON = "watchdog";
@@ -125,6 +125,27 @@ const SUGGEST: Record<WatchdogRule, string> = {
   check_line_backed_up: "nothing to do on the ticket: tell the CEO the check line is backed up, once",
   owner_decision_waiting: "nothing: Boss Man reminds the owner",
 };
+
+/** What the assignee is told when Boss Man wakes or nudges them itself (BOS-3448). */
+function fixedStepNote(rule: WatchdogRule, d: Trip["detail"]) {
+  const idle = d.idleMs !== undefined ? ago(d.idleMs) : "a while";
+  switch (rule) {
+    case "run_crashed":
+      return `Your last run on this ticket crashed ("${(d.runOutcome ?? "").slice(0, 120)}"), and nothing has picked it up since. Boss Man's watchdog is waking you to carry on.\nPick it up where it stopped, or set its state with a note saying why it's stuck.`;
+    case "idle_agent":
+      return `This ticket is in progress, but no run has worked on it for ${idle}. Boss Man's watchdog is waking you so it carries on.\nPick it up, or set its state with a note saying what it waits on.`;
+    case "unstarted":
+      return `This ticket is ready, but no run has started on it for ${idle}. Boss Man's watchdog is waking you to start it.`;
+    case "stale_in_progress":
+      return `Boss Man's watchdog: this ticket has had no movement in progress for ${idle}. Carry on with it, or set its state with a note saying what it waits on.`;
+    case "stale_blocked":
+      return `Boss Man's watchdog: this ticket has been blocked with no movement for ${idle}. Unblock it, or say what it waits on (a waits-on link, or a date).`;
+    case "blocked_until_passed":
+      return `Boss Man's watchdog: the time this ticket was blocked until${d.blockedUntil ? ` (${d.blockedUntil.slice(0, 16).replace("T", " ")} UTC)` : ""} has passed. Pick it up, or set its state saying what it still waits on.`;
+    default:
+      return `Boss Man's watchdog: ${WATCHDOG_RULE_LABEL[rule]} (${idle}).`;
+  }
+}
 
 /** When a cap pause ends, or null if the watchdog isn't paused by the cap now. A switched-off watchdog is off, not paused. */
 export function watchdogPausedUntil(c: { watchdog: unknown; watchdogTrippedAt: Date | null }, at: Date): Date | null {
@@ -579,6 +600,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
 
   function flagLine(f: typeof watchdogFlags.$inferSelect, info: { ref: string; title: string; state: string } | undefined, names: Map<string, string>, assigneeId: string | null) {
     const d = f.detail as Trip["detail"];
+    const suggest = SUGGEST[f.rule as WatchdogRule];
     const facts = [
       d.idleMs !== undefined && f.rule !== "unassigned" && f.rule !== "review_loop" ? `${ago(d.idleMs)}` : null,
       d.runOutcome ? `run ended with "${d.runOutcome.slice(0, 80)}"` : null,
@@ -588,7 +610,117 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       assigneeId ? `assigned to ${names.get(assigneeId) ?? "an agent"}` : "unassigned",
       f.snoozeCount ? `snoozed ${f.snoozeCount} time${f.snoozeCount === 1 ? "" : "s"} already` : null,
     ].filter(Boolean);
-    return `- ${info?.ref ?? f.ticketId} "${title(info?.title ?? "a ticket")}" (${info?.state ?? "?"}), flag ${f.id}: ${WATCHDOG_RULE_LABEL[f.rule as WatchdogRule]}; ${facts.join(", ")}. Suggested: ${SUGGEST[f.rule as WatchdogRule]}.`;
+    return `- ${info?.ref ?? f.ticketId} "${title(info?.title ?? "a ticket")}" (${info?.state ?? "?"}), flag ${f.id}: ${WATCHDOG_RULE_LABEL[f.rule as WatchdogRule]}; ${facts.join(", ")}. Suggested: ${suggest}.`;
+  }
+
+  /**
+   * The flags among these that Boss Man already took the fixed step on (BOS-3448), with when. A rehearsal
+   * step counts only in rehearsal, so switching to full action still takes the real step first.
+   */
+  async function steppedFlags(companyId: string, flags: Array<typeof watchdogFlags.$inferSelect>, recordOnly: boolean) {
+    const out = new Map<string, Date>();
+    if (!flags.length) return out;
+    const ids = flags.map((f) => f.id);
+    const since = new Date(Math.min(...flags.map((f) => f.openedAt.getTime())));
+    // A CEO note about the check line covers several flags on one row (after.flagIds).
+    const listed = sql`(${watchdogActions.after}->'flagIds') ?| array[${sql.join(ids.map((i) => sql`${i}`), sql`, `)}]::text[]`;
+    const rows = await db
+      .select({ flagId: watchdogActions.flagId, after: watchdogActions.after, at: watchdogActions.createdAt })
+      .from(watchdogActions)
+      .where(
+        and(
+          eq(watchdogActions.companyId, companyId),
+          gte(watchdogActions.createdAt, since),
+          or(inArray(watchdogActions.flagId, ids), listed),
+          recordOnly ? sql`(${watchdogActions.after}->>'auto' = 'true' or ${watchdogActions.kind} = 'record_auto_step')` : and(sql`${watchdogActions.after}->>'auto' = 'true'`, notRecorded),
+        ),
+      );
+    for (const r of rows) {
+      const covered = [r.flagId, ...(((r.after as { flagIds?: string[] } | null)?.flagIds) ?? [])].filter((x): x is string => !!x && ids.includes(x));
+      for (const id of covered) if (!out.has(id) || out.get(id)! < r.at) out.set(id, r.at);
+    }
+    return out;
+  }
+
+  /** After Boss Man's own step a flag is scheduled like a hand-off (lastFlaggedAt, back-off); it gets no second step while open. */
+  async function pushBack(f: typeof watchdogFlags.$inferSelect, s: WatchdogSettings, t: Date, moved: ReadonlySet<string>) {
+    const steps = moved.has(f.id) ? 0 : f.backoffSteps;
+    await db.update(watchdogFlags).set({ dueAt: new Date(t.getTime() + backoffGapMs(f.rule as WatchdogRule, s, steps)), lastFlaggedAt: t, flagCount: sql`${watchdogFlags.flagCount} + 1`, backoffSteps: steps + 1 }).where(eq(watchdogFlags.id, f.id));
+  }
+
+  /**
+   * Takes one flag's fixed step (BOS-3448): wakes or nudges the assignee, or chases the pending reviewers.
+   * "stepped" when it reached someone (or was written down, in rehearsal), "hand_off" when it can't be
+   * taken and the Scrum Master must choose, "tripped" when the hourly cap paused the watchdog.
+   */
+  async function takeFixedStep(c: typeof companies.$inferSelect, f: typeof watchdogFlags.$inferSelect, snap: Awaited<ReturnType<typeof snapshot>>, s: WatchdogSettings, names: Map<string, string>): Promise<"stepped" | "hand_off" | "tripped"> {
+    const rule = f.rule as WatchdogRule;
+    const step = FIXED_STEP[rule];
+    const info = snap.titles.get(f.ticketId);
+    const d = f.detail as Trip["detail"];
+    const base = { companyId: c.id, ticketId: f.ticketId, flagId: f.id, reason: `${WATCHDOG_RULE_LABEL[rule]} (fixed step, taken by Boss Man)` };
+    let reviewers: Array<{ id: string; kind: string; round: number }> = [];
+    if (step === "chase_review") {
+      reviewers = activeRows(await latestRows(db, f.ticketId))
+        .filter((r) => r.reviewerAgentId)
+        .map((r) => ({ id: r.reviewerAgentId!, kind: r.kind, round: r.round }));
+      if (!reviewers.length) return "hand_off";
+    } else if (!info?.assigneeAgentId) return "hand_off";
+    const to = step === "chase_review" ? reviewers[0]!.id : info!.assigneeAgentId!;
+    const kind: WatchdogActionKind = step === "chase_review" ? "chase_review" : step === "wake" ? "rewake" : "nudge";
+    const did = step === "chase_review" ? `chased the review (${reviewers.map((r) => names.get(r.id) ?? "a reviewer").join(", ")})` : `${step === "wake" ? "woke" : "nudged"} ${names.get(to) ?? "the assignee"}`;
+    if (s.recordOnly) {
+      await recordMove({ ...base, kind: "record_auto_step", targetAgentId: to, after: { step: kind, auto: true }, summary: `Record only: would have ${did} itself (${WATCHDOG_RULE_LABEL[rule]}). Nothing was sent.` });
+      return "stepped";
+    }
+    if (!(await withinCap(c.id, "nudges", s))) return "tripped";
+    const wakeIds: string[] = [];
+    if (step === "chase_review") {
+      const read = reviewReadLine(await ticketHasRepo(db, f.ticketId));
+      for (const r of reviewers) {
+        const w = await deps.notify(r.id, {
+          reason: REVIEW_REASON,
+          priority: 3,
+          note: `- ${f.ticketId} "${title(info?.title ?? "a ticket")}": Boss Man's watchdog is chasing your ${r.kind} review (round ${r.round}): it has had no movement in review for ${ago(d.idleMs ?? 0)}.\n  ${read}.`,
+        });
+        if (w.status !== "dropped") wakeIds.push(w.id);
+      }
+    } else {
+      const w = await deps.notify(to, { ticketId: f.ticketId, reason: WATCHDOG_REWAKE_REASON, note: fixedStepNote(rule, d) });
+      if (w.status !== "dropped") wakeIds.push(w.id);
+    }
+    // Nobody reached (the wake was dropped): the Scrum Master gets it now. Nothing reached anyone, so nothing is logged against the cap.
+    if (!wakeIds.length) return "hand_off";
+    await log({ ...base, kind, targetAgentId: to, after: { wakeIds, auto: true }, undoable: true, summary: `Boss Man ${did} itself: ${WATCHDOG_RULE_LABEL[rule]}` });
+    return "stepped";
+  }
+
+  /**
+   * The check line has been backed up for these tickets (BOS-3448): one note to the CEO for all of them,
+   * once per flag, and nobody else woken. Nothing to do on the tickets themselves.
+   */
+  async function tellCeoCheckLine(c: typeof companies.$inferSelect, list: Array<typeof watchdogFlags.$inferSelect>, snap: Awaited<ReturnType<typeof snapshot>>, s: WatchdogSettings): Promise<"stepped" | "hand_off" | "tripped"> {
+    const boss = await ceo(c.id);
+    if (!boss || boss.paused) return "hand_off";
+    const lines = list.map((f) => {
+      const info = snap.titles.get(f.ticketId);
+      const d = f.detail as Trip["detail"];
+      return `- ${info?.ref ?? f.ticketId} "${title(info?.title ?? "a ticket")}": its quick check has waited ${ago(d.idleMs ?? 0)} in the check line${d.queuePosition !== undefined ? ` (place ${d.queuePosition})` : ""}.`;
+    });
+    const what = `${list.length} ticket${list.length === 1 ? "'s quick check has" : "s' quick checks have"} waited a long time in the check line`;
+    if (s.recordOnly) {
+      for (const f of list) await recordMove({ companyId: c.id, kind: "record_auto_step", ticketId: f.ticketId, flagId: f.id, targetAgentId: boss.id, reason: "check line backed up (fixed step, taken by Boss Man)", after: { step: "tell_ceo", auto: true }, summary: `Record only: would have told ${boss.name} the check line is backed up. Nothing was sent.` });
+      return "stepped";
+    }
+    if (!(await withinCap(c.id, "nudges", s))) return "tripped";
+    const w = await deps.notify(boss.id, {
+      reason: WATCHDOG_ESCALATE_REASON,
+      note: `Boss Man's watchdog: ${what}. Nothing needs doing on the tickets; the check line is backed up, so look at what holds it (Settings → Server and runner, or the merge line).\n${untrusted("board: the watchdog's problem list", lines.join("\n"))}\nYou are told once per ticket.`,
+    });
+    if (w.status === "dropped") return "hand_off";
+    // One note is one action against the cap, however many tickets it names: one row, every flag listed on it.
+    await log({ companyId: c.id, kind: "nudge", ticketId: list[0]!.ticketId, flagId: list[0]!.id, targetAgentId: boss.id, reason: "check line backed up (fixed step, taken by Boss Man)", after: { wakeIds: [w.id], flagIds: list.map((f) => f.id), auto: true }, undoable: true, summary: `Boss Man told ${boss.name} the check line is backed up (${list.map((f) => snap.titles.get(f.ticketId)?.ref ?? "a ticket").join(", ")})` });
+    return "stepped";
   }
 
   /** How long a wake may sit behind the usage limit before the CEO is told: an hour, or half that for an urgent ticket (BOS-450). */
@@ -922,7 +1054,40 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       await log({ companyId: c.id, kind: "auto_escalate", ticketId: f.ticketId, flagId: f.id, targetAgentId: boss.id, reason: "snoozed twice in a row and still tripping", before: { flagIds: [f.id] }, after: { wakeIds: [w.id] }, undoable: true, summary: `Boss Man handed this to ${boss.name}: snoozed twice in a row and still ${WATCHDOG_RULE_LABEL[f.rule as WatchdogRule]}` });
     }
 
-    const wanted = due.filter((x) => x.rule !== "owner_decision_waiting" && x.snoozeCount < 2);
+    const open = due.filter((x) => x.rule !== "owner_decision_waiting" && x.snoozeCount < 2);
+    if (!open.length) return { flagged: 0 };
+    const sm = await scrumMaster(c.id);
+    // Nobody picked (or paused): the flags stay open (the health indicator shows them), nothing is spent, and Boss Man
+    // takes no fixed step either, so a watchdog with no Scrum Master still reaches nobody.
+    if (!sm || sm.paused) return { flagged: 0 };
+    // BOS-3448: a rule with one fixed step gets it from Boss Man the first time its flag comes due; only what
+    // that can't settle (no step possible, or still stuck at the next due time) is handed to the Scrum Master.
+    const fixed = (f: typeof watchdogFlags.$inferSelect) => s.fixedSteps && !!FIXED_STEP[f.rule as WatchdogRule];
+    const stepped = await steppedFlags(c.id, open.filter(fixed), s.recordOnly);
+    const fresh = open.filter((f) => fixed(f) && !stepped.has(f.id));
+    const handOff = new Set<string>();
+    const done: Array<typeof watchdogFlags.$inferSelect> = [];
+    for (const f of fresh.filter((x) => x.rule !== "check_line_backed_up")) {
+      const r = await takeFixedStep(c, f, snap, s, names);
+      if (r === "tripped") return { flagged: 0 };
+      if (r === "hand_off") handOff.add(f.id);
+      else done.push(f);
+    }
+    const backedUp = fresh.filter((x) => x.rule === "check_line_backed_up");
+    if (backedUp.length) {
+      const r = await tellCeoCheckLine(c, backedUp, snap, s);
+      if (r === "tripped") return { flagged: 0 };
+      if (r === "hand_off") for (const f of backedUp) handOff.add(f.id);
+      else done.push(...backedUp);
+    }
+    if (done.length) {
+      const moved = await movedSince(snap, done);
+      for (const f of done) await pushBack(f, s, t, moved);
+    }
+    // Stepped already and still open: once per open flag, so nothing more is done and nobody is woken. The flag stays
+    // on the board, the health chip and the daily summary; a flag that clears and opens again gets its step again.
+    for (const f of open.filter((x) => fixed(x) && stepped.has(x.id))) await db.update(watchdogFlags).set({ dueAt: new Date(t.getTime() + ruleLimitMs(f.rule as WatchdogRule, s)) }).where(eq(watchdogFlags.id, f.id));
+    const wanted = open.filter((f) => !fixed(f) || handOff.has(f.id));
     const lineOf = (f: typeof watchdogFlags.$inferSelect) => {
       const info = snap.titles.get(f.ticketId);
       return flagLine(f, info, names, info?.assigneeAgentId ?? null);
@@ -938,9 +1103,6 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     }
     const list = wanted.slice(0, lines.length);
     if (!list.length) return { flagged: 0 };
-    const sm = await scrumMaster(c.id);
-    // Nobody to hand it to: the flags stay open (the health indicator shows them) and nothing is spent.
-    if (!sm || sm.paused) return { flagged: 0 };
     const byRule = new Map<string, number>();
     for (const f of wanted) byRule.set(f.rule, (byRule.get(f.rule) ?? 0) + 1);
     const because = `${wanted.length} problem${wanted.length === 1 ? " was" : "s were"} due: ${[...byRule].map(([r, n]) => `${n} ${WATCHDOG_RULE_LABEL[r as WatchdogRule]}`).join(", ")}`;
@@ -1253,7 +1415,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         nextText = "Checks again";
       } else {
         nextAt = null;
-        nextText = "Due now: the next check hands it to the Scrum Master";
+        // BOS-3448: a fixed-step rule's step is Boss Man's own, not the Scrum Master's.
+        nextText = s.fixedSteps && FIXED_STEP[f.rule as WatchdogRule] ? "Due now: Boss Man takes its step on the next check" : "Due now: the next check hands it to the Scrum Master";
       }
       return {
         id: f.id,
@@ -1626,9 +1789,10 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       if (next.enabled !== prev.enabled) lines.push({ summary: `Owner switched the watchdog ${next.enabled ? "on" : "off"}`, detail: { enabled: next.enabled } });
       if (next.recordOnly !== prev.recordOnly) lines.push({ summary: `Owner switched the watchdog's record-only mode ${next.recordOnly ? "on" : "off"}`, detail: { recordOnly: next.recordOnly } });
       if (next.progressContract !== prev.progressContract) lines.push({ summary: `Owner switched the progress contract ${next.progressContract ? "on" : "off"}`, detail: { progressContract: next.progressContract } });
+      if (next.fixedSteps !== prev.fixedSteps) lines.push({ summary: `Owner switched Boss Man's own fixed steps ${next.fixedSteps ? "on" : "off"}`, detail: { fixedSteps: next.fixedSteps } });
       if (scrumMasterAgentId !== undefined && (scrumMasterAgentId ?? null) !== (prevSm?.id ?? null))
         lines.push({ summary: nextSmName ? `Owner set the Scrum Master to ${nextSmName}` : "Owner removed the Scrum Master", detail: { scrumMasterAgentId: scrumMasterAgentId ?? null, previous: prevSm?.id ?? null } });
-      const SWITCHES = new Set(["enabled", "recordOnly", "progressContract"]);
+      const SWITCHES = new Set(["enabled", "recordOnly", "progressContract", "fixedSteps"]);
       const limits = (Object.keys(next) as Array<keyof WatchdogSettings>).filter((k) => !SWITCHES.has(k) && next[k] !== prev[k]);
       if (limits.length) lines.push({ summary: "Owner changed the watchdog limits", detail: Object.fromEntries(limits.map((k) => [k, { from: prev[k], to: next[k] }])) });
       for (const l of lines) await record(db, { companyId, kind: "settings", summary: l.summary, detail: l.detail, at: now() });

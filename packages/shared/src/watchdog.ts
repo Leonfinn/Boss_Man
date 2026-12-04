@@ -9,6 +9,12 @@ export const WatchdogSettings = z.object({
    * would have done, but wakes, nudges, assigns, escalates or reminds nobody and spends no cap.
    */
   recordOnly: z.boolean(),
+  /**
+   * BOS-3448: Boss Man takes a rule's one fixed step itself (wake or nudge the assignee, chase the review,
+   * tell the CEO the check line is backed up) and wakes the Scrum Master only for a choice. Off, every due
+   * flag goes to the Scrum Master as before; a way back with no deploy if the steps misbehave.
+   */
+  fixedSteps: z.boolean(),
   /** A ready or in-progress ticket with no assignee for this long is flagged; short, so a ticket mid-creation isn't. */
   unassignedMinutes: z.number().int().min(1).max(24 * 60),
   inProgressHours: z.number().min(0.25).max(24 * 14),
@@ -53,6 +59,7 @@ export const DEFAULT_WATCHDOG: WatchdogSettings = {
   // An existing company keeps whatever it has stored; the owner switches it off in Settings.
   enabled: true,
   recordOnly: false,
+  fixedSteps: true,
   unassignedMinutes: 15,
   inProgressHours: 2,
   reviewHours: 2,
@@ -109,14 +116,14 @@ export const WATCHDOG_RULE_LABEL: Record<WatchdogRule, string> = {
   owner_decision_waiting: "it waits on the owner's decision",
 };
 
-export const WATCHDOG_ACTIONS = ["sweep_wake", "nudge", "assign", "rewake", "chase_review", "snooze", "escalate", "raise_decision", "owner_reminder", "auto_escalate", "tripped", "undo", "daily_summary", "urgent_alert", "alert_hop", "alert_resolved", "record_sweep_wake", "record_owner_reminder", "record_auto_escalate", "record_urgent_page", "record_alert_skip", "quota_held_alert", "record_quota_held_alert", "spare_capacity_alert", "record_spare_capacity_alert"] as const;
+export const WATCHDOG_ACTIONS = ["sweep_wake", "nudge", "assign", "rewake", "chase_review", "snooze", "escalate", "raise_decision", "owner_reminder", "auto_escalate", "tripped", "undo", "daily_summary", "urgent_alert", "alert_hop", "alert_resolved", "record_sweep_wake", "record_owner_reminder", "record_auto_escalate", "record_urgent_page", "record_alert_skip", "quota_held_alert", "record_quota_held_alert", "spare_capacity_alert", "record_spare_capacity_alert", "record_auto_step"] as const;
 export type WatchdogActionKind = (typeof WATCHDOG_ACTIONS)[number];
 
 /**
  * Record-only entries (BOS-166): what the watchdog would have done in rehearsal. Nothing reached
  * anyone, so they never count toward a cap or toward the once-per-hand-off rule.
  */
-export const WATCHDOG_RECORD_KINDS: readonly WatchdogActionKind[] = ["record_sweep_wake", "record_owner_reminder", "record_auto_escalate", "record_urgent_page", "record_alert_skip", "record_quota_held_alert", "record_spare_capacity_alert"];
+export const WATCHDOG_RECORD_KINDS: readonly WatchdogActionKind[] = ["record_sweep_wake", "record_owner_reminder", "record_auto_escalate", "record_urgent_page", "record_alert_skip", "record_quota_held_alert", "record_spare_capacity_alert", "record_auto_step"];
 
 /** The caps and the once-per-hand-off rule never count these (BOS-166); every other log entry is real. */
 export const WATCHDOG_NON_CAPPED_KINDS: readonly WatchdogActionKind[] = [...WATCHDOG_RECORD_KINDS, "urgent_alert", "alert_hop", "alert_resolved", "tripped", "undo", "daily_summary", "quota_held_alert", "spare_capacity_alert"];
@@ -179,4 +186,5 @@ export const WATCHDOG_ACTION_LABEL: Record<WatchdogActionKind, string> = {
   record_quota_held_alert: "Would have told the CEO work is held by the usage limit",
   spare_capacity_alert: "Told the CEO there is spare capacity while work waits",
   record_spare_capacity_alert: "Would have told the CEO there is spare capacity",
+  record_auto_step: "Would have taken the fixed step itself",
 };
