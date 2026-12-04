@@ -12,7 +12,7 @@ import { openPglite } from "../src/db/client.js";
 import { skills } from "../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { fetchPointedSkills, previewPackage, readPackage } from "../src/services/company-import.js";
-import { needsLine, noInstructionsReason, normalise, parseSkillMd, skillInstructions, skillNeeds, skillPointer, SkillError, type SkillFile } from "../src/services/skills.js";
+import { LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, skillInstructions, skillNeeds, skillPointer, SkillError, type SkillFile } from "../src/services/skills.js";
 
 vi.mock("node:dns/promises", () => ({
   lookup: async () => {
@@ -202,6 +202,21 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
     await fetchPointedSkills(pkg, built.skills);
     expect(pkg.skills.map((s) => s.name)).toEqual(["ai-seo"]);
     expect(pkg.skillsLeftOut).toEqual(expect.arrayContaining([expect.stringMatching(new RegExp(`^The skill writing-plans was left out: skills/writing-plans/SKILL\\.md holds only a pointer to https://github\\.com/example-org/superpowers/tree/${PIN}/skills/writing-plans, and reading it failed: Nothing found at that link`))]));
+  });
+
+  it("leaves out a fetched skill that would take its holder over the skills allowance", async () => {
+    const pkg = readPackage(paperclipZip());
+    const { built } = await setup();
+    const was = LIMITS.perAgentBytes;
+    // ai-seo (vendored) is under 100 bytes; writing-plans read from its source is more, so with a 100-byte allowance it can't fit.
+    LIMITS.perAgentBytes = 100;
+    try {
+      await fetchPointedSkills(pkg, built.skills);
+    } finally {
+      LIMITS.perAgentBytes = was;
+    }
+    expect(pkg.skills.map((s) => s.name).sort()).toEqual(["ai-seo", "seo-geo"]);
+    expect(pkg.skillsLeftOut).toEqual(expect.arrayContaining([expect.stringMatching(/^The skill writing-plans was left out: .* with it Boss's skills would come to more than /)]));
   });
 
   it("imports through the route: every stored skill has instructions, and the checklist says what happened", async () => {
