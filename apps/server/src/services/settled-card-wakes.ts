@@ -22,7 +22,7 @@ import { record } from "./activity.js";
  */
 export const CARD_WAKE_REASONS = ["decision", "ceo reply"];
 
-export const SETTLED_CARD_WAKE_REASON = "the card it was for was already answered";
+export const SETTLED_CARD_DROP_WHY = "the card it was for was already answered";
 
 const CARD_HEADER = /\(decision ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/gi;
 
@@ -77,7 +77,7 @@ export async function settledCardWake(db: Db, w: { companyId: string; agentId: s
   const [who] = await db.select({ role: agents.role }).from(agents).where(eq(agents.id, w.agentId));
   if (who?.role !== "ceo") return null;
   const { open } = await settledCards(db, w.companyId, ids);
-  return open === 0 ? SETTLED_CARD_WAKE_REASON : null;
+  return open === 0 ? SETTLED_CARD_DROP_WHY : null;
 }
 
 /**
@@ -106,12 +106,12 @@ export async function dropSettledCardWakes(db: Db, companyId: string, cardId: st
     if (!(await settledCardWake(db, w))) continue;
     const gone = await db
       .update(wakes)
-      .set({ status: "dropped", statusReason: SETTLED_CARD_WAKE_REASON })
+      .set({ status: "dropped", statusReason: SETTLED_CARD_DROP_WHY })
       .where(and(eq(wakes.id, w.id), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
       .returning({ id: wakes.id });
     if (!gone.length) continue;
     dropped++;
-    await record(db, { companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake for the CEO: ${SETTLED_CARD_WAKE_REASON}`, at: now() });
+    await record(db, { companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake for the CEO: ${SETTLED_CARD_DROP_WHY}`, at: now() });
   }
   return dropped;
 }
