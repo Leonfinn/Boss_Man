@@ -1,0 +1,150 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, describe, expect, it } from "vitest";
+import { SourceCard } from "../src/pages/Funding";
+import type { FundingStatus } from "../src/api";
+
+// BOS-3540: a rendering check of the small print the funding card adds when a day's figure reads low. OpenCode 1.x's
+// session reply carried only the last model call's tokens, so every run before the runner upgrade was counted from
+// part of what it used. The card now says, once, which day that starts on, and that those runs can't be corrected. This
+// renders the real SourceCard with the real styles.css in a headless browser at the owner's two devices (Safari 1550
+// wide, the Brave foldable 1667x724) and a 390 px phone, and checks geometry, not class names: the line sits inside the
+// card, wraps rather than running off it, and the card never scrolls sideways. With no pre-fix run the line is absent.
+//
+// Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
+
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+
+type Page = {
+  setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
+  evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
+  screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>;
+  close: () => Promise<void>;
+};
+type Browser = {
+  newPage: (opts?: { viewport?: { width: number; height: number }; deviceScaleFactor?: number; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>;
+  close: () => Promise<void>;
+};
+
+async function launch(): Promise<Browser | null> {
+  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+  try {
+    chromium = createRequire(import.meta.url)("playwright").chromium;
+  } catch {
+    return null;
+  }
+  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
+    try {
+      return await chromium.launch(executablePath ? { executablePath } : {});
+    } catch {
+      // try the next one
+    }
+  }
+  return null;
+}
+
+const browser = await launch();
+afterAll(async () => {
+  await browser?.close();
+});
+
+const scratch = process.env.BOSSMAN_SCRATCH;
+const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `funding-incomplete-${name}.png`) : null);
+
+const day = (d: string, runs: number) => ({
+  day: d,
+  runs,
+  tokens: { total: 1_500_000, input: 1_300_000, output: 200_000, cacheRead: 0, cacheWrite: 0 },
+  inputTokens: 1_300_000,
+  outputTokens: 200_000,
+  costMicros: 500_000,
+});
+
+const base = {
+  credit: null,
+  quota: [],
+  windowsSeen: [],
+  forecasts: {},
+  providerQuota: null,
+  totalSpentMicros: 8_900_000,
+  coverage: "boss_man_runs_only",
+  timeZone: "UTC",
+  unpricedRuns: { runs: 0, models: [], tokens: 0 },
+  daily: ["2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"].map((d, i) => day(d, i + 1)),
+  byCompany: [],
+} as const;
+
+// The live shape: a 7-day Ollama card whose runs before 1 Dec 08:00 were counted from part of what they used.
+const incomplete: FundingStatus = {
+  ...base,
+  source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
+  incompleteSince: "2026-12-01T08:00:00.000Z",
+} as unknown as FundingStatus;
+
+// Every run after the fix: no line at all.
+const complete: FundingStatus = {
+  ...base,
+  source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
+  incompleteSince: null,
+} as unknown as FundingStatus;
+
+const page = (s: FundingStatus) =>
+  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
+
+// Reads: the low-run line's text and where it sits, and any sideways scroll of the card.
+const read = () => {
+  const card = document.querySelector("[data-card] section.source-card") as HTMLElement;
+  const cardBox = card.getBoundingClientRect();
+  const line = [...card.querySelectorAll("span")].find((s) => (s.textContent ?? "").includes("reads low")) as HTMLElement | null;
+  const r = line?.getBoundingClientRect();
+  return {
+    text: card.innerText,
+    lineText: line?.textContent ?? null,
+    lineVisible: !!line && !!r && r.width > 0 && r.height > 0,
+    inside: !!r && r.left >= cardBox.left - 0.5 && r.right <= cardBox.right + 0.5,
+    height: r?.height ?? 0,
+    overflow: card.scrollWidth - card.clientWidth,
+  };
+};
+
+const devices = [
+  { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
+  { name: "brave-foldable-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
+  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+];
+
+describe.skipIf(!browser)("funding card's low-run small print, in a real browser (BOS-3540)", () => {
+  for (const d of devices) {
+    it(`${d.name}: a day before the fix date says it reads low, inside the card, never off its edge`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await p.setContent(page(incomplete), { waitUntil: "load" });
+        const got = await p.evaluate(read);
+        expect(got.lineText).toContain("reads low");
+        expect(got.lineText).toMatch(/runs were counted from only part of what they used, and that can't be corrected/);
+        expect(got.lineVisible).toBe(true);
+        expect(got.inside).toBe(true);
+        expect(got.height).toBeGreaterThan(0);
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        const path = await shotPath(d.name);
+        if (path) await p.screenshot({ path, fullPage: true });
+      } finally {
+        await p.close();
+      }
+    });
+
+    it(`${d.name}: with no run before the fix date the card says nothing about reading low`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await p.setContent(page(complete), { waitUntil: "load" });
+        const got = await p.evaluate(read);
+        expect(got.lineText).toBeNull();
+        expect(got.text).not.toContain("reads low");
+        expect(got.overflow).toBeLessThanOrEqual(1);
+      } finally {
+        await p.close();
+      }
+    });
+  }
+});
