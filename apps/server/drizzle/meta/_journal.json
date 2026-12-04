@@ -1513,6 +1513,13 @@
       "when": 1796337760711,
       "tag": "0234_bright_karnak",
       "breakpoints": true
+    },
+    {
+      "idx": 235,
+      "version": "7",
+      "when": 1796337760712,
+      "tag": "0235_company_lessons",
+      "breakpoints": true
     }
   ]
 }

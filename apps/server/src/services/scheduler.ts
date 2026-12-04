@@ -44,7 +44,7 @@ import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
+import { briefSlug, companyLessons, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import type { ClearWhen } from "./alert-clearing.js";
@@ -879,6 +879,10 @@ export function schedulerService(
         const brief = await findBrief(db, t.t.companyId, t.t.projectId);
         if (brief)
           lines.push("", `The project has a brief in the wiki, a map of its code: wiki read slug="${brief.slug}" section="Code map" (sections: ${brief.headings.join(", ")}).${brief.commit ? ` It describes commit ${brief.commit} on ${brief.branch}.` : ""} It is a map, not the source of truth: check the code before you change it, and if the brief is wrong, say so in your ticket.`);
+        // BOS-3462: the company's owner-approved company-wide lessons, shown beside the project's own, on a
+        // project with no brief page too, so a new project doesn't start with none.
+        const shared = await companyLessons(db, t.t.companyId);
+        if (shared.length) lines.push("", `Company-wide lessons (owner-approved, they apply to every project in this company):\n${shared.map((l) => `- ${l}`).join("\n")}`);
         lines.push("", planningGuidance(t.t.risk));
         lines.push(
           "",
