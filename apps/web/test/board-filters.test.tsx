@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Board, workingFor } from "../src/pages/Board";
+import { waitMs } from "./load-scaled-wait";
 
 afterEach(() => {
   cleanup();
@@ -86,7 +87,7 @@ describe("board filters", () => {
     await screen.findByText("Alpha task", { selector: "h3 a" });
     openPanel();
     const select = (await screen.findByLabelText("Feature")) as HTMLSelectElement;
-    await screen.findByRole("option", { name: "Export" }, { timeout: 5000 });
+    await screen.findByRole("option", { name: "Export" }, { timeout: waitMs() });
     expect(shown()).toEqual(["Alpha", "Beta", "Gamma", "Delta"]);
 
     fireEvent.change(select, { target: { value: "f1" } });
@@ -144,7 +145,7 @@ describe("board filters", () => {
     open();
     await screen.findByText("Alpha task", { selector: "h3 a" });
     openPanel();
-    await screen.findByRole("option", { name: "Export" }, { timeout: 5000 });
+    await screen.findByRole("option", { name: "Export" }, { timeout: waitMs() });
     expect(shown()).toEqual(["Alpha", "Beta", "Gamma", "Delta"]);
     expect((screen.getByLabelText("Feature") as HTMLSelectElement).value).toBe("any");
     expect(screen.getByRole("button", { name: "Filter" })).toBeTruthy();
@@ -155,12 +156,12 @@ describe("board filters", () => {
     open();
     await screen.findByText("Alpha task", { selector: "h3 a" });
     openPanel();
-    await screen.findByRole("option", { name: "Export" }, { timeout: 5000 });
+    await screen.findByRole("option", { name: "Export" }, { timeout: waitMs() });
     fireEvent.change(screen.getByLabelText("Feature"), { target: { value: "f2" } });
     fireEvent.click(screen.getByRole("switch", { name: /^Working now/ }));
     cleanup();
     open();
-    expect(await screen.findByText("Feature: Export", { selector: ".filter-chip span" }, { timeout: 5000 })).toBeTruthy();
+    expect(await screen.findByText("Feature: Export", { selector: ".filter-chip span" }, { timeout: waitMs() })).toBeTruthy();
     expect(shown()).toEqual(["Gamma"]);
     expect(screen.getByRole("button", { name: "Filter, 2 on" })).toBeTruthy();
     expect(screen.getByText("Working now", { selector: ".filter-chip span" })).toBeTruthy();

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Skills } from "../src/pages/Skills";
 import { Runner } from "../src/pages/Settings";
+import { waitMs } from "./load-scaled-wait";
 
 afterEach(() => {
   cleanup();
@@ -46,7 +47,7 @@ describe("skills", () => {
     );
     render(<Skills company={company} />);
     fireEvent.click((await screen.findByText("slow-load", { selector: "a span" })).closest("a")!);
-    expect(await screen.findByText(/Loading the skill/, undefined, { timeout: 4000 })).toBeTruthy();
+    expect(await screen.findByText(/Loading the skill/, undefined, { timeout: waitMs() })).toBeTruthy();
   });
 
   it("marks a skill with no instructions, on the list and on the skill", async () => {
