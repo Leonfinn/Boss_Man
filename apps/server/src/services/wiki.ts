@@ -431,6 +431,9 @@ export const LESSON_EDIT = "Edit";
 export const LESSON_DROP = "Drop";
 export const LESSON_DONT_ADD = "Don't add it";
 export const LESSON_REPLACE_PREFIX = "Replace: ";
+/** BOS-3462: a company-wide lesson's scope, beside the project default in the lesson card. */
+export const LESSON_SCOPE_PROJECT = "This project";
+export const LESSON_SCOPE_COMPANY = "Every project in this company";
 /** A lesson is one line the owner approves; lines are bullets in the brief's Lessons section. */
 export const lessonLine = (lesson: string) => `- ${lesson}`;
 
@@ -485,6 +488,32 @@ export function withStarterLessons(body: string): string {
   return lessonsSection(body) ? body : STARTER_LESSONS.reduce((b, lesson) => addLesson(b, lesson), body);
 }
 
+/**
+ * BOS-3462: the row that holds a company's company-wide lessons. They are kept once per company, so they
+ * live beside the project pages, not in a page (a company's project count is unbounded). The row's
+ * company_lessons is owner-set only, like a brief's Lessons section; nothing else may write it.
+ */
+export const COMPANY_LESSONS_SLUG = "company-lessons";
+
+/** "" when these lessons are a valid list the owner may keep, else why they are refused: the shape, cap and length checks. */
+export function companyLessonsWriteProblem(after: unknown) {
+  if (!Array.isArray(after) || after.some((x) => typeof x !== "string")) return "A company-wide lesson is one line of text.";
+  if (after.length > LESSONS_CAP) return `A company can keep at most ${LESSONS_CAP} company-wide lessons.`;
+  if (after.some((x) => typeof x === "string" && x.length > LESSON_MAX)) return `A lesson is one line, up to ${LESSON_MAX} characters.`;
+  return "";
+}
+
+/** A lesson appended to a company's lessons list: the section's rules, without the section (BOS-3462). */
+export function addLessonToList(list: string[], lesson: string) {
+  return [...list, lesson];
+}
+
+/** A company lesson's remove, when the owner swaps it for a new one: first match only. */
+export function removeLessonFromList(list: string[], lesson: string) {
+  const i = list.indexOf(lesson);
+  return i === -1 ? list : [...list.slice(0, i), ...list.slice(i + 1)];
+}
+
 /** A lesson's remove, when the owner swaps a full section's line for a new one: first match only. */
 export function removeLessonLine(body: string, lesson: string) {
   const line = lessonLine(lesson);
@@ -504,7 +533,7 @@ export type SectionHit = { slug: string; title: string; path: string; snippet: s
 type Author = { agentId: string | null; runId: string | null };
 
 /** What `write` saves. Shared by `write`, `writeWithin` and `append`, which all reach the same save (BOS-430). */
-export type WriteInput = { slug?: string; folder?: string; title: string; body: string; ticketId?: string | null; replace?: boolean; confirmReplace?: string; isCeo?: boolean; fromRestore?: boolean } & Author;
+export type WriteInput = { slug?: string; folder?: string; title: string; body: string; ticketId?: string | null; replace?: boolean; confirmReplace?: string; isCeo?: boolean; fromRestore?: boolean; /** BOS-3462: only the owner's lessons editor sets it, on the company-lessons row. */ companyLessons?: string[] } & Author;
 
 export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "similar">) {
   async function ownTicket(conn: Db, companyId: string, ticketId: string) {
@@ -771,6 +800,9 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
      */
     async remove(companyId: string, slug: string, by: string | null = null) {
       const p = await page(companyId, slug);
+      // BOS-3462: the company-wide lessons row is not a page. Deleting it would drop every company-wide lesson
+      // for the whole company (and purge them after the bin), so it can't be deleted at all.
+      if (p.slug === COMPANY_LESSONS_SLUG) throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" holds the company's company-wide lessons, so it can't be deleted. The owner sets them by answering a lesson card.`);
       await db.update(wikiPages).set({ deletedAt: new Date(), deletedByAgentId: by }).where(eq(wikiPages.id, p.id));
       await record(db, { companyId, agentId: by, kind: "wiki", summary: `Deleted wiki page "${p.title}" (${p.slug}); it can be restored for ${BIN_DAYS} days` });
     },
@@ -989,6 +1021,26 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     // BOS-3259: a project brief's first save carries the starter lessons in its Lessons section (an agent can't
     // write that section later, so the server puts it there once, and the owner's lessons add to it).
     if (!existing && BRIEF_SLUG_RE.test(slug)) input = { ...input, body: withStarterLessons(input.body) };
+    // BOS-3462: the company-wide lessons row is not a page. No page may take its address, and an owner who
+    // writes it with the wiki editor sets its lessons; its body, title and folder stay as they are.
+    // An agent may never take or edit the company-lessons address; only the owner (no agentId) sets it with their editor.
+    // Check the row's own address too: a write that names it but gives a folder would otherwise move it to
+    // "archive/company-lessons" and silently drop every company-wide lesson at once (BOS-3462 security round 1).
+    if (slug === COMPANY_LESSONS_SLUG || existing?.slug === COMPANY_LESSONS_SLUG) {
+      if (input.agentId) throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" is where the company's company-wide lessons are kept, so it is not a page you can write. The owner sets them by answering a lesson card.`);
+      const before = existing?.companyLessons ?? [];
+      const problem = companyLessonsWriteProblem(input.companyLessons ?? before);
+      if (problem) throw new WikiError(409, problem);
+      const lessons = (input.companyLessons ?? before).map(normalizeLesson).filter(Boolean);
+      const fixed = { folder: "", title: "Company-wide lessons", body: "Owner-approved lessons that apply to every project in this company." };
+      if (!existing) {
+        const [p] = await conn.insert(wikiPages).values({ companyId, slug, ...fixed, companyLessons: lessons }).returning();
+        return { page: { ...p!, companyLessons: lessons }, created: true };
+      }
+      if (JSON.stringify(lessons) !== JSON.stringify(before)) await conn.update(wikiPages).set({ companyLessons: lessons, updatedAt: new Date() }).where(eq(wikiPages.id, existing.id));
+      // Same shape a page write returns, so an owner edit of the lessons reads like any other save.
+      return { page: { ...existing, companyLessons: lessons }, created: false };
+    }
     const changed = !existing || existing.title !== title || existing.body !== input.body;
     // (R-review-lessons) A project brief's Lessons section holds owner-approved lessons; it can
     // only change through a lesson decision, so any other rewrite of the brief passes over it.
@@ -1031,7 +1083,10 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     }
     let p = existing;
     if (!p) {
-      [p] = await conn.insert(wikiPages).values({ companyId, slug, folder, title, body: input.body, ticketId: input.ticketId ?? null, updatedByAgentId: input.agentId }).returning();
+      [p] = await conn
+        .insert(wikiPages)
+        .values({ companyId, slug, folder, title, body: input.body, ...(input.companyLessons ? { companyLessons: input.companyLessons } : {}), ticketId: input.ticketId ?? null, updatedByAgentId: input.agentId })
+        .returning();
     } else if (changed || slug !== p.slug) {
       [p] = await conn.update(wikiPages).set({ slug, folder, title, body: input.body, updatedByAgentId: input.agentId, updatedAt: new Date() }).where(eq(wikiPages.id, p.id)).returning();
     }
