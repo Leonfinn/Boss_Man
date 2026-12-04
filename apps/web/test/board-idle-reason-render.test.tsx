@@ -111,7 +111,7 @@ describe.skipIf(skip)("idle In progress reasons on the real board (BOS-3531)", (
         expect(r.failedLine!.overflow).toBeLessThanOrEqual(1);
         expect(r.heldLine!.height).toBeGreaterThan(0);
         expect(r.failedLine!.height).toBeGreaterThan(0);
-        expect(r.cardOverflow.every((n) => n <= 1)).toBe(true);
+        expect((r.cardOverflow as number[]).every((n) => n <= 1)).toBe(true);
         // The cards stack in order and do not overlap each other.
         expect(r.boxes[1]!.top).toBeGreaterThanOrEqual(r.boxes[0]!.bottom - 1);
         expect(r.boxes[2]!.top).toBeGreaterThanOrEqual(r.boxes[1]!.bottom - 1);
