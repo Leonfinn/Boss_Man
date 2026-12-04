@@ -62,11 +62,31 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
     const source = known[made.secretId] ?? (Array.isArray(all) ? all.find((s) => s.secretId === made.secretId)?.id : undefined);
     made.sourceId = source ?? (await api<{ id: string }>("/api/funding-sources", { method: "POST", body: { name: `${company.name} ${providerLabel(o.provider)}`, kind: o.kind, provider: o.provider, secretId: made.secretId } })).id;
   }
+  const stored = "Saved. It is stored encrypted and is not shown again.";
   const ceo = company.agents.find((a) => a.role === "ceo");
-  if (ceo) await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
-  return ceo
-    ? "Saved. It is stored encrypted and is not shown again. It also pays for the CEO, so the \"What pays for the CEO\" step is done."
-    : "Saved. It is stored encrypted and is not shown again. This company has no CEO yet, so choose what pays for it on the \"What pays for the CEO\" step.";
+  if (!ceo) return `${stored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
+  const kept = await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`);
+  if (kept) return `${stored} ${kept}`;
+  await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
+  return `${stored} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
+}
+
+/**
+ * BOS-3587: the wizard never moves the CEO off an account it is already paid from. When the CEO has a different
+ * one, this says so in plain words (naming both, and whether the new one is pay as you go) and the CEO is left
+ * alone; the owner moves it on the "What pays for the CEO" step, or the Agents page, which asks first. Null when
+ * the CEO has no account (or its account is gone), so the new one can be set.
+ */
+export async function keepCeoAccount(ceo: { fundingSourceId: string | null }, newId: string, fallbackName: string): Promise<string | null> {
+  if (!ceo.fundingSourceId || ceo.fundingSourceId === newId) return null;
+  const all = await api<Array<{ id: string; name: string; kind: string }>>("/api/funding-sources");
+  const list = Array.isArray(all) ? all : [];
+  const old = list.find((s) => s.id === ceo.fundingSourceId);
+  if (!old) return null;
+  const fresh = list.find((s) => s.id === newId);
+  const newName = fresh?.name ?? fallbackName;
+  const payg = fresh && fresh.kind !== "subscription" ? ` ${newName} is pay as you go, so you are charged for each use.` : "";
+  return `${newName} is connected, but the CEO is still paid from ${old.name}; nothing was changed there.${payg} To pay for the CEO with ${newName} instead, choose it on the "What pays for the CEO" step.`;
 }
 
 /**
@@ -81,6 +101,8 @@ export async function runPlan(o: ConnectOption, company: Company, made: Made): P
     made.sourceId = found ?? (await api<{ id: string }>("/api/funding-sources", { method: "POST", body: { name: `${company.name} ${providerLabel(o.provider)}`, kind: o.kind, provider: o.provider } })).id;
   }
   const ceo = company.agents.find((a) => a.role === "ceo");
+  const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`) : null;
+  if (kept) return kept;
   if (ceo) await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
   return ceo
     ? `${o.name} now pays for the CEO. Sign in to it on the computer the runner runs on, as the steps above say.`
@@ -129,6 +151,7 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
   const s = o.signIn;
   const act = useAction();
   const made = useRef<Made>({});
+  const hasOther = !!company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
   if (!s) return null;
   return (
     <>
@@ -152,10 +175,12 @@ function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Compa
           })
         }
       >
-        {act.busy ? "Setting up…" : `Pay for the CEO with ${o.name}`}
+        {act.busy ? "Setting up…" : hasOther ? `Set up ${o.name}` : `Pay for the CEO with ${o.name}`}
       </button>
       <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-        This makes the funding source for {providerLabel(o.provider)} and points the CEO at it, so the "What pays for the CEO" step is done.
+        {hasOther
+          ? `This makes the funding source for ${providerLabel(o.provider)}. The CEO keeps the account it is paid from now; you can move it on the "What pays for the CEO" step.`
+          : `This makes the funding source for ${providerLabel(o.provider)} and points the CEO at it, so the "What pays for the CEO" step is done.`}
       </p>
       {act.view}
     </>
@@ -289,7 +314,7 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
  */
 export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; onChanged: () => void; onSaved: (secretId: string, optionId: string) => void }) {
   const grants = usePoll((signal) => api<Grant[]>(`/api/companies/${company.id}/grants`, { signal }), 30_000, `setup-connect-grants-${company.id}`);
-  const sources = usePoll((signal) => api<Array<{ id: string; secretId?: string | null }>>("/api/funding-sources", { signal }), 30_000, "setup-sources");
+  const sources = usePoll((signal) => api<Array<{ id: string; name?: string; secretId?: string | null }>>("/api/funding-sources", { signal }), 30_000, "setup-sources");
   const [open, setOpen] = useState<string | null>(null);
   // Only once both loads have answered: an error answer is not a list, and must not crash the step.
   if (grants.data === null) return <Loader label="Loading what your agents can connect to" size={16} />;
@@ -302,14 +327,18 @@ export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; 
   for (const g of grants.data) if (g.secretId) known[`env:${g.envName}`] = g.secretId;
   for (const s of sourceList) if (s.secretId) known[s.secretId] = s.id;
   const name = (o: ConnectOption) => o.name;
+  // The account the Agents page shows for the CEO (its funding source), named only while that source still exists.
+  const ceoSourceId = company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
+  const ceoSource = ceoSourceId ? (sourceList as Array<{ id: string; name?: string }>).find((s) => s.id === ceoSourceId) : undefined;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {saved && (
         <p role="status">
-          <span className="tag green">Connected</span> Your agents can run on {name(saved)}. It pays for the CEO too. To change it, use Settings → Credentials.
+          <span className="tag green">Connected</span> Your agents can run on {name(saved)}.{" "}
+          {ceoSource?.name ? `The CEO is paid from ${ceoSource.name}.` : "No account pays for the CEO yet; choose one on the \"What pays for the CEO\" step."} To change it, use <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>.
         </p>
       )}
-      <ConnectList options={CONNECT_OPTIONS} open={open} company={company} known={known} onPick={(id) => setOpen(open === id ? null : id)} onSaved={onSaved} />
+      <ConnectList options={CONNECT_OPTIONS} open={open} company={company} known={known} onPick={(id) => setOpen(open === id ? null : id)} onSaved={(a, b) => { onSaved(a, b); onChanged(); }} />
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
         <a href={guideUrl("connect-a-claude-account")} target="_blank" rel="noreferrer">Plan or API key: which is right for me?</a>
       </p>
