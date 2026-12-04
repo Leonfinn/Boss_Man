@@ -422,7 +422,10 @@ p { margin: 0; }
 .ticket .row .who-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .ticket .row .end { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; }
 .ticket .row .end .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.ticket .row .end .icon-btn, .ticket .row .end .state-age { flex: none; }
+.ticket .row .end .icon-btn { flex: none; }
+/* BOS-3543: the longest phrase ("under an hour in progress", "under an hour blocked" + arrow) ran past the card at 724 px: the end group now wraps inside the card and the age may break between words, right-aligned. */
+.ticket .row .end { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+.ticket .row .end .state-age { flex: 0 1 auto; white-space: normal; overflow: visible; text-align: right; }
 .ticket .row .icon-btn { margin-left: 0; }
 .ticket .row .icon-btn svg { transition: transform 0.15s; }
 @media (prefers-reduced-motion: reduce) { .ticket .row .icon-btn svg { transition: none; } }
