@@ -34,7 +34,7 @@ const CARD_HEADER = /\(decision ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 export function cardsOnlyNote(note: string | null | undefined): string[] | null {
   const paragraphs = (note ?? "").split(/\n\s*\n/).filter((p) => p.trim());
   if (!paragraphs.length) return null;
-  const ids = new Set<string>();
+  const ids = new Set<string>(); // shortcut: local to one call, gone when it returns, so nothing to lose on restart
   for (const p of paragraphs) {
     const found = [...p.matchAll(CARD_HEADER)].map((m) => m[1]!.toLowerCase());
     if (!found.length) return null;
