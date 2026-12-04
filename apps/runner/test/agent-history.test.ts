@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,7 +14,8 @@ const SESSION = "33333333-3333-4333-8333-333333333333";
 
 function put(file: string, ageDays: number, bytes = 100) {
   mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, Buffer.alloc(bytes, 1));
+  // Random bytes: a compressing filesystem stores a repeated byte in almost no blocks, and these tests count bytes.
+  writeFileSync(file, randomBytes(bytes));
   const t = new Date(NOW - ageDays * DAY);
   utimesSync(file, t, t);
 }

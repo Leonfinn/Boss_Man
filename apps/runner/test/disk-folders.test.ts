@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -48,7 +49,9 @@ describe("measureFolder (BOS-3475)", () => {
   const made = () => mkdtempSync(path.join(tmpdir(), "bm-disk-folders-"));
   const put = (file: string, bytes: number) => {
     mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, Buffer.alloc(bytes, 1));
+    // Random bytes, not a repeated one: a compressing filesystem (ZFS, btrfs) stores a file of one repeated byte in a few KB,
+    // which is how the check machine's disk first failed these size checks while a plain ext4 disk passed them.
+    writeFileSync(file, randomBytes(bytes));
   };
 
   it("names the biggest parts of a folder, and the figure is the same as the plain walk", async () => {
