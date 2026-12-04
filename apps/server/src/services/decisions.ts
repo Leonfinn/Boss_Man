@@ -281,7 +281,7 @@ export function readyHeading(items: Array<{ symptom: string; ref: string }>): st
 export type DecisionContext =
   | { type: "permission"; runnerId: string; runId: string; requestId: string; /** The tool call this was raised for and its title: a later request for the same call is covered by an Allow here. */ toolCallId?: string; toolTitle?: string | null; /** The whole tool input, normalised, so only an exact repeat matches this card (BOS-376). */ toolInput?: string; plan?: boolean; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; ticketId?: string | null; explain?: PermissionExplanation; /** What the rules judge made of it and the company setting at the time (BOS-337); the human's answer is logged next to it. */ judge?: JudgeNote; always?: AlwaysChoice[]; /** The agent that asked, so an "always" rule can be limited to it (BOS-294). */ alwaysAgent?: { id: string; name: string }; /** Temp-file cleanup, sent to the CEO first (BOS-111). */ tempCleanup?: boolean; /** Deletes in the agent's working copy, sent to the CEO first (BOS-120). */ workingCopy?: WorkingCopy; /** Who on the team settled it, and why (BOS-111 audit). */ settled?: Settled; /** A repeat of a command this run already had an Allow once for (BOS-376): the card answered at once, with sameAs. */ settledByRepeat?: { sameAs: string; at: string }; /** A repeat of the same command in the same run, settled from this card when its answer arrives (BOS-376). */ repeats?: Array<{ requestId: string; runnerId: string; at: string; settled?: "allow" | "deny" }> }
   | { type: "engagement"; engagementId: string }
-  | { type: "question"; /** Why only the owner can take this card (BOS-1318). Counted by Moony; the CEO may never answer one. */ ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; /** What the agent tried first, and why only the owner can do this. */ triedFirst?: string; /** Numbered steps when the owner must do something, with no checker tags (BOS-1665). */ steps?: string[]; /** Where each step's clicks came from (R19), by step; the owner reads a muted line from it, never the tag. */ stepSources?: Array<StepSource | null>; /** Why this ask is still fresh even though the owner answered something like it before (BOS-123). */ stillNeeded?: string; /** The card opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening; /** The owner has to act (BOS-243 rule 1: never phone-approvable). */ ownerMustDo?: true; /** The raiser marked it as holding the linked ticket's merge until it is answered (BOS-1078); without it the card never holds a merge. */ holdsMerge?: true; /** One line, by the asking agent, on what the recommended option does: the phone Approve text (BOS-243). */ approveSummary?: string; /** What the owner-step lint flagged, and a CEO override (BOS-417). */ lint?: CardLint; /** A plan put by submit_plan for a plan-first ticket that has no ExitPlanMode (BOS-531): approving it sets planApprovedAt. */ plan?: boolean; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; ticketId?: string; /** The after-merge criteria this card settles, as 0-based indexes into the ticket's list (BOS-963): the owner's answer records those, whatever its wording. Unset means the card's own words decide. */ criterionIndexes?: number[]; /** What each option means for those criteria, by option text: pass, fail or none (BOS-1155). The only thing that turns an answer into a verdict. */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** Ordering against other owner cards (BOS-551): this one has to be done after these. */ doAfter?: OrderLink[]; /** Ordering against other owner cards: this one has to be done before these. */ doBefore?: OrderLink[]; /** A restart of the server would reset what this card measures, so a server update card lists it to do first (BOS-551). */ resetsOnRestart?: boolean; /** BOS-2085 (R54): the card asks the owner to put something live; a repo security alert opening or closing sends it back for a re-check. */ goLive?: true; /** The full commit sha the card's question or steps name as the one to release. */ releasesCommit?: string; /** BOS-2742: options the raiser marked as needing a screenshot (raise_decision needsAttachment), on top of the ones whose words promise one. */ attachOptions?: string[]; /** BOS-2798: options the raiser marked as needing text in the note (raise_decision needsNote), on top of the ones whose words promise it. */ noteOptions?: string[] }
+  | { type: "question"; /** Why only the owner can take this card (BOS-1318). Counted by Moony; the CEO may never answer one. */ ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; /** What the agent tried first, and why only the owner can do this. */ triedFirst?: string; /** Numbered steps when the owner must do something, with no checker tags (BOS-1665). */ steps?: string[]; /** Where each step's clicks came from (R19), by step; the owner reads a muted line from it, never the tag. */ stepSources?: Array<StepSource | null>; /** Why this ask is still fresh even though the owner answered something like it before (BOS-123). */ stillNeeded?: string; /** The card opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening; /** The owner has to act (BOS-243 rule 1: never phone-approvable). */ ownerMustDo?: true; /** The raiser marked it as holding the linked ticket's merge until it is answered (BOS-1078); without it the card never holds a merge. */ holdsMerge?: true; /** One line, by the asking agent, on what the recommended option does: the phone Approve text (BOS-243). */ approveSummary?: string; /** What the owner-step lint flagged, and a CEO override (BOS-417). */ lint?: CardLint; /** A plan put by submit_plan for a plan-first ticket that has no ExitPlanMode (BOS-531): approving it sets planApprovedAt. */ plan?: boolean; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; ticketId?: string; /** The after-merge criteria this card settles, as 0-based indexes into the ticket's list (BOS-963): the owner's answer records those, whatever its wording. Unset means the card's own words decide. */ criterionIndexes?: number[]; /** What each option means for those criteria, by option text: pass, fail or none (BOS-1155). The only thing that turns an answer into a verdict. */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** Ordering against other owner cards (BOS-551): this one has to be done after these. */ doAfter?: OrderLink[]; /** Ordering against other owner cards: this one has to be done before these. */ doBefore?: OrderLink[]; /** A restart of the server would reset what this card measures, so a server update card lists it to do first (BOS-551). */ resetsOnRestart?: boolean; /** BOS-2085 (R54): the card asks the owner to put something live; a repo security alert opening or closing sends it back for a re-check. */ goLive?: true; /** The full commit sha the card's question or steps name as the one to release. */ releasesCommit?: string; /** BOS-2742: options the raiser marked as needing a screenshot (raise_decision needsAttachment), on top of the ones whose words promise one. */ attachOptions?: string[]; /** BOS-2798: options the raiser marked as needing text in the note (raise_decision needsNote), on top of the ones whose words promise it. */ noteOptions?: string[]; /** BOS-3513: every answer the owner took back, newest first: kept as its history, never deleted. */ takenBack?: TakenBackAnswer[] }
   | { type: "stale_blocker"; dependencyId: string; blockedTicketId: string; blockerTicketId: string | null; blockerEngagementId: string | null }
   | { type: "stalled_run"; runnerId: string; runId: string }
   | { type: "deploy"; deployId: string; /** BOS-1516: the owner's Priority 1 work is in this deploy: the card is marked urgent, headed "Ready to put live". */ urgent?: DeployUrgent }
@@ -395,6 +395,31 @@ export const QUIET_FIRST = "Quiet the machine first";
 /** The "replaced by" fields of a withdraw call, as the tool received them (DR-058 B). */
 export type Replacement = { replacedBy?: string; when?: string };
 export type Withdrawal ={ by: "ceo" | "system"; agentId?: string; name?: string; note: string; at: string; /** Set when a newer plan card replaced this one (BOS-1219). */ newer?: { id: string; author: string | null; at: string } };
+
+/**
+ * BOS-3513: an answer the owner took back within 30 minutes of giving it. The answer and note are kept here (not
+ * deleted) so the card's history says what was taken back and when.
+ */
+export type TakenBackAnswer = { answer: string; note: string | null; at: string; takenBackAt: string };
+/**
+ * BOS-3513: whether a card can be taken back at all: a plain question card the owner answered themselves (no CEO's
+ * settle, no automatic settle), with no steps the owner was told to act on. Plan, permission, hire, budget and other
+ * cards start actions a take-back can't undo, so only `question` without steps qualifies.
+ */
+export const canTakeBack = (ctx: DecisionContext): boolean => {
+  if (ctx.type !== "question" || ctx.plan === true || ctx.ownerMustDo === true) return false;
+  if (Array.isArray(ctx.steps) && ctx.steps.length) return false;
+  // `settled` and `settledByRepeat` are written on a copy of the context when it is answered; a question card that
+  // has either was settled by the CEO or automatically, so it was not the owner's own answer to take back.
+  const c = ctx as { settled?: unknown; settledByRepeat?: unknown };
+  if (c.settled !== undefined || c.settledByRepeat !== undefined) return false;
+  return true;
+};
+/** BOS-3513: how long after answering the owner may take a question card's answer back. */
+export const TAKE_BACK_WINDOW_MS = 30 * 60_000;
+const TAKEN_BACK_KEEP = 10;
+/** BOS-3513: the page size when reading back which answered cards can still be taken back. */
+export const CAN_TAKE_BACK_SCAN = 400;
 
 /**
  * Cards the CEO may withdraw only when their ticket is finished, never as a duplicate (BOS-149).
@@ -1449,6 +1474,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let notifyFeed: ((n: NotifyInput) => Promise<unknown>) | null = null;
   /** BOS-1691: the same feed for a card Boss Man closes by itself, read at call time so a hook wired later still counts. */
   const feed = (n: NotifyInput) => (notifyFeed ? notifyFeed(n) : Promise.resolve(undefined));
+  /** BOS-3513: takes a reopened card's push off the phone, so the owner isn't told a card they already have is new. */
+  let pushClear: ((decisionId: string) => Promise<unknown>) | null = null;
   let cancelRun: ((runId: string) => Promise<{ endedHere?: boolean }>) | null = null;
   let onEngagement: EngagementHook | null = null;
   let secondOpinion: SecondOpinionHook | null = null;
@@ -2722,6 +2749,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       notifyFeed = hook;
     },
 
+    /** BOS-3513: how a reopened card's phone push comes off the phone (wired in app.ts, like the settled listener). */
+    setPushClearHook(hook: (decisionId: string) => Promise<unknown>) {
+      pushClear = hook;
+    },
+
 
     /** How "Cancel run" stops a run: the runs service, which ends the run itself when the runner can't. */
     setCancelHook(hook: (runId: string) => Promise<{ endedHere?: boolean }>) {
@@ -2814,6 +2846,83 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         ceoWeek = { total: week.reduce((n, w) => n + w.count, 0), byKind: week.map((w) => ({ kind: w.kind, count: w.count })) };
       }
       return { items, next, ...(ceoWeek ? { ceoWeek } : {}) };
+    },
+
+    /**
+     * (BOS-3513) Which recently answered question cards the owner can still take back, as ids, so Decisions puts the
+     * button only on those; the take-back itself checks again, so a stale list can't reopen a card it shouldn't.
+     */
+    async takeBackable(companyId: string): Promise<{ ids: string[] }> {
+      const since = new Date(now().getTime() - TAKE_BACK_WINDOW_MS).toISOString();
+      const rows = await db
+        .select({ id: decisions.id, context: decisions.context })
+        .from(decisions)
+        .where(
+          and(
+            eq(decisions.companyId, companyId),
+            eq(decisions.status, "answered"),
+            eq(decisions.kind, "question"),
+            isNotNull(decisions.answeredAt),
+            sql`${decisions.answeredAt} >= ${since}::timestamptz`,
+          ),
+        )
+        .orderBy(desc(decisions.answeredAt))
+        .limit(CAN_TAKE_BACK_SCAN);
+      return { ids: rows.filter((r) => canTakeBack(r.context as DecisionContext)).map((r) => r.id) };
+    },
+
+    /**
+     * (BOS-3513) The owner takes back a question card's answer they gave by mistake, within 30 minutes. The card goes
+     * back on their queue, unanswered, with its text and options; the answer and note are kept on it as history,
+     * marked taken back. The agent that raised it is told to treat it as not given, and any ticket the card blocked
+     * waits on it again. Only a plain question card the owner answered themselves can be taken back: approval,
+     * permission, budget, skill and engagement cards start actions a take-back can't undo, so they are refused.
+     */
+    async takeBackAnswer(id: string, actor: { companyId: string }) {
+      const [d] = await db.select().from(decisions).where(and(eq(decisions.id, id), eq(decisions.companyId, actor.companyId), eq(decisions.status, "answered")));
+      if (!d) throw new AnswerError("That card isn't one of your answered cards, so there is nothing to take back.");
+      if (d.kind !== "question" || !canTakeBack(d.context as DecisionContext)) throw new AnswerError("Only a question card you answered yourself can be taken back. This kind of answer started something that a take-back can't undo.");
+      if (!d.answeredAt) throw new AnswerError("That card was not answered, so there is nothing to take back.");
+      const at = now();
+      if (at.getTime() - d.answeredAt.getTime() > TAKE_BACK_WINDOW_MS) throw new AnswerError("It has been more than 30 minutes since that answer, so it can't be taken back any more. You can still answer the question again on its ticket.");
+      const ctx = d.context as Extract<DecisionContext, { type: "question" }>;
+      const takenBack: TakenBackAnswer = { answer: d.answer ?? "", note: (ctx as { answerNote?: string | null }).answerNote ?? null, at: d.answeredAt.toISOString(), takenBackAt: at.toISOString() };
+      const history = [...(ctx.takenBack ?? []), takenBack].slice(-TAKEN_BACK_KEEP);
+      // Only a card still answered as it was is reopened, so two presses (or a take-back racing another) change nothing twice.
+      const reopened = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(decisions)
+          .set({ status: "open", answer: null, answeredAt: null, context: sql`${mergeContext({ takenBack: history })} - 'settled' - 'advice' - 'answerNote' - 'delivered'` })
+          .where(and(eq(decisions.id, id), eq(decisions.status, "answered"), sql`${decisions.answeredAt} = ${d.answeredAt!.toISOString()}::timestamptz`))
+          .returning({ id: decisions.id });
+        if (!row) return null;
+        // A ticket the card blocked waits on it again (an agent's card holds un-handed-in work).
+        const held = ctx.ticketId ? [ctx.ticketId] : [];
+        if (d.raisedByAgentId) {
+          for (const tid of held) {
+            await addTicketDependency(tx as unknown as Db, { companyId: d.companyId, blockedTicketId: tid, blockerDecisionId: id, actor: { type: "agent", agentId: d.raisedByAgentId }, hold: true, now: () => at });
+          }
+        }
+        return row;
+      });
+      if (!reopened) throw new AnswerError("That answer was already taken back or the card has moved on, so nothing changed.");
+      clearTallyCache();
+      // The card is on the owner's queue again, so its closed push comes off the phone. The notification stays read.
+      await Promise.resolve(pushClear?.(id)).catch((err) => log(`reopening card ${id} failed to clear its push: ${(err as Error).message}`));
+      const shownAnswer = takenBack.answer.replace(/\s+/g, " ").trim().slice(0, 120) || "(no text)";
+      const shownTitle = d.question.split("\n")[0]?.slice(0, 120).trim() || "the card";
+      await record(db, { companyId: d.companyId, ...(ctx.ticketId ? { ticketId: ctx.ticketId } : {}), kind: "decision_taken_back", summary: `The owner took back their answer "${shownAnswer}" on "${shownTitle}"; the card is back on their queue.`, at });
+      // Tell the agent that raised it, on the ticket it blocked (or the one the card was about).
+      if (wake && d.raisedByAgentId) {
+        const onTicket = ctx.ticketId ?? (ctx as { ladder?: { ticketId?: string | null } }).ladder?.ticketId ?? null;
+        await wake({
+          agentId: d.raisedByAgentId,
+          reason: "decision taken back",
+          ticketId: onTicket,
+          note: `The owner took back their answer "${shownAnswer}" on "${shownTitle}"; treat it as not given.${onTicket ? " The ticket waits on the card again." : ""} ${ctx.ticketId ? "Do not act on the answer; the card is back on the owner's queue for them to answer again." : ""}`.replace(/\s+/g, " ").trim(),
+        }).catch((err) => log(`reopening card ${id} failed to wake its raiser: ${(err as Error).message}`));
+      }
+      return { id, takenBack };
     },
 
     /** Boss Man's alerts the team is still handling (BOS-64), for the owner's collapsed "being handled" line. */

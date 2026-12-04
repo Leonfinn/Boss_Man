@@ -1872,7 +1872,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         </section>
       )}
       <ClosedGroup notices={shownNotices} advised={advised} />
-      <AnsweredList companyId={filter} linkedId={loaded && linkedId && !decisions.some((d) => d.id === linkedId) ? linkedId : null} />
+      <AnsweredList companyId={filter} companies={companies.map((c) => c.id)} linkedId={loaded && linkedId && !decisions.some((d) => d.id === linkedId) ? linkedId : null} />
     </>
   );
 }
@@ -1973,7 +1973,9 @@ export function answeredToCsv(rows: AnsweredItem[]): string {
  * (BOS-2187) Past answers, newest first, 50 at a time. Read when the owner opens it, so the page costs nothing until then.
  * A search box narrows it to questions containing the text.
  */
-export function AnsweredList({ companyId, linkedId }: { companyId?: string | null; linkedId?: string | null }) {
+export function AnsweredList({ companyId, companies = [], linkedId }: { companyId?: string | null; /** BOS-3513: every company's id, so a take-back can name one when the list shows all */ companies?: string[]; linkedId?: string | null }) {
+  // (BOS-3513) The company a take-back is for: the filter, or the only company the page knows about.
+  const takeBackCompany = () => companyId ?? (companies.length === 1 ? companies[0]! : null);
   // (BOS-2326) A #/decisions/<id> link to a closed card (the search box sends these) opens this list on that one
   // card; the "Show all answered" link goes back to #/decisions, which drops it and shows the whole list.
   const pinned = linkedId ?? null;
@@ -1989,6 +1991,10 @@ export function AnsweredList({ companyId, linkedId }: { companyId?: string | nul
   const [done, setDone] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  // (BOS-3513) Question cards answered by the owner in the last 30 minutes get "Take back this answer".
+  const [takeBackable, setTakeBackable] = useState<Set<string>>(new Set());
+  const [takingBack, setTakingBack] = useState<Record<string, boolean>>({});
+  const [takeBackError, setTakeBackError] = useState<string | null>(null);
   // (BOS-2382) Who answered and what kind of card; the list reaches back 8 weeks.
   const [by, setBy] = useState("");
   const [kind, setKind] = useState("");
@@ -2049,6 +2055,46 @@ export function AnsweredList({ companyId, linkedId }: { companyId?: string | nul
   useEffect(() => {
     if (pinned && items.some((i) => i.id === pinned)) document.getElementById(`decision-${pinned}`)?.scrollIntoView?.({ block: "center" });
   }, [pinned, items]);
+  // (BOS-3513) Which of the cards shown can still be taken back; read once the list has cards, so opening Answered
+  // reads the cards first (the page's other reads rely on that order) and the server checks again when a button is
+  // pressed. A filter names one company; with all shown, ask each company the page knows.
+  const takeBackKey = items.map((i) => i.id).join(",");
+  useEffect(() => {
+    if (!opened || !items.length) return;
+    let live = true;
+    const cids = companyId ? [companyId] : companies;
+    void Promise.all(
+      cids.map((cid) =>
+        api<{ ids: string[] }>(`/api/decisions/can-take-back?companyId=${encodeURIComponent(cid)}`)
+          .then((r) => r.ids ?? [])
+          .catch(() => [] as string[]),
+      ),
+    ).then((all) => live && setTakeBackable(new Set(all.flat())));
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opened, companyId, companies.join(","), takeBackKey]);
+  const takeBack = async (i: AnsweredItem) => {
+    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${i.question.split("\n")[0]}"? The card goes back on your list, and the agent that asked is told to treat the answer as not given.`)) return;
+    setTakingBack((t) => ({ ...t, [i.id]: true }));
+    setTakeBackError(null);
+    try {
+      const cid = takeBackCompany();
+      if (!cid) throw new Error("Open one company's Decisions page first, then press the button again.");
+      await api(`/api/decisions/${i.id}/take-back`, { method: "POST", body: { companyId: cid } });
+      setTakeBackable((s) => {
+        const n = new Set(s);
+        n.delete(i.id);
+        return n;
+      });
+      setItems((prev) => prev.filter((x) => x.id !== i.id));
+    } catch (e) {
+      setTakeBackError(e instanceof Error ? e.message : "The answer could not be taken back.");
+    } finally {
+      setTakingBack((t) => ({ ...t, [i.id]: false }));
+    }
+  };
   return (
     <details data-testid="answered-list" style={{ marginTop: 16 }} open={opened} onToggle={(e) => setOpened((e.currentTarget as HTMLDetailsElement).open)}>
       <summary style={{ fontSize: 15, fontWeight: 600, cursor: "pointer" }}>Answered</summary>
@@ -2122,9 +2168,18 @@ export function AnsweredList({ companyId, linkedId }: { companyId?: string | nul
                   {i.by === "ceo" && outcomeText(i) && <span className="muted" data-testid="ceo-outcome"> · {outcomeText(i)}</span>}
                 </div>
               )}
+              {i.by === "owner" && takeBackable.has(i.id) && (
+                <div>
+                  <button type="button" className="btn small" disabled={!!takingBack[i.id]} onClick={() => void takeBack(i)} data-testid={`take-back-${i.id}`}>
+                    {takingBack[i.id] ? "Taking it back…" : "Take back this answer"}
+                  </button>
+                  <span className="muted"> Only for 30 minutes after you answered.</span>
+                </div>
+              )}
             </li>
           ))}
         </ul>
+        {takeBackError && <p role="alert" className="muted" data-testid="take-back-error">{takeBackError}</p>}
         {busy && <Loader label="Loading answered cards" size={16} />}
         {next && !busy && (
           <button type="button" className="btn" onClick={() => void load(next, text)}>

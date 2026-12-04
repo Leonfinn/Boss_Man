@@ -533,6 +533,8 @@ export async function buildApp(opts: AppOptions) {
     } });
   const decisionsSvc = decisionsService(db, (runnerId, command) => runners.send(runnerId, command), opts.now, (runnerId) => runners.isConnected(runnerId), (m) => app.log.error(m), opts.workspaceRoot ?? "/home/node/workspaces");
   runners.setPermissionHook((runner, event) => decisionsSvc.onPermissionRequest(runner, event));
+  // BOS-3513: a card the owner took back is open again, so its push comes off the phone and its notice reads as new.
+  decisionsSvc.setPushClearHook((decisionId) => notes.clearPush(decisionId));
   // Phone Approve (BOS-243): the decision push asks it for an Approve button; a tap answers through decisionsSvc.
   const phoneApprove = phoneApproveService(db, {
     getSettings: () => notes.getSettings(),
@@ -3056,6 +3058,22 @@ export async function buildApp(opts: AppOptions) {
         .object({ cursor: z.string().max(100).optional(), q: z.string().max(200).optional(), limit: z.coerce.number().int().min(1).max(100).optional(), companyId: z.string().uuid().optional(), id: z.string().uuid().optional(), by: z.enum(["owner", "ceo", "auto", "withdrawn"]).optional(), kind: z.string().max(60).optional(), weeks: z.coerce.number().int().min(1).max(8).optional() })
         .parse(req.query ?? {});
       return decisionsSvc.answeredList({ ...(q.by ? { by: q.by } : {}), ...(q.kind ? { kind: q.kind } : {}), ...(q.weeks ? { weeks: q.weeks } : {}), ...(q.cursor ? { cursor: q.cursor } : {}), ...(q.q ? { q: q.q } : {}), ...(q.limit ? { limit: q.limit } : {}), ...(q.companyId ? { companyId: q.companyId } : {}), ...(q.id ? { id: q.id } : {}) });
+    });
+    // (BOS-3513) The answered question cards the owner can still take back (answered by them in the last 30 minutes).
+    owner.get("/api/decisions/can-take-back", async (req) => {
+      const q = z.object({ companyId: z.string().uuid() }).parse(req.query ?? {});
+      return decisionsSvc.takeBackable(q.companyId);
+    });
+    // (BOS-3513) The owner takes back an answer they gave by mistake: the card returns to their queue, unanswered.
+    owner.post("/api/decisions/:id/take-back", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const q = z.object({ companyId: z.string().uuid() }).parse(req.body ?? {});
+      try {
+        return await decisionsSvc.takeBackAnswer(id, { companyId: q.companyId });
+      } catch (err) {
+        if (err instanceof AnswerError) return reply.code(422).send({ error: "cannot_take_back", message: err.message });
+        throw err;
+      }
     });
 
     // "Ask the CEO for advice": the decision stays open while the CEO looks at it (it returns to the owner after the company's time limit).
