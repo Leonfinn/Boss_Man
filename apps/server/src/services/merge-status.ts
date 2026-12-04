@@ -552,7 +552,7 @@ export async function followUpFailedChecks(this: ReviewSelf, ctx: ReviewCtx, tic
     "",
     `**Do:** find why ${many ? "they fail" : "it fails"} on the live work, fix it on this ticket's branch, and show ${many ? "them" : "it"} passing once merged. The merged ticket, with its description and conversation: [${ref}](#/tickets/${t.id}).`,
     "",
-    "Opened by Boss Man when the merged ticket closed with this check at fail (DR-009 #5, BOS-575).",
+    "Opened by Boss Man when the merged ticket closed with this check at fail.",
   ].join("\n");
   const made = await deps.work.createTicket(t.projectId, {
     title,
