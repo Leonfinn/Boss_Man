@@ -62,7 +62,7 @@ export function goToCard(ticketId: string) {
   el.querySelector<HTMLElement>("a")?.focus({ preventScroll: true });
 }
 
-export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId, onShowStuck, working }: { /** BOS-2879: agents with a live run now (the figure of "N agents running now"); leads the strip so "in progress" is not read as agents. Omitted: no pill. */ working?: number; /** BOS-2351: on the Board, clicking "looks stuck" calls this to show only the stuck cards, instead of moving to the first. */ onShowStuck?: () => void; counts: WorkStandsCounts; targets?: WorkStandsTargets; /** Off the Board: where each item goes instead (the Board page). */ hrefFor?: string; /** BOS-1910: tickets the watchdog has handed to the Scrum Master; hidden at 0. */ stuck?: number; /** The first of them, which the item links to. */ stuckTicketId?: string }) {
+export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId, onShowStuck, working, beingWorked = false }: { /** BOS-2879: agents with a live run now (the figure of "N agents running now"); leads the strip so "in progress" is not read as agents. Omitted: no pill. */ working?: number; /** BOS-3531: on the Board the same server figure reads "being worked on now" (the owner's words) and opens the In progress lane; the Dashboard keeps "N agents working now". */ beingWorked?: boolean; /** BOS-2351: on the Board, clicking "looks stuck" calls this to show only the stuck cards, instead of moving to the first. */ onShowStuck?: () => void; counts: WorkStandsCounts; targets?: WorkStandsTargets; /** Off the Board: where each item goes instead (the Board page). */ hrefFor?: string; /** BOS-1910: tickets the watchdog has handed to the Scrum Master; hidden at 0. */ stuck?: number; /** The first of them, which the item links to. */ stuckTicketId?: string }) {
   const quiet = QUIET.filter((i) => (counts[i.key] ?? 0) > 0);
   const link = (i: Item | "inProgress", text: string, icon: string) => {
     const key = i === "inProgress" ? "inProgress" : i.key;
@@ -78,9 +78,9 @@ export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId,
   return (
     <div className="standing" role="group" aria-label="Where work stands" data-testid="work-stands">
       {working != null && (
-        <a className="standing-item working" href="#/agents" data-testid="standing-working">
-          <span aria-hidden="true" className="standing-icon">●</span>
-          <b>{working}</b> {working === 1 ? "agent" : "agents"} working now
+        <a className={`standing-item working${working > 0 ? "" : " idle"}`} href={beingWorked && targets?.inProgress ? `#lane-${targets.inProgress}` : "#/agents"} onClick={beingWorked && targets?.inProgress ? (e) => { e.preventDefault(); goToLane(targets.inProgress!); } : undefined} data-testid="standing-working">
+          <span aria-hidden="true" className="standing-icon">{working > 0 ? "●" : "○"}</span>
+          {working > 0 ? <><b>{working}</b> {beingWorked ? "being worked on now" : working === 1 ? "agent working now" : "agents working now"}</> : "Nobody working now"}
         </a>
       )}
       {link("inProgress", working != null ? (counts.inProgress === 1 ? "task in progress" : "tasks in progress") : "in progress", working != null ? "" : "●")}

@@ -31,6 +31,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { idleReason, isWorkingNow } from "../idle-reason";
 import { BlockGroups } from "../components/BlockGroups";
 import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
@@ -864,6 +865,14 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
           {t.working.join(" and ")}
         </span>
       )}
+      {/* BOS-3531: an In progress card with no run going says so, plainly; the pulsing "working" line above is only for a live run.
+          Cases the card already names (plan, busy, quota hold, quick check, working hours, the quota/check notes) are left to those lines. */}
+      {t.systemState === "in_progress" && !isWorkingNow(t) && !t.wipExempt && !t.quotaHeldUntil && !t.ownCheck && !t.workingHoursNote && (
+        <span className="state-line" data-testid="board-idle-note">
+          <span className="ico" aria-hidden="true">○</span>
+          <span>Nobody is working on it now: {idleReason(t, (n) => ticketRef(prefix, n) ?? `#${n}`)}.</span>
+        </span>
+      )}
       <div className="row">
         <span className="who" title={who ? `${who.name} (${who.agentKind})` : undefined}>
           {who && <Avatar agent={who} title={`${who.name} (${who.agentKind})`} />}
@@ -1410,7 +1419,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         </div>
       </div>
       {selecting && view !== "features" && <BulkBar count={selected.size} agents={company?.agents ?? []} busy={bulkBusy} result={bulkResult} onRun={(a) => void runBulk(a)} onClear={() => { setSelected(new Set()); setBulkResult(null); lastPicked.current = null; }} />}
-      {board.data && view !== "features" && <WorkStands counts={standing} targets={standingTargets} stuck={stuckCards.length} stuckTicketId={stuckCards[0]?.id} onShowStuck={() => setFilter({ stuckOnly: true })} />}
+      {board.data && view !== "features" && <WorkStands counts={standing} working={board.data.workingAgents} beingWorked targets={standingTargets} stuck={stuckCards.length} stuckTicketId={stuckCards[0]?.id} onShowStuck={() => setFilter({ stuckOnly: true })} />}
       {board.data && view !== "features" && (
         <p style={{ margin: "4px 0 0" }}>
           <GuideLink slug="board-and-decisions">How the board works</GuideLink>
