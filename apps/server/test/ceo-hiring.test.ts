@@ -128,6 +128,34 @@ describe("the CEO builds the team (R62)", () => {
     await client.close();
   });
 
+  it("accepts an Ollama Cloud model on the Ollama account, never on OpenRouter (BOS-3526)", async () => {
+    // The live shape of the bug: Freddy runs OpenCode on ollama-cloud/mistral-large-4, the company has an
+    // Ollama plan and OpenRouter, and neither has a readable API model list. The form showed, and saved,
+    // "paid from OpenRouter, the only source"; and propose_model_change with the Ollama provider was refused.
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const ollama = (await c.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json() as { id: string };
+    const openrouter = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    const model = "ollama-cloud/mistral-large-4";
+    // The runner names Ollama Cloud that way, so its reported list has the model the owner picked.
+    await c.db.insert(settings).values({ key: `models:${c.company.id}:opencode`, value: { models: [{ value: model, name: "Mistral Large 4" }], observedAt: new Date().toISOString() } });
+
+    const change = { agent: "Engineer", harness: "opencode", provider: "ollama", model, fundingSourceId: ollama.id, reason: "Move Freddy back to Ollama Cloud." };
+    expect(textOf(await client.callTool({ name: "propose_model_change", arguments: change }))).toMatch(/waiting for the owner/);
+    const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change");
+    expect(d!.question).toContain("Model: ollama-cloud/mistral-large-4 · Paid from: Ollama Cloud");
+
+    // Without a named source, the hire derives the Ollama account, never OpenRouter.
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: { ...setupArgs(c, { name: "Ollama Dev" }), harness: "opencode", provider: "ollama", model, fundingSourceId: undefined } }))).toMatch(/waiting for the owner's approval/);
+    const hired = (await c.db.select().from(decisions)).filter((x) => x.kind === "approval" && x.question.includes("Ollama Dev"))[0]!;
+    expect(hired.question).toContain("Paid from: Ollama Cloud");
+
+    // The wrong pairing is still refused: OpenRouter can't run an Ollama Cloud model.
+    const wrong = await client.callTool({ name: "propose_model_change", arguments: { ...change, fundingSourceId: openrouter.id } });
+    expect(textOf(wrong)).toContain("pays with OpenRouter, not Ollama");
+    await client.close();
+  });
+
   it("model_options can be narrowed by agent, funding source or section, so a 30-agent answer fits a chat (BOS-1402)", async () => {
     const c = (ctx = await setup());
     const second = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
