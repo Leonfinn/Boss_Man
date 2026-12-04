@@ -87,8 +87,8 @@ import { runsService } from "./services/runs.js";
 import { recoveryService } from "./services/recovery.js";
 import { holdView } from "./services/review-holds.js";
 import { returnHeldToReview } from "./services/overlap-return.js";
-import { type CI_TIMING,isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
-import { CI_TIMING as CI_PUBLISH_TIMING } from "./services/ci-publish.js";
+import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
+import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
 import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
 import { checkPolicy as checkPolicyIn, effectivePolicy } from "./services/review-policy.js";
 import { listReviews } from "./services/review-kinds.js";
@@ -250,7 +250,7 @@ export type AppOptions = {
   /** Outbound HTTP, e.g. phone pushes; tests replace it. */
   fetch?: typeof fetch;
   /** BOS-1070: shorter waits for GitHub CI at the merge gate; tests only. */
-  ciTiming?: Partial<typeof CI_TIMING>;
+  ciTiming?: Partial<CiTiming>;
   /** The portal's own address for share links, e.g. http://192.0.2.10:3111; without it links use the owner's address. */
   portalUrl?: string;
   /** Rate limits on the public feedback portal; tests lower them. */
@@ -3285,6 +3285,19 @@ export async function buildApp(opts: AppOptions) {
       if (r.outcome === "landing") reply.code(202);
       const landing = "landing" in r ? r.landing : r.outcome === "owner_review" ? null : await review.landing(id);
       return { ...r, signoffAnswered: r.outcome === "owner_review", landing };
+    });
+    // BOS-3542: stop a merge attempt that waits too long (a train seat, a check slot, GitHub CI), so its place in line is free.
+    // The ticket stays approved and in review; the merge button starts a fresh attempt. It never skips a check.
+    owner.post("/api/tickets/:id/merge/cancel", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
+      if (!t) return reply.code(404).send({ error: "not_found" });
+      try {
+        await review.cancelMerge(id, { by: `the owner (${await ownerName(req)})`, companyId: t.companyId });
+      } catch (err) {
+        return reviewErrors(reply)(err);
+      }
+      return { stopped: true, message: "The merge attempt is being stopped: it gives up its place in line within about 30 seconds. The ticket stays approved and in review." };
     });
     // Try the ticket's pull request again now, rather than waiting for the sync (R59).
     owner.post("/api/tickets/:id/pull-request/merge", async (req, reply) => review.mergePullRequest(IdParam.parse(req.params).id).catch(reviewErrors(reply)));

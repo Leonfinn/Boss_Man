@@ -327,6 +327,44 @@ function MoveToFront({ companyId, row, onMoved }: { companyId: string; row: Wait
   );
 }
 
+/** The states where a merge attempt is running for the ticket (it holds, or waits for, a seat, a turn, a check or GitHub CI): "Stop this merge" applies. */
+const STOPPABLE: WaitingState[] = ["waiting_for_ci", "waiting_for_seat", "waiting_for_turn", "checking"];
+
+/**
+ * BOS-3542: gives up a merge attempt that waits too long (most often on GitHub CI), so its place in line is free. The task keeps
+ * its approvals and stays in review; the server says what happens next, and the line starts the next merge.
+ */
+function StopMerge({ row, onStopped }: { row: WaitingRow; onStopped: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  return (
+    <span className="mq-front">
+      <button
+        type="button"
+        className="btn"
+        disabled={busy}
+        title="Gives up this merge's place in line. The task stays approved; you can start the merge again."
+        onClick={async () => {
+          setBusy(true);
+          setNote(null);
+          try {
+            const r = await api<{ message?: string }>(`/api/tickets/${row.ticketId}/merge/cancel`, { method: "POST" });
+            setNote({ ok: true, text: r.message ?? "Stopping the merge." });
+            onStopped();
+          } catch (e) {
+            setNote({ ok: false, text: e instanceof Error ? e.message : "Couldn't stop it." });
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        Stop this merge
+      </button>
+      {note ? <span role={note.ok ? "status" : "alert"} className="muted"> {note.text}</span> : null}
+    </span>
+  );
+}
+
 /** `firstNumber` (BOS-2508): the running rows above are unnumbered, so the first waiting merge is (running shown + 1) and the last number equals the tab's count. */
 export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1 }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number }) {
   const firstFailed = rows.findIndex((r) => r.actor !== "owner" && r.state === "check_failed_retrying");
@@ -357,6 +395,7 @@ export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1 
                   {r.actor && r.actor !== "system" ? ` (${actingText(r.actor)})` : ""}
                   {r.why ? <span className="tag grey" data-why="true"> next because: {r.why}</span> : null}
                   {companyId && onMoved && ((r.place && r.place > 1 && (r.state === "waiting_for_slot" || r.state === "waiting_for_check_capacity")) || r.state === "waiting_for_seat") ? <> <MoveToFront companyId={companyId} row={r} onMoved={onMoved} /></> : null}
+                  {onMoved && STOPPABLE.includes(r.state) ? <> <StopMerge row={r} onStopped={onMoved} /></> : null}
                 </p>
                 {r.statusLine ? <StatusLineView line={r.statusLine} /> : null}
                 {/* BOS-1942: no check is running (it waits only for GitHub CI), so say where the finished check ran. */}
