@@ -113,6 +113,13 @@ export class ChatError extends Error {
 
 type Agent = typeof agents.$inferSelect;
 
+/** What a message the owner sends while the agent is already answering is passed in as (BOS-3656): the run reads it between its steps. */
+export const STEER_PREFIX = "The owner has just added: ";
+/** The chat state while the live run holds a message passed into it (BOS-3656). */
+export const STEERED_STATE = "answering: your new message has been passed to it";
+/** How much of a steered message is matched against what the runner says it delivered (its report is cut at 4000 characters). */
+const SNIPPET = 1000;
+
 /** The note on the one chat wake Boss Man adds after a run ended without a reply (BOS-1734): a run started by it isn't asked a third time. */
 export const NO_REPLY_NOTE = "The last chat run ended without a reply; asked again once.";
 
@@ -143,10 +150,14 @@ export function chatService(
     named?: NamedSources;
     /** Lines of "possible matches by meaning" for the owner's latest message (BOS-2116); absent, or empty when the company has it off. */
     meaning?: (companyId: string, ownerText: string) => Promise<string[]>;
+    /** Sends text into a live run of the company without stopping it (BOS-3656); false when the company's runner can't take it. */
+    steer?: (companyId: string, runId: string, text: string) => Promise<boolean>;
     now?: () => Date;
   },
 ) {
   const now = deps.now ?? (() => new Date());
+  // shortcut: messages passed into a live chat run and not yet confirmed by the runner, by run (BOS-3656); lost on restart, harmless because the queued owner_chat wake is the record and a restart ends the run.
+  const steered = new Map<string, { pending: Array<{ id: string; snippet: string }> }>();
   // shortcut: replies being saved, by run, so the end-of-run check sees them; lost on restart, harmless because a run dies with the restart.
   const saving = new Map<string, Promise<unknown>>();
   // shortcut: how many changes the run had when it last replied, so the run-end line lists only what came after (BOS-758).
@@ -180,7 +191,7 @@ export function chatService(
       .from(wakes)
       .where(and(eq(wakes.agentId, agentId), eq(wakes.reason, CHAT_REASON), inArray(wakes.status, ["queued", "deferred"])));
     const [running] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.companyId, companyId), eq(runs.agentId, agentId), eq(runs.purpose, "chat"), isNull(runs.endedAt)));
-    if (running) return "answering";
+    if (running) return steered.has(running.id) ? STEERED_STATE : "answering";
     if (!queued) return "idle";
     // BOS-2404: the one update wait a chat has is its runner being swapped (launch() finds it offline): name it and when it ends.
     if (queued.reason === RUNNER_OFFLINE) {
@@ -191,13 +202,79 @@ export function chatService(
     return queued.status === "deferred" || queued.reason ? `waiting: ${queued.reason ?? "deferred"}` : "queued";
   }
 
+  /** Passes an owner message into the agent's live chat run, if it has one. Remembered before it is sent, so a quick confirmation finds it. */
+  async function steerIntoLive(companyId: string, agentId: string, messageId: string, text: string): Promise<boolean> {
+    if (!deps.steer) return false;
+    const [live] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.companyId, companyId), eq(runs.agentId, agentId), eq(runs.purpose, "chat"), isNull(runs.endedAt)));
+    if (!live) return false;
+    const line = `${STEER_PREFIX}${text}`;
+    const entry = steered.get(live.id) ?? { pending: [] };
+    entry.pending.push({ id: messageId, snippet: line.slice(0, SNIPPET) });
+    steered.set(live.id, entry);
+    const sent = await deps.steer(companyId, live.id, line).catch(() => false);
+    if (!sent) {
+      entry.pending = entry.pending.filter((p) => p.id !== messageId);
+      if (!entry.pending.length) steered.delete(live.id);
+    }
+    return sent;
+  }
+
   return {
     async send(companyId: string, text: string, agentId?: string | null) {
       const agent = await who(companyId, agentId);
       const [m] = await db.insert(ownerChatMessages).values({ companyId, agentId: agent.id, role: "owner", text }).returning();
       // One chat run at a time per agent picks up everything sent to it so far: notify joins a waiting wake.
       await deps.notify(agent.id, { reason: CHAT_REASON, priority: 4 });
+      // BOS-3656: the agent is already answering, so the new message is also passed into that run, which reads it at its next step.
+      // The message stays unclaimed (and the wake above stays queued) until the runner confirms it reached a model turn: onMessageDelivered.
+      if (agent.duty !== "assistant") await steerIntoLive(companyId, agent.id, m!.id, text).catch(() => false);
       return m!;
+    },
+
+    /**
+     * The runner says it gave a run a message (BOS-3656): a steered one (`steered`) or one it held for the next turn. When it is one this
+     * chat passed in, before the run's reply was saved, the owner message is claimed by that run and the fallback wake is dropped, unless
+     * a report is still owed. Anything else stays unclaimed, and the queued wake answers it.
+     */
+    async onMessageDelivered(runId: string, text: string) {
+      const held = steered.get(runId);
+      if (!held?.pending.length || saving.has(runId)) return;
+      const [r] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, purpose: runs.purpose, endedAt: runs.endedAt }).from(runs).where(eq(runs.id, runId));
+      if (r?.purpose !== "chat" || r.endedAt || !r.agentId) return;
+      // Each delivered line answers one pending message: the same words sent twice are not both counted from one delivery.
+      let rest = text;
+      const hit: string[] = [];
+      for (const p of held.pending) {
+        const at = rest.indexOf(p.snippet);
+        if (at < 0) continue;
+        rest = rest.slice(0, at) + rest.slice(at + p.snippet.length);
+        hit.push(p.id);
+      }
+      if (!hit.length) return;
+      held.pending = held.pending.filter((p) => !hit.includes(p.id));
+      await db.update(ownerChatMessages).set({ runId }).where(and(inArray(ownerChatMessages.id, hit), eq(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.runId)));
+      // The run may have ended without a reply while this was claiming: its end has then already released its messages, so give these back too.
+      // (The delivery came before the reply in the runner's stream, so a run that did reply answered them.)
+      const [after] = await db.select({ endedAt: runs.endedAt }).from(runs).where(eq(runs.id, runId));
+      if (after?.endedAt && !saving.has(runId)) {
+        const [replied] = await db.select({ id: ownerChatMessages.id }).from(ownerChatMessages).where(and(eq(ownerChatMessages.runId, runId), eq(ownerChatMessages.role, "assistant"))).limit(1);
+        if (!replied) {
+          await db.update(ownerChatMessages).set({ runId: null }).where(and(inArray(ownerChatMessages.id, hit), eq(ownerChatMessages.runId, runId)));
+          return;
+        }
+      }
+      const [open] = await db
+        .select({ id: ownerChatMessages.id })
+        .from(ownerChatMessages)
+        .where(and(eq(ownerChatMessages.companyId, r.companyId), eq(ownerChatMessages.agentId, r.agentId), eq(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.runId)))
+        .limit(1);
+      if (open) return;
+      // A report-back the same wake carries is read only when a run starts, so that wake is kept.
+      if ((await reportBackSection(db, r.companyId, r.agentId, now()).catch(() => ["report"])).length) return;
+      await db
+        .update(wakes)
+        .set({ status: "dropped", statusReason: `answered in the live chat run ${runId}` })
+        .where(and(eq(wakes.agentId, r.agentId), eq(wakes.reason, CHAT_REASON), isNull(wakes.runId), inArray(wakes.status, ["queued", "deferred"])));
     },
 
     /** The owner's draft task or feature goes to the CEO, with how to question them about it before creating it. */
@@ -320,6 +397,7 @@ export function chatService(
           : []),
         "- When something needs a ticket run (code, commands, a browser, or a tool you don't have here), don't stop at saying you can't. Offer to create the ticket that does it, assigned to the right agent (yourself if it's yours), and say what it will do; create it as soon as the owner agrees, or straight away if they already asked for the work to be done.",
         "- Use your tools before saying you can't see something: look tickets up with tickets, and pages up with wiki. If you can resolve something yourself, do it now rather than leaving a note that someone should.",
+        `- A line that starts "${STEER_PREFIX.trim()}" can arrive while you are answering: it is a newer message from the owner in this same conversation. Read it, and answer it in your reply together with what you were already answering.`,
         "- Look at the board first, so you reuse existing tickets and milestones instead of making duplicates.",
         "- Rate each ticket's risk honestly. Assign an agent only if the owner says who, or it's obvious. When a ticket delivers a feature request, pass its featureId.",
         "- When the owner passes on what someone else said (a customer's email, a call), file it with log_feedback as they said it, rather than turning it straight into tickets.",
@@ -384,6 +462,8 @@ export function chatService(
       // After any reply save still in flight, so it can still read the trace.
       await saving.get(runId);
       saving.delete(runId);
+      // Whatever the run was handed and never confirmed stays unclaimed: the queued wake answers it.
+      steered.delete(runId);
       forgetRunTrace(runId);
       // Any steps left after the run's last reply are dropped with the run; nothing is kept for a run
       // that answered, and a run that never answered shows nothing.

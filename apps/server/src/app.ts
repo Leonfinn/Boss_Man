@@ -591,6 +591,11 @@ export async function buildApp(opts: AppOptions) {
     workspaceRoot: opts.workspaceRoot ?? "/home/node/workspaces",
     trace,
     flag: (n) => notes.notify({ ...n, level: "flag" }),
+    // BOS-3656: a message sent while the agent is answering goes into that run, no interrupt; the company's runner is found as the scheduler's steer does.
+    steer: async (companyId, runId, text) => {
+      const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, companyId));
+      return !!runner && runners.send(runner.id, { type: "run.message", runId, text, interrupt: false, steer: true });
+    },
     // DR-069 D2: read lazily, because the git host service and the host facts are made further down.
     // BOS-2116: lazy, because the semantic service is made further down.
     meaning: (companyId, ownerText) => meaningBriefLines(db, companyId, ownerText, { embedder: (c) => semantic.ticketEmbedder(c), wiki: (c, q) => semantic.similar(c, q) }),
@@ -901,6 +906,10 @@ export async function buildApp(opts: AppOptions) {
       void chat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat reply failed"));
       void pa.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "PA relay failed"));
       void ticketChat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "ticket reply failed"));
+    }
+    // BOS-3656: the runner gave the run a message; one the chat passed in is now answered by it.
+    if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "message_delivered") {
+      void chat.onMessageDelivered(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat steer confirm failed"));
     }
     // The Thinking trace (BOS-1368): every step a run takes, kept for its owner-chat reply. The runner
     // clips and redacts before it emits, and runner_events redacts the same fields again as it stores
