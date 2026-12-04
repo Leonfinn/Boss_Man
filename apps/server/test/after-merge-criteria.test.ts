@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { DEFAULT_REVIEW_POLICY, afterMergeLint, cardAnswerLine, carriedCriteria, carryFailedOver, criteriaForCard, failedAfterMerge, isAfterMerge, mentionsCriterion, missingVerdicts, readCriteria, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
+import { DEFAULT_REVIEW_POLICY, afterMergeLint, cardAnswerLine, carriedCriteria, carryFailedOver, criteriaForCard, criterionText, failedAfterMerge, isAfterMerge, mentionsCriterion, missingVerdicts, readCriteria, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkTicketLinks, companies, decisions, projects, reviewRequests, settings, ticketDependencies, ticketImages, ticketMessages, tickets, wakes } from "../src/db/schema.js";
@@ -338,24 +338,32 @@ describe("after-merge criteria", () => {
     const refused = standInRunner(ctx.runners, reg.runnerId, mergeReplies("e".repeat(40)));
     const WATCH = "Usability gate: the owner reads the Board without asking; day 1 and a week on";
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Handed on before merge", assigneeAgentId: dev.id, acceptanceCriteria: [BEFORE, WATCH] })).json() as { id: string };
-    await db.update(tickets).set({ branch: `bossman/${t.id}`, stateNote: "1 pass; 2 fail: the week-on half is due 10 Dec", systemState: "review" }).where(eq(tickets.id, t.id));
-    // What openFollowUps writes: the carried criterion as its own, and a link back to the closing ticket in the body.
-    const followUp = await ctx.ticket({ title: "Week-on check", systemState: "backlog", body: `Handed on by the build when it closed: [build](#/tickets/${t.id}).`, acceptanceCriteria: ["Read the Board on 10 Dec", WATCH] });
+    await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "in_progress" }).where(eq(tickets.id, t.id));
     // A ticket that links the build but carries another criterion is not a carrier.
     await ctx.ticket({ title: "Unrelated follow-up", systemState: "backlog", body: `See [build](#/tickets/${t.id}).`, acceptanceCriteria: ["Something else entirely"] });
+    // The close hands criterion 2 on through followUps, as BOS-3119's move to review did.
+    const c = await ctx.agent(dev.id);
+    const moved = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "1 pass; 2 fail: the week-on half is due 10 Dec", followUps: [{ title: "Week-on Board check", assignee: "CEO", why: "The week-on half can only be read on 10 Dec.", criterion: 2, size: 1 }] } });
+    expect((await ctx.row(t.id)).systemState, textOf(moved)).toBe("review");
+    const [followUp] = await db.select().from(tickets).where(eq(tickets.title, "Week-on Board check"));
+    expect(readCriteria(followUp!.acceptanceCriteria).map(criterionText)).toContain(WATCH);
     const r = await ctx.review.landVisible(t.id, "the owner");
     expect(r.outcome).toBe("merged");
     expect(refused).toEqual([]);
+    // Criterion 2 is carried over at merge, as BOS-3119's criterion 4 was; on the old code that opened a check here.
+    expect(readCriteria((await ctx.row(t.id)).acceptanceCriteria).map(isAfterMerge)).toEqual([false, true]);
     expect(await db.select().from(tickets).where(eq(tickets.checksTicketId, t.id))).toEqual([]);
+    const own = readCriteria(followUp!.acceptanceCriteria).findIndex((k) => criterionText(k) === WATCH) + 1;
     const links = await db.select().from(checkTicketLinks).where(eq(checkTicketLinks.ticketId, t.id));
-    expect(links.map((l) => [l.checkTicketId, l.ownCriterion, l.criterion, l.appended])).toEqual([[followUp.id, 2, 2, false]]);
+    expect(links.map((l) => [l.checkTicketId, l.ownCriterion, l.criterion, l.appended])).toEqual([[followUp!.id, own, 2, false]]);
     const after = await ctx.row(t.id);
     expect(after.stateNote).toContain(`No check ticket opened for criterion 2: open ticket`);
-    expect(after.stateNote).toContain(`#/tickets/${followUp.id}`);
+    expect(after.stateNote).toContain(`#/tickets/${followUp!.id}`);
     expect(after.systemState).toBe("watching");
-    // The tie carries the result back: the follow-up's own criterion 2 lands on the build's criterion 2.
-    await db.update(tickets).set({ systemState: "done", outcome: "completed", stateNote: "1 pass: read on 10 Dec; 2 pass: every column says what it waits on" }).where(eq(tickets.id, followUp.id));
-    await reportFoldedChecks(db, followUp.id);
+    // The tie carries the result back: the follow-up's own verdict on the criterion lands on the build's criterion 2.
+    const verdicts = readCriteria(followUp!.acceptanceCriteria).map((_, i) => `${i + 1} pass: every column says what it waits on`).join("; ");
+    await db.update(tickets).set({ systemState: "done", outcome: "completed", stateNote: verdicts }).where(eq(tickets.id, followUp!.id));
+    await reportFoldedChecks(db, followUp!.id);
     expect(readVerdicts(readCriteria((await ctx.row(t.id)).acceptanceCriteria), (await ctx.row(t.id)).stateNote)[1]!.verdict).toBe("pass");
   });
 
