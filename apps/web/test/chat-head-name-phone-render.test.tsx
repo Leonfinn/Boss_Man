@@ -16,7 +16,7 @@ afterAll(async () => {
 });
 
 const scratch = process.env.BOSSMAN_SCRATCH;
-const names = ["Iris - Developer", "Priya - Product Manager", "Bartholomew Wolfeschlegelstein-Montgomery - Senior Infrastructure Developer"];
+const names = ["Iris - Developer", "Owen - Senior Developer", "Priya - Product Manager","Bartholomew Wolfeschlegelstein-Montgomery - Senior Infrastructure Developer"];
 const widths = [390, 380, 360];
 
 function fixtures(name: string) {
