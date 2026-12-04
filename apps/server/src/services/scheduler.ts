@@ -1908,8 +1908,14 @@ export function schedulerService(
         .where(and(eq(activity.ticketId, t.id), eq(activity.agentId, run.agentId), gt(activity.at, since), sql`${activity.kind} not in ('run_started', 'run_ended', 'monitor')`))
         .limit(1);
       const progressed = !!made || !!did || (!!t.stateNoteAt && t.stateNoteAt > since);
-      if (!progressed) return;
-      if (t.monitorAttempts) await db.update(tickets).set({ monitorAttempts: 0 }).where(eq(tickets.id, t.id));
+      // BOS-3634: a run that was cut off (cancelled: the Stop button, a wrap-up deadline, a runner stop) did not choose to
+      // end with nothing done, so "no progress" says nothing about it and the missed-work sweep, which skips an agent with
+      // any queued wake or a ticket it is not yet old enough to chase, is not left as its only follow-up (BOS-3516 sat
+      // about 7 hours). It gets the same carry-on a run that made progress gets, once: the attempt count only goes back
+      // to 0 on progress, so a carry-on that already fired and was cancelled again books nothing, and the sweep takes over.
+      const cutOff = run.outcome === "cancelled";
+      if (!progressed && !(cutOff && !t.monitorAttempts)) return;
+      if (progressed && t.monitorAttempts) await db.update(tickets).set({ monitorAttempts: 0 }).where(eq(tickets.id, t.id));
       if (t.systemState !== "in_progress" || t.monitorAt) return;
       const [queued] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.agentId, run.agentId), eq(wakes.ticketId, t.id), inArray(wakes.status, ["queued", "deferred"]))).limit(1);
       if (queued) return;
@@ -1917,7 +1923,7 @@ export function schedulerService(
       const at = new Date(now().getTime() + CARRY_ON_MS);
       await db.update(tickets).set({ monitorAt: at, monitorNote: CARRY_ON_NOTE, monitorAttempts: 0 }).where(and(eq(tickets.id, t.id), isNull(tickets.monitorAt)));
       const [{ name } = { name: "The agent" }] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, run.agentId));
-      await record(db, { companyId: t.companyId, agentId: run.agentId, ticketId: t.id, kind: "monitor", summary: `${name} stopped with this still in progress and no check set, so Boss Man will wake ${name} at ${at.toISOString().slice(11, 16)} UTC to carry on.`, at: now() });
+      await record(db, { companyId: t.companyId, agentId: run.agentId, ticketId: t.id, kind: "monitor", summary: `${name} ${cutOff && !progressed ? "was stopped before finishing" : "stopped"} with this still in progress and no check set, so Boss Man will wake ${name} at ${at.toISOString().slice(11, 16)} UTC to carry on.`, at: now() });
     },
 
     async nudge(input: { runId: string; fromAgentId: string; to: string; ticketId?: string | null; why: string }): Promise<{ ok: true; delivered: string; wakeId: string } | { ok: false; error: string }> {
