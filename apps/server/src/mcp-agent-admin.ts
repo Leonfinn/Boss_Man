@@ -9,7 +9,7 @@ import { AGENT_TEMPLATES, FUNDING_PROVIDERS, HARNESSES, harnessLabel, harnessLoa
 import type { Db } from "./db/client.js";
 import { agents, tickets, type SkillFinding } from "./db/schema.js";
 import { policyRulesService, RuleError } from "./services/policy-rules.js";
-import { SkillError } from "./services/skills.js";
+import { SKILL_SOURCE_LABEL, SkillError } from "./services/skills.js";
 import { numbered } from "./services/skill-proposals.js";
 import { AgentError } from "./services/agents.js";
 import { securityReviewers } from "./services/review-policy.js";
@@ -58,7 +58,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async (input) => {
       const { action, skill, agent } = input;
-      if (action === "list") return text(JSON.stringify((await skills.list(scope.companyId)).map((s) => ({ name: s.name, ...(s.pack ? { pack: s.pack } : {}), description: s.description, agents: s.agents.map((a) => a.name) }))));
+      if (action === "list") return text(JSON.stringify((await skills.list(scope.companyId)).map((s) => ({ name: s.name, source: SKILL_SOURCE_LABEL[s.source], ...(s.pack ? { pack: s.pack } : {}), description: s.description, agents: s.agents.map((a) => a.name) }))));
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
       const isCeo = me?.role === "ceo";
       // The Security Reviewer is any agent Settings > Reviews names for security reviews (BOS-198).
@@ -112,7 +112,8 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
         }
       }
       if (!isCeo) return fail("Only your company's CEO can give or take skills.");
-      if (!skill || !agent) return fail("Give the skill's name and the agent's name.");
+      if (!skill) return fail("Give the skill's name: pass it as `skill`.");
+      if (!agent) return fail("Give the agent's name: pass it as `agent`.");
       const [who] = await db.select({ id: agents.id, name: agents.name, agentKind: agents.agentKind }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${agent})`));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);
       try {
