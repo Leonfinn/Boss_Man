@@ -20,7 +20,9 @@ export function parsePage(text, name, required = ["title", "description", "path"
   const meta = {};
   for (const line of m[1].split("\n")) {
     const i = line.indexOf(":");
-    if (i > 0) meta[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+    // A value may be wrapped in matching quotes, as YAML allows (a title with a colon needs them); the quotes are
+    // delimiters, not text, so they must not reach the <title> or <h1> (BOS-3605).
+    if (i > 0) meta[line.slice(0, i).trim()] = line.slice(i + 1).trim().replace(/^"(.*)"$|^'(.*)'$/, "$1$2");
   }
   for (const key of required) {
     if (!meta[key]) throw new Error(`${name}: front matter needs "${key}"`);

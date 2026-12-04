@@ -50,12 +50,14 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gte, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 
 export const MERGE_LINE_KIND = "merge_line";
+/** BOS-3542: the `to` of a "left" row written when the CEO or the owner stops a merge attempt that is still in review. */
+export const CANCELLED = "cancelled";
 
 export type HoldReason = "carried" | "sign_off" | "card" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
 export type CheckWay = "gate" | "merged" | "queue";
@@ -82,7 +84,8 @@ export type MergeLineEvent =
    * `with` then names the tickets it was held alone for, if any. `files` is capped at TRAIN_CLASH_FILES.
    */
   | { event: "train_clash"; on: "ahead" | "main"; with: Array<{ ticketId: string; ref: string | null; title: string }>; files: string[]; fileCount?: number; action: "land_alone" | "sent_back" }
-  | { event: "left"; to: string }
+  /** `to` "cancelled" (BOS-3542): the CEO or the owner stopped the merge attempt; the ticket is still in review. `by` says who. */
+  | { event: "left"; to: string; by?: string }
   | { event: "takeover"; by: TakeoverCause; commit: string | null }
   /** BOS-1762: landed on a moved main without a new test; main's `commits` new commits touched `files` files, none of its own. */
   | { event: "carried_across"; from: string; to: string; commits: number; files: number }
@@ -195,7 +198,7 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
       ? `Merge line: held to land alone: clashes with ${clashWords(names, e.files, total)}`
       : `Merge line: sent back: clashes with ${clashWords(["main"], e.files, total)}${names.length ? `, after ${names.join(", ")} landed` : ""}`;
   },
-  left: (e) => `Merge line: left without merging (moved to ${e.to})`,
+  left: (e) => (e.to === CANCELLED ? `Merge line: the merge attempt was stopped${e.by ? ` by ${e.by}` : ""}; it gave up its place in line` : `Merge line: left without merging (moved to ${e.to})`),
   takeover: (e) => `Merge line: a server took charge (${e.by}${e.commit ? `, ${e.commit.slice(0, 12)}` : ""})`,
   carried_across: (e) => `Merge line: main moved ${e.commits} commit${e.commits === 1 ? "" : "s"} since its tests passed, touching ${e.files} file${e.files === 1 ? "" : "s"}, none of this ticket's; landed without a new test`,
   rebuilt: (e) => `Merge line: main moved after its checks passed, so it is built and tested again (${e.rebuilds} time${e.rebuilds === 1 ? "" : "s"})${e.why ? `; no carry, ${e.why}${e.files?.length ? ` (${e.files.slice(0, 3).join(", ")}${e.files.length > 3 ? ", …" : ""})` : ""}` : ""}`,
@@ -243,6 +246,29 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
   return !!row;
 }
 
+/**
+ * A wait for GitHub CI that no longer counts as open: the wait's own 90-minute ceiling (ci-publish.ts) ends it with a
+ * `ci_wait_ended` row, so a `ci_wait_started` row older than this with no end row was lost to a crash, not still waiting.
+ */
+export const OPEN_CI_WAIT_MAX_MS = 120 * 60_000;
+
+/**
+ * BOS-3518: when the ticket's open wait for GitHub CI started, or null. Open means its newest `ci_wait_started` or
+ * `ci_wait_ended` row is a start and is younger than OPEN_CI_WAIT_MAX_MS. Read from the stored rows, so a restart keeps it. The
+ * landing writes the start row when its merge check starts and the end row when the wait ends, with nothing between, so a seat
+ * whose check has passed and which waits for GitHub shows no newer row than that start.
+ */
+export async function openCiWaitSince(db: Db, ticketId: string, now: Date): Promise<Date | null> {
+  const [row] = await db
+    .select({ at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_started", "ci_wait_ended"])))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  if (!row || (row.detail as unknown as MergeLineEvent).event !== "ci_wait_started") return null;
+  return now.getTime() - row.at.getTime() <= OPEN_CI_WAIT_MAX_MS ? row.at : null;
+}
+
 /** How far back lastLandingAt looks: a line quiet for longer than a day is seeded from its busy time alone. */
 export const LAST_LANDING_LOOKBACK_MS = 24 * 60 * 60_000;
 
@@ -259,6 +285,21 @@ export async function lastLandingAt(db: Db, companyId: string, projectId: string
     .orderBy(desc(activity.at))
     .limit(1);
   return row?.at ?? null;
+}
+
+/**
+ * BOS-3542: records that the CEO or the owner stopped this ticket's merge attempt. It is a "left" row (to: cancelled), which every
+ * loop of a landing already reads through leftLineSince, so the attempt ends wherever it waits (a train seat, a check round, a
+ * GitHub CI wait, a retry pause), from the stored row and so across a restart. lineEvent drops a "left" for a ticket that
+ * isn't "in the line" by its last row (an adopted merge writes no "attempt" row), and a dropped row would stop nothing, so
+ * then the row is written directly.
+ */
+export async function recordCancelled(db: Db, t: { id: string; companyId: string }, by: string): Promise<void> {
+  const before = new Date();
+  const e: MergeLineEvent = { event: "left", to: CANCELLED, by };
+  await lineEvent(db, t, e, before);
+  if (await leftLineSince(db, t.id, before)) return;
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: MERGE_LINE_KIND, summary: summaryOf(e), detail: e as unknown as Record<string, unknown>, at: new Date() });
 }
 
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>

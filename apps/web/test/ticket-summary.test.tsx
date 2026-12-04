@@ -257,11 +257,12 @@ describe("review card during a merge", () => {
   const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
   const ticket = { id: "t1", title: "Add limiter", systemState: "review", risk: "medium", repoUrl: "https://x/y.git", defaultBranch: "main", landing: "merge", projectId: "p1", project: "App", companyId: "c1", assignee: "Engineer", createdAt: "2026-10-19T09:00:00Z", lastActivityAt: new Date().toISOString() };
 
-  function stub(landing: () => unknown, onReview?: () => Response) {
+  function stub(landing: () => unknown, onReview?: () => Response, onCancel?: () => Response) {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url === "/api/tickets/t1/landing") return json({ landing: landing() });
+        if (url === "/api/tickets/t1/merge/cancel" && init?.method === "POST" && onCancel) return onCancel();
         if (url === "/api/tickets/t1/approve-merge" && init?.method === "POST" && onReview) return onReview();
         if (url === "/api/tickets/t1") return json(ticket);
         if (url.includes("/links")) return json({ waitsOn: [], blocks: [], blockedBy: [] });
@@ -282,6 +283,28 @@ describe("review card during a merge", () => {
     expect(screen.getByText("checking and merging")).toBeTruthy();
     expect(screen.queryByText("waiting for you")).toBeNull();
     expect(screen.queryByRole("button", { name: "Approve and merge" })).toBeNull();
+  });
+
+  // BOS-3542: a merge that waits too long (a train seat, a check slot, GitHub CI) can be stopped from the page.
+  it("a running merge offers 'Stop this merge'; pressing it asks the server to stop it and shows the server's words", async () => {
+    const startedAt = new Date(Date.now() - 90 * 60_000).toISOString();
+    let stopped = 0;
+    stub(
+      () => ({ state: "running", startedAt, command: "pnpm test", startedBy: "the owner" }),
+      undefined,
+      () => (stopped++, json({ stopped: true, message: "The merge attempt is being stopped: it gives up its place in line within about 30 seconds. The ticket stays approved and in review." })),
+    );
+    render(<Ticket id="t1" companies={[company]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Stop this merge" }));
+    expect(await screen.findByText(/gives up its place in line within about 30 seconds/)).toBeTruthy();
+    expect(stopped).toBe(1);
+  });
+
+  it("a merge that is not running (finished, or none) shows no 'Stop this merge'", async () => {
+    stub(() => ({ state: "finished", outcome: "check_stuck", text: "Approved, but not merged: it was stopped.", url: null, finishedAt: "x" }));
+    render(<Ticket id="t1" companies={[company]} />);
+    expect(await screen.findByText(/Approved, but not merged: it was stopped\./)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Stop this merge" })).toBeNull();
   });
 
   it("shows a merge started by the last reviewer, waiting for its check or the lock, with no approval buttons", async () => {
