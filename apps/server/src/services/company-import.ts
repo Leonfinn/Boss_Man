@@ -374,7 +374,7 @@ export async function fetchPointedSkills(pkg: Package, reader: SkillReader) {
   for (const s of pkg.skills) for (const slug of s.meta?.agents ?? []) held.set(slug, (held.get(slug) ?? 0) + s.bytes);
   for (const p of pkg.pointedSkills) {
     const from = pointerUrl(p.pointer);
-    const out = (why: string) => void pkg.skillsLeftOut.push(`The skill ${p.name} was left out: skills/${p.folder}/SKILL.md holds only a pointer to ${from}, and ${why} Add it from that link in Settings → Skills.`);
+    const out = (why: string) => void pkg.skillsLeftOut.push(`The skill ${p.name} was left out: skills/${p.folder}/SKILL.md holds only a pointer to ${from}, and ${why} Add it from that link on the Skills page.`);
     try {
       let files: SkillFile[];
       let sourceRef: string;
@@ -421,7 +421,7 @@ export async function fetchPointedSkills(pkg: Package, reader: SkillReader) {
 function skillLines(pkg: Package, when: "preview" | "done") {
   return [
     // Pointers not read (an apply with no fetchPointedSkills first) are named, never dropped silently.
-    ...(pkg.pointedSkills.length && when === "done" ? [`Left out, because the package held only a pointer to their source and it wasn't read: ${pkg.pointedSkills.map((p) => `${p.name} (${pointerUrl(p.pointer)})`).join(", ")}. Add each from its link in Settings → Skills.`] : []),
+    ...(pkg.pointedSkills.length && when === "done" ? [`Left out, because the package held only a pointer to their source and it wasn't read: ${pkg.pointedSkills.map((p) => `${p.name} (${pointerUrl(p.pointer)})`).join(", ")}. Add each from its link on the Skills page.`] : []),
     ...(pkg.pointedSkills.length && when === "preview" ? [`${pkg.pointedSkills.length} skill${pkg.pointedSkills.length === 1 ? " holds" : "s hold"} only a pointer to ${pkg.pointedSkills.length === 1 ? "its" : "their"} source, not ${pkg.pointedSkills.length === 1 ? "its" : "their"} instructions (the export left third-party skills out). Boss Man reads each from that source when you import: ${pkg.pointedSkills.map((p) => `${p.name} (${pointerUrl(p.pointer)})`).join(", ")}.`] : []),
     ...(pkg.skillsFetched.length ? [`${pkg.skillsFetched.length} skill${pkg.skillsFetched.length === 1 ? " was" : "s were"} read from ${pkg.skillsFetched.length === 1 ? "its" : "their"} source, because the package held only a pointer: ${pkg.skillsFetched.map((s) => s.name).join(", ")}. Like every imported skill, ${pkg.skillsFetched.length === 1 ? "it was" : "they were"} added by you and not security-reviewed.`] : []),
     ...pkg.skillsLeftOut,
