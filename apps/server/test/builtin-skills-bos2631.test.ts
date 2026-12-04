@@ -58,7 +58,7 @@ const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).cont
 describe("built-in product-manager skills (BOS-2631)", () => {
   it("the product-manager template lists them as default skills and points at them instead of repeating the rules", () => {
     const tpl = AGENT_TEMPLATES.find((t) => t.id === "product-manager")!;
-    expect(tpl.defaultSkills).toEqual(["pm-align-work-to-features", "pm-roadmap-and-portal", "pm-milestones"]);
+    expect(tpl.defaultSkills).toEqual(["pm-align-work-to-features", "pm-roadmap-and-portal", "pm-milestones", "outcome-first-design"]);
     for (const name of tpl.defaultSkills!) expect(tpl.instructions).toContain(name);
     // The rules now live in the skills: the template no longer spells out the feature test or the roadmap/portal steps.
     expect(tpl.instructions).not.toContain("internal refactors with no behaviour change"); // the feature test moved into the skill
@@ -82,15 +82,32 @@ describe("built-in product-manager skills (BOS-2631)", () => {
     }
   });
 
+  it("BOS-3494: outcome-first-design's files match the reviewed bundle, byte for byte", () => {
+    // The bundle hash and per-file sha256 from the security review (BOS-3490) of the installed proposal ffee301b.
+    const skill = BUILTIN_SKILLS.find((s) => s.name === "outcome-first-design")!;
+    expect(skill).toBeTruthy();
+    const sha = (path: string) => {
+      const f = skill.files.find((x) => x.path === path);
+      expect(f, path).toBeTruthy();
+      return createHash("sha256").update(Buffer.from(f!.content, "base64")).digest("hex");
+    };
+    expect(skill.files.map((f) => f.path).sort()).toEqual(["SKILL.md", "worked-example-unpriced-model.md"]);
+    expect(sha("SKILL.md")).toBe("de3684830e4a5803b4921ca3fede0d77c95ba035bf2cd53a8a230a6299210415");
+    expect(sha("worked-example-unpriced-model.md")).toBe("acf34e557ef7faa18289b3a9d3b6aea699f32ffb76703aa1e33b08ab5b743ed6");
+  });
+
   it("the built-in text names no company, agent or host", () => {
     for (const skill of BUILTIN_SKILLS) {
-      const text = Buffer.from(skill.files.find((f) => f.path === "SKILL.md")!.content, "base64").toString("utf8");
-      expect(text, skill.name).not.toMatch(/Boss Man Co|HolidayHours/i);
-      // No host names, IPs or local paths: these are generic skills for any install.
-      expect(text, skill.name).not.toMatch(/\b\d{1,3}(?:\.\d{1,3}){3}\b/);
-      expect(text, skill.name).not.toMatch(/https?:\/\/|\/home\/|\/opt\/|\/var\//);
+      for (const file of skill.files) {
+        const text = Buffer.from(file.content, "base64").toString("utf8");
+        expect(text, `${skill.name}/${file.path}`).not.toMatch(/Boss Man Co\b|HolidayHours/i);
+        // No host names, IPs or local paths: these are generic skills for any install.
+        expect(text, `${skill.name}/${file.path}`).not.toMatch(/\b\d{1,3}(?:\.\d{1,3}){3}\b/);
+        expect(text, `${skill.name}/${file.path}`).not.toMatch(/https?:\/\/|\/home\/|\/opt\/|\/var\//);
+      }
       // The name in the frontmatter is the skill's own, not an agent or company.
-      expect(text.startsWith(`---\nname: ${skill.name}\n`)).toBe(true);
+      const md = Buffer.from(skill.files.find((f) => f.path === "SKILL.md")!.content, "base64").toString("utf8");
+      expect(md.startsWith(`---\nname: ${skill.name}\n`)).toBe(true);
     }
   });
 
