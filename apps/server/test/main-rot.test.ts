@@ -190,6 +190,11 @@ describe("rule B and C: the re-run's answer decides main; a red main's test is n
     const [why] = await s.kinds(MAIN_RERUN_RESULT_KIND);
     expect(why!.summary).toContain("passed a re-run");
     expect(await s.hold.settle(b.id)).toBe("bounced");
+    // A third ticket failing the same file within the hour asks for no second re-run of it on the same main.
+    const c = await s.ticket();
+    await s.failed(c.id);
+    expect(await s.hold.settle(c.id)).toBe("bounced");
+    expect(await s.reruns()).toHaveLength(1);
   });
 
   it("a re-run that can't tell, or of a commit main has moved past, never sets main red", async () => {
