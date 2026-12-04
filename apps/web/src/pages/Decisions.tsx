@@ -2146,37 +2146,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
         {done && items.length === 0 && !error && <p className="muted">{pinned ? "That card is not among the answered cards." : text.trim() ? "No answered card matches that." : "No card has been answered yet."}</p>}
         <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
           {items.map((i) => (
-            <li key={i.id} id={`decision-${i.id}`} className={`strip stack-narrow strip-cols${i.id === pinned ? " linked" : ""}`} aria-current={i.id === pinned ? "true" : undefined} style={{ fontSize: 14 }}>
-              <RolledTitle text={i.question} />
-              <div>
-                {i.status === "answered" ? (
-                  <>
-                    <strong>{i.answer ?? "Answered"}</strong> · {answeredBy(i)}
-                  </>
-                ) : (
-                  <span className="muted">{answeredBy(i)}</span>
-                )}{" "}
-                <span className="muted">· {answeredWhen(i.at)}</span>
-                {waitedMinutes(i) !== null && <span className="muted" data-testid="answered-wait"> · answered after {waitText(waitedMinutes(i)!)}</span>}
-              </div>
-              {i.by === "ceo" && i.note && <div className="muted" data-testid="ceo-reason">Reason: {i.note}</div>}
-              {i.ticket && (
-                <div>
-                  <a href={`#/tickets/${i.ticket.id}`} title={i.ticket.title}>
-                    {i.ticket.ref ? <strong>{i.ticket.ref}</strong> : null} {i.ticket.title}
-                  </a>
-                  {i.by === "ceo" && outcomeText(i) && <span className="muted" data-testid="ceo-outcome"> · {outcomeText(i)}</span>}
-                </div>
-              )}
-              {i.by === "owner" && takeBackable.has(i.id) && (
-                <div>
-                  <button type="button" className="btn small" disabled={!!takingBack[i.id]} onClick={() => void takeBack(i)} data-testid={`take-back-${i.id}`}>
-                    {takingBack[i.id] ? "Taking it back…" : "Take back this answer"}
-                  </button>
-                  <span className="muted"> Only for 30 minutes after you answered.</span>
-                </div>
-              )}
-            </li>
+            <AnsweredRow key={i.id} item={i} pinned={i.id === pinned} canTakeBack={takeBackable.has(i.id)} takingBack={!!takingBack[i.id]} onTakeBack={() => void takeBack(i)} />
           ))}
         </ul>
         {takeBackError && <p role="alert" className="muted" data-testid="take-back-error">{takeBackError}</p>}
@@ -2188,6 +2158,47 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
         )}
       </div>
     </details>
+  );
+}
+
+/**
+ * (BOS-3513) One row of the Answered list. A question card the owner answered in the last 30 minutes shows "Take back
+ * this answer" (with one confirm); the rest show the answer and who gave it. Exported so the render test can mount it
+ * with the real styles.css and measure that the button and its note sit inside the row at every device width.
+ */
+export function AnsweredRow({ item: i, pinned, canTakeBack, takingBack, onTakeBack }: { item: AnsweredItem; pinned?: boolean; canTakeBack?: boolean; takingBack?: boolean; onTakeBack?: () => void }) {
+  return (
+    <li id={`decision-${i.id}`} className={`strip stack-narrow strip-cols${pinned ? " linked" : ""}`} aria-current={pinned ? "true" : undefined} style={{ fontSize: 14 }} data-answered-row>
+      <RolledTitle text={i.question} />
+      <div>
+        {i.status === "answered" ? (
+          <>
+            <strong>{i.answer ?? "Answered"}</strong> · {answeredBy(i)}
+          </>
+        ) : (
+          <span className="muted">{answeredBy(i)}</span>
+        )}{" "}
+        <span className="muted">· {answeredWhen(i.at)}</span>
+        {waitedMinutes(i) !== null && <span className="muted" data-testid="answered-wait"> · answered after {waitText(waitedMinutes(i)!)}</span>}
+      </div>
+      {i.by === "ceo" && i.note && <div className="muted" data-testid="ceo-reason">Reason: {i.note}</div>}
+      {i.ticket && (
+        <div>
+          <a href={`#/tickets/${i.ticket.id}`} title={i.ticket.title}>
+            {i.ticket.ref ? <strong>{i.ticket.ref}</strong> : null} {i.ticket.title}
+          </a>
+          {i.by === "ceo" && outcomeText(i) && <span className="muted" data-testid="ceo-outcome"> · {outcomeText(i)}</span>}
+        </div>
+      )}
+      {i.by === "owner" && canTakeBack && (
+        <div data-take-back>
+          <button type="button" className="btn small" disabled={!!takingBack} onClick={() => onTakeBack?.()} data-testid={`take-back-${i.id}`}>
+            {takingBack ? "Taking it back…" : "Take back this answer"}
+          </button>
+          <span className="muted"> Only for 30 minutes after you answered.</span>
+        </div>
+      )}
+    </li>
   );
 }
 

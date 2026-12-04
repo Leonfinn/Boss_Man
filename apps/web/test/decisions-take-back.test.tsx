@@ -61,7 +61,8 @@ describe("Take back an answer (BOS-3513)", () => {
     const { container } = render(<AnsweredList companyId="11111111-1111-4111-8111-111111111111" companies={["11111111-1111-4111-8111-111111111111"]} />);
     openList(container);
     fireEvent.click(await screen.findByRole("button", { name: "Take back this answer" }));
-    await new Promise((r) => setTimeout(r, 20));
+    // Cancelled: the card stays, the button is still there, and no take-back request went out.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Take back this answer" })).toBeTruthy());
     expect(calls.some((u) => u.includes("/take-back"))).toBe(false);
     expect(screen.getByText("Question 1")).toBeTruthy();
   });
