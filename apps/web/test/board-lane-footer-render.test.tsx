@@ -138,6 +138,64 @@ describe.skipIf(skip)("board lane header and card footer (BOS-2509, real page)",
     }, 60_000);
   }
 
+  // BOS-3543: at 724 px "under an hour in progress" ran past the card border and a blocked card's arrow sat outside it.
+  // Every lane gets cards with the longest age phrase; no foot text or control may end past the card's inner padding edge.
+  const allLanes = {
+    ...board,
+    columns: [
+      col(0, "backlog", "Backlog", [card("k1", "backlog", 11, 0.1, { title: "Backlog ticket with a long title that needs the arrow ".repeat(3) })]),
+      col(1, "ready", "Ready", [card("k2", "ready", 12, 0.1, { dueDate: "2026-12-01" })]),
+      col(2, "in_progress", "In progress", [card("k3", "in_progress", 13, 0.1, { title: "In progress ticket with a long title that needs the arrow ".repeat(3) }), card("k4", "in_progress", 14, 24 * 99)]),
+      col(3, "blocked", "Blocked", [card("k5", "blocked", 15, 0.1, { title: "Blocked ticket with a long title that needs the arrow ".repeat(3) }), card("k6", "blocked", 16, 24 * 99, { dueDate: "2026-12-01" })]),
+      col(4, "watching", "Watching", [card("k7", "watching", 17, 0.1)]),
+      col(5, "review", "Review", [card("k8", "review", 18, 0.1, { title: "Review ticket with a long title that needs the arrow ".repeat(3) })]),
+      col(6, "done", "Done", [card("k9", "done", 19, 0.1)]),
+    ],
+  };
+  const widths: Array<[string, number, number, boolean]> = [["brave-1667-touch", 1667, 724, true], ["foldable-724", 724, 900, true], ["phone-390", 390, 800, true], ["desktop-1440", 1440, 900, false]];
+  for (const [label, w, h, touch] of widths) {
+    it(`${label}: every lane's card foot (longest age phrase, arrow) stays inside the card's padding; lane "oldest" inside its lane`, async () => {
+      const page = await open(w, h, touch, allLanes);
+      try {
+        const dir = process.env.BOSSMAN_SCRATCH;
+        if (dir) {
+          mkdirSync(dir, { recursive: true });
+          await page.screenshot({ path: path.join(dir, `bos-3543-${process.env.BOS_3543_TAG ?? "after"}-${label}.png`), fullPage: false });
+        }
+        const r = await page.evaluate(() => {
+          const out: string[] = [];
+          let feet = 0, arrows = 0, ages = 0;
+          for (const t of Array.from(document.querySelectorAll(".ticket"))) {
+            const tb = t.getBoundingClientRect();
+            const pad = parseFloat(getComputedStyle(t).paddingRight);
+            const inner = tb.right - pad - parseFloat(getComputedStyle(t).borderRightWidth);
+            for (const e of Array.from(t.querySelectorAll(".row, .row *"))) {
+              const b = e.getBoundingClientRect();
+              if (!b.width) continue;
+              feet++;
+              if (e.matches(".state-age")) ages++;
+              if (e.matches(".expand")) arrows++;
+              if (b.right > inner + 0.5) out.push(`${e.className || e.tagName} "${(e.textContent ?? "").slice(0, 30)}" right ${Math.round(b.right)} > ${Math.round(inner)}`);
+              const range = document.createRange(); range.selectNodeContents(e);
+              if (e.children.length === 0 && range.getBoundingClientRect().right > inner + 0.5) out.push(`text of ${e.className} runs past ${Math.round(inner)}`);
+            }
+          }
+          for (const h of Array.from(document.querySelectorAll(".lane-head"))) {
+            const o = h.querySelector(".lane-oldest");
+            const lane = h.closest(".lane") ?? h.parentElement!;
+            if (o && o.getBoundingClientRect().right > lane.getBoundingClientRect().right + 0.5) out.push(`oldest "${o.textContent}" past its lane`);
+          }
+          return { out, feet, arrows, ages };
+        });
+        expect(r.ages, "in progress, blocked and review cards show an age").toBeGreaterThanOrEqual(5);
+        expect(r.arrows, "cards with long titles show the arrow").toBeGreaterThanOrEqual(1);
+        expect(r.out).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    }, 60_000);
+  }
+
   it("a lane the owner renamed keeps its own name, and a lane with only a young card says 'oldest under an hour'", async () => {
     const renamed = { ...board, columns: board.columns.map((c) => (c.systemState === "review" ? { ...c, name: "Needs eyes", tickets: [card("v3", "review", 9, 0.1)] } : c)) };
     const page = await open(1667, 724, true, renamed);
