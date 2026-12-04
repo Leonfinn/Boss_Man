@@ -43,6 +43,15 @@ const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
  */
 export const OLLAMA_PRICE_SOURCE =
   "ollama.com/pricing, read 2 Dec 2026 (off-peak not used: a run's time is not recorded per turn)";
+
+/**
+ * When the runner switched to an OpenCode whose ACP prompt reply counts every model call (BOS-3540: the 2.x line).
+ * On 1.19.x the reply carried only the last step's tokens, so an OpenCode run's stored tokens (and, for a source priced
+ * from tokens such as Ollama or Synthetic, its cost) are too low, by about the number of steps in a turn. The per-call
+ * usage was never saved apart from that reply, so those runs cannot be re-costed; a card covering a day before this
+ * reads incomplete rather than complete. The fix goes live at the runner rebuild; the date is when it merged.
+ */
+export const OPENCODE_STEP_USAGE_FIX = new Date("2026-12-04T00:00:00Z");
 const OLLAMA_PRICES: Array<{ match: RegExp; price: ListPrice }> = [
   { match: /^beam$/, price: { input: p(0.125), output: p(0.4), cacheRead: p(0.015) } },
   { match: /^clef$/, price: { input: p(0.24), output: p(0.24) } },

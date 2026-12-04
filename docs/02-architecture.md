@@ -51,7 +51,7 @@ flowchart LR
 - **What's in the image:**
   - **no Anthropic code** (DR-050): Claude Code and its ACP adapter are installed on first start (below), so the image can be published;
   - Codex and `@agentclientprotocol/codex-acp`;
-  - OpenCode (`opencode-ai`, MIT);
+  - OpenCode (`@opencode/cli`, MIT);
   - a small **runner daemon**.
 - **The Claude pack (DR-050, BOS-972):** `apps/runner/claude-pack/` pins `@anthropic-ai/claude-code` and `@agentclientprotocol/claude-agent-acp` with a committed lockfile. A one-shot installer container (the runner image, another command) runs `npm ci` into `/opt/bossman-claude/<lock hash>` on the `claude-pack` named volume (mounted at `/opt/bossman-claude`), checks `claude --version`, runs the canary, then writes a `READY` marker; only a ready folder is used. The launcher runs it before starting a runner (and the compose `claude-pack` service does the same for hand-started runners); the runner mounts the volume **read-only** and points `CLAUDE_CODE_EXECUTABLE` at the ready pack, with the adapter from the pack too. Without a ready pack the runner reports Claude Code absent (Claude agents say so), and Codex and OpenCode keep working. Folders are content-addressed, so an update installs beside the old one and a rollback just picks the old folder.
 - **Connection:** the daemon **dials out** to the server over WebSocket using a per-runner token. A runner can therefore run on a different host from the server without any inbound ports.

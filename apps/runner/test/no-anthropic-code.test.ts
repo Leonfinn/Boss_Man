@@ -34,7 +34,17 @@ describe("the runner image holds no Anthropic code (DR-050)", () => {
   });
 
   it("still installs OpenCode, which is not Anthropic code", () => {
-    expect(instructions.some((l) => /opencode-ai@/.test(l))).toBe(true);
+    // BOS-3540: the 2.x line is the @opencode/cli package.
+    expect(instructions.some((l) => /@opencode\/cli@/.test(l))).toBe(true);
+  });
+
+  it("pins OpenCode to the 2.x line, whose ACP reply carries every model call's tokens (BOS-3540)", () => {
+    // 1.x's prompt reply carried only the last step's tokens, so a run's token count (and any cost priced from it,
+    // e.g. Ollama) read far too low. The 2.x line reports the sum of every step. A pin back to 1.x must fail here.
+    const pin = /ARG\s+OPENCODE_VERSION=(\d+)\.(\d+)\.(\d+)/.exec(dockerfile);
+    expect(pin, "the Dockerfile must set OPENCODE_VERSION").not.toBeNull();
+    const [major, minor] = [Number(pin![1]), Number(pin![2])];
+    expect(major > 2 || (major === 2 && minor >= 0), `OpenCode ${pin![0]} is 1.x: its ACP reply keeps only the last model call's tokens`).toBe(true);
   });
 
   it("copies the pinned Claude pack source for the installer to read", () => {

@@ -197,6 +197,34 @@ describe("unpriced runs on a funding card", () => {
   });
 });
 
+describe("funding card says a day before the OpenCode step fix reads incomplete (BOS-3540)", () => {
+  it("reports the first OpenCode run before the fix as the day that reads incomplete", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const opencode = (await post(`/api/companies/${appCo}/agents`, { name: "Freddy", agentKind: "opencode" })).json();
+    await t.app.inject({ method: "PATCH", url: `/api/agents/${opencode.id}`, headers: { cookie }, payload: { fundingSourceId: ollama.id } });
+    // A run on 1 Dec (before the fix) and one after it. The first is the source of the note.
+    const before = new Date("2026-12-01T10:00:00Z");
+    for (const startedAt of [before, new Date("2026-12-03T10:00:00Z")]) {
+      const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: opencode.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt }).returning();
+      await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    }
+    const status = (await get(`/api/funding-sources/${ollama.id}/status`)).json() as { incompleteSince?: string | null };
+    expect(status.incompleteSince).toBe(before.toISOString());
+  });
+
+  it("says nothing extra when every OpenCode run is after the fix, or the agent is not OpenCode", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const claude = (await post(`/api/companies/${appCo}/agents`, { name: "Ada", agentKind: "claude" })).json();
+    await t.app.inject({ method: "PATCH", url: `/api/agents/${claude.id}`, headers: { cookie }, payload: { fundingSourceId: ollama.id } });
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: claude.id, model: "claude-opus-4-5", inputTokens: 1000, outputTokens: 10, startedAt: new Date("2026-12-01T10:00:00Z") }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "claude-opus-4-5", inputTokens: 1000, costMicros: 0 });
+    const status = (await get(`/api/funding-sources/${ollama.id}/status`)).json() as { incompleteSince?: string | null };
+    expect(status.incompleteSince ?? null).toBeNull();
+  });
+});
+
 describe("subscription quota from the Claude adapter", () => {
   it("stores the newest sample per window", async () => {
     const sub = (await post("/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json();

@@ -15,6 +15,7 @@ import {
   parseOpenRouterCredits,
   parseOpenRouterKeyUsage,
   parseSyntheticQuota,
+  OPENCODE_STEP_USAGE_FIX,
   PROVIDER_USAGE_ENV,
   type ProviderUsage,
   windowBounds,
@@ -710,6 +711,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         byCompany: await this.byCompany(id, now),
         whoUsedIt: await this.whoUsedIt(id, now),
         unpricedRuns: await this.unpricedRuns(id, now),
+        /**
+         * BOS-3540: OpenCode runs before the step-usage fix recorded only the last model call's tokens (and, for a
+         * tokens-priced source, too little cost). Their per-call usage was never saved apart from that reply, so they
+         * cannot be re-costed; a day that includes one reads incomplete. This is the first such run's time in the
+         * last 7 days, or null when every run is after the fix.
+         */
+        incompleteSince: await this.incompleteSince(id, now),
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -750,6 +758,24 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       if (!rows.length) return { runs: 0, models: [] as string[], tokens: 0 };
       const models = [...new Set(rows.map((r) => r.model ?? "unknown model"))].sort();
       return { runs: rows.length, models, tokens: rows.reduce((n, r) => n + Number(r.input ?? 0) + Number(r.output ?? 0), 0) };
+    },
+
+    /**
+     * The first OpenCode run this source served in the last `days` that started before the step-usage fix (BOS-3540),
+     * or null when every run is after it. Such a run's tokens (and its cost, when priced from tokens) are too low and
+     * cannot be re-costed, so the card says a day covering one reads incomplete. A Claude or Codex run is unaffected:
+     * their prompt reply already adds up every step, so only OpenCode runs count here.
+     */
+    async incompleteSince(id: string, now = new Date(), days = 7): Promise<Date | null> {
+      const since = new Date(now.getTime() - days * 86_400_000);
+      const [first] = await db
+        .select({ startedAt: runs.startedAt })
+        .from(runs)
+        .innerJoin(agents, eq(agents.id, runs.agentId))
+        .where(and(gte(runs.startedAt, since), lt(runs.startedAt, now), lt(runs.startedAt, OPENCODE_STEP_USAGE_FIX), eq(agents.agentKind, "opencode"), servedBy(id)))
+        .orderBy(runs.startedAt)
+        .limit(1);
+      return first?.startedAt ?? null;
     },
 
     /**

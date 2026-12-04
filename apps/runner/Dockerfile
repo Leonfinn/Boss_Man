@@ -9,7 +9,9 @@
 # starts, and the runner mounts that volume read-only. Without a ready pack the runner reports
 # Claude Code absent and Claude agents aren't routed to it; Codex (codex-acp) and OpenCode keep
 # working. See apps/runner/claude-pack/README.md and apps/runner/src/claude-pack.ts.
-# OpenCode (MIT) is the official opencode-ai npm package, unmodified, run as `opencode acp`.
+# OpenCode (MIT) is the official @opencode/cli npm package, unmodified, run as `opencode acp`. Its 2.x line reports
+# every model call's tokens in the ACP prompt reply (1.x carried only the last step, BOS-3540); the runner also sums
+# OpenCode's per-step usage notifications, so a 1.x runner that lags a rebuild still counts every call.
 # Updates inside the container are off: new versions arrive by rebuilding (R9), e.g. weekly,
 # with scripts/update-runner.sh, which promotes a build only once its canary passes (R52):
 #   docker run --rm --network none boss-man-runner:candidate node_modules/.bin/tsx src/canary-main.ts
@@ -114,7 +116,9 @@ ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium \
 # number here, rebuild with Settings > Server and runner > Updates > Build and update runners,
 # and confirm it in server_status (runners show their harness versions).
 # Claude Code's version lives in apps/runner/claude-pack/package.json, not here (DR-050).
-ARG OPENCODE_VERSION=1.19.3
+# 2.4.4 (BOS-3540): the 2.x line reports every model call's tokens in the ACP prompt reply; the 1.x line the runner
+# used before carried only the last step, so a run's token count (and any cost worked out from it) read far too low.
+ARG OPENCODE_VERSION=2.4.4
 # Check worker image (DR-060): build with --build-arg WITH_HARNESS=0 to leave out Claude Code and OpenCode. A worker only
 # runs checks, never an agent, so it needs neither, and the image then holds no Anthropic code (it can be published, DR-050).
 # The default (1) builds the runner exactly as before. The CLAUDE_CODE_EXECUTABLE path below then points at nothing, which is harmless: no agent run starts on a worker.
@@ -126,7 +130,7 @@ ENV HOME=/home/node \
 RUN --mount=type=secret,id=extra_ca,uid=1000,required=false \
     if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi \
  && if [ "$WITH_HARNESS" = 1 ]; then \
-      npm install -g --no-audit --no-fund "opencode-ai@${OPENCODE_VERSION}" \
+      npm install -g --no-audit --no-fund "@opencode/cli@${OPENCODE_VERSION}" \
    && opencode --version; \
     else ! command -v claude && ! command -v opencode; fi
 # Claude Code keeps its session transcripts here; it's a volume so a recovery run can reopen

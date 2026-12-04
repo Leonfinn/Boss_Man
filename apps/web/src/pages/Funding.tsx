@@ -656,6 +656,12 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           .
         </span>
       )}
+      {s.incompleteSince && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          A day that includes a run before {when(s.incompleteSince)} reads low: those runs were counted from only part
+          of what they used, and that can't be corrected. From this point on the whole of each run is counted.
+        </span>
+      )}
     </section>
   );
 }

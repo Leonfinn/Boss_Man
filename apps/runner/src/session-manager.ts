@@ -328,7 +328,7 @@ export function withoutGitCredentials(secrets: Record<string, string>): Record<s
 }
 
 const require = createRequire(import.meta.url);
-/** OpenCode is its own ACP agent: `opencode acp`, from the opencode-ai npm package (the Dockerfile puts it on PATH). */
+/** OpenCode is its own ACP agent: `opencode acp`, from the @opencode/cli npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
 /**
  * The ACP adapter to run for an agent kind. Claude's adapter lives in the ready Claude pack, not in the
