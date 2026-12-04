@@ -133,6 +133,12 @@ export const ALERT_KINDS = {
   hung_run: {
     topRung: "ceo",
   },
+  // sweeps.ts hungRuns (BOS-3528): during an update or wrap-up drain, a run silent inside a long command (not a check script)
+  // holds the update. Boss Man doesn't stop real work early, so the CEO is told once; the run speaking or ending clears it.
+  hung_drain_command: {
+    topRung: "ceo",
+    clearWhen: (c) => (c.runId ? [{ kind: "runActive", runId: c.runId }] : []),
+  },
   // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
   // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
   github_watch: {

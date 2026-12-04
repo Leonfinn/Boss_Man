@@ -113,6 +113,14 @@ export type SweepLimits = {
    */
   hungAfterMs: number;
   hungInCommandAfterMs: number;
+  /**
+   * BOS-3528: while an update or wrap-up hold is on (not a "building" one), an update drain waits on every live run, so a
+   * run with no command going is stopped as hung after this much silence instead of `hungAfterMs`. On 4 Dec a run silent
+   * from 10:49 held a wrap-up pressed at 11:12 until the CEO stopped it at 11:22. An `infinite:` model keeps its own limit.
+   */
+  hungDuringDrainMs: number;
+  /** BOS-3528: during such a hold, a run inside a command (not a check script) this silent raises one card to the CEO naming it as the run the update waits on. */
+  hungDrainCommandAlertMs: number;
 };
 export const DEFAULT_SWEEP_LIMITS: SweepLimits = {
   staleAfterMs: 24 * 3_600_000,
@@ -140,6 +148,8 @@ export const DEFAULT_SWEEP_LIMITS: SweepLimits = {
   nothingStartableAfterMs: 30 * 60_000,
   hungAfterMs: 30 * 60_000,
   hungInCommandAfterMs: 50 * 60_000,
+  hungDuringDrainMs: 10 * 60_000,
+  hungDrainCommandAlertMs: 20 * 60_000,
   restartReplayMs: 2 * 60_000,
   // 30 minutes: six times the normal 5, and twice the busy-command limit. A beta throttle on a free model can
   // easily pause a minute or two at a time; a truly hung free run is still caught, just later (BOS-279).
@@ -516,6 +526,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     let raised = 0;
     for (const [runId, r] of stalled) {
       if (alreadyOpen.has(runId)) continue;
+      // BOS-3528: a run already told to stop (the hung stop, or a person's Stop) is ending: a fresh "may be stuck" card about it asks nothing anyone can act on.
+      if (r.run.cancelRequestedAt) continue;
       const ctx: DecisionContext = { type: "stalled_run", runnerId: r.runnerId!, runId };
       // A stalled run is the Scrum Master's first, then the CEO, then the owner (BOS-119). It goes
       // on the ladder whether or not the watchdog is switched on; without a Scrum Master it starts at the CEO.
@@ -549,7 +561,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * stopped through the Stop button's cancel, so no update drain waits on it (the drain counts live runs, and an unconfirmed
    * cancel is ended by endUnconfirmedCancels). Its wake is queued again as a fresh start (not a resume of the hung session),
    * once: a run that hangs again after that retry is only stopped, and the card says so. Each stop raises a `hung_run`
-   * card for the CEO. A "Keep waiting" answer on the run's stall card holds the stop off until the card has asked again and a full hung limit has passed since. Left alone: a run waiting on a permission answer, the owner's chat, a run already told to stop, one
+   * card for the CEO. A person's "Keep waiting" answer on the run's stall card holds the stop off for one hung limit from the answer; an
+   * agent's answer holds nothing (BOS-3528). While an update or wrap-up drain waits, a run with no command going is stopped after
+   * `hungDuringDrainMs`, and one inside a long command raises a `hung_drain_command` card instead (BOS-3528). Left alone: a run waiting on a permission answer, the owner's chat, a run already told to stop, one
    * that never started (neverStartedRuns), one whose runner is offline (lostRuns), and any run while its runner is still settling after a reconnect (BOS-3409).
    */
   async function hungRuns(t: Date) {
@@ -563,24 +577,42 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .where(and(isNull(runs.endedAt), isNull(runs.cancelRequestedAt), isNotNull(runs.lastEventAt), sql`${runs.purpose} is distinct from 'chat'`));
     if (!live.length) return { stopped: 0 };
     const waiting = await waitingOnOwner();
+    // BOS-3528: an update or wrap-up hold means a drain is waiting on every live run, so silence costs the whole update.
+    // A "building" hold waits on an image build, not on runs. A hold that can't be read counts as none (the normal limits).
+    const hold = await getHold(db).catch(() => null);
+    const draining = !!hold && hold.kind !== "building";
     let stopped = 0;
     for (const r of live) {
       // A runner that only just reconnected has not replayed its events yet: a healthy run's lastEventAt can be old (BOS-3409).
       if (waiting.has(r.run.id) || !r.runnerId || !opts.isConnected(r.runnerId) || opts.runnerSettling?.(r.runnerId)) continue;
       const idle = t.getTime() - r.run.lastEventAt!.getTime();
-      const own = isInfiniteModel(r.run.model) ? Math.max(limits.hungAfterMs, limits.hungInCommandAfterMs) : limits.hungAfterMs;
+      const infinite = isInfiniteModel(r.run.model);
+      const own = infinite ? Math.max(limits.hungAfterMs, limits.hungInCommandAfterMs) : limits.hungAfterMs;
+      // During a drain a quiet run with no command going gets the short limit; an infinite-mode run is silent between tokens by nature and keeps its own.
+      const quietLimit = draining && !infinite ? Math.min(own, limits.hungDuringDrainMs) : own;
       // Cheap first: below the shortest limit nothing more needs reading.
-      if (idle < own) continue;
+      if (idle < quietLimit) continue;
       const command = await busyInCommand(r.run.id);
-      const limit = command ? Math.max(own, command.checkScript ? limits.checkQueueAfterMs : limits.hungInCommandAfterMs) : own;
+      const limit = command ? Math.max(own, command.checkScript ? limits.checkQueueAfterMs : limits.hungInCommandAfterMs) : quietLimit;
+      // BOS-3528: a long command during a drain is not stopped (it may be real work), but the CEO is told once that the update waits on it.
+      if (command && draining && !command.checkScript && idle >= limits.hungDrainCommandAlertMs && idle < limit) await raiseDrainCommandCard(r, command.title, idle);
       if (idle < limit) continue;
-      // Someone answered this run's stall card "Keep waiting": that choice is honoured. The stall card asks again
-      // keepWaitingMs after the answer, and that new card gets a full hung limit before the run is stopped.
+      // BOS-3528: only a person's "Keep waiting" on the run's stall card holds the stop off, for one hung limit from the answer.
+      // An agent's answer (the Scrum Master or the CEO, recorded as `settled` or a handled advice) closes the card but defers
+      // nothing: on 4 Dec the Scrum Master's one-tap answer, the card's recommended option, pushed the stop from 30 to 60 min.
       const [kept] = await db
         .select({ at: max(decisions.answeredAt) })
         .from(decisions)
-        .where(and(eq(decisions.kind, "stalled_run"), eq(decisions.answer, KEEP_WAITING), sql`${decisions.context}->>'runId' = ${r.run.id}`));
-      if (kept?.at && t.getTime() - kept.at.getTime() < limits.keepWaitingMs + limit) continue;
+        .where(
+          and(
+            eq(decisions.kind, "stalled_run"),
+            eq(decisions.answer, KEEP_WAITING),
+            sql`${decisions.context}->>'runId' = ${r.run.id}`,
+            sql`${decisions.context}->'settled' is null`,
+            sql`coalesce(${decisions.context}->'advice'->>'state', '') <> 'handled'`,
+          ),
+        );
+      if (kept?.at && t.getTime() - kept.at.getTime() < limit) continue;
       const why = `hung: no events for ${Math.round(idle / 60_000)} min`;
       try {
         await opts.cancelRun(r.run.id, why);
@@ -622,6 +654,29 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         .catch(() => null);
     }
     return { stopped };
+
+    async function raiseDrainCommandCard(r: (typeof live)[number], title: string, idle: number) {
+      if (!opts.alert) return;
+      const who = r.agentName ?? "An agent";
+      const on = r.ticketTitle ? ` on "${r.ticketTitle}"` : " (no ticket)";
+      await opts
+        .alert({
+          companyId: r.run.companyId,
+          kind: "hung_drain_command",
+          cause: { runId: r.run.id },
+          question: `${who}'s run${on} has been inside ${title} for ${ago(idle)} with nothing sent, and the update waiting to start is held until it ends. Boss Man stops a silent command by itself only after ${ago(limits.hungInCommandAfterMs)}: stop the run now if it is stuck.`,
+          options: ["Got it"],
+          recommended: "Got it",
+          from: "ceo",
+          ticketId: r.run.ticketId,
+          about: [r.run.agentId],
+          dedupeKey: `hung-drain:${r.run.id}`,
+          // It speaking again or ending is the answer to "is it stuck".
+          clearWhen: [{ kind: "runActive", runId: r.run.id }],
+          context: { type: "hung_drain_command", runId: r.run.id },
+        })
+        .catch(() => null);
+    }
   }
 
   /**
