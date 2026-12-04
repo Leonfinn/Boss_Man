@@ -76,6 +76,8 @@ describe("the owner takes back an answer given by mistake (BOS-3513)", () => {
     const woken = await c.db.select().from(wakesTable).where(and(eq(wakesTable.agentId, c.worker.id), eq(wakesTable.reason, "decision taken back")));
     expect(woken.length).toBeGreaterThan(0);
     expect(woken.some((w) => /treat it as not given/i.test(w.note ?? ""))).toBe(true);
+    // Criterion 2: the wake note names the answer taken back.
+    expect(woken.some((w) => /"Blue"/.test(w.note ?? ""))).toBe(true);
   });
 
   it("a ticket the card blocked waits on it again", async () => {
@@ -125,21 +127,49 @@ describe("the owner takes back an answer given by mistake (BOS-3513)", () => {
 
   it("makes the reopened card's notice read as new again, and only for a taken-back card", async () => {
     const c = (ctx = await setup());
-    const id = await raiseAnswered(c);
-    // Answering marked its notice read; the take-back makes it new again on the sweep.
+    // Raise it open, so it gets a notice, then answer it (which marks that notice read), then take the answer back.
+    const card = await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: "Which colour?", options: ["Red", "Blue"], recommended: "Red" });
     await c.notes.syncDecisions();
-    await c.notes.markAnsweredRead();
-    expect((await c.req("POST", `/api/decisions/${id}/take-back`, { companyId: c.company.id })).statusCode).toBe(200);
-    await c.notes.unreadReopened();
-    const [note] = await c.db.select().from(notifications).where(eq(notifications.decisionId, id));
-    if (note) expect(note.readAt).toBeNull();
+    expect((await c.db.select().from(notifications).where(eq(notifications.decisionId, card.id)))).toHaveLength(1);
+    expect((await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Blue" })).statusCode).toBe(200);
+    expect((await c.db.select().from(notifications).where(eq(notifications.decisionId, card.id)))[0]!.readAt).not.toBeNull();
+    // The take-back itself makes the notice new again, once, on the press.
+    expect((await c.req("POST", `/api/decisions/${card.id}/take-back`, { companyId: c.company.id })).statusCode).toBe(200);
+    expect((await c.db.select().from(notifications).where(eq(notifications.decisionId, card.id)))[0]!.readAt).toBeNull();
+    // Reading it again sticks: nothing sweeps it back to unread (Dougal, round 1).
+    await c.db.update(notifications).set({ readAt: new Date() }).where(eq(notifications.decisionId, card.id));
+    await c.req("GET", "/api/decisions");
+    expect((await c.db.select().from(notifications).where(eq(notifications.decisionId, card.id)))[0]!.readAt).not.toBeNull();
     // An ordinary open card whose notice the owner already read is left alone (it never had an answer to take back).
     const open = await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: "Pay now?", options: ["Yes", "No"], recommended: "No" });
     await c.notes.syncDecisions();
     await c.db.update(notifications).set({ readAt: new Date() }).where(eq(notifications.decisionId, open.id));
-    await c.notes.unreadReopened();
-    const [openNote] = await c.db.select().from(notifications).where(eq(notifications.decisionId, open.id));
-    if (openNote) expect(openNote.readAt).not.toBeNull();
+    await c.notes.markAnsweredRead();
+    expect((await c.db.select().from(notifications).where(eq(notifications.decisionId, open.id)))[0]!.readAt).not.toBeNull();
+  });
+
+  it("refuses a card whose answer recorded an after-merge criterion, held a merge, released several tickets, or went live", async () => {
+    const c = (ctx = await setup());
+    const seed = async (context: Record<string, unknown>) => {
+      const [d] = await c.db
+        .insert(decisions)
+        .values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Is it working?", options: ["Yes", "No"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: new Date(Date.parse("2026-12-04T09:59:00Z")), context: { type: "question", ...context } })
+        .returning();
+      return d!.id;
+    };
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["after-merge criterion", { ticketId: randomUUID(), criterionIndexes: [0], optionVerdicts: { Yes: "pass", No: "fail" } }],
+      ["held merge", { ticketId: randomUUID(), holdsMerge: true }],
+      ["several tickets", { ticketId: randomUUID(), alsoBlockedTicketIds: [randomUUID()] }],
+      ["go live", { ticketId: randomUUID(), goLive: true }],
+    ];
+    for (const [why, context] of cases) {
+      const id = await seed(context);
+      // Never offered on the Answered list, and the press is refused.
+      expect(((await c.req("GET", `/api/decisions/can-take-back?companyId=${c.company.id}`)).json() as { ids: string[] }).ids, why).not.toContain(id);
+      expect((await c.req("POST", `/api/decisions/${id}/take-back`, { companyId: c.company.id })).statusCode, why).toBe(422);
+      expect((await row(id)).status, why).toBe("answered");
+    }
   });
 
   it("takes back only once: the second press changes nothing", async () => {

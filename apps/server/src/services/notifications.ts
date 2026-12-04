@@ -327,22 +327,6 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
       .set({ readAt: now() })
       .where(and(isNull(notifications.readAt), sql`${notifications.decisionId} in (select ${decisions.id} from ${decisions} where ${decisions.status} <> 'open')`));
 
-  /**
-   * BOS-3513: a card the owner took back is open again, so its notification reads as new on their queue. Only a card
-   * whose history shows a taken-back answer counts, so an ordinary open card whose notice the owner already read is
-   * never flipped back to unread, run after run.
-   */
-  const unreadReopened = () =>
-    db
-      .update(notifications)
-      .set({ readAt: null })
-      .where(
-        and(
-          isNotNull(notifications.readAt),
-          sql`${notifications.decisionId} in (select ${decisions.id} from ${decisions} where ${decisions.status} = 'open' and jsonb_array_length(coalesce(${decisions.context}->'takenBack', '[]'::jsonb)) > 0)`,
-        ),
-      );
-
   /** The card is open and on the owner's tier now (and not parked on an alert-ladder rung before the owner). */
   async function stillOwnersOpenCard(decisionId: string): Promise<boolean> {
     const [d] = await db.select({ status: decisions.status, tier: decisions.tier, context: decisions.context }).from(decisions).where(eq(decisions.id, decisionId));
@@ -403,7 +387,6 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     getSettings,
     clearPush,
     clearSettledPushes,
-    unreadReopened,
 
     /** The last 20 phone pushes with why each counted as urgent and whether its card is still open (BOS-1097). */
     async recentPushes(limit = 20) {

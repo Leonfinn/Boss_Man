@@ -269,7 +269,6 @@ function items(): Record<string, () => Promise<unknown>> {
     "pass: notification sync": () => ctx.notes.syncDecisions(),
     "pass: sweep": () => ctx.sweeps.run(),
     "pass: notification read sweep": () => ctx.notes.markAnsweredRead(),
-    "pass: unread reopened cards": () => ctx.notes.unreadReopened(),
     "pass: watchdog": () => ctx.watchdog.run(),
     "pass: retro": () => ctx.retro.sweep(),
     "pass: alert ladder": () => ctx.alerts.sweep(),

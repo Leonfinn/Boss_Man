@@ -2076,7 +2076,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opened, companyId, companies.join(","), takeBackKey]);
   const takeBack = async (i: AnsweredItem) => {
-    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${i.question.split("\n")[0]}"? The card goes back on your list, and the agent that asked is told to treat the answer as not given.`)) return;
+    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${i.question.split("\n")[0]}"? The card goes back on your list unanswered, and the agent that asked is told to treat the answer as not given. It may already have acted on your answer.`)) return;
     setTakingBack((t) => ({ ...t, [i.id]: true }));
     setTakeBackError(null);
     try {
