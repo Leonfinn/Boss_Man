@@ -1,6 +1,7 @@
 ---
 title: Checks and check workers (code companies)
-description: For companies whose agents write code. What a check is, when you do not need one, how to choose it, what a check worker is and when it helps, and the git token agents use to save their work.
+seoTitle: Run checks on AI agent code before it merges
+description: Set the tests and checks that run before an agent's change merges, and how check workers run them.
 group: Set it up your way
 order: 7
 lead: A check is an automatic test Boss Man runs on finished code before it joins the project. You only need one if your agents write code.

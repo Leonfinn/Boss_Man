@@ -1,6 +1,7 @@
 ---
 title: "What agents cost: funding sources and limits"
-description: How Boss Man pays for your agents' work, the limits you can set, what happens when a limit is reached, and where to see what your agents have spent.
+seoTitle: What AI agents cost: plans, API keys and spend limits
+description: Boss Man is free. See what your own AI accounts cost, how to cap spend per task, project or agent and why tokens and dollars differ.
 group: Set it up your way
 order: 5
 lead: Every agent's work is paid from a Claude plan or an API key. Boss Man records what each one spends, and you can set limits so a bill never surprises you.
