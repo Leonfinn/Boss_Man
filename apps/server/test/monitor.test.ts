@@ -247,21 +247,41 @@ describe("carry on after a run", () => {
       expect(r.monitorAt!.getTime()).toBeGreaterThanOrEqual(before + 15 * 60_000);
       expect(r.monitorAt!.getTime()).toBeLessThanOrEqual(after + 15 * 60_000);
       expect(await logged(t.id)).toMatch(/was stopped before finishing with this still in progress and no check set, so Boss Man will wake CEO at \d\d:\d\d UTC/);
-      // The booked time arrives: the agent is woken on the ticket.
+      // The booked time arrives (15 minutes, inside the 30-minute missed-work delay): one wake for the same agent and ticket.
       await due(t.id);
       await ctx.scheduler.slow();
-      expect(await checkWakes(t.id)).toHaveLength(1);
+      const w = await checkWakes(t.id);
+      expect(w).toHaveLength(1);
+      expect(w[0]).toMatchObject({ agentId: ctx.co.ceo.id, ticketId: t.id });
     });
 
-    it("books it once: a cancel after the carry-on already fired (and nothing was done) books nothing", async () => {
+    it("books it once: a cancel after Boss Man's own carry-on already fired books no second one and raises one alert", async () => {
       const t = await working();
       await ctx.db.delete(wakes);
-      await ctx.db.update(tickets).set({ monitorAttempts: 1 }).where(eq(tickets.id, t.id));
       await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      await due(t.id);
+      await ctx.scheduler.slow();
+      expect(await row(t.id)).toMatchObject({ monitorAt: null, monitorAttempts: 1, monitorNote: CARRY_ON_NOTE });
+      await ctx.db.delete(wakes); // the woken run starts and is cancelled too
+      for (let i = 0; i < 3; i++) await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
       expect((await row(t.id)).monitorAt).toBeNull();
+      expect((await checkWakes(t.id))).toHaveLength(0);
+      const a = (await alerts()).filter((d) => d.question.includes("was stopped again before it did anything"));
+      expect(a).toHaveLength(1);
+      expect(a[0]!.question).toContain('"Ship it"');
     });
 
-    it("books nothing for a run that ended by itself with nothing done, a run stopped for a reason, a queued wake, or a ticket no longer in progress", async () => {
+    it("an agent's own check that already fired does not count as Boss Man's carry-on: the cancel still books one", async () => {
+      const t = await working();
+      await ctx.db.delete(wakes);
+      await ctx.db.update(tickets).set({ monitorAttempts: 1, monitorNote: "CI on the PR" }).where(eq(tickets.id, t.id));
+      await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      expect(await row(t.id)).toMatchObject({ monitorNote: CARRY_ON_NOTE, monitorAttempts: 1 });
+      expect((await row(t.id)).monitorAt).not.toBeNull();
+      expect(await alerts()).toHaveLength(0);
+    });
+
+    it("books nothing for a run that ended by itself with nothing done, a run stopped for a reason, or a queued wake", async () => {
       const t = await working();
       await ctx.db.delete(wakes);
       for (const outcome of ["end_turn", "completed", "stopped: runner offline", "error: boom"]) {
@@ -272,10 +292,18 @@ describe("carry on after a run", () => {
       await ctx.db.insert(wakes).values({ companyId: ctx.co.company.id, agentId: ctx.co.ceo.id, ticketId: t.id, reason: "message", status: "queued" });
       await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
       expect((await row(t.id)).monitorAt).toBeNull();
-      await ctx.db.delete(wakes);
-      await ctx.work.updateTicket(t.id, { state: "blocked", stateNote: "Waiting on a colleague." });
-      await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
-      expect((await row(t.id)).monitorAt).toBeNull();
+    });
+
+    it("books nothing when the cancel came with the ticket moving to review, blocked or done", async () => {
+      for (const systemState of ["review", "blocked", "done"] as const) {
+        const t = await working();
+        await ctx.db.delete(wakes);
+        await ctx.db.update(tickets).set({ systemState }).where(eq(tickets.id, t.id));
+        await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+        expect((await row(t.id)).monitorAt, systemState).toBeNull();
+        expect(await checkWakes(t.id), systemState).toHaveLength(0);
+      }
+      expect(await alerts()).toHaveLength(0);
     });
   });
 
