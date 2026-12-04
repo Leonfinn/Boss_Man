@@ -169,6 +169,27 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "Prompt text a run saves into the model's cache the first time, so later turns can read it back. It counts as tokens a run spends, beside input and output.",
     pattern: /\bcached write\b/i,
   },
+  {
+    // BOS-3649: one place an agent can run at a time, on the Runs page and the Merge queue.
+    id: "slot",
+    term: "Slot",
+    meaning: "One place to run an agent at once, using memory and CPU on the machine. When every slot is busy, work waits in a queue until one frees.",
+    pattern: /\bslots?\b/i,
+  },
+  {
+    // BOS-3649: the program an agent runs in (Claude Code, Codex, OpenCode), on the Skills page as "Agent program".
+    id: "harness",
+    term: "Harness",
+    meaning: "The program an agent runs in: Claude Code, Codex or OpenCode. Some can load skills and some can't, and each can use different AI accounts.",
+    pattern: /\bharness(es)?\b/i,
+  },
+  {
+    // BOS-3649: the Merge queue's one-at-a-time turn for a change, shown as "Landing turn" on Settings → Checks.
+    id: "landing-turn",
+    term: "Landing turn",
+    meaning: "A change's turn to go into the code while the other approved changes wait, so two changes rebuilt after main moved don't keep pushing past each other.",
+    pattern: /\blanding turn\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */

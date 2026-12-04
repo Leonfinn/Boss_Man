@@ -713,7 +713,7 @@ function AttentionTag({ why }: { why: Attention }) {
   if (why === "unreadable") return <span className="tag red" title="The SKILL.md isn't text, so its instructions can't be shown.">Instructions unreadable</span>;
   if (why === "no-instructions") return <span className="tag red" title="No instructions: this skill does nothing when loaded.">No instructions</span>;
   if (why === "nobody") return <span className="tag amber" title="Nobody has it: give it to the agents whose work calls for it.">Nobody has it</span>;
-  if (why === "unloadable") return <span className="tag red" title="Everyone who has it runs on a harness that can't load skills, so it does nothing.">Only agents that can't load skills</span>;
+  if (why === "unloadable") return <span className="tag red" title="Everyone who has it runs in an agent program that can't load skills, so it does nothing.">Only agents that can't load skills</span>;
   return null;
 }
 
