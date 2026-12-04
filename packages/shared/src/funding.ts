@@ -43,21 +43,66 @@ export const isClaudeModel = (model: string, provider = "") => {
   return id === "default" || id === "opus" || id === "sonnet" || id === "haiku" || id === "fable" || /^claude[-.]/.test(id);
 };
 
+/** The "provider/" prefix OpenCode puts on a model id (`ollama-cloud/kimi-k3.1-pro`), lower-cased, or "". */
+const prefixOf = (model: string) => {
+  const m = model.trim().toLowerCase().match(/^([a-z0-9-]+)\//);
+  return m ? m[1]! : "";
+};
+
+/**
+ * Ollama Cloud models, as OpenCode and the runner name them (`ollama-cloud/<model>`, credentials page and
+ * list-price.ts use the same prefix). They are Ollama's own models, paid for by the Ollama account, so an
+ * Ollama funding source serves them just as it serves the models it has pulled (BOS-3526).
+ */
+const OLLAMA_CLOUD_PREFIX = /^ollama-cloud\//;
+
+/** Whether an Ollama account serves this model: one it has pulled (a bare or `ollama/…` name) or an Ollama Cloud
+ * one (`ollama-cloud/…`). The one rule the "Paid from" pick, the server and model_options share (BOS-3526). */
+export const isOllamaModel = (model: string) => {
+  const id = model.trim().toLowerCase();
+  if (!id) return false;
+  if (OLLAMA_CLOUD_PREFIX.test(id) || id.startsWith("ollama/")) return true;
+  if (id.includes("/")) return false;
+  // A bare name is Ollama's unless it is plainly another provider's family (a Claude alias, or a model with a
+  // colon tag such as "qwen3:8b" is Ollama's; a dotted Claude name is not).
+  return isClaudeModel(model) ? false : true;
+};
+
+/**
+ * Whether this model belongs to this provider by name alone (BOS-3526): the one rule the form's "Paid from"
+ * pick, the server's validation and model_options all share. Only the providers whose own catalogue decides
+ * are named; null means no provider prefix says so (a bare name, or a gateway's mixed list), so the source's
+ * reported model list must decide.
+ */
+export function modelProvider(model: string): FundingProvider | null {
+  if (!model.trim()) return null;
+  const id = model.trim().toLowerCase();
+  if (isOllamaModel(model)) return "ollama";
+  if (id.startsWith("synthetic/")) return "synthetic";
+  if (id.startsWith("anthropic/") || isClaudeModel(model)) return "anthropic";
+  if (id.startsWith("openai/")) return "openai";
+  return null;
+}
+
 /**
  * Why this model can't run on this funding source, or null when nothing rules it out (BOS-477).
  * Anthropic (every Claude account) serves Claude models only, an OpenAI account serves OpenAI
- * models, and Ollama and Synthetic serve their own. Bedrock, Foundry and gateways serve a mix,
- * so their reported model list is the check.
+ * models, and Ollama and Synthetic serve their own. Ollama Cloud models (`ollama-cloud/…`) are
+ * Ollama's, so an Ollama account serves them too (BOS-3526). Bedrock, Foundry and gateways serve a
+ * mix, so their reported model list is the check.
  */
 export function modelFitProblem(harness: string, provider: string, model: string): string | null {
   if (!model.trim()) return null;
   const id = model.trim().toLowerCase();
   const bare = withoutProviderPrefix(model, provider);
+  const prefix = prefixOf(model);
   const others = harness === "claude" ? "" : " You can also move the agent to a provider that serves this model.";
+  if (provider === "anthropic" && (prefix === "ollama" || prefix === "ollama-cloud" || prefix === "synthetic") && !isClaudeModel(model)) return `Anthropic serves Claude models only, so it can't run ${model}. Pick a Claude model, or a provider whose account serves it.${others}`;
   if (provider === "anthropic" && !isClaudeModel(model, provider)) return `Anthropic serves Claude models only, so it can't run ${model}. Pick a Claude model, or a provider whose account serves it.${others}`;
   if (provider === "openai" && !/^(gpt-|o\d|codex|chatgpt)/.test(bare)) return `OpenAI serves OpenAI models only, so it can't run ${model}. Pick an OpenAI model.${others}`;
-  // An Ollama model is a bare name or an "ollama/" one; another provider's prefix is never served.
-  if (provider === "ollama" && id.includes("/") && !id.startsWith("ollama/")) return `Ollama serves the models it has pulled, so it can't run ${model}. Pick an Ollama model (its name has no "provider/" prefix).${others}`;
+  // An Ollama account serves the models it has pulled (a bare name or "ollama/…") and its own Ollama Cloud
+  // models ("ollama-cloud/…"); another provider's prefix is never served.
+  if (provider === "ollama" && !isOllamaModel(model)) return `Ollama serves its own models and Ollama Cloud models, so it can't run ${model}. Pick an Ollama model (a bare name, an "ollama/" or an "ollama-cloud/" one).${others}`;
   if (provider === "synthetic" && !id.startsWith("synthetic/")) return `Synthetic serves its own models, so it can't run ${model}. Pick a model that starts with "synthetic/".${others}`;
   return null;
 }
@@ -337,7 +382,11 @@ export type FundingFit = {
  */
 export function fitsFundingSources(harness: string, model: string, sources: readonly FundingFit[], currentId?: string | null): FundingFit[] {
   if (!model.trim()) return [];
+  // A model an "ollama-cloud/" prefix names is Ollama Cloud's: only an Ollama account can pay for it, never
+  // another source whose list happens to match or a fallback (BOS-3526). The same rule modelFitProblem uses.
+  const owner = modelProvider(model);
   const fits = (s: FundingFit) => {
+    if (owner) return s.provider === owner && modelFitProblem(harness, s.provider, model) === null;
     const listed = s.models ?? [];
     // A known model list judges it: the model must be on it (Infinite mode is offered on top, BOS-279).
     if (listed.length) return listed.includes(model) || (s.provider === "synthetic" && isInfiniteModel(model));

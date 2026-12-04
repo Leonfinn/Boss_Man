@@ -34,9 +34,9 @@ describe("fitsFundingSources (BOS-3335)", () => {
   });
 
   it("judges a source by its reported model list when it has one (a gateway)", () => {
-    const gw = source("gw", { name: "OpenRouter", provider: "gateway", kind: "api_payg", models: ["anthropic/claude-sonnet-5.5"] });
+    const gw = source("gw", { name: "OpenRouter", provider: "gateway", kind: "api_payg", models: ["deepseek/deepseek-v4"] });
     const other = source("gw2", { name: "LiteLLM", provider: "gateway", kind: "api_payg", models: ["openai/gpt-5"] });
-    const fits = fitsFundingSources("claude", "anthropic/claude-sonnet-5.5", [gw, other]);
+    const fits = fitsFundingSources("opencode", "deepseek/deepseek-v4", [gw, other]);
     expect(fits.map((s) => s.id)).toEqual(["gw"]);
   });
 
@@ -46,6 +46,25 @@ describe("fitsFundingSources (BOS-3335)", () => {
     expect(fits).toEqual([]);
     expect(fundingPickLine(fits, null, null, "synthetic/model-x")).toContain("No funding source can pay for this model");
     expect(fundingPickLine(fits, null, null, "synthetic/model-x")).toContain("Settings → Funding");
+  });
+
+  it("picks the Ollama account for an Ollama Cloud model, never OpenRouter (BOS-3526)", () => {
+    // The live shape of the bug: the owner picked Ollama Cloud/Mistral Large on OpenCode, the company has both
+    // an Ollama plan (03690146) and OpenRouter (df49b71b), and neither has a readable model list. OpenRouter
+    // had no rule ruling it out, so it won as "the only source"; only Ollama may pay for an ollama-cloud/… model.
+    const ollama = source("03690146", { name: "Ollama Cloud", provider: "ollama", kind: "subscription", accountsForModels: true });
+    const openrouter = source("df49b71b", { name: "OpenRouter", provider: "openrouter", kind: "api_payg" });
+    const fits = fitsFundingSources("opencode", "ollama-cloud/mistral-large-4", [openrouter, ollama]);
+    expect(fits.map((s) => s.id)).toEqual(["03690146"]);
+    expect(fundingPickLine(fits, fits[0]!, null, "ollama-cloud/mistral-large-4")).toBe("Paid from: Ollama Cloud, the only source for this model.");
+  });
+
+  it("names no source when the only one could not serve the model (BOS-3526)", () => {
+    // An OpenRouter API key whose reported list doesn't have the Ollama Cloud model can't pay for it either.
+    const openrouter = source("df49b71b", { name: "OpenRouter", provider: "openrouter", kind: "api_payg", models: ["anthropic/claude-sonnet-4"] });
+    const fits = fitsFundingSources("opencode", "ollama-cloud/mistral-large-4", [openrouter]);
+    expect(fits).toEqual([]);
+    expect(fundingPickLine(fits, null, null, "ollama-cloud/mistral-large-4")).toContain("No funding source can pay for this model");
   });
 });
 

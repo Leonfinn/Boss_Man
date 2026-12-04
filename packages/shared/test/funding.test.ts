@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -105,6 +105,21 @@ describe("modelFitProblem (BOS-477)", () => {
   it("knows Claude model IDs", () => {
     expect(isClaudeModel("claude-opus-4-5")).toBe(true);
     expect(isClaudeModel("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+  });
+
+  it("serves Ollama Cloud models (ollama-cloud/…) on the Ollama account (BOS-3526)", () => {
+    // The live shapes: Freddy ran ollama-cloud/kimi-k3.1-pro on the Ollama account (BOS-3377), and the owner
+    // picked Ollama Cloud/Mistral Large on the same account. Both are Ollama's, not OpenRouter's.
+    for (const model of ["ollama-cloud/kimi-k3.1-pro", "ollama-cloud/mistral-large-4", "ollama-cloud/llama3.3-70b"]) {
+      expect(modelFitProblem("opencode", "ollama", model)).toBeNull();
+      expect(modelProvider(model)).toBe("ollama");
+    }
+    // Another provider's prefix is still not Ollama's, and an Ollama Cloud model is not Anthropic's.
+    expect(modelFitProblem("opencode", "ollama", "openrouter/auto")).toContain("Ollama");
+    expect(modelFitProblem("opencode", "anthropic", "ollama-cloud/mistral-large-4")).toContain("Claude models only");
+    expect(modelProvider("claude-opus-4-5")).toBe("anthropic");
+    expect(modelProvider("synthetic/hf:x")).toBe("synthetic");
+    expect(modelProvider("deepseek/deepseek-v4")).toBeNull();
   });
 });
 
