@@ -1877,7 +1877,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   );
 }
 
-type AnsweredItem = { id: string; question: string; status: "answered" | "withdrawn"; answer: string | null; by: "owner" | "ceo" | "auto" | "withdrawn"; byName: string | null; companyName?: string; note?: string | null; at: string; askedAt?: string; ticket: { id: string; title: string; ref: string | null } | null; kind?: string; outcome?: "merged" | "closed" | "open" | null; state?: string | null };
+type AnsweredItem = { id: string; /** (BOS-3513) The card's company, so a take-back can name it per row. */ companyId?: string; question: string; status: "answered" | "withdrawn"; answer: string | null; by: "owner" | "ceo" | "auto" | "withdrawn"; byName: string | null; companyName?: string; note?: string | null; at: string; askedAt?: string; ticket: { id: string; title: string; ref: string | null } | null; kind?: string; outcome?: "merged" | "closed" | "open" | null; state?: string | null };
 type CeoWeek = { total: number; byKind: Array<{ kind: string; count: number }> };
 
 /**
@@ -1974,8 +1974,9 @@ export function answeredToCsv(rows: AnsweredItem[]): string {
  * A search box narrows it to questions containing the text.
  */
 export function AnsweredList({ companyId, companies = [], linkedId }: { companyId?: string | null; /** BOS-3513: every company's id, so a take-back can name one when the list shows all */ companies?: string[]; linkedId?: string | null }) {
-  // (BOS-3513) The company a take-back is for: the filter, or the only company the page knows about.
-  const takeBackCompany = () => companyId ?? (companies.length === 1 ? companies[0]! : null);
+  // (BOS-3513) A take-back names the card's own company when the server gives it; otherwise the filter, or the only
+  // company the page knows about.
+  const takeBackCompany = (i: AnsweredItem) => i.companyId ?? companyId ?? (companies.length === 1 ? companies[0]! : null);
   // (BOS-2326) A #/decisions/<id> link to a closed card (the search box sends these) opens this list on that one
   // card; the "Show all answered" link goes back to #/decisions, which drops it and shows the whole list.
   const pinned = linkedId ?? null;
@@ -2080,7 +2081,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
     setTakingBack((t) => ({ ...t, [i.id]: true }));
     setTakeBackError(null);
     try {
-      const cid = takeBackCompany();
+      const cid = takeBackCompany(i);
       if (!cid) throw new Error("Open one company's Decisions page first, then press the button again.");
       await api(`/api/decisions/${i.id}/take-back`, { method: "POST", body: { companyId: cid } });
       setTakeBackable((s) => {

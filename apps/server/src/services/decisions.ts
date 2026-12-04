@@ -2826,6 +2826,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const by = d.status === "withdrawn" ? "withdrawn" : c.settled?.name ? "ceo" : c.settledByRepeat ? "auto" : "owner";
         items.push({
           id: d.id,
+          // (BOS-3513) The card's company, so a take-back from the all-companies Answered list names the right one.
+          companyId: d.companyId,
           question: d.question.split("\n").slice(0, 3).join("\n").slice(0, 600),
           status: d.status as "answered" | "withdrawn",
           answer: d.status === "answered" ? d.answer : null,

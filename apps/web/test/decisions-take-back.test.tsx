@@ -42,12 +42,36 @@ describe("Take back an answer (BOS-3513)", () => {
   });
 
   it("shows no button when the server says the card can't be taken back", async () => {
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => (String(url).includes("can-take-back") ? reply({ ids: [] }) : reply({ items: [item(1)], next: null }))));
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      calls.push(String(url));
+      return String(url).includes("can-take-back") ? reply({ ids: [] }) : reply({ items: [item(1)], next: null });
+    }));
     const { container } = render(<AnsweredList companyId="11111111-1111-4111-8111-111111111111" companies={["11111111-1111-4111-8111-111111111111"]} />);
     openList(container);
     await screen.findByText("Question 1");
-    // Give the can-take-back read a moment to land, then confirm the button is absent.
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Take back this answer" })).toBeNull());
+    // Wait for the can-take-back read to land first, so an absent button proves the server said no.
+    await waitFor(() => expect(calls.some((u) => u.includes("can-take-back"))).toBe(true));
+    expect(screen.queryByRole("button", { name: "Take back this answer" })).toBeNull();
+  });
+
+  it("names the row's own company when the list shows several companies", async () => {
+    const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url: String(url), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (String(url).includes("can-take-back")) return reply({ ids: ["d2"] });
+      if (String(url).includes("/take-back")) return reply({ id: "d2" });
+      return reply({ items: [item(2, { companyId: "22222222-2222-4222-8222-222222222222" })], next: null });
+    }));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    // No company filter, and the page knows two companies: the card is from the second.
+    const { container } = render(<AnsweredList companies={["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]} />);
+    openList(container);
+    fireEvent.click(await screen.findByRole("button", { name: "Take back this answer" }));
+    await waitFor(() => expect(calls.some((c) => c.url.includes("/api/decisions/d2/take-back") && c.method === "POST")).toBe(true));
+    const post = calls.find((c) => c.url.includes("/api/decisions/d2/take-back"))!;
+    expect(post.body).toEqual({ companyId: "22222222-2222-4222-8222-222222222222" });
+    expect(screen.queryByTestId("take-back-error")).toBeNull();
   });
 
   it("does nothing when the owner cancels the confirm", async () => {

@@ -58,6 +58,9 @@ describe("the owner takes back an answer given by mistake (BOS-3513)", () => {
     const id = await raiseAnswered(c, { note: "I meant the other one" });
     const can = (await c.req("GET", `/api/decisions/can-take-back?companyId=${c.company.id}`)).json() as { ids: string[] };
     expect(can.ids).toContain(id);
+    // Rod round 2: the Answered list names each card's company, so the button from the all-companies view sends it.
+    const list = (await c.req("GET", "/api/decisions/answered")).json() as { items: Array<{ id: string; companyId?: string }> };
+    expect(list.items.find((x) => x.id === id)?.companyId).toBe(c.company.id);
     const r = await c.req("POST", `/api/decisions/${id}/take-back`, { companyId: c.company.id });
     expect(r.statusCode).toBe(200);
     const d = await row(id);
