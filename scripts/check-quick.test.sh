@@ -244,6 +244,7 @@ if command -v flock >/dev/null; then
   for _ in $(seq 1 600); do
     mapfile -t pids < <(pgrep -f "$repo/scripts/check-all.sh" || true)
     [ "${#pids[@]}" -eq 0 ] || break
+    # test-lines-ok: kill -0 only asks whether check-quick is still running; its "No such process" is the answer, not a lost error
     kill -0 "$cq" 2>/dev/null || break
     sleep 0.1
   done
