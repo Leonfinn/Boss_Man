@@ -50,7 +50,7 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gte, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -241,6 +241,29 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
     .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'left'`))
     .limit(1);
   return !!row;
+}
+
+/**
+ * A wait for GitHub CI that no longer counts as open: the wait's own 90-minute ceiling (ci-publish.ts) ends it with a
+ * `ci_wait_ended` row, so a `ci_wait_started` row older than this with no end row was lost to a crash, not still waiting.
+ */
+export const OPEN_CI_WAIT_MAX_MS = 120 * 60_000;
+
+/**
+ * BOS-3518: when the ticket's open wait for GitHub CI started, or null. Open means its newest `ci_wait_started` or
+ * `ci_wait_ended` row is a start and is younger than OPEN_CI_WAIT_MAX_MS. Read from the stored rows, so a restart keeps it. The
+ * landing writes the start row when its merge check starts and the end row when the wait ends, with nothing between, so a seat
+ * whose check has passed and which waits for GitHub shows no newer row than that start.
+ */
+export async function openCiWaitSince(db: Db, ticketId: string, now: Date): Promise<Date | null> {
+  const [row] = await db
+    .select({ at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_started", "ci_wait_ended"])))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  if (!row || (row.detail as unknown as MergeLineEvent).event !== "ci_wait_started") return null;
+  return now.getTime() - row.at.getTime() <= OPEN_CI_WAIT_MAX_MS ? row.at : null;
 }
 
 /** How far back lastLandingAt looks: a line quiet for longer than a day is seeded from its busy time alone. */

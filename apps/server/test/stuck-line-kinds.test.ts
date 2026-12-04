@@ -263,6 +263,102 @@ describe("seat-no-check: a seat taken and no merge check within 3 minutes", () =
     expect(await ctx.db.select().from(expectations).where(eq(expectations.kind, "seat-no-check"))).toHaveLength(1);
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(1);
   });
+
+  // BOS-3518: the shape BOS-3513 left on 4 Dec. The landing wrote `ci_wait_started` when its merge check started (08:48), the check
+  // passed at 09:14 and the seat then waited for GitHub's CI until 09:28 with no newer row. The ledger saw the seat at 09:15.
+  describe("a passed check whose landing waits for GitHub CI (BOS-3518)", () => {
+    const waitStarted = (t: typeof tickets.$inferSelect, minutesAgo: number) => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "ci_wait_started", commit: "e".repeat(40) }, new Date(clock.getTime() - minutesAgo * MIN));
+    const waitEnded = (t: typeof tickets.$inferSelect, minutesAgo: number, outcome = "stopped") => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "ci_wait_ended", commit: "e".repeat(40), outcome, waitedMs: 30 * MIN }, new Date(clock.getTime() - minutesAgo * MIN));
+    const passedCheck = (t: typeof tickets.$inferSelect, minutesAgo: number) => ctx.job(t.id, { state: "passed", startedAt: new Date(clock.getTime() - (minutesAgo + 26) * MIN), endedAt: new Date(clock.getTime() - minutesAgo * MIN) });
+    const rows = () => ctx.db.select().from(expectations).where(eq(expectations.kind, "seat-no-check"));
+
+    it("starts no row and raises no fault for a seat with an open GitHub wait, however long the wait lasts", async () => {
+      const a = await ctx.ticket("Seated change");
+      await waitStarted(a, 27); // the check started 27 minutes ago
+      await passedCheck(a, 1); // and passed a minute ago
+      const ledger = ledgerWithSeats([a]);
+      await ledger.pass();
+      ctx.advance(4);
+      await ledger.pass();
+      ctx.advance(30);
+      await ledger.pass();
+      expect(await rows()).toHaveLength(0);
+      expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+    });
+
+    it("keeps it across a restart (the stored rows hold the wait, not the train's memory)", async () => {
+      const a = await ctx.ticket("Seated change");
+      await waitStarted(a, 27);
+      await passedCheck(a, 1);
+      await ledgerWithSeats([a]).pass();
+      await ctx.restart();
+      ctx.advance(10);
+      await ledgerWithSeats([a]).pass();
+      expect(await rows()).toHaveLength(0);
+      expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+    });
+
+    it("a row already started is met by an open wait: 'waiting for GitHub CI'", async () => {
+      const a = await ctx.ticket("Seated change");
+      const ledger = ledgerWithSeats([a]);
+      await ledger.pass(); // a row starts at 14:00: no wait is open yet
+      expect(await rows()).toHaveLength(1);
+      await waitStarted(a, 5); // the wait's start row is older than the seat row's start, as in BOS-3513
+      ctx.advance(4);
+      await ledger.pass();
+      expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+      expect((await rows())[0]!.metAt).not.toBeNull();
+    });
+
+    it("the clock applies again once the wait has ended without a merge or a new check", async () => {
+      const a = await ctx.ticket("Seated change");
+      await waitStarted(a, 45);
+      await waitEnded(a, 10, "failed");
+      const ledger = ledgerWithSeats([a]);
+      await ledger.pass();
+      expect(await rows()).toHaveLength(1);
+      ctx.advance(2);
+      await ledger.pass();
+      expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+      ctx.advance(1);
+      await ledger.pass();
+      expect(await ctx.faultCards("seat-no-check")).toHaveLength(1);
+    });
+
+    it("a later wait of a second attempt is open again after the first ended", async () => {
+      const a = await ctx.ticket("Seated change");
+      await waitStarted(a, 60);
+      await waitEnded(a, 40, "failed");
+      await waitStarted(a, 20);
+      const ledger = ledgerWithSeats([a]);
+      await ledger.pass();
+      ctx.advance(10);
+      await ledger.pass();
+      expect(await rows()).toHaveLength(0);
+      expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+    });
+
+    it("a start row older than the wait's own ceiling with no end row (lost to a crash) is not an open wait", async () => {
+      const a = await ctx.ticket("Seated change");
+      await waitStarted(a, 200);
+      const ledger = ledgerWithSeats([a]);
+      await ledger.pass();
+      ctx.advance(3);
+      await ledger.pass();
+      expect(await ctx.faultCards("seat-no-check")).toHaveLength(1);
+    });
+
+    it("another ticket's open wait does not quiet this seat", async () => {
+      const a = await ctx.ticket("Seated change");
+      const other = await ctx.ticket("Other change");
+      await waitStarted(other, 20);
+      const ledger = ledgerWithSeats([a]);
+      await ledger.pass();
+      ctx.advance(3);
+      await ledger.pass();
+      expect(await ctx.faultCards("seat-no-check")).toHaveLength(1);
+    });
+  });
 });
 
 describe("check-over-limit: a check running past its scope's limit plus 10 minutes", () => {
