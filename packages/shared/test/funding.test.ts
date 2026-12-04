@@ -124,6 +124,25 @@ describe("modelFitProblem (BOS-477)", () => {
     expect(modelProvider("synthetic/hf:x")).toBe("synthetic");
     expect(modelProvider("deepseek/deepseek-v4")).toBeNull();
   });
+
+  it("claims a model by its prefix only, never a bare name, so OpenAI and Bedrock agents still fit (BOS-3526)", () => {
+    // modelProvider says which account is the model's ALONE. A bare OpenAI or Bedrock id is claimed by its own
+    // provider's list, not Ollama's, so it must not be attributed to Ollama (the review regression: gpt-5 on an
+    // OpenAI account was refused as "Ollama's model").
+    for (const model of ["gpt-5", "gpt-5-codex", "o3", "o4-mini", "codex-mini", "deepseek-chat", "us.anthropic.claude-sonnet-4"]) {
+      expect(modelProvider(model)).toBeNull();
+    }
+    // A bare Ollama name is still served by an Ollama account (modelFitProblem's rule), it just isn't claimed.
+    expect(modelFitProblem("opencode", "ollama", "qwen3:8b")).toBeNull();
+    expect(modelProvider("qwen3:8b")).toBeNull();
+    // The explicit Ollama prefixes are claimed.
+    expect(modelProvider("ollama/qwen3:8b")).toBe("ollama");
+    expect(modelProvider("ollama-cloud/mistral-large-4")).toBe("ollama");
+    // A bare OpenAI model on an OpenAI account is accepted; on codex too.
+    expect(modelFitProblem("codex", "openai", "gpt-5")).toBeNull();
+    expect(modelFitProblem("codex", "openai", "o3")).toBeNull();
+    expect(modelFitProblem("opencode", "bedrock", "us.anthropic.claude-sonnet-4")).toBeNull();
+  });
 });
 
 describe("harnessLoadsSkills (BOS-2354)", () => {

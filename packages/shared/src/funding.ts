@@ -71,13 +71,16 @@ export const isOllamaModel = (model: string) => {
 /**
  * The provider whose account alone can pay for this model by name (BOS-3526), or null when the model is not
  * one provider's alone (a Claude or OpenAI model also runs on a gateway, Bedrock or Foundry, so their reported
- * model list decides). Only the exclusive catalogues are named: Ollama (its pulled and Ollama Cloud models) and
- * Synthetic. This is the one rule the form's "Paid from" pick, the server's validation and model_options share.
+ * model list decides). Only an explicit prefix claims a model: `ollama-cloud/…` and `ollama/…` are Ollama's,
+ * `synthetic/…` is Synthetic's. A bare name is never claimed here: `gpt-5`, `o3` and the Bedrock ids are
+ * OpenAI's or Bedrock's by their own lists, and a bare Ollama name (`qwen3:8b`) is judged by modelFitProblem
+ * on an Ollama account, not claimed for Ollama on every other one. This is the one rule the form's "Paid from"
+ * pick, the server's validation and model_options share.
  */
 export function modelProvider(model: string): FundingProvider | null {
   if (!model.trim()) return null;
   const id = model.trim().toLowerCase();
-  if (isOllamaModel(model)) return "ollama";
+  if (OLLAMA_CLOUD_PREFIX.test(id) || id.startsWith("ollama/")) return "ollama";
   if (id.startsWith("synthetic/")) return "synthetic";
   return null;
 }

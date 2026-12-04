@@ -66,6 +66,21 @@ describe("fitsFundingSources (BOS-3335)", () => {
     expect(fits).toEqual([]);
     expect(fundingPickLine(fits, null, null, "ollama-cloud/mistral-large-4")).toContain("No funding source can pay for this model");
   });
+
+  it("still offers the OpenAI account for a bare OpenAI model (BOS-3526)", () => {
+    // The review regression: gpt-5 was claimed for Ollama, so an OpenAI account was not offered for it at all.
+    // An Ollama account can pull a bare name too, so it may also fit; the OpenAI plan must be among the fits.
+    const openai = source("openai-plan", { name: "OpenAI", provider: "openai", kind: "subscription" });
+    const ollama = source("ollama-plan", { name: "Ollama Cloud", provider: "ollama", kind: "subscription" });
+    const fits = fitsFundingSources("codex", "gpt-5", [ollama, openai]);
+    expect(fits.map((s) => s.id)).toContain("openai-plan");
+    const openaiOnly = fitsFundingSources("codex", "gpt-5", [openai]);
+    expect(openaiOnly.map((s) => s.id)).toEqual(["openai-plan"]);
+    expect(fundingPickLine(openaiOnly, openaiOnly[0]!, null, "gpt-5")).toBe("Paid from: OpenAI, the only source for this model.");
+    // A bare Ollama name on an Ollama account is still offered, and not on OpenAI.
+    const ollamaFits = fitsFundingSources("opencode", "qwen3:8b", [openai, ollama]);
+    expect(ollamaFits.map((s) => s.id)).toEqual(["ollama-plan"]);
+  });
 });
 
 describe("movesToPayAsYouGo (BOS-3335)", () => {

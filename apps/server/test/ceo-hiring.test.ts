@@ -164,6 +164,20 @@ describe("the CEO builds the team (R62)", () => {
     await client.close();
   });
 
+  it("accepts a bare OpenAI model on an OpenAI account, never as Ollama's (BOS-3526)", async () => {
+    // The review regression: modelProvider claimed every bare name for Ollama, so gpt-5 on an OpenAI account was
+    // refused as "Ollama's model" by propose_hire, propose_model_change and the owner's save. A bare OpenAI name
+    // is the OpenAI account's by its own list, and Ollama's only when an Ollama account pulls it.
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const openai = (await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "subscription", provider: "openai" })).json() as { id: string };
+    const hired = await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "Codex Dev", harness: "codex", provider: "openai", model: "gpt-5", fundingSourceId: openai.id }) });
+    expect(textOf(hired)).toMatch(/waiting for the owner's approval/);
+    const change = await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", harness: "codex", provider: "openai", model: "o3", fundingSourceId: openai.id, reason: "Move to o3 on the OpenAI plan." } });
+    expect(textOf(change)).toMatch(/waiting for the owner/);
+    await client.close();
+  });
+
   it("model_options can be narrowed by agent, funding source or section, so a 30-agent answer fits a chat (BOS-1402)", async () => {
     const c = (ctx = await setup());
     const second = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };

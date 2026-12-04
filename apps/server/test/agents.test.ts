@@ -212,6 +212,16 @@ describe("the Agents tab (R62)", () => {
     expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "anthropic/claude-sonnet-4", fundingSourceId: gw!.id, confirmFunding: true })).statusCode).toBe(200);
   });
 
+  it("saves a bare OpenAI model on an OpenAI account (BOS-3526)", async () => {
+    // The review regression: the save path claimed gpt-5 for Ollama, so this working pairing was refused.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Codex Dev", template: "engineer" })).json() as { id: string };
+    const [openai] = await c.db.insert(fundingSources).values({ name: "OpenAI", kind: "subscription", provider: "openai" }).returning();
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
+    expect(r.statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
+  });
+
   it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {
     const c = (ctx = await setup());
     const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
