@@ -61,6 +61,10 @@ function Forecast({ f, held, observedAt, window }: { f: FundingStatus["forecasts
     const text = window === "seven_day" ? `Used up. Work on this account is held until it resets ${dayAndTime(f.usedUpUntil)}` : `No run-out time: this account's weekly limit is used up, so work on it is held until that resets ${dayAndTime(f.usedUpUntil)}`;
     return <span style={{ fontSize: 12, color: "var(--amber-ink)" }}>{text}</span>;
   }
+  // The week runs out first (BOS-3633): this limit has no later time of its own.
+  if (f?.weekRunsOutAt && new Date(f.weekRunsOutAt).getTime() > Date.now()) {
+    return <span style={{ fontSize: 12, color: "var(--amber-ink)" }}>The account's weekly limit runs out first, about {dayAndTime(f.weekRunsOutAt)}; work on it is held from then</span>;
+  }
   if (!f || f.perHour === null) return null;
   // A run-out time already in the past is never shown (BOS-2670): at or over the hold level it says since when.
   if (f.perHour > 0 && f.runsOutAt && new Date(f.runsOutAt).getTime() <= Date.now()) {

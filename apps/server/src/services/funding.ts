@@ -8,6 +8,7 @@ import {
   dateIn,
   currentReportSamples,
   forecastQuota,
+  applyWeeklyFirst,
   applyWeeklyUsedUp,
   weeklyUsedUntil,
   windowCap,
@@ -647,7 +648,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const usedUpUntil = weeklyUsedUntil(quota, source.quotaHoldAt ?? 0.95, source.quotaDisabledWindows ?? [], now);
     return {
       quota,
-      forecasts: Object.fromEntries(quota.map((q) => [q.window, applyWeeklyUsedUp(forecastQuota(recent.filter((r) => r.window === q.window), now, windowCap(q.window)), usedUpUntil)])),
+      forecasts: applyWeeklyFirst(Object.fromEntries(quota.map((q) => [q.window, applyWeeklyUsedUp(forecastQuota(recent.filter((r) => r.window === q.window), now, windowCap(q.window)), usedUpUntil)]))),
     };
   }
 

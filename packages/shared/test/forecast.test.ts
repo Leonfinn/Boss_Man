@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyWeeklyUsedUp, currentWindowReadings, forecastQuota, FORECAST_WINDOW_MS, weeklyUsedUntil, windowCap } from "../src/forecast.js";
+import { applyWeeklyFirst, applyWeeklyUsedUp, currentWindowReadings, forecastQuota, FORECAST_WINDOW_MS, weeklyUsedUntil, windowCap } from "../src/forecast.js";
 
 const at = (h: number, m = 0) => new Date(Date.UTC(2026, 9, 17, h, m));
 const reset = at(15);
@@ -232,6 +232,21 @@ describe("sub-limit caps and a used-up week (BOS-3633)", () => {
     expect(applyWeeklyUsedUp(f, weekReset)).toMatchObject({ runsOutAt: null, runsOutPerHour: null, beforeReset: false, usedUpUntil: weekReset });
     expect(applyWeeklyUsedUp(f, null)).toBe(f);
     expect(applyWeeklyUsedUp(null, weekReset)).toBeNull();
+  });
+
+  it("no limit runs out later than the weekly limit does", () => {
+    const mk = (hoursOut: number, window: string) => ({ utilization: 0.5, resetsAt: weekReset, perHour: 0.01, runsOutPerHour: 0.01, runsOutAt: new Date(now.getTime() + hoursOut * 3_600_000), beforeReset: true, window });
+    const week = mk(5, "seven_day");
+    const later = mk(9, "fable");
+    const earlier = mk(2, "five_hour");
+    const out = applyWeeklyFirst({ seven_day: week, fable: later, five_hour: earlier, none: null });
+    expect(out.seven_day).toBe(week);
+    expect(out.five_hour).toBe(earlier);
+    expect(out.none).toBeNull();
+    expect(out.fable).toMatchObject({ runsOutAt: null, beforeReset: false, weekRunsOutAt: week.runsOutAt });
+    // A week that doesn't run out before its reset changes nothing.
+    const calm = { seven_day: { ...week, beforeReset: false }, fable: later };
+    expect(applyWeeklyFirst(calm)).toBe(calm);
   });
 });
 

@@ -29,6 +29,8 @@ export type QuotaForecast = {
    * account is held until then, so no limit shows a later run-out time. Filled in by `applyWeeklyUsedUp`.
    */
   usedUpUntil?: Date | null;
+  /** Set on a limit that would have run out after the weekly limit does: when the weekly limit runs out first (BOS-3633). */
+  weekRunsOutAt?: Date | null;
 };
 
 /** The name Claude reports the whole-account weekly limit under. */
@@ -63,6 +65,23 @@ export function weeklyUsedUntil(
 export function applyWeeklyUsedUp(f: QuotaForecast | null, usedUpUntil: Date | null): QuotaForecast | null {
   if (!f || !usedUpUntil) return f;
   return { ...f, runsOutAt: null, runsOutPerHour: null, beforeReset: false, usedUpUntil };
+}
+
+/**
+ * No limit outlasts the account's weekly limit (BOS-3633): a limit whose run-out time is later than the week's own
+ * (the week is on course to run out first) shows no time of its own, only `weekRunsOutAt`, the earlier moment the account is
+ * held. The weekly limit's own forecast and every earlier run-out time stay as they are.
+ */
+export function applyWeeklyFirst(forecasts: Record<string, QuotaForecast | null>): Record<string, QuotaForecast | null> {
+  const week = forecasts[WEEKLY_WINDOW];
+  if (!week?.beforeReset || !week.runsOutAt || week.usedUpUntil) return forecasts;
+  const weekEnd = week.runsOutAt;
+  return Object.fromEntries(
+    Object.entries(forecasts).map(([w, f]) => {
+      if (w === WEEKLY_WINDOW || !f?.beforeReset || !f.runsOutAt || f.runsOutAt.getTime() <= weekEnd.getTime()) return [w, f];
+      return [w, { ...f, runsOutAt: null, runsOutPerHour: null, beforeReset: false, weekRunsOutAt: weekEnd }];
+    }),
+  );
 }
 
 /** Readings closer together than this, or fewer than two, give no rate. */

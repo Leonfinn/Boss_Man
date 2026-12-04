@@ -271,6 +271,27 @@ describe("a used-up weekly limit (BOS-3633)", () => {
     expect(screen.queryByText(/Runs out about/)).toBeNull();
   });
 
+  it("says the week runs out first when Fable's own time would be later", async () => {
+    const weekEnd = new Date(Date.now() + 2 * 3_600_000).toISOString();
+    stubFetchByUrl({
+      "/api/funding-sources": [{ id: "s1", name: "Claude Max", kind: "subscription", provider: "anthropic" }],
+      "/api/funding-sources/s1/status": {
+        source: { id: "s1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
+        credit: null,
+        quota: [{ window: "seven_day_overage_included", utilization: 0.34, resetsAt: fableReset, status: null, overageInUse: false, observedAt }],
+        windowsSeen: ["seven_day_overage_included"],
+        forecasts: { seven_day_overage_included: { utilization: 0.34, resetsAt: fableReset, perHour: 0.05, runsOutPerHour: null, runsOutAt: null, beforeReset: false, weekRunsOutAt: weekEnd } },
+        daily: [],
+        totalSpentMicros: 0,
+        coverage: "all",
+      },
+      "/api/secrets": [],
+    });
+    render(<FundingCards />);
+    expect(await screen.findByText(/^The account's weekly limit runs out first, about /)).toBeTruthy();
+    expect(screen.queryByText(/Runs out about/)).toBeNull();
+  });
+
   it("still forecasts Fable when the week has room", async () => {
     stubTwo(0.5, null);
     render(<FundingCards />);
