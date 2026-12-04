@@ -34,6 +34,7 @@ export function ticketBlockerFinished(d: { ticketState: string | null; mergeComm
  * from loaded rows (the Board, the ticket page) so they agree with openBlockers. Only merged, not-done rows are read.
  */
 export async function remergingBlockers(db: Db, blockers: Array<{ id: string; systemState: string | null; mergeCommit: string | null; mergedAt: Date | null }>): Promise<Set<string>> {
+  // not state: a local built and returned per call.
   const out = new Set<string>();
   for (const b of blockers) if (b.mergeCommit && b.systemState !== "done" && (await remergePending(db, b.id, b.mergedAt))) out.add(b.id);
   return out;
