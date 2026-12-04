@@ -9,7 +9,7 @@ const counts = { inProgress: 2, nextUp: 0, beingChecked: 0, watching: 0 };
 
 describe("looks stuck in the strip", () => {
   it("is hidden at 0", () => {
-    render(<WorkStands counts={counts} stuck={0} />);
+    render(<WorkStands working={0} counts={counts} stuck={0} />);
     expect(screen.queryByTestId("standing-stuck")).toBeNull();
   });
 
@@ -21,7 +21,7 @@ describe("looks stuck in the strip", () => {
     card.append(a);
     card.scrollIntoView = () => {};
     document.body.append(card);
-    render(<WorkStands counts={counts} stuck={2} stuckTicketId="t-1" />);
+    render(<WorkStands working={0} counts={counts} stuck={2} stuckTicketId="t-1" />);
     const item = screen.getByTestId("standing-stuck");
     expect(item.textContent).toBe("⚠2 looks stuck");
     fireEvent.click(item);
@@ -31,11 +31,11 @@ describe("looks stuck in the strip", () => {
 
   it("with onShowStuck, a click turns the filter on instead of moving; off the Board it still links away", () => {
     let calls = 0;
-    const { unmount } = render(<WorkStands counts={counts} stuck={2} stuckTicketId="t-1" onShowStuck={() => { calls++; }} />);
+    const { unmount } = render(<WorkStands working={0} counts={counts} stuck={2} stuckTicketId="t-1" onShowStuck={() => { calls++; }} />);
     fireEvent.click(screen.getByTestId("standing-stuck"));
     expect(calls).toBe(1);
     unmount();
-    render(<WorkStands counts={counts} stuck={2} hrefFor="#/board" onShowStuck={() => { calls++; }} />);
+    render(<WorkStands working={0} counts={counts} stuck={2} hrefFor="#/board" onShowStuck={() => { calls++; }} />);
     fireEvent.click(screen.getByTestId("standing-stuck"));
     expect(calls).toBe(1);
     expect(screen.getByTestId("standing-stuck").getAttribute("href")).toBe("#/board");

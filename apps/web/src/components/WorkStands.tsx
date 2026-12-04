@@ -62,7 +62,7 @@ export function goToCard(ticketId: string) {
   el.querySelector<HTMLElement>("a")?.focus({ preventScroll: true });
 }
 
-export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId, onShowStuck, working, idle }: { /** BOS-3527: the Board's In progress tickets with no run now, each with why; replaces the green "in progress" pill and opens as a list. */ idle?: Array<{ id: string; ref: string | null; title: string; reason: string }>; /** BOS-2879: agents with a live run now (the figure of "N agents running now"); leads the strip so "in progress" is not read as agents. Omitted: no pill. */ working?: number; /** BOS-2351: on the Board, clicking "looks stuck" calls this to show only the stuck cards, instead of moving to the first. */ onShowStuck?: () => void; counts: WorkStandsCounts; targets?: WorkStandsTargets; /** Off the Board: where each item goes instead (the Board page). */ hrefFor?: string; /** BOS-1910: tickets the watchdog has handed to the Scrum Master; hidden at 0. */ stuck?: number; /** The first of them, which the item links to. */ stuckTicketId?: string }) {
+export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId, onShowStuck, working, idle }: { /** BOS-3527: the Board's In progress tickets with no run now, each with why; replaces the green "in progress" pill and opens as a list. */ idle?: Array<{ id: string; ref: string | null; title: string; reason: string }>; /** BOS-2879: agents with a live run now (the figure of "N agents running now"); leads the strip so "in progress" is not read as agents. BOS-3527, DR-089: required, the server's one figure, so the strip never pulses green without it. */ working: number; /** BOS-2351: on the Board, clicking "looks stuck" calls this to show only the stuck cards, instead of moving to the first. */ onShowStuck?: () => void; counts: WorkStandsCounts; targets?: WorkStandsTargets; /** Off the Board: where each item goes instead (the Board page). */ hrefFor?: string; /** BOS-1910: tickets the watchdog has handed to the Scrum Master; hidden at 0. */ stuck?: number; /** The first of them, which the item links to. */ stuckTicketId?: string }) {
   const [idleOpen, setIdleOpen] = useState(false);
   const quiet = QUIET.filter((i) => (counts[i.key] ?? 0) > 0);
   const link = (i: Item | "inProgress", text: string, icon: string) => {
@@ -79,12 +79,10 @@ export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId,
   return (
     <div className="standing" role="group" aria-label="Where work stands" data-testid="work-stands">
       {/* BOS-3527: green and pulsing only while a run is going; at 0 the pill is plain. */}
-      {working != null && (
-        <a className={`standing-item working${working > 0 ? "" : " idle"}`} href={idle ? undefined : "#/agents"} data-testid="standing-working">
-          <span aria-hidden="true" className="standing-icon">{working > 0 ? "●" : "○"}</span>
-          {working > 0 ? <><b>{working}</b> {idle ? "being worked on now" : working === 1 ? "agent working now" : "agents working now"}</> : "Nobody working now"}
-        </a>
-      )}
+      <a className={`standing-item working${working > 0 ? "" : " idle"}`} href={idle ? undefined : "#/agents"} data-testid="standing-working">
+        <span aria-hidden="true" className="standing-icon">{working > 0 ? "●" : "○"}</span>
+        {working > 0 ? <><b>{working}</b> {idle ? "being worked on now" : working === 1 ? "agent working now" : "agents working now"}</> : "Nobody working now"}
+      </a>
       {idle ? (
         idle.length > 0 && (
           <div className="standing-idle" data-testid="standing-idle">
@@ -101,7 +99,7 @@ export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId,
           </div>
         )
       ) : (
-        link("inProgress", working != null ? (counts.inProgress === 1 ? "task in progress" : "tasks in progress") : "in progress", working != null ? "" : "●")
+        link("inProgress", counts.inProgress === 1 ? "task in progress" : "tasks in progress", "")
       )}
       {stuck > 0 && (
         <a className="standing-item stuck" href={hrefFor ?? "#"} onClick={hrefFor ? undefined : onShowStuck ? (e) => { e.preventDefault(); onShowStuck(); } : stuckTicketId ? (e) => { e.preventDefault(); goToCard(stuckTicketId); } : undefined} data-testid="standing-stuck">

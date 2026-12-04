@@ -1100,8 +1100,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     blocked: lanes.filter((l) => l.col.systemState === "blocked" && !l.liveCheck && !l.parkedUntil).reduce((n, l) => n + l.tickets.filter(passes).length, 0) + ownerWaitingIn("blocked").filter((t) => blockBucket(t, nowMs) === "waiting").length,
     parkedUntil: lanes.find((l) => l.parkedUntil)?.tickets.filter(passes).length ?? 0,
   };
-  // BOS-3527: the green pulse counts tickets with a live run now (their `working` list, as on the cards); the other In progress tickets list with why nothing runs.
-  const workingNow = new Set(cols.flatMap((c) => c.tickets.filter((t) => isWorkingNow(t) && passes(t)).map((t) => t.id))).size;
+  // BOS-3527, DR-089: the green pulse is the server's one figure of runs going now (each run counted once by its own ticket,
+  // as the Dashboard's "agents running now"), not a count of cards; the other In progress tickets list with why nothing runs.
+  const workingNow = board.data?.workingAgents ?? 0;
   const idleInProgress = (progressCol?.tickets ?? [])
     .filter((t) => !isWorkingNow(t) && !t.waitingOnOwner && !t.recurring && !t.ownCheck && passes(t))
     .map((t) => ({ id: t.id, ref: t.number ? ticketRef(filterCompany?.ticketPrefix, t.number) : null, title: t.title, reason: idleReason(t, (n) => ticketRef(filterCompany?.ticketPrefix, n) ?? `#${n}`) }));
