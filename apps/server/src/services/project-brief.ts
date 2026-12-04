@@ -156,7 +156,7 @@ async function startFirstBrief(
     await setAutoNote(db, p.id, null);
     return;
   }
-  const why = (await deps.gitToken(p.companyId)) ? ((await briefAssignee(db, p.companyId)) ? null : "the company has no wiki maintainer or CEO to write it. Add one, and it starts by itself.") : "the company has no git token (GIT_TOKEN), so the code can't be read. Add one under Settings → Credentials, and it starts by itself.";
+  const why = (await deps.gitToken(p.companyId)) ? ((await briefAssignee(db, p.companyId)) ? null : "the company has no wiki maintainer or CEO to write it. Add one, and it starts by itself.") : "the company has no git token (GIT_TOKEN), so the code can't be read. Add one under Settings → Secrets (a GIT_TOKEN granted to this company), and it starts by itself.";
   if (why) {
     const note = `The first brief was not started: ${why}`;
     if ((await autoBriefNote(db, p.id)) !== note) {
