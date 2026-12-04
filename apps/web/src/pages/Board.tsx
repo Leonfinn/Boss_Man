@@ -1239,7 +1239,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       {current && (
         <div className="tabs" role="tablist" aria-label="Project views">
           {PROJECT_TABS.map((t) => (
-            <button key={t.id} type="button" role="tab" id={`proj-tab-${t.id}`} aria-selected={tab === t.id} aria-controls="proj-panel" onClick={() => go(`board/${current.id}${t.id === "kanban" ? "" : `/${t.id}`}`)}>
+            <button key={t.id} type="button" role="tab" id={`proj-tab-${t.id}`} aria-selected={tab === t.id} aria-controls={tab === t.id && t.id !== "kanban" ? "proj-panel" : undefined} onClick={() => go(`board/${current.id}${t.id === "kanban" ? "" : `/${t.id}`}`)}>
               {t.label}
             </button>
           ))}
