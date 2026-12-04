@@ -70,6 +70,7 @@ import {
   handOverRefusal,
   optionNeeds,
   type OptionNeedFlags,
+  actsNext,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import type { SecondOpinionCard, SecondOpinionResult } from "./second-opinion.js";
@@ -1857,8 +1858,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     if (!summary.ok) {
       send(runner.id, { type: "run.message", runId: event.runId, text: summary.refusal, interrupt: false });
       send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "deny" });
-      if (t) await record(db, { companyId: runner.companyId, ticketId: t.id, kind: "plan_summary_refused", summary: `${agent?.name ?? "An agent"}'s plan was sent back before it became a card: it has no plain-words summary for the owner.`, at: now() });
-      return { outcome: "deny" as const, rule: "A plan needs a plain-words summary for the owner", decisionId: null };
+      // BOS-3491: or it has the summary but no "Outcome:" line (the outcome-first-design skill's record).
+      const why = summary.missing === "outcome" ? "it has no Outcome line saying what the owner gets when it works" : "it has no plain-words summary for the owner";
+      if (t) await record(db, { companyId: runner.companyId, ticketId: t.id, kind: "plan_summary_refused", summary: `${agent?.name ?? "An agent"}'s plan was sent back before it became a card: ${why}.`, at: now() });
+      return { outcome: "deny" as const, rule: summary.missing === "outcome" ? "A plan needs an Outcome line" : "A plan needs a plain-words summary for the owner", decisionId: null };
     }
     // An approved plan stays: a later plan from someone else never replaces it.
     if (t && plan && !t.planApprovedAt) await db.update(tickets).set({ plan, lastActivityAt: now() }).where(eq(tickets.id, t.id));
@@ -2822,13 +2825,15 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'rung' in ('scrum_master', 'ceo')`))
         .orderBy(asc(decisions.createdAt));
       return rows.map((r) => {
-        const ctx = r.context as { ladder: { rung: string; since: string }; ownerLine?: unknown };
+        const ctx = r.context as { ladder: Ladder; ownerLine?: unknown };
         const l = ctx.ladder;
+        // BOS-3447: who holds it now, and the holder's plan time while that plan stands, from actsNext alone.
+        const acts = actsNext({ open: true, rung: l.rung, forAgentName: r.holder, planBy: l.planBy, planRung: l.planRung, since: l.since, minutes: l.minutes }, now());
         // BOS-3075: the card's question is written to whoever holds it ("Boss Man has told the owner. The owner's fix: …").
         // An alert may bring an `ownerLine` written to the owner, which the page shows; otherwise the page shows what
         // the matter is from the first line, sent whole (no cut mid-sentence), see teamAlertLine in Decisions.tsx.
         const ownerLine = typeof ctx.ownerLine === "string" && ctx.ownerLine.trim() ? ctx.ownerLine.trim() : null;
-        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.trim(), ownerLine, holder: l.rung === "ceo" ? "the CEO" : (r.holder ?? "the Scrum Master"), since: l.since };
+        return { id: r.id, companyId: r.companyId, question: r.question.split("\n")[0]!.trim(), ownerLine, holder: acts.label, plan: acts.plan, since: l.since };
       });
     },
 

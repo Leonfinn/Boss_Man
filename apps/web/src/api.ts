@@ -171,7 +171,7 @@ export type AdvisedDecision = {
   withdrawn?: { by: string; note: string; /** The closed-card notice a card Boss Man closed by itself left (BOS-740). */ notice?: string; /** A plan card a newer plan replaced (BOS-1219): the newer card, its author (null if unknown) and when. */ newer?: { id: string; author: string | null; at: string } };
 };
 /** BOS-3075: `question` is the card's first line, written to the team; `ownerLine`, when the alert has one, is written to the owner. */
-export type TeamAlert = { id: string; companyId: string; question: string; ownerLine?: string | null; holder: string; since: string };
+export type TeamAlert = { id: string; companyId: string; question: string; ownerLine?: string | null; holder: string; /** BOS-3447: actsNext's plan line while the holder's plan stands ("The CEO plans to act by 14:30 UTC."); absent from an older server. */ plan?: string | null; since: string };
 /** A card Boss Man closed by itself in the last couple of hours (BOS-739): the notice, and the steps it showed. */
 export type ClosedNotice = {
   /** "closed": Boss Man closed it by its own check (its ticket finished, a plan approved elsewhere; BOS-1691). */

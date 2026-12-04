@@ -57,6 +57,8 @@ const api = urlStub({
   "/api/netguard-allow": () => ({ report: { mode: "on", entries: [], lineCanGo: false, automatic: [], env: { lines: [], reportedAt: now(), envFound: true }, warnings: [] } }),
   // BOS-3267: the Network guard section's "Extra addresses for a company" list loads with the section.
   "/api/netguard-extras": { extras: [], companies: [{ id: "c1", name: "Acme" }], limits: { perCompany: 20, noteLength: 80 } },
+  // BOS-3461: This server's "Company that looks after this server" section.
+  "/api/settings/server-company": { companies: [{ id: "c1", name: "Acme", paused: false }], chosen: null, oldestId: "c1", inUse: "c1", fallback: null },
   "/api/host-facts": () => ({ hostName: "host", reportedAt: now(), ownerFacts: [], facts: {} }),
   "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false }],
   "/api/policy-rules": { company: [], global: [], defaults: [], shadowedIds: [] },

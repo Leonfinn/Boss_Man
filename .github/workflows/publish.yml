@@ -143,6 +143,22 @@ jobs:
           docker run --rm --entrypoint cat boss-man-runner:ci /etc/bossman-addons | grep -q '^agent-browser@'
           docker run --rm --entrypoint cat boss-man-runner:ci /etc/bossman-addons | grep -q '^webkit@'
           XFAIL_NO_ANTHROPIC=0 scripts/image-tests.sh no-anthropic canary
+      # BOS-3497: this file is the workflow's own commit (github.sha: main's newest on a merge, the release commit on a
+      # Release call), but the checkout above is the commit CI passed, which can be older: CI for an earlier merge can
+      # finish after a newer merge landed. A helper script this file started calling later is then missing from the
+      # checkout (exit 127 on 3 Dec 2026, when push-image.sh was new). So helpers come from the workflow's own commit,
+      # into the runner's temp folder, outside the build context. Add any new helper of this job to the list.
+      - name: Take the publish helpers from this workflow's own commit (BOS-3497)
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          mkdir -p "$RUNNER_TEMP/publish-tools/scripts"
+          for f in push-image.sh; do
+            git show "$WORKFLOW_SHA:scripts/$f" > "$RUNNER_TEMP/publish-tools/scripts/$f"
+            chmod +x "$RUNNER_TEMP/publish-tools/scripts/$f"
+          done
       - name: Build, attach the SBOM and provenance, and push by digest to the first registry
         env:
           NAME: ${{ matrix.image }}
@@ -161,7 +177,7 @@ jobs:
             boss-man-runner-addons) args+=(--build-arg "BOSSMAN_IMAGE_VERSION=$TAG" --build-arg "BOSSMAN_IMAGE_COMMIT=$SHA" --build-arg "RUNNER_ADDONS=agent-browser,webkit") ;;
           esac
           # BOS-3478: retried on a registry-side fault (ghcr.io's permission service tripped on 3 Dec 2026); a build error is not.
-          scripts/push-image.sh docker buildx build -f "$df" "${args[@]}" \
+          "$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker buildx build -f "$df" "${args[@]}" \
             --label "org.opencontainers.image.source=https://github.com/$REPO" \
             --label "org.opencontainers.image.revision=$SHA" \
             --label "org.opencontainers.image.licenses=Apache-2.0" \

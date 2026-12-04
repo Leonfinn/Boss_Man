@@ -66,7 +66,9 @@ describe("builtinSkillsForTemplate (BOS-2939)", () => {
   });
 
   it("returns an empty list for a template with no built-ins, and for anything that is not a template", () => {
-    expect(builtinSkillsForTemplate("engineer")).toEqual([]); // its code skills are gated on the purpose toggles (BOS-3259)
+    // BOS-3494: an engineer now gets the ungated outcome-first-design by default; its code skills stay gated.
+    expect(builtinSkillsForTemplate("engineer")).toEqual(["outcome-first-design"]);
+    expect(builtinSkillsForTemplate("writer")).toEqual([]);
     expect(builtinSkillsForTemplate("no-such-template")).toEqual([]);
     expect(builtinSkillsForTemplate("product-manager-extra")).toEqual([]);
     expect(builtinSkillsForTemplate("PRODUCT-MANAGER")).toEqual([]);

@@ -19,6 +19,7 @@ import type { AlertInput } from "./alert-ladder.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_COMPANY } from "./fair-share.js";
 import { accountOutage } from "./loop-guards.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
+import { serverCompany } from "./server-company.js";
 
 /** How long work may wait with no clean run, and the window for trigger B. */
 export const NO_PROGRESS_AFTER_MS = 60 * 60_000;
@@ -124,10 +125,9 @@ export function noProgressSweep(
     inCheckLine: (runId: string) => Promise<boolean>;
   },
 ) {
-  /** Oldest company: Boss Man's own (self-deploy.ts homeCompany). */
+  /** BOS-3461: the company the owner chose to look after this server (the oldest by default) gets the platform copy. */
   async function homeCompany() {
-    const [c] = await db.select({ id: companies.id }).from(companies).orderBy(companies.createdAt).limit(1);
-    return c?.id ?? null;
+    return serverCompany(db);
   }
 
   async function facts(companyId: string, since: Date, holds: Array<string | null>): Promise<NoProgressFacts> {
