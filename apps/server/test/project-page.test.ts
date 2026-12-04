@@ -87,6 +87,14 @@ describe("project page: star and spend", () => {
       month: { input: 1000, output: 200, cacheRead: 7000, cacheWrite: 300 },
       total: { input: 1050, output: 205, cacheRead: 7020, cacheWrite: 302 },
     });
+    // BOS-3381 review: the project's coverage counts the same runs as its money totals, so a subscription run on an
+    // unpriced model is left out, while an unpriced money run is named.
+    await t.db.insert(runs).values({ companyId: co.company.id, ticketId: big.id, fundingSourceId: api.id, model: "brand-new-model", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    await t.db.insert(runs).values({ companyId: co.company.id, ticketId: big.id, fundingSourceId: sub.id, model: "synthetic-x", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    const cov = (await req("GET", `/api/projects/${p.id}/spend`)).json();
+    expect(cov.monthPricedCoverage.unpricedRuns).toBe(1);
+    expect(cov.monthPricedCoverage.unpricedModels).toEqual(["brand-new-model"]);
+    expect(cov.pricedCoverage.unpricedModels).not.toContain("synthetic-x");
   });
 
   // The project routes live in routes/projects.ts (BOS-909) but must stay inside the owner scope.

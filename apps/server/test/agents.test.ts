@@ -7,6 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { teamCostLine } from "../src/services/agents.js";
+import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -145,6 +146,16 @@ describe("the Agents tab (R62)", () => {
     const e = list.find((a) => a.name === "Engineer")!;
     expect(e).toMatchObject({ status: "working", current: { ticketId: t.id }, openTickets: 1, month: { runs: 1, tokens: 1500, costMicros: 0 } });
     expect(list.find((a) => a.name === "Wiki Maintainer")).toMatchObject({ status: "paused" });
+    // BOS-3381 review: the month coverage counts the same runs as costMicros, so a subscription run on an unpriced model
+    // (not money, as the month total leaves it out) is not named, while an unpriced money run is.
+    const [api] = await c.db.insert(fundingSources).values({ name: "API", kind: "api_credit", provider: "anthropic" }).returning();
+    const [sub] = await c.db.insert(fundingSources).values({ name: "Synth", kind: "subscription", provider: "synthetic" }).returning();
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: eng.id, fundingSourceId: api!.id, model: "brand-new-model", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: eng.id, fundingSourceId: sub!.id, model: "synthetic-x", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    const withCov = (await c.req("GET", `/api/companies/${c.company.id}/agents`)).json() as Array<{ name: string; month: { costCoverage: { unpricedRuns: number; unpricedModels: string[] } } }>;
+    const eng2 = withCov.find((a) => a.name === "Engineer")!;
+    expect(eng2.month.costCoverage.unpricedRuns).toBe(1);
+    expect(eng2.month.costCoverage.unpricedModels).toEqual(["brand-new-model"]);
   });
 
   it("keeps every change with its diff, and undoes one unless it has changed again", async () => {

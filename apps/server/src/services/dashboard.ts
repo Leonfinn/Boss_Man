@@ -255,7 +255,9 @@ export function dashboardService(
           decisionsWaiting,
           monthCostMicros: Number(spent?.micros ?? 0),
           // BOS-3381: how much of this month's run money has a price, so the "Spent" stat never reads as a complete total.
-          monthCostCoverage: await pricedCoverage(db, and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart))),
+          // The same runs the money total counts: subscription use isn't money (R67), so it is left out here too, or a
+          // plan run on an unpriced model would raise a false "no price" note beside a correct API total (BOS-3381 review).
+          monthCostCoverage: await pricedCoverage(db, and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart), sql`not ${onSubscription}`)),
           monthSubscriptionTokens: { input: Number(tokens?.input ?? 0), output: Number(tokens?.output ?? 0), cacheRead: Number(tokens?.cacheRead ?? 0), cacheWrite: Number(tokens?.cacheWrite ?? 0) },
           // Subscription runs this month, and how many ended before tokens were recorded.
           monthSubscriptionRuns: tokens?.runs ?? 0,

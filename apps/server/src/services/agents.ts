@@ -16,6 +16,7 @@ import { MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT, TEAM_HIRE, TEAM_NOT_NOW, type 
 import type { ModelChoice } from "./models.js";
 import { getStandingRules, normalizeStandingRules, setStandingRules, standingRulesError, StandingRulesError } from "./standing-rules.js";
 import { coverageFromRows, type PricedCoverage } from "./cost-check.js";
+import { servedByKind } from "./served-account.js";
 
 export class AgentError extends Error {
   constructor(
@@ -750,10 +751,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .where(eq(paAnswers.companyId, companyId));
       // BOS-3381: how much of each agent's month money has a price, so the "this month" figure names unpriced runs
       // instead of counting them as $0. One query for every agent's month window, split in code by the one rule.
+      // Subscription use isn't money (as the `money` total), so it is left out, or a plan run on an unpriced model
+      // would raise a false note beside a correct API figure.
       const perAgentCostCheck = await db
         .select({ agentId: runs.agentId, check: runs.costCheck, model: runs.model, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
         .from(runs)
-        .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart)))
+        .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart), sql`not ${servedByKind("subscription", monthStart)}`))
         .groupBy(runs.agentId, runs.costCheck, runs.model);
       const coverageOf = (agentId: string | null): PricedCoverage => coverageFromRows(perAgentCostCheck.filter((r) => r.agentId === agentId));
       return rows
