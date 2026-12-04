@@ -117,7 +117,10 @@ describe("modelFitProblem (BOS-477)", () => {
     // Another provider's prefix is still not Ollama's, and an Ollama Cloud model is not Anthropic's.
     expect(modelFitProblem("opencode", "ollama", "openrouter/auto")).toContain("Ollama");
     expect(modelFitProblem("opencode", "anthropic", "ollama-cloud/mistral-large-4")).toContain("Claude models only");
-    expect(modelProvider("claude-opus-4-5")).toBe("anthropic");
+    // A Claude or OpenAI model may be proxied by a gateway, so it isn't one provider's alone; only Ollama and
+    // Synthetic are exclusive catalogues.
+    expect(modelProvider("claude-opus-4-5")).toBeNull();
+    expect(modelProvider("anthropic/claude-sonnet-4")).toBeNull();
     expect(modelProvider("synthetic/hf:x")).toBe("synthetic");
     expect(modelProvider("deepseek/deepseek-v4")).toBeNull();
   });

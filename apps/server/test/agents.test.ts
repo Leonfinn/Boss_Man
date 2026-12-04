@@ -194,6 +194,24 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic!.id });
   });
 
+  it("refuses a save that would store a model its account can't serve (BOS-3526)", async () => {
+    // Before this, the owner's save skipped the shared rule, so a bad pairing could be stored: Freddy's
+    // ollama-cloud/mistral-large-4 on OpenRouter. Now the save checks the same rule as the CEO's tools.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [openrouter] = await c.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter" }).returning();
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/mistral-large-4", fundingSourceId: openrouter!.id });
+    expect(r.statusCode).toBe(422);
+    expect(r.json().message).toContain("Ollama");
+    const [ollama] = await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "subscription", provider: "ollama" }).returning();
+    // The right account saves fine.
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/mistral-large-4", fundingSourceId: ollama!.id })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "ollama-cloud/mistral-large-4", fundingSourceId: ollama!.id });
+    // A Claude model is not refused on a gateway: the gateway may proxy it, so its own list decides.
+    const [gw] = await c.db.insert(fundingSources).values({ name: "Gateway", kind: "api_payg", provider: "gateway" }).returning();
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "anthropic/claude-sonnet-4", fundingSourceId: gw!.id, confirmFunding: true })).statusCode).toBe(200);
+  });
+
   it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {
     const c = (ctx = await setup());
     const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };

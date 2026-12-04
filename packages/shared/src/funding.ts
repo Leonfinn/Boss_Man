@@ -69,18 +69,16 @@ export const isOllamaModel = (model: string) => {
 };
 
 /**
- * Whether this model belongs to this provider by name alone (BOS-3526): the one rule the form's "Paid from"
- * pick, the server's validation and model_options all share. Only the providers whose own catalogue decides
- * are named; null means no provider prefix says so (a bare name, or a gateway's mixed list), so the source's
- * reported model list must decide.
+ * The provider whose account alone can pay for this model by name (BOS-3526), or null when the model is not
+ * one provider's alone (a Claude or OpenAI model also runs on a gateway, Bedrock or Foundry, so their reported
+ * model list decides). Only the exclusive catalogues are named: Ollama (its pulled and Ollama Cloud models) and
+ * Synthetic. This is the one rule the form's "Paid from" pick, the server's validation and model_options share.
  */
 export function modelProvider(model: string): FundingProvider | null {
   if (!model.trim()) return null;
   const id = model.trim().toLowerCase();
   if (isOllamaModel(model)) return "ollama";
   if (id.startsWith("synthetic/")) return "synthetic";
-  if (id.startsWith("anthropic/") || isClaudeModel(model)) return "anthropic";
-  if (id.startsWith("openai/")) return "openai";
   return null;
 }
 

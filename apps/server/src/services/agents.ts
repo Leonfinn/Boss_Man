@@ -1,7 +1,7 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, type FundingFit } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, type FundingFit } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { SCRUM_MASTER } from "./run-capabilities.js";
@@ -216,6 +216,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     // a DeepSeek model on a Claude account was the card that reached the owner before this check.
     const misfit = modelFitProblem(harness, provider, model);
     if (misfit) throw new AgentError(422, misfit);
+    // A model that belongs by name to another provider (an ollama-cloud/… one is Ollama's) is never a gateway's,
+    // even when the gateway has no rule of its own: one shared rule for the form, the CEO's tools and the save (BOS-3526).
+    const owner = modelProvider(model);
+    if (owner && owner !== provider) throw new AgentError(422, `${providerLabel(provider)} can't run ${model}: it is ${providerLabel(owner)}'s model. Pick a ${providerLabel(owner)} source, or a model ${providerLabel(provider)} serves. Call model_options to see the sources and their models.`);
     if (opts.catalog) {
       const catalog = await opts.catalog(companyId);
       const offered = [...(catalog.runner[harness]?.models ?? []), ...(catalog.api.find((a) => a.fundingSourceId === fundingSourceId)?.models ?? [])].filter((m) => m.value !== "default");
@@ -858,6 +862,23 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           const pick = fits[0];
           if (!pick) throw noSourceForModel(patch.model, harness);
           patch = { ...patch, fundingSourceId: pick.id };
+        }
+      }
+      // One shared check, the same the CEO's tools use (BOS-3526): a save never stores a model its account can't
+      // serve, whichever path it takes (before this, the owner's save skipped validateModelConfig and let
+      // ollama-cloud/… sit on OpenRouter). Judged only when the model, harness or source changes, so a stale
+      // stored setup is never blocked from an unrelated edit.
+      if (patch.model !== undefined || patch.agentKind !== undefined || patch.fundingSourceId !== undefined) {
+        const harness = patch.agentKind ?? before.agentKind;
+        const model = patch.model !== undefined ? patch.model : before.model;
+        const sourceId = patch.fundingSourceId !== undefined ? patch.fundingSourceId : before.fundingSourceId;
+        if (model && sourceId) {
+          const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, sourceId));
+          if (source) {
+            const owner = modelProvider(model);
+            const misfit = modelFitProblem(harness, source.provider, model) ?? (owner && owner !== source.provider ? `${providerLabel(source.provider)} can't run ${model}: it is ${providerLabel(owner)}'s model. Pick a ${providerLabel(owner)} source, or a model ${providerLabel(source.provider)} serves.` : null);
+            if (misfit) throw new AgentError(422, misfit);
+          }
         }
       }
       // A move from a subscription (a plan) to a pay-as-you-go source is never silent: the owner confirms it (BOS-3335).
