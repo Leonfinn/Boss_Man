@@ -1,13 +1,15 @@
 // BOS-3509: who uses this runner's CPU. A session can't see other sessions' processes, so the runner (which started
 // every agent run and every check, each in its own process group) reads /proc itself every 30 s and adds up, per group,
 // the CPU time of the live processes (own plus the children they already collected: utime+stime+cutime+cstime). It
-// reports two things as runner.log lines the server stores:
+// reports two things as lines in `<coord dir>/gate/cpu-samples.log` (a folder sessions may read but not write, so an
+// agent can read the numbers and none can forge them; the runner's data folder is closed to sessions):
 //   cpu-window: every 5 minutes, the container's CPU (from the cgroup) split into agent runs, checks and everything else
 //   cpu-run:    when a run's or check's group is gone, its CPU-seconds and the time the sampler saw it
 // Limits (said in the lines' wiki page): the CPU a group used between its last sample and its end is not counted (it
 // falls into "other"); a process that left its group (setsid) or was re-parented to init counts as "other"; a group
 // that ran under 30 s may never be seen. The container figure is the cgroup's own counter, so it is exact.
-import { readFileSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } from "node:fs";
+import path from "node:path";
 import { availableParallelism } from "node:os";
 
 export type ProcCpu = { pgrp: number; ticks: number };
@@ -178,6 +180,20 @@ export class CpuSampler {
     this.deps.emit(
       `cpu-window: ${Math.round(w.seconds)} s, container ${r1(c)} of ${cores} cores busy: agent runs ${r1(a)} (most at once ${w.agentRuns}), checks ${r1(k)} (most at once ${w.checkRuns}), everything else ${r1(other)}${press}`,
     );
+  }
+}
+
+/**
+ * Appends one timestamped line to the CPU log; when the file passes maxBytes it is moved to `<file>.1` (the older one is
+ * dropped), so the log never grows past about twice that. Never throws: a full disk must not hurt the runner.
+ */
+export function appendCpuLogLine(file: string, line: string, maxBytes = 2_000_000, at = new Date()): void {
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    if (existsSync(file) && statSync(file).size >= maxBytes) renameSync(file, `${file}.1`);
+    appendFileSync(file, `${at.toISOString()} ${line}\n`);
+  } catch {
+    // ignore
   }
 }
 

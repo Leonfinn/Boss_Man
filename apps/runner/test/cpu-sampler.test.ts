@@ -1,6 +1,9 @@
 // BOS-3509: the runner's CPU sampler splits the container's CPU into agent runs, checks and the rest.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { CpuSampler, parseCgroupCpuSeconds, parsePressure, parseProcStat, trackCheckGroup, untrackCheckGroup, checkGroups } from "../src/cpu-sampler.js";
+import { CpuSampler, appendCpuLogLine, parseCgroupCpuSeconds, parsePressure, parseProcStat, trackCheckGroup, untrackCheckGroup, checkGroups } from "../src/cpu-sampler.js";
 
 // A real /proc/<pid>/stat shape: the command name has a space and a ")" in it, which must not shift the fields.
 const stat = (pgrp: number, u: number, s: number, cu: number, cs: number) =>
@@ -120,6 +123,27 @@ describe("CpuSampler", () => {
     s.sample();
     s.sample();
     expect(out).toEqual([]);
+  });
+});
+
+describe("appendCpuLogLine", () => {
+  it("makes the folder, stamps each line, and moves a full file to .1 keeping only one older file", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cpu-log-test-"));
+    try {
+      const file = path.join(dir, "gate", "cpu-samples.log");
+      const at = new Date("2026-12-04T05:00:00Z");
+      appendCpuLogLine(file, "first", 60, at);
+      appendCpuLogLine(file, "second", 60, at);
+      expect(readFileSync(file, "utf8")).toBe("2026-12-04T05:00:00.000Z first\n2026-12-04T05:00:00.000Z second\n");
+      appendCpuLogLine(file, "third", 60, at); // the file is now over 60 bytes: it moves aside first
+      expect(readFileSync(`${file}.1`, "utf8")).toContain("second");
+      expect(readFileSync(file, "utf8")).toBe("2026-12-04T05:00:00.000Z third\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("never throws when the folder can't be made", () => {
+    expect(() => appendCpuLogLine("/proc/no-such-folder/x/cpu.log", "line")).not.toThrow();
   });
 });
 
