@@ -21,7 +21,7 @@ import { DraftTextarea } from "../components/DraftTextarea";
 import { MoreAbout } from "../components/MoreAbout";
 import { GuideLink } from "../guide-links";
 
-type AgentRecord = { days: number; finished: number; runs: number; failedRuns: number; passedFirstTime: number; sendBacks: number; medianMergeMs: number | null; costPerFinishedMicros: number | null; recent: Array<{ id: string; ref: string | null; title: string; size: number | null; finishedAt: string; sendBacks: number; costMicros: number }> };
+type AgentRecord = { days: number; finished: number; runs: number; failedRuns: number; passedFirstTime: number; sendBacks: number; medianMergeMs: number | null; costPerFinishedMicros: number | null; costPerFinishedCoverage?: PricedCoverage; recent: Array<{ id: string; ref: string | null; title: string; size: number | null; finishedAt: string; sendBacks: number; costMicros: number; costCoverage?: PricedCoverage }> };
 type Template = { id: string; title: string; role: "manager" | "worker"; modelTier: string; summary: string; /** BOS-2824: "code" or "any", which group of roles the Hire form shows it in. */ worksOn?: "any" | "code"; instructions: string };
 export type AgentRow = {
   id: string;
@@ -282,7 +282,7 @@ export function RecordRuns({ runs, failedRuns }: { runs: number; failedRuns: num
   );
 }
 
-export type TeamRecordRow = { agentId: string; name: string; finished: number; runs: number; failedRuns: number; passedFirstTime: number; sendBacks: number; medianMergeMs: number | null; costPerFinishedMicros: number | null };
+export type TeamRecordRow = { agentId: string; name: string; finished: number; runs: number; failedRuns: number; passedFirstTime: number; sendBacks: number; medianMergeMs: number | null; costPerFinishedMicros: number | null; costPerFinishedCoverage?: PricedCoverage };
 export const TEAM_SORTS = [
   { id: "name", label: "Agent" },
   { id: "finished", label: "Finished" },
@@ -369,7 +369,7 @@ function TeamRecord({ companyId }: { companyId: string }) {
                     <td>{r.passedFirstTime}</td>
                     <td>{r.sendBacks}</td>
                     <td>{span(r.medianMergeMs)}</td>
-                    <td>{r.costPerFinishedMicros === null ? "–" : usd(r.costPerFinishedMicros)}</td>
+                    <td>{r.costPerFinishedMicros === null ? "–" : <MoneyFigure micros={r.costPerFinishedMicros} coverage={r.costPerFinishedCoverage} />}</td>
                   </tr>
                 ))}
               </tbody>
@@ -776,7 +776,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
           ) : (
             <>
               <p>
-                {record.data.finished} finished · <RecordRuns runs={record.data.runs} failedRuns={record.data.failedRuns} /> · {record.data.passedFirstTime} passed review first time · {record.data.sendBacks} send-backs · median {span(record.data.medianMergeMs)} to merge · {usd(record.data.costPerFinishedMicros ?? 0)} per finished ticket
+                {record.data.finished} finished · <RecordRuns runs={record.data.runs} failedRuns={record.data.failedRuns} /> · {record.data.passedFirstTime} passed review first time · {record.data.sendBacks} send-backs · median {span(record.data.medianMergeMs)} to merge · <MoneyFigure micros={record.data.costPerFinishedMicros ?? 0} coverage={record.data.costPerFinishedCoverage} /> per finished ticket
               </p>
               <table>
                 <thead>
@@ -799,7 +799,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
                       <td>{t.size ?? "–"}</td>
                       <td>{when(t.finishedAt)}</td>
                       <td>{t.sendBacks}</td>
-                      <td>{usd(t.costMicros)}</td>
+                      <td><MoneyFigure micros={t.costMicros} coverage={t.costCoverage} /></td>
                     </tr>
                   ))}
                 </tbody>
@@ -1097,7 +1097,9 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
     const [label, tone] = STATUS[a.status];
     // A subscription shows tokens; otherwise the month's money with its coverage (BOS-3381), so an unpriced model's
     // months don't read as a complete $0.
-    const used = a.fundingKind === "subscription" || !a.month.costMicros ? `${compact(a.month.tokens)} tokens` : <MoneyFigure micros={a.month.costMicros} coverage={a.month.costCoverage} />;
+    // A subscription shows tokens; otherwise the month's money with its coverage. A month with unpriced runs shows the
+    // coverage note even when the counted cost is $0, so a fully unpriced month never reads as "N tokens" (no price known).
+    const used = a.fundingKind === "subscription" || (!a.month.costMicros && !(a.month.costCoverage?.unpricedRuns ?? 0)) ? `${compact(a.month.tokens)} tokens` : <MoneyFigure micros={a.month.costMicros} coverage={a.month.costCoverage} />;
     return (
       <li key={a.id} className="card agent-card">
         <div

@@ -147,8 +147,7 @@ function SuccessChart({ days }: { days: Day[] }) {
   );
 }
 
-type WeekView = { week: "this" | "last"; merged: Array<{ title: string; feature: string | null; id?: string }>; spentMicros: number; beforeMicros: number; released: string[]; waiting: number; oldestWaitingMs: number | null; text: string };
-const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
+type WeekView = { week: "this" | "last"; merged: Array<{ title: string; feature: string | null; id?: string }>; spentMicros: number; beforeMicros: number; spentCoverage?: PricedCoverage; beforeCoverage?: PricedCoverage; released: string[]; waiting: number; oldestWaitingMs: number | null; text: string };
 
 /** One fold of the weekly summary (BOS-2390): loads its week when first opened; the same facts the Monday email carries. */
 export function WeekFold({ companyId, week, title }: { companyId: string; week: "this" | "last"; title: string }) {
@@ -180,7 +179,7 @@ export function WeekFold({ companyId, week, title }: { companyId: string; week: 
                 {view.merged.length > 10 && <li className="muted">and {view.merged.length - 10} more</li>}
               </ul>
             )}
-            <p>Spent: {usd(view.spentMicros)} <span className="muted">(the week before: {usd(view.beforeMicros)})</span></p>
+            <p>Spent: <MoneyFigure micros={view.spentMicros} coverage={view.spentCoverage} /> <span className="muted">(the week before: <MoneyFigure micros={view.beforeMicros} coverage={view.beforeCoverage} />)</span></p>
             {view.released.length > 0 && <p>Features released: {view.released.join(", ")}</p>}
             <p>{view.waiting ? `Waiting for you now: ${view.waiting} card${view.waiting === 1 ? "" : "s"}, oldest ${hours} hour${hours === 1 ? "" : "s"}` : "Nothing is waiting for you."}</p>
           </>

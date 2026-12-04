@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { runLabel, type RunOrigin } from "@boss-man/shared";
-import { api, recentRows, type Company, type PricedCoverage, type RecentRuns, type RunRow } from "../api";
+import { api, type Company, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText, runCoverage } from "../components/MoneyFigure";
 import { hashQuery, usePoll } from "../hooks";
 import { Loader } from "../components/Loader";
@@ -515,7 +515,7 @@ export function Runs({ companies }: { companies: Company[] }) {
     return `/api/runs/recent?${p.toString()}${extra}`;
   };
   const active = usePoll((signal) => api<RunRow[]>("/api/runs", { signal }), 5_000, "active");
-  const recent = usePoll((signal) => api<RecentRuns | RunRow[]>(query(), { signal }), 15_000, `recent:${filterKey}`);
+  const recent = usePoll((signal) => api<RunRow[]>(query(), { signal }), 15_000, `recent:${filterKey}`);
   const reasons = usePoll((signal) => api<ReasonRow[]>(`/api/runs/reasons${company ? `?companyId=${company.id}` : ""}`, { signal }), 60_000, `reasons:${company?.id ?? ""}`);
   // Waiting to start (BOS-2320): one request per company shown, merged in launch order (the server sorts each company's own).
   const waitingIds = (company ? [company] : companies).map((c) => c.id);
@@ -528,7 +528,7 @@ export function Runs({ companies }: { companies: Company[] }) {
     `waiting:${waitingIds.join(",")}`,
   );
   const olderRows = older.key === filterKey ? older.rows : [];
-  const recentPage = recentRows(recent.data);
+  const recentPage = recent.data ?? [];
   const seen = new Set(recentPage.map((r) => r.id));
   const shown = recent.data ? [...recentPage, ...olderRows.filter((r) => !seen.has(r.id))] : null;
   const canMore = !!shown && recentPage.length >= PAGE && !(older.key === filterKey && older.done);
@@ -538,8 +538,8 @@ export function Runs({ companies }: { companies: Company[] }) {
     setLoadingMore(true);
     setMoreError(null);
     try {
-      const page = await api<RecentRuns | RunRow[]>(query(`&before=${encodeURIComponent(last.endedAt)}`));
-      const rows = recentRows(page);
+      const page = await api<RunRow[]>(query(`&before=${encodeURIComponent(last.endedAt)}`));
+      const rows = page;
       setOlder({ key: filterKey, rows: [...olderRows, ...rows], done: rows.length < PAGE });
     } catch (err) {
       setMoreError((err as Error).message);

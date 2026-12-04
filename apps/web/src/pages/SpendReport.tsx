@@ -3,7 +3,7 @@
 // Subscription use isn't money, so it is not in here (the Dashboard counts it in tokens).
 import { useState } from "react";
 import { api, usd, type Company, type PricedCoverage } from "../api";
-import { MoneyFigure } from "../components/MoneyFigure";
+import { MoneyFigure, moneyText } from "../components/MoneyFigure";
 import { NoCompany } from "../components/NoCompany";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
@@ -47,7 +47,7 @@ export type SpendModelRow = {
 };
 /** One name's money in the previous period of the same length (BOS-2432). */
 export type PreviousItem = { key: string; name: string; micros: number };
-export type SpendPrevious = { days: number; totalMicros: number; agents: PreviousItem[]; features: PreviousItem[]; projects: PreviousItem[]; models: PreviousItem[] };
+export type SpendPrevious = { days: number; totalMicros: number; agents: PreviousItem[]; features: PreviousItem[]; projects: PreviousItem[]; models: PreviousItem[]; pricedCoverage?: PricedCoverage };
 /** A name (agent) in the monthly reconciliation (BOS-3207): recorded against token-priced, and flagged when out of band. */
 export type ReconcileAgent = { agentId: string | null; agent: string; recordedMicros: number; pricedMicros: number; ratio: number | null; unpriced: boolean; flagged: boolean };
 /** BOS-3207: plan (subscription) cost recorded against the same runs' tokens at list price, for the period shown. */
@@ -64,6 +64,8 @@ export type SpendData = {
   reconciliation?: PeriodReconcile;
   /** BOS-3381: how much of the period's run money has a price, so the total never reads as complete; missing from an older server. */
   pricedCoverage?: PricedCoverage;
+  /** BOS-3381: the same for each model's row (the model table's figures), keyed by model; missing from an older server. */
+  modelCoverage?: Record<string, PricedCoverage>;
 };
 export type Split = "agent" | "feature" | "project" | "model";
 
@@ -226,9 +228,9 @@ export function SpendChart({ data, by }: { data: SpendData; by: Split }) {
         <strong>Spend per day</strong>
         <small className="muted">Last {data.days.length} days, in {data.timeZone}</small>
       </figcaption>
-      <div className="dbars spend-bars" style={{ height: 180, gap: data.days.length > 30 ? 1 : 4 }} role="img" aria-label={`Spend per day: ${usd(data.totalMicros)} in the last ${data.days.length} days`}>
+      <div className="dbars spend-bars" style={{ height: 180, gap: data.days.length > 30 ? 1 : 4 }} role="img" aria-label={`Spend per day: ${moneyText(data.totalMicros, data.pricedCoverage)} in the last ${data.days.length} days`}>
         {stacks.map((s) => (
-          <div key={s.day} className="dbar" title={`${dayLabel(s.day)}: ${usd(s.micros)}${s.parts.length ? ` (${s.parts.map((p) => `${p.name} ${usd(p.micros)}`).join(", ")})` : ""}`}>
+          <div key={s.day} className="dbar" title={`${dayLabel(s.day)}: ${moneyText(s.micros, data.pricedCoverage)}${s.parts.length ? ` (${s.parts.map((p) => `${p.name} ${usd(p.micros)}`).join(", ")})` : ""}`}>
             {s.parts.map((p) => (
               <span key={p.name} className={`seg ${p.tone}`} style={{ height: `${(p.micros / max) * 100}%` }} />
             ))}
@@ -287,7 +289,7 @@ export function SpendTable({ data, by }: { data: SpendData; by: Split }) {
             <th scope="row">Total</th>
             <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}><MoneyFigure micros={data.totalMicros} coverage={data.pricedCoverage} /></td>
             <td />
-            {prev ? <td className="mono" style={{ textAlign: "right" }}>{usd(prev.totalMicros)}</td> : null}
+            {prev ? <td className="mono" style={{ textAlign: "right" }}><MoneyFigure micros={prev.totalMicros} coverage={prev.pricedCoverage} /></td> : null}
             {prev ? <td className="mono" style={{ textAlign: "right" }}>{changeText(data.totalMicros, prev.totalMicros)}</td> : null}
           </tr>
         </tbody>
@@ -299,8 +301,25 @@ export function SpendTable({ data, by }: { data: SpendData; by: Split }) {
 const num = (n: number) => n.toLocaleString("en-US");
 
 /** The model split's table (BOS-2401): spend, runs, tokens, share, and plan use apart from pay-as-you-go. */
-export function ModelTable({ models, previous }: { models: SpendModelRow[]; previous?: SpendPrevious }) {
+/** The coverage of the whole model table, combined from each model's (BOS-3381): sum the counts and merge the models with no price. */
+export function combineCoverage(list: Array<PricedCoverage | undefined>): PricedCoverage | undefined {
+  const given = list.filter((c): c is PricedCoverage => !!c);
+  if (given.length === 0) return undefined;
+  const out: PricedCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
+  for (const c of given) {
+    out.runs += c.runs;
+    out.pricedRuns += c.pricedRuns;
+    out.unpricedRuns += c.unpricedRuns;
+    out.unpricedTokens += c.unpricedTokens;
+    for (const m of c.unpricedModels) if (!out.unpricedModels.includes(m)) out.unpricedModels.push(m);
+  }
+  out.unpricedModels.sort();
+  return out;
+}
+
+export function ModelTable({ models, previous, modelCoverage }: { models: SpendModelRow[]; previous?: SpendPrevious; modelCoverage?: Record<string, PricedCoverage> }) {
   const all = models.reduce((n, m) => n + m.micros, 0);
+  const allCoverage = combineCoverage(models.map((m) => modelCoverage?.[m.model]));
   const right = { textAlign: "right" } as const;
   const lines = previous
     ? withPrevious(models.map((m) => ({ key: m.model, name: m.model, micros: m.micros, m })), previous.models)
@@ -331,7 +350,7 @@ export function ModelTable({ models, previous }: { models: SpendModelRow[]; prev
             return (
             <tr key={m.model}>
               <td>{m.model}</td>
-              <td className="mono" style={right}>{usd(m.micros)}</td>
+              <td className="mono" style={right}><MoneyFigure micros={m.micros} coverage={modelCoverage?.[m.model]} /></td>
               <td className="mono" style={right}>{pct(all ? m.micros / all : 0)}</td>
               {previous ? <td className="mono" style={right}>{usd(l.before)}</td> : null}
               {previous ? <td className="mono" style={right}>{changeText(m.micros, l.before)}</td> : null}
@@ -347,9 +366,9 @@ export function ModelTable({ models, previous }: { models: SpendModelRow[]; prev
           })}
           <tr>
             <th scope="row">Total</th>
-            <td className="mono" style={{ ...right, fontWeight: 600 }}>{usd(all)}</td>
+            <td className="mono" style={{ ...right, fontWeight: 600 }}><MoneyFigure micros={all} coverage={allCoverage} /></td>
             <td />
-            {previous ? <td className="mono" style={right}>{usd(prevAll)}</td> : null}
+            {previous ? <td className="mono" style={right}><MoneyFigure micros={prevAll} coverage={previous.pricedCoverage} /></td> : null}
             {previous ? <td className="mono" style={right}>{changeText(all, prevAll)}</td> : null}
             <td colSpan={7} />
           </tr>
@@ -455,13 +474,13 @@ export function SpendReport({ company }: { company: Company | undefined }) {
             <p style={{ margin: 0 }} data-testid="spend-headline">
               <strong><MoneyFigure micros={data.totalMicros} coverage={data.pricedCoverage} /></strong> of real spend in the last {days} days.{" "}
               {headlineText(data.totalMicros, data.previous)}
-              {data.previous.totalMicros > 0 ? ` (${usd(data.previous.totalMicros)})` : ""}.
+              {data.previous.totalMicros > 0 ? <> (<MoneyFigure micros={data.previous.totalMicros} coverage={data.previous.pricedCoverage} />)</> : null}.
             </p>
           ) : null}
           <ReconcileLine reconciliation={data.reconciliation} />
           <SpendChart data={chartData(data, by)} by={by} />
           {by === "model" ? (
-            (data.models ?? []).length === 0 ? <p className="muted">No model use in the last {days} days.</p> : <ModelTable models={data.models ?? []} previous={data.previous} />
+            (data.models ?? []).length === 0 ? <p className="muted">No model use in the last {days} days.</p> : <ModelTable models={data.models ?? []} previous={data.previous} modelCoverage={data.modelCoverage} />
           ) : data.rows.length === 0 ? (
             <p className="muted">No spend in the last {days} days.</p>
           ) : (

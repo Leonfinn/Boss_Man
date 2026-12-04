@@ -25,7 +25,7 @@ function stub(urls: string[]) {
       if (url.startsWith("/api/runs/reasons")) return new Response(JSON.stringify(SUMMARY), { status: 200 });
       if (url.startsWith("/api/runs/recent")) {
         urls.push(url);
-        return new Response(JSON.stringify({ runs: [] }), { status: 200 });
+        return new Response(JSON.stringify([]), { status: 200 });
       }
       return new Response("[]", { status: 200 });
     }),

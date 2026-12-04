@@ -1,7 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Fragment, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { isInfiniteModel } from "@boss-man/shared";
-import { api, recentRows, usd, type Company, type RecentRuns, type RunRow, type Transcript, type TranscriptItem } from "../api";
+import { api, usd, type Company, type RunRow, type Transcript, type TranscriptItem } from "../api";
 import { moneyText, runCoverage } from "../components/MoneyFigure";
 import { ticketSiblings, type Siblings } from "../run-siblings";
 import { LoadError } from "../components/LoadError";
@@ -292,7 +292,7 @@ export function Run({ runId, companies }: { runId: string; companies: Company[] 
   const { run, items, dropped, error } = useTranscript(runId);
   const sibQuery = run?.ticketId ? (run.runTicketRef ?? run.ticket ?? "") : "";
   const sibRes = usePoll(
-    async (signal) => (run?.ticketId && sibQuery ? ticketSiblings(recentRows(await api<RecentRuns | RunRow[]>(`/api/runs/recent?q=${encodeURIComponent(sibQuery)}&limit=200`, { signal })), run) : null),
+    async (signal) => (run?.ticketId && sibQuery ? ticketSiblings(await api<RunRow[]>(`/api/runs/recent?q=${encodeURIComponent(sibQuery)}&limit=200`, { signal }), run) : null),
     60_000,
     `siblings:${runId}:${run?.ticketId ?? ""}`,
   );

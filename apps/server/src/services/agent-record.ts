@@ -6,12 +6,13 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { resultWhere } from "./runs.js";
 import { agents, companies, costEvents, runs, ticketReviews, ticketTransitions, tickets } from "../db/schema.js";
+import { coverageFromRows, pricedCoverage, type PricedCoverage } from "./cost-check.js";
 
 const DAY = 86_400_000;
 export const RECORD_DAYS = 30;
 const RECENT = 10;
 
-export type AgentRecordTicket = { id: string; ref: string | null; title: string; size: number | null; finishedAt: string; sendBacks: number; costMicros: number };
+export type AgentRecordTicket = { id: string; ref: string | null; title: string; size: number | null; finishedAt: string; sendBacks: number; costMicros: number; /** BOS-3381: how much of this ticket's cost has a price. */ costCoverage: PricedCoverage };
 export type AgentRecord = {
   days: number;
   finished: number;
@@ -24,6 +25,8 @@ export type AgentRecord = {
   /** Median time from first In progress to merged (done); null when no finished ticket has a start recorded. */
   medianMergeMs: number | null;
   costPerFinishedMicros: number | null;
+  /** BOS-3381: how much of the finished tickets' total money (what `costPerFinishedMicros` divides) has a price. */
+  costPerFinishedCoverage: PricedCoverage;
   recent: AgentRecordTicket[];
 };
 
@@ -75,6 +78,16 @@ export function agentRecordService(db: Db, deps: { now?: () => Date } = {}) {
         ? await db.select({ ticketId: runs.ticketId, micros: sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8` }).from(costEvents).innerJoin(runs, eq(runs.id, costEvents.runId)).where(and(inArray(runs.ticketId, ids), eq(runs.agentId, agentId))).groupBy(runs.ticketId)
         : [];
       const costOf = new Map(costs.map((c) => [c.ticketId, Number(c.micros)]));
+      // BOS-3381: how much of each finished ticket's money (and of the total) has a price, grouped once by ticket and
+      // check, so the record's figures never read as complete when a run on an unpriced model sits under them.
+      const coverageRows = ids.length
+        ? await db
+            .select({ ticketId: runs.ticketId, model: runs.model, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+            .from(runs)
+            .where(and(inArray(runs.ticketId, ids), eq(runs.agentId, agentId)))
+            .groupBy(runs.ticketId, runs.model, runs.costCheck)
+        : [];
+      const coverageFor = (ticketId: string | null) => coverageFromRows(coverageRows.filter((c) => c.ticketId === ticketId));
       const finishedAt = (r: (typeof rows)[number]) => r.mergedAt ?? r.stateChangedAt;
       const cycles = rows.flatMap((r) => {
         const s = startAt.get(r.id);
@@ -95,7 +108,8 @@ export function agentRecordService(db: Db, deps: { now?: () => Date } = {}) {
         sendBacks: [...sendBacks.values()].reduce((a, b) => a + b, 0),
         medianMergeMs: median(cycles),
         costPerFinishedMicros: rows.length ? total / rows.length : null,
-        recent: rows.slice(0, RECENT).map((r) => ({ id: r.id, ref: ticketRef(company?.prefix, r.number), title: r.title, size: r.size, finishedAt: finishedAt(r).toISOString(), sendBacks: sendBacks.get(r.id) ?? 0, costMicros: costOf.get(r.id) ?? 0 })),
+        costPerFinishedCoverage: coverageFromRows(coverageRows),
+        recent: rows.slice(0, RECENT).map((r) => ({ id: r.id, ref: ticketRef(company?.prefix, r.number), title: r.title, size: r.size, finishedAt: finishedAt(r).toISOString(), sendBacks: sendBacks.get(r.id) ?? 0, costMicros: costOf.get(r.id) ?? 0, costCoverage: coverageFor(r.id) })),
       };
     },
   };

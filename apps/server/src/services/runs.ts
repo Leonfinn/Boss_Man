@@ -229,26 +229,7 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
       // How the account that SERVED the run is paid for decides whether the page shows tokens or money (R67), BOS-3390:
       // not the agent's setting, which after a move to another account says nothing about the runs before it.
       const served = await servedAccounts(db, rows);
-      const list = rows.map(({ fundingSourceId: _own, ...r }) => ({ ...r, costMicros: byRun.get(r.id) ?? 0, fundingKind: served.get(r.id)?.kind ?? null }));
-      // BOS-3381: how much of the money in these rows has a price, so the Runs page never shows a bare total over the
-      // same window it listed. The filter is the same as the rows' (the reason filter needs the wakes join, so this reads
-      // its own grouped rows the same way the list query does and shares the one `coverageFromRows` rule).
-      const checkRows = await db
-        .select({ model: runs.model, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
-        .from(runs)
-        .leftJoin(wakes, eq(wakes.runId, runs.id))
-        .where(
-          and(
-            isNotNull(runs.endedAt),
-            companyId ? eq(runs.companyId, companyId) : undefined,
-            filter.agentId ? eq(runs.agentId, filter.agentId) : undefined,
-            filter.before ? lt(runs.endedAt, filter.before) : undefined,
-            filter.result ? resultWhere(filter.result) : undefined,
-            filter.reason ? eq(wakes.reason, filter.reason) : undefined,
-          ),
-        )
-        .groupBy(runs.model, runs.costCheck);
-      return { runs: list, pricedCoverage: coverageFromRows(checkRows) };
+      return rows.map(({ fundingSourceId: _own, ...r }) => ({ ...r, costMicros: byRun.get(r.id) ?? 0, fundingKind: served.get(r.id)?.kind ?? null }));
     },
 
     /**

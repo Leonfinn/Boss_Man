@@ -7,6 +7,8 @@ import { dayFacts, dayLines, weeklySummaryService, weeklyText } from "../src/ser
 
 const H = 3_600_000;
 const NOW = new Date("2026-11-23T09:00:00Z"); // a Monday
+// A coverage with every run priced (or no runs), so a fact built by hand reads as a complete figure in these wording tests.
+const noUnpriced = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
 let companyId: string;
@@ -22,8 +24,8 @@ afterAll(async () => close());
 
 describe("dayLines", () => {
   it("leaves out a line with nothing to say, and caps titles at 5", () => {
-    expect(dayLines({ merged: [], spentMicros: 0, avgMicros: 0, waiting: 0, oldestWaitingMs: null })).toEqual([]);
-    const lines = dayLines({ merged: ["a", "b", "c", "d", "e", "f", "g"], spentMicros: 12_340_000, avgMicros: 8_000_000, waiting: 2, oldestWaitingMs: 5 * H });
+    expect(dayLines({ merged: [], spentMicros: 0, spentCoverage: noUnpriced, avgMicros: 0, waiting: 0, oldestWaitingMs: null })).toEqual([]);
+    const lines = dayLines({ merged: ["a", "b", "c", "d", "e", "f", "g"], spentMicros: 12_340_000, spentCoverage: noUnpriced, avgMicros: 8_000_000, waiting: 2, oldestWaitingMs: 5 * H });
     expect(lines).toEqual(['Merged yesterday: 7 tickets ("a", "b", "c", "d", "e" and 2 more)', "Spent yesterday: $12.34 (7-day average $8.00)", "Waiting for you: 2 cards, oldest 5 hours"]);
   });
   it("go on top; a day with only them still sends, a day with nothing still doesn't", () => {
@@ -119,7 +121,7 @@ describe("weekly email", () => {
   });
 
   it("groups merged tickets by feature and compares spend with the week before", () => {
-    const w = weeklyText({ merged: [{ title: "A", feature: "Search" }, { title: "B", feature: "Search" }, { title: "C", feature: null }], spentMicros: 10_000_000, beforeMicros: 4_000_000, released: ["Search"], waiting: 0, oldestWaitingMs: null });
+    const w = weeklyText({ merged: [{ title: "A", feature: "Search" }, { title: "B", feature: "Search" }, { title: "C", feature: null }], spentMicros: 10_000_000, beforeMicros: 4_000_000, spentCoverage: noUnpriced, beforeCoverage: noUnpriced, released: ["Search"], waiting: 0, oldestWaitingMs: null });
     expect(w.text).toContain("- Search: A; B");
     expect(w.text).toContain("- Other work: C");
     expect(w.text).toContain("Spent this week: $10.00 (the week before: $4.00, up $6.00)");
@@ -127,6 +129,24 @@ describe("weekly email", () => {
     expect(w.text).toContain("Cards still waiting for you: none");
     // Only counts, titles and dollars: no address, token or key.
     expect(w.text + w.subject).not.toMatch(/https?:\/\/|\d+\.\d+\.\d+\.\d+|token|password|secret|sk-/i);
+  });
+
+  it("never writes a week's spend as a bare figure when some of its runs have no price (BOS-3381)", () => {
+    // One priced run ($10) and 78 runs on a model with no price: the week's total must say it is incomplete.
+    const unpriced = { runs: 79, pricedRuns: 1, unpricedRuns: 78, unpricedModels: ["kimi-k3.1-pro"], unpricedTokens: 4_200_000 };
+    const w = weeklyText({ merged: [], spentMicros: 10_000_000, beforeMicros: 0, spentCoverage: unpriced, beforeCoverage: noUnpriced, released: [], waiting: 0, oldestWaitingMs: null });
+    expect(w.text).toContain("$10.00 counted · 78 runs on kimi-k3.1-pro have no price: not counted");
+    // A week with no priced runs at all says so instead of "$0.00".
+    const allUnpriced = { runs: 5, pricedRuns: 0, unpricedRuns: 5, unpricedModels: ["kimi-k3.1-pro"], unpricedTokens: 1000 };
+    const bare = weeklyText({ merged: [], spentMicros: 0, beforeMicros: 0, spentCoverage: allUnpriced, beforeCoverage: noUnpriced, released: [], waiting: 0, oldestWaitingMs: null });
+    expect(bare.text).toContain("Spent this week: no price known: cost not counted");
+    expect(bare.text).not.toContain("Spent this week: $0.00");
+  });
+
+  it("the daily summary's spend line carries coverage too (BOS-3381)", () => {
+    const unpriced = { runs: 3, pricedRuns: 0, unpricedRuns: 3, unpricedModels: ["kimi-k3.1-pro"], unpricedTokens: 1000 };
+    const lines = dayLines({ merged: [], spentMicros: 0, spentCoverage: unpriced, avgMicros: 0, waiting: 0, oldestWaitingMs: null });
+    expect(lines.join("\n")).toContain("Spent yesterday: no price known: cost not counted");
   });
 });
 

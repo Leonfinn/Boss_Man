@@ -119,7 +119,7 @@ export function ProjectBudget({ project }: { project: Project }) {
                     {p.monthRuns} {p.monthRuns === 1 ? "run" : "runs"}
                     {p.coverage && p.coverage.unpricedRuns > 0 ? (
                       <> · <MoneyFigure micros={p.monthMicros} coverage={p.coverage} mono /> <span className="muted">at list prices</span></>
-                    ) : p.totalMicros > 0 ? <> · <span className="muted">about </span><span className="mono">{usd(p.monthMicros)}</span> <span className="muted">at list prices</span></> : p.totalRuns > 0 ? <span className="muted"> · no price reported by this agent tool, so no estimate</span> : null}
+                    ) : p.totalMicros > 0 ? <> · <span className="muted">about </span><MoneyFigure micros={p.monthMicros} coverage={p.coverage} mono /> <span className="muted">at list prices</span></> : p.totalRuns > 0 ? <span className="muted"> · no price reported by this agent tool, so no estimate</span> : null}
                   </dd>
                 </div>
               ))}

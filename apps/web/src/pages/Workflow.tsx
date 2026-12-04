@@ -211,12 +211,12 @@ const pc = (n: number | null) => (n === null ? "" : Math.round(n * 1000) / 10);
 const one = (n: number | null) => (n === null ? "" : Math.round(n * 10) / 10);
 
 const STATS_HEAD = ["Done", "Right first time (%)", "Rework rounds", "Time to finish (min)", "Own cost ($)", "Ticket cost ($)", "Watchdog flags", "Answers changed (%)"];
-const statsRow = (s: Stats) => [s.done, pc(s.firstPassRate), one(s.meanRework), mins(s.medianCycleMs), usd(s.ownCostPerDoneMicros), usd(s.costPerDoneMicros), s.watchdogFlags, pc(s.overrideShare)];
+const statsCsvRow = (s: Stats) => [s.done, pc(s.firstPassRate), one(s.meanRework), mins(s.medianCycleMs), usd(s.ownCostPerDoneMicros), usd(s.costPerDoneMicros), s.watchdogFlags, pc(s.overrideShare)];
 
 export function rolesCsv(d: Scorecard, showAgents: boolean): string {
   return showAgents
-    ? buildCsv(["Agent", "Role", ...STATS_HEAD], d.byAgent.map((a) => [a.name, label(a.role), ...statsRow(a)]))
-    : buildCsv(["Role", "Agents", ...STATS_HEAD], d.byRole.map((r) => [label(r.role), r.agents, ...statsRow(r)]));
+    ? buildCsv(["Agent", "Role", ...STATS_HEAD], d.byAgent.map((a) => [a.name, label(a.role), ...statsCsvRow(a)]))
+    : buildCsv(["Role", "Agents", ...STATS_HEAD], d.byRole.map((r) => [label(r.role), r.agents, ...statsCsvRow(r)]));
 }
 
 export function handoffsCsv(d: Scorecard): string {
