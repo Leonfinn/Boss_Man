@@ -81,15 +81,27 @@ export async function settledCardWake(db: Db, w: { companyId: string; agentId: s
 }
 
 /**
- * The lines a starting card wake opens with for each card it names that is already settled (BOS-3558), so the run doesn't
- * ask for an answer: "Already settled by <who>: <answer>".
+ * What a starting card wake tells its run about cards that are already settled (BOS-3558), so the run is never asked for an
+ * answer: one line per settled card, "Already settled (decision <id>) by <who>: <answer>", and the note with each paragraph
+ * that asks about a settled card taken out. Other paragraphs (other work, or a card still open) stay as they were.
  */
-export async function settledCardLines(db: Db, w: { companyId: string; reason: string; note: string | null }): Promise<string[]> {
-  if (!CARD_WAKE_REASONS.includes(w.reason)) return [];
+export async function settledCardView(db: Db, w: { companyId: string; reason: string; note: string | null }): Promise<{ lines: string[]; note: string | null }> {
+  const same = { lines: [], note: w.note };
+  if (!CARD_WAKE_REASONS.includes(w.reason)) return same;
   const ids = cardsNamedBy(w.note);
-  if (!ids.length) return [];
+  if (!ids.length) return same;
   const { settled } = await settledCards(db, w.companyId, ids);
-  return settled.map((c) => `Already settled (decision ${c.id}) by ${c.by}: ${c.answer ?? "closed without an answer"}. Do not answer it again; read it with the decisions tool only if you need to.`);
+  if (!settled.length) return same;
+  const done = new Set(settled.map((c) => c.id));
+  // A paragraph is taken out only when every card it names is settled; one that names a card still open stays whole.
+  const kept = (w.note ?? "").split(/\n\s*\n/).filter((p) => {
+    const named = cardsNamedBy(p);
+    return !(named.length && named.every((id) => done.has(id)));
+  });
+  return {
+    lines: settled.map((c) => `Already settled (decision ${c.id}) by ${c.by}: ${c.answer ?? "closed without an answer"}. Do not answer it again; read it with the decisions tool only if you need to.`),
+    note: kept.length ? kept.join("\n\n") : null,
+  };
 }
 
 /**

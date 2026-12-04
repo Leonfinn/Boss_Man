@@ -115,6 +115,8 @@ describe("a card's wakes go when the card is answered (BOS-3558)", () => {
     expect(start).toBeDefined();
     expect(start!.prompt).toContain(`Already settled (decision ${d.id}) by CEO: Yes.`);
     expect(start!.prompt.indexOf("Already settled")).toBeLessThan(start!.prompt.indexOf("The owner also asked how the build is going."));
+    // The other work still starts; the settled card's request is gone, so nothing asks for an answer.
+    expect(start!.prompt).not.toContain("A team question is waiting for you");
   });
 });
 
