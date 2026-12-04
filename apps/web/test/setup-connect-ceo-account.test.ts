@@ -14,6 +14,7 @@ vi.mock("../src/api", () => ({
   },
 }));
 const { runConnect } = await import("../src/pages/SetupClaude");
+const { theCeoAccountInUse } = await import("../src/pages/SetupClaude");
 
 const ollama = CONNECT_OPTIONS.find((o) => o.provider === "ollama" && o.secret)!;
 const company = (fundingSourceId: string | null): Company => ({ id: "c1", name: "App Co", mission: "m", paused: false, agents: [{ id: "a1", companyId: "c1", name: "CEO", role: "ceo", agentKind: "claude", model: null, fundingSourceId, paused: false, starred: false, duty: null }] });
@@ -32,5 +33,25 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
     const msg = await runConnect(ollama as never, company(null), "key", { sourceId: "new" }, {});
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
     expect(msg).toContain("pays for the CEO");
+  });
+});
+
+// BOS-3587, criterion 3: the "Connected" line names the CEO's real account, and stops naming it once the account or
+// its key is removed. A key-less source is one whose secretId is no longer in the stored secrets.
+describe("the Connected line names the CEO's real account (BOS-3587)", () => {
+  const plan = { id: "claude", name: "App Co Claude plan", secretId: null };
+  const apiKey = { id: "ollama", name: "App Co Ollama Cloud", secretId: "s2" };
+  it("names the account the CEO is paid from while it is there", () => {
+    expect(theCeoAccountInUse("claude", [plan, apiKey], new Set())).toBe("App Co Claude plan");
+    expect(theCeoAccountInUse("ollama", [plan, apiKey], new Set(["s2"]))).toBe("App Co Ollama Cloud");
+  });
+  it("stops naming an account once its key is removed", () => {
+    expect(theCeoAccountInUse("ollama", [plan, apiKey], new Set())).toBeNull();
+  });
+  it("stops naming an account once the account itself is removed", () => {
+    expect(theCeoAccountInUse("gone", [plan], new Set())).toBeNull();
+  });
+  it("names nothing when the CEO has no account", () => {
+    expect(theCeoAccountInUse(null, [plan, apiKey], new Set(["s2"]))).toBeNull();
   });
 });

@@ -90,6 +90,24 @@ export async function keepCeoAccount(ceo: { fundingSourceId: string | null }, ne
 }
 
 /**
+ * BOS-3587: the name the connect step's "Connected" line gives as paying for the CEO, or null when there is none to
+ * name. It is the CEO's funding source, but only while that source still exists (an account removed stops being named
+ * because the source is gone) and its key is still stored (a key removed stops being named; a plan signed in to in
+ * its own tool has no secretId, so it keeps being named). This is the same source the Agents page shows for the CEO.
+ */
+export function theCeoAccountInUse(
+  ceoSourceId: string | null | undefined,
+  sources: Array<{ id: string; name?: string; secretId?: string | null }>,
+  secretIds: Set<string>,
+): string | null {
+  if (!ceoSourceId) return null;
+  const source = sources.find((s) => s.id === ceoSourceId);
+  if (!source?.name) return null;
+  if (source.secretId && !secretIds.has(source.secretId)) return null;
+  return source.name;
+}
+
+/**
  * Makes a plan the CEO runs on, for a row whose plan is signed in to in its own tool (BOS-2815): a subscription
  * funding source for that provider, used again if the company already has one, then the CEO's link. No value is
  * pasted here, so this is the one pick step 7 offers for a plan row instead of the full funding form.
@@ -315,6 +333,8 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
 export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; onChanged: () => void; onSaved: (secretId: string, optionId: string) => void }) {
   const grants = usePoll((signal) => api<Grant[]>(`/api/companies/${company.id}/grants`, { signal }), 30_000, `setup-connect-grants-${company.id}`);
   const sources = usePoll((signal) => api<Array<{ id: string; name?: string; secretId?: string | null }>>("/api/funding-sources", { signal }), 30_000, "setup-sources");
+  // The stored keys, so the CEO's account is named only while the key it runs on is still there (BOS-3587).
+  const secrets = usePoll((signal) => api<Array<{ id: string }>>("/api/secrets", { signal }), 30_000, `setup-secrets-${company.id}`);
   const [open, setOpen] = useState<string | null>(null);
   // Only once both loads have answered: an error answer is not a list, and must not crash the step.
   if (grants.data === null) return <Loader label="Loading what your agents can connect to" size={16} />;
@@ -327,15 +347,17 @@ export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; 
   for (const g of grants.data) if (g.secretId) known[`env:${g.envName}`] = g.secretId;
   for (const s of sourceList) if (s.secretId) known[s.secretId] = s.id;
   const name = (o: ConnectOption) => o.name;
-  // The account the Agents page shows for the CEO (its funding source), named only while that source still exists.
+  // The account the Agents page shows for the CEO (its funding source), named only while that source still exists and
+  // still has its key. A plan signed in to in its own tool has no key, so it is named with no secretId (BOS-3587).
+  const secretIds = new Set((Array.isArray(secrets.data) ? secrets.data : []).map((s) => s.id));
   const ceoSourceId = company.agents.find((a) => a.role === "ceo")?.fundingSourceId;
-  const ceoSource = ceoSourceId ? (sourceList as Array<{ id: string; name?: string }>).find((s) => s.id === ceoSourceId) : undefined;
+  const ceoAccountInUse = theCeoAccountInUse(ceoSourceId, sourceList, secretIds);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {saved && (
         <p role="status">
           <span className="tag green">Connected</span> Your agents can run on {name(saved)}.{" "}
-          {ceoSource?.name ? `The CEO is paid from ${ceoSource.name}.` : "No account pays for the CEO yet; choose one on the \"What pays for the CEO\" step."} To change it, use <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>.
+          {ceoAccountInUse ? `The CEO is paid from ${ceoAccountInUse}.` : "No account pays for the CEO yet; choose one on the \"What pays for the CEO\" step."} To change it, use <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>.
         </p>
       )}
       <ConnectList options={CONNECT_OPTIONS} open={open} company={company} known={known} onPick={(id) => setOpen(open === id ? null : id)} onSaved={(a, b) => { onSaved(a, b); onChanged(); }} />
