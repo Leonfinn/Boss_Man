@@ -153,7 +153,7 @@ export const OWNER_CONTROLS = {
   // The Merge queue page's two views (BOS-1174).
   // Below three recently finished checks, "Show N more" opens the rest (BOS-1239).
   // BOS-2473: Merge history's CSV of the rows shown.
-  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Download CSV"],
+  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Stop this merge", "Download CSV"],
   Roadmap: [
     "Save", "Delete", "Add a milestone", "Add", "Cancel", "Mark done", "Remove", "Reopen", "Add objective", "Milestones", "Change", "Download CSV",
     // BOS-2581: the "CEO manages at risk" switch on a milestone, and for all of a company's milestones.

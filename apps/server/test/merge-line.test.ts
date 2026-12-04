@@ -235,7 +235,8 @@ describe("recordCancelled (BOS-3542)", () => {
     expect(rows[1]!.summary).toBe(`Merge line: the merge attempt was stopped by ${sayWho}; it gave up its place in line`);
     expect(await leftLineSince(c.db, t.id, begun)).toBe(true);
     // A fresh attempt begun after the stop is not ended by it.
-    expect(await leftLineSince(c.db, t.id, new Date(Date.now() + 1_000))).toBe(false);
+    const later = new Date(begun.getTime() + 60 * 60_000);
+    expect(await leftLineSince(c.db, t.id, later)).toBe(false);
   });
 
   it("still writes the row when the line's last row says the ticket is not in it (an adopted merge writes no attempt row), so the stop is never dropped", async () => {
