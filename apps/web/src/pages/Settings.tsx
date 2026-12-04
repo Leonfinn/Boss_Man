@@ -6,6 +6,7 @@ import { CompanyReviews } from "../components/ReviewPolicy";
 
 import { Section, useAction } from "./settings/shared";
 import { PurposeSetting } from "./settings/Purpose";
+import { RecommendedSetup } from "./settings/RecommendedSetup";
 import { Runner } from "./settings/Runner";
 import { Credentials } from "./settings/Credentials";
 import { ToolServers, DeployTargets, PenpotSettings } from "./settings/Tools";
@@ -119,6 +120,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
         jump: [
           { id: "purpose-h", label: "Purpose" },
           { id: "purpose-toggles-h", label: "Toggles" },
+          { id: "recommended-setup-h", label: "Recommended setup" },
         ],
       },
     ],
@@ -313,6 +315,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
     company: company ? (
       <div key={company.id} style={{ display: "contents" }}>
         <PurposeSetting company={company} onChanged={onChanged} />
+        <RecommendedSetup company={company} onChanged={onChanged} />
       </div>
     ) : (
       line

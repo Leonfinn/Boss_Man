@@ -7,6 +7,8 @@
 //  - an agent hired before the change keeps its instructions and skills;
 //  - a new project brief starts with the starter lessons.
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { AGENT_TEMPLATES, CEO_TEMPLATE, STARTER_LESSONS, STARTER_RULES_ALL, STARTER_RULES_CODE, type RunnerCommand } from "@boss-man/shared";
@@ -255,6 +257,31 @@ describe("the text every company reads (BOS-3259)", () => {
     // The product's own refusal names the same two facts, so the skill does not drift from it.
     expect(MERGED_BLOCKED_REFUSAL).toMatch(/never waits in Blocked/);
     expect(MERGED_BLOCKED_REFUSAL).toMatch(/state watching with watching_for/);
+  });
+
+  it("the gate-fault skill sends its worker readers to the CEO or a manager for the fixesMergeCheck mark (BOS-3427)", () => {
+    const skill = builtinSkill("environment-gate-failures")!;
+    // Both templates are workers: update_ticket refuses fixesMergeCheck from non-managers.
+    expect(skill.templates).toEqual(["senior-infra", "scrum-master"]);
+    const step4 = textOf("environment-gate-failures").split("\n").find((l) => l.startsWith("4. "))!;
+    expect(step4).toMatch(/Ask the CEO or a manager/);
+    expect(step4).not.toMatch(/on create_ticket/);
+    expect(step4).toMatch(/refused/);
+  });
+
+  it("the skill's claim matches the server: update_ticket refuses fixesMergeCheck from a non-manager, create_ticket has no such input (BOS-3427)", () => {
+    const src = readFileSync(fileURLToPath(new URL("../src/mcp-tickets.ts", import.meta.url)), "utf8");
+    const tool = (name: string, next: string) => src.slice(src.indexOf(`"${name}",`), src.indexOf(`"${next}",`));
+    // create_ticket exposes no fixesMergeCheck input, so a worker cannot set the mark there.
+    const create = tool("create_ticket", "schedule_check");
+    expect(create.length).toBeGreaterThan(1000);
+    expect(create).not.toMatch(/fixesMergeCheck/);
+    // update_ticket counts fixesMergeCheck as a change that only a manager (or the narrow own-assignee cases, which exclude it) may make.
+    const update = tool("update_ticket", "set_ticket_state");
+    expect(update).toMatch(/otherChange = [^\n]*fixesMergeCheck !== undefined/);
+    expect(update).toMatch(/setupOnly = [^\n]*fixesMergeCheck === undefined/);
+    expect(update).toMatch(/featureOnly = [^\n]*fixesMergeCheck === undefined/);
+    expect(update).toMatch(/if \(!manager && !featureOnly && !setupOnly && \(otherChange[^\n]*Only your company's CEO or a manager can reorganise tickets/);
   });
 
   it("the shared gate-fault skill teaches the fixesMergeCheck mark, not hand-made waits-on links", () => {

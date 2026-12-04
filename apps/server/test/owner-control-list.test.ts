@@ -188,6 +188,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/KeyboardShortcuts.tsx": "Account",
   "pages/settings/Watchdog.tsx": "Watchdog",
   "pages/settings/Purpose.tsx": "Settings",
+  "pages/settings/RecommendedSetup.tsx": "Settings",
   "pages/settings/shared.tsx": "Any screen",
   "pages/Setup.tsx": "Setup",
   "pages/SetupClaude.tsx": "Setup",
@@ -256,6 +257,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>SecondOpinionSetting": "Permissions",
   "pages/Settings.tsx>Watchdog": "Watchdog",
   "pages/Settings.tsx>PurposeSetting": "Settings",
+  "pages/Settings.tsx>RecommendedSetup": "Settings",
   "pages/Settings.tsx>WorkflowRetros": "Team and CEO",
   "pages/Settings.tsx>Chapters": "Team and CEO",
 };

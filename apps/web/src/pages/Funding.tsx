@@ -225,11 +225,20 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
       </ul>
     </div>
   );
+  // A run with tokens and no cost row (an unpriced model) is counted by the card's day bars but not by this cost-row
+  // split, so it must not read as "Not used" while the chart above shows runs (BOS-3377): say the cost was not counted.
+  const runsThisWeek = s.daily.reduce((n, d) => n + d.runs, 0);
   return (
     <details className="weeks">
       <summary>Who used it, last 7 days</summary>
       {w.totalTokens <= 0 && w.totalMicros <= 0 ? (
-        <span className="muted">Not used in the last 7 days</span>
+        runsThisWeek > 0 ? (
+          <span className="muted">
+            {runsThisWeek} run{runsThisWeek === 1 ? "" : "s"} in the last 7 days, but no cost recorded for them (no price known for the model).
+          </span>
+        ) : (
+          <span className="muted">Not used in the last 7 days</span>
+        )
       ) : (
         <>
           <span className="muted">Shares are of {w.totalMicros > 0 ? "spend" : "tokens"}.</span>
@@ -645,6 +654,11 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
                     <td>{b.policy.windowKind.replace(/_/g, " ")}</td>
                     <td className="mono" style={{ color: b.status.state === "ok" ? undefined : "var(--amber-ink)" }}>
                       {usd(b.status.usedMicros)} / {usd(b.status.limitMicros)} · {pct(b.status.fractionUsed)}
+                      {b.status.unpriced && b.status.unpriced.runs > 0 && (
+                        <div className="muted" style={{ fontSize: 12, color: "var(--amber-ink)", marginTop: 2 }}>
+                          Not measurable for {b.status.unpriced.runs} {b.status.unpriced.runs === 1 ? "run" : "runs"}: no price known for {b.status.unpriced.models.join(", ") || "a model"}, so their cost isn't counted.
+                        </div>
+                      )}
                     </td>
                     <td>{b.policy.onLimit === "pause" ? "Pause" : "Ask me"}</td>
                   </tr>

@@ -2,7 +2,7 @@
 // and every move it makes. Rounds 8-12 closed one route at a time; this is the data layer, so a new
 // tool or service can't reopen the hole by forgetting its own check.
 import { and, eq, sql } from "drizzle-orm";
-import { SYSTEM_STATES, unreportedAfterMerge } from "@boss-man/shared";
+import { SYSTEM_STATES, criterionText, longWatchIndexes, readCriteria, readVerdicts, unreportedAfterMerge, watchPhrase } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, engagements, tickets, ticketDependencies } from "../db/schema.js";
 import { remergePending } from "./merge-line-conflicts.js";
@@ -29,6 +29,33 @@ export function ticketBlockerFinished(d: { ticketState: string | null; mergeComm
 }
 
 export { ticketBlockerOpenSql } from "./blocker-sql.js";
+
+/** BOS-3480: the longest an "until done" reason may be, and the one place the refusal reads. */
+export const UNTIL_REASON_MAX = 240;
+
+/** BOS-3480: the refusal for an "until done" link to a ticket with a long after-merge watch and no reason, or null. */
+export async function doneLinkRefusal(db: Db, blockerTicketId: string, until: "merged" | "done" | undefined, reason: string | null | undefined): Promise<string | null> {
+  if (until !== "done" || reason?.trim()) return null;
+  const watch = await afterMergeWatchOn(db, blockerTicketId);
+  return watch ? `That ticket has an after-merge watch ("${watch}"), so waiting on it until done holds this ticket for the whole watch. Wait until merged (the default) instead, or if the wait must last until done, give an until reason: one line on why.` : null;
+}
+
+/**
+ * BOS-3480: the watch that keeps a ticket from being done long after it merges, or null. A ticket not done whose own
+ * after-merge criteria name a watch of a day or more (or a future event) and have no reported result yet; a check ticket
+ * (checksTicketId) is its watch, so any criterion of it that names one counts. Waiting on it "until done" holds the
+ * waiting ticket for the whole watch, which is almost never what "after this lands" means (the Gemini plan sat behind a
+ * 7-day watch on 3 Dec).
+ */
+export async function afterMergeWatchOn(db: Db, ticketId: string): Promise<string | null> {
+  const [t] = await db.select({ state: tickets.systemState, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, checks: tickets.checksTicketId }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t || t.state === "done") return null;
+  const criteria = readCriteria(t.criteria);
+  const verdicts = readVerdicts(criteria, t.note);
+  const open = (i: number) => !verdicts[i]?.verdict;
+  const hits = t.checks ? criteria.flatMap((c, i) => (watchPhrase(criterionText(c)) && open(i) ? [i] : [])) : longWatchIndexes(criteria).filter(open);
+  return hits.length ? (watchPhrase(criterionText(criteria[hits[0]!]!)) ?? "a watch") : null;
+}
 
 export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: string | null };
 
@@ -120,8 +147,10 @@ export type DependencyWrite = {
   blockerDecisionId?: string | null;
   blockerEngagementId?: string | null;
   actor: LinkActor;
-  /** For a ticket blocker: finished when it is merged or when it is done (BOS-989). Default done, as links always were. */
+  /** For a ticket blocker: finished when it is merged or when it is done (BOS-989). BOS-3480: default merged, for every tool. */
   until?: "merged" | "done";
+  /** BOS-3480: one line on why an "until done" link is needed; required for a blocker with an after-merge watch of a day or more. */
+  untilReason?: string | null;
   /** Move the blocked ticket to blocked in the same call (a decision or a loop guard holding it). */
   hold?: boolean;
   now?: () => Date;
@@ -177,7 +206,8 @@ export async function addTicketDependency(db: Db, input: DependencyWrite) {
       blockerTicketId: input.blockerTicketId ?? null,
       blockerDecisionId: input.blockerDecisionId ?? null,
       blockerEngagementId: input.blockerEngagementId ?? null,
-      until: input.blockerTicketId ? (input.until ?? "done") : "done",
+      until: input.blockerTicketId ? (input.until ?? "merged") : "done",
+      untilReason: input.blockerTicketId && input.until === "done" ? (input.untilReason?.trim() || null) : null,
     })
     .returning();
   if (input.hold) {

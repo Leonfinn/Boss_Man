@@ -44,6 +44,7 @@ import { PAGE_DEFAULT } from "./services/list-page.js";
 import { DeployError, liveTagOf, type deploysService } from "./services/deploys.js";
 import { linkHold, releaseHold, type OwnerHold } from "./services/owner-holds.js";
 import { RunError, runOriginQuery, type runsService } from "./services/runs.js";
+import { wakeLines, wakeReasonOf, wakeSummary } from "./services/run-wakes.js";
 import { holdView } from "./services/review-holds.js";
 import { cardIdInput, resolveCardId, resolveReplacedBy } from "./services/card-id.js";
 import { openReviewLines } from "./services/review-kinds.js";
@@ -92,6 +93,7 @@ import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
+import { registerCompanySettings } from "./mcp-company-settings.js";
 import type { Embedder } from "./services/wiki-semantic.js";
 
 export { TREE_REASON, TREE_ROOT_LINE };
@@ -271,6 +273,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerSecurityAlert(server, db, services.githubWatch, scope);
   registerGithubReply(server, services.githubWatch, scope);
   registerPermissionReport(server, db, scope);
+  registerCompanySettings(server, db, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   return server;
 }
@@ -678,7 +681,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "submit_plan",
     {
-      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
+      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Straight after it, put the outcome-first-design skill's Outcome check block, starting with a line \"Outcome: When this works, the owner …\" (or \"Outcome: no visible change\" for a change the owner does not see): it is refused without that line too. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
       inputSchema: { ticketId: z.string().uuid(), plan: z.string().min(1).max(40000) },
     },
     async ({ ticketId, plan }) => {
@@ -948,9 +951,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "runs",
     {
       description:
-        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass offset to page through the rest: the next 100 rows start at the offset the list gave. Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets.",
+        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass offset to page through the rest: the next 100 rows start at the offset the list gave. Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets. History rows also carry wakeReason (why the run was woken, for runs on a ticket too) and changedAnything (true when the run's own records show a ticket move, reply, nudge, card, commit, wiki write, check request or review; false when it only looked; null when it has no reading). action wakes (CEO and Data & Analytics agent, read-only, BOS-3441): the wake rows of the window (reason, status, status reason, agent, ticket, created, run id; same from/to as history, default the last 7 days; limit up to 500, offset to page) and summary: per agent and wake reason, the ended runs, how many changed something, how many changed nothing, the cost in costMicros and nothingShare (changed nothing over the runs with a reading). looksLikeCheck is true when there are at least 10 readings and 9 in 10 changed nothing: such a wake is a check and moves into code.",
       inputSchema: {
-        action: z.enum(["list", "message", "stop", "history", "cost"]),
+        action: z.enum(["list", "message", "stop", "history", "cost", "wakes"]),
         from: z.string().max(40).optional(),
         to: z.string().max(40).optional(),
         limit: z.number().int().min(1).max(500).optional(),
@@ -977,15 +980,26 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           throw err;
         }
       }
-      if (input.action === "history") {
+      if (input.action === "history" || input.action === "wakes") {
         if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read finished runs.");
         const to = input.to ? new Date(input.to) : new Date();
         const from = input.from ? new Date(input.from) : new Date(to.getTime() - 7 * 86_400_000);
         if (Number.isNaN(to.getTime()) || Number.isNaN(from.getTime())) return fail("from and to must be dates, such as 2026-11-01 or 2026-11-01T00:00:00Z.");
         if (from >= to) return fail("from must be before to.");
         if (to.getTime() - from.getTime() > 14 * 86_400_000) return fail("Ask for at most 14 days at a time.");
+        if (input.action === "wakes") {
+          // BOS-3441: why agents were woken, and which wakes led to a run that changed something. Read-only.
+          const ref = await refsOf(db, scope.companyId);
+          const [lines, summary] = await Promise.all([wakeLines(db, scope.companyId, from, to, input.limit ?? 200, input.offset ?? 0), wakeSummary(db, scope.companyId, from, to)]);
+          return text(JSON.stringify({
+            from: from.toISOString(),
+            to: to.toISOString(),
+            wakes: lines.map(({ ticketNumber, ...w }) => ({ ...w, ticket: ticketNumber == null ? null : ref({ number: ticketNumber }).ref })),
+            summary,
+          }));
+        }
         const rows = await db
-          .select({ id: runsTable.id, agent: agents.name, number: tickets.number, origin: runsTable.origin, model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, costCheck: runsTable.costCheck })
+          .select({ id: runsTable.id, agent: agents.name, number: tickets.number, origin: runsTable.origin, wakeReason: wakeReasonOf(), changedAnything: runsTable.changedAnything, model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, costCheck: runsTable.costCheck })
           .from(runsTable)
           .leftJoin(agents, eq(agents.id, runsTable.agentId))
           .leftJoin(tickets, eq(tickets.id, runsTable.ticketId))
@@ -1881,12 +1895,20 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
 
   server.registerTool(
     "link_tickets",
-    { description: "Make one ticket wait on another: ticketId can't start until waitsOnTicketId is done.", inputSchema: { ticketId: z.string().uuid(), waitsOnTicketId: z.string().uuid() } },
-    async ({ ticketId, waitsOnTicketId }) => {
+    {
+      description: "Make one ticket wait on another: ticketId can't start until waitsOnTicketId is merged on main (the default, the same as create_ticket and update_ticket waitsOn), or until it is done with until \"done\". A ticket with an after-merge watch of a day or more is done only when the watch ends, so waiting on it until done needs untilReason (one line, kept on the link); the waiting ticket's assignee is woken once when the other ticket merges, to confirm it still needs done.",
+      inputSchema: {
+        ticketId: z.string().uuid(),
+        waitsOnTicketId: z.string().uuid(),
+        until: z.enum(["merged", "done"]).optional().describe("When the wait ends: the other ticket's merge on main (merged, the default) or its done state (done)."),
+        untilReason: z.string().trim().min(1).max(240).optional().describe("With until done: one line on why the wait must last until done. Required when the other ticket has an after-merge watch of a day or more."),
+      },
+    },
+    async ({ ticketId, waitsOnTicketId, until, untilReason }) => {
       if (!(await ownTicket(ticketId))) return fail("No such ticket in this company.");
       try {
-        await work.addDependency(ticketId, { ticketId: waitsOnTicketId }, scope.agentId);
-        return text(`#/tickets/${ticketId} now waits on #/tickets/${waitsOnTicketId}.`);
+        const dep = await work.addDependency(ticketId, { ticketId: waitsOnTicketId, until, untilReason }, scope.agentId);
+        return text(`#/tickets/${ticketId} now waits on #/tickets/${waitsOnTicketId} until it is ${dep.until}.`);
       } catch (err) {
         return workFail(err);
       }
