@@ -70,6 +70,66 @@ function insideFixedDate(code, index) {
   return /^["'`]\s*\)/.test(after);
 }
 
+/** True when the literal at `index` is the `T00:00:00Z` of a `new Date(`${day}T00:00:00Z`)` that is then pinned with `vi.setSystemTime`. */
+function insidePinned(systemTime, index) {
+  const lineStart = systemTime.lastIndexOf("\n", index) + 1;
+  const before = systemTime.slice(lineStart, index);
+  const m = /new Date\s*\(\s*String\.raw`$/.exec(before);
+  if (!m) return false;
+  const after = systemTime.slice(index + 10);
+  return /^T00:00:00(?:\.000)?Z`\s*\)/.test(after);
+}
+
+/**
+ * The line ranges a file passes to `vi.setSystemTime` (or the test's own `setNow`), so a literal date inside one is the
+ * test's pinned clock, not "today". Brace-depth aware: `setSystemTime(new Date(`${day}T00:00:00Z`))`, and a date assigned
+ * to a `const` the same call uses, are both the pinned instant.
+ */
+function pinnedRanges(code) {
+  const spans = [];
+  const re = /vi\.setSystemTime\s*\(|\.setNow\s*\(|setSystemTime\s*\(/g;
+  let m;
+  while ((m = re.exec(code))) {
+    let depth = 0;
+    let end = code.length;
+    for (let i = m.index + m[0].length - 1; i < code.length; i++) {
+      const c = code[i];
+      if (c === "(") depth++;
+      else if (c === ")") {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    spans.push(code.slice(m.index, end));
+  }
+  return spans;
+}
+
+/**
+ * The starts of the file's fake-clock setup and teardown. The guard does not read TypeScript types, so a type-only use
+ * (`Date` in a signature, `Promise<void>`) can look like a clock read; between these two a file's dates are the test's own.
+ * The window ends at `vi.useRealTimers()` when the file calls it in a teardown, or at the end of the test body otherwise.
+ */
+function fakeClockRanges(code) {
+  const spans = [];
+  let from = 0;
+  while (from < code.length) {
+    const startMatch = /vi\.useFakeTimers\s*\(/.exec(code.slice(from));
+    if (!startMatch) break;
+    const start = from + startMatch.index;
+    const rest = code.slice(start);
+    const real = /\bvi\.useRealTimers\s*\(\s*\)/.exec(rest);
+    const end = real ? start + real.index + real[0].length : code.length;
+    spans.push(code.slice(start, end));
+    from = end;
+  }
+  return spans;
+}
+
+
 /**
  * The hits in one file's source: a literal date today or within the window, in a file that reads the real clock.
  * @returns {Array<{ line: number, date: string }>}
@@ -82,6 +142,8 @@ export function scanSource(src, { today, days = WINDOW_DAYS } = {}) {
   const code = stripComments(src);
   const codeLines = code.split("\n");
   const sourceLines = src.split("\n");
+  const pinned = pinnedRanges(code);
+  const fake = fakeClockRanges(code);
   const hits = [];
   let offset = 0;
   for (let i = 0; i < codeLines.length; i++) {
@@ -96,6 +158,8 @@ export function scanSource(src, { today, days = WINDOW_DAYS } = {}) {
         const at = Date.parse(`${m[0]}T12:00:00Z`);
         if (Number.isNaN(at) || at < from || at > to) continue;
         if (insideFixedDate(code, offset + m.index)) continue;
+        if (pinned.some((span) => insidePinned(span, span.indexOf(m[0])))) continue;
+        if (fake.some((span) => span.includes(m[0]))) continue;
         hits.push({ line: i + 1, date: m[0] });
       }
     }

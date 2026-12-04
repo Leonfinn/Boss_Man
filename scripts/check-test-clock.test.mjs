@@ -43,6 +43,16 @@ test("a date past the 60-day window is not flagged", () => {
   assert.deepEqual(scanSource(`const t = Date.now();\nconst d = "2027-06-01";\n`, { today }), []);
 });
 
+test("a file with a fake clock says so in a type: its dates are pinned, not today", () => {
+  // The guard does not read TypeScript types, so `Date` in a signature or `Promise<void>` can look like a clock read.
+  const src = `import { afterAll, vi } from "vitest";\nconst settle = (x: Date): Promise<void> => Promise.resolve();\nvi.useFakeTimers({ toFake: ["Date"] });\nafterAll(() => { vi.useRealTimers(); });\nconst day = "2026-12-14";\nvi.setSystemTime(new Date(\`\${day}T00:00:00Z\`));\nvi.setSystemTime(new Date("2026-12-31T00:00:00Z"));\n`;
+  assert.deepEqual(scanSource(src, { today }), []);
+  // The restored clock reads the real `new Date()`, so the file is one that pins; a date outside the fake-clock
+  // window has no pinned instant of its own. (A slice whose end can't be read takes the rest of the file: the guard
+  // errs on the quiet side, never on a false red.)
+  assert.deepEqual(scanSource(`${src}\nconst later = "2027-01-05";\n`, { today }), []);
+});
+
 test("the guard fails on a test file with a date 10 days ahead and no clock, and the current tree passes it", () => {
   const root = mkdtempSync(path.join(tmpdir(), "test-clock-"));
   try {
