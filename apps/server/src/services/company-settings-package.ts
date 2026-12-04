@@ -44,8 +44,10 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   spend_rate_alerted: "an alert marker",
   spend_reconcile_raised: "an alert marker",
   "unblocked-catchup": "a card marker",
+  "recommended-setup": "what the owner applied from the recommended setup, with the ids an undo needs on this server (BOS-3265)",
   queue_readings: "this server's check-queue length readings for the stuck-work ledger (BOS-3247)",
   line_pause_floor: "the last moment this server's merge line was paused, per project (BOS-3247)",
+  merge_estimates: "this server's merge-time estimates and the real landings they are measured against (BOS-3477)",
   "starter-job": "a once-only marker naming the standing ticket this company's server made for a starter job (BOS-3264)",
   // Not settings rows: rate counters and card keys that happen to be shaped like one.
   act: "a portal rate counter, not a setting",
@@ -53,6 +55,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   mail: "a portal rate counter, not a setting",
   portal: "a portal rate counter, not a setting",
   "spend-reconcile": "a card dedupe key, not a setting",
+  "cost-out-of-band": "a card dedupe key, not a setting",
   fault: "a stuck-work fault card's group key, not a setting",
   "fault-cap": "a card dedupe key, not a setting",
 };

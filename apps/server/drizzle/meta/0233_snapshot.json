@@ -1,5 +1,5 @@
 {
-  "id": "9ee0ae9a-cb9e-461e-a210-03509746883a",
+  "id": "ef6c2df9-b99f-4b60-a32d-21e4d9e2736c",
   "prevId": "5a023f1e-e92b-4e52-bad2-787622b5fefd",
   "version": "7",
   "dialect": "postgresql",
@@ -5313,18 +5313,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
-        },
-        "signin_state": {
-          "name": "signin_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "signin_checked_at": {
-          "name": "signin_checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_at": {
           "name": "created_at",
@@ -11711,6 +11699,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'done'"
+        },
+        "until_reason": {
+          "name": "until_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "done_confirm_woken_at": {
+          "name": "done_confirm_woken_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -15164,8 +15164,7 @@
         "gateway",
         "openrouter",
         "ollama",
-        "synthetic",
-        "google"
+        "synthetic"
       ]
     },
     "public.quota_overage_mode": {

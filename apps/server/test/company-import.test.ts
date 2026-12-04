@@ -506,11 +506,11 @@ describe("deploy targets and permission rules in a package (BOS-2169)", () => {
     const enabledOf = async (companyId: string) => ((await req("GET", `/api/companies/${companyId}/watchdog`)).json() as { settings: { enabled: boolean } }).settings.enabled;
     const exportOf = async (companyId: string) => unzipSync(new Uint8Array((await req("GET", `/api/companies/${companyId}/export`)).rawPayload));
 
-    // A new company starts with the watchdog on, and its export carries that switch.
+    // A new company starts with the watchdog on, and its export carries that switch (and, since BOS-3464, its limits).
     const { company } = (await req("POST", "/api/companies", { name: "Watched Co" })).json() as { company: { id: string } };
     expect(await enabledOf(company.id)).toBe(true);
     const files = await exportOf(company.id);
-    expect(JSON.parse(strFromU8(files["company.json"]!)).watchdog).toEqual({ enabled: true });
+    expect(JSON.parse(strFromU8(files["company.json"]!)).watchdog).toMatchObject({ enabled: true });
 
     // A package whose owner switched it off imports with it on, and the checklist says so in plain words.
     const co = JSON.parse(strFromU8(files["company.json"]!));
@@ -566,6 +566,7 @@ describe("screenExtras, the pure rule behind the preview and the import (BOS-246
     deployTargets: [],
     permissionRules: [],
     settings: {},
+    agentNotes: { keep: [], skipped: [], problem: null },
     wiki: [],
     tickets: [],
     notes: [],

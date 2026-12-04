@@ -767,6 +767,10 @@ export const ticketDependencies = pgTable(
     blockerDecisionId: uuid("blocker_decision_id").references(() => decisions.id, { onDelete: "cascade" }),
     /** When a ticket blocker counts as finished: its merge commit on main ("merged") or its done state ("done", BOS-989). */
     until: text("until", { enum: ["merged", "done"] }).notNull().default("done"),
+    /** BOS-3480: why an "until done" link waits on a ticket with an after-merge watch of a day or more (one line). */
+    untilReason: text("until_reason"),
+    /** BOS-3480: when the waiting ticket's assignee was woken once, at the blocker's merge, to confirm an "until done" link. */
+    doneConfirmWokenAt: timestamp("done_confirm_woken_at", { withTimezone: true }),
   },
   (t) => [
     check(

@@ -25,6 +25,7 @@ import { assetPathOf, PRECOMPRESSED_SUFFIX_LIST } from "@boss-man/shared";
 import { gitHostService } from "./services/git-hosts.js";
 import { setupService } from "./services/setup.js";
 import { starterJobsService } from "./services/starter-jobs.js";
+import { recommendedSetupService } from "./services/recommended-setup.js";
 import { mergeToggles, presetChangeLine } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
 import { runnersService } from "./services/runners.js";
@@ -43,6 +44,7 @@ import { createErrorBuffer, logCompany, logMessage } from "./services/error-buff
 import { serverStatusService } from "./services/server-status.js";
 import { WRAP_LINE } from "./services/watch-triggers.js";
 import { failuresForStatus } from "./services/merge-failures.js";
+import { estimateStatus, mergeEstimateService } from "./services/merge-estimates.js";
 import { raiseCostAlert, raiseUnpricedAlert } from "./services/cost-check.js";
 import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons.js";
 import { probeColours } from "./services/bluegreen.js";
@@ -759,12 +761,15 @@ export async function buildApp(opts: AppOptions) {
     if (!launcher && !env) return null;
     return netguardAllowReport({ launcher, env, ...(await launch.ownAllows()) });
   };
+  // BOS-3477: the merge line's "last one expected by" time against what really landed (merge-estimates.ts).
+  const mergeEstimates = mergeEstimateService(db);
   const serverStatus = serverStatusService(db, {
     updateWaits: () => currentUpdateWaits(),
     memory,
     netguardAllow,
     runLimits: (id) => scheduler.runLimits(id),
     mergeFailures: (id) => failuresForStatus(db, id),
+    mergeEstimates: async (id) => estimateStatus(await mergeEstimates.read(id)),
     // BOS-3116: the same two figures the owner's update line shows, so "0 merge checks running" reads with its GitHub waits beside it.
     mergeChecks: async () => ({ running: review.gateState().running + (await serverWaitChecks(db)), waitingForGithub: await review.ciWaitCount() }),
     holdRecords: async () => (await maintenance.history(5)).map((r) => ({ startedAt: r.startedAt.toISOString(), kind: r.kind, endedAt: r.endedAt?.toISOString() ?? null, endTitle: r.endTitle, wrapUpLines: r.events.filter((e) => e.text === "Wrap-up asked" || WRAP_LINE.test(e.text)).map((e) => `${e.at}: ${e.text}`) })),
@@ -1487,6 +1492,7 @@ export async function buildApp(opts: AppOptions) {
     usualCiWait: (companyId) => usualCiWait(db, companyId, (opts.now ?? (() => new Date()))()),
     // BOS-2505: the banner's "last one expected by" uses the usual check time with the same GitHub wait.
     usualMergeCheck: (companyId) => usualMergeCheck(db, companyId, (opts.now ?? (() => new Date()))()),
+    estimates: (companyId) => mergeEstimates.read(companyId),
     // BOS-1594: the stuck/over-capacity verdict's two live facts: an empty train seat (the restart seed wait excluded), and a check worker.
     emptySeatSince: async (companyId) => {
       const since = (await mergeTrainStatus(db, companyId).catch(() => [])).filter((p) => !p.seeding && p.emptySeatSince).map((p) => new Date(p.emptySeatSince!).getTime());
@@ -1576,6 +1582,7 @@ export async function buildApp(opts: AppOptions) {
   // notification service, so quiet hours and caps apply as for every other notification.
   const mergeJam = mergeJamService(db, {
     view: (companyId) => mergeQueue.get(companyId),
+    observeEstimate: (companyId, o) => mergeEstimates.observe(companyId, o),
     notify: (input) => notes.notify(input),
     // A card holding an approved merge that looks stale goes to the CEO once (BOS-1078).
     tellCeo: async ({ companyId, ticketId, note, reason }) => {
@@ -2559,7 +2566,7 @@ export async function buildApp(opts: AppOptions) {
     };
 
     // Projects, their review policy, spend, checks and brief, and the setup wizard: routes/projects.ts, on this owner scope.
-    projectRoutes(owner, db, { work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, now: opts.now });
+    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, now: opts.now });
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
     spendReportRoutes(owner, db, { now: opts.now });
@@ -2735,7 +2742,7 @@ export async function buildApp(opts: AppOptions) {
         void launch.start(done.companyId).catch((err) =>
           notes.notify({ companyId: done.companyId, agentId: null, level: "flag", title: `${done.name}'s runner didn't start`, body: (err as Error).message, link: "#/settings" }).catch(() => {}),
         );
-      return reply.code(201).send({ companyId: done.companyId, name: done.name, checklist: done.checklist });
+      return reply.code(201).send({ companyId: done.companyId, name: done.name, checklist: done.checklist, notesCame: done.notesCame, notesSkipped: done.notesSkipped });
     });
 
     // The home screen (R74).
@@ -2981,7 +2988,7 @@ export async function buildApp(opts: AppOptions) {
 
     owner.post("/api/tickets/:id/dependencies", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      const body = z.object({ ticketId: Uuid.optional(), engagementId: Uuid.optional() }).parse(req.body);
+      const body = z.object({ ticketId: Uuid.optional(), engagementId: Uuid.optional(), until: z.enum(["merged", "done"]).optional(), untilReason: z.string().trim().min(1).max(240).optional() }).parse(req.body);
       return reply.code(201).send(await work.addDependency(id, body));
     });
 

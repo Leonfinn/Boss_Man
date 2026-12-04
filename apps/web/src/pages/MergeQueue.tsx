@@ -12,7 +12,7 @@ import { ago } from "./Dashboard";
 import { Loader } from "../components/Loader";
 import { checkDoneOnText, runningOnText, slotSplitText, SERVER_PLACE } from "../check-place";
 import { HeldBehindFixLine, heldSummary, inLineOf, pausedSlotsText, pausedSummary, pausedText, pausedWaitText, type HeldSummary, type MergeLine, type PausedSummary } from "../components/MergesStuckBanner";
-import { figureText, type OwnerFigureName } from "@boss-man/shared";
+import { figureText, lineEstimateText, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
 type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: { minutes: number; waiting: string[] }; ranOn?: string | null; statusLine?: StatusLine };
@@ -23,7 +23,7 @@ type CarriedHold = { ticketId: string | null; ref: string | null; title: string 
 type HoldingCard = { id: string; kind: "sign_off" | "hold" | "merge"; question: string; raisedBy: string | null; raisedAt: string; staleHint: string | null };
 type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; statusLine?: StatusLine };
 type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string; stageLine?: string };
-type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[] };
+type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; clearTickets?: Array<{ ticketId: string; ref: string }>; estimateUnreliable?: EstimateUnreliable | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[] };
 /** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). */
 export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
 
@@ -575,6 +575,8 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
   const heldChecks = cq ? cq.rows.filter((r) => r.heldByMain).length : 0;
   const heldBehind = heldSummary(data);
   const pausedLine = pausedSummary(data);
+  // BOS-3477: the same words as the banner: what the time covers, what it doesn't, or "no reliable estimate yet".
+  const estimateLine = data ? lineEstimateText({ waiting: data.waitingCount, inQueue: inLineOf(data), covered: data.clearTickets?.length, etaAt: data.estimateUnreliable ? null : data.clearAt, unreliable: data.estimateUnreliable ?? null }, clockText) : null;
   const base = `#/merge-queue/${companyId}`;
 
   const pick = (t: Tab) => go(t === "checks" ? `merge-queue/${companyId}/checks` : `merge-queue/${companyId}`);
@@ -655,8 +657,8 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
                 </div>
               )}
               <NeedsYou rows={needsYou} />
-              {data.clearAt && !pausedLine ? (
-                <p className="muted" data-clear-at={data.clearAt}>Everything in the line is expected to have landed by about {clockText(data.clearAt)} (from the usual check time and GitHub wait).</p>
+              {estimateLine && !pausedLine ? (
+                <p className="muted" data-clear-at={data.estimateUnreliable ? undefined : (data.clearAt ?? undefined)} data-estimate-unreliable={data.estimateUnreliable ? "true" : undefined}>{estimateLine}</p>
               ) : null}
               {pausedLine && (
                 <p className="mq-held-fix" role="status" data-merge-paused="true"><strong>{pausedText(pausedLine)}</strong> {pausedWaitText(pausedLine)}</p>
