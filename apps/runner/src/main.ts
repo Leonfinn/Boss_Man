@@ -3,6 +3,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
+import { CpuSampler, checkGroups } from "./cpu-sampler.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { probeGuardWhenReady } from "./guard-probe.js";
@@ -273,9 +274,19 @@ const beat = setInterval(() => {
   }
 }, 15_000);
 
+// BOS-3509: who uses the container's CPU (agent runs, checks, the rest), as runner.log lines the server stores.
+const cpuSampler = new CpuSampler({
+  runGroups: () => sessions.runGroups(),
+  checkGroups,
+  emit: (message) => connection.emit({ type: "runner.log", level: "info", message }),
+});
+const cpuBeat = setInterval(() => cpuSampler.sample(), 30_000);
+cpuBeat.unref();
+
 const stop = () => {
   markStopped(dataDir);
   clearInterval(beat);
+  clearInterval(cpuBeat);
   clearInterval(sweep);
   clearInterval(prune);
   rmSync(marker, { force: true });
