@@ -17,6 +17,7 @@ import type { checkDispatcher } from "../services/check-dispatcher.js";
 import type { mainCiService } from "../services/main-ci.js";
 import { MEMORY_MB_MAX, MEMORY_MB_MIN, THREADS_MAX, type CheckWorkersService } from "../services/check-workers.js";
 import { dataHealthService, type DockerDf } from "../services/data-health.js";
+import type { OwnerRoutesLastDay } from "../services/owner-route-timing.js";
 import { checkMachineStats } from "../services/check-machine-stats.js";
 import { checkLineStats } from "../services/check-line-stats.js";
 import { runnerImageCommit } from "../services/runner-image.js";
@@ -49,9 +50,11 @@ export function settingsLimitsRoutes(
     checkWorkers?: CheckWorkersService;
     /** BOS-2919: Docker's disk use as the host last reported it, for the server health box's Docker line. */
     dockerDf?: () => Promise<DockerDf | null>;
+    /** BOS-3623: each owner screen's typical and slowest load over the last day, for the server health box's screen table. */
+    screenSpeed?: () => OwnerRoutesLastDay;
   },
 ) {
-  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf } = deps;
+  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, screenSpeed } = deps;
 
   /** What each risk tier means, in the server's own words, for the help next to every risk picker (R61). */
   // With ?companyId the reviewer and sign-off come from that company's review policy.
@@ -270,7 +273,7 @@ export function settingsLimitsRoutes(
     return { ok: true };
   });
   // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use.
-  const dataHealth = dataHealthService(db, { dockerDf });
+  const dataHealth = dataHealthService(db, { dockerDf, screenSpeed });
   owner.get("/api/data-health", async () => dataHealth.read());
   // BOS-2373: each machine's last 7 days of checks (read-only; its own block).
   owner.get("/api/settings/check-workers/stats", async (req) => checkMachineStats(db, new Date(), z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));

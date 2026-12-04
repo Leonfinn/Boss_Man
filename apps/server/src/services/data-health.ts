@@ -6,6 +6,7 @@ import type { Db } from "../db/client.js";
 import { companies, decisions, runners, serverSizeReadings, settings } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
+import type { OwnerRoutesLastDay } from "./owner-route-timing.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
 const DAY_MS = 86_400_000;
@@ -55,6 +56,8 @@ export type DataHealth = {
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
+  /** BOS-3623: each owner screen's typical and slowest load over the last day (route patterns only). Null: not measured. */
+  screenSpeed: OwnerRoutesLastDay | null;
 };
 
 const DOCKER_NAMES: Record<DockerCategory["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Volumes", containers: "Containers" };
@@ -80,6 +83,8 @@ export function dataHealthService(
     runnerFolders?: () => Promise<RunnerFolders[]>;
     /** BOS-3455: what the daily database backups take together, from the backup service's status row (null when it has none). Default: the settings table. */
     backupsBytes?: () => Promise<number | null>;
+    /** BOS-3623: each owner screen's typical and slowest load over the last day (owner-route-timing.ts). Absent: not shown. */
+    screenSpeed?: () => OwnerRoutesLastDay;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
@@ -334,6 +339,8 @@ export function dataHealthService(
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         slowQueries: await slowQueries(),
         warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),
+        // BOS-3623: what the owner came to see on this page: how long each screen takes over the last day.
+        screenSpeed: deps.screenSpeed ? deps.screenSpeed() : null,
       };
     },
 

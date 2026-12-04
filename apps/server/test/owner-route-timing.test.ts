@@ -17,10 +17,11 @@ afterEach(async () => {
 });
 
 /** A bare app shaped like app.ts: an owner group with the timing registered first, and the same timeout mapping in the error handler. */
-async function build(opts: { limitMs?: number } = {}) {
+async function build(opts: { limitMs?: number; wallMs?: number } = {}) {
   let clock = 0;
   const lines: string[] = [];
-  const timing = ownerRouteTiming({ log: (l) => lines.push(l), now: () => clock, limitMs: opts.limitMs, wallNow: () => new Date("2026-12-03T11:00:00Z") });
+  const wall = { ms: opts.wallMs ?? Date.parse("2026-12-03T11:00:00Z") };
+  const timing = ownerRouteTiming({ log: (l) => lines.push(l), now: () => clock, limitMs: opts.limitMs, wallNow: () => new Date(wall.ms) });
   const app = Fastify();
   apps.push(app);
   app.setErrorHandler((err, req, reply) => {
@@ -53,7 +54,7 @@ async function build(opts: { limitMs?: number } = {}) {
     clock += 9_000;
     return { ok: true };
   });
-  return { app, lines, timing, hangStarted };
+  return { app, lines, timing, hangStarted, wall };
 }
 
 describe("owner GET timing (BOS-3416)", () => {
@@ -141,6 +142,124 @@ describe("owner GET timing (BOS-3416)", () => {
       expect(slow).toHaveLength(1);
       expect(slow[0]).toMatch(/^slow owner request: GET \/api\/companies\/:id\/runner took \d+\.\d s \(answered \d{3}\)$/);
       expect(logged.join("\n")).not.toContain(`${ID}/runner`);
+    } finally {
+      await built.app.close();
+      await close();
+    }
+  });
+
+  it("keeps every owner GET per route pattern for the last day with median, 95th percentile and slowest (BOS-3623)", async () => {
+    // A plain app with three routes: a fast one hit many times, a 2 s one (well under the 5 s slow line), and a 7 s one.
+    let clock = 0;
+    const wall = { ms: Date.parse("2026-12-04T09:00:00Z") };
+    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock, wallNow: () => new Date(wall.ms) });
+    const app = Fastify();
+    apps.push(app);
+    let n = 0;
+    await app.register(async (owner) => {
+      timing.register(owner);
+      // The clock advances before each answer, so the handler's time is what was spent "loading the screen".
+      owner.get("/api/fast/:id", async () => {
+        clock += 100;
+        return { ok: true };
+      });
+      owner.get("/api/two-seconds/:id", async () => {
+        clock += 2_000;
+        return { ok: true };
+      });
+      owner.get("/api/slow-seven/:id", async () => {
+        clock += 7_000;
+        return { ok: true };
+      });
+      owner.get("/api/long/:id", async () => {
+        clock += 1_000 + n++ * 100;
+        return { ok: true };
+      });
+    });
+    // Three fast loads, then the 2 s and the 7 s one.
+    for (let i = 0; i < 3; i++) await app.inject({ method: "GET", url: `/api/fast/${ID}` });
+    await app.inject({ method: "GET", url: `/api/two-seconds/${ID}` });
+    await app.inject({ method: "GET", url: `/api/slow-seven/${ID}` });
+    // 20 loads from 1.0 s to 2.9 s: the median is the 10th (1.9 s) and the 95th percentile the 19th (2.8 s).
+    for (let i = 0; i < 20; i++) await app.inject({ method: "GET", url: `/api/long/${ID}` });
+    const day = timing.summary().lastDay;
+    expect(day.routes.map((r) => r.route)).toEqual(["GET /api/slow-seven/:id", "GET /api/long/:id", "GET /api/two-seconds/:id", "GET /api/fast/:id"]);
+    expect(day.routes[0]).toEqual({ route: "GET /api/slow-seven/:id", count: 1, medianMs: 7_000, p95Ms: 7_000, maxMs: 7_000 });
+    expect(day.routes[1]).toMatchObject({ route: "GET /api/long/:id", count: 20, medianMs: 1_900, p95Ms: 2_800, maxMs: 2_900 });
+    expect(day.routes[2]).toMatchObject({ route: "GET /api/two-seconds/:id", count: 1, medianMs: 2_000, maxMs: 2_000 });
+    expect(day.routes[3]).toMatchObject({ route: "GET /api/fast/:id", count: 3, medianMs: 100, maxMs: 100 });
+    // The slow line's own list is unchanged: only the 7 s one is over 5 s.
+    expect(timing.summary().routes).toEqual([{ route: "GET /api/slow-seven/:id", count: 1, maxMs: 7_000 }]);
+    // Patterns only, never the id or the URL.
+    expect(JSON.stringify(day)).not.toContain(ID);
+    expect(day.routes.every((r) => !r.route.includes(ID))).toBe(true);
+  });
+
+  it("uses the requested percentiles: the 13th slowest of 256 for the 95th, and one value for one load (BOS-3623)", async () => {
+    let clock = 0;
+    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock });
+    // Call the hook directly through a tiny app: 256 loads, each 1 ms slower than the one before.
+    const app = Fastify();
+    apps.push(app);
+    let i = 0;
+    await app.register(async (owner) => {
+      timing.register(owner);
+      owner.get("/api/many/:id", async () => {
+        clock += 100 + i++;
+        return "ok";
+      });
+    });
+    for (let k = 0; k < 256; k++) await app.inject({ method: "GET", url: `/api/many/${ID}` });
+    const [row] = timing.summary().lastDay.routes;
+    expect(row).toMatchObject({ route: "GET /api/many/:id", count: 256 });
+    // Times are 100..355; sorted, the median is the 128th (227) and the 95th percentile the 244th (343).
+    expect(row!.medianMs).toBe(227);
+    expect(row!.p95Ms).toBe(343);
+    expect(row!.maxMs).toBe(355);
+  });
+
+  it("drops samples older than 24 hours and says since (BOS-3623)", async () => {
+    let clock = 0;
+    const wall = { ms: Date.parse("2026-12-03T09:00:00Z") };
+    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock, wallNow: () => new Date(wall.ms) });
+    const app = Fastify();
+    apps.push(app);
+    await app.register(async (owner) => {
+      timing.register(owner);
+      owner.get("/api/one/:id", async () => {
+        clock += 500;
+        return "ok";
+      });
+    });
+    await app.inject({ method: "GET", url: `/api/one/${ID}` });
+    // 25 hours later, nothing is left in the window.
+    wall.ms += 25 * 60 * 60 * 1000;
+    const day = timing.summary().lastDay;
+    expect(day.routes).toEqual([]);
+    expect(day.since).toBe(new Date(wall.ms - 24 * 60 * 60 * 1000).toISOString());
+    // A load now is in the window again.
+    await app.inject({ method: "GET", url: `/api/one/${ID}` });
+    expect(timing.summary().lastDay.routes).toEqual([{ route: "GET /api/one/:id", count: 1, medianMs: 500, p95Ms: 500, maxMs: 500 }]);
+    expect(timing.summary().lastDay.since).toBe(new Date(wall.ms - 24 * 60 * 60 * 1000).toISOString());
+  });
+
+  it("is on the real app's owner group: the last-day figures are served at /api/data-health, patterns only (BOS-3623)", async () => {
+    const { db, close } = await openPglite();
+    const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false });
+    try {
+      const setup = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+      const cookie = `bm_session=${setup.cookies.find((c) => c.name === "bm_session")!.value}`;
+      await built.app.inject({ method: "GET", url: `/api/companies/${ID}/runner`, headers: { cookie } });
+      const res = await built.app.inject({ method: "GET", url: "/api/data-health", headers: { cookie } });
+      expect(res.statusCode).toBe(200);
+      const speed = res.json().screenSpeed;
+      expect(speed.windowMs).toBe(24 * 60 * 60 * 1000);
+      expect(typeof speed.since).toBe("string");
+      // The runner route was timed by pattern; the id it carried is not in the answer.
+      const row = speed.routes.find((r: { route: string }) => r.route === "GET /api/companies/:id/runner");
+      expect(row).toMatchObject({ count: 1 });
+      expect(typeof row.medianMs).toBe("number");
+      expect(res.body).not.toContain(ID);
     } finally {
       await built.app.close();
       await close();

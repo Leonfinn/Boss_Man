@@ -18,6 +18,7 @@ import { GuideLink } from "../../guide-links";
 import { CheckWorkers, type CheckWorkerView } from "./CheckWorkers";
 import { ReleaseNotice, type ReleaseWatchView } from "./ReleaseNotice";
 import { DEFAULT_POLICY, policyLine, policyValid, SlotSplitFields, type SlotPolicy } from "./SlotSplit";
+import { screenName, speedMs, slowestScreens, type OwnerRouteSpeed } from "./screen-speed";
 import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyTag, HistoryReason, historyWaitingOn, historyWhat, holdWordsLocal, inAbout, runnerProgress, trialRunnerLine, updateStatus, type RunnerProgress, type DeployWaitView, type HistoryRow, type MaintenanceView, type Report, type SelfDeployView, type UpdateStatus, type WrapUpRun, type WrapUpStatus } from "./updates";
 
 /**
@@ -91,6 +92,8 @@ type ServerHealthView = {
   limits: { statementTimeouts: number; poolFull: number };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
+  /** BOS-3623: each screen's typical and slowest load time over the last day, route patterns only. Absent from an older server. */
+  screenSpeed?: { windowMs: number; since: string; routes: OwnerRouteSpeed[] };
 };
 type DiskBreakdownView = BreakdownData;
 const healthGb = (b: number | null) => (b === null ? "not available" : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(1)} GB`);
@@ -230,6 +233,46 @@ export function BiggestTables({ tables }: { tables: { name: string; bytes: numbe
   );
 }
 
+/**
+ * BOS-3623: the 10 slowest of your screens over the last day, typical and slowest load time each. The figures are every
+ * owner screen load the server timed (not only the slow ones), from when the server last started. Read-only.
+ */
+export function ScreenSpeed({ speed }: { speed: ServerHealthView["screenSpeed"] }) {
+  const rows = slowestScreens(speed?.routes);
+  const since = speed?.since ? when(speed.since) : null;
+  return (
+    <li data-testid="health-screen-speed">
+      How long your screens take to load, over the last day{since ? ` (since ${since})` : ""}.
+      {rows.length === 0 ? (
+        <p className="muted" style={{ margin: "4px 0" }}>No screen has been opened since the server last started.</p>
+      ) : (
+        <div style={{ overflowX: "auto", marginTop: 4 }}>
+          <table style={{ borderCollapse: "collapse" }} data-testid="health-screen-speed-table">
+            <thead>
+              <tr className="muted">
+                <th style={{ textAlign: "left", paddingRight: 16, fontWeight: 500 }}>Screen</th>
+                <th style={{ textAlign: "right", paddingRight: 16, fontWeight: 500 }}>Times opened</th>
+                <th style={{ textAlign: "right", paddingRight: 16, fontWeight: 500 }}>Typical</th>
+                <th style={{ textAlign: "right", fontWeight: 500 }}>Slowest</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.route}>
+                  <td style={{ paddingRight: 16 }}>{screenName(r.route)}</td>
+                  <td style={{ paddingRight: 16, textAlign: "right" }}>{r.count}</td>
+                  <td style={{ paddingRight: 16, textAlign: "right" }}>{speedMs(r.medianMs)}</td>
+                  <td style={{ textAlign: "right" }}>{speedMs(r.maxMs)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </li>
+  );
+}
+
 /** BOS-2380: the server's own disk, database size and query limits, read when the page loads. Read-only: no buttons. */
 export function ServerHealth() {
   const view = usePoll((signal) => api<ServerHealthView>("/api/data-health", { signal }), 60_000, "data-health");
@@ -238,7 +281,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
+        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it. Below, the 10 slowest of your screens over the last day, with how long each typically takes and the slowest single load.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
@@ -262,6 +305,7 @@ export function ServerHealth() {
                 <div key={i} className="mono" style={{ fontSize: 13 }}>{q.seconds} s: {q.query}</div>
               ))}
             </li>
+            <ScreenSpeed speed={v.screenSpeed} />
           </ul>
         </>
       )}
