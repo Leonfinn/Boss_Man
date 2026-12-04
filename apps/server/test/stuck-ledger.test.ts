@@ -500,7 +500,8 @@ describe("the four old detectors raise through raiseFault (BOS-3249 criterion 3)
 });
 
 describe("set_ticket_state books the readback (BOS-3249 criterion 1, the entry point)", () => {
-  const due = "2026-12-04T14:00:00.000Z";
+  // set_ticket_state checks blocked_until against the real clock (not the injected one), so a fixed date goes stale: take it from now.
+  const due = new Date(Math.floor(Date.now() / 60_000) * 60_000 + 3 * 24 * 3_600_000).toISOString();
   const readbackRows = (ticketId: string) => ctx.db.select().from(expectations).where(and(eq(expectations.subject, ticketId), eq(expectations.kind, "readback-due")));
 
   it("a move to Blocked with a receipt summary and a blocked_until books one readback-due row, due at that date", async () => {
