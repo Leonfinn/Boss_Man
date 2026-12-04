@@ -120,6 +120,10 @@ describe("Funding: what work outside tickets cost, by kind (BOS-3536)", () => {
     expect(o.total).toMatchObject({ runs: 9, costMicros: 1_102_000 });
     expect(o.money).toMatchObject({ total: 1_102_000, remainder: 25_000, overlap: 0 });
     expect(o.count).toMatchObject({ total: 9, remainder: 2, overlap: 0 });
+    // Two of those nine are Boss Man's calls, not runs; the page shows them apart.
+    expect(o.calls).toEqual({ total: 2, bySource: { [router.id]: 2 } });
+    // All spend in the window, ticket work included, for "share of all spend": the above plus 40k + 6k + 777k on the ticket.
+    expect(w.allSpend.costMicros).toBe(1_925_000);
     // Per source, too: the kinds plus Not itemised equal the source's total.
     for (const s of w.sources) {
       const parts = [...o.kinds.map((k) => k.bySource[s.id]), o.notItemised.bySource[s.id]].filter(Boolean);

@@ -257,7 +257,7 @@ reads:
 ## #/settings/<company>/funding
 sections: 
   - Budgets
-  - Checks and chasers on tickets
+  - Checks and chasers on tickets, last 14 days
   - Costliest tasks
   - Funding sources
   - Month by month
@@ -266,7 +266,7 @@ sections:
   - Spending limit
   - Spending limits
   - Tokens
-  - Work outside tickets
+  - Work outside tickets, last 14 days
 reads: 
   - /api/budgets
   - /api/companies/:id/projects

@@ -15,7 +15,7 @@ import { workKindSpend, type WorkKindSpend, type WorkSpendRow } from "@boss-man/
 import type { Db } from "../db/client.js";
 import { fundingSources } from "../db/schema.js";
 
-type Row = { part: "count" | "cost" | "total_count" | "total_cost" | "call" | "loose"; reason: string | null; on_ticket: boolean | null; source: string | null; n: number | string; micros: number | string };
+type Row = { part: "count" | "cost" | "total_count" | "total_cost" | "all_cost" | "call" | "loose"; reason: string | null; on_ticket: boolean | null; source: string | null; n: number | string; micros: number | string };
 
 export async function workKindSpendFor(db: Db, companyId: string, from: Date, to: Date): Promise<WorkKindSpend> {
   const result = (await db.execute(sql`
@@ -54,6 +54,11 @@ export async function workKindSpendFor(db: Db, companyId: string, from: Date, to
     union all
     select 'total_cost', null, false, c.funding_source_id, 0, sum(c.micros) from r join c on c.run_id = r.id where not r.on_ticket group by c.funding_source_id
     union all
+    -- Everything the company spent in the window, ticket work included: the base of "share of all spend".
+    select 'all_cost', null, null, c.funding_source_id, 0, sum(c.micros) from c group by c.funding_source_id
+    union all
+    select 'all_cost', null, null, funding_source_id, 0, sum(cost_micros) from calls group by funding_source_id
+    union all
     select 'call', caller, false, funding_source_id, count(*)::int, sum(cost_micros) from calls where caller is not null group by caller, funding_source_id
     union all
     select 'loose', null, false, funding_source_id, 0, sum(cost_micros) from calls where caller is null group by funding_source_id
@@ -64,9 +69,11 @@ export async function workKindSpendFor(db: Db, companyId: string, from: Date, to
 
   const rows: WorkSpendRow[] = [];
   const totals: WorkSpendRow[] = [];
+  const allSpend: Array<{ source: string | null; costMicros: number }> = [];
   for (const g of got) {
     const fig = { source: g.source, runs: Number(g.n), costMicros: Number(g.micros) };
-    if (g.part === "count" || g.part === "cost") rows.push({ what: "run", reason: g.reason, onTicket: !!g.on_ticket, ...fig });
+    if (g.part === "all_cost") allSpend.push(fig);
+    else if (g.part === "count" || g.part === "cost") rows.push({ what: "run", reason: g.reason, onTicket: !!g.on_ticket, ...fig });
     else if (g.part === "total_count" || g.part === "total_cost") totals.push({ what: "run", reason: null, onTicket: false, ...fig });
     else {
       // Boss Man's calls and cost with no run have no ticket by definition: they are both parts and their own total.
@@ -76,5 +83,5 @@ export async function workKindSpendFor(db: Db, companyId: string, from: Date, to
     }
   }
   // The second group (checks and chasers on tickets) is defined by its kinds: its total is its own rows.
-  return workKindSpend({ from: from.toISOString(), to: to.toISOString(), rows, totals: { outsideTickets: totals }, sourceNames: Object.fromEntries(names.map((n) => [n.id, n.name])) });
+  return workKindSpend({ from: from.toISOString(), to: to.toISOString(), rows, totals: { outsideTickets: totals }, allSpend, sourceNames: Object.fromEntries(names.map((n) => [n.id, n.name])) });
 }

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel, type WorkKindSpend } from "@boss-man/shared";
+import { isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel, breakdown, WORK_KIND_ORDER, WORK_KINDS, type Breakdown, type WorkKindSpend } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -694,31 +694,65 @@ export function FundingCards() {
  */
 export function WorkOutsideTickets({ company }: { company: Company }) {
   const spend = usePoll((signal) => api<WorkKindSpend>(`/api/companies/${company.id}/work-kinds?days=14`, { signal }), 60_000, `work-kinds-${company.id}`);
-  const w = spend.data;
+  // "" is every funding source; else one source's id (NO_SOURCE for runs with no account on record).
+  const [source, setSource] = useState("");
+  // A reply of another shape (an older server mid-update, a proxy's error page) must not take the whole Funding page down
+  // with it: it shows the "couldn't load" line instead.
+  const shapeOk = spend.data == null || isWorkKindSpend(spend.data);
+  const w = shapeOk ? spend.data : null;
+  const sel = w && w.sources.some((s) => s.id === source) ? source : "";
+  const empty = !!w && w.outsideTickets.total.runs === 0 && w.outsideTickets.total.costMicros === 0 && w.checksOnTickets.kinds.length === 0;
+  const outside = w && view(w.outsideTickets, sel);
+  const base = w ? (sel ? (w.allSpend.bySource[sel] ?? 0) : w.allSpend.costMicros) : 0;
   return (
-    <section aria-labelledby="work-kinds-h" style={{ display: "flex", flexDirection: "column", gap: 10 }} data-testid="work-kinds">
+    <section aria-labelledby="work-kinds-h" className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }} data-testid="work-kinds">
       <h2 id="work-kinds-h" style={{ fontSize: 18, fontWeight: 600 }}>
-        Work outside tickets
+        Work outside tickets, last 14 days
       </h2>
-      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
-        What chat, the workflow report, the Scrum Master and other routine work cost in the last 14 days, for {company.name}, by funding source. Costs are list prices: on a
-        subscription they show how much of its allowance was used, not money paid.
-      </p>
-      {spend.error ? <LoadError what="work outside tickets" message={spend.error.message} onRetry={spend.reload} /> : null}
-      {w === null ? (
-        spend.error ? null : <Loader label="Loading work outside tickets" />
-      ) : w.outsideTickets.total.runs === 0 && w.outsideTickets.total.costMicros === 0 && w.checksOnTickets.kinds.length === 0 ? (
-        <p className="muted">Nothing was spent on work outside tickets in the last 14 days.</p>
+      {spend.error || !shapeOk ? (
+        <p role="alert">Couldn&apos;t load the figures for work outside tickets. They will show when the server answers; reload the page to try now.</p>
+      ) : w === null ? (
+        <Loader label="Loading work outside tickets" />
+      ) : empty ? (
+        <>
+          <p style={{ margin: 0, fontWeight: 600 }}>Nothing spent on work outside tickets yet.</p>
+          <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+            Chat with you, alerts, wiki upkeep and reports show here, by kind, once they have run.
+          </p>
+        </>
       ) : (
         <>
-          <KindTable id="work-kinds-outside" group={w.outsideTickets} sources={w.sources} totalLabel="Total outside tickets" />
+          <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+            What Boss Man spent on work that belongs to no ticket: chat with you, alerts, upkeep and reports. {usd(outside!.money.total)}
+            {base > 0 ? `, ${shareText(outside!.money.total, base)} of all spend` : ""} in these 14 days. Figures are list prices: on a subscription they are allowance used,
+            not cash.
+          </p>
+          {w.sources.length > 1 ? (
+            <label className="field-stack" style={{ maxWidth: 360 }}>
+              <span>Funding source</span>
+              <select className="fill" value={sel} onChange={(e) => setSource(e.target.value)}>
+                <option value="">All funding sources</option>
+                {w.sources.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+              All on {w.sources[0]?.name ?? "one funding source"}, the only funding source.
+            </p>
+          )}
+          <KindTable id="work-kinds-outside" v={outside!} base={base} firstHead="Kind of work" totalLabel="Work outside tickets" showNotItemised />
+          {zeroLine(outside!)}
           {w.checksOnTickets.kinds.length > 0 && (
             <>
-              <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets</h3>
+              <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets, last 14 days</h3>
               <p className="muted" style={{ fontSize: 14, margin: 0 }}>
-                Runs on a ticket that a check or a chaser started, not the ticket&apos;s own work. Not included in the total above.
+                These runs belong to a ticket, so they are not in the total above. They are listed because they are checks too. They can&apos;t be turned down here yet.
               </p>
-              <KindTable id="work-kinds-checks" group={w.checksOnTickets} sources={w.sources} totalLabel="Total checks and chasers" />
+              <KindTable id="work-kinds-checks" v={view(w.checksOnTickets, sel)} base={base} firstHead="Started by" totalLabel="Checks on tickets" showNotItemised={false} />
             </>
           )}
         </>
@@ -727,88 +761,142 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
   );
 }
 
-function KindTable({ id, group, sources, totalLabel }: { id: string; group: WorkKindSpend["outsideTickets"]; sources: WorkKindSpend["sources"]; totalLabel: string }) {
-  // Only the sources this group used, in the server's order ("Not recorded" last).
-  const cols = sources.filter((s) => group.total.bySource[s.id]);
-  const runs = (n: number) => n.toLocaleString();
-  const cell = (f: { runs: number; costMicros: number } | undefined) => (f ? `${usd(f.costMicros)} · ${runs(f.runs)}` : "–");
+/** "4.0%" (one decimal under 10%), the line's share of all the company's spend in the window. */
+const shareText = (micros: number, base: number) => {
+  const p = (micros / base) * 100;
+  return `${p >= 10 ? Math.round(p) : p.toFixed(1)}%`;
+};
+
+type KindView = {
+  rows: Array<{ kind: string; label: string; bossOwn: boolean; runs: number; costMicros: number }>;
+  money: Breakdown;
+  /** Runs in the total, Boss Man's own calls left out (they are counted in calls). */
+  totalRuns: number;
+  /** Runs (and calls) "Not itemised": the total less every kind's count. */
+  notItemisedRuns: number;
+  /** Kinds with nothing spent for this view, by label, for the one muted line under the table. */
+  zero: string[];
+};
+
+/** One group's figures for all funding sources ("") or one: the kinds, then the shared breakdown, so kinds + Not itemised = total. */
+function view(group: WorkKindSpend["outsideTickets"], sel: string): KindView {
+  const fig = (f: { runs: number; costMicros: number; bySource: Record<string, { runs: number; costMicros: number }> }) => (sel ? (f.bySource[sel] ?? { runs: 0, costMicros: 0 }) : f);
+  const rows = group.kinds
+    .map((k) => ({ kind: k.kind, label: k.label, bossOwn: k.bossOwn, ...fig(k) }))
+    .filter((r) => r.runs > 0 || r.costMicros > 0)
+    .sort((a, b) => b.costMicros - a.costMicros || b.runs - a.runs);
+  const total = fig(group.total);
+  const calls = sel ? (group.calls.bySource[sel] ?? 0) : group.calls.total;
+  const shown = new Set(rows.map((r) => r.kind));
+  // Ticket work and restarts are never outside-ticket kinds worth naming; requests between companies only show once they happen.
+  const zero = WORK_KIND_ORDER.filter((k) => !shown.has(k) && k !== "ticket_work" && k !== "restart" && k !== "engagements").map((k) => WORK_KINDS[k].label);
+  return {
+    rows,
+    money: breakdown(total.costMicros, rows.map((r) => ({ key: r.kind, label: r.label, value: r.costMicros }))),
+    totalRuns: total.runs - calls,
+    notItemisedRuns: total.runs - rows.reduce((a, r) => a + r.runs, 0),
+    zero,
+  };
+}
+
+/** True when a reply has the fields the section reads; anything else is shown as "couldn't load", never thrown. */
+function isWorkKindSpend(x: unknown): x is WorkKindSpend {
+  if (!x || typeof x !== "object") return false;
+  const o = x as Partial<WorkKindSpend>;
+  const group = (g: unknown) => {
+    const v = g as Partial<WorkKindSpend["outsideTickets"]> | undefined;
+    return !!v && Array.isArray(v.kinds) && !!v.total && typeof v.total.runs === "number" && !!v.total.bySource && !!v.calls;
+  };
+  return Array.isArray(o.sources) && !!o.allSpend && typeof o.allSpend.costMicros === "number" && group(o.outsideTickets) && group(o.checksOnTickets);
+}
+
+function zeroLine(v: KindView) {
+  return v.zero.length ? (
+    <p className="muted" style={{ fontSize: 13, margin: 0 }} data-testid="work-kinds-zero">
+      Nothing spent in these 14 days: {v.zero.join("; ")}.
+    </p>
+  ) : null;
+}
+
+function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id: string; v: KindView; base: number; firstHead: string; totalLabel: string; showNotItemised: boolean }) {
   const num = { textAlign: "right" as const, whiteSpace: "nowrap" as const };
-  const notItemised = group.money.overlap > 0 ? null : group.notItemised;
+  const max = Math.max(1, ...v.rows.map((r) => r.costMicros));
+  const share = (micros: number) => (base > 0 ? shareText(micros, base) : "–");
+  const cells = (runs: string, micros: number) => (
+    <>
+      <td className="mono" style={num} data-label="Runs">
+        {runs}
+      </td>
+      <td className="mono" style={num} data-label="Cost">
+        {usd(micros)}
+      </td>
+      <td className="mono" style={num} data-label="Share of all spend">
+        {share(micros)}
+      </td>
+    </>
+  );
   return (
     <div className="table-wrap" data-testid={id}>
-      <table>
+      <table className="stack-table">
         <thead>
           <tr>
-            <th scope="col">Kind of work</th>
-            {cols.map((s) => (
-              <th scope="col" key={s.id} style={num}>
-                {s.name}
-              </th>
-            ))}
+            <th scope="col">{firstHead}</th>
             <th scope="col" style={num}>
-              Cost · runs
+              Runs
+            </th>
+            <th scope="col" style={num}>
+              Cost
+            </th>
+            <th scope="col" style={num}>
+              Share of all spend
             </th>
           </tr>
         </thead>
         <tbody>
-          {group.kinds.map((k) => (
-            <tr key={k.kind} data-testid={`${id}-kind-${k.kind}`}>
+          {v.rows.map((r) => (
+            <tr key={r.kind} data-testid={`${id}-kind-${r.kind}`}>
               <th scope="row" style={{ fontWeight: 500 }}>
-                {k.label}
-                <div className="muted" style={{ fontSize: 12, fontWeight: 400, maxWidth: 360 }}>
-                  {k.note}
-                  {k.bossOwn ? " Counted in calls, not runs." : ""}
+                {r.label}
+                {r.bossOwn && (
+                  <>
+                    {" "}
+                    <span className="pill">Boss Man itself</span>
+                    <div className="muted" style={{ fontSize: 12, fontWeight: 400 }}>
+                      Not an agent run: Boss Man&apos;s own model calls, counted in calls
+                    </div>
+                  </>
+                )}
+                {/* Decoration only: the figure is the number. A fixed track, so the bars compare with each other: on a phone the
+                    row heading shrinks to its label, so a track of "100%" would be as long as each label. */}
+                <div aria-hidden="true" data-bar style={{ width: 160, maxWidth: "100%", marginTop: 4 }}>
+                  <div style={{ height: 4, borderRadius: 2, background: "var(--accent)", opacity: 0.6, width: `${Math.max(1, (r.costMicros / max) * 100)}%` }} />
                 </div>
               </th>
-              {cols.map((s) => (
-                <td key={s.id} className="mono" style={num}>
-                  {cell(k.bySource[s.id])}
-                </td>
-              ))}
-              <td className="mono" style={num}>
-                {cell(k)}
-              </td>
+              {cells(r.bossOwn ? `${r.runs.toLocaleString()} calls` : r.runs.toLocaleString(), r.costMicros)}
             </tr>
           ))}
-          {notItemised && (notItemised.runs > 0 || notItemised.costMicros > 0) && (
-            <tr data-testid={`${id}-not-itemised`}>
+          {showNotItemised && v.money.overlap === 0 && (
+            <tr data-testid={`${id}-not-itemised`} className="muted">
               <th scope="row" style={{ fontWeight: 500 }}>
-                {group.money.remainderLabel}
-                <div className="muted" style={{ fontSize: 12, fontWeight: 400, maxWidth: 360 }}>
-                  Runs whose reason no kind covers, and cost with no run: {notItemised.reasons.map((r) => r.reason).join(", ")}.
-                </div>
+                {v.money.remainderLabel}
               </th>
-              {cols.map((s) => (
-                <td key={s.id} className="mono" style={num}>
-                  {cell(notItemised.bySource[s.id])}
-                </td>
-              ))}
-              <td className="mono" style={num}>
-                {cell(notItemised)}
-              </td>
+              {cells(v.notItemisedRuns.toLocaleString(), v.money.remainder)}
             </tr>
           )}
           <tr data-testid={`${id}-total`} style={{ fontWeight: 600 }}>
             <th scope="row">{totalLabel}</th>
-            {cols.map((s) => (
-              <td key={s.id} className="mono" style={num}>
-                {cell(group.total.bySource[s.id])}
-              </td>
-            ))}
-            <td className="mono" style={num}>
-              {cell(group.total)}
-            </td>
+            {cells(v.totalRuns.toLocaleString(), v.money.total)}
           </tr>
         </tbody>
       </table>
-      {group.money.mostlyNotItemised && group.money.overlap === 0 && (
+      {showNotItemised && v.money.mostlyNotItemised && v.money.overlap === 0 && (
         <p className="muted" style={{ margin: "4px 0", fontSize: 13 }}>
-          Most of this is not itemised: {usd(group.money.remainder)} of {usd(group.money.total)} is not broken down above.
+          Most of this is not itemised: {usd(v.money.remainder)} of {usd(v.money.total)} is not broken down above.
         </p>
       )}
-      {group.money.overlap > 0 && (
+      {v.money.overlap > 0 && (
         <p className="muted" style={{ margin: "4px 0", fontSize: 13, color: "var(--amber-ink)" }}>
-          The kinds above come to {usd(group.money.overlap)} more than the total: they were read a moment apart.
+          The kinds above come to {usd(v.money.overlap)} more than the total: they were read a moment apart.
         </p>
       )}
     </div>

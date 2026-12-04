@@ -478,6 +478,8 @@ export const OWNER_FIELDS = {
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
     // A project's monthly spending limit (its Budget tab, BOS-1564).
     "Spending limit per month (USD)", "At the limit",
+    // The picker on "Work outside tickets, last 14 days" (BOS-3536).
+    "Funding source",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
   Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "Rotate: new value"],
@@ -506,7 +508,7 @@ export const OWNER_TABS = {
  * the web app and fails when an entry here is no longer on its page or a literal Section title is missing here.
  */
 export const OWNER_SECTIONS = {
-  Funding: ["Funding sources", "Budgets", "What the provider controls", "Checks and chasers on tickets"],
+  Funding: ["Funding sources", "Budgets", "What the provider controls", "Checks and chasers on tickets, last 14 days"],
   Secrets: ["All stored secrets"],
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],

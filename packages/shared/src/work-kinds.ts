@@ -33,6 +33,8 @@ export type WorkKind =
 
 export type WorkKindInfo = {
   label: string;
+  /** The label in the second group (checks and chasers on tickets), for a kind with `checkOnTicket`. */
+  ticketLabel?: string;
   /** One plain line on what the kind is, in the owner's terms. */
   note: string;
   /** A check or a chaser: its runs on a ticket are shown in the second group ("checks and chasers on tickets"). */
@@ -41,27 +43,30 @@ export type WorkKindInfo = {
   bossOwn: boolean;
 };
 
-/** In the order the Funding page lists them. */
+/**
+ * Labels are the designer's (design/bos-3539-work-outside-tickets-funding-section-and-settings-page, section 4). `ticketLabel`
+ * is the label in the second group ("Checks and chasers on tickets"), where the same kind is named by what started the run.
+ */
 export const WORK_KINDS: Record<WorkKind, WorkKindInfo> = {
-  chat: { label: "Chat with the owner", note: "Your messages to an agent, and an agent you woke by hand.", checkOnTicket: false, bossOwn: false },
-  colleagues: { label: "Colleagues asking each other", note: "One agent calling another over, or a manager's reply.", checkOnTicket: false, bossOwn: false },
-  manager_cards: { label: "Cards and answers handled by the manager", note: "The manager reads cards, your answers and notes before they reach you or the agent.", checkOnTicket: false, bossOwn: false },
+  chat: { label: "Chat with you", note: "Your messages to an agent, and an agent you woke by hand.", checkOnTicket: false, bossOwn: false },
+  colleagues: { label: "Messages between agents with no ticket", note: "One agent calling another over, or the CEO's reply.", checkOnTicket: false, bossOwn: false },
+  manager_cards: { label: "Cards and your answers", note: "The CEO reads cards, your answers and notes before they reach you or the agent.", checkOnTicket: false, bossOwn: false },
   workflow_report: { label: "Workflow report", note: "The written review of how the team worked.", checkOnTicket: false, bossOwn: false },
   wiki_upkeep: { label: "Wiki upkeep", note: "Filing and tidying the documents finished tickets wrote.", checkOnTicket: false, bossOwn: false },
-  idle: { label: "Idle-team and nothing-to-start alerts", note: "An agent is woken because slots are free, agents are idle or work was missed.", checkOnTicket: true, bossOwn: false },
-  stuck_watch: { label: "Stuck-work watch", note: "The Scrum Master's sweeps, stuck-work alerts and chasers.", checkOnTicket: true, bossOwn: false },
-  booked_checks: { label: "Booked re-checks and watches", note: "A re-check an agent booked, or a watch on a ticket firing.", checkOnTicket: true, bossOwn: false },
-  old_cards: { label: "Re-reading old cards", note: "An agent checks a card is still right after something it depends on changed.", checkOnTicket: true, bossOwn: false },
-  merge_line: { label: "Merge line alerts", note: "The manager is told the merge line or a check slot has stalled.", checkOnTicket: true, bossOwn: false },
-  update_alerts: { label: "Update and host alerts", note: "The manager looks into a late or failed update or a host warning.", checkOnTicket: false, bossOwn: false },
-  plan_at_risk: { label: "Plan-at-risk alert", note: "The manager re-plans a milestone that slipped.", checkOnTicket: false, bossOwn: false },
-  security: { label: "Security alerts", note: "Secret scans and GitHub security alerts.", checkOnTicket: false, bossOwn: false },
+  idle: { label: "Idle-team alerts", ticketLabel: "Idle and missed-work wakes", note: "An agent is woken because agents sit idle, nothing can start or work was missed.", checkOnTicket: true, bossOwn: false },
+  stuck_watch: { label: "Stuck-work watch", ticketLabel: "Stuck-work and deadline wakes", note: "The Scrum Master's sweeps, stuck-work alerts and chasers.", checkOnTicket: true, bossOwn: false },
+  booked_checks: { label: "Re-checks and watches", ticketLabel: "Re-checks an agent booked, and watches on a ticket", note: "A re-check an agent booked for a set time, or a watch on a ticket firing.", checkOnTicket: true, bossOwn: false },
+  old_cards: { label: "Old cards re-read", ticketLabel: "Old cards re-read", note: "An agent checks a card is still right after something it depends on changed.", checkOnTicket: true, bossOwn: false },
+  merge_line: { label: "Merge line alerts", ticketLabel: "Merge line alerts", note: "The CEO is told the merge line or a check slot has stalled.", checkOnTicket: true, bossOwn: false },
+  update_alerts: { label: "Update and host alerts", note: "A late or failed update, or a host warning, goes to the CEO first.", checkOnTicket: false, bossOwn: false },
+  security: { label: "Security alerts", note: "Secret scans and GitHub security alerts go to the CEO first.", checkOnTicket: false, bossOwn: false },
+  plan_at_risk: { label: "Plan-at-risk alert", note: "The CEO re-plans a milestone that slipped.", checkOnTicket: false, bossOwn: false },
   feedback: { label: "Feedback from users", note: "New notes from the feedback portal or the GitHub watch.", checkOnTicket: false, bossOwn: false },
-  engagements: { label: "Requests between companies", note: "A request from another company on this server.", checkOnTicket: false, bossOwn: false },
+  engagements: { label: "Requests from other companies", note: "A request from another company on this server.", checkOnTicket: false, bossOwn: false },
   restart: { label: "Picked up again after a restart", note: "A run that was cut off and started again.", checkOnTicket: false, bossOwn: false },
   ticket_work: { label: "Ticket work", note: "Reviews, assignments, check results and releases: work that normally sits on a ticket.", checkOnTicket: false, bossOwn: false },
-  meaning_search: { label: "Boss Man itself: meaning search", note: "Search by meaning across the wiki, tickets and your past answers.", checkOnTicket: false, bossOwn: true },
-  second_opinion: { label: "Boss Man itself: permission second opinion", note: "A second model's view on a permission card.", checkOnTicket: false, bossOwn: true },
+  meaning_search: { label: "Search by meaning", note: "Search by meaning across the wiki, tickets and your past answers.", checkOnTicket: false, bossOwn: true },
+  second_opinion: { label: "Second opinion on permission cards", note: "A second model's view on a permission card.", checkOnTicket: false, bossOwn: true },
 };
 
 export const WORK_KIND_ORDER = Object.keys(WORK_KINDS) as WorkKind[];
@@ -198,6 +203,8 @@ export type WorkGroup = {
   notItemised: WorkFigure & { bySource: Record<string, WorkFigure>; reasons: Array<WorkFigure & { reason: string }> };
   /** The group's total, worked out from the rows on their own (not from the kinds). */
   total: WorkFigure & { bySource: Record<string, WorkFigure> };
+  /** How much of `total.runs` is Boss Man's own calls, not runs (the page shows runs without them). */
+  calls: { total: number; bySource: Record<string, number> };
   /** The money breakdown (kinds + "Not itemised" = total), from the shared `breakdown`, so a gap can never be hidden. */
   money: Breakdown;
   /** The same for runs. */
@@ -209,6 +216,8 @@ export type WorkKindSpend = {
   to: string;
   /** Funding sources named in the figures, by id (NO_SOURCE: "Not recorded"), with their Settings names. */
   sources: Array<{ id: string; name: string }>;
+  /** Everything the company spent in the window (ticket work too), for each line's share of all spend. */
+  allSpend: { costMicros: number; bySource: Record<string, number> };
   /** Runs with no ticket, Boss Man's own calls, and cost rows with no run. */
   outsideTickets: WorkGroup;
   /** Runs on a ticket that a check or a chaser started. Kept out of `outsideTickets`. */
@@ -231,7 +240,7 @@ export function placeRow(r: Pick<WorkSpendRow, "what" | "reason" | "onTicket">):
   return kind && WORK_KINDS[kind].checkOnTicket ? { group: "checksOnTickets", kind } : null;
 }
 
-function group(rows: WorkSpendRow[], totals: WorkSpendRow[]): WorkGroup {
+function group(rows: WorkSpendRow[], totals: WorkSpendRow[], onTickets: boolean): WorkGroup {
   const lines = new Map<WorkKind, WorkKindLine>();
   const notItemised: WorkGroup["notItemised"] = { ...zero(), bySource: {}, reasons: [] };
   for (const r of rows) {
@@ -248,7 +257,7 @@ function group(rows: WorkSpendRow[], totals: WorkSpendRow[]): WorkGroup {
     }
     const info = WORK_KINDS[kind];
     let line = lines.get(kind);
-    if (!line) lines.set(kind, (line = { kind, label: info.label, note: info.note, bossOwn: info.bossOwn, ...zero(), bySource: {}, reasons: [] }));
+    if (!line) lines.set(kind, (line = { kind, label: (onTickets && info.ticketLabel) || info.label, note: info.note, bossOwn: info.bossOwn, ...zero(), bySource: {}, reasons: [] }));
     add(line, fig);
     addBySource(line.bySource, r.source, fig);
     const reason = r.reason ?? "";
@@ -256,12 +265,18 @@ function group(rows: WorkSpendRow[], totals: WorkSpendRow[]): WorkGroup {
     add(at, fig);
   }
   const total: WorkGroup["total"] = { ...zero(), bySource: {} };
+  const calls: WorkGroup["calls"] = { total: 0, bySource: {} };
   for (const r of totals) {
     const fig = { runs: r.runs, costMicros: r.costMicros };
     add(total, fig);
     addBySource(total.bySource, r.source, fig);
+    if (r.what === "call") {
+      calls.total += r.runs;
+      calls.bySource[r.source ?? NO_SOURCE] = (calls.bySource[r.source ?? NO_SOURCE] ?? 0) + r.runs;
+    }
   }
-  const kinds = WORK_KIND_ORDER.flatMap((k) => (lines.has(k) ? [lines.get(k)!] : []));
+  // Most expensive first (the designer's order for the Funding table); the list's own order breaks ties.
+  const kinds = WORK_KIND_ORDER.flatMap((k) => (lines.has(k) ? [lines.get(k)!] : [])).sort((a, b) => b.costMicros - a.costMicros || b.runs - a.runs);
   for (const l of kinds) l.reasons.sort((a, b) => b.costMicros - a.costMicros || b.runs - a.runs || a.reason.localeCompare(b.reason));
   notItemised.reasons.sort((a, b) => b.costMicros - a.costMicros || b.runs - a.runs || a.reason.localeCompare(b.reason));
   const parts = (pick: (f: WorkFigure) => number) => kinds.map((l) => ({ key: l.kind, label: l.label, value: pick(l), note: l.note }));
@@ -269,6 +284,7 @@ function group(rows: WorkSpendRow[], totals: WorkSpendRow[]): WorkGroup {
     kinds,
     notItemised,
     total,
+    calls,
     money: breakdown(total.costMicros, parts((f) => f.costMicros)),
     count: breakdown(total.runs, parts((f) => f.runs)),
   };
@@ -286,6 +302,8 @@ export function workKindSpend(input: {
   /** The group totals. The second group is defined by its kinds, so its total defaults to its own rows (no leftover). */
   totals: { outsideTickets: WorkSpendRow[]; checksOnTickets?: WorkSpendRow[] };
   sourceNames: Record<string, string>;
+  /** Everything the company spent in the window, ticket work included (for "share of all spend"), by funding source. */
+  allSpend?: Array<{ source: string | null; costMicros: number }>;
 }): WorkKindSpend {
   const outside: WorkSpendRow[] = [];
   const checks: WorkSpendRow[] = [];
@@ -300,5 +318,10 @@ export function workKindSpend(input: {
   const sources = [...ids]
     .map((id) => ({ id, name: id === NO_SOURCE ? "Not recorded" : (input.sourceNames[id] ?? "Deleted funding source") }))
     .sort((a, b) => (a.id === NO_SOURCE ? 1 : b.id === NO_SOURCE ? -1 : a.name.localeCompare(b.name)));
-  return { from: input.from, to: input.to, sources, outsideTickets: group(outside, input.totals.outsideTickets), checksOnTickets: group(checks, checkTotals) };
+  const allSpend: WorkKindSpend["allSpend"] = { costMicros: 0, bySource: {} };
+  for (const a of input.allSpend ?? []) {
+    allSpend.costMicros += a.costMicros;
+    allSpend.bySource[a.source ?? NO_SOURCE] = (allSpend.bySource[a.source ?? NO_SOURCE] ?? 0) + a.costMicros;
+  }
+  return { from: input.from, to: input.to, sources, allSpend, outsideTickets: group(outside, input.totals.outsideTickets, false), checksOnTickets: group(checks, checkTotals, true) };
 }

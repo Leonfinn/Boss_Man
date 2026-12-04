@@ -1,14 +1,16 @@
 // @vitest-environment jsdom
-// BOS-3536: Settings → Funding's "Work outside tickets" section, rendered. The owner asked to see what chat, the workflow
-// report, the Scrum Master and other checks cost, per funding source. This renders the real section from figures built by the
-// real shared roll-up (workKindSpend), with the real styles.css, and reads it in a headless browser at the owner's devices
-// and a phone width: each kind's row, "Not itemised" and the total are on screen, the per-source cells add up to the total
-// cell, the second group (checks and chasers on tickets) is apart, and the table never runs off the page. Skipped, not failed,
+// BOS-3536: Settings → Funding's "Work outside tickets, last 14 days" card, rendered to the designer's layout (BOS-3539,
+// design/bos-3539-work-outside-tickets-funding-section-and-settings-page section 1). The owner asked to see what chat, the
+// workflow report, the Scrum Master and other checks cost. This renders the real card from figures built by the real shared
+// roll-up (workKindSpend), with the real styles.css, and reads it in a headless browser at the owner's devices and a phone
+// width: each kind's row, "Not itemised" and the total are on screen and add up, Boss Man's own calls are counted apart from
+// runs, the checks and chasers on tickets are a separate table, and nothing runs off the page (the phone stacks the rows).
+// The funding-source picker is checked in jsdom: picking one source filters every row and the total. Skipped, not failed,
 // where no browser is installed (the merge gate supplies one).
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { workKindSpend, type WorkSpendRow } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { WorkOutsideTickets } from "../src/pages/Funding";
@@ -31,17 +33,57 @@ const rows: WorkSpendRow[] = [
   { what: "call", reason: "wiki_embeddings", onTicket: false, source: "router", runs: 812, costMicros: 420_000 },
 ];
 const outside = rows.filter((r) => !r.onTicket);
-const data = workKindSpend({ from: "2026-11-20T12:00:00.000Z", to: "2026-12-04T12:00:00.000Z", rows, totals: { outsideTickets: outside }, sourceNames: { max: "Claude Max", synthetic: "Synthetic", router: "OpenRouter" } });
+// All spend in the window: the two groups here (a real company has ticket work on top).
+const allSpend = rows.map((r) => ({ source: r.source, costMicros: r.costMicros }));
+const data = workKindSpend({ from: "2026-11-20T12:00:00.000Z", to: "2026-12-04T12:00:00.000Z", rows, totals: { outsideTickets: outside }, allSpend, sourceNames: { max: "Claude Max", synthetic: "Synthetic", router: "OpenRouter" } });
 
 let html = "";
 beforeAll(async () => {
   stubFetchByUrl({ "/api/companies/c1/work-kinds?*": data });
   const { render, cleanup } = await import("@testing-library/react");
   const { container, findByText } = render(<WorkOutsideTickets company={company} />);
-  await findByText("Total outside tickets");
+  await findByText("Checks on tickets");
   html = container.innerHTML;
   cleanup();
   vi.unstubAllGlobals();
+});
+afterEach(async () => {
+  (await import("@testing-library/react")).cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("Funding: the funding-source picker (BOS-3536)", () => {
+  it("filters every row and the total to the picked source, and Not itemised stays the leftover", async () => {
+    stubFetchByUrl({ "/api/companies/c1/work-kinds?*": data });
+    const { render, fireEvent, within } = await import("@testing-library/react");
+    const r = render(<WorkOutsideTickets company={company} />);
+    const select = (await r.findByLabelText("Funding source")) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.text)).toEqual(["All funding sources", "Claude Max", "OpenRouter", "Synthetic"]);
+    fireEvent.change(select, { target: { value: "synthetic" } });
+    const table = within(r.getByTestId("work-kinds-outside"));
+    expect(table.getByTestId("work-kinds-outside-total").textContent).toContain("$5.95");
+    expect(table.getByTestId("work-kinds-outside-not-itemised").textContent).toContain("$0.00");
+    expect(table.queryByTestId("work-kinds-outside-kind-chat")).toBeNull();
+    expect(table.getByTestId("work-kinds-outside-kind-stuck_watch").textContent).toContain("220");
+  });
+
+  it("shows the day-1 words and no table when nothing was spent", async () => {
+    const none = workKindSpend({ from: data.from, to: data.to, rows: [], totals: { outsideTickets: [] }, sourceNames: {} });
+    stubFetchByUrl({ "/api/companies/c1/work-kinds?*": none });
+    const { render } = await import("@testing-library/react");
+    const r = render(<WorkOutsideTickets company={company} />);
+    await r.findByText("Nothing spent on work outside tickets yet.");
+    expect(r.queryByRole("table")).toBeNull();
+  });
+
+  // The quick check of 4f6267b8: a reply of another shape threw in render and took the whole Funding page down.
+  it("shows the couldn't-load line, not a crash, when the reply has another shape", async () => {
+    stubFetchByUrl({ "/api/companies/c1/work-kinds?*": { sources: [] } });
+    const { render } = await import("@testing-library/react");
+    const r = render(<WorkOutsideTickets company={company} />);
+    expect((await r.findByRole("alert")).textContent).toContain("Couldn't load the figures for work outside tickets");
+    expect(r.queryByRole("table")).toBeNull();
+  });
 });
 
 type Page = {
@@ -89,21 +131,33 @@ const read = () => {
   const main = (section.closest("main") as HTMLElement).getBoundingClientRect();
   const box = section.getBoundingClientRect();
   const table = (id: string) => {
-    const t = document.querySelector(`[data-testid=${id}]`) as HTMLElement | null;
-    if (!t) return null;
+    const t = document.querySelector(`[data-testid=${id}]`) as HTMLElement;
     const wrap = t.getBoundingClientRect();
-    const rowCells = (tr: Element) => [...tr.querySelectorAll("td")].map((td) => (td as HTMLElement).innerText);
     return {
-      rows: [...t.querySelectorAll("tbody tr")].map((tr) => ({ id: tr.getAttribute("data-testid"), head: (tr.querySelector("th") as HTMLElement).innerText.split("\n")[0], cells: rowCells(tr) })),
-      // The wrap may scroll sideways on a phone (table-wrap), but never pushes the page wider.
+      rows: [...t.querySelectorAll("tbody tr")].map((tr) => ({
+        head: ((tr.querySelector("th") as HTMLElement).firstChild?.textContent ?? "").trim(),
+        // Runs, Cost, Share: the cell's own text (on a phone a ::before label is drawn beside it, not part of the text).
+        cells: [...tr.querySelectorAll("td")].map((td) => (td.textContent ?? "").trim()),
+        bar: (tr.querySelector("[data-bar] > div") as HTMLElement | null)?.getBoundingClientRect().width ?? 0,
+        // Every cell inside its row's box, so nothing runs off at any width.
+        inside: [...tr.querySelectorAll("td, th")].every((c) => c.getBoundingClientRect().right <= wrap.right + 0.5),
+      })),
       inside: wrap.left >= main.left - 0.5 && wrap.right <= main.right + 0.5,
     };
   };
-  const heads = [...document.querySelectorAll("[data-testid=work-kinds-outside] thead th")].map((th) => th.textContent);
-  return { text: section.innerText, heads, left: box.left, right: box.right, mainLeft: main.left, mainRight: main.right, pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth, outside: table("work-kinds-outside"), checks: table("work-kinds-checks") };
+  return {
+    left: box.left,
+    right: box.right,
+    mainLeft: main.left,
+    mainRight: main.right,
+    pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    zero: document.querySelector("[data-testid=work-kinds-zero]")?.textContent ?? "",
+    outside: table("work-kinds-outside"),
+    checks: table("work-kinds-checks"),
+  };
 };
 
-const dollars = (cell: string) => Number(cell.split(" · ")[0]!.replace(/[$,]/g, ""));
+const dollars = (cell: string) => Number(cell.replace(/[$,]/g, ""));
 
 const devices = [
   { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
@@ -113,38 +167,42 @@ const devices = [
 
 describe.skipIf(!browser)("Funding: work outside tickets, by kind (BOS-3536)", () => {
   for (const d of devices) {
-    it(`${d.name}: shows each kind, Not itemised and the total per funding source, with checks on tickets apart`, async () => {
+    it(`${d.name}: shows each kind by cost, Not itemised and the total, with checks on tickets apart`, async () => {
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await page.setContent(doc(), { waitUntil: "load" });
         const got = await page.evaluate(read);
-        const o = got.outside!;
+        const o = got.outside;
+        // Most expensive first, then Not itemised, then the total.
         expect(o.rows.map((r) => r.head)).toEqual([
-          "Chat with the owner",
-          "Colleagues asking each other",
-          "Workflow report",
+          "Chat with you",
+          "Messages between agents with no ticket",
+          "Idle-team alerts",
           "Wiki upkeep",
-          "Idle-team and nothing-to-start alerts",
+          "Workflow report",
           "Stuck-work watch",
-          "Boss Man itself: meaning search",
+          "Search by meaning",
           "Not itemised",
-          "Total outside tickets",
+          "Work outside tickets",
         ]);
-        // Column heads are upper-cased by the stylesheet, so read their text as written.
-        expect(got.heads).toEqual(["Kind of work", "Claude Max", "OpenRouter", "Synthetic", "Cost · runs"]);
-        expect(o.rows.find((r) => r.head === "Chat with the owner")!.cells.at(-1)).toBe("$261.02 · 439");
-        // Every column adds up: the kinds plus Not itemised equal the total row, per source and overall.
-        const total = o.rows.at(-1)!;
-        for (let i = 0; i < total.cells.length; i++) {
-          const sum = o.rows.slice(0, -1).reduce((a, r) => a + (r.cells[i] === "–" ? 0 : dollars(r.cells[i]!)), 0);
-          expect(Math.round(sum * 100), `column ${i}`).toBe(Math.round(dollars(total.cells[i]!) * 100));
-        }
-        expect(total.cells.at(-1)).toBe("$700.49 · 2,775");
+        // Runs, cost, share of all spend ($1,570.35 in the window).
+        expect(o.rows[0]!.cells).toEqual(["439", "$261.02", "17%"]);
+        // The bars compare: chat's ($261.02) is the longest, the messages' ($177.22) about two thirds of it.
+        expect(o.rows[1]!.bar / o.rows[0]!.bar).toBeCloseTo(177.22 / 261.02, 1);
+        // Boss Man's own calls are counted in calls, and left out of the total's runs.
+        expect(o.rows[6]!.cells[0]).toBe("812 calls");
+        expect(o.rows.at(-1)!.cells).toEqual(["1,963", "$700.49", "45%"]);
+        // The cost column adds up: the kinds plus Not itemised equal the total.
+        const sum = o.rows.slice(0, -1).reduce((a, r) => a + dollars(r.cells[1]!), 0);
+        expect(Math.round(sum * 100)).toBe(Math.round(dollars(o.rows.at(-1)!.cells[1]!) * 100));
+        expect(got.zero).toContain("Cards and your answers");
         // The checks on tickets are their own table, not in the total above.
-        expect(got.checks!.rows.map((r) => r.head)).toEqual(["Booked re-checks and watches", "Re-reading old cards", "Total checks and chasers"]);
-        expect(got.checks!.rows.at(-1)!.cells.at(-1)).toBe("$869.86 · 2,615");
-        expect(o.inside).toBe(true);
-        expect(got.checks!.inside).toBe(true);
+        expect(got.checks.rows.map((r) => r.head)).toEqual(["Re-checks an agent booked, and watches on a ticket", "Old cards re-read", "Checks on tickets"]);
+        expect(got.checks.rows.at(-1)!.cells).toEqual(["2,615", "$869.86", "55%"]);
+        for (const t of [o, got.checks]) {
+          expect(t.inside).toBe(true);
+          expect(t.rows.every((r) => r.inside)).toBe(true);
+        }
         expect(got.pageOverflow).toBeLessThanOrEqual(1);
         expect(got.left).toBeGreaterThanOrEqual(got.mainLeft - 0.5);
         expect(got.right).toBeLessThanOrEqual(got.mainRight + 0.5);
