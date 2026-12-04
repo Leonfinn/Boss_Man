@@ -653,6 +653,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         },
       );
       return {
+        /** BOS-3542: this member's own check passed: GitHub's wait for it has CI_AFTER_GATE_PASS_MS from now (publishAndWait reads it). */
+        ownPassed: () => {
+          ciStop.ownPassedAt ??= Date.now();
+        },
         /** null while undecided; "restack": the member must prepare again; an Early ends the attempt; "ok": it may land. */
         end: (): "ok" | "restack" | Early | null => {
           const e = side.end;
@@ -870,6 +874,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           if (r.status === "refreshed") throw new Error("A merge-train check round was refreshed for a CI wait that the train doesn't run.");
           if (r.status !== "passed") return settle(r);
           train.passed(ticketId);
+          side?.ownPassed();
           // Land only as the head, on exactly the base this tree was prepared on, and (BOS-2360) once GitHub CI lets it: its
           // own run passed, or a pass behind it covers it.
           let why = train.stale(ticketId);

@@ -2,8 +2,8 @@
 // ceiling counts from the re-run, as it does for the flaky retry), and a second time-out ends the wait as a time-out
 // naming the job and its limit, never as "cancelled".
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ciWaitCapMs, publishAndWait, timedOutJobs, type PublishDeps } from "../src/services/ci-publish.js";
-import type { CiRun, CiStatus, GitHostConfig, RerunAnswer } from "../src/services/git-hosts.js";
+import { CI_AFTER_GATE_PASS_MS, ciAfterGatePassMs, publishAndWait, timedOutJobs, type PublishDeps } from "../src/services/ci-publish.js";
+import { GitHostError, type CiRun, type CiStatus, type GitHostConfig, type RerunAnswer } from "../src/services/git-hosts.js";
 
 const cfg: GitHostConfig = { kind: "github", apiBase: "https://api.example.com", owner: "acme", repo: "app" };
 const MIN = 60_000;
@@ -82,35 +82,64 @@ describe("BOS-3114: a GitHub time-out at the merge gate", () => {
     expect(await wait(none.deps)).toEqual({ kind: "timed_out", jobs: [cut], rerunTried: false });
   });
 
-  // BOS-3542: each retry restarts the 90-minute ceiling, so a run that never ends (4 Dec: a GitHub run still "running" two hours
-  // after the push) was waited for ceiling after ceiling while it held a merge seat. The total cap counts from the first push.
-  describe("BOS-3542: the total cap counts from the first push, whatever was retried", () => {
+  // BOS-3542: on 4 Dec a GitHub run stayed "running" long after Boss Man's own check of the merge had passed, and the merge
+  // seat (and the line behind it) waited for the 90-minute ceiling, which restarts after each retry. Once the gate's own
+  // check has passed, GitHub gets CI_AFTER_GATE_PASS_MS (30 minutes) more, whatever was retried.
+  describe("BOS-3542: the wait has a cap counted from when the gate's own check passed", () => {
     const failedRun: CiRun = { id: 3, name: "check", url: "", runId: 9 };
     const failed: CiStatus = { state: "failed", failed: [failedRun], waiting: [], billing: false };
-    // 10 minutes a read. Cut off at 20 and re-run (the ceiling restarts at 20), failed at 100 and retried once more (it restarts
-    // at 100), then never ends: before BOS-3542 the wait gave up at 190 minutes, 100 minutes after the last retry.
-    const never = [pending, timedOut, pending, pending, pending, pending, pending, pending, pending, failed, pending];
     const withRetry = (script: CiStatus[]) => {
       const f = fake(script, 10);
       return { ...f, deps: { ...f.deps, flakeRetry: async () => ({ retry: true as const, files: ["a.test.ts"] }), announceFlakeRetry: async () => {} } };
     };
+    // The gate's own check passed at the start of the wait (the fake clock's now); a read moves it on 10 minutes.
+    const afterPass = (deps: PublishDeps) => publishAndWait(deps, { commit: "merge", tree: "tree", targetSha: "target" }, { stopped: false, ownPassedAt: Date.now() });
 
-    it("a run still going 135 minutes after the first push ends as a capped time-out, though its last retry is only 35 minutes old", async () => {
+    it("a run still going 30 minutes after the gate's check passed ends as a capped time-out, not at the 90-minute ceiling", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
-      const f = withRetry(never);
-      expect(await wait(f.deps)).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
-      expect(f.reruns).toEqual(["failed jobs 9", "failed jobs 9"]);
+      const f = fake([pending], 10);
+      expect(await afterPass(f.deps)).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
+      // The same run with the gate's own check not passed yet waits on to the ceiling: the cap needs the pass.
+      expect(await wait(fake([pending], 10).deps)).toEqual({ kind: "timeout", waiting: ["CI"] });
     });
 
-    it("a run that passes before the cap still passes after both retries", async () => {
+    it("counts from the pass whatever GitHub's one retry did: a retry at 20 minutes doesn't buy 90 more", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
-      const f = withRetry([...never.slice(0, 10), pending, pending, passed]);
-      expect(await wait(f.deps)).toMatchObject({ kind: "passed" });
+      const f = withRetry([pending, failed, pending]);
+      expect(await afterPass(f.deps)).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
+      expect(f.reruns).toEqual(["failed jobs 9"]);
     });
 
-    it("the cap is 1.5 times the ceiling unless the caller gives one, and a given one wins", () => {
-      expect(ciWaitCapMs(timing)).toBe(135 * MIN);
-      expect(ciWaitCapMs({ ...timing, hardCapMs: 20 * MIN })).toBe(20 * MIN);
+    it("a run that finishes inside the cap still passes", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      expect(await afterPass(fake([pending, pending, passed], 10).deps)).toEqual({ kind: "passed" });
+    });
+
+    it("the cap is one constant, 30 minutes, unless the caller gives one", () => {
+      expect(ciAfterGatePassMs(timing)).toBe(CI_AFTER_GATE_PASS_MS);
+      expect(CI_AFTER_GATE_PASS_MS).toBe(30 * MIN);
+      expect(ciAfterGatePassMs({ afterGatePassMs: 5 * MIN })).toBe(5 * MIN);
+    });
+  });
+
+  // BOS-3542: GitHub saying "not found" after the push is not a refusal of the token (the probe on main's head just worked):
+  // the pushed copy can't be read, so no result will come and the wait ends at once.
+  describe("BOS-3542: GitHub can't find the pushed merge copy", () => {
+    const notFound = (refuseTarget: boolean) => {
+      const f = fake([passed], 1);
+      const ciStatus = async (_c: GitHostConfig, _t: string, sha: string) => {
+        if (sha === "target" && !refuseTarget) return passed;
+        throw new GitHostError(404, `Couldn't read the Actions runs on ${sha}: Not Found`);
+      };
+      return { ...f.deps, hosts: { ...f.deps.hosts, ciStatus } as unknown as PublishDeps["hosts"] };
+    };
+
+    it("ends as not_found, not as a refused token", async () => {
+      expect(await wait(notFound(false))).toEqual({ kind: "not_found", message: "Couldn't read the Actions runs on merge: Not Found" });
+    });
+
+    it("a 404 before anything is pushed is still the token's access", async () => {
+      expect(await wait(notFound(true))).toMatchObject({ kind: "refused" });
     });
   });
 

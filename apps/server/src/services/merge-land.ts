@@ -274,14 +274,17 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
       const { t } = await ticketWithRepo(ticketId);
       // A main_moved lock wait carries only { status } (no command or output): BOS-1604 crashed here with "reading 'slice'".
       const d = r.detail as { command?: string; output?: string; status?: string } | undefined;
-      if (attempt >= LOCK_RETRY_ATTEMPTS) {
+      // BOS-3542: the merge gave up on GitHub CI and tries once more (ciStep's giveUp wrote the activity line, and it allows one
+      // such retry), after the same pause as any wait. It is not a lock wait: no lock text, no lock-wait card.
+      const ciGaveUp = d?.status === "ci_gave_up";
+      if (attempt >= LOCK_RETRY_ATTEMPTS && !ciGaveUp) {
         const moved = d?.status === "main_moved";
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: moved ? `The merge gave up after ${attempt} tries: main kept moving before it could land; it's in your Decisions.` : `Merge check gave up waiting for the lock after ${attempt} tries; the merge card is with the CEO first.` });
         await checkStuck(t, d?.command ?? "the merge", moved ? "kept finding that main had moved before it could land" : "kept waiting for the shared lock, which other checks held", d?.output ?? "");
         return { outcome: "check_stuck", delivered: null, detail: r.detail };
       }
-      const pause = LOCK_RETRY_BASE_MS * 2 ** (attempt - 1);
-      await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `${LOCK_RETRY_TEXT} (try ${attempt} of ${LOCK_RETRY_ATTEMPTS}, next in ${Math.max(1, Math.round(pause / 60_000))} min). Nothing failed; no need to run it by hand.` });
+      const pause = ciGaveUp ? LOCK_RETRY_BASE_MS : LOCK_RETRY_BASE_MS * 2 ** (attempt - 1);
+      if (!ciGaveUp) await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `${LOCK_RETRY_TEXT} (try ${attempt} of ${LOCK_RETRY_ATTEMPTS}, next in ${Math.max(1, Math.round(pause / 60_000))} min). Nothing failed; no need to run it by hand.` });
       const beat = setInterval(() => void beatNow(ticketId).catch(() => undefined), MERGE_ACTIVITY_MS);
       beat.unref?.();
       try {

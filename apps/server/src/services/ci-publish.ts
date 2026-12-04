@@ -17,13 +17,15 @@ export const CI_TIMING = {
   retryMs: 15_000,
 };
 /**
- * BOS-3542: `hardCapMs` is the longest one wait may last in all, counted from the first push whatever was retried. The
- * ceiling above restarts after GitHub's one retry or a time-out re-run (BOS-1733, BOS-3114), so without a total a wait could
- * run several ceilings and hold a merge seat (and any update waiting for merges) for hours. Left out, it is 1.5 times the
- * ceiling (135 minutes): room for a 50-minute run, its re-run and the polls between, and no more.
+ * BOS-3542: the longest GitHub may keep a merge seat after Boss Man's own check of the same merge passed (the one constant;
+ * tests give a short one in `timing.afterGatePassMs`). A run that is still going then is given up: the seat frees, the merge
+ * is tried once more by itself, and a second time the CEO gets a card (ci-gave-up in merge-ci-step.ts). Before, only the
+ * 90-minute ceiling above applied, and it restarts after GitHub's one retry or a time-out re-run (BOS-1733, BOS-3114), so a
+ * stale "running" run held a seat, and the line behind it, for hours (4 Dec, BOS-3381).
  */
-export type CiTiming = typeof CI_TIMING & { hardCapMs?: number };
-export const ciWaitCapMs = (timing: Pick<CiTiming, "ceilingMs" | "hardCapMs">): number => timing.hardCapMs ?? Math.round(timing.ceilingMs * 1.5);
+export const CI_AFTER_GATE_PASS_MS = 30 * 60_000;
+export type CiTiming = typeof CI_TIMING & { afterGatePassMs?: number };
+export const ciAfterGatePassMs = (timing: Partial<CiTiming>): number => timing.afterGatePassMs ?? CI_AFTER_GATE_PASS_MS;
 
 /** BOS-1070: how a wait for the git host's CI ended. "stopped": the gate's own check failed first, so CI no longer mattered. */
 export type CiOutcome =
@@ -47,8 +49,10 @@ export type CiOutcome =
   | { kind: "known_red"; jobs: string[]; refs: string[] }
   | { kind: "refused"; message: string }
   | { kind: "error"; message: string }
-  /** `capped` (BOS-3542): the wait hit the total cap (counted from the first push, retries included), not the per-run ceiling. */
+  /** `capped` (BOS-3542): the wait passed CI_AFTER_GATE_PASS_MS after the gate's own check passed, not the per-run ceiling. */
   | { kind: "timeout"; waiting: string[]; capped?: true }
+  /** BOS-3542: after the push GitHub answered "not found" for the merge copy (the repo was readable just before): its runs can't be read, so nothing will come. */
+  | { kind: "not_found"; message: string }
   /** GitHub cancelled this commit's run because a newer run on the same branch replaced it: nothing failed, the attempt starts again. */
   | { kind: "superseded"; newerSha: string }
   /** GitHub cancelled the run with no newer run behind it, and one re-run didn't help (or wasn't allowed). Not a test failure. */
@@ -60,7 +64,7 @@ export type CiOutcome =
   | { kind: "timed_out"; jobs: CiRun[]; rerunTried: boolean };
 /** Outcomes that end a merge attempt without merging: the other side (the gate's own check) need not finish. */
 export const ciStops = (o: CiOutcome) =>
-  o.kind === "failed" || o.kind === "refused" || o.kind === "error" || o.kind === "timeout" || o.kind === "superseded" || o.kind === "cancelled" || o.kind === "timed_out";
+  o.kind === "failed" || o.kind === "refused" || o.kind === "error" || o.kind === "timeout" || o.kind === "not_found" || o.kind === "superseded" || o.kind === "cancelled" || o.kind === "timed_out";
 /** BOS-3114: the cut-off jobs in words, e.g. "check (its 50-minute limit), web-browser (its 45-minute limit)". */
 export const timedOutJobs = (jobs: CiRun[]) =>
   [...new Map(jobs.map((j) => [`${j.name}:${j.limitMinutes ?? ""}`, j])).values()].map((j) => `${j.name} (${j.limitMinutes ? `its ${j.limitMinutes}-minute limit` : "its time limit"})`).join(", ") || "a job";
@@ -71,7 +75,7 @@ export const timedOutJobs = (jobs: CiRun[]) =>
  * push a fresh copy meanwhile: on 21 Nov that swallowed two of BOS-2196's failures and gave three red runs for one fault.
  * `why` (set with `stopped` by the side that stopped) says in a few words why, for the ticket.
  */
-export type CiStop = { stopped: boolean; undecided?: boolean; why?: string };
+export type CiStop = { stopped: boolean; undecided?: boolean; why?: string; /** BOS-3542: when the gate's own check of this merge passed (ms); the wait then has CI_AFTER_GATE_PASS_MS left. */ ownPassedAt?: number };
 
 /** The runner answered the publish with something other than "published". */
 export class CiPublishError extends Error {}
@@ -123,11 +127,14 @@ export type FlakeAnswer = { retry: true; files: string[]; slow?: SlowJob[] } | {
  * One read of CI on a commit; a temporary failure (5xx, timeout) is asked again 3 times with a growing pause.
  * A refusal (401/403/404) is never retried: the token lacks Actions: Read-only or can't see the repo.
  */
-export async function readCi(hosts: Hosts, target: CiTarget, sha: string, stop: CiStop, timing: Pick<CiTiming, "retryMs">): Promise<CiStatus | CiOutcome> {
+export async function readCi(hosts: Hosts, target: CiTarget, sha: string, stop: CiStop, timing: Pick<CiTiming, "retryMs">, afterPush = false): Promise<CiStatus | CiOutcome> {
   for (let fails = 0; ; fails++) {
     try {
       return await hosts.ciStatus(target.cfg, target.token, sha);
     } catch (err) {
+      // BOS-3542: before the push a 404 means the token can't see the repo. After it, the probe has shown the repo is readable,
+      // so a 404 is GitHub not finding the pushed copy: no result will ever come, and the wait must not run to its ceiling.
+      if (afterPush && err instanceof GitHostError && err.status === 404) return { kind: "not_found", message: err.message };
       if (err instanceof GitHostError && [401, 403, 404].includes(err.status)) return { kind: "refused", message: err.message };
       if (fails >= 3) return { kind: "error", message: (err as Error).message };
       await sleep(timing.retryMs * 2 ** fails);
@@ -206,7 +213,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
   try {
     for (;;) {
       if (stop.stopped) return { kind: "stopped" };
-      const s = await readCi(deps.hosts, deps.target, pushed, stop, deps.timing);
+      const s = await readCi(deps.hosts, deps.target, pushed, stop, deps.timing, true);
       if ("kind" in s) return s;
       if (s.state === "passed") return flaky ? { kind: "passed", flaky, ...(slow ? { slow } : {}), ...(retryRunUrl ? { retryRunUrl } : {}) } : { kind: "passed" };
       // Right after the retry GitHub may still show the old failed attempt for a moment: read it as pending, as for rerunAt.
@@ -260,7 +267,9 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       if (s.state === "none" && waited >= deps.timing.graceMs) return { kind: "none" };
       // After the flaky retry or a time-out's re-run the ceiling counts from that retry: the re-run jobs get the same time
       // the first run had (BOS-3114: before, a 50-minute cut-off plus its re-run passed the 90-minute ceiling).
-      if (Date.now() - since >= ciWaitCapMs(deps.timing)) return { kind: "timeout", waiting: s.waiting, capped: true };
+      // BOS-3542: the gate's own check of this merge passed, and GitHub still has not finished: only this long more, whatever
+      // was retried, so a stale "running" run can't hold the seat for the rest of the ceiling.
+      if (stop.ownPassedAt !== undefined && Date.now() - stop.ownPassedAt >= ciAfterGatePassMs(deps.timing)) return { kind: "timeout", waiting: s.waiting, capped: true };
       if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
       deps.onWait?.({ since, waiting: s.waiting });
       await deps.touch?.();

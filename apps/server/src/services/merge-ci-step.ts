@@ -7,7 +7,7 @@ import { ticketRef, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS }
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { CiPublishError, ciStops, ciWaitCapMs, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { CiPublishError, ciAfterGatePassMs, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { CHECK_AGAIN } from "./decisions.js";
@@ -26,6 +26,15 @@ export type Early = { status: "early"; result: LandOnceResult };
 
 /** BOS-2360: the start of a CiStop's `why` when a merge-train member stopped waiting because a GitHub pass behind it covers it. */
 export const COVERED_WHY = "is covered by";
+
+/**
+ * BOS-3542: check_results.kind of the row that records a merge giving up on GitHub (capped wait, or the merge copy not found).
+ * One such row in CI_GAVE_UP_WINDOW_MS buys the one automatic retry; a second ends with the CEO's card. `passed` is true on
+ * purpose: it is a record of a wait, not a failed check (merge-queue.ts reads passed=false rows of done tickets).
+ */
+export const CI_GAVE_UP_KIND = "ci_gave_up";
+/** Longer than the cap plus the retry's pause and wait, so the retry's own ending finds the first row, and a later attempt starts fresh. */
+export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
@@ -350,6 +359,27 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       await tellCeo(made, "flaky test on GitHub", `${line} Boss Man opened "${made.title}" for it. Assign it to whoever should fix the test.`).catch(() => undefined);
     }
   };
+  /**
+   * BOS-3542: GitHub can't give a result in time (a run still going well after Boss Man's own check passed) or can't find the
+   * merge copy. The attempt ends and its seat frees; the ticket keeps its approvals. The first time in CI_GAVE_UP_WINDOW_MS
+   * Boss Man tries the merge once more by itself (a lock_wait: land() asks again, and the new attempt pushes a fresh copy to
+   * GitHub, so a copy GitHub lost is replaced). The second time is one card to the CEO with the reason: never a loop.
+   * `what` follows "GitHub CI" in a sentence, e.g. "was still running 30 minutes after ...".
+   */
+  const giveUp = async (prep: { commit: string }, what: string, detail: Record<string, unknown>): Promise<LandOnceResult> => {
+    // GitHub's run may still be going with nobody waiting: cancel it as for any merge copy Boss Man dropped (BOS-2301).
+    await cancelAbandoned(prep.commit, "the merge gave up waiting for GitHub CI").catch(() => undefined);
+    const since = new Date(Date.now() - CI_GAVE_UP_WINDOW_MS);
+    const earlier = await db.select({ id: checkResults.id }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, CI_GAVE_UP_KIND), gt(checkResults.at, since))).limit(1);
+    await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: prep.commit, kind: CI_GAVE_UP_KIND, passed: true, detail: `GitHub CI ${what}`.slice(0, 500) });
+    if (!earlier.length) {
+      await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI ${what}, so the merge gave up on it and freed its place in line. Boss Man tries the merge once more by itself with a fresh push. The approvals are kept. Nothing to do.` });
+      return { outcome: "lock_wait", delivered: null, detail: { status: "ci_gave_up", ...detail } };
+    }
+    await checkStuck(t, "GitHub CI", `${what}, and again on the one automatic retry, so the merge gave up and freed its place in line. The approvals are kept. Look at the run on GitHub; then choose "${CHECK_AGAIN}"`, "");
+    await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI ${what}, again on the retry. The merge gave up, its place in line is free and the approvals are kept; the merge card is with the CEO first.` });
+    return { outcome: "check_stuck", delivered: null, detail };
+  };
   // What a CI wait means for this attempt: null carries on to the merge, anything else ends it.
   const ciVerdict = async (o: CiOutcome, prep: { commit: string; tree: string }): Promise<LandOnceResult | null> => {
     // BOS-1752: a copy that handed over acts on no CI result: the server now in charge published its own merge commit and
@@ -385,13 +415,16 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         startCiWaiters();
         return null;
       case "timeout": {
-        // BOS-3542: past the total cap (retries included) the seat is given up; the card says GitHub's run may still be going.
-        const mins = Math.round((o.capped ? ciWaitCapMs(ciTiming) : ciTiming.ceilingMs) / 60_000);
-        const inAll = o.capped ? " in all, counting GitHub's re-run, so the merge gave up and freed its place in line" : "";
-        await checkStuck(t, "GitHub CI", `was still running after ${mins} minutes${inAll}${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}`, "");
-        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI was still running after ${mins} minutes${o.capped ? " in all, counting GitHub's re-run; the merge gave up and freed its place in line" : ""}; the merge card is with the CEO first.` });
-        return { outcome: "check_stuck", delivered: null, detail: { ci: "timeout", waiting: o.waiting, ...(o.capped ? { capped: true } : {}) } };
+        // BOS-3542: still running this long after Boss Man's own check passed: the seat is given up (retry once, then a card).
+        if (o.capped) return giveUp(prep, `was still running ${Math.round(ciAfterGatePassMs(ciTiming) / 60_000)} minutes after Boss Man's own check of this merge passed${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}`, { ci: "timeout", waiting: o.waiting, capped: true });
+        const mins = Math.round(ciTiming.ceilingMs / 60_000);
+        await checkStuck(t, "GitHub CI", `was still running after ${mins} minutes${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}`, "");
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI was still running after ${mins} minutes; the merge card is with the CEO first.` });
+        return { outcome: "check_stuck", delivered: null, detail: { ci: "timeout", waiting: o.waiting } };
       }
+      case "not_found":
+        // BOS-3542: GitHub answered "not found" for the pushed merge copy; waiting longer can't help.
+        return giveUp(prep, `could not find the merge copy Boss Man pushed for it (${o.message.slice(0, 160)})`, { ci: "not_found", message: o.message });
       case "superseded":
         // A newer push to the CI branch replaced this run: not a failure. Start the attempt again on the current main.
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub cancelled the CI run for ${prep.commit.slice(0, 12)} because a newer run on the same branch (${o.newerSha.slice(0, 12)}) replaced it. No test failed; the merge starts again. Nothing to do.` });
@@ -543,6 +576,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         if (r) {
           stop.why ??= stopWhy(r);
           stop.stopped = true;
+        } else if (!stop.stopped) {
+          // BOS-3542: the gate's own check passed; GitHub has CI_AFTER_GATE_PASS_MS from now (publishAndWait reads it).
+          stop.ownPassedAt = Date.now();
         }
         return r;
       },
