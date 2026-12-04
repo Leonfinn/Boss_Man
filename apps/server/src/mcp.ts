@@ -680,7 +680,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "submit_plan",
     {
-      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
+      description: "For a plan-first ticket when you have no plan mode or ExitPlanMode (OpenCode and other non-Claude agents): save your plan on the ticket and raise the plan card for the approver. Open the plan with a paragraph beginning \"For the owner:\" of 1 to 3 plain sentences (what it does for the owner and what they would notice; no file names or code words, not the ticket title): it is refused without it, and the owner reads it first on the card. Straight after it, put the outcome-first-design skill's Outcome check block, starting with a line \"Outcome: When this works, the owner …\" (or \"Outcome: no visible change\" for a change the owner does not see): it is refused without that line too. Approving it releases the ticket (the same as approving a plan from ExitPlanMode); \"Keep planning\" sends you feedback to revise, and you call submit_plan again. Stop and wait after calling it; don't change code until you are woken with the approval.",
       inputSchema: { ticketId: z.string().uuid(), plan: z.string().min(1).max(40000) },
     },
     async ({ ticketId, plan }) => {
@@ -1892,12 +1892,20 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
 
   server.registerTool(
     "link_tickets",
-    { description: "Make one ticket wait on another: ticketId can't start until waitsOnTicketId is done.", inputSchema: { ticketId: z.string().uuid(), waitsOnTicketId: z.string().uuid() } },
-    async ({ ticketId, waitsOnTicketId }) => {
+    {
+      description: "Make one ticket wait on another: ticketId can't start until waitsOnTicketId is merged on main (the default, the same as create_ticket and update_ticket waitsOn), or until it is done with until \"done\". A ticket with an after-merge watch of a day or more is done only when the watch ends, so waiting on it until done needs untilReason (one line, kept on the link); the waiting ticket's assignee is woken once when the other ticket merges, to confirm it still needs done.",
+      inputSchema: {
+        ticketId: z.string().uuid(),
+        waitsOnTicketId: z.string().uuid(),
+        until: z.enum(["merged", "done"]).optional().describe("When the wait ends: the other ticket's merge on main (merged, the default) or its done state (done)."),
+        untilReason: z.string().trim().min(1).max(240).optional().describe("With until done: one line on why the wait must last until done. Required when the other ticket has an after-merge watch of a day or more."),
+      },
+    },
+    async ({ ticketId, waitsOnTicketId, until, untilReason }) => {
       if (!(await ownTicket(ticketId))) return fail("No such ticket in this company.");
       try {
-        await work.addDependency(ticketId, { ticketId: waitsOnTicketId }, scope.agentId);
-        return text(`#/tickets/${ticketId} now waits on #/tickets/${waitsOnTicketId}.`);
+        const dep = await work.addDependency(ticketId, { ticketId: waitsOnTicketId, until, untilReason }, scope.agentId);
+        return text(`#/tickets/${ticketId} now waits on #/tickets/${waitsOnTicketId} until it is ${dep.until}.`);
       } catch (err) {
         return workFail(err);
       }
