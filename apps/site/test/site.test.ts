@@ -222,6 +222,16 @@ describe("build", () => {
     expect(() => fill("{{nope}}", { repo: "x" }, "t.html")).toThrow(/unknown placeholder/);
     expect(() => parsePage("---\ntitle: A\npath: /a\n---\n<h1>A</h1>", "a.html")).toThrow(/description/);
   });
+
+  it("strips matching quotes around a front-matter value, so a title with a colon keeps its words and not the quotes (BOS-3605)", () => {
+    const { meta } = parsePage('---\ntitle: "A title: with a colon"\nnavTitle: \'Single\'\ndescription: plain\npath: /x\n---\n', "x.md");
+    expect(meta.title).toBe("A title: with a colon");
+    expect(meta.navTitle).toBe("Single");
+    expect(meta.description).toBe("plain"); // unquoted values are left alone
+    // The built page's <title> and <h1> show no quote marks, whichever page used quoted front matter.
+    expect(read("boss-man-vs-paperclip.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
+    expect(read("guides/what-agents-cost.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
+  });
 });
 
 describe("About page", () => {
