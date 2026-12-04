@@ -4,6 +4,7 @@
 // reconnect. The server stores events idempotently by (runner, seq).
 import { z } from "zod";
 import { RUN_MESSAGE_MAX } from "./owner-message.js";
+import { FOLDER_KEYS } from "./folder-ceilings.js";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -121,7 +122,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     /** BOS-3455: the size of each folder the runner keeps on the host's disk, whole (not only ticket workspaces), and whether the
      * folder is a Docker volume (then `docker system df` already counts it) or a plain host folder (then nothing else does).
      * Measured every few hours, not every pass; absent from an older runner. */
-    folders: z.array(z.object({ key: z.enum(["workspaces", "runnerData", "claude", "opencode"]), bytes: z.number().nonnegative(), inDockerVolume: z.boolean() })).max(8).optional(),
+    folders: z.array(z.object({ key: z.enum(FOLDER_KEYS), bytes: z.number().nonnegative(), inDockerVolume: z.boolean() })).max(8).optional(),
     /** True when the runner is holding new runs and checks for lack of space. */
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */

@@ -213,6 +213,7 @@ export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | nu
         breakdown={breakdown}
         format={healthGb}
         change={(value, weekAgo) => `${healthChange(value - weekAgo)} in 7 days`}
+        ceilingText={(value, ceiling) => (ceiling === null ? "No ceiling set yet" : value > ceiling ? `Ceiling ${healthGb(ceiling)}: over it by ${healthGb(value - ceiling)}` : `Ceiling ${healthGb(ceiling)}`)}
         totalLabel="Used on the disk"
         remainderNote="Not broken down above: the host's own files, other apps on this disk, Boss Man's update backups and any Boss Man folder Boss Man does not measure yet."
       />
@@ -238,7 +239,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
+        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it. Each Boss Man folder in the list shows the ceiling its clean-up is set to keep it under; the CEO is told, not you, when a folder stays over its ceiling for 24 hours or, with no ceiling, grows 7 days in a row.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
