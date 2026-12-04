@@ -366,7 +366,7 @@ describe("skills library (R71)", () => {
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "engineer" } }))).toBe("Engineer has the triage skill from their next run.");
     // The library also carries Boss Man's built-in skills (BOS-2631); this checks the one added here.
     const listed = JSON.parse(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "list" } }))) as Array<{ name: string }>;
-    expect(listed.filter((s) => s.name === "triage")).toEqual([{ name: "triage", description: "Sorts bug reports.", agents: ["Engineer"] }]);
+    expect(listed.filter((s) => s.name === "triage")).toEqual([{ name: "triage", source: "Written here", description: "Sorts bug reports.", agents: ["Engineer"] }]);
     expect(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "nope", agent: "Engineer" } })).toMatchObject({ isError: true });
     await asCeo.callTool({ name: "skills", arguments: { action: "take", skill: "triage", agent: "Engineer" } });
     await asCeo.close();
