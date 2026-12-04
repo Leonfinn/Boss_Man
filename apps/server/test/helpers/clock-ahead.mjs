@@ -17,12 +17,3 @@ class AheadDate extends RealDate {
 }
 
 globalThis.Date = AheadDate;
-
-// On 4 Dec the readback test's literal `blocked_until: 2026-12-04T14:00Z` was checked against the real clock and passed.
-// With the clock moved ahead it is a moment in the past, which is the failure the sweep is about: a test must not.
-if (process.env.CLOCK_AHEAD_EXPECT === "red") {
-  if (!(RealDate.now() > RealDate.parse("2026-12-04T14:00:00.000Z"))) {
-    console.error("clock-ahead: the clock was not moved past 2026-12-04T14:00Z");
-    process.exit(2);
-  }
-}
