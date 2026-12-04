@@ -118,7 +118,9 @@ p { margin: 0; }
   .app:has(> main > .chat-page > .messenger) > main { flex: 1 1 auto; }
 }
 .page-head { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; justify-content: space-between; }
-.page-head h1 { font-family: var(--display); font-weight: 800; font-size: 34px; line-height: 1.1; letter-spacing: -0.01em; }
+.page-head h1 { font-family: var(--display); font-weight: 800; font-size: 34px; line-height: 1.1; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+/* BOS-3582: a title with a long word and no spaces (a path, a link) wraps inside the heading instead of widening the page. */
+.page-head > div { min-width: 0; max-width: 100%; }
 .page-head .sub { color: var(--muted); }
 .embedded-page .page-head h1 { font-size: 22px; }
 :root { --board-gutter: 40px; }
