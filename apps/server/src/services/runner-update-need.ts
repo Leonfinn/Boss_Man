@@ -104,9 +104,10 @@ export const RUNNER_NEED_UNKNOWN_REASON = "runner update: can't tell";
 /**
  * A "can't tell" is a fault, not a normal answer: wake the company's CEO once per cause (a new cause wakes again), and
  * forget the cause once the answer is known again. A wake that was dropped is not remembered, so the next pass retries.
- * Returns true when the CEO was woken.
+ * Returns true when the CEO was woken. `ceoCompanyId` (BOS-3461): whose CEO is woken, when that is not the company the
+ * answer is about (the company the owner chose to look after the server; the answer is about Boss Man's own repo).
  */
-export async function wakeCeoIfRunnerNeedUnknown(db: Db, companyId: string, need: RunnerNeed | null, wake: CeoWake | null | undefined): Promise<boolean> {
+export async function wakeCeoIfRunnerNeedUnknown(db: Db, companyId: string, need: RunnerNeed | null, wake: CeoWake | null | undefined, ceoCompanyId: string = companyId): Promise<boolean> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, UNKNOWN_KEY(companyId)));
   const seen = (row?.value as { key?: string } | undefined)?.key ?? null;
   if (need?.state !== "unknown") {
@@ -114,7 +115,7 @@ export async function wakeCeoIfRunnerNeedUnknown(db: Db, companyId: string, need
     return false;
   }
   if (!wake || seen === need.key) return false;
-  const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+  const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, ceoCompanyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
   if (!ceo) return false;
   const w = await wake(ceo.id, {
     reason: RUNNER_NEED_UNKNOWN_REASON,

@@ -36,6 +36,7 @@ import { AnswerError, UPDATE_RUNNERS, clearOwnerTodo, decisionsService, setDecis
 import { githubWatchService, WATCH_TOKEN_ENV } from "./services/github-watch.js";
 import { markOwnerOpened, recentClosedNotices } from "./services/closed-notice.js";
 import { getHold, holdBlocksStarts, maintenanceService } from "./services/maintenance.js";
+import { serverCeo, serverCompany } from "./services/server-company.js";
 import { runnerBusy, runnerChecks, serverWaitChecks, updateCheckMarks, updateWaitCountsRun, workerChecks } from "./services/runner-busy.js";
 import { activeWaits, checkCountingWaits, runnerHoldWait } from "./services/update-waits.js";
 import { runnerWatchService } from "./services/runner-watch.js";
@@ -404,6 +405,9 @@ export async function buildApp(opts: AppOptions) {
   const rules = policyRulesService(db);
   const notes = notificationsService(db, { reveal: (id) => secretsSvc.reveal(id), now: opts.now, fetch: opts.fetch, log: (m) => app.log.warn(m) });
   setDecisionSettledListener((decisionId) => notes.clearPush(decisionId));
+  // BOS-3461: the company whose CEO gets every server-level card and alert, as the owner chose it in Settings → Server
+  // and runner → This server (the oldest company by default). A fallback from that choice tells the owner once.
+  const serverCo = () => serverCompany(db, { notify: (n) => notes.notify(n) });
   // BOS-2199: Slack, Discord and webhook destinations. The hook returns at once; a send never holds up an alert.
   const webhooks = webhookDeliveryService(db, { reveal: (id) => secretsSvc.reveal(id), notifyOwner: (n) => notes.notify({ companyId: null, level: "flag", link: "#/notifications", ...n }), fetch: opts.fetch, lookup: opts.lookup, now: opts.now, log: (m) => app.log.warn(m) });
   notes.setAlertHook((a) => webhooks.onAlert(a));
@@ -1021,7 +1025,7 @@ export async function buildApp(opts: AppOptions) {
     log: (message) => app.log.error(message),
     // BOS-2555: the owner's feed flag when a card answer's result never reached them.
     notify: (n) => notes.notify(n),
-    homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    homeCompany: serverCo,
     // BOS-3345: the unreleased review hold and "nothing is running" raise through the stuck-work ledger (built below; resolved per pass).
     detected: (f) => ledger.raiseDetected(f),
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
@@ -1219,7 +1223,7 @@ export async function buildApp(opts: AppOptions) {
   const ledger = stuckLedger(db, {
     alerts,
     updateWaits: () => currentUpdateWaits(),
-    homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    homeCompany: serverCo,
     // BOS-3247: the merge line's kinds read the train's seated tickets (leader memory) and the owner's sign-off facts.
     trainSeats: () => trainSeatList(db),
     ownerHeld: (companyId, projectId) => ownerSignedOffHeld(db, companyId, projectId, (opts.now?.() ?? new Date())),
@@ -1257,7 +1261,7 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now ? () => opts.now!().getTime() : undefined,
     stallsSince: (sinceMs) => stalls.since(sinceMs),
     ...opts.serverHealth,
-    homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    homeCompany: serverCo,
     openUpdateCard: async () =>
       (
         await db
@@ -1281,7 +1285,7 @@ export async function buildApp(opts: AppOptions) {
   // The daily database backup (BOS-2176): the status line in Settings → Server and the one overdue alert. main.ts runs check() on the leader.
   const dailyBackup = dailyBackupService(db, {
     now: opts.now ?? (() => new Date()),
-    homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    homeCompany: serverCo,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
     raise: async (input) => {
       const r = await ledger.raiseFault({ kind: "daily_backup_stale", input: input as unknown as Parameters<typeof alerts.raise>[0] });
@@ -1295,7 +1299,7 @@ export async function buildApp(opts: AppOptions) {
   // BOS-2825: a git or Claude token whose own end date is a week away gets one owner card, raised by main.ts's leader timer.
   const tokenExpiry = tokenExpiryService(db, {
     now: opts.now ?? (() => new Date()),
-    homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    homeCompany: serverCo,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
     raise: async (input) => {
       const r = await alerts.raise(input as Parameters<typeof alerts.raise>[0]);
@@ -1308,7 +1312,7 @@ export async function buildApp(opts: AppOptions) {
   const hostWarnings = hostWarningService(db, {
     now: opts.now ?? (() => new Date()),
     facts: () => hostFacts.sync(),
-    homeCompany: async () => (await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.id ?? null,
+    homeCompany: serverCo,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
     card: async (dedupeKey) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).orderBy(desc(decisions.createdAt)).limit(1))[0] ?? null,
     // BOS-3369: the streak's own card by id (answering frees the key), the receipt and the re-wake.
@@ -1538,9 +1542,7 @@ export async function buildApp(opts: AppOptions) {
     tellCeo: (note) => selfDeploy.tellCeo(note),
     // BOS-2058: through the CEO's reply lane, which an update's hold never holds and no wait counts (wake-classes.ts PASSES_UPDATE_HOLD).
     wakeCeo: async (note) => {
-      const [home] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
-      if (!home) return;
-      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, home.id), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      const ceo = await serverCeo(db, { notify: (n) => notes.notify(n) });
       if (ceo) await scheduler.notify(ceo.id, { reason: UPDATE_ALERT_REASON, ticketId: null, priority: 4, note });
     },
     released: async () => {
@@ -1847,7 +1849,8 @@ export async function buildApp(opts: AppOptions) {
     const address = e.ip.replace(/[^0-9a-fA-F.:%]/g, "").slice(0, 64) || "an unknown address";
     const at = new Date(e.at);
     void (async () => {
-      const [home] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
+      const homeId = await serverCo();
+      const home = homeId ? { id: homeId } : null;
       await notes.notify({
         companyId: null,
         agentId: null,
