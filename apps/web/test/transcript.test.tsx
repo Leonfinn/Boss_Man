@@ -3,6 +3,7 @@ import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe as group, expect, it, vi } from "vitest";
 import type { TranscriptItem } from "../src/api";
 import { describe, MAX_ITEMS, useTranscript } from "../src/transcript";
+import { waitMs } from "./load-scaled-wait";
 
 afterEach(() => {
   cleanup();
@@ -29,7 +30,7 @@ group("run transcript", () => {
     });
     vi.stubGlobal("fetch", fetch);
     const { result } = renderHook(() => useTranscript("r"));
-    await waitFor(() => expect(result.current.items.at(-1)?.seq).toBe(total), { timeout: 5000 });
+    await waitFor(() => expect(result.current.items.at(-1)?.seq).toBe(total), { timeout: waitMs() });
     expect(result.current.items).toHaveLength(MAX_ITEMS);
     expect(result.current.dropped).toBe(700);
     expect(result.current.items[0]!.seq).toBe(701);

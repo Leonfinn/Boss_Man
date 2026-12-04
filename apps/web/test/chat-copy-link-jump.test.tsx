@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { ChatPage } from "../src/pages/Chat";
+import { waitMs } from "./load-scaled-wait";
 
 // BOS-2440: "Copy link" on each message, and "Jump to newest" with a count when the reader has scrolled up.
 const scrolled = vi.fn();
@@ -75,7 +76,7 @@ describe("Chat: Jump to newest (BOS-2440)", () => {
     expect(await screen.findByRole("button", { name: "Jump to newest ↓" })).toBeTruthy();
     scrolled.mockReset();
     items.current = [msg(1), msg(2), msg(3), msg(4)];
-    const btn = await screen.findByRole("button", { name: "2 new ↓" }, { timeout: 9000 });
+    const btn = await screen.findByRole("button", { name: "2 new ↓" }, { timeout: waitMs() });
     await screen.findByText("Message 4");
     expect(scrolled).not.toHaveBeenCalled();
     fireEvent.click(btn);
