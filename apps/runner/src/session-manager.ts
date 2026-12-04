@@ -1093,7 +1093,7 @@ export class SessionManager {
       // BOS-3379: a Google run reads the pinned agy binary's folder, nothing more of the antigravity root.
       ...(extra?.readOnly ?? []),
     ].filter((p): p is string => !!p);
-    // BOS-3379: only a Google run is granted agy's sign-in folder (and its own agy folder); no other run ever is.
+    // BOS-3379: a Google run is granted its own agy folder (with its private copy of the sign-in), never the shared one.
     if (extra) readWrite.push(...extra.readWrite);
     const rules = fenceProfile({ cwd: cmd.cwd, home, tmp, repo, readOnly, readWrite });
     return { command: fencedCommand(rules, bin, args), tmp };
@@ -1246,7 +1246,7 @@ export class SessionManager {
     }
 
     let bin: string;
-    // BOS-3379: a Google run's own agy folder (its tool-server config and the link to the sign-in folder), removed when it ends.
+    // BOS-3379: a Google run's own agy folder (its tool-server config and its copy of the sign-in), removed when it ends.
     let agyDir: string | null = null;
     let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
     let launchArgs = adapterArgs(cmd.agentKind);

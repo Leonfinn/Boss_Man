@@ -593,6 +593,11 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
           {message.text}
         </span>
       )}
+      {/* Security round 1 (B2): agy must read its own sign-in, so an agent on a Gemini model can too. Scopes read from
+          agy 1.5.23's own sign-in link on 4 Dec 2026: cloud-platform and offline access, among others. */}
+      <span style={{ fontSize: 12 }}>
+        <strong>Agents on Google models can read this sign-in.</strong> Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+      </span>
       <span className="muted" style={{ fontSize: 12 }}>
         Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
       </span>

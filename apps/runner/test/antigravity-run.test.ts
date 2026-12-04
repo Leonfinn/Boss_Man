@@ -68,6 +68,14 @@ describe("a Google run through the session manager", () => {
     expect(existsSync(path.join(agy.store(), "signed-in"))).toBe(true);
   });
 
+  it("works on its own copy of the sign-in: its history and any sign-in it writes never reach the shared folder (security round 1, B1)", async () => {
+    const { agy, end } = await run({ signedIn: true });
+    expect(end.error ?? null).toBeNull();
+    // The stand-in rewrote the sign-in and wrote its history in the run's agy folder; the shared one is untouched.
+    expect(readFileSync(path.join(agy.store(), "signed-in"), "utf8")).toBe("x");
+    expect(existsSync(path.join(agy.store(), "conversations"))).toBe(false);
+  });
+
   it("ends a run on a signed-out agy with the sign-in marker, so the server holds it for a new sign-in", async () => {
     const { end } = await run({ signedIn: false });
     expect(end.error?.startsWith(AGY_SIGNIN_NEEDED)).toBe(true);

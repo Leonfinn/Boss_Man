@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -178,18 +178,28 @@ describe("the usage reading", () => {
 });
 
 describe("a Google run's agy folder", () => {
-  it("holds the tool servers in agy's own config (0600) and links only the sign-in folder", () => {
+  it("holds the tool servers in agy's own config (0600) and a private copy of only the sign-in file", () => {
     const a = make();
+    // agy's shared folder: the sign-in file, its log, and other runs' history in a subfolder.
+    mkdirSync(path.join(a.store(), "conversations"), { recursive: true });
+    writeFileSync(path.join(a.store(), "signed-in"), "sign-in", { mode: 0o600 });
+    writeFileSync(path.join(a.store(), "cli.log"), "agy log");
+    writeFileSync(path.join(a.store(), "conversations", "other-run.pb"), "another agent's conversation");
+    writeFileSync(path.join(a.store(), "big.db"), Buffer.alloc(200 * 1024));
     const runDir = a.runDir("11111111-2222-3333-4444-555555555555");
     const set = a.launch(runDir, [{ name: "bossman", url: "http://server.example:3100/mcp", headers: [{ name: "Authorization", value: "Bearer run-token" }] }]);
     expect(set.args).toEqual(["acp", "--gemini-dir", path.join(runDir, "gemini")]);
-    expect(set.readWrite).toEqual([a.store()]);
+    // Security round 1 (B1): nothing of the shared folder, or of agy's home, is granted to the run.
+    expect(set.readWrite).toEqual([]);
+    for (const p of [...set.readWrite, ...set.readOnly]) expect(a.store().startsWith(p) || p.startsWith(a.home())).toBe(false);
     const cfg = path.join(runDir, "gemini", "config", "mcp_config.json");
     expect(statSync(cfg).mode & 0o777).toBe(0o600);
     expect(JSON.parse(readFileSync(cfg, "utf8"))).toEqual({ mcpServers: { bossman: { serverUrl: "http://server.example:3100/mcp", headers: { Authorization: "Bearer run-token" }, disabled: false } } });
-    const link = path.join(runDir, "gemini", "antigravity-cli");
-    expect(lstatSync(link).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(link)).toBe(a.store());
+    const own = path.join(runDir, "gemini", "antigravity-cli");
+    expect(lstatSync(own).isDirectory()).toBe(true);
+    expect(readdirSync(own)).toEqual(["signed-in"]);
+    expect(readFileSync(path.join(own, "signed-in"), "utf8")).toBe("sign-in");
+    expect(statSync(path.join(own, "signed-in")).mode & 0o777).toBe(0o600);
     // The run's token never lands in the shared sign-in folder.
     a.clearRunDirs();
     expect(existsSync(runDir)).toBe(false);

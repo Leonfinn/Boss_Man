@@ -5,17 +5,19 @@
  * - installs the pinned agy (agy-pin.ts) into `<root>/bin/<version>/agy`, checked against Google's SHA-512, only when
  *   the owner starts a sign-in; the binary is never changed and auto-update is always off;
  * - keeps agy's sign-in in agy's own folder, `<root>/home/.gemini/antigravity-cli` (one plain file, BOS-3386), on the
- *   kept runner-data volume, so it survives restarts, recreates and image rebuilds. Nothing here reads that file, and
- *   it is never copied, sent to the server or logged (6(a), 6(c));
+ *   kept runner-data volume, so it survives restarts, recreates and image rebuilds. Nothing here parses that file, and
+ *   it never leaves this runner: it is not sent to the server or logged, and is copied only into a Google run's own
+ *   folder for agy to use, deleted with the run (6(a), 6(c));
  * - runs agy's own sign-in (`agy acp --login`, Google's link and a pasted code) and relays the owner's code to its
  *   prompt without keeping or logging it;
  * - reads `agy usage` every 10 minutes (it spends no allowance) and reports signed in / out and what is left;
  * - sets up a Google run: its own `--gemini-dir` in the run's temp folder with Boss Man's tool server in agy's own
- *   `config/mcp_config.json` (agy reads it there; BOS-3379 spike) and the sign-in folder linked in.
+ *   `config/mcp_config.json` (agy reads it there; BOS-3379 spike) and a private copy of the sign-in file only; the
+ *   shared sign-in folder (which also holds agy's history) is never granted to a run.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parseAgyUsage, type AgyUsage } from "@boss-man/shared";
 import { AGY_PIN, agyPlatform, type AgyPin, type AgyPlatform } from "./agy-pin.js";
@@ -54,6 +56,8 @@ export type AntigravityOpts = {
 
 /** agy prints Google's sign-in link; the first https link in its output is it. */
 const LINK = /https:\/\/[^\s"'<>]+/;
+/** A sign-in file is a few KB; anything larger in agy's folder is not one and stays out of a run's copy. */
+const SIGNIN_FILE_MAX = 64 * 1024;
 const PASS_ENV = ["PATH", "LANG", "TZ", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"];
 
 type Ran = { code: number | null; stdout: string; stderr: string };
@@ -77,7 +81,7 @@ export class Antigravity {
   home(): string {
     return path.join(this.opts.root, "home");
   }
-  /** The one folder that holds agy's sign-in (and its conversation history); Google runs get it linked in. */
+  /** The one folder that holds agy's sign-in (and its conversation history); no run is ever granted it, a run gets a copy of the sign-in. */
   store(): string {
     return path.join(this.home(), ".gemini", "antigravity-cli");
   }
@@ -363,8 +367,15 @@ export class Antigravity {
 
   /**
    * Sets up one Google run in `dir` (the run's own temp folder, removed when the run ends): agy's `--gemini-dir` with
-   * Boss Man's tool servers in agy's own `config/mcp_config.json` (0600) and the sign-in folder linked in. Returns
-   * agy's arguments and the folders the fence must grant: the sign-in folder read-write, the binary read-only.
+   * Boss Man's tool servers in agy's own `config/mcp_config.json` (0600) and the run's own `antigravity-cli` folder
+   * holding a 0600 copy of the sign-in. Returns agy's arguments and the folders the fence must grant beyond `dir`:
+   * only the binary's folder, read-only.
+   *
+   * Security round 1 (Jane, B1): the run never gets the shared sign-in folder. That folder also keeps agy's
+   * conversation history, so a run granted it could read every earlier Google run, and could swap the sign-in for
+   * another Google account's and steer every later run there. The run's copy, and whatever agy writes beside it
+   * (its history, a refreshed token), is deleted with the run folder; nothing is copied back. The shared folder is
+   * used only by the runner's own sign-in, usage reading and model list.
    */
   launch(dir: string, servers: AgyMcpServer[]): { args: string[]; readWrite: string[]; readOnly: string[] } {
     if (!this.installed()) throw new Error("Google's agy tool isn't installed on this runner yet: sign in to Google on Settings → Funding first.");
@@ -373,8 +384,23 @@ export class Antigravity {
     mkdirSync(path.join(gemini, "config"), { recursive: true, mode: 0o700 });
     const mcpServers = Object.fromEntries(servers.map((s) => [s.name, { serverUrl: s.url, headers: Object.fromEntries(s.headers.map((h) => [h.name, h.value])), disabled: false }]));
     writeFileSync(path.join(gemini, "config", "mcp_config.json"), JSON.stringify({ mcpServers }), { mode: 0o600 });
-    const link = path.join(gemini, "antigravity-cli");
-    if (!lstatSync(link, { throwIfNoEntry: false })) symlinkSync(this.store(), link);
-    return { args: ["acp", "--gemini-dir", gemini], readWrite: [this.store()], readOnly: [path.dirname(this.binPath())] };
+    this.copySignIn(path.join(gemini, "antigravity-cli"));
+    return { args: ["acp", "--gemini-dir", gemini], readWrite: [], readOnly: [path.dirname(this.binPath())] };
+  }
+
+  /**
+   * Copies the sign-in into a run's own folder: the plain files at the top of agy's folder (BOS-3386: the sign-in is
+   * one such file), never a subfolder (agy's history and other runs' data), a log or a link, and nothing over 64 KB.
+   * The copy is byte for byte: nothing here parses or keeps what the file says.
+   */
+  private copySignIn(to: string) {
+    mkdirSync(to, { recursive: true, mode: 0o700 });
+    for (const e of readdirSync(this.store(), { withFileTypes: true })) {
+      if (!e.isFile() || /\.log$/i.test(e.name)) continue;
+      const from = path.join(this.store(), e.name);
+      if (statSync(from).size > SIGNIN_FILE_MAX) continue;
+      copyFileSync(from, path.join(to, e.name));
+      chmodSync(path.join(to, e.name), 0o600);
+    }
   }
 }

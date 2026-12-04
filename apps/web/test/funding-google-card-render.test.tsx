@@ -102,6 +102,13 @@ describe.skipIf(!browser)("the Google subscription card in a real browser (BOS-3
         expect(wait.buttons).toEqual(["Get a new link", "Check now", "Send code"]);
         expect(wait.text).toMatch(/personal Google Account \(not Workspace\)/);
         expect(wait.text).toMatch(/never reaches Boss Man's server/);
+        // Security round 1 (B2): before the owner picks an account, the card says agents can read the sign-in and
+        // that it reaches the account's Cloud projects, in both states, and the warning fits the card.
+        for (const c of [wait, done]) {
+          expect(c.text).toContain("Agents on Google models can read this sign-in.");
+          expect(c.text).toMatch(/Google Cloud projects/);
+          expect(c.text).toMatch(/Google Account you keep only for this/);
+        }
 
         expect(done.text).toContain("Signed in on the runner");
         expect(done.buttons).toEqual(["Sign in to Google", "Sign out of Google", "Check now"]);

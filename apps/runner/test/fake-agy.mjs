@@ -5,7 +5,7 @@
 // - `usage --output-format json`: signed in, a JSON report; signed out, agy's real "Please sign in" line, exit 1.
 // - `acp [--gemini-dir D]`: ACP over stdio. initialize advertises no MCP capability (as agy does); session/new is
 //   -32000 "Authentication required" when D/antigravity-cli has no marker, else a session with a model option;
-//   session/prompt ends the turn; logout removes the marker. FAKE_AGY_REPORT gets what it saw (args, env, config).
+//   session/prompt writes a history file and rewrites the marker in D/antigravity-cli, then ends the turn; logout removes the marker. FAKE_AGY_REPORT gets what it saw (args, env, config).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -75,7 +75,13 @@ if (args[0] === "acp" && args.includes("--login")) {
     } else if (m.method === "session/set_config_option") {
       report({ setOption: m.params });
       send({ jsonrpc: "2.0", id: m.id, result: {} });
-    } else if (m.method === "session/prompt") send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    } else if (m.method === "session/prompt") {
+      // As real agy does: keep the conversation beside the sign-in, and rewrite the sign-in file (a refreshed token).
+      mkdirSync(path.join(gemini, "antigravity-cli", "conversations"), { recursive: true });
+      writeFileSync(path.join(gemini, "antigravity-cli", "conversations", "agy-1.pb"), "this run's history");
+      writeFileSync(marker, "refreshed-by-run", { mode: 0o600 });
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
     else send({ jsonrpc: "2.0", id: m.id, result: {} });
   });
 }
