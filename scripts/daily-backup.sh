@@ -37,10 +37,14 @@ drop_setting() { psql -X -q -v ON_ERROR_STOP=1 -c "DELETE FROM settings WHERE ke
 newest() { find "$BACKUP_DIR" -maxdepth 1 -type f -name 'daily-*.sql.gz' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-; }
 
 record_ok() { # file
-  local f="$1" at bytes
+  local f="$1" at bytes kept total
   at="$(date -u -d "@$(stat -c %Y "$f")" +%FT%TZ)"
   bytes="$(stat -c %s "$f")"
-  put_setting daily_backup_last "{\"at\":\"$at\",\"file\":\"$(basename "$f")\",\"bytes\":$bytes}" && drop_setting daily_backup_failed
+  # BOS-3455: what all the kept daily backups take together (Settings → Updates → Server health lists it as a part of the
+  # used disk space). The counts are numbers from awk, so they are safe in the JSON.
+  kept="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'daily-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%d %d", s, n }')"
+  total="${kept% *}"; kept="${kept#* }"
+  put_setting daily_backup_last "{\"at\":\"$at\",\"file\":\"$(basename "$f")\",\"bytes\":$bytes,\"totalBytes\":${total:-0},\"files\":${kept:-0}}" && drop_setting daily_backup_failed
 }
 
 record_failed() { # short plain-words reason (no quotes)

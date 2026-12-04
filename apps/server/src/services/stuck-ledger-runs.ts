@@ -156,7 +156,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       if (!run?.ticketId) return { ok: false, refusal: "the run is gone" };
       return wakeAssignee(db, run.ticketId, ctx, {
         reason: "missed work",
-        note: `Your last run on this ticket ended at ${hhmm(row.startedAt)} (${(row.subjectRef as RunRef).outcome ?? "no reason recorded"}) and nothing is booked next: no new run, queued wake, schedule_check, queued check or state move. Carry on with it. If you are waiting on something, call schedule_check for when to look again; if it is finished, move it on.`,
+        note: `Your last run on this ticket ended at ${hhmm(row.startedAt)} (${(row.subjectRef as RunRef).outcome ?? "no reason recorded"}) and nothing is booked next: no new run, queued wake, schedule_check, queued check or state move. Carry on with it. If you are waiting on something, call schedule_check with waitFor (the event you wait for; your time is only its deadline), or outside for a service Boss Man cannot see; if it is finished, move it on.`,
         did: "woke the assignee again",
       });
     },

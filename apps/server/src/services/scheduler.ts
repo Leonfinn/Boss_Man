@@ -162,6 +162,7 @@ const LOOP_EXCHANGES = 4;
 export const CARRY_ON_MS = 15 * 60_000;
 export { CARRY_ON_NOTE } from "./check-wording.js";
 import { CARRY_ON_NOTE, DAILY_WATCH_NOTE } from "./check-wording.js";
+import { describeWait, eventWaitsPass, openWaitFor, type WaitSpec } from "./event-waits.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
@@ -206,7 +207,7 @@ const CLOSED_TICKET_REASON = "the ticket was already finished, so there was noth
  * there is nothing left (the retro's BOS-2129, BOS-2132, BOS-1984), and a closed ticket's booking and note
  * are already cleared or no longer flagged (monitorDue, ownerActed skip done tickets).
  */
-const REPLAY_REASONS = new Set(["woken by owner", "nudge", "message", "chased", "assigned", "unblocked", "check due", "check_result", "checking an old card"]);
+const REPLAY_REASONS = new Set(["woken by owner", "nudge", "message", "chased", "assigned", "unblocked", "check due", "event arrived", "check_result", "checking an old card"]);
 
 /**
  * Whether this waiting wake has nothing to act on any more (BOS-256): it is a replay, the ticket is
@@ -232,8 +233,9 @@ const CHECK_RESULT_REASON = "check_result";
 export const NUDGE_DROPPED_REASON = "nudge dropped";
 /** Reasons whose older unstarted copies for one agent and ticket are dropped for the newest (BOS-1555). */
 const SUPERSEDED_REASONS = [CHECK_RESULT_REASON, "check due", "checking an old card"];
+// Not "event arrived": each one names its own event, and an older unstarted copy is not replaced by a newer, different one.
 /** BOS-1791: wakes that hand a ticket to its assignee; dropped when the ticket was parked or reassigned after they were queued. */
-const PARKED_DROP_REASONS = new Set(["assigned", "check due", CHECK_RESULT_REASON, "unblocked", "chased", "idle slot", "idle agents", "spare capacity", "urgent idle"]);
+const PARKED_DROP_REASONS = new Set(["assigned", "check due", "event arrived", CHECK_RESULT_REASON, "unblocked", "chased", "idle slot", "idle agents", "spare capacity", "urgent idle"]);
 /** BOS-2309: sent to a run still working a ticket that has just finished, and put in the prompt of a run started for a finished ticket. */
 const FINISHED_TICKET_MESSAGE = "Message from Boss Man (ticket finished): this ticket is now done. Unless you owe a review or hold another ticket, record a one-line note, then end your run now: your run slot is needed for other work.";
 const SUPERSEDED_WAKE_REASON = "replaced by a newer wake for the same ticket";
@@ -794,6 +796,13 @@ export function schedulerService(
         await log("Cleared the scheduled check: the ticket is no longer being worked");
         continue;
       }
+      // BOS-3450: the time of a "wake me when X" wait is a deadline, not a re-check. Nobody is woken to look: the stuck-work
+      // ledger raises one fault for the open wait (stuck-ledger-event-waits.ts), and the wait stays open until the event or a new booking.
+      const ew = await openWaitFor(db, x.id);
+      if (ew && ew.agentId === x.assigneeAgentId && ew.deadlineAt.getTime() === x.monitorAt!.getTime()) {
+        await log(`The deadline for the wait for ${describeWait(ew.event, (ew.spec ?? {}) as WaitSpec)} passed with it not recorded; the stuck-work ledger raises it once. No re-check wake.`);
+        continue;
+      }
       // Only Boss Man's own carry-on wake gives way to a live check; a check the agent set itself still fires.
       if (x.monitorNote === CARRY_ON_NOTE && (await ownCheckLive(db, x.id, x.assigneeAgentId))) {
         await log("Skipped the carry-on wake: the agent's own check is still queued or running, and its result will wake them");
@@ -900,7 +909,7 @@ export function schedulerService(
         if (t.t.systemState === "in_progress")
           lines.push(
             "",
-            `If you are waiting on CI, a deploy, a review or an outside service, call schedule_check rather than ending without a plan. If your ticket has to wait for another ticket, say so with update_ticket waitsOn (until merged, the default, or done), not only in a note: nothing acts on a note, and the link wakes you when that point is reached. If you stop with work still to do (the next batch of a long job), call schedule_check for when to carry on and say when in your state note; if you set nothing, Boss Man wakes you ${CARRY_ON_MS / 60_000} minutes after a run that made progress.`,
+            `If you are waiting on CI, a deploy, a review or an outside service, call schedule_check rather than ending without a plan: use waitFor (a reply, a state change, a merge, a check result or a card answered) so Boss Man wakes you when it is recorded, and your time is only the deadline; a time-only re-check needs outside, one line saying what Boss Man cannot see. If your ticket has to wait for another ticket, say so with update_ticket waitsOn (until merged, the default, or done), not only in a note: nothing acts on a note, and the link wakes you when that point is reached. If you stop with work still to do (the next batch of a long job), call schedule_check for when to carry on and say when in your state note; if you set nothing, Boss Man wakes you ${CARRY_ON_MS / 60_000} minutes after a run that made progress.`,
           );
         lines.push("", PLAIN_SUMMARY_RULE);
         lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
@@ -2015,6 +2024,7 @@ export function schedulerService(
       const pass = lane.then(() => laneWatch.run("slow checks", async () => {
         if (await globallyPaused()) return;
         await watchDue();
+        await eventWaitsPass(db, now(), (agentId, input) => self.notify(agentId, input));
         await monitorDue();
         await budgetCoverageNotices(now()).catch((err) => deps.log?.(`budget coverage notices failed: ${(err as Error).message}`));
         await quotaNotices(now()).catch((err) => deps.log?.(`quota notices failed: ${(err as Error).message}`));

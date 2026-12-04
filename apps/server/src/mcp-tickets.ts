@@ -50,6 +50,11 @@ import { SETUP_CARD_RAISED, staleVersionMessage, startRefusal, WorkError } from 
 import { criteriaWarning, delegateTarget, findProject, fail, FINISHED_STAYS_IN_REVIEW, FIXES_LIVE_HELP, FIXES_MERGE_CHECK_HELP, managerIn, planningIn, REF, stagingTexts, stagingWarning, STATES, waitsOnAdvice, text, thinTicketWarning, treeRefusal, unlinkedOrderWarning, type Scope } from "./mcp-common.js";
 import type { McpHooks, Services } from "./mcp.js";
 import { CHAT_REASON } from "./services/chat.js";
+import { describeWait, resolveWaitFor, WAIT_EVENTS, WAIT_STATES } from "./services/event-waits.js";
+
+/** BOS-3450: what a time-only schedule_check with no `outside` reason is told. */
+export const TIME_ONLY_REFUSAL =
+  "A re-check at a time only is for something Boss Man cannot see (an outside service), and needs `outside`: one line saying what it is. If you wait for a reply, a ticket's state change, a merge, a check result or a card to be answered, use waitFor instead (for example waitFor: { event: \"reply\", from: \"Morph\" }): Boss Man wakes you when it is recorded, and your time becomes the deadline.";
 import { dueChatReport, setReportInChat } from "./services/chat-report-back.js";
 
 /** The state note after update_ticket replaces the criteria: the old note's verdicts belong to the old list, so none carries over. */
@@ -363,20 +368,47 @@ export function registerScheduleCheck(server: McpServer, db: Db, { work, review 
     "schedule_check",
     {
       description:
-        "Use this when you are waiting on CI, a deploy, a review or an outside service, instead of ending your turn without a plan. It wakes you on this ticket later to re-check (ticketId, note saying what to re-check, and either inMinutes 5 to 1440 or at as an ISO time; maxChecks 1 to 20, default 5). Only the ticket's assignee can use it, while the ticket is in progress, in review or blocked (a ticket that only waits belongs in Blocked: it does not count toward the in-progress limits). Calling it again replaces the earlier check; when you are woken and still need to wait, call it again. After maxChecks checks the owner is told and you are not woken again.",
-      inputSchema: { ticketId: z.string().uuid(), note: z.string().min(1).max(500), inMinutes: z.number().int().min(5).max(1440).optional(), at: z.string().optional(), maxChecks: z.number().int().min(1).max(20).optional() },
+        "Use this when you are waiting on something, instead of ending your turn without a plan. PREFER waitFor: name the event you wait for and Boss Man's code wakes you when it is recorded, so you are never woken just to look. waitFor is { event: \"reply\", from: a colleague's exact name or \"owner\" } (a reply on this ticket), { event: \"state_change\", ticketId?, state? } (a ticket moves, or moves to that state), { event: \"merge\", ticketId? } (a ticket merges), { event: \"check_result\", ticketId? } (a check passes or fails) or { event: \"card_answered\", decisionId } (the owner or the CEO answers a card); ticketId defaults to this ticket. The time you give (inMinutes 5 to 1440, or at as an ISO time) is then a DEADLINE: if it passes with the event still missing, Boss Man raises it to you once on the normal rungs and never wakes you on a clock for that wait again. A time-only re-check, with no waitFor, is only for something Boss Man cannot see (an outside service: a web page, a third-party status, a push notice's result) and must give `outside`, one line saying what it is; without it the call is refused. Only the ticket's assignee can use it, while the ticket is in progress, in review, blocked or watching (a ticket that only waits belongs in Blocked: it does not count toward the in-progress limits). Calling it again replaces the earlier wait; clear_check ends it. note says what to do or re-check when you are woken. For a time-only check, maxChecks 1 to 20 (default 5) caps the wakes, then the owner is told.",
+      inputSchema: {
+        ticketId: z.string().uuid(),
+        note: z.string().min(1).max(500),
+        inMinutes: z.number().int().min(5).max(1440).optional(),
+        at: z.string().optional(),
+        maxChecks: z.number().int().min(1).max(20).optional(),
+        waitFor: z
+          .object({
+            event: z.enum(WAIT_EVENTS),
+            from: z.string().min(1).max(100).optional(),
+            ticketId: z.string().uuid().optional(),
+            state: z.enum(WAIT_STATES).optional(),
+            decisionId: z.string().uuid().optional(),
+          })
+          .optional(),
+        outside: z.string().min(1).max(200).optional(),
+      },
     },
-    async ({ ticketId, note, inMinutes, at, maxChecks }) => {
+    async ({ ticketId, note, inMinutes, at, maxChecks, waitFor, outside }) => {
       if (!scope.agentId) return fail("Only an agent can schedule a check.");
       if ((inMinutes === undefined) === (at === undefined)) return fail("Give exactly one of inMinutes or at.");
+      if (waitFor && outside) return fail("Give waitFor (Boss Man records the event) or outside (it cannot), not both.");
+      if (!waitFor && !outside?.trim()) return fail(TIME_ONLY_REFUSAL);
+      if (outside && /[\r\n]/.test(outside)) return fail("outside is one line: say in a few words what Boss Man cannot see.");
+      if (waitFor && maxChecks !== undefined) return fail("maxChecks is for a time-only check. A waitFor wake happens once, when the event is recorded.");
       const when = inMinutes !== undefined ? new Date(Date.now() + inMinutes * 60_000) : new Date(at!);
       // BOS-1879: polling a signed-off head outside review only makes the ticket look active.
       const [asked] = await db.select().from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (asked && (await signedOffHeadOutsideReview(db, asked, (id) => review.diff(id, scope.companyId).then((d) => d.head || null)))) return fail(SIGNED_OFF_HEAD_REFUSAL);
       try {
-        const u = await work.setMonitor(ticketId, { at: when, note, maxChecks, by: { agentId: scope.agentId, companyId: scope.companyId } });
+        if (waitFor) {
+          if (!asked) return fail("No ticket with that ID in your company.");
+          const resolved = await resolveWaitFor(db, asked, waitFor);
+          const u = await work.setMonitor(ticketId, { at: when, note, by: { agentId: scope.agentId, companyId: scope.companyId }, waitFor: resolved });
+          await noteRunTicket(ticketId);
+          return text(`You will be woken on ticket ${ticketId} when ${describeWait(resolved.event, resolved.spec)}, as soon as Boss Man records it. ${u.monitorAt!.toISOString()} is your deadline: if it passes with that still missing, Boss Man raises it to you once and does not wake you on a clock again for this wait.`);
+        }
+        const u = await work.setMonitor(ticketId, { at: when, note, maxChecks, by: { agentId: scope.agentId, companyId: scope.companyId }, outside: outside!.trim() });
         await noteRunTicket(ticketId);
-        return text(`You will be woken on ticket ${ticketId} at ${u.monitorAt!.toISOString()} to re-check (check ${u.monitorAttempts + 1} of ${u.monitorMax}).`);
+        return text(`You will be woken on ticket ${ticketId} at ${u.monitorAt!.toISOString()} to re-check (check ${u.monitorAttempts + 1} of ${u.monitorMax}), because ${outside!.trim()} is outside what Boss Man can see.`);
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
         throw err;
