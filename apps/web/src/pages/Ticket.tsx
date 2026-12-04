@@ -777,6 +777,23 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
     }
   };
 
+  /**
+   * BOS-3542: stops a merge attempt that waits too long (a train seat, a check slot, GitHub CI), so its place in line is free.
+   * The task stays approved and in review; "Approve and merge" starts a fresh attempt once the old one has wound down.
+   */
+  const stopMerge = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ message?: string }>(`/api/tickets/${id}/merge/cancel`, { method: "POST" });
+      setNote({ ok: true, text: r.message ?? "Stopping the merge." });
+      await refreshLanding();
+    } catch (err) {
+      setNote({ ok: false, text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const mergeNow = async () => {
     setBusy(true);
     try {
@@ -1178,6 +1195,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                     <strong>{PHASE_WORDS[landing.phase ?? ""] ?? "Checking and merging"}.</strong> Started by {startedByLabel(landing.startedBy)} at {atTime(landing.startedAt)}
                     {landing.command ? ` (${landing.command})` : ""}; this can take several minutes. Elapsed: {elapsed(now - Date.parse(landing.startedAt))}.
                   </span>
+                  <button type="button" className="btn" disabled={busy} title="Gives up this merge's place in line. The task stays approved; you can start the merge again." onClick={() => void stopMerge()}>
+                    Stop this merge
+                  </button>
                 </div>
               )}
               {staleCheck && landing?.state === "running" && (

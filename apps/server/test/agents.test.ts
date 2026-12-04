@@ -194,6 +194,34 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic!.id });
   });
 
+  it("refuses a save that would store a model its account can't serve (BOS-3526)", async () => {
+    // Before this, the owner's save skipped the shared rule, so a bad pairing could be stored: Freddy's
+    // ollama-cloud/mistral-large-4 on OpenRouter. Now the save checks the same rule as the CEO's tools.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [openrouter] = await c.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter" }).returning();
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/mistral-large-4", fundingSourceId: openrouter!.id });
+    expect(r.statusCode).toBe(422);
+    expect(r.json().message).toContain("Ollama");
+    const [ollama] = await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "subscription", provider: "ollama" }).returning();
+    // The right account saves fine.
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/mistral-large-4", fundingSourceId: ollama!.id })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "ollama-cloud/mistral-large-4", fundingSourceId: ollama!.id });
+    // A Claude model is not refused on a gateway: the gateway may proxy it, so its own list decides.
+    const [gw] = await c.db.insert(fundingSources).values({ name: "Gateway", kind: "api_payg", provider: "gateway" }).returning();
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "anthropic/claude-sonnet-4", fundingSourceId: gw!.id, confirmFunding: true })).statusCode).toBe(200);
+  });
+
+  it("saves a bare OpenAI model on an OpenAI account (BOS-3526)", async () => {
+    // The review regression: the save path claimed gpt-5 for Ollama, so this working pairing was refused.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Codex Dev", template: "engineer" })).json() as { id: string };
+    const [openai] = await c.db.insert(fundingSources).values({ name: "OpenAI", kind: "subscription", provider: "openai" }).returning();
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
+    expect(r.statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
+  });
+
   it("refuses saving a non-Claude model on a Claude subscription, and leaves the stored setup untouched (BOS-3609)", async () => {
     const c = (ctx = await setup());
     const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
@@ -204,7 +232,7 @@ describe("the Agents tab (R62)", () => {
     // Naming the Claude plan with a kimi model on OpenCode is refused, not stored (a Claude plan serves Claude only).
     const asClaude = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: max!.id });
     expect(asClaude.statusCode).toBe(422);
-    expect(asClaude.json().message).toContain("Claude models only");
+    expect(asClaude.json().message).toMatch(/Ollama|Claude models only/);
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "claude-opus-4-5", fundingSourceId: max!.id });
     // The same kimi model saved against the Ollama account is accepted.
     const ollama = (await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "ollama")))[0]!;

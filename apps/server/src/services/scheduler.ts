@@ -19,6 +19,7 @@ import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisi
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
+import { settledCardView, settledCardWake } from "./settled-card-wakes.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
@@ -951,7 +952,10 @@ export function schedulerService(
         "",
         "This is a short reply run. Another run of yours is busy with a long task and can't answer in time. Do only this: if the owner wrote to you, answer with ticket_reply (read the ticket first if you need to); if a card is waiting on you, read it with the decisions tool and answer it. Don't start, change or take over any work, edit files or run long commands. Once you have answered, stop.",
       );
-    if (w.note) lines.push("", w.note);
+    // BOS-3558: a card wake that starts although its card was answered meanwhile says so first, with who and what.
+    const settledView = await settledCardView(db, w);
+    if (settledView.lines.length) lines.push("", ...settledView.lines);
+    if (settledView.note) lines.push("", settledView.note);
     lines.push(
       "",
       "Look things up before saying you can't: tickets finds and reads any ticket in your company (what it produced, and files from its branch), and wiki reads the company's pages. If you can resolve something with your tools, do it rather than leaving a follow-up note.",
@@ -2291,6 +2295,16 @@ export function schedulerService(
         if (parked) {
           await db.update(wakes).set({ status: "dropped", statusReason: parked }).where(eq(wakes.id, w.id));
           await tellNudgeSenders([w.id], parked);
+          result.dropped++;
+          continue;
+        }
+        // BOS-3558: a CEO card wake whose cards were all answered since it was queued would only start a run that is told
+        // "That decision has already been answered". dropSettledCardWakes() does this when the answer is recorded; this
+        // covers a card closed some other way and a wake queued just after the answer.
+        const settledCard = await settledCardWake(db, w);
+        if (settledCard) {
+          await db.update(wakes).set({ status: "dropped", statusReason: settledCard }).where(eq(wakes.id, w.id));
+          await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake for the CEO: ${settledCard}`, at: now() });
           result.dropped++;
           continue;
         }
