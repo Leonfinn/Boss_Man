@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ServerHealth } from "../src/pages/settings/System";
 
-// BOS-2380: Settings → System → Server health shows the disk, the database and its growth, the limit counts and slow queries.
+// BOS-2380: Settings → Updates → Server health shows the disk, the database and its growth, the limit counts and slow queries.
 
 afterEach(() => {
   cleanup();

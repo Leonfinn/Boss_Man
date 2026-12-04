@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { ScreenSpeed } from "../src/pages/settings/System";
 import { contentEdgeProblems } from "./content-edge";
 
-// BOS-3623: Settings → System → Server health shows the 10 slowest of the owner's screens over the last day, each with
+// BOS-3623: Settings → Updates → Server health shows the 10 slowest of the owner's screens over the last day, each with
 // a plain name and its typical and slowest load time. This renders the real ScreenSpeed component to markup with the real
 // styles.css and reads it in a headless browser at the owner's devices (Safari 1550 wide, the Brave foldable 1667×724) and
 // a 390 px phone. It checks the plain names are on screen (never a route or URL), the times read in words, the table stays

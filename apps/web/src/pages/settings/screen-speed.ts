@@ -1,4 +1,4 @@
-// BOS-3623: the owner's screen-speed table on Settings → System. The server keeps each owner GET route pattern's typical
+// BOS-3623: the owner's screen-speed table on Settings → Updates → Server health. The server keeps each owner GET route pattern's typical
 // and slowest time over the last day (owner-route-timing.ts); this turns the pattern into a plain name, because the owner
 // should read "The board", not "GET /api/projects/:id/board". The CEO's server status tool keeps the pattern.
 

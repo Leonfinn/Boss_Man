@@ -45,7 +45,7 @@ export type SlowOwnerRoutesSummary = {
   /** Per route pattern: how many slow requests and the longest, longest first. */
   routes: { route: string; count: number; maxMs: number }[];
   recent: SlowOwnerRequest[];
-  /** BOS-3623: every owner GET per route pattern over the last day, for a page speed audit and Settings → System. */
+  /** BOS-3623: every owner GET per route pattern over the last day, for a page speed audit and the server health page. */
   lastDay: OwnerRoutesLastDay;
 };
 
