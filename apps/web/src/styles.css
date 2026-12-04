@@ -2217,8 +2217,13 @@ details.pushes[open] > summary { margin-bottom: 8px; }
   .messenger .chat-form:has(.image-previews) textarea { height: 64px; }
   .messenger .chat-form .btn { padding-left: 10px; padding-right: 10px; min-height: 44px; flex: none; }
   .messenger-chat { min-width: 0; }
-  .messenger-head > div { min-width: 0; flex: 1 1 auto; }
-  .messenger-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* BOS-3583: the name block is wide enough to read (160px at least) and the name wraps, so the owner sees
+     who they are talking to; Download and search drop to a second row when they would squeeze it, and sit right. */
+  .messenger-head { flex-wrap: wrap; }
+  .messenger-head > div { min-width: 0; flex: 1 1 160px; }
+  .messenger-head h2 { overflow-wrap: anywhere; white-space: normal; }
+  .messenger-head .btn:not(.star) { margin-left: auto; }
+  .messenger-head .btn:not(.star) + .btn { margin-left: 0; }
   .messenger-head { gap: 6px; padding: 6px 10px; }
   .messenger-head > div small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .messenger-head .btn { padding-left: 10px; padding-right: 10px; flex: none; }
