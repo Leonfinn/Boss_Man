@@ -115,6 +115,7 @@ const devices = [
   { name: "brave-foldable-1667", viewport: { width: 1667, height: 1668 }, deviceScaleFactor: 3, hasTouch: true },
   // A narrower window than the owner's, where the old table's minimum width clipped the figures.
   { name: "narrow-1200", viewport: { width: 1200, height: 1200 }, deviceScaleFactor: 2 },
+  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true },
   // Large text / browser zoom: the 1667 px window laid out as 833 px wide. The old table failed this one (its minimum
   // width was wider than the card); the grid passes.
   { name: "brave-1667-zoom-200", viewport: { width: 1667, height: 1668 }, deviceScaleFactor: 3, hasTouch: true, zoom: 2 },
