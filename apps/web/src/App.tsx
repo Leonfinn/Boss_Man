@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type MouseEvent, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { api, ApiError, type ActiveRun, type Company, type Decision, type DecisionTally, type NoticeFeed, type TeamAlert, type AdvisedDecision, type ClosedNoticeCard } from "./api";
 import { art } from "./brand";
 import { companyFigure, Sidebar } from "./components/Sidebar";
@@ -53,6 +53,22 @@ const Setup = lazyPage(() => import("./pages/Setup"), "Setup");
 const SetupChecklist = lazyPage(() => import("./pages/Setup"), "SetupChecklist");
 
 type Session = { state: "loading" } | { state: "setup" } | { state: "login" } | { state: "in"; username: string; preferences: OwnerPreferences } | { state: "offline" };
+
+/** BOS-3624: the "Skip to main content" link (WCAG 2.4.1). It is the app's first focusable element and moves
+ *  focus to `main` itself (`tabIndex -1`), so the next Tab reaches the page's first control instead of the whole
+ *  side menu. Its own styles are `.skip-link` in styles.css: off screen until focused, then over the page. */
+export function SkipToMain({ target }: { target: RefObject<HTMLElement | null> }) {
+  const go = (e: MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    target.current?.focus();
+    target.current?.scrollIntoView({ block: "start" });
+  };
+  return (
+    <a className="skip-link" href="#main-content" onClick={go}>
+      Skip to main content
+    </a>
+  );
+}
 
 const notifySupported = () => typeof window !== "undefined" && "Notification" in window;
 
@@ -433,24 +449,13 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   // projects load, or if they can't be read, the answer is yes, so a code company never loses a screen.
   const codeProjects = usePoll((signal) => (companyId ? api<{ repoUrl: string | null }[]>(`/api/companies/${companyId}/projects`, { signal }) : Promise.resolve(null)), 60_000, `has-code-${companyId ?? "none"}`);
   const hasCode = !Array.isArray(codeProjects.data) || codeProjects.data.some((p) => p.repoUrl);
-  // BOS-3624: the first Tab stop on every page is a "Skip to main content" link (WCAG 2.4.1), so a keyboard
-  // user reaches the page's own controls without stepping through the whole side menu. It moves focus to `main`
-  // itself (tabIndex -1) rather than following the hash, so the next Tab goes into the page's first control
-  // instead of jumping back to the top of the document.
   const pageMain = useRef<HTMLElement>(null);
-  const skipToMain = (e: MouseEvent<HTMLAnchorElement>) => {
-    e.preventDefault();
-    pageMain.current?.focus();
-    pageMain.current?.scrollIntoView({ block: "start" });
-  };
   return (
     <HasCodeContext.Provider value={hasCode}>
     <PreferencesContext.Provider value={preferences}>
     <PinnedProvider companyId={companyId}>
     <div className={`app${collapsed ? " side-collapsed" : ""}`}>
-      <a className="skip-link" href="#main-content" onClick={skipToMain}>
-        Skip to main content
-      </a>
+      <SkipToMain target={pageMain} />
       <Sidebar
         collapsed={collapsed}
         onToggleCollapsed={() => rememberCollapsed(!collapsed, setCollapsed)}
