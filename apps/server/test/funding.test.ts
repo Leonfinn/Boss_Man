@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { windowHasReset } from "@boss-man/shared";
-import { engagements, costEvents, fundingSources, quotaSamples, runs } from "../src/db/schema.js";
+import { engagements, costEvents, fundingSources, quotaSamples, runs, tickets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp;
@@ -20,6 +20,9 @@ const get = (url: string) => t.app.inject({ method: "GET", url, headers: { cooki
 async function company(name: string): Promise<string> {
   return (await post("/api/companies", { name })).json().company.id;
 }
+
+/** A four-kind token object (BOS-3425); the kinds left out are 0. */
+const tokens = (input: number, output: number, cacheRead = 0, cacheWrite = 0) => ({ input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite });
 
 describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () => {
   it("reports the remaining monthly credit for the current cycle", async () => {
@@ -43,17 +46,23 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     const appCo = await company("App Co");
     const payg = (await post("/api/funding-sources", { name: "Ollama", kind: "api_payg", provider: "ollama" })).json();
     const idle = (await post("/api/funding-sources", { name: "Idle", kind: "api_payg", provider: "ollama" })).json();
-    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 3, inputTokens: 600, outputTokens: 200 });
-    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 1, inputTokens: 100, outputTokens: 100 });
-    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 50, inputTokens: 5000, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
+    // Tokens come from the runs; spend from their cost rows (BOS-3425).
+    const [run1] = await t.db.insert(runs).values({ companyId: appCo, fundingSourceId: payg.id, inputTokens: 600, outputTokens: 200 }).returning();
+    const [run2] = await t.db.insert(runs).values({ companyId: appCo, fundingSourceId: payg.id, inputTokens: 100, outputTokens: 100 }).returning();
+    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 3, runId: run1!.id });
+    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 1, runId: run2!.id });
+    // Outside the 7 days: on no figure.
+    const [oldRun] = await t.db.insert(runs).values({ companyId: appCo, fundingSourceId: payg.id, inputTokens: 5000, startedAt: new Date(Date.now() - 9 * 86_400_000) }).returning();
+    await post("/api/cost-events", { fundingSourceId: payg.id, companyId: appCo, costUsd: 50, runId: oldRun!.id, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
     const who = (await get(`/api/funding-sources/${payg.id}/status`)).json().whoUsedIt;
     expect(who.totalMicros).toBe(4_000_000);
-    expect(who.totalTokens).toBe(1000);
+    expect(who.totalTokens.total).toBe(1000);
     expect(who.agents).toHaveLength(1);
-    expect(who.agents[0]).toMatchObject({ tokens: 1000, costMicros: 4_000_000, share: 1 });
+    expect(who.agents[0]).toMatchObject({ name: "Unknown agent", costMicros: 4_000_000 });
+    expect(who.agents[0].tokens).toEqual(tokens(700, 300));
     expect(who.projects[0]).toMatchObject({ name: "No project", company: "App Co", share: 1 });
     const none = (await get(`/api/funding-sources/${idle.id}/status`)).json().whoUsedIt;
-    expect(none).toMatchObject({ totalTokens: 0, totalMicros: 0, agents: [], projects: [] });
+    expect(none).toMatchObject({ totalTokens: { total: 0 }, totalMicros: 0, agents: [], projects: [] });
   });
 
   it("lists the top 5 of 7 agents, sums the rest as everyone else, drops older events and counts engagement work under the charged company and project", async () => {
@@ -65,52 +74,57 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     const agentIds: string[] = [];
     for (let i = 1; i <= 7; i++) agentIds.push((await post(`/api/companies/${provider}/agents`, { name: `Agent ${i}` })).json().id);
     const [eng] = await t.db.insert(engagements).values({ requesterCompanyId: appCo, requesterProjectId: project, providerCompanyId: provider, title: "Help", scope: "Help" }).returning();
-    // Agent i uses i * 100 tokens, no money: a plan-only source. Agent 7's work is an engagement charged to App Co.
+    // A ticket in the provider's project, so an ordinary run's tokens land under "Provider work".
+    const [ownTicket] = await t.db.insert(tickets).values({ companyId: provider, projectId: providerProject, title: "Provider task" }).returning();
+    // Agent i uses i * 100 tokens, no money: a plan-only source. Agent 7's run is an engagement charged to App Co.
     for (let i = 1; i <= 7; i++) {
-      await post("/api/cost-events", {
-        fundingSourceId: src.id,
+      await t.db.insert(runs).values({
         companyId: provider,
-        projectId: providerProject,
+        fundingSourceId: src.id,
         agentId: agentIds[i - 1],
-        costUsd: 0,
         inputTokens: i * 100,
-        ...(i === 7 ? { engagementId: eng!.id, chargedCompanyId: appCo, chargedProjectId: project } : {}),
+        ...(i === 7 ? { engagementId: eng!.id } : { ticketId: ownTicket!.id }),
       });
     }
-    await post("/api/cost-events", { fundingSourceId: src.id, companyId: provider, agentId: agentIds[0], costUsd: 0, inputTokens: 9999, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
+    // Outside the 7 days: on no figure.
+    await t.db.insert(runs).values({ companyId: provider, fundingSourceId: src.id, agentId: agentIds[0], inputTokens: 9999, startedAt: new Date(Date.now() - 9 * 86_400_000) });
     const who = (await get(`/api/funding-sources/${src.id}/status`)).json().whoUsedIt;
-    expect(who.totalTokens).toBe(2800);
+    expect(who.totalTokens.total).toBe(2800);
     expect(who.totalMicros).toBe(0);
     expect(who.agents.map((a: { name: string }) => a.name)).toEqual(["Agent 7", "Agent 6", "Agent 5", "Agent 4", "Agent 3"]);
-    expect(who.agentsOthers).toMatchObject({ count: 2, tokens: 300 });
+    expect(who.agentsOthers).toMatchObject({ count: 2 });
+    expect(who.agentsOthers.tokens.total).toBe(300);
     const shares = who.agents.reduce((n: number, a: { share: number }) => n + a.share, 0) + who.agentsOthers.share;
     expect(shares).toBeCloseTo(1, 6);
     const charged = who.projects.find((p: { name: string }) => p.name === "Customer app");
-    expect(charged).toMatchObject({ company: "App Co", tokens: 700, engagement: true });
+    expect(charged).toMatchObject({ company: "App Co", engagement: true });
+    expect(charged.tokens.total).toBe(700);
     const own = who.projects.find((p: { name: string }) => p.name === "Provider work");
-    expect(own).toMatchObject({ company: "Provider Co", tokens: 2100, engagement: false });
+    expect(own).toMatchObject({ company: "Provider Co", engagement: false });
+    expect(own.tokens.total).toBe(2100);
   });
 
   it("shows Boss Man's own calls outside an agent run under their labels, in the total and out of the agent split (BOS-3334)", async () => {
     const appCo = await company("App Co");
     const router = (await post("/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json();
     const [source] = await t.db.select().from(fundingSources).where(eq(fundingSources.id, router.id));
-    const [run] = await t.db.insert(runs).values({ companyId: appCo, model: "gpt-5" }).returning();
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, fundingSourceId: router.id, model: "gpt-5", inputTokens: 100, outputTokens: 100 }).returning();
     // One agent run, and two calls Boss Man made itself.
-    await post("/api/cost-events", { fundingSourceId: router.id, companyId: appCo, costUsd: 1, runId: run!.id, inputTokens: 100, outputTokens: 100 });
+    await post("/api/cost-events", { fundingSourceId: router.id, companyId: appCo, costUsd: 1, runId: run!.id });
     await t.db.insert(costEvents).values({ fundingSourceId: source!.id, companyId: appCo, caller: "wiki_embeddings", model: "google/gemini-embedding-001", inputTokens: 4000, costMicros: 600 });
     await t.db.insert(costEvents).values({ fundingSourceId: source!.id, companyId: appCo, caller: "second_opinion", model: "some/model", inputTokens: 900, outputTokens: 100, costMicros: 1_200 });
     const status = (await get(`/api/funding-sources/${router.id}/status`)).json();
     expect(status.totalSpentMicros).toBe(1_001_800);
     const who = status.whoUsedIt;
-    expect(who.totalTokens).toBe(5_200);
+    expect(who.totalTokens.total).toBe(5_200);
     expect(who.bossCalls.map((r: { caller: string; label: string; costMicros: number }) => [r.caller, r.label, r.costMicros])).toEqual([
       ["second_opinion", "Permission second opinion", 1_200],
       ["wiki_embeddings", "Wiki search embeddings", 600],
     ]);
     // The agent and project splits hold only the agent run, so no agent looks like it made those calls.
     expect(who.agents).toHaveLength(1);
-    expect(who.agents[0]).toMatchObject({ tokens: 200, costMicros: 1_000_000 });
+    expect(who.agents[0]).toMatchObject({ costMicros: 1_000_000 });
+    expect(who.agents[0].tokens.total).toBe(200);
     expect(who.projects).toHaveLength(1);
   });
 
@@ -120,8 +134,10 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     const a = (await post(`/api/companies/${co}/agents`, { name: "Agent A" })).json().id as string;
     const b = (await post(`/api/companies/${co}/agents`, { name: "Agent B" })).json().id as string;
     // A: 90% of tokens, 10% of spend. B: 10% of tokens, 90% of spend.
-    await post("/api/cost-events", { fundingSourceId: src.id, companyId: co, agentId: a, costUsd: 1, inputTokens: 900 });
-    await post("/api/cost-events", { fundingSourceId: src.id, companyId: co, agentId: b, costUsd: 9, inputTokens: 100 });
+    const [runA] = await t.db.insert(runs).values({ companyId: co, fundingSourceId: src.id, agentId: a, inputTokens: 900 }).returning();
+    const [runB] = await t.db.insert(runs).values({ companyId: co, fundingSourceId: src.id, agentId: b, inputTokens: 100 }).returning();
+    await post("/api/cost-events", { fundingSourceId: src.id, companyId: co, agentId: a, costUsd: 1, runId: runA!.id });
+    await post("/api/cost-events", { fundingSourceId: src.id, companyId: co, agentId: b, costUsd: 9, runId: runB!.id });
     const who = (await get(`/api/funding-sources/${src.id}/status`)).json().whoUsedIt;
     expect(who.agents.map((r: { name: string }) => r.name)).toEqual(["Agent B", "Agent A"]);
     expect(who.agents[0].share).toBeCloseTo(0.9, 6);
@@ -138,8 +154,8 @@ describe("API credit tracking from Boss Man's own runs (spike S3 fallback)", () 
     await post("/api/cost-events", { fundingSourceId: payg.id, companyId: holiday, costUsd: 9, occurredAt: new Date(Date.now() - 9 * 86_400_000).toISOString() });
     const status = (await get(`/api/funding-sources/${payg.id}/status`)).json();
     expect(status.byCompany).toEqual([
-      { companyId: holiday, name: "HolidayHours", runs: 0, tokens: 0, costMicros: 1_800_000 },
-      { companyId: appCo, name: "App Co", runs: 0, tokens: 0, costMicros: 500_000 },
+      { companyId: holiday, name: "HolidayHours", runs: 0, tokens: tokens(0, 0), costMicros: 1_800_000 },
+      { companyId: appCo, name: "App Co", runs: 0, tokens: tokens(0, 0), costMicros: 500_000 },
     ]);
   });
 });
@@ -165,7 +181,7 @@ describe("unpriced runs on a funding card", () => {
     const status = (await get(`/api/funding-sources/${ollama.id}/status`)).json();
     expect(status.unpricedRuns).toEqual({ runs: 2, models: ["ollama/brand-new-model"], tokens: 1500 });
     // The runs are still who-used-it: they have tokens even with no money.
-    expect(status.whoUsedIt.totalTokens).toBe(10_500);
+    expect(status.whoUsedIt.totalTokens.total).toBe(10_500);
   });
 
   it("says nothing extra when every run on the source is priced, and no API key reaches the status", async () => {

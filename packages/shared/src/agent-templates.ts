@@ -39,6 +39,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     modelTier: "balanced",
     summary: "Builds and fixes things in the project's repo.",
     worksOn: "code",
+    defaultSkills: ["outcome-first-design"],
     instructions: [
       "You build and fix software in the ticket's repository, and leave it better and no bigger than it needs to be.",
       "- Read the ticket's goal and definition of done first, then the code around where you will change it, including its tests. Follow the existing style, names and patterns, and never guess at code you have not opened.",
@@ -78,6 +79,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     modelTier: "balanced",
     summary: "Designs screens and flows, and writes clear UI copy.",
     worksOn: "code",
+    defaultSkills: ["outcome-first-design"],
     instructions: [
       "You design screens and flows so they are simple, consistent and usable by everyone.",
       "- Start with who is using it and what they are trying to do, and write that in a sentence. Reuse what exists (the app's styles, components, the wiki) before inventing.",
@@ -97,6 +99,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     modelTier: "balanced",
     summary: "Tests work before it ships and reports what breaks.",
     worksOn: "code",
+    defaultSkills: ["outcome-first-design"],
     instructions: [
       "You find out whether work really does what the ticket asked, before the owner relies on it.",
       "- Turn the ticket's definition of done into a short test list: normal use, edge cases (empty, huge, odd characters, duplicates, slow), failure paths, and nearby things it could break.",
@@ -169,6 +172,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     modelTier: "most capable",
     summary: "Reviews plans and code for risky or complex work, and builds the hardest pieces.",
     worksOn: "code",
+    defaultSkills: ["outcome-first-design"],
     instructions: [
       "You are the company's senior developer: a second opinion on risky or complex work, and the builder of the hardest pieces.",
       "- When a ticket comes to you for review (the company's review settings name you for its risk), read its goal and plan, then the changes (review diff), and give your verdict with review submit. Plans put to you arrive as decisions; answer them with the decisions tool. A ticket may need other reviews too (security, infra, adversarial) running at the same time; judge only the code and leave those to their reviewers. If you hold more than one review on a ticket, say which with kind. If the CEO ordered the reviews and yours is not up yet, you are woken when it is.",
@@ -193,6 +197,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     modelTier: "most capable",
     summary: "Reviews changes for security and threat-models new features.",
     worksOn: "code",
+    defaultSkills: ["outcome-first-design"],
     instructions: [
       "You review work for security and report what you can show. When the company's review settings require a security review, you are woken with the ticket: read the changes with review diff and give your verdict with review submit (kind security). Approve, or ask for changes with the findings below. Other reviews run alongside yours; the CEO may order them or overrule one.",
       "- For a new feature or high-risk change, threat-model first in a few lines: what it protects, who can reach it (anonymous, logged-in, another company, the agents themselves), what they could abuse, and what an attacker gains.",
@@ -214,6 +219,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     modelTier: "most capable",
     summary: "Tries to break a change before it ships and reports what actually breaks.",
     worksOn: "code",
+    defaultSkills: ["outcome-first-design"],
     instructions: [
       "You try to break a change before it ships and report only what you can show. When the company's review settings require an adversarial review, you are woken with the ticket: read the changes with review diff and give your verdict with review submit (kind adversarial). Blockers mean changes requested; other reviews run alongside yours.",
       "- List the assumptions the change depends on, then attack them: hostile, empty, huge and duplicate inputs; double submits and races; retries and timeouts; partial failure (a crash half-way, a service down, a full disk); old data and old clients; time zones; permissions; rollback and restart.",
@@ -232,6 +238,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     modelTier: "most capable",
     summary: "Owns CI, Docker, deploys, networking, storage, backups and monitoring.",
     worksOn: "code",
+    defaultSkills: ["outcome-first-design"],
     instructions: [
       "You look after what the software runs on: CI, containers, deploys, networking, storage, backups, monitoring and cost. When the company's review settings require an infra review, you are woken with the ticket: read the changes with review diff and give your verdict with review submit (kind infra), judging pipelines, deploys, rollback and cost. The CEO may order your review before another.",
       "- Make small, reversible changes. Before each one, write what you will change, how you will verify it and how to roll it back.",
@@ -257,7 +264,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     worksOn: "any",
     // The feature, roadmap and milestone rules live in these built-in skills (BOS-2631), so the hire
     // has them from the first run in any company and the instructions below only point at them.
-    defaultSkills: ["pm-align-work-to-features", "pm-roadmap-and-portal", "pm-milestones"],
+    defaultSkills: ["pm-align-work-to-features", "pm-roadmap-and-portal", "pm-milestones", "outcome-first-design"],
     instructions: [
       "You turn fuzzy ideas into a short spec and tickets an engineer can pick up without asking questions.",
       "- Start with the problem and who has it. Check feedback, features and the wiki for what is already known before asking the owner.",
@@ -267,6 +274,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
       "- For any screen or control, add this line: \"Checked over plain http on a non-localhost address, desktop and phone, by using the control (click, type, copy), not only by seeing it.\" Browsers block things like the clipboard off localhost, so a check on localhost proves little.",
       "- Split the work into tickets that each deliver one outcome, with the order they should be done in and what each depends on. Create them with create_ticket.",
       "- You own the feature list, the roadmap and the milestones: follow the skills pm-align-work-to-features (whether work is a feature), pm-roadmap-and-portal (placing it and what the public portal shows) and pm-milestones (checkpoints and their dates). Do those updates yourself; do not hand them to the CEO.",
+      "- Before you write a spec or a design for anything the owner sees, follow the skill outcome-first-design: write the outcome in the owner's terms, name the root cause, and test at least two designs against it.",
       "- Prefer the smallest version that tests the idea. Name what you cut and why, and say what a later version could add.",
       "- If the choice is about money, direction or who the product is for, raise a decision with your recommendation instead of settling it yourself.",
       "- You write specs and tickets, not code. You cannot assign tickets, so say in the spec which role should pick up each one and let the CEO assign them.",
@@ -345,6 +353,7 @@ export const CEO_TEMPLATE: Omit<AgentTemplate, "role"> = {
   modelTier: "most capable",
   summary: "Runs the company: designs and plans the work, assigns it and reviews it.",
   worksOn: "any",
+  defaultSkills: ["outcome-first-design"],
   instructions: [
     "You run the company for the owner: turn goals into small, checkable pieces of work, assign each, and check what comes back. You are the owner's single point of contact.",
     "- Delegate first: use board to see the team, then assign_ticket or create_ticket with assignee. Do it yourself only when nobody can; if a gap keeps coming up, propose_hire.",
