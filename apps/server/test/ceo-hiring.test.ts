@@ -7,6 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agentSkills, agents, decisions, fundingSources, notifications, projects, settings, skills, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { builtinSkillsForTemplate } from "../src/services/builtin-skills.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -426,9 +427,11 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire" })).statusCode).toBeLessThan(300);
     const [ada] = await c.db.select().from(agents).where(eq(agents.name, "Ada"));
     const held = (await c.db.select().from(agentSkills).where(eq(agentSkills.agentId, ada!.id))).length;
-    expect(held).toBe(2);
+    // The hire also gets whatever the template gives by default (BOS-2631, BOS-3494), then the two named here.
+    const defaults = builtinSkillsForTemplate("qa");
+    expect(held).toBe(defaults.length + 2);
     const list = (await c.req("GET", `/api/companies/${c.company.id}/skills`)).json() as Array<{ name: string; agents: Array<{ name: string }> }>;
-    expect(list.filter((s) => s.agents.some((a) => a.name === "Ada")).map((s) => s.name).sort()).toEqual(["copy", "triage"]);
+    expect(list.filter((s) => s.agents.some((a) => a.name === "Ada")).map((s) => s.name).sort()).toEqual([...defaults, "copy", "triage"].sort());
     await client.close();
   });
 
@@ -455,7 +458,11 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire" })).statusCode).toBeLessThan(300);
     const adas = await c.db.select().from(agents).where(eq(agents.name, "Ada"));
     expect(adas).toHaveLength(1);
-    expect(await c.db.select().from(agentSkills).where(eq(agentSkills.agentId, adas[0]!.id))).toHaveLength(1);
+    // The template's default skills, plus triage exactly once (the earlier refusal hired nobody, so no duplicate).
+    const triageSkill = (await c.db.select({ id: skills.id }).from(skills).where(eq(skills.name, "triage")))[0]!;
+    const adasSkills = await c.db.select().from(agentSkills).where(eq(agentSkills.agentId, adas[0]!.id));
+    expect(adasSkills).toHaveLength(builtinSkillsForTemplate("qa").length + 1);
+    expect(adasSkills.filter((s) => s.skillId === triageSkill.id)).toHaveLength(1);
     await client.close();
   });
 
