@@ -437,7 +437,13 @@ jobs:
     needs: changes
     if: ${{ !startsWith(github.ref, 'refs/heads/bossman/') && needs.changes.outputs.images == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45 # longest green run 27.9 min (20 Nov 2026); was 90, which the gate gives up at
+    # BOS-3504: GitHub's machines run this job in two speeds, 27.3 to 35.8 min tests step on a fast one and 41.6 to 43.6 on a
+    # slow one (the slow spells last hours; the same run's `check` job slows by the same 1.5x). In 24 runs on 3 to 4 Dec (7 slow),
+    # the longest green run was 45.0 min and two slow runs were cut off at the old 45 with the tests still running. 70 is 1.5x
+    # the 45.0, rounded up to 5 like the other limits, and with changes (10) ahead of it the chain is 80, under the gate's
+    # 90-minute wait (CI_TIMING.ceilingMs). It still ends a hung run in 70 min instead of GitHub's 6 hours.
+    # Figures and run links: wiki "check-worker-image run times".
+    timeout-minutes: 70 # longest green run 45.0 min (3 Dec 2026); was 45 (cut off 2 of 7 slow runs), 90 before that
     steps:
       - uses: actions/checkout@v7
       - name: Build the check worker image (no Claude Code, no OpenCode)
