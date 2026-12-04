@@ -16,6 +16,7 @@ import { probeModels } from "./models-probe.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
+import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 
@@ -1051,7 +1052,7 @@ export class SessionManager {
     let costBaselineNeeded = false;
     let lastContextUsed = -Infinity;
     let lastQuota = "";
-    let messageText = "";
+    const message = new MessageBlocks();
 
     // Infinite mode's model is `hf/infinite:...` on the provider the runner adds; the server stores the same model as
     // `synthetic/infinite:...`. Rewritten here, before the session opens and run.started is emitted, so the launch
@@ -1314,6 +1315,8 @@ export class SessionManager {
       switch (u.sessionUpdate) {
         case "tool_call":
         case "tool_call_update": {
+          // Text written after a tool call is a new block, never glued onto the text before it (BOS-3651).
+          message.split();
           // Remembered for a permission request about the same call; bounded per run.
           const id = u.toolCallId as string | undefined;
           if (id) {
@@ -1365,7 +1368,7 @@ export class SessionManager {
         }
         case "agent_message_chunk": {
           const content = u.content as { type?: string; text?: string } | undefined;
-          if (content?.type === "text" && content.text) messageText += content.text;
+          if (content?.type === "text" && content.text) message.add(content.text);
           return;
         }
         case "usage_update": {
@@ -1435,7 +1438,8 @@ export class SessionManager {
       this.runs.delete(cmd.runId);
       this.saveState();
       for (const settle of state.pendingPermissions.values()) settle("deny");
-      if (messageText) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: messageText.slice(0, 20_000) } });
+      const reply = message.update();
+      if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
       emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
       connection.close();
       killGroup(child);
@@ -1656,6 +1660,7 @@ export class SessionManager {
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
         emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length } });
+        message.split();
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         countTokens(result);
         await checkpoint("after a turn");

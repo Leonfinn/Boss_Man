@@ -113,6 +113,20 @@ export class ChatError extends Error {
 
 type Agent = typeof agents.$inferSelect;
 
+/**
+ * Splits a run's closing message into the reply and the progress lines before it (BOS-3651). The runner sends
+ * `blocks` when the run wrote text, called a tool, and wrote more; they used to arrive joined with nothing
+ * between, so "Need exact names." opened the reply as "Need exact names.I've set up both tasks.". The last
+ * block is the reply. An earlier block is shown as its own message, except a working note too short to tell
+ * the owner anything (fewer than 4 words, like "Need exact names." or "Checking."), which is left out.
+ * Without blocks (an older runner) the text is the reply, as before.
+ */
+export function replyBlocks(text: string, blocks?: unknown): { reply: string; progress: string[] } {
+  const parts = Array.isArray(blocks) ? blocks.filter((b): b is string => typeof b === "string" && b.trim() !== "").map((b) => b.trim()) : [];
+  if (parts.length < 2) return { reply: text, progress: [] };
+  return { reply: parts.at(-1)!, progress: parts.slice(0, -1).filter((b) => b.split(/\s+/).length >= 4) };
+}
+
 /** The note on the one chat wake Boss Man adds after a run ended without a reply (BOS-1734): a run started by it isn't asked a third time. */
 export const NO_REPLY_NOTE = "The last chat run ended without a reply; asked again once.";
 
@@ -343,14 +357,21 @@ export function chatService(
         .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), eq(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.runId)));
     },
 
-    /** The answering run's final message becomes the agent's reply. */
-    async onAgentMessage(runId: string, rawText: string) {
-      const text = stripChangeLines(rawText);
+    /**
+     * The answering run's final message becomes the agent's reply. `blocks` (BOS-3651) are the separate pieces of text
+     * the run wrote between tool calls, when there was more than one: the last is the reply, and each earlier one is
+     * saved before it as its own progress message, or left out when it is a working note (see replyBlocks).
+     */
+    async onAgentMessage(runId: string, rawText: string, blocks?: unknown) {
+      const split = replyBlocks(rawText, blocks);
+      const text = stripChangeLines(split.reply);
       // Registered at once, so the run-end check waits for the whole save, however many lookups build the notes first.
       const work = (async () => {
       const [r] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, purpose: runs.purpose, duty: agents.duty }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
       // The PA speaks only through pa_reply, which is checked; its own closing text never reaches the owner (R87).
       if (r?.purpose !== "chat" || r.duty === "assistant") return;
+      // Earlier text first, each its own message, so it is never joined onto the reply's first sentence.
+      for (const line of split.progress) await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "assistant", text: line, runId });
       // A chat reply has no tool result to come back in, so a link to a page that isn't there is
       // named in a line under the saved reply (BOS-359); the agent's words are left as written.
       const links = await missingPageNote(db, r.companyId, text);
