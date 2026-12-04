@@ -245,6 +245,17 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const source = sources.find((s) => s.id === a.fundingSourceId);
       return { id: a.id, name: a.name, role: a.role, harness: a.agentKind, harnessLabel: harnessLabel(a.agentKind), provider: source?.provider ?? null, providerLabel: source?.provider ? providerLabel(source.provider) : "not set", model: a.model, fundingSourceId: a.fundingSourceId, fundingSourceName: funding ?? null };
     }).sort((x, y) => (x.role === "ceo" ? -1 : y.role === "ceo" ? 1 : x.name.localeCompare(y.name)));
+    const apiIds = new Set(catalog.api.map((a) => a.fundingSourceId));
+    // A source with no API model list still serves the models its provider owns by name (BOS-3526): an Ollama
+    // account serves its Ollama Cloud models from the runner's OpenCode list, so model_options names them. Only
+    // providers whose catalogue is decided by name do this; a gateway that serves a mix is judged by its list.
+    const byName = sources
+      .filter((s) => !apiIds.has(s.id) && (s.provider === "ollama" || s.provider === "synthetic"))
+      .map((s) => {
+        const models = (catalog.runner.opencode?.models ?? []).filter((m) => m.value !== "default" && !modelFitProblem("opencode", s.provider, m.value));
+        return { fundingSourceId: s.id, name: s.name, provider: s.provider, providerLabel: providerLabel(s.provider), models, error: null };
+      })
+      .filter((s) => s.models.length > 0);
     return {
       current,
       harnesses: HARNESSES.map((h) => ({ value: h.value, label: h.label })),
@@ -252,7 +263,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       fundingSources: sources.map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, providerLabel: providerLabel(s.provider) })),
       models: {
         runner: Object.fromEntries(Object.entries(catalog.runner).map(([kind, list]) => [kind, offerInfinite(kind, list.models.filter((m) => m.value !== "default"))])),
-        byFundingSource: catalog.api.map((a) => ({ fundingSourceId: a.fundingSourceId, name: a.name, provider: a.provider, providerLabel: providerLabel(a.provider), models: a.models, error: a.error })),
+        byFundingSource: [...catalog.api.map((a) => ({ fundingSourceId: a.fundingSourceId, name: a.name, provider: a.provider, providerLabel: providerLabel(a.provider), models: a.models, error: a.error })), ...byName],
         // Infinite mode (BOS-279) runs on OpenCode paid from a Synthetic plan, whatever that source's own model list says.
         infinite: sources.filter((s) => s.provider === "synthetic" && s.kind === "subscription").map((s) => ({ fundingSourceId: s.id, name: s.name, model: INFINITE_MODEL_CHOICE })),
       },

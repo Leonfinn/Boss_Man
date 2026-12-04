@@ -153,6 +153,14 @@ describe("the CEO builds the team (R62)", () => {
     // The wrong pairing is still refused: OpenRouter can't run an Ollama Cloud model.
     const wrong = await client.callTool({ name: "propose_model_change", arguments: { ...change, fundingSourceId: openrouter.id } });
     expect(textOf(wrong)).toContain("pays with OpenRouter, not Ollama");
+
+    // model_options for the Ollama source lists the Ollama Cloud models the runner offers (BOS-3526).
+    const opts = JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: { paidFrom: ollama.id } })));
+    const listed = (opts.models.byFundingSource as Array<{ fundingSourceId: string; models: Array<{ value: string }> }>).find((m) => m.fundingSourceId === ollama.id);
+    expect(listed?.models.map((m) => m.value)).toContain(model);
+    // OpenRouter, whose list isn't read, is not given the Ollama Cloud model by name.
+    const orOpts = (opts.models.byFundingSource as Array<{ fundingSourceId: string; models: Array<{ value: string }> }>).find((m) => m.fundingSourceId === openrouter.id);
+    expect(orOpts?.models.map((m) => m.value) ?? []).not.toContain(model);
     await client.close();
   });
 
