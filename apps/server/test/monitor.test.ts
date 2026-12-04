@@ -238,11 +238,14 @@ describe("carry on after a run", () => {
     it("books the 15-minute carry-on for a cancelled run that did nothing, and says so", async () => {
       const t = await working();
       await ctx.db.delete(wakes);
+      const before = Date.now();
       await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      const after = Date.now();
       const r = await row(t.id);
       expect(r.monitorNote).toBe(CARRY_ON_NOTE);
-      expect(r.monitorAt!.getTime() - Date.now()).toBeGreaterThan(14 * 60_000);
-      expect(r.monitorAt!.getTime() - Date.now()).toBeLessThanOrEqual(15 * 60_000);
+      // Booked 15 minutes from a moment between the two clock reads, whatever the machine's speed.
+      expect(r.monitorAt!.getTime()).toBeGreaterThanOrEqual(before + 15 * 60_000);
+      expect(r.monitorAt!.getTime()).toBeLessThanOrEqual(after + 15 * 60_000);
       expect(await logged(t.id)).toMatch(/was stopped before finishing with this still in progress and no check set, so Boss Man will wake CEO at \d\d:\d\d UTC/);
       // The booked time arrives: the agent is woken on the ticket.
       await due(t.id);
