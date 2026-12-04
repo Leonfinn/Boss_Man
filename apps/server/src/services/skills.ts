@@ -5,6 +5,7 @@
 // Format: https://code.claude.com/docs/en/skills and https://agentskills.io.
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { parse as parseYaml } from "yaml";
 import { and, asc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -55,24 +56,50 @@ export function parseSkillMd(text: string): { name: string | null; description: 
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text.replace(/^﻿/, ""));
   // Without frontmatter, Claude Code takes the first non-empty line as the description.
   if (!m) return { name: null, description: text.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#"))?.trim() ?? null, body: text };
-  const fields: Record<string, string> = {};
-  const lines = m[1]!.split(/\r?\n/);
+  const fields = frontmatterFields(m[1]!);
+  const first = m[2]!.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#"));
+  return { name: fields.name || null, description: fields.description || first?.trim() || null, body: m[2]! };
+}
+
+/**
+ * The name and description fields of a frontmatter block, as one line of text each (BOS-3616). A real YAML read
+ * first, so folded (">") and literal ("|") blocks, with their chomping and indent marks, quotes and comments, read
+ * the way every other YAML reader reads them. Skills in the wild are often not valid YAML (an unquoted
+ * `description: Use when: ...`), and Claude Code still loads them, so a line reader fills in what YAML refused.
+ */
+function frontmatterFields(src: string): { name?: string; description?: string } {
+  const out: Record<string, string> = {};
+  const one = (v: string) => v.replace(/\s+/g, " ").trim();
+  const lines = src.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(lines[i]!);
+    const kv = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(lines[i]!);
     if (!kv) continue;
     let value = kv[2]!.trim();
-    // A folded or literal block (">" or "|") continues on the indented lines below.
-    if (/^[>|][+-]?$/.test(value)) {
+    if (/^[>|](?:[+-]?\d?|\d[+-])[ \t]*(?:#.*)?$/.test(value)) {
+      // A folded or literal block continues on the indented (or blank) lines below.
       const block: string[] = [];
-      while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]!) || lines[i + 1] === "")) block.push(lines[++i]!.trim());
-      value = value.startsWith(">") ? block.join(" ").replace(/\s+/g, " ").trim() : block.join("\n").trim();
+      while (i + 1 < lines.length && (/^[ \t]+\S/.test(lines[i + 1]!) || !lines[i + 1]!.trim())) block.push(lines[++i]!.trim());
+      value = block.join(" ");
     } else if (/^(["']).*\1$/.test(value)) {
-      value = value.slice(1, -1);
+      value = value.startsWith("'") ? value.slice(1, -1).replace(/''/g, "'") : value.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    } else {
+      // A plain value goes on over the indented lines below it.
+      while (i + 1 < lines.length && /^[ \t]+\S/.test(lines[i + 1]!)) value += ` ${lines[++i]!.trim()}`;
     }
-    fields[kv[1]!] = value;
+    out[kv[1]!] = one(value);
   }
-  const first = m[2]!.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#"));
-  return { name: fields.name ?? null, description: fields.description ?? first?.trim() ?? null, body: m[2]! };
+  try {
+    const y = parseYaml(src, { maxAliasCount: 10, logLevel: "silent" }) as unknown;
+    if (y && typeof y === "object" && !Array.isArray(y)) {
+      for (const k of ["name", "description"]) {
+        const v = (y as Record<string, unknown>)[k];
+        if (typeof v === "string" && one(v)) out[k] = one(v);
+      }
+    }
+  } catch {
+    // Not valid YAML: the line reader's answer stands.
+  }
+  return out;
 }
 
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
@@ -607,11 +634,27 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
 
     // No refresh here: a new version of a skill goes through a proposal (services/skill-proposals.ts), so it is reviewed and the owner decides.
 
+    /**
+     * Takes a skill out of the library (BOS-3616). Refused while any working agent has it: the owner takes it from them
+     * first, so no agent loses a skill by a click on the library row. The check and the delete are one statement, so an
+     * agent given the skill a moment earlier is not missed. A retired agent no longer works and does not hold it back.
+     */
     async remove(companyId: string, id: string) {
-      const [s] = await db.select({ source: skills.source }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
+      const [s] = await db.select({ name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
       if (s.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so it has to stay in the library. To stop an agent using it, take it from that agent instead.");
-      await db.delete(skills).where(eq(skills.id, id));
+      const gone = await db
+        .delete(skills)
+        .where(and(eq(skills.id, id), eq(skills.companyId, companyId), sql`not exists (select 1 from ${agentSkills} join ${agents} on ${agents.id} = ${agentSkills.agentId} where ${agentSkills.skillId} = ${skills.id} and ${agents.retiredAt} is null)`))
+        .returning({ id: skills.id });
+      if (!gone.length) {
+        const held = await db.select({ name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(eq(agentSkills.skillId, id), isNull(agents.retiredAt))).orderBy(asc(agents.name));
+        // Deleted by someone else between the two reads: nothing is left to remove.
+        if (!held.length) throw new SkillError(404, "No such skill.");
+        const names = held.length > 3 ? `${held.slice(0, 3).map((a) => a.name).join(", ")} and ${held.length - 3} more` : held.map((a) => a.name).join(held.length === 2 ? " and " : ", ");
+        throw new SkillError(409, `${s.name} can't be removed yet: ${names} still ${held.length === 1 ? "has" : "have"} it. Open the skill, untick ${held.length === 1 ? "that agent" : "those agents"} under "Who has it", save, then remove it.`);
+      }
+      return { name: s.name, source: s.source, pack: s.pack };
     },
 
     /** Sets exactly which agents of the company have a skill. */

@@ -198,7 +198,8 @@ export const OWNER_CONTROLS = {
     "History", "Retire", "Refresh", "Refreshing", "Clear search", "Download CSV",
   ],
   Skills: [
-    "Add", "Adding", "Search", "Added", "Add to …", "Edit", "Check for updates", "Delete", "Save", "Cancel", "Remove pack",
+    // "Remove" is the button on one skill nobody has (BOS-3616); it was "Delete". Path: Skills → (the skill) → Remove.
+    "Add", "Adding", "Search", "Added", "Add to …", "Edit", "Check for updates", "Remove", "Save", "Cancel", "Remove pack",
     "Add a skill", "Discard draft", "Download CSV",
   ],
   "Scrum Master": ["Undo", "Undoing", "Scrum Master", "Show all …", "Download CSV"],
