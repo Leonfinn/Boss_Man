@@ -66,8 +66,11 @@ describe.skipIf(!browser || !server)("chat header name on a phone (BOS-3583)", (
           });
           if (scratch) await page.screenshot({ path: `${scratch}/chat-head-${width}-${names.indexOf(name)}.png` });
           expect(got.text).toBe(name);
-          // About 65px before; a name needs room for a couple of words a line.
-          expect(got.nameWidth).toBeGreaterThanOrEqual(150);
+          // About 65px before (35px at 360). The box is as wide as the name needs, up to 200px, so a short name is
+          // shown whole on one line and a long one gets room for a couple of words a line.
+          expect(got.nameWidth).toBeGreaterThanOrEqual(100);
+          if (name.length > 30) expect(got.nameWidth).toBeGreaterThanOrEqual(150);
+          if (name.length <= 20) expect(got.nameHeight).toBeLessThan(got.lineHeight * 1.5);
           expect(got.ellipsis).toBe(false);
           expect(got.clippedX).toBeLessThanOrEqual(1);
           expect(got.clippedY).toBeLessThanOrEqual(1);

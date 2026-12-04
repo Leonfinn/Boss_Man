@@ -2218,9 +2218,11 @@ details.pushes[open] > summary { margin-bottom: 8px; }
   .messenger .chat-form .btn { padding-left: 10px; padding-right: 10px; min-height: 44px; flex: none; }
   .messenger-chat { min-width: 0; }
   /* BOS-3583: the name block is wide enough to read (160px at least) and the name wraps, so the owner sees
-     who they are talking to; Download and search drop to a second row when they would squeeze it, and sit right. */
+     who they are talking to; Download and search drop to a second row only when they would squeeze it (a short name
+     keeps the one-row head, so the message list keeps its height), and sit right. The block is as wide as its name
+     needs, up to 200px, then the name wraps. */
   .messenger-head { flex-wrap: wrap; }
-  .messenger-head > div { min-width: 0; flex: 1 1 160px; }
+  .messenger-head > div { min-width: 0; flex: 0 1 auto; max-width: 200px; }
   .messenger-head h2 { overflow-wrap: anywhere; white-space: normal; }
   .messenger-head .btn:not(.star) { margin-left: auto; }
   .messenger-head .btn:not(.star) + .btn { margin-left: 0; }
@@ -2228,6 +2230,9 @@ details.pushes[open] > summary { margin-bottom: 8px; }
   .messenger-head > div small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .messenger-head .btn { padding-left: 10px; padding-right: 10px; flex: none; }
   .messenger-head .back { min-width: 36px; padding: 0; }
+  /* On the narrowest phones the round picture goes (the name says who it is) so a short name still fits the
+     one-row head and the message list keeps its height (BOS-3365 measures this at 360x640). */
+  @media (max-width: 400px) { .messenger-head .avatar { display: none; } }
   /* Chat on a phone: the page heading goes, and the find bar and Go to date open from a search button. */
   .chat-page > .page-head { display: none; }
   .chat-page { gap: 8px; }
