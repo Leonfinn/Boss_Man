@@ -1,6 +1,6 @@
 {
-  "id": "142705eb-988e-468c-9810-4867b321f0d9",
-  "prevId": "e3b10215-5c66-4a59-9cbe-519aecd1b6fa",
+  "id": "5a023f1e-e92b-4e52-bad2-787622b5fefd",
+  "prevId": "a70ca830-d474-4048-9ad1-fe0594d559ec",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1749,6 +1749,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "check_jobs_requester_queued": {
+          "name": "check_jobs_requester_queued",
+          "columns": [
+            {
+              "expression": "requested_by",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "queued_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -2740,6 +2761,22 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "cost_events_run": {
+          "name": "cost_events_run",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"cost_events\".\"run_id\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -7170,6 +7207,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "owner_chat_run": {
+          "name": "owner_chat_run",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"owner_chat_messages\".\"run_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -9456,6 +9509,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "review_requests_reviewer_decided": {
+          "name": "review_requests_reviewer_decided",
+          "columns": [
+            {
+              "expression": "reviewer_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "decided_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -11493,6 +11567,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "ticket_artifacts_run": {
+          "name": "ticket_artifacts_run",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"ticket_artifacts\".\"run_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -12051,6 +12141,22 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "ticket_messages_run": {
+          "name": "ticket_messages_run",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"ticket_messages\".\"run_id\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -13650,6 +13756,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "watchdog_actions_run": {
+          "name": "watchdog_actions_run",
+          "columns": [
+            {
+              "expression": "actor_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"watchdog_actions\".\"actor_run_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -13961,13 +14083,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "company_lessons": {
-          "name": "company_lessons",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
         "updated_by_agent_id": {
           "name": "updated_by_agent_id",
           "type": "uuid",
@@ -14181,6 +14296,22 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "wiki_revisions_run": {
+          "name": "wiki_revisions_run",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"wiki_revisions\".\"run_id\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

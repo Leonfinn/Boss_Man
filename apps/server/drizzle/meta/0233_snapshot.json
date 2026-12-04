@@ -1,6 +1,6 @@
 {
-  "id": "5a023f1e-e92b-4e52-bad2-787622b5fefd",
-  "prevId": "a70ca830-d474-4048-9ad1-fe0594d559ec",
+  "id": "b4bac6f0-ad19-497d-8ac9-ad7e612dc5ca",
+  "prevId": "5a023f1e-e92b-4e52-bad2-787622b5fefd",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -14082,6 +14082,13 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
+        },
+        "company_lessons": {
+          "name": "company_lessons",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
         },
         "updated_by_agent_id": {
           "name": "updated_by_agent_id",
