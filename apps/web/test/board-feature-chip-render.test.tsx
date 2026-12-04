@@ -57,10 +57,10 @@ describe("Board card feature chip (BOS-3600)", () => {
   it("links to the feature's page and carries the full name", () => {
     expect(sixty).toHaveLength(60);
     const html = card(ticket(1, sixty), "c1");
-    expect(html).toContain(`<a class="fchip" href="#/features/c1/f1"><b>Feature</b><span>${sixty}</span></a>`);
+    expect(html).toContain(`<a class="fchip" href="#/features/c1/f1"><b>Feature</b> <span>${sixty}</span></a>`);
   });
   it("is a plain label when the company isn't known", () => {
-    expect(card(ticket(1, "Changelog page"))).toContain(`<span class="fchip"><b>Feature</b><span>Changelog page</span></span>`);
+    expect(card(ticket(1, "Changelog page"))).toContain(`<span class="fchip"><b>Feature</b> <span>Changelog page</span></span>`);
   });
 });
 

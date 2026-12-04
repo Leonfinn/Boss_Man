@@ -785,12 +785,12 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       {t.featureTitle &&
         (t.featureId && companyId ? (
           <a className="fchip" href={`#/features/${companyId}/${t.featureId}`}>
-            <b>Feature</b>
+            <b>Feature</b>{" "}
             <span>{t.featureTitle}</span>
           </a>
         ) : (
           <span className="fchip">
-            <b>Feature</b>
+            <b>Feature</b>{" "}
             <span>{t.featureTitle}</span>
           </span>
         ))}
