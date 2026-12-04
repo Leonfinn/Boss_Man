@@ -194,6 +194,24 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic!.id });
   });
 
+  it("refuses saving a non-Claude model on a Claude subscription, and leaves the stored setup untouched (BOS-3609)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [max] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
+    // Valid to start: a Claude model on the Claude plan.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: max!.id }).where(eq(agents.id, eng.id));
+    // Naming the Claude plan with a kimi model on OpenCode is refused, not stored (a Claude plan serves Claude only).
+    const asClaude = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: max!.id });
+    expect(asClaude.statusCode).toBe(422);
+    expect(asClaude.json().message).toContain("Claude models only");
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "claude-opus-4-5", fundingSourceId: max!.id });
+    // The same kimi model saved against the Ollama account is accepted.
+    const ollama = (await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "ollama")))[0]!;
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: ollama.id })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: ollama.id });
+  });
+
   it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {
     const c = (ctx = await setup());
     const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };

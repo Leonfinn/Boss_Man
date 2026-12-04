@@ -849,6 +849,19 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           patch = { ...patch, fundingSourceId: pick.id };
         }
       }
+      // BOS-3609: never save a setup whose source can't serve the model (a non-Claude model on a Claude subscription,
+      // say). The derived source above already picks a fitting one; an explicitly named one is refused here, plainly,
+      // instead of being stored and later booked to the wrong account. (BOS-3526 tightens the same rule for the CEO tools.)
+      {
+        const harness = patch.agentKind ?? before.agentKind;
+        const model = patch.model === undefined ? before.model ?? "" : patch.model ?? "";
+        const fundingSourceId = patch.fundingSourceId === undefined ? before.fundingSourceId : patch.fundingSourceId;
+        if (model.trim() && fundingSourceId) {
+          const [src] = await db.select().from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
+          const problem = src ? modelFitProblem(harness, src.provider, model) : null;
+          if (problem) throw new AgentError(422, problem);
+        }
+      }
       // A move from a subscription (a plan) to a pay-as-you-go source is never silent: the owner confirms it (BOS-3335).
       if (!opts2.confirmFunding && patch.fundingSourceId != null && patch.fundingSourceId !== before.fundingSourceId) {
         const [from] = before.fundingSourceId ? await db.select().from(fundingSources).where(eq(fundingSources.id, before.fundingSourceId)) : [];
