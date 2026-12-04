@@ -1,89 +1,80 @@
 // BOS-3536: what each kind of work cost, per funding source, for one company and window. Read from the same records as runs
-// history (`runs` tool, action history): ended runs that started in [from, to), their wake reason (`wakeReasonOf`), and the
-// sum of their cost rows. Boss Man's own model calls (BOS-3334) are their cost rows with a caller, in the window by when they
-// happened; cost rows with no run and no caller (a run since deleted, or a cost booked by hand) are counted too, as "Not
-// itemised", so the section's total is every cost of the company that sits on no ticket.
+// history (`runs` tool, action history): ended runs that started in [from, to), their wake reason (run-wakes.ts
+// `wakeReasonOf`: the run's stored origin, else the reason on the wake that started it), and the sum of their cost rows. Boss
+// Man's own model calls (BOS-3334) are their cost rows with a caller, in the window by when they happened; cost rows with no
+// run and no caller (a run since deleted, or a cost booked by hand) are counted too, as "Not itemised", so the section's
+// total is every cost of the company that sits on no ticket.
 //
-// The kinds come from packages/shared/src/work-kinds.ts. The total is read on its own (grouped by funding source only), so the
-// kinds plus "Not itemised" are checked against a figure that was not built from them (the BOS-3472 rule).
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+// The kinds come from packages/shared/src/work-kinds.ts. The total is read on its own (runs with no ticket, grouped by
+// funding source only), so the kinds plus "Not itemised" are checked against a figure not built from them (the BOS-3472 rule).
+//
+// One statement: the window's runs are read once (with their reason and account) and their cost rows summed once, then
+// grouped several ways. The route is on the hot-path budget (hot-path-budget.test.ts) at live-like volume.
+import { sql } from "drizzle-orm";
 import { workKindSpend, type WorkKindSpend, type WorkSpendRow } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { costEvents, fundingSources, runs } from "../db/schema.js";
+import { fundingSources } from "../db/schema.js";
 
-/**
- * The account that served the run, the same rule as served-account.ts `servedAccount`: its own, else the first account its
- * cost rows were booked to. Null: not recorded.
- */
-// Written with the table name in full: in a one-table select drizzle writes `${runs.id}` as a bare "id", which inside the
-// sub-select means the sub-select's own row (wakes.id, cost_events.id), not the run.
-const servedSource = () =>
-  sql<string | null>`coalesce("runs"."funding_source_id", (select ce."funding_source_id" from "cost_events" ce where ce."run_id" = "runs"."id" order by ce."occurred_at" limit 1))`;
-/** The same rule as run-wakes.ts `wakeReasonOf` (runs history reads that one), with the table name in full for the reason above. */
-const reasonOfRun = () => sql<string | null>`coalesce("runs"."origin", (select w."reason" from "wakes" w where w."run_id" = "runs"."id" limit 1))`;
+type Row = { part: "count" | "cost" | "total_count" | "total_cost" | "call" | "loose"; reason: string | null; on_ticket: boolean | null; source: string | null; n: number | string; micros: number | string };
 
 export async function workKindSpendFor(db: Db, companyId: string, from: Date, to: Date): Promise<WorkKindSpend> {
-  const reason = reasonOfRun();
-  const onTicket = sql<boolean>`("runs"."ticket_id" is not null)`;
-  const source = servedSource();
-  const runWhere = and(eq(runs.companyId, companyId), isNotNull(runs.endedAt), sql`${runs.startedAt} >= ${from}`, sql`${runs.startedAt} < ${to}`);
-  const callWhere = and(eq(costEvents.companyId, companyId), sql`${costEvents.occurredAt} >= ${from}`, sql`${costEvents.occurredAt} < ${to}`);
-  const micros = sql<string>`coalesce(sum(${costEvents.costMicros}), 0)`;
+  const result = (await db.execute(sql`
+    with r as materialized (
+      select runs.id,
+             coalesce(runs.origin, (select w.reason from wakes w where w.run_id = runs.id limit 1)) as reason,
+             runs.ticket_id is not null as on_ticket,
+             runs.funding_source_id as fs
+        from runs
+       where runs.company_id = ${companyId} and runs.ended_at is not null and runs.started_at >= ${from} and runs.started_at < ${to}
+    ),
+    c as materialized (
+      select ce.run_id, ce.funding_source_id, sum(ce.cost_micros) as micros, min(ce.occurred_at) as first_at
+        from cost_events ce join r on r.id = ce.run_id
+       group by ce.run_id, ce.funding_source_id
+    ),
+    -- The account that served each run (served-account.ts servedAccount): its own, else the first one its cost rows were booked to.
+    -- One pass, not a lookup per run: a CTE has no index, and a sub-select into it per run was quadratic.
+    fb as (
+      select distinct on (c.run_id) c.run_id, c.funding_source_id from c order by c.run_id, c.first_at
+    ),
+    s as (
+      select r.id, r.reason, r.on_ticket, coalesce(r.fs, fb.funding_source_id) as source
+        from r left join fb on fb.run_id = r.id
+    ),
+    calls as (
+      select ce.caller, ce.run_id, ce.funding_source_id, ce.cost_micros
+        from cost_events ce
+       where ce.company_id = ${companyId} and ce.occurred_at >= ${from} and ce.occurred_at < ${to} and ce.run_id is null
+    )
+    select 'count' as part, reason, on_ticket, source, count(*)::int as n, 0::bigint as micros from s group by reason, on_ticket, source
+    union all
+    select 'cost', r.reason, r.on_ticket, c.funding_source_id, 0, sum(c.micros) from r join c on c.run_id = r.id group by r.reason, r.on_ticket, c.funding_source_id
+    union all
+    select 'total_count', null, false, source, count(*)::int, 0 from s where not on_ticket group by source
+    union all
+    select 'total_cost', null, false, c.funding_source_id, 0, sum(c.micros) from r join c on c.run_id = r.id where not r.on_ticket group by c.funding_source_id
+    union all
+    select 'call', caller, false, funding_source_id, count(*)::int, sum(cost_micros) from calls where caller is not null group by caller, funding_source_id
+    union all
+    select 'loose', null, false, funding_source_id, 0, sum(cost_micros) from calls where caller is null group by funding_source_id
+  `)) as unknown as { rows?: Row[] } | Row[];
+  // node-postgres and PGlite both answer db.execute with the rows, but one wraps them.
+  const got = Array.isArray(result) ? result : (result.rows ?? []);
+  const names = await db.select({ id: fundingSources.id, name: fundingSources.name }).from(fundingSources);
 
-  const [runCounts, runCosts, calls, loose, totalRuns, totalRunCost, names] = await Promise.all([
-    // Runs per reason, ticket or not, and the account that served them.
-    // Grouped by position: drizzle writes a one-table select's columns unqualified and its GROUP BY qualified, which Postgres
-    // does not see as the same expression.
-    db.select({ reason, onTicket, source, n: sql<number>`count(*)::int` }).from(runs).where(runWhere).groupBy(sql`1, 2, 3`),
-    // Their cost, per the account each cost row was booked to.
-    db
-      .select({ reason, onTicket, source: costEvents.fundingSourceId, micros })
-      .from(runs)
-      .innerJoin(costEvents, eq(costEvents.runId, runs.id))
-      .where(runWhere)
-      .groupBy(sql`1, 2, 3`),
-    // Boss Man's own calls.
-    db
-      .select({ caller: costEvents.caller, source: costEvents.fundingSourceId, n: sql<number>`count(*)::int`, micros })
-      .from(costEvents)
-      .where(and(callWhere, isNotNull(costEvents.caller)))
-      .groupBy(costEvents.caller, costEvents.fundingSourceId),
-    // Cost with no run and no caller.
-    db
-      .select({ source: costEvents.fundingSourceId, micros })
-      .from(costEvents)
-      .where(and(callWhere, isNull(costEvents.caller), isNull(costEvents.runId)))
-      .groupBy(costEvents.fundingSourceId),
-    // The total, read on its own: runs with no ticket, per account.
-    db.select({ source, n: sql<number>`count(*)::int` }).from(runs).where(and(runWhere, isNull(runs.ticketId))).groupBy(sql`1`),
-    db
-      .select({ source: costEvents.fundingSourceId, micros })
-      .from(runs)
-      .innerJoin(costEvents, eq(costEvents.runId, runs.id))
-      .where(and(runWhere, isNull(runs.ticketId)))
-      .groupBy(costEvents.fundingSourceId),
-    db.select({ id: fundingSources.id, name: fundingSources.name }).from(fundingSources),
-  ]);
-
-  const rows: WorkSpendRow[] = [
-    ...runCounts.map((r) => ({ what: "run" as const, reason: r.reason, onTicket: !!r.onTicket, source: r.source, runs: Number(r.n), costMicros: 0 })),
-    ...runCosts.map((r) => ({ what: "run" as const, reason: r.reason, onTicket: !!r.onTicket, source: r.source, runs: 0, costMicros: Number(r.micros) })),
-    ...calls.map((r) => ({ what: "call" as const, reason: r.caller, onTicket: false, source: r.source, runs: Number(r.n), costMicros: Number(r.micros) })),
-    ...loose.map((r) => ({ what: "loose" as const, reason: null, onTicket: false, source: r.source, runs: 0, costMicros: Number(r.micros) })),
-  ];
-  const outsideTotals: WorkSpendRow[] = [
-    ...totalRuns.map((r) => ({ what: "run" as const, reason: null, onTicket: false, source: r.source, runs: Number(r.n), costMicros: 0 })),
-    ...totalRunCost.map((r) => ({ what: "run" as const, reason: null, onTicket: false, source: r.source, runs: 0, costMicros: Number(r.micros) })),
-    // Boss Man's calls and loose cost have no ticket by definition: their total is their own rows.
-    ...calls.map((r) => ({ what: "call" as const, reason: null, onTicket: false, source: r.source, runs: Number(r.n), costMicros: Number(r.micros) })),
-    ...loose.map((r) => ({ what: "loose" as const, reason: null, onTicket: false, source: r.source, runs: 0, costMicros: Number(r.micros) })),
-  ];
+  const rows: WorkSpendRow[] = [];
+  const totals: WorkSpendRow[] = [];
+  for (const g of got) {
+    const fig = { source: g.source, runs: Number(g.n), costMicros: Number(g.micros) };
+    if (g.part === "count" || g.part === "cost") rows.push({ what: "run", reason: g.reason, onTicket: !!g.on_ticket, ...fig });
+    else if (g.part === "total_count" || g.part === "total_cost") totals.push({ what: "run", reason: null, onTicket: false, ...fig });
+    else {
+      // Boss Man's calls and cost with no run have no ticket by definition: they are both parts and their own total.
+      const row: WorkSpendRow = { what: g.part === "call" ? "call" : "loose", reason: g.reason, onTicket: false, ...fig };
+      rows.push(row);
+      totals.push(row);
+    }
+  }
   // The second group (checks and chasers on tickets) is defined by its kinds: its total is its own rows.
-  return workKindSpend({
-    from: from.toISOString(),
-    to: to.toISOString(),
-    rows,
-    totals: { outsideTickets: outsideTotals },
-    sourceNames: Object.fromEntries(names.map((n) => [n.id, n.name])),
-  });
+  return workKindSpend({ from: from.toISOString(), to: to.toISOString(), rows, totals: { outsideTickets: totals }, sourceNames: Object.fromEntries(names.map((n) => [n.id, n.name])) });
 }

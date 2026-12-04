@@ -287,6 +287,8 @@ function items(): Record<string, () => Promise<unknown>> {
     "route: notifications": get("/api/notifications"),
     "route: live runs": get("/api/runs"),
     "route: recent runs": get("/api/runs/recent"),
+    // BOS-3536: Settings → Funding's "Work outside tickets" reads 14 days of runs by wake reason and account.
+    "route: work outside tickets": get(`/api/companies/${cid}/work-kinds?days=14`),
     // BOS-3415: the cost-repair readout once hung for minutes because it re-ran the whole Oct/Nov dry run per request.
     // It must read the stored figures (settings cost_repair_3206_figures) and stay cheap: the setup writes them, so this
     // measures the served path, not the one-off dry run a database with no figures still does. Its audit scans every
