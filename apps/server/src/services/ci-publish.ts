@@ -16,7 +16,14 @@ export const CI_TIMING = {
   /** First pause after a failed read of the CI result (5xx, timeout); it doubles, and the 4th failure stops with a card. */
   retryMs: 15_000,
 };
-export type CiTiming = typeof CI_TIMING;
+/**
+ * BOS-3542: `hardCapMs` is the longest one wait may last in all, counted from the first push whatever was retried. The
+ * ceiling above restarts after GitHub's one retry or a time-out re-run (BOS-1733, BOS-3114), so without a total a wait could
+ * run several ceilings and hold a merge seat (and any update waiting for merges) for hours. Left out, it is 1.5 times the
+ * ceiling (135 minutes): room for a 50-minute run, its re-run and the polls between, and no more.
+ */
+export type CiTiming = typeof CI_TIMING & { hardCapMs?: number };
+export const ciWaitCapMs = (timing: Pick<CiTiming, "ceilingMs" | "hardCapMs">): number => timing.hardCapMs ?? Math.round(timing.ceilingMs * 1.5);
 
 /** BOS-1070: how a wait for the git host's CI ended. "stopped": the gate's own check failed first, so CI no longer mattered. */
 export type CiOutcome =
@@ -40,7 +47,8 @@ export type CiOutcome =
   | { kind: "known_red"; jobs: string[]; refs: string[] }
   | { kind: "refused"; message: string }
   | { kind: "error"; message: string }
-  | { kind: "timeout"; waiting: string[] }
+  /** `capped` (BOS-3542): the wait hit the total cap (counted from the first push, retries included), not the per-run ceiling. */
+  | { kind: "timeout"; waiting: string[]; capped?: true }
   /** GitHub cancelled this commit's run because a newer run on the same branch replaced it: nothing failed, the attempt starts again. */
   | { kind: "superseded"; newerSha: string }
   /** GitHub cancelled the run with no newer run behind it, and one re-run didn't help (or wasn't allowed). Not a test failure. */
@@ -252,6 +260,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       if (s.state === "none" && waited >= deps.timing.graceMs) return { kind: "none" };
       // After the flaky retry or a time-out's re-run the ceiling counts from that retry: the re-run jobs get the same time
       // the first run had (BOS-3114: before, a 50-minute cut-off plus its re-run passed the 90-minute ceiling).
+      if (Date.now() - since >= ciWaitCapMs(deps.timing)) return { kind: "timeout", waiting: s.waiting, capped: true };
       if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
       deps.onWait?.({ since, waiting: s.waiting });
       await deps.touch?.();

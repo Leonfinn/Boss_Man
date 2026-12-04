@@ -11,7 +11,7 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, checkJobs, tickets } from "../src/db/schema.js";
-import { clashWords, lineEvent, MERGE_LINE_KIND, type MergeLineEvent } from "../src/services/merge-line.js";
+import { clashWords, leftLineSince, lineEvent, MERGE_LINE_KIND, recordCancelled, type MergeLineEvent } from "../src/services/merge-line.js";
 import { buildBrief } from "../src/services/brief.js";
 import { approveAndWait } from "./helpers.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
@@ -217,6 +217,37 @@ describe("the merge line's timeline (BOS-769)", () => {
     const brief = await buildBrief(c.db, { companyId: c.company.id, agentId: c.worker.id, role: "ceo", since: null, now: new Date() });
     expect(brief).toContain("Moved to in_progress by the owner");
     expect(brief).not.toContain("Merge line:");
+  });
+});
+
+// BOS-3542: stopping a merge attempt is a "left" row (to: cancelled) that every landing loop already reads, so it holds after a restart.
+describe("recordCancelled (BOS-3542)", () => {
+  const sayWho = "the owner (Leon)";
+  it("writes a left row naming who stopped it, which leftLineSince sees for an attempt begun before it and not for one begun after", async () => {
+    const c = await setup({ handQueue: true });
+    const t = { id: c.ticket.id, companyId: c.company.id };
+    await lineEvent(c.db, t, { event: "attempt", by: "the owner" });
+    const begun = new Date(Date.now() - 1_000);
+    await recordCancelled(c.db, t, sayWho);
+    const rows = await c.line();
+    expect(rows.map((r) => r.detail.event)).toEqual(["attempt", "left"]);
+    expect(rows[1]!.detail).toMatchObject({ event: "left", to: "cancelled", by: sayWho });
+    expect(rows[1]!.summary).toBe(`Merge line: the merge attempt was stopped by ${sayWho}; it gave up its place in line`);
+    expect(await leftLineSince(c.db, t.id, begun)).toBe(true);
+    // A fresh attempt begun after the stop is not ended by it.
+    expect(await leftLineSince(c.db, t.id, new Date(Date.now() + 1_000))).toBe(false);
+  });
+
+  it("still writes the row when the line's last row says the ticket is not in it (an adopted merge writes no attempt row), so the stop is never dropped", async () => {
+    const c = await setup({ handQueue: true });
+    const t = { id: c.ticket.id, companyId: c.company.id };
+    // lineEvent alone drops a "left" for a ticket the line has no open row for: a row that would stop nothing.
+    await lineEvent(c.db, t, { event: "left", to: "in_progress" });
+    expect(await c.line()).toEqual([]);
+    const begun = new Date(Date.now() - 1_000);
+    await recordCancelled(c.db, t, sayWho);
+    expect(await leftLineSince(c.db, t.id, begun)).toBe(true);
+    expect((await c.line()).map((r) => r.detail)).toEqual([{ event: "left", to: "cancelled", by: sayWho }]);
   });
 });
 

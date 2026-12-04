@@ -2,7 +2,7 @@
 // ceiling counts from the re-run, as it does for the flaky retry), and a second time-out ends the wait as a time-out
 // naming the job and its limit, never as "cancelled".
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { publishAndWait, timedOutJobs, type PublishDeps } from "../src/services/ci-publish.js";
+import { ciWaitCapMs, publishAndWait, timedOutJobs, type PublishDeps } from "../src/services/ci-publish.js";
 import type { CiRun, CiStatus, GitHostConfig, RerunAnswer } from "../src/services/git-hosts.js";
 
 const cfg: GitHostConfig = { kind: "github", apiBase: "https://api.example.com", owner: "acme", repo: "app" };
@@ -80,6 +80,38 @@ describe("BOS-3114: a GitHub time-out at the merge gate", () => {
     expect(whole.reruns).toEqual(["failed jobs 9", "run 9"]);
     const none = fake([timedOut], 10, { failedRerun: false, runRerun: false });
     expect(await wait(none.deps)).toEqual({ kind: "timed_out", jobs: [cut], rerunTried: false });
+  });
+
+  // BOS-3542: each retry restarts the 90-minute ceiling, so a run that never ends (4 Dec: a GitHub run still "running" two hours
+  // after the push) was waited for ceiling after ceiling while it held a merge seat. The total cap counts from the first push.
+  describe("BOS-3542: the total cap counts from the first push, whatever was retried", () => {
+    const failedRun: CiRun = { id: 3, name: "check", url: "", runId: 9 };
+    const failed: CiStatus = { state: "failed", failed: [failedRun], waiting: [], billing: false };
+    // 10 minutes a read. Cut off at 20 and re-run (the ceiling restarts at 20), failed at 100 and retried once more (it restarts
+    // at 100), then never ends: before BOS-3542 the wait gave up at 190 minutes, 100 minutes after the last retry.
+    const never = [pending, timedOut, pending, pending, pending, pending, pending, pending, pending, failed, pending];
+    const withRetry = (script: CiStatus[]) => {
+      const f = fake(script, 10);
+      return { ...f, deps: { ...f.deps, flakeRetry: async () => ({ retry: true as const, files: ["a.test.ts"] }), announceFlakeRetry: async () => {} } };
+    };
+
+    it("a run still going 135 minutes after the first push ends as a capped time-out, though its last retry is only 35 minutes old", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = withRetry(never);
+      expect(await wait(f.deps)).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
+      expect(f.reruns).toEqual(["failed jobs 9", "failed jobs 9"]);
+    });
+
+    it("a run that passes before the cap still passes after both retries", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = withRetry([...never.slice(0, 10), pending, pending, passed]);
+      expect(await wait(f.deps)).toMatchObject({ kind: "passed" });
+    });
+
+    it("the cap is 1.5 times the ceiling unless the caller gives one, and a given one wins", () => {
+      expect(ciWaitCapMs(timing)).toBe(135 * MIN);
+      expect(ciWaitCapMs({ ...timing, hardCapMs: 20 * MIN })).toBe(20 * MIN);
+    });
   });
 
   it("names every cut-off job once, and a job whose limit GitHub didn't give", () => {

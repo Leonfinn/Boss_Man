@@ -15,7 +15,7 @@ import type { runnersService } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import type { workService } from "./work.js";
 import type { loopGuards } from "./loop-guards.js";
-import { CI_TIMING } from "./ci-publish.js";
+import { CI_TIMING, type CiTiming } from "./ci-publish.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
@@ -56,7 +56,7 @@ export type ReviewDeps = {
     /** A ticket's merge commit is on main: frees the tickets that wait on it "until merged" (BOS-989). */
     onMerged?: (ticketId: string) => Promise<unknown>;
     /** BOS-1070: shorter CI waits for tests. */
-    ciTiming?: Partial<typeof CI_TIMING>;
+    ciTiming?: Partial<CiTiming>;
     /** Ends a check job with a reason and stops it on the runner if it runs (the check dispatcher's cancel). Used to drop a merge check left over from before a restart. */
     cancelCheck?: (jobId: string, reason: string) => Promise<unknown>;
     /** BOS-1435: checks the company can run at once (runner plus ready check workers); the merge train's seats. Absent: the slots setting. */

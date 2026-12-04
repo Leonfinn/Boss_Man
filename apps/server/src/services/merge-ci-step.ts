@@ -7,7 +7,7 @@ import { ticketRef, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS }
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { CiPublishError, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { CiPublishError, ciStops, ciWaitCapMs, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { CHECK_AGAIN } from "./decisions.js";
@@ -29,7 +29,7 @@ export const COVERED_WHY = "is covered by";
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
   // Everything here sits behind the switch: off, the flow below is unchanged.
@@ -385,10 +385,12 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         startCiWaiters();
         return null;
       case "timeout": {
-        const mins = Math.round(ciTiming.ceilingMs / 60_000);
-        await checkStuck(t, "GitHub CI", `was still running after ${mins} minutes${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}`, "");
-        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI was still running after ${mins} minutes; the merge card is with the CEO first.` });
-        return { outcome: "check_stuck", delivered: null, detail: { ci: "timeout", waiting: o.waiting } };
+        // BOS-3542: past the total cap (retries included) the seat is given up; the card says GitHub's run may still be going.
+        const mins = Math.round((o.capped ? ciWaitCapMs(ciTiming) : ciTiming.ceilingMs) / 60_000);
+        const inAll = o.capped ? " in all, counting GitHub's re-run, so the merge gave up and freed its place in line" : "";
+        await checkStuck(t, "GitHub CI", `was still running after ${mins} minutes${inAll}${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}`, "");
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI was still running after ${mins} minutes${o.capped ? " in all, counting GitHub's re-run; the merge gave up and freed its place in line" : ""}; the merge card is with the CEO first.` });
+        return { outcome: "check_stuck", delivered: null, detail: { ci: "timeout", waiting: o.waiting, ...(o.capped ? { capped: true } : {}) } };
       }
       case "superseded":
         // A newer push to the CI branch replaced this run: not a failure. Start the attempt again on the current main.
@@ -556,6 +558,23 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       if (ciStops(o)) stop.stopped = true;
       return o;
     });
+    // BOS-3542: while GitHub's run is awaited, a stop of this merge attempt (the CEO's or the owner's cancel, or the ticket leaving
+    // review) ends the wait too. The gate's own check polls this by itself; after it has passed nothing else would, and the
+    // landing (and its heartbeat) would sit on a GitHub run for as long as GitHub takes. "Stopped" is never a pass: the caller
+    // asks leftReview before it pushes. Ends with the wait, so it never outlives the attempt.
+    let ciEnded = false;
+    void ciP.then(() => (ciEnded = true), () => (ciEnded = true));
+    void (async () => {
+      for (;;) {
+        await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
+        if (ciEnded || stop.stopped) return;
+        if (await leftReview().catch(() => false)) {
+          stop.why ??= (await inReview().catch(() => true)) ? "the merge attempt was stopped" : "the ticket left review";
+          stop.stopped = true;
+          return;
+        }
+      }
+    })();
     const first = await new Promise<"both" | "ci">((resolve) => {
       let n = 0;
       const one = () => void (++n === 2 && resolve("both"));

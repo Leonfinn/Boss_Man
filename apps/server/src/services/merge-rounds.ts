@@ -475,6 +475,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         return own ? { status: "early", result: own } : null;
       });
       if (r) return r;
+      // BOS-3542: the CI wait also ends when the merge attempt is stopped (alongsideCi); a stopped wait is never a pass.
+      if (await leftReview()) return { status: "left_review" };
       await touch();
       phases.set(ticketId, "merging");
       const fin = (await landPassed(prep))!;

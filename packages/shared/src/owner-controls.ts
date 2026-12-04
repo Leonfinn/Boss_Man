@@ -112,6 +112,8 @@ export const OWNER_CONTROLS = {
     "Release hold", "Cancel hold and review again", "Removing",
     "Approve and open a pull request", "Approve and merge", "Request changes", "Run now", "Description", "Edit",
     "Save description", "Refresh all changes", "All changes", "Refresh the last turn", "The last turn", "Try merging now",
+    // BOS-3542: stops a merge attempt that waits too long, so its place in line is free (the task stays approved).
+    "Stop this merge",
     "Show", "Hide", "Block", "Save", "Check now", "Clear", "Schedule a check",
     "Make Priority 1", "Priority 1 is on", "Edit steps and lines", "Save steps", "Discard draft",
     // A text field someone else changed was refused: the owner's draft stays and this brings in the latest (BOS-905).

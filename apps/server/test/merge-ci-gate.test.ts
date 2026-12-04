@@ -146,13 +146,13 @@ function fakeGitHub() {
  * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
  * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
  */
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean } = {}) {
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; hardCapMs?: number } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
   const lead = { on: true };
   const leader = { ...createLeader(), isLeader: () => lead.on };
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5 } });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.hardCapMs ? { hardCapMs: opts.hardCapMs } : {}) } });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -1403,6 +1403,79 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       expect(c.gh.reads.get(MERGE)).toBeGreaterThan(0);
       const merges = c.sent.filter((m): m is Extract<RunnerCommand, { type: "workspace.merge" }> => m.type === "workspace.merge");
       expect(merges.find((m) => m.phase === "finish")?.expectBase).toBe(MAIN);
+    });
+
+    // BOS-3542: on 4 Dec a merge waited on a GitHub run that never ended and held the whole line; retry_merge said "already
+    // being checked and merged" and nobody could end the attempt. Now a wait has a total cap (retries included), and the CEO
+    // and the owner can stop the attempt, in the one-at-a-time path and in the merge train.
+    describe("a merge that waits for GitHub CI can be stopped, and gives up at a total cap (BOS-3542)", () => {
+      const landing = async (c: Awaited<ReturnType<typeof setup>>) => (await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing as { state?: string; outcome?: string } | undefined;
+      const leftRows = async (c: Awaited<ReturnType<typeof setup>>) =>
+        (await c.db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, c.ticket.id), eq(activity.kind, MERGE_LINE_KIND)))).map((r) => r.detail as { event: string; to?: string; by?: string }).filter((d) => d.event === "left");
+      /** Approves, passes the gate's own check, and waits until the merge sits on a GitHub run that never ends. */
+      const waitingOnGithub = async (c: Awaited<ReturnType<typeof setup>>) => {
+        c.gh.state.ci = (sha) => (sha === MERGE ? running() : green());
+        const res = approveAndWait(c.req, c.ticket.id);
+        await finishJob(c, { state: "passed", exitCode: 0 });
+        await vi.waitFor(async () => expect((await ciWaitRows(c)).map((r) => r.event)).toEqual(["ci_wait_started"]), { timeout: 5_000 });
+        // Wrapped, so the caller gets it at once instead of when the landing ends.
+        return { ended: res };
+      };
+
+      for (const train of [false, true]) {
+        it(`the owner's "Stop this merge" ends a merge that waits on GitHub${train ? " in the merge train" : ""}: nothing is pushed, the seat is free, and the ticket stays approved and in review`, async () => {
+          const c = (ctx = await setup({ features: ["carried-check", "ci-publish", "check-jobs", "merge-base"] }));
+          await serverMode(c);
+          if (train) await c.db.insert(settings).values({ key: "merge_train", value: true });
+          const waiting = await waitingOnGithub(c);
+          const stop = await c.req("POST", `/api/tickets/${c.ticket.id}/merge/cancel`);
+          expect(stop.statusCode).toBe(200);
+          expect(stop.json()).toMatchObject({ stopped: true });
+          expect((await waiting.ended).json()).toMatchObject({ outcome: "check_stuck" });
+          expect(c.merges()).not.toContain("finish");
+          expect((await c.state()).systemState).toBe("review");
+          expect(await leftRows(c)).toEqual([expect.objectContaining({ to: "cancelled", by: expect.stringContaining("the owner") })]);
+          expect((await ciWaitRows(c)).map((r) => r.event)).toEqual(["ci_wait_started", "ci_wait_ended"]);
+          // A fresh attempt starts at once (the marker is the finished one) and lands once GitHub is green.
+          c.gh.state.ci = () => green();
+          await c.db.insert(reviewRequests).values({ ticketId: c.ticket.id, kind: "code", round: 1, status: "approved" });
+          await c.review.retryMerge(c.ticket.id, { byAgentId: c.worker.id, companyId: c.company.id });
+          // Same tree: the gate's own check already passed, so the fresh attempt reuses it and only GitHub is waited for.
+          await vi.waitFor(async () => expect(await landing(c)).toMatchObject({ state: "finished", outcome: "merged" }), { timeout: 5_000 });
+        });
+      }
+
+      it("a press on a ticket with no merge attempt running changes nothing", async () => {
+        const c = (ctx = await setup());
+        const stop = await c.req("POST", `/api/tickets/${c.ticket.id}/merge/cancel`);
+        expect(stop.statusCode).toBe(409);
+        expect(stop.json().message).toContain("nothing to stop");
+        expect(await leftRows(c)).toEqual([]);
+      });
+
+      it("another company's ticket is refused, and the attempt keeps waiting", async () => {
+        const c = (ctx = await setup());
+        await serverMode(c);
+        const waiting = await waitingOnGithub(c);
+        await expect(c.review.cancelMerge(c.ticket.id, { by: "someone", companyId: "00000000-0000-4000-8000-000000000000" })).rejects.toThrow();
+        expect(await leftRows(c)).toEqual([]);
+        // End it the proper way so the test leaves nothing running.
+        await c.review.cancelMerge(c.ticket.id, { by: "the CEO (Chief)", companyId: c.company.id });
+        expect((await waiting.ended).json()).toMatchObject({ outcome: "check_stuck" });
+      });
+
+      it("one wait has a total cap: GitHub still running at the cap ends the attempt with a card, naming the cap", async () => {
+        // The ceiling is 3 seconds in this setup; a cap of 0.4 seconds (what a retry's restarted ceiling can never reach) ends it first.
+        const c = (ctx = await setup({ hardCapMs: 400 }));
+        await serverMode(c);
+        c.gh.state.ci = (sha) => (sha === MERGE ? running() : green());
+        const res = await approveAndWait(c.req, c.ticket.id);
+        expect(res.json()).toMatchObject({ outcome: "check_stuck" });
+        expect(await c.events()).toContainEqual(expect.stringContaining("in all, counting GitHub's re-run; the merge gave up and freed its place in line"));
+        expect((await ciWaitRows(c)).map((r) => r.outcome ?? r.event)).toEqual(["ci_wait_started", "timeout"]);
+        expect((await c.db.select().from(decisions).where(eq(decisions.status, "open"))).length).toBeGreaterThan(0);
+        expect((await c.state()).systemState).toBe("review");
+      });
     });
 
     // BOS-1733 (CI fix 2): GitHub fails in a named test the branch doesn't change. The gate re-runs it on the same merge
