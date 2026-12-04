@@ -65,8 +65,8 @@ describe.skipIf(!browser || !server)("Remove on a skill in a real browser (BOS-3
             const buttons = [...view.querySelectorAll("header button")].map((b) => ({ text: (b as HTMLElement).innerText, ...box(b), clipped: b.scrollWidth > b.clientWidth + 1 }));
             return { view: box(view), buttons, docScroll: document.documentElement.scrollWidth, docClient: document.documentElement.clientWidth, viewScroll: view.scrollWidth - view.clientWidth };
           });
-          const remove = r.buttons.find((b) => b.text === "Remove");
-          expect(remove, JSON.stringify(r.buttons.map((b) => b.text))).toBeTruthy();
+          const remove = r.buttons.find((b: { text: string }) => b.text === "Remove");
+          expect(remove, JSON.stringify(r.buttons.map((b: { text: string }) => b.text))).toBeTruthy();
           expect(remove!.w).toBeGreaterThan(20);
           expect(remove!.h).toBeGreaterThan(16);
           expect(remove!.clipped).toBe(false);
