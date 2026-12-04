@@ -64,34 +64,37 @@ describe("the Funding cards add up (BOS-3391)", () => {
 
     const hour = 3_600_000;
     const at = (hoursAgo: number) => new Date(Date.now() - hoursAgo * hour);
-    type Row = { name: string; co: string; agent: string; on: string | null; tokens: [number, number] | null; hoursAgo: number; model?: string; spendMicros?: number; counted: boolean; card: string | "not recorded" | "none" };
-    // One line per run: where it ran (`on`), what it used, what it was booked for, and the card it must show on.
+    // tokens: [input, output, cacheRead, cacheWrite] (BOS-3425: the card's figure is all four added up).
+    type Tokens = [number, number, number, number];
+    type Row = { name: string; co: string; agent: string; on: string | null; tokens: Tokens | null; hoursAgo: number; model?: string; spendMicros?: number; counted: boolean; card: string | "not recorded" | "none" };
+    // One line per run: where it ran (`on`), what it used, what it was booked for, and the card it must show on. Every card
+    // includes a run whose cache reads dwarf its input+output, which is the case the ticket is about.
     const fixture: Row[] = [
-      { name: "on Max", co: appCo, agent: eng, on: maxA.id, tokens: [1000, 100], hoursAgo: 1, spendMicros: 500_000, counted: true, card: maxA.id },
-      { name: "second run on Max", co: appCo, agent: ops, on: maxA.id, tokens: [10, 1], hoursAgo: 30, spendMicros: 2_000, counted: true, card: maxA.id },
+      { name: "on Max", co: appCo, agent: eng, on: maxA.id, tokens: [1000, 100, 900_000, 20_000], hoursAgo: 1, spendMicros: 500_000, counted: true, card: maxA.id },
+      { name: "second run on Max", co: appCo, agent: ops, on: maxA.id, tokens: [10, 1, 5_000, 200], hoursAgo: 30, spendMicros: 2_000, counted: true, card: maxA.id },
       // The account switch: set to Max, served by Max 2 once Max reached its hold level.
-      { name: "switched to Max 2", co: appCo, agent: eng, on: maxB.id, tokens: [2000, 200], hoursAgo: 2, spendMicros: 900_000, counted: true, card: maxB.id },
-      { name: "switched the other way", co: sideCo, agent: side, on: maxA.id, tokens: [3000, 300], hoursAgo: 3, spendMicros: 1_100_000, counted: true, card: maxA.id },
+      { name: "switched to Max 2", co: appCo, agent: eng, on: maxB.id, tokens: [2000, 200, 1_500_000, 30_000], hoursAgo: 2, spendMicros: 900_000, counted: true, card: maxB.id },
+      { name: "switched the other way", co: sideCo, agent: side, on: maxA.id, tokens: [3000, 300, 2_000_000, 40_000], hoursAgo: 3, spendMicros: 1_100_000, counted: true, card: maxA.id },
       // From before runs carried an account: only the cost row says which account served it.
-      { name: "old run, account only on its cost row", co: appCo, agent: ops, on: null, tokens: [400, 40], hoursAgo: 50, spendMicros: 300_000, counted: true, card: maxB.id },
+      { name: "old run, account only on its cost row", co: appCo, agent: ops, on: null, tokens: [400, 40, 300_000, 5_000], hoursAgo: 50, spendMicros: 300_000, counted: true, card: maxB.id },
       // A provider Boss Man does not price: tokens, no cost row.
-      { name: "unpriced run", co: appCo, agent: local, on: ollama.id, tokens: [50, 5], hoursAgo: 4, counted: true, card: ollama.id },
+      { name: "unpriced run", co: appCo, agent: local, on: ollama.id, tokens: [50, 5, 100_000, 1_000], hoursAgo: 4, counted: true, card: ollama.id },
       // Synthetic's Infinite mode spends no plan credits: tokens, no cost row.
-      { name: "infinite-model run", co: appCo, agent: free, on: synthetic.id, tokens: [6000, 600], hoursAgo: 5, model: "synthetic/infinite:small:vision", counted: true, card: synthetic.id },
-      { name: "pay-as-you-go run", co: appCo, agent: pay, on: credit.id, tokens: [70, 7], hoursAgo: 6, spendMicros: 40_000, counted: true, card: credit.id },
+      { name: "infinite-model run", co: appCo, agent: free, on: synthetic.id, tokens: [6000, 600, 400_000, 12_000], hoursAgo: 5, model: "synthetic/infinite:small:vision", counted: true, card: synthetic.id },
+      { name: "pay-as-you-go run", co: appCo, agent: pay, on: credit.id, tokens: [70, 7, 50_000, 500], hoursAgo: 6, spendMicros: 40_000, counted: true, card: credit.id },
       // No account on the run and no cost row: told apart on the card of the agent's own setting.
-      { name: "old run, no account recorded", co: appCo, agent: ops, on: null, tokens: [700, 70], hoursAgo: 60, counted: true, card: "not recorded" },
+      { name: "old run, no account recorded", co: appCo, agent: ops, on: null, tokens: [700, 70, 250_000, 3_000], hoursAgo: 60, counted: true, card: "not recorded" },
       // Still running: counted as a run, with no tokens yet.
       { name: "running now", co: appCo, agent: eng, on: maxA.id, tokens: null, hoursAgo: 0.5, counted: true, card: maxA.id },
       // Outside the 7 days, so on no card.
-      { name: "ten days old", co: appCo, agent: eng, on: maxA.id, tokens: [9999, 9999], hoursAgo: 240, spendMicros: 7_000_000, counted: false, card: "none" },
+      { name: "ten days old", co: appCo, agent: eng, on: maxA.id, tokens: [9999, 9999, 9999, 9999], hoursAgo: 240, spendMicros: 7_000_000, counted: false, card: "none" },
     ];
 
     const inserted = new Map<string, string>();
     for (const r of fixture) {
       const [run] = await c.db
         .insert(runs)
-        .values({ companyId: r.co, agentId: r.agent, fundingSourceId: r.on, model: r.model ?? null, startedAt: at(r.hoursAgo), inputTokens: r.tokens?.[0] ?? null, outputTokens: r.tokens?.[1] ?? null })
+        .values({ companyId: r.co, agentId: r.agent, fundingSourceId: r.on, model: r.model ?? null, startedAt: at(r.hoursAgo), inputTokens: r.tokens?.[0] ?? null, outputTokens: r.tokens?.[1] ?? null, cachedReadTokens: r.tokens?.[2] ?? null, cachedWriteTokens: r.tokens?.[3] ?? null })
         .returning();
       inserted.set(r.name, run!.id);
       // A priced agent run's cost row: its run, company and agent, no token counts. The account is the one that served it.
@@ -108,40 +111,54 @@ describe("the Funding cards add up (BOS-3391)", () => {
     const cards = new Map<string, Awaited<ReturnType<typeof c.status>>>();
     for (const id of Object.keys(sources)) cards.set(id, await c.status(id));
     const week = fixture.filter((r) => r.counted);
-    const tokensOf = (r: Row) => (r.tokens?.[0] ?? 0) + (r.tokens?.[1] ?? 0);
-    const fixtureTokens = total(week.map(tokensOf));
+    type Breakdown = { total: number; input: number; output: number; cacheRead: number; cacheWrite: number };
+    const zero = (): Breakdown => ({ total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+    const add = (a: Breakdown, b: Breakdown) => ({ total: a.total + b.total, input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead, cacheWrite: a.cacheWrite + b.cacheWrite });
+    const tokensOf = (r: Row): Breakdown => {
+      const t = r.tokens;
+      if (!t) return zero();
+      return { input: t[0], output: t[1], cacheRead: t[2], cacheWrite: t[3], total: t[0] + t[1] + t[2] + t[3] };
+    };
+    const fixtureTokens = week.reduce((a, r) => add(a, tokensOf(r)), zero());
     const fixtureRuns = week.length;
 
-    // Each card shows exactly the runs the fixture says it should, in the chart and in the company totals.
+    // Each card shows exactly the runs the fixture says it should, with all four token kinds (BOS-3425), in the chart and in
+    // the company totals: the cache reads and writes are counted, not just input + output.
     for (const [id, name] of Object.entries(sources)) {
       const card = cards.get(id)!;
       const mine = week.filter((r) => r.card === id);
-      const chart = { runs: total(card.daily.map((d: { runs: number }) => d.runs)), tokens: total(card.daily.map((d: { inputTokens: number; outputTokens: number }) => d.inputTokens + d.outputTokens)) };
-      expect(chart, `${name}: chart`).toEqual({ runs: mine.length, tokens: total(mine.map(tokensOf)) });
-      const byCompany = { runs: total(card.byCompany.map((x: { runs: number }) => x.runs)), tokens: total(card.byCompany.map((x: { tokens: number }) => x.tokens)) };
+      const chart = { runs: total(card.daily.map((d: { runs: number }) => d.runs)), tokens: card.daily.map((d: { tokens: Breakdown }) => d.tokens).reduce(add, zero()) };
+      expect(chart, `${name}: chart`).toEqual({ runs: mine.length, tokens: mine.reduce((a, r) => add(a, tokensOf(r)), zero()) });
+      const byCompany = { runs: total(card.byCompany.map((x: { runs: number }) => x.runs)), tokens: card.byCompany.map((x: { tokens: Breakdown }) => x.tokens).reduce(add, zero()) };
       expect(byCompany, `${name}: by company`).toEqual(chart);
+      // The card's total is far above input + output on a cache-heavy run: the whole point of the ticket.
+      const plain = chart.tokens.input + chart.tokens.output;
+      if (chart.tokens.total > 0) expect(chart.tokens.total, `${name}: total includes cache`).toBeGreaterThanOrEqual(plain);
     }
 
     // "Account not recorded" holds the run nothing says an account for, on the card of the agent's own setting.
     const unrecorded = week.filter((r) => r.card === "not recorded");
     expect(total([...cards.values()].map((s) => s.notRecorded.runs))).toBe(unrecorded.length);
-    expect(cards.get(maxA.id)!.notRecorded).toEqual({ runs: unrecorded.length, tokens: total(unrecorded.map(tokensOf)) });
+    expect(cards.get(maxA.id)!.notRecorded).toEqual({ runs: unrecorded.length, tokens: unrecorded.reduce((a, r) => add(a, tokensOf(r)), zero()) });
 
     // The sum over every card and the "not recorded" line is the whole week's use: no run twice, none missing.
     const sumCards = (pick: (s: ReturnType<typeof cards.get> & object) => number) => total([...cards.values()].map(pick));
+    const sumTokens = (pick: (s: ReturnType<typeof cards.get> & object) => Breakdown) => [...cards.values()].map(pick).reduce(add, zero());
     expect(sumCards((s) => total(s.daily.map((d: { runs: number }) => d.runs)) + s.notRecorded.runs), "chart runs").toBe(fixtureRuns);
-    expect(sumCards((s) => total(s.daily.map((d: { inputTokens: number; outputTokens: number }) => d.inputTokens + d.outputTokens)) + s.notRecorded.tokens), "chart tokens").toBe(fixtureTokens);
+    expect(sumTokens((s) => s.daily.map((d: { tokens: Breakdown }) => d.tokens).reduce(add, add(zero(), s.notRecorded.tokens))), "chart tokens").toEqual(fixtureTokens);
     expect(sumCards((s) => total(s.byCompany.map((x: { runs: number }) => x.runs)) + s.notRecorded.runs), "by-company runs").toBe(fixtureRuns);
-    expect(sumCards((s) => total(s.byCompany.map((x: { tokens: number }) => x.tokens)) + s.notRecorded.tokens), "by-company tokens").toBe(fixtureTokens);
+    expect(sumTokens((s) => s.byCompany.map((x: { tokens: Breakdown }) => x.tokens).reduce(add, add(zero(), s.notRecorded.tokens))), "by-company tokens").toEqual(fixtureTokens);
 
-    // "Who used it" is the cost rows: their spend, and the tokens they carry, add up over every card, each row once.
-    const costRows = [
-      ...fixture.filter((r) => r.counted && r.spendMicros).map((r) => ({ micros: r.spendMicros!, tokens: 0 })),
-      { micros: 600, tokens: 4000 },
-    ];
-    const who = (s: { whoUsedIt: { totalMicros: number; totalTokens: number } }) => s.whoUsedIt;
-    expect(sumCards((s) => who(s).totalMicros), "Who used it spend").toBe(total(costRows.map((r) => r.micros)));
-    expect(sumCards((s) => who(s).totalTokens), "Who used it tokens on cost rows").toBe(total(costRows.map((r) => r.tokens)));
+    // "Who used it" takes spend from the cost rows and tokens from the runs (BOS-3425), so each adds up over every card
+    // exactly once. Its tokens are the served runs' four kinds (the "not recorded" run is on no account, so not here)
+    // plus Boss Man's own wiki-embeddings call's tokens (the only cost row with tokens).
+    const costMicros = [...fixture.filter((r) => r.counted && r.spendMicros).map((r) => r.spendMicros!), 600];
+    const servedTokens = fixtureTokens; // every counted fixture run is served except the "not recorded" one, removed below
+    const unrecordedTokens = unrecorded.reduce((a, r) => add(a, tokensOf(r)), zero());
+    const whoTokens = add(add(servedTokens, { ...unrecordedTokens, total: -unrecordedTokens.total, input: -unrecordedTokens.input, output: -unrecordedTokens.output, cacheRead: -unrecordedTokens.cacheRead, cacheWrite: -unrecordedTokens.cacheWrite }), { input: 4000, output: 0, cacheRead: 0, cacheWrite: 0, total: 4000 });
+    const who = (s: { whoUsedIt: { totalMicros: number; totalTokens: Breakdown } }) => s.whoUsedIt;
+    expect(sumCards((s) => who(s).totalMicros), "Who used it spend").toBe(total(costMicros));
+    expect(sumCards((s) => who(s).totalTokens.total), "Who used it tokens").toBe(whoTokens.total);
     // Within one card the splits add up to the card's total: agents + others + Boss Man's own calls.
     for (const [id, name] of Object.entries(sources)) {
       const w = cards.get(id)!.whoUsedIt;

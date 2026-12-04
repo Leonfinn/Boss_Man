@@ -136,7 +136,7 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bpermission second opinion\b/i,
   },
   {
-    // BOS-3428: the token figures count cached tokens too; the owner meets the words on the Dashboard and the spend page.
+    // BOS-3425, BOS-3428: the token figures count cached tokens too; the owner meets the words on the Funding page, the Dashboard and the spend page.
     id: "cached-read",
     term: "Cached read",
     meaning: "Prompt text a run re-reads from the model's cache instead of sending again. On a long run it is most of the tokens, so leaving it out makes the total look far too small.",

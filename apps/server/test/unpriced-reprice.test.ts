@@ -92,10 +92,11 @@ describe("Who used it, on a provider whose runs have no cost rows (BOS-3377)", (
     const [agent] = await c.db.insert(fundingSources).values({ name: "Ollama Pro", kind: "subscription", provider: "ollama" }).returning();
     const ag = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Freddy" })).json() as { id: string };
     // A run with tokens and no cost row at all (an unpriced model): the chart counts it, so the page must not say
-    // "Not used in the last 7 days" for it. Who used it stays the cost rows (its spend/tokens add to 0 here).
+    // "Not used in the last 7 days" for it. Who used it keeps spend on the cost rows (0 here); since BOS-3425 its
+    // tokens come from the runs (all four kinds), so the run's 42,000 tokens show there and agree with the chart.
     await c.db.insert(runs).values({ companyId: c.company.id, fundingSourceId: agent!.id, agentId: ag.id, model: LIVE_MODEL, inputTokens: 40_000, outputTokens: 2_000, costCheck: "skipped:no_list_price", startedAt: new Date(Date.now() - DAY) });
     const status = (await c.get(`/api/funding-sources/${agent!.id}/status`)).json();
-    expect(status.whoUsedIt.totalTokens).toBe(0);
+    expect(status.whoUsedIt.totalTokens).toEqual({ input: 40_000, output: 2_000, cacheRead: 0, cacheWrite: 0, total: 42_000 });
     expect(status.whoUsedIt.totalMicros).toBe(0);
     // The daily chart (what the card's day bars read) shows the run and its tokens.
     expect(status.daily.some((d: { runs: number }) => d.runs === 1)).toBe(true);
