@@ -65,6 +65,8 @@ export const OWNER_CONTROLS = {
     // The git-token step's box and Check button (BOS-2823).
     "Save the token",
     "Start the runner",
+    // A second account's button: connects it without moving the CEO (BOS-3587).
+    "Set up",
     // A plan row's one click that makes its funding source and pays for the CEO (the rest is the plan's name), and
     // its busy label (BOS-2815).
     "Pay for the CEO with", "Setting up",
