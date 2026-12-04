@@ -60,13 +60,26 @@ async function open(width: number, height: number): Promise<Page> {
 const read = (page: Page) =>
   page.evaluate(() => {
     const card = (id: string) => document.querySelector(`[data-ticket-id="${id}"]`) as HTMLElement;
+    const line = (id: string) => card(id).querySelector('[data-testid="board-idle-note"]') as HTMLElement | null;
+    // One line tall: a single-line box's height is under 1.6 of its font size; wrapped text would be taller.
+    const oneLine = (el: HTMLElement | null) => {
+      if (!el) return null;
+      const lh = parseFloat(getComputedStyle(el).lineHeight || "16") || 16;
+      const r = el.getBoundingClientRect();
+      return { height: r.height, lines: Math.round(r.height / lh), overflow: el.scrollWidth - el.clientWidth, fontSize: parseFloat(getComputedStyle(el).fontSize) || 14 };
+    };
     return {
       strip: (document.querySelector('[data-testid="standing-working"]') as HTMLElement).innerText,
       livePulse: !!card("live").querySelector(".working .pulse-dot"),
-      liveIdleNote: card("live").querySelector('[data-testid="board-idle-note"]')?.textContent ?? null,
-      held: card("held").querySelector('[data-testid="board-idle-note"]')?.textContent ?? null,
+      liveIdleNote: line("live")?.textContent ?? null,
+      held: line("held")?.textContent ?? null,
       heldPulse: !!card("held").querySelector(".working"),
-      failed: card("failed").querySelector('[data-testid="board-idle-note"]')?.textContent ?? null,
+      failed: line("failed")?.textContent ?? null,
+      // Geometry: the idle line stays one line and inside its card; the three cards do not overlap.
+      heldLine: oneLine(line("held")),
+      failedLine: oneLine(line("failed")),
+      cardOverflow: [card("live"), card("held"), card("failed")].map((c) => c.scrollWidth - c.clientWidth),
+      boxes: ["live", "held", "failed"].map((id) => { const r = card(id).getBoundingClientRect(); return { id, top: r.top, bottom: r.bottom }; }),
     };
   });
 
@@ -77,7 +90,7 @@ const shot = async (page: Page, dir: string | undefined, name: string) => {
 };
 
 describe.skipIf(skip)("idle In progress reasons on the real board (BOS-3531)", () => {
-  const cases: Array<[string, number, number]> = [["1550", 1550, 1000], ["380", 380, 800]];
+  const cases: Array<[string, number, number]> = [["1550", 1550, 1000], ["390", 390, 844], ["380", 380, 800]];
   for (const [label, w, h] of cases) {
     it(`${label}px: the live card pulses, the idle cards say why, the strip counts the live runs`, async () => {
       const page = await open(w, h);
@@ -93,6 +106,15 @@ describe.skipIf(skip)("idle In progress reasons on the real board (BOS-3531)", (
         expect(r.heldPulse).toBe(false);
         expect(r.held).toContain("held back by a server or runner update");
         expect(r.failed).toContain("waiting to be woken after a failed check");
+        // Geometry (BOS-2511): each idle line is inside its card, not cut off sideways or run off the card's width.
+        expect(r.heldLine!.overflow).toBeLessThanOrEqual(1);
+        expect(r.failedLine!.overflow).toBeLessThanOrEqual(1);
+        expect(r.heldLine!.height).toBeGreaterThan(0);
+        expect(r.failedLine!.height).toBeGreaterThan(0);
+        expect(r.cardOverflow.every((n) => n <= 1)).toBe(true);
+        // The cards stack in order and do not overlap each other.
+        expect(r.boxes[1]!.top).toBeGreaterThanOrEqual(r.boxes[0]!.bottom - 1);
+        expect(r.boxes[2]!.top).toBeGreaterThanOrEqual(r.boxes[1]!.bottom - 1);
         await shot(page, process.env.BOSSMAN_SCRATCH, label);
       } finally {
         await page.close();
