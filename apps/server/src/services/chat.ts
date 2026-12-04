@@ -30,6 +30,7 @@ import { runCapabilities } from "./run-capabilities.js";
 import type { ChatTraceService } from "./chat-trace.js";
 import { reportBackSection, settleReports } from "./chat-report-back.js";
 import { ownerTextReceiptRefusal } from "./host-fact-gate.js";
+import { UNBACKED_PROMISE_CHAT_NOTE, unbackedPromise } from "../mcp-common.js";
 
 export const CHAT_REASON = "owner_chat";
 /** Why the scheduler's launch() leaves a wake queued while its company's runner isn't connected (a swap, a restart). */
@@ -358,7 +359,9 @@ export function chatService(
       const done = await doneInThisReply(db, runId, text, changesAtReply.get(runId));
       // BOS-2741 (R2): a chat reply is the run's closing message, so it can't be held; the receipt check's rewrite is named under it.
       const receipt = ownerTextReceiptRefusal(text)?.replace(/^Not sent\. /, "Boss Man check: ") ?? null;
-      const notes = [links, done, receipt].filter(Boolean);
+      // BOS-3550: a CEO's promise of later work, with no ticket made in this run or named in the reply, is noted under it (not held, same reason).
+      const unbacked = r.agentId ? await unbackedPromise(db, { companyId: r.companyId, agentId: r.agentId, runId }, text) : null;
+      const notes = [links, done, receipt, unbacked ? UNBACKED_PROMISE_CHAT_NOTE : null].filter(Boolean);
       const saved = notes.length ? `${text}\n\n${notes.join("\n\n")}` : text;
       // The Thinking trace so far is saved with the reply (BOS-1368), so a reload shows it; a reply
       // with no steps saves nothing, so it shows no trace. Taken before the insert can fail, so its

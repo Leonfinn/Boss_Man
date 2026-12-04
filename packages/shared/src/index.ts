@@ -28,6 +28,7 @@ export * from "./feedback.js";
 export * from "./forecast.js";
 export * from "./git-host.js";
 export * from "./host-facts.js";
+export * from "./promised-work.js";
 export * from "./page-clause.js";
 export * from "./agent-templates.js";
 export * from "./recommended-setup.js";

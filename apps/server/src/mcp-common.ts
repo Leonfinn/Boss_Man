@@ -1,10 +1,10 @@
 // Small helpers every MCP tool file shares (BOS-298 step 15): kept here so the tool files split out of
 // mcp.ts import them without importing mcp.ts back.
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { afterMergeLint, criterionText, isAfterMerge, namesStaging, readVerdicts, stagingLint, stateNoteLine, ticketRef, type Criterion } from "@boss-man/shared";
+import { afterMergeLint, criterionText, isAfterMerge, namesStaging, promisesFollowUp, readVerdicts, stagingLint, stateNoteLine, ticketRef, type Criterion } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
-import { agents, companies, deployTargets, projects, tickets, wakes } from "./db/schema.js";
+import { agents, companies, deployTargets, projects, runs, tickets, wakes } from "./db/schema.js";
 
 /** Why the watcher is woken when everything in its watched tree has stopped; the wake's note names the tree's root ticket. */
 export const TREE_REASON = "tree stopped";
@@ -192,6 +192,48 @@ export async function urgentHeldMessage(db: Db, companyId: string, body: string,
   if (!off.length) return null;
   return `Not sent. This calls ${off.join(", ")} "urgent", but ${off.length === 1 ? "its" : "their"} urgent flag is off, so Boss Man treats ${off.length === 1 ? "it" : "them"} as normal priority and the reader acts on the flag, not the word. Set the flag with update_ticket urgent: true, then send it again. If you only quote the word or mean something else, reword it, or send it again with quotesUrgent set to true and it will go.`;
 }
+
+const TICKET_LINK_IN_TEXT = /#\/tickets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+
+/**
+ * BOS-3550: the sentence in a CEO's reply or chat message that promises follow-up work when nothing backs it, else null.
+ * Backed means the text names a ticket of this company (BOS-n or #/tickets/<id>) or this run's agent created a ticket
+ * since the run began (the same run, so a ticket made hours ago for something else does not count). Only the CEO is
+ * checked, in every company. The caller decides what to do with it: a ticket reply is held, a chat reply (the run's
+ * closing message) gets a note.
+ */
+export async function unbackedPromise(db: Db, scope: Scope, body: string): Promise<string | null> {
+  if (!scope.agentId) return null;
+  const promise = promisesFollowUp(body);
+  if (!promise) return null;
+  const [me] = await db.select({ role: agents.role }).from(agents).where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId)));
+  if (me?.role !== "ceo") return null;
+  const numbers = [...new Set([...body.matchAll(REF_IN_TEXT)].map((m) => Number(m[1])))];
+  if (numbers.length) {
+    const [named] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, scope.companyId), inArray(tickets.number, numbers))).limit(1);
+    if (named) return null;
+  }
+  const ids = [...new Set([...body.matchAll(TICKET_LINK_IN_TEXT)].map((m) => m[1]!.toLowerCase()))];
+  if (ids.length) {
+    const [linked] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, scope.companyId), inArray(tickets.id, ids))).limit(1);
+    if (linked) return null;
+  }
+  const [run] = await db.select({ startedAt: runs.startedAt }).from(runs).where(eq(runs.id, scope.runId));
+  if (run?.startedAt) {
+    // A ticket the CEO makes in the owner's chat records no creator (createdByAgentId stays null), so those count too:
+    // one made by hand in the same window would pass a promise it does not back, which is the lenient side to be wrong on.
+    const [made] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, scope.companyId), or(eq(tickets.createdByAgentId, scope.agentId), isNull(tickets.createdByAgentId)), gte(tickets.createdAt, run.startedAt))).limit(1);
+    if (made) return null;
+  }
+  return promise;
+}
+
+/** What the CEO is told when a ticket reply promises follow-up work and no ticket backs it (BOS-3550). */
+export const unbackedPromiseHeld = (sentence: string) =>
+  `Not sent. This reply promises later work ("${sentence}"), but this run created no ticket and the reply names none, so the promise would live only in the chat and be lost. Boss Man holds a CEO reply like this until a ticket backs it. Either: create the ticket now with create_ticket (it counts when it was made in this run), or name an existing ticket in the reply (BOS-n). Then send the reply again. If the reply does not promise any work (a description, a quote, something already done), send it again with notAPromise set to true.`;
+
+/** What a CEO's chat reply gets under it when it promises follow-up work with no ticket behind it. The reply is already the run's closing message, so it is not held (BOS-3550). */
+export const UNBACKED_PROMISE_CHAT_NOTE = "Boss Man check: this reply promises later work, but this run created no ticket and the reply names none, so nothing yet makes it happen. Ask for a ticket, or have the CEO create one.";
 
 /** One line per criterion with the author's verdict, the after-merge ones marked so they read as skippable (DR-024 #5). */
 export function criterionLines(criteria: readonly Criterion[], note: string | null): string[] {
