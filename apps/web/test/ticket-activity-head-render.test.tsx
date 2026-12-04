@@ -46,7 +46,7 @@ afterAll(async () => {
 });
 
 const activity = renderToStaticMarkup(<TicketActivity ticketId="t1" assignee="Engineer" />);
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="ticket-layout"><main class="main ticket-main"><section class="card" id="desc"><h2>Description</h2><p>Made-up text.</p></section>${activity}</main></div></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="ticket-layout"><main class="main ticket-main"><h1>${"A made-up two-hundred-character ticket title ".repeat(5).slice(0, 200)}</h1><section class="card" id="desc"><h2>Description</h2><p>Made-up text.</p></section>${activity}</main></div></body></html>`;
 
 const read = () => {
   const inset = (card: Element, el: Element) => {
@@ -68,7 +68,7 @@ const read = () => {
 };
 
 const devices = [
-  { name: "brave-1667", viewport: { width: 1667, height: 1668 }, deviceScaleFactor: 3 },
+  { name: "brave-1667", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3 },
   { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
   { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
 ];
@@ -82,9 +82,8 @@ describe.skipIf(!browser)("Activity card heading is inset like the other cards (
         const got = await page.evaluate(read);
         // The ordinary card's heading is the yardstick (about 21 px: 1 px border + 20 px padding).
         expect(got.descLeft).toBeGreaterThanOrEqual(15);
-        // Before the fix this was 1 px; the Activity card's own inset is 18 px + its border.
-        expect(got.actLeft).toBeGreaterThanOrEqual(15);
-        expect(Math.abs(got.actLeft - got.descLeft)).toBeLessThanOrEqual(4);
+        // Before the fix this was 1 px; now at least as far in as Description's (the ticket's criterion).
+        expect(got.actLeft).toBeGreaterThanOrEqual(got.descLeft - 0.5);
         expect(got.actTop).toBeGreaterThanOrEqual(12);
         expect(got.findRight).toBeGreaterThanOrEqual(15);
         expect(got.docOverflow).toBeLessThanOrEqual(1);
