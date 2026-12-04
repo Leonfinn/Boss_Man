@@ -21,7 +21,7 @@ const status = (over: Partial<FundingStatus>) =>
     source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
     totalSpentMicros: 0,
     unpricedRuns: { runs: 12, models: ["ollama-cloud/kimi-k3.1-pro"], tokens: 166_000 },
-    whoUsedIt: { days: 7, totalTokens: 0, totalMicros: 0, agents: [], projects: [], bossCalls: [] },
+    whoUsedIt: { days: 7, totalTokens: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, totalMicros: 0, agents: [], projects: [], bossCalls: [] },
     ...over,
   }) as unknown as FundingStatus;
 
