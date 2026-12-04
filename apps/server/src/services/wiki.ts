@@ -397,7 +397,7 @@ export function linkHealthOf(pages: { slug: string; title: string; body: string 
       linkedTo.add(target);
       if (!exists.has(target)) missing.push({ slug: p.slug, title: p.title, target });
     }
-  const orphans = pages.filter((p) => p.slug !== "index" && !BRIEF_SLUG.test(p.slug) && !linkedTo.has(p.slug)).map((p) => ({ slug: p.slug, title: p.title }));
+  const orphans = pages.filter((p) => p.slug !== "index" && p.slug !== COMPANY_LESSONS_SLUG && !BRIEF_SLUG.test(p.slug) && !linkedTo.has(p.slug)).map((p) => ({ slug: p.slug, title: p.title }));
   return { missing: missing.slice(0, cap), missingTotal: missing.length, orphans: orphans.slice(0, cap), orphansTotal: orphans.length };
 }
 
