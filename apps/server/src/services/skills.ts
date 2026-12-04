@@ -277,7 +277,8 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
    */
   type HostVerdict = { ok: true } | { ok: false; why: "private"; address: string } | { ok: false; why: "lookup"; code: string };
   // A public verdict is kept for a minute so a 200-file skill asks DNS once, not once per file. Only "public" is kept,
-  // never a refusal, so a fixed DNS answer counts at once. Lost on restart; no row depends on it.
+  // never a refusal, so a fixed DNS answer counts at once.
+  // shortcut: one entry per distinct public host a skill link or redirect named, cleared past 200 entries; lost on restart, harmless because the next import just looks the host up again.
   const publicHosts = new Map<string, number>();
   const HOST_TTL_MS = 60_000;
   const LOOKUP_TRIES = 3;
@@ -303,7 +304,10 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     }
     const bad = addrs.find(isPrivateAddress);
     if (bad !== undefined) return { ok: false, why: "private", address: bad };
-    if (!isIP(h) && lookup) publicHosts.set(h, Date.now() + HOST_TTL_MS);
+    if (!isIP(h) && lookup) {
+      if (publicHosts.size >= 200) publicHosts.clear();
+      publicHosts.set(h, Date.now() + HOST_TTL_MS);
+    }
     return { ok: true };
   }
 
