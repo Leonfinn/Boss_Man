@@ -48,6 +48,13 @@ A branch that changes `apps/web/src/styles.css` or `apps/web/src/App.tsx`, or th
 
 If the change truly doesn't alter the layout (a handler, a label's wording), move to review with `noVisualChange: "<why>"`. The reason is kept in the state note, and the reviewer must agree with it. The reviewer opens the screenshots and says in the verdict what they checked and at which widths. "Didn't open the screenshots" means request changes. If the runner can't give the branch's diff, the move goes ahead and its reply says the check was skipped. The rule is in `apps/server/src/services/render-check-gate.ts`, and its reads are in `render-check-move.ts`.
 
+### What the render test must cover, and what fails review (BOS-3552)
+
+- **Content edge, not border.** Text must stay inside the box's padding. Use `contentEdgeProblems` from `apps/web/test/content-edge.ts` (used in the template, `merge-queue-held-render.test.tsx`): `expect(await page.evaluate(contentEdgeProblems, { boxSelector: ".card" })).toEqual([])`. A bounding-box check against the border passes a line that sits flush on the padding edge (the Board age line, BOS-3532).
+- **Finite text sets: loop every value.** When on-screen text comes from a finite set (state words, age phrases, labels, a wording function's outputs), the render test loops over every value, at the layout's narrowest box (the narrowest column or card at 380 px), and asserts the content edge for each. Seeding only the shortest wording is how the Board age line got through.
+- **Free text: a stated long fixture.** Text a person types (titles, names, notes) is seeded with a long fixture the test names, for example 60 characters with no break point (`"x".repeat(60)`), plus a normal long sentence.
+- **A seen or disclosed layout defect on an owner screen fails review.** If the author or reviewer saw a flush edge, a clipped line or an overflow in a screenshot, or the author's note discloses one ("optional", "minor", "slightly tight"), the verdict is request changes. Only the owner can accept a layout defect, on a card; an agent can't call it optional.
+
 ## Claims about a video or image
 
 Any claim about a video in owner-facing text (a README line, a ticket reply, a release note) quotes the output of `node scripts/media-facts.mjs FILE`: duration, size, resolution, frame rate, and `audio: yes` or `audio: no (silent)` with the track list. Never copy such a claim from another reply: the README once said "with sound" about a video that had no audio track (BOS-1569). The script reads MP4/WebM files in plain Node and uses `ffprobe` when it is installed, so it works on the runner. For an image, quote the pixel size from a measured source (the screenshot script's output, or `file`), not from memory.
