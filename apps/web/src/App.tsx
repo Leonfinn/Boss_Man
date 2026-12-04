@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type MouseEvent, type ReactNode } from "react";
 import { api, ApiError, type ActiveRun, type Company, type Decision, type DecisionTally, type NoticeFeed, type TeamAlert, type AdvisedDecision, type ClosedNoticeCard } from "./api";
 import { art } from "./brand";
 import { companyFigure, Sidebar } from "./components/Sidebar";
@@ -433,11 +433,24 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   // projects load, or if they can't be read, the answer is yes, so a code company never loses a screen.
   const codeProjects = usePoll((signal) => (companyId ? api<{ repoUrl: string | null }[]>(`/api/companies/${companyId}/projects`, { signal }) : Promise.resolve(null)), 60_000, `has-code-${companyId ?? "none"}`);
   const hasCode = !Array.isArray(codeProjects.data) || codeProjects.data.some((p) => p.repoUrl);
+  // BOS-3624: the first Tab stop on every page is a "Skip to main content" link (WCAG 2.4.1), so a keyboard
+  // user reaches the page's own controls without stepping through the whole side menu. It moves focus to `main`
+  // itself (tabIndex -1) rather than following the hash, so the next Tab goes into the page's first control
+  // instead of jumping back to the top of the document.
+  const pageMain = useRef<HTMLElement>(null);
+  const skipToMain = (e: MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    pageMain.current?.focus();
+    pageMain.current?.scrollIntoView({ block: "start" });
+  };
   return (
     <HasCodeContext.Provider value={hasCode}>
     <PreferencesContext.Provider value={preferences}>
     <PinnedProvider companyId={companyId}>
     <div className={`app${collapsed ? " side-collapsed" : ""}`}>
+      <a className="skip-link" href="#main-content" onClick={skipToMain}>
+        Skip to main content
+      </a>
       <Sidebar
         collapsed={collapsed}
         onToggleCollapsed={() => rememberCollapsed(!collapsed, setCollapsed)}
@@ -465,7 +478,7 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
       />
       <SearchPalette companyId={companyId} go={go} prefix={current?.ticketPrefix} />
       <Shortcuts go={go} hasProjects={(current?.projects?.length ?? 0) > 0} singleLetterKeys={prefs.singleLetterKeys} onTurnKeysOn={() => void save({ singleLetterKeys: true })} keyboardTipSeen={prefs.keyboardTipSeen} onTipSeen={() => void save({ keyboardTipSeen: true }).catch(() => {})} />
-      <main>
+      <main id="main-content" ref={pageMain} tabIndex={-1}>
         <UpdateBanner m={maintenance.data} />
         <HoldBanner />
         <ServerBanner />
