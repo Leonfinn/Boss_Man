@@ -8,10 +8,10 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { DEFAULT_REVIEW_POLICY, afterMergeLint, cardAnswerLine, carriedCriteria, carryFailedOver, criteriaForCard, failedAfterMerge, isAfterMerge, mentionsCriterion, missingVerdicts, readCriteria, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, decisions, projects, reviewRequests, settings, ticketDependencies, ticketImages, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkTicketLinks, companies, decisions, projects, reviewRequests, settings, ticketDependencies, ticketImages, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { landingText } from "../src/services/review.js";
-import { type OpenCheck, holdableUnreported, tiedCriteria, unreportedUntied } from "../src/services/after-merge-check-tickets.js";
+import { type OpenCheck, holdableUnreported, reportFoldedChecks, tiedCriteria, unreportedUntied } from "../src/services/after-merge-check-tickets.js";
 import { type StandInReplies, standInRunner } from "./helpers/stand-in-runner.js";
 
 let server: Awaited<ReturnType<typeof boot>>;
@@ -327,6 +327,36 @@ describe("after-merge criteria", () => {
     expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.assigneeAgentId, x.systemState])).toEqual([[2, [WATCH], dev.id, "watching"]]);
     const deps = await db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, checks[0]!.id));
     expect(deps.map((d) => [d.blockerTicketId, d.until])).toEqual([[t.id, "done"]]);
+  });
+
+  // BOS-3503: BOS-3119's followUps handed criterion 4 to BOS-3495 before it merged, and the merge still opened BOS-3498
+  // for it. On the old code this test's merge opened a check ticket beside the follow-up.
+  it("a criterion carried over at merge that a followUps ticket already carries opens no check, and the follow-up reports it", { timeout: 120_000 }, async () => {
+    const { db, req, co, dev, project } = ctx;
+    await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
+    const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
+    const refused = standInRunner(ctx.runners, reg.runnerId, mergeReplies("e".repeat(40)));
+    const WATCH = "Usability gate: the owner reads the Board without asking; day 1 and a week on";
+    const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Handed on before merge", assigneeAgentId: dev.id, acceptanceCriteria: [BEFORE, WATCH] })).json() as { id: string };
+    await db.update(tickets).set({ branch: `bossman/${t.id}`, stateNote: "1 pass; 2 fail: the week-on half is due 10 Dec", systemState: "review" }).where(eq(tickets.id, t.id));
+    // What openFollowUps writes: the carried criterion as its own, and a link back to the closing ticket in the body.
+    const followUp = await ctx.ticket({ title: "Week-on check", systemState: "backlog", body: `Handed on by the build when it closed: [build](#/tickets/${t.id}).`, acceptanceCriteria: ["Read the Board on 10 Dec", WATCH] });
+    // A ticket that links the build but carries another criterion is not a carrier.
+    await ctx.ticket({ title: "Unrelated follow-up", systemState: "backlog", body: `See [build](#/tickets/${t.id}).`, acceptanceCriteria: ["Something else entirely"] });
+    const r = await ctx.review.landVisible(t.id, "the owner");
+    expect(r.outcome).toBe("merged");
+    expect(refused).toEqual([]);
+    expect(await db.select().from(tickets).where(eq(tickets.checksTicketId, t.id))).toEqual([]);
+    const links = await db.select().from(checkTicketLinks).where(eq(checkTicketLinks.ticketId, t.id));
+    expect(links.map((l) => [l.checkTicketId, l.ownCriterion, l.criterion, l.appended])).toEqual([[followUp.id, 2, 2, false]]);
+    const after = await ctx.row(t.id);
+    expect(after.stateNote).toContain(`No check ticket opened for criterion 2: open ticket`);
+    expect(after.stateNote).toContain(`#/tickets/${followUp.id}`);
+    expect(after.systemState).toBe("watching");
+    // The tie carries the result back: the follow-up's own criterion 2 lands on the build's criterion 2.
+    await db.update(tickets).set({ systemState: "done", outcome: "completed", stateNote: "1 pass: read on 10 Dec; 2 pass: every column says what it waits on" }).where(eq(tickets.id, followUp.id));
+    await reportFoldedChecks(db, followUp.id);
+    expect(readVerdicts(readCriteria((await ctx.row(t.id)).acceptanceCriteria), (await ctx.row(t.id)).stateNote)[1]!.verdict).toBe("pass");
   });
 
   it("the owner's answer on the linked card records the after-merge criterion, so the ticket can close", { timeout: 120_000 }, async () => {
