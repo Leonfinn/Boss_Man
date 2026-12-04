@@ -13,8 +13,8 @@ const status = (over: Partial<FundingStatus>) =>
     windowsSeen: [],
     forecasts: {},
     daily: [
-      { day: "2026-12-01", runs: 8, inputTokens: 100_000, outputTokens: 4_000, costMicros: 0 },
-      { day: "2026-12-02", runs: 4, inputTokens: 60_000, outputTokens: 2_000, costMicros: 0 },
+      { day: "2026-12-01", runs: 8, tokens: { total: 104_000, input: 100_000, output: 4_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 100_000, outputTokens: 4_000, costMicros: 0 },
+      { day: "2026-12-02", runs: 4, tokens: { total: 62_000, input: 60_000, output: 2_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 60_000, outputTokens: 2_000, costMicros: 0 },
     ],
     byCompany: [],
     coverage: "boss_man_runs_only",
@@ -36,7 +36,7 @@ describe("Who used it on an unpriced provider (BOS-3377)", () => {
     render(
       <SourceCard
         s={status({
-          daily: [{ day: "2026-12-01", runs: 0, inputTokens: 0, outputTokens: 0, costMicros: 0 }],
+          daily: [{ day: "2026-12-01", runs: 0, tokens: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, inputTokens: 0, outputTokens: 0, costMicros: 0 }],
           unpricedRuns: { runs: 0, models: [], tokens: 0 },
         })}
       />,
