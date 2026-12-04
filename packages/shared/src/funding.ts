@@ -275,7 +275,8 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     // BOS-3379: the one route Google's Antigravity terms allow. Nothing is pasted or saved: the owner signs in to
     // Google's own agy tool on the runner from Settings → Funding, and the sign-in stays in agy's own file there.
     id: "google-plan",
-    name: "Google AI subscription (Antigravity)",
+    // Short like the other plan rows: a longer name wraps at 390 px and makes this row taller than the rest.
+    name: "Google AI plan",
     cost: "Fixed monthly",
     needs: "browser",
     kind: "subscription",
