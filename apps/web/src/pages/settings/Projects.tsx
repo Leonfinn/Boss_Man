@@ -298,7 +298,7 @@ export function GithubWatch({ projectId }: { projectId: string }) {
 
 /** The project's brief page (a map of the code the CEO writes for other agents), and the button that asks for it. */
 export function ProjectBrief({ p }: { p: Project }) {
-  const brief = usePoll((signal) => api<{ slug: string; exists: boolean; commit: string | null; branch: string | null; updatedAt: string | null; ticketId: string | null }>(`/api/projects/${p.id}/brief`, { signal }), 30_000, `brief-${p.id}`);
+  const brief = usePoll((signal) => api<{ slug: string; exists: boolean; commit: string | null; branch: string | null; updatedAt: string | null; ticketId: string | null; autoNote?: string | null }>(`/api/projects/${p.id}/brief`, { signal }), 30_000, `brief-${p.id}`);
   const act = useAction();
   const b = brief.data;
   const ask = () =>
@@ -324,6 +324,11 @@ export function ProjectBrief({ p }: { p: Project }) {
       <p className="muted" style={{ fontSize: 13, margin: 0 }}>
         Agents on this project read the brief instead of exploring the whole codebase.
       </p>
+      {b?.autoNote && !b.exists && !b.ticketId && (
+        <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+          {b.autoNote}
+        </p>
+      )}
       {b &&
         (b.ticketId ? (
           <p>

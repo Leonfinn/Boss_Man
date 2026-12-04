@@ -13,7 +13,7 @@ import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, W
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
 import { parkedByDateSql } from "../services/go-live-note.js";
-import { BRIEF_TITLES, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
+import { BRIEF_TITLES, autoBriefNote, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks, listFlaggedRuns } from "../services/cost-check.js";
 import { approveHeldCostRepair, costRowAudit, COST_REPAIR_HELD, refundQuotaHolds, REPAIR_MONTHS, repairReadout, runCostRepairOnce } from "../services/cost-repair.js";
 import { monthStartUtc, projectMonthlyTrend, projectPlanUse, projectSpendMicros } from "../services/project-spend.js";
@@ -430,7 +430,7 @@ export function projectRoutes(
     const [p] = await db.select().from(projects).where(eq(projects.id, projectId));
     if (!p) return null;
     const b = await findBrief(db, p.companyId, p.id);
-    return { p, exists: !!b, status: { slug: briefSlug(p.id), exists: !!b, commit: b?.commit ?? null, branch: b?.branch ?? null, updatedAt: b?.updatedAt ?? null, ticketId: (await openBriefTicket(db, p.id))?.id ?? null } };
+    return { p, exists: !!b, status: { slug: briefSlug(p.id), exists: !!b, commit: b?.commit ?? null, branch: b?.branch ?? null, updatedAt: b?.updatedAt ?? null, ticketId: (await openBriefTicket(db, p.id))?.id ?? null, autoNote: b ? null : await autoBriefNote(db, p.id) } };
   };
   owner.get("/api/projects/:id/brief", async (req, reply) => (await briefStatus(IdParam.parse(req.params).id))?.status ?? reply.code(404).send({ error: "not_found" }));
   owner.post("/api/projects/:id/brief", async (req, reply) => {

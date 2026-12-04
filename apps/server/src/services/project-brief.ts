@@ -118,6 +118,60 @@ export function briefTicketBody(p: { id: string; name: string; defaultBranch: st
 
 const REFRESH_EVERY_MS = 24 * 3_600_000;
 
+/** Who writes or refreshes a brief: the wiki maintainer, else the CEO. */
+async function briefAssignee(db: Db, companyId: string) {
+  return (await findWikiKeeper(db, companyId)) ?? (await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))))[0] ?? null;
+}
+
+const autoNoteKey = (projectId: string) => `brief-auto-note:${projectId}`;
+
+/** Why the first brief was not started, for the project's Settings row; null once it was (or a brief exists). */
+export async function autoBriefNote(db: Db, projectId: string) {
+  const [row] = await db.select().from(settings).where(eq(settings.key, autoNoteKey(projectId)));
+  return row ? String(row.value) : null;
+}
+
+async function setAutoNote(db: Db, projectId: string, note: string | null) {
+  if (note === null) {
+    await db.delete(settings).where(eq(settings.key, autoNoteKey(projectId)));
+    return;
+  }
+  await db.insert(settings).values({ key: autoNoteKey(projectId), value: note }).onConflictDoUpdate({ target: settings.key, set: { value: note } });
+}
+
+/**
+ * A project made after BOS-3467 with a supported repo and no brief: opens the first brief ticket, the one the
+ * owner's button opens, once per project (a ticket the owner cancels is not opened again). When it can't, the
+ * reason is kept for the project's Settings row and tried again on the next pass.
+ */
+async function startFirstBrief(
+  db: Db,
+  deps: { work: ReturnType<typeof workService>; gitToken: (companyId: string) => Promise<string | undefined>; log: (m: string) => void; now?: () => Date },
+  p: typeof projects.$inferSelect,
+) {
+  const key = `brief-first:${p.id}`;
+  const [done] = await db.select().from(settings).where(eq(settings.key, key));
+  if (done) return;
+  if (await openBriefTicket(db, p.id)) {
+    await setAutoNote(db, p.id, null);
+    return;
+  }
+  const why = (await deps.gitToken(p.companyId)) ? ((await briefAssignee(db, p.companyId)) ? null : "the company has no wiki maintainer or CEO to write it. Add one, and it starts by itself.") : "the company has no git token (GIT_TOKEN), so the code can't be read. Add one under Settings → Credentials, and it starts by itself.";
+  if (why) {
+    const note = `The first brief was not started: ${why}`;
+    if ((await autoBriefNote(db, p.id)) !== note) {
+      await setAutoNote(db, p.id, note);
+      deps.log(`brief upkeep for project ${p.id}: ${note}`);
+    }
+    return;
+  }
+  const assignee = (await briefAssignee(db, p.companyId))!;
+  await deps.work.createTicket(p.id, { title: BRIEF_TITLES[0]!, body: briefTicketBody(p, false), assigneeAgentId: assignee.id, noCode: true });
+  const value = (deps.now ?? (() => new Date()))().toISOString();
+  await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+  await setAutoNote(db, p.id, null);
+}
+
 /**
  * One pass of the brief upkeep loop: for each project whose brief names a commit, asks the git host
  * where the default branch is now, and opens a refresh ticket when it moved (merges made outside
@@ -133,7 +187,12 @@ export async function refreshBriefs(
       const a = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
       if (!a || (p.gitHost !== "github" && p.gitHost !== "gitea") || !p.gitApiBase) continue;
       const brief = await findBrief(db, p.companyId, p.id);
-      if (!brief?.commit || (await openBriefTicket(db, p.id))) continue;
+      if (!brief) {
+        if (p.briefAuto) await startFirstBrief(db, deps, p);
+        continue;
+      }
+      await setAutoNote(db, p.id, null);
+      if (!brief.commit || (await openBriefTicket(db, p.id))) continue;
       const key = `brief-refresh:${p.id}`;
       const [last] = await db.select().from(settings).where(eq(settings.key, key));
       if (last && now().getTime() - new Date(String(last.value)).getTime() < REFRESH_EVERY_MS) continue;
@@ -141,7 +200,7 @@ export async function refreshBriefs(
       if (!token) throw new Error("the company has no GIT_TOKEN");
       const head = await deps.gitHosts.branchHead({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo }, token, p.defaultBranch);
       if (head.toLowerCase().startsWith(brief.commit.toLowerCase())) continue;
-      const assignee = (await findWikiKeeper(db, p.companyId)) ?? (await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))))[0];
+      const assignee = await briefAssignee(db, p.companyId);
       if (!assignee) throw new Error("the company has no wiki maintainer or CEO");
       const extra = `${p.defaultBranch} moved from ${brief.commit} to ${head}. Run \`git log --oneline ${brief.commit}..${head}\` and \`git diff --stat ${brief.commit}..${head}\` in your workspace, and update only the sections those changes affect. Then set the first line to the new commit. If nothing relevant changed, only update the first line.`;
       await deps.work.createTicket(p.id, { title: BRIEF_TITLES[1]!, body: briefTicketBody(p, true, extra), assigneeAgentId: assignee.id, noCode: true });

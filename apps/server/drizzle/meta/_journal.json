@@ -1485,6 +1485,13 @@
       "when": 1796255183624,
       "tag": "0230_worried_blizzard",
       "breakpoints": true
+    },
+    {
+      "idx": 231,
+      "version": "7",
+      "when": 1796349859342,
+      "tag": "0231_project_brief_auto",
+      "breakpoints": true
     }
   ]
 }

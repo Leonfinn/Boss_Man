@@ -360,6 +360,8 @@ export const projects = pgTable("projects", {
   reviewPolicy: jsonb("review_policy").$type<ReviewPolicy>(),
   /** An archived project is hidden from menus and agents and takes no new tickets; its tickets and history stay. */
   archivedAt: timestamp("archived_at", { withTimezone: true }),
+  /** True for a project made after BOS-3467: the brief upkeep loop opens its first brief ticket itself. Projects that existed before it are false and keep the owner's button. */
+  briefAuto: boolean("brief_auto").notNull().default(true),
   createdAt: createdAt(),
 });
 
