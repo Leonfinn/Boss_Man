@@ -595,11 +595,11 @@ export function previousResultWords(result: string): string {
     case "replaced":
       return "replaced by a newer update";
     case "cancelled":
-      return "cancelled";
+      return "cancelled before it went in";
     case "not_sent":
-      return "not sent";
+      return "never sent to the host";
     case "by_hand":
-      return "waiting for you to apply it by hand";
+      return "applied by hand on the host";
     case "running":
       return "still running";
     default:

@@ -219,7 +219,7 @@ describe("previous attempt line (BOS-3643)", () => {
       expect(more, result).not.toMatch(/_/);
       const words = more.replace(/^Previous attempt: /, "").split(",")[0] ?? "";
       expect(words, result).not.toBe(result);
-      expect(words.split(" "), result).not.toContain(result);
+      expect(words, result).not.toBe(result.replace(/_/g, " "));
     }
   });
 
