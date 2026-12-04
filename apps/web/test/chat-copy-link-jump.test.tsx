@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { ChatPage } from "../src/pages/Chat";
-import { waitMs } from "./load-scaled-wait";
+import { testMs, waitMs } from "./load-scaled-wait";
 
 // BOS-2440: "Copy link" on each message, and "Jump to newest" with a count when the reader has scrolled up.
 const scrolled = vi.fn();
@@ -82,7 +82,7 @@ describe("Chat: Jump to newest (BOS-2440)", () => {
     fireEvent.click(btn);
     expect(scrolled).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("button", { name: /new ↓|Jump to newest/ })).toBeNull());
-  }, 20000);
+  }, testMs(20000));
 
   it("stays hidden within one screen of the bottom", async () => {
     show({ current: [msg(1), msg(2)] });

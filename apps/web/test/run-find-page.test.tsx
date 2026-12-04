@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Run } from "../src/pages/Run";
-import { waitMs } from "./load-scaled-wait";
+import { testMs, waitMs } from "./load-scaled-wait";
 
 // jsdom has no layout: give every element a size so the virtual list draws its rows.
 beforeEach(() => {
@@ -129,7 +129,7 @@ describe("find in this run (BOS-2476)", () => {
     expect(polls).toBeGreaterThan(1);
     expect(scrollTo.mock.calls.length).toBe(before);
     delete (HTMLElement.prototype as unknown as { scrollTo?: unknown }).scrollTo;
-  }, 12_000);
+  }, testMs(12_000));
   it("with Tool calls shown, find counts only tool events", async () => {
     stub();
     render(<Run runId="r1" companies={[company]} />);

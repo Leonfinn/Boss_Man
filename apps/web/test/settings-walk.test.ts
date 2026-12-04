@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_WATCHDOG } from "@boss-man/shared";
-import { waitMs } from "./load-scaled-wait";
+import { testMs, waitMs } from "./load-scaled-wait";
 import { urlStub } from "./stub-fetch";
 
 const DIST = path.join(path.resolve(fileURLToPath(new URL("..", import.meta.url))), "dist");
@@ -268,7 +268,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
     } finally {
       await browser.close();
     }
-  }, 90_000);
+  }, testMs(90_000));
 
   // BOS-1063: a plain "#id" link replaced the route and sent the owner to the dashboard.
   // One test per size (BOS-1708), for the same reason as the walk above.
@@ -350,7 +350,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
     } finally {
       await browser.close();
     }
-  }, 180_000);
+  }, testMs(180_000));
 
   async function landsOn(pairs: ReadonlyArray<readonly [string, string]>) {
     const browser = await launch();
@@ -377,12 +377,12 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
       // BOS-1492: the one-page "Server and runner" opens Updates, the first of its six pages.
       ["settings/c1/system", "settings/c1/updates"],
     ]);
-  }, 60_000);
+  }, testMs(60_000));
 
   it("lands the old bare #/funding and #/secrets on Funding and Secrets", async () => {
     await landsOn([
       ["funding", "settings/c1/funding"],
       ["secrets", "settings/c1/secrets"],
     ]);
-  }, 60_000);
+  }, testMs(60_000));
 });

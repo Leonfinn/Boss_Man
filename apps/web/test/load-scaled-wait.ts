@@ -15,7 +15,7 @@
 //   await waitFor(() => expect(...), { timeout: waitMs() });
 import os from "node:os";
 
-/** What the probe below takes on an idle machine, in ms. Measured on a quiet runner; a slower probe raises the scale. */
+/** What the probe below takes on an idle machine, in ms. Measured on a quiet runner (a Boss Man runner container, 2026-12-04, about 12 ms); a slower probe raises the scale. */
 const BASELINE_MS = 12;
 /** The deadline on an idle machine. Long enough for a cold browser or a cold jsdom render, short enough to fail a hang. */
 export const FLOOR_MS = 20_000;
@@ -45,4 +45,13 @@ export function loadScale(): number {
 /** The deadline for one wait, in ms: `base` (at least FLOOR_MS) times the machine's scale. */
 export function waitMs(base: number = FLOOR_MS): number {
   return Math.round(Math.max(base, FLOOR_MS) * loadScale());
+}
+
+/**
+ * The timeout for a whole test, in ms: the test's own budget plus one floor wait, times the same scale as waitMs().
+ * Always above waitMs(), so a wait that never comes fails with its own message, not vitest's generic timeout.
+ * browser-setup.ts uses it for the default test timeout; tests with their own budget pass it: `it(..., testMs(15_000))`.
+ */
+export function testMs(base: number): number {
+  return Math.round((base + FLOOR_MS) * loadScale());
 }

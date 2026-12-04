@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { ChatPage } from "../src/pages/Chat";
-import { waitMs } from "./load-scaled-wait";
+import { testMs, waitMs } from "./load-scaled-wait";
 
 // BOS-2167: "Load older messages" for chats longer than the newest 200.
 Element.prototype.scrollIntoView = () => {};
@@ -56,7 +56,7 @@ describe("chat: Load older messages (BOS-2167)", () => {
     await screen.findByText("msg-250", {}, { timeout: waitMs() });
     expect(screen.getByText("msg-0")).toBeTruthy();
     expect([...container.querySelectorAll(".chat-msg p")].at(-1)?.textContent).toBe("msg-250");
-  }, 15000);
+  }, testMs(15000));
 
   it("shows no button for a chat under 200 messages", async () => {
     stub(() => range(0, 5), false);

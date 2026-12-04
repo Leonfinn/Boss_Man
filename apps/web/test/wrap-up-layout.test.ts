@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { waitMs } from "./load-scaled-wait";
+import { testMs, waitMs } from "./load-scaled-wait";
 
 const WEB = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const DIST = path.join(WEB, "dist");
@@ -140,7 +140,7 @@ describe.skipIf(!built)("BOS-988 wrap-up layout at the owner's sizes", () => {
   let browser: Browser | null = null;
   beforeAll(async () => {
     browser = await launch();
-  }, 180_000);
+  }, testMs(180_000));
   afterAll(async () => {
     await browser?.close();
   });
@@ -227,5 +227,5 @@ describe.skipIf(!built)("BOS-988 wrap-up layout at the owner's sizes", () => {
     } finally {
       /* the shared browser is closed in afterAll */
     }
-  }, 60_000);
+  }, testMs(60_000));
 });
