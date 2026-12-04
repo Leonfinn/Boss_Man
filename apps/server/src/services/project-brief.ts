@@ -86,7 +86,7 @@ export async function companyLessonsRow(db: Db, companyId: string) {
   const [p] = await db
     .select({ id: wikiPages.id, lessons: sql<string | null>`${wikiPages.companyLessons}::text` })
     .from(wikiPages)
-    .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
+    .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG), isNull(wikiPages.deletedAt)));
   return p ? { id: p.id, companyLessons: parseLessonList(p.lessons) } : null;
 }
 

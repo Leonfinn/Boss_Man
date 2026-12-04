@@ -1616,7 +1616,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   /** Tells the owner what happened to a lesson and why, in the activity feed (BOS-105). */
   async function lessonOutcome(d: typeof decisions.$inferSelect, projectName: string, what: string, note?: string, company?: boolean) {
     const reason = note?.trim().replace(/\s+/g, " ").slice(0, 300);
-    const undo = company ? "You can undo this on the brief's Lessons section of any project: company-wide lessons are listed there too." : "You can edit the brief's Lessons section to undo this.";
+    // A company-wide lesson isn't in any project brief's Lessons section, and there's no screen to edit it yet:
+    // say only what is true (BOS-3462 review round 1).
+    const undo = company ? "It applies to every project from now on; there is no screen to remove it yet." : "You can edit the brief's Lessons section to undo this.";
     await record(db, { companyId: d.companyId, kind: "lesson_outcome", summary: `Lessons, ${company ? "every project" : projectName}: ${what}${reason ? ` Reason: ${reason}` : ""} ${undo}`, at: now() });
   }
 
@@ -4121,6 +4123,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       } else if (ctx.type === "lesson") {
         // BOS-3462: the owner's "Every project in this company" tick is the scope; the project is the default.
         const scoped = extra.company ? { ...ctx, company: true } : ctx;
+        // Save the scope onto the card before the retro hook runs: it reloads the context to learn where the
+        // line went (the company's lessons or a project brief), and a copy in memory alone never reached it.
+        if (extra.company && !ctx.company) await db.update(decisions).set({ context: scoped }).where(eq(decisions.id, id));
         await answerLessons(d, scoped, answer, extra);
         await retroHook?.lessonAnswered(id, answer, extra.note);
       } else if (ctx.type === "workflow_change") {

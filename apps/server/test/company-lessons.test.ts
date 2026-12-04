@@ -4,9 +4,10 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
+import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, wikiPages } from "../src/db/schema.js";
+import { activity, decisions, runners, tickets, wakes, wikiPages } from "../src/db/schema.js";
 import { COMPANY_LESSONS_SLUG, briefSlug, companyLessons, findBrief, lessonsFrom } from "../src/services/project-brief.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -30,7 +31,21 @@ async function setup() {
   const open = async (companyId = company.id) => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"))).orderBy(desc(decisions.createdAt));
   const answer = (id: string, a: string, extra: Record<string, unknown> = {}) => req("POST", `/api/decisions/${id}/answer`, { answer: a, ...extra });
   const lessonDecision = async () => (await open())!.find((d) => (d.context as { type: string }).type === "lesson")!;
-  return { ...built, db, close, req, company, ceo, worker, project, ticket, sendBack, open, answer, lessonDecision };
+  // A runner connected to the server, so a launch sends its run.start and the prompt a run actually receives can be read.
+  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const sent: RunnerCommand[] = [];
+  built.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true));
+  /** Wake the worker on a ready ticket and run one scheduler pass: the prompt it sends is what the agent's run reads. */
+  const wakePromptFor = async (agentId: string, ticketId: string) => {
+    await db.update(tickets).set({ assigneeAgentId: agentId, systemState: "ready" }).where(eq(tickets.id, ticketId));
+    await db.delete(wakes);
+    sent.length = 0;
+    await built.scheduler.wake({ agentId, ticketId, reason: "assigned" });
+    await built.scheduler.tick();
+    const start = sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start").at(-1)!;
+    return start.prompt;
+  };
+  return { ...built, db, close, req, company, ceo, worker, project, ticket, sendBack, open, answer, lessonDecision, sent, wakePromptFor };
 }
 
 const sendBackDecision = async () => (await ctx!.open())!.find((d) => (d.context as { type: string }).type === "lesson")!;
@@ -52,9 +67,16 @@ describe("company-wide lessons (BOS-3462)", () => {
     const briefRows = await c.db.select().from(wikiPages).where(eq(wikiPages.companyId, c.company.id));
     const projectBriefs = briefRows.filter((p) => p.slug === briefSlug(c.project.id) || p.slug === briefSlug(second));
     expect(projectBriefs).toHaveLength(0);
-    // Both projects' runs see it: it is the company's, so every project in the company reads the same list,
-    // whether or not it has a brief page of its own (a project with no brief still gets it in its run).
-    expect(await companyLessons(c.db, c.company.id)).toEqual(["Run the migration check locally before approving."]);
+    // The text a run on either project actually receives carries the lesson, marked company-wide.
+    // A second worker, so each launch gets its own run slot.
+    const worker2 = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer two" })).json() as { id: string };
+    const t1 = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "On project one", assigneeAgentId: c.worker.id })).json() as { id: string };
+    const t2 = (await c.req("POST", `/api/projects/${second}/tickets`, { title: "On project two", assigneeAgentId: worker2.id })).json() as { id: string };
+    for (const [agentId, t] of [[c.worker.id, t1], [worker2.id, t2]] as const) {
+      const prompt = await c.wakePromptFor(agentId, t.id);
+      expect(prompt).toContain("Company-wide lessons (owner-approved, they apply to every project in this company):");
+      expect(prompt).toContain("- Run the migration check locally before approving.");
+    }
   });
 
   it("a project created after the lesson was approved sees it in its first run's brief, with no owner step", async () => {
@@ -65,21 +87,31 @@ describe("company-wide lessons (BOS-3462)", () => {
     const later = ((await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Later project" })).json() as { id: string }).id;
     expect(await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, briefSlug(later))))).toHaveLength(0);
     // Nothing the owner does: the company lessons are on the company, read at wake time, not copied into a page,
-    // so a project with no brief page still sees them in its run.
-    expect(await companyLessons(c.db, c.company.id)).toEqual(["Use the shared logger, not console.log."]);
+    // so a project with no brief page still sees them in its run. The wake prompt proves it.
     expect(await findBrief(c.db, c.company.id, later)).toBeNull(); // no brief page of its own …
-    expect(await companyLessons(c.db, c.company.id)).toEqual(["Use the shared logger, not console.log."]); // … yet the run reads the lesson
+    const t = (await c.req("POST", `/api/projects/${later}/tickets`, { title: "First work", assigneeAgentId: c.worker.id })).json() as { id: string };
+    const prompt = await c.wakePromptFor(c.worker.id, t.id);
+    expect(prompt).toContain("- Use the shared logger, not console.log.");
   });
 
   it("a run in another company on the same server does not receive the lesson", async () => {
     const c = (ctx = await setup());
     await c.sendBack("Keep secrets out of logs.");
     await c.answer((await sendBackDecision())!.id, "Add", { company: true });
-    // A second company on the same server, with its own project.
+    // A second company on the same server, with its own project and its own worker.
     const other = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
     const otherProject = ((await c.req("POST", `/api/companies/${other.company.id}/projects`, { name: "Other app" })).json() as { id: string }).id;
     expect(await companyLessons(c.db, other.company.id)).toEqual([]);
     expect((await findBrief(c.db, other.company.id, otherProject))?.companyLessons ?? []).toEqual([]);
+    const otherWorker = (await c.req("POST", `/api/companies/${other.company.id}/agents`, { name: "Other engineer" })).json() as { id: string };
+    expect((await c.req("POST", `/api/companies/${other.company.id}/runner`)).statusCode).toBe(201);
+    const [runnerRow] = await c.db.select().from(runners).where(eq(runners.companyId, other.company.id));
+    c.sent.length = 0;
+    c.runners.connect(runnerRow!.id, (cmd) => (c.sent.push(cmd), true));
+    const t = (await c.req("POST", `/api/projects/${otherProject}/tickets`, { title: "Other work", assigneeAgentId: otherWorker.id })).json() as { id: string };
+    const prompt = await c.wakePromptFor(otherWorker.id, t.id);
+    expect(prompt).not.toContain("Company-wide lessons");
+    expect(prompt).not.toContain("Keep secrets out of logs.");
     // The first company still has it.
     expect(await companyLessons(c.db, c.company.id)).toEqual(["Keep secrets out of logs."]);
   });
@@ -148,5 +180,11 @@ describe("company-wide lessons (BOS-3462)", () => {
     expect((await findBrief(c.db, c.company.id, c.project.id))?.companyLessons ?? await companyLessons(c.db, c.company.id)).toEqual(["Owner typed this."]);
     // An agent may not edit the list.
     await expect(c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, title: "Company-wide lessons", body: "", companyLessons: ["Agent added."], agentId: c.ceo.id, runId: null })).rejects.toThrow();
+    // An agent may not move the row away with a folder either: that would drop every company-wide lesson at once.
+    await expect(c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, folder: "Archive", title: "Company-wide lessons", body: "", agentId: c.ceo.id, runId: null })).rejects.toThrow(/company-wide lessons|not a page/);
+    const row = (await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, COMPANY_LESSONS_SLUG))))[0]!;
+    expect(row.folder).toBe("");
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Owner typed this."]);
+    expect(await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, "archive/company-lessons")))).toHaveLength(0);
   });
 });

@@ -800,6 +800,9 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
      */
     async remove(companyId: string, slug: string, by: string | null = null) {
       const p = await page(companyId, slug);
+      // BOS-3462: the company-wide lessons row is not a page. Deleting it would drop every company-wide lesson
+      // for the whole company (and purge them after the bin), so it can't be deleted at all.
+      if (p.slug === COMPANY_LESSONS_SLUG) throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" holds the company's company-wide lessons, so it can't be deleted. The owner sets them by answering a lesson card.`);
       await db.update(wikiPages).set({ deletedAt: new Date(), deletedByAgentId: by }).where(eq(wikiPages.id, p.id));
       await record(db, { companyId, agentId: by, kind: "wiki", summary: `Deleted wiki page "${p.title}" (${p.slug}); it can be restored for ${BIN_DAYS} days` });
     },
@@ -1021,7 +1024,9 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     // BOS-3462: the company-wide lessons row is not a page. No page may take its address, and an owner who
     // writes it with the wiki editor sets its lessons; its body, title and folder stay as they are.
     // An agent may never take or edit the company-lessons address; only the owner (no agentId) sets it with their editor.
-    if (slug === COMPANY_LESSONS_SLUG) {
+    // Check the row's own address too: a write that names it but gives a folder would otherwise move it to
+    // "archive/company-lessons" and silently drop every company-wide lesson at once (BOS-3462 security round 1).
+    if (slug === COMPANY_LESSONS_SLUG || existing?.slug === COMPANY_LESSONS_SLUG) {
       if (input.agentId) throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" is where the company's company-wide lessons are kept, so it is not a page you can write. The owner sets them by answering a lesson card.`);
       const before = existing?.companyLessons ?? [];
       const problem = companyLessonsWriteProblem(input.companyLessons ?? before);
