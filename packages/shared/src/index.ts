@@ -70,6 +70,7 @@ export * from "./action-claim.js";
 export * from "./acts-next.js";
 export * from "./settled-facts.js";
 export * from "./breakdown.js";
+export * from "./work-kinds.js";
 export * from "./outside-service-readings.js";
 export * from "./skill-review-standard.js";
 export * from "./purpose.js";

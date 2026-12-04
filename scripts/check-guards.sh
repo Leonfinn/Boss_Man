@@ -61,7 +61,8 @@ case "$guard" in
   wake-classes)
     echo "guard: a wake reason in apps/server/src has no class. Add one line per reason to WAKE_CLASS in apps/server/src/services/wake-classes.ts" >&2
     echo "       (the failure above prints the lines, with the class left for you to choose from the table's header)." >&2
-    echo "       A string that is not a wake's reason goes in NOT_WAKE_REASONS in apps/server/test/wake-classes.test.ts instead." >&2 ;;
+    echo "       A string that is not a wake's reason goes in NOT_WAKE_REASONS in apps/server/test/wake-classes.test.ts instead." >&2
+    echo "       Every reason also needs a kind of work: the failure above prints the line for WAKE_REASON_KIND in packages/shared/src/work-kinds.ts (BOS-3536)." >&2 ;;
   owner-controls)
     echo "guard: a button, field or section heading in apps/web/src is not on the owner's list (or the list names one the app lost)." >&2
     echo "       The \"add to ...\" and \"remove from ...\" lines above are the exact edits, in packages/shared/src/owner-controls.ts;" >&2

@@ -17,6 +17,7 @@ import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
+import { workKindSpendFor } from "./services/work-kind-spend.js";
 import { AGENT_APPROVALS, AgentError, agentsService } from "./services/agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
@@ -2384,6 +2385,15 @@ export async function buildApp(opts: AppOptions) {
       // Days follow the server's own zone (TZ), the same on every screen; the page says which (BOS-3385). `tz` is an override for tests and scripts only.
       const { tz } = z.object({ tz: z.string().max(64).optional() }).parse(req.query);
       return (await funding.status(id, new Date(), timeZoneOr(tz, OWNER_TZ))) ?? reply.code(404).send({ error: "not_found" });
+    });
+
+    // BOS-3536: what each kind of work outside tickets cost, per funding source, over the last `days` days (at most 14, as runs history).
+    owner.get("/api/companies/:id/work-kinds", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const { days } = z.object({ days: z.coerce.number().int().min(1).max(14).default(14) }).parse(req.query);
+      if (!(await companyExists(db, id))) return reply.code(404).send({ error: "not_found" });
+      const to = new Date();
+      return workKindSpendFor(db, id, new Date(to.getTime() - days * 86_400_000), to);
     });
 
     // Runners will post these; until the runner protocol lands the owner session is required.

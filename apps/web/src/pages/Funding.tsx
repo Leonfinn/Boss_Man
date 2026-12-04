@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
+import { isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel, type WorkKindSpend } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -683,6 +683,135 @@ export function FundingCards() {
         <div className="grid-cards">{sources.data.map((s) => <SourceCard key={s.source.id} s={s} />)}</div>
       )}
     </>
+  );
+}
+
+/**
+ * BOS-3536: what each kind of work cost over the last 14 days, per funding source. Kinds come from the one shared list
+ * (packages/shared/src/work-kinds.ts); the server reads the same records as runs history. The kinds plus "Not itemised"
+ * equal the total, which the server reads on its own (the BOS-3472 rule). Checks and chasers that ran on a ticket are shown
+ * apart, kept out of that total.
+ */
+export function WorkOutsideTickets({ company }: { company: Company }) {
+  const spend = usePoll((signal) => api<WorkKindSpend>(`/api/companies/${company.id}/work-kinds?days=14`, { signal }), 60_000, `work-kinds-${company.id}`);
+  const w = spend.data;
+  return (
+    <section aria-labelledby="work-kinds-h" style={{ display: "flex", flexDirection: "column", gap: 10 }} data-testid="work-kinds">
+      <h2 id="work-kinds-h" style={{ fontSize: 18, fontWeight: 600 }}>
+        Work outside tickets
+      </h2>
+      <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+        What chat, the workflow report, the Scrum Master and other routine work cost in the last 14 days, for {company.name}, by funding source. Costs are list prices: on a
+        subscription they show how much of its allowance was used, not money paid.
+      </p>
+      {spend.error ? <LoadError what="work outside tickets" message={spend.error.message} onRetry={spend.reload} /> : null}
+      {w === null ? (
+        spend.error ? null : <Loader label="Loading work outside tickets" />
+      ) : w.outsideTickets.total.runs === 0 && w.outsideTickets.total.costMicros === 0 && w.checksOnTickets.kinds.length === 0 ? (
+        <p className="muted">Nothing was spent on work outside tickets in the last 14 days.</p>
+      ) : (
+        <>
+          <KindTable id="work-kinds-outside" group={w.outsideTickets} sources={w.sources} totalLabel="Total outside tickets" />
+          {w.checksOnTickets.kinds.length > 0 && (
+            <>
+              <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets</h3>
+              <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+                Runs on a ticket that a check or a chaser started, not the ticket&apos;s own work. Not included in the total above.
+              </p>
+              <KindTable id="work-kinds-checks" group={w.checksOnTickets} sources={w.sources} totalLabel="Total checks and chasers" />
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function KindTable({ id, group, sources, totalLabel }: { id: string; group: WorkKindSpend["outsideTickets"]; sources: WorkKindSpend["sources"]; totalLabel: string }) {
+  // Only the sources this group used, in the server's order ("Not recorded" last).
+  const cols = sources.filter((s) => group.total.bySource[s.id]);
+  const runs = (n: number) => n.toLocaleString();
+  const cell = (f: { runs: number; costMicros: number } | undefined) => (f ? `${usd(f.costMicros)} · ${runs(f.runs)}` : "–");
+  const num = { textAlign: "right" as const, whiteSpace: "nowrap" as const };
+  const notItemised = group.money.overlap > 0 ? null : group.notItemised;
+  return (
+    <div className="table-wrap" data-testid={id}>
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Kind of work</th>
+            {cols.map((s) => (
+              <th scope="col" key={s.id} style={num}>
+                {s.name}
+              </th>
+            ))}
+            <th scope="col" style={num}>
+              Cost · runs
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {group.kinds.map((k) => (
+            <tr key={k.kind} data-testid={`${id}-kind-${k.kind}`}>
+              <th scope="row" style={{ fontWeight: 500 }}>
+                {k.label}
+                <div className="muted" style={{ fontSize: 12, fontWeight: 400, maxWidth: 360 }}>
+                  {k.note}
+                  {k.bossOwn ? " Counted in calls, not runs." : ""}
+                </div>
+              </th>
+              {cols.map((s) => (
+                <td key={s.id} className="mono" style={num}>
+                  {cell(k.bySource[s.id])}
+                </td>
+              ))}
+              <td className="mono" style={num}>
+                {cell(k)}
+              </td>
+            </tr>
+          ))}
+          {notItemised && (notItemised.runs > 0 || notItemised.costMicros > 0) && (
+            <tr data-testid={`${id}-not-itemised`}>
+              <th scope="row" style={{ fontWeight: 500 }}>
+                {group.money.remainderLabel}
+                <div className="muted" style={{ fontSize: 12, fontWeight: 400, maxWidth: 360 }}>
+                  Runs whose reason no kind covers, and cost with no run: {notItemised.reasons.map((r) => r.reason).join(", ")}.
+                </div>
+              </th>
+              {cols.map((s) => (
+                <td key={s.id} className="mono" style={num}>
+                  {cell(notItemised.bySource[s.id])}
+                </td>
+              ))}
+              <td className="mono" style={num}>
+                {cell(notItemised)}
+              </td>
+            </tr>
+          )}
+          <tr data-testid={`${id}-total`} style={{ fontWeight: 600 }}>
+            <th scope="row">{totalLabel}</th>
+            {cols.map((s) => (
+              <td key={s.id} className="mono" style={num}>
+                {cell(group.total.bySource[s.id])}
+              </td>
+            ))}
+            <td className="mono" style={num}>
+              {cell(group.total)}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      {group.money.mostlyNotItemised && group.money.overlap === 0 && (
+        <p className="muted" style={{ margin: "4px 0", fontSize: 13 }}>
+          Most of this is not itemised: {usd(group.money.remainder)} of {usd(group.money.total)} is not broken down above.
+        </p>
+      )}
+      {group.money.overlap > 0 && (
+        <p className="muted" style={{ margin: "4px 0", fontSize: 13, color: "var(--amber-ink)" }}>
+          The kinds above come to {usd(group.money.overlap)} more than the total: they were read a moment apart.
+        </p>
+      )}
+    </div>
   );
 }
 

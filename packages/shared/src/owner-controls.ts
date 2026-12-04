@@ -506,7 +506,7 @@ export const OWNER_TABS = {
  * the web app and fails when an entry here is no longer on its page or a literal Section title is missing here.
  */
 export const OWNER_SECTIONS = {
-  Funding: ["Funding sources", "Budgets", "What the provider controls"],
+  Funding: ["Funding sources", "Budgets", "What the provider controls", "Checks and chasers on tickets"],
   Secrets: ["All stored secrets"],
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],

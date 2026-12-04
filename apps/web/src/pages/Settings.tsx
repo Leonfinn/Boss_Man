@@ -11,7 +11,7 @@ import { Runner } from "./settings/Runner";
 import { Credentials } from "./settings/Credentials";
 import { ToolServers, DeployTargets, PenpotSettings } from "./settings/Tools";
 import { Funding, ProjectBudgets } from "./settings/Funding";
-import { BudgetLimits, FundingCards } from "./Funding";
+import { BudgetLimits, FundingCards, WorkOutsideTickets } from "./Funding";
 import { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settings/Projects";
 import { Watchdog } from "./settings/Watchdog";
 import { CeoApprovals, CompanyPause, GoalCheck,StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
@@ -326,6 +326,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
           <div key={company.id} style={{ display: "contents" }}>
             <Funding company={company} onChanged={onChanged} />
             <FundingCards />
+            <WorkOutsideTickets company={company} />
             <ProjectBudgets company={company} />
             <BudgetLimits companies={companies} />
           </div>
