@@ -98,6 +98,18 @@ describe("the CEO builds the team (R62)", () => {
     expect((await c.db.select().from(notifications)).map((n) => n.title)).toEqual([]);
   });
 
+  it("proposes a hire on the default model, with the account that can run the harness, when model is left out (BOS-3586)", async () => {
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    // model omitted (the harness's own default) and no source named: the only Claude-capable account is picked.
+    const { model: _model, ...noModel } = setupArgs(c, { name: "Default Quinn", template: "qa", reason: "Releases need testing." });
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: noModel }))).toMatch(/waiting for the owner's approval/);
+    await client.close();
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    expect(d!.question).toContain("Model: default");
+    expect(d!.question).toContain("Paid from: Claude Max");
+  });
+
   it("lists the valid model choices and refuses combinations the server can't run", async () => {
     const c = (ctx = await setup());
     const client = await c.mcp(c.ceo.id);

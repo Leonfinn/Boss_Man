@@ -12,6 +12,19 @@ export const HARNESSES = [
   { value: "opencode", label: "OpenCode" },
 ] as const;
 export type Harness = (typeof HARNESSES)[number]["value"];
+
+/**
+ * Which funding providers can run on each harness; a mismatch would launch an agent that can't work (BOS-477).
+ * One list for the form, the server's save and the CEO's tools (BOS-3586), so a blank model (the harness's own
+ * default) can be judged the same everywhere.
+ */
+export const HARNESS_PROVIDERS: Record<string, readonly string[]> = {
+  claude: ["anthropic", "bedrock", "foundry", "gateway", "openrouter"],
+  codex: ["openai", "bedrock", "foundry", "gateway"],
+  opencode: FUNDING_PROVIDERS,
+};
+/** The providers whose account can run this harness; a blank model fits any of them (the harness picks its default). */
+export const harnessProviders = (harness: string): readonly string[] => HARNESS_PROVIDERS[harness] ?? [];
 /** The harnesses that load an agent's skills: Claude Code and OpenCode (BOS-2264). Codex doesn't, so a skill given to a Codex agent does nothing. */
 export const SKILL_HARNESSES: readonly string[] = ["claude", "opencode"];
 export const harnessLoadsSkills = (value: string) => SKILL_HARNESSES.includes(value);
@@ -382,7 +395,14 @@ export type FundingFit = {
  * then the rest by name. Empty means no source can pay for this model.
  */
 export function fitsFundingSources(harness: string, model: string, sources: readonly FundingFit[], currentId?: string | null): FundingFit[] {
-  if (!model.trim()) return [];
+  // A blank model is the harness's own default: the agent runs on whichever model its harness picks, so any
+  // account that can run the harness can pay for it (BOS-3586). This is why a Default hire is never left unpaid.
+  if (!model.trim()) {
+    const allowed = harnessProviders(harness);
+    const blankFits = sources.filter((s) => allowed.includes(s.provider));
+    const order = (s: FundingFit) => (s.id === currentId ? 0 : s.accountsForModels ? 1 : s.kind === "subscription" ? 2 : 3);
+    return [...blankFits].sort((a, b) => order(a) - order(b) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name));
+  }
   // A model an "ollama-cloud/" prefix names is Ollama Cloud's: only an Ollama account can pay for it, never
   // another source whose list happens to match or a fallback (BOS-3526). The same rule modelFitProblem uses.
   const owner = modelProvider(model);
@@ -404,12 +424,13 @@ export function fitsFundingSources(harness: string, model: string, sources: read
  * Plain words, no company names; `picked` is the source it would use now, `before` the source already set.
  */
 export function fundingPickLine(fits: readonly FundingFit[], picked: FundingFit | null, before: FundingFit | null, model: string): string {
-  if (!model.trim()) return "";
-  if (!fits.length) return "No funding source can pay for this model. Add one in Settings → Funding, or pick another model.";
+  // A blank model is the harness's default, not "no model": say which account pays for it, or that none can.
+  const forWhat = model.trim() ? "this model" : "this agent's default model";
+  if (!fits.length) return `No funding source can pay for ${forWhat}. Add one in Settings → Funding, or pick another model.`;
   if (!picked) return "";
-  if (before && before.id === picked.id) return fits.length === 1 ? `Paid from: ${picked.name}, the only source for this model.` : `Paid from: ${picked.name}.`;
+  if (before && before.id === picked.id) return fits.length === 1 ? `Paid from: ${picked.name}, the only source for ${forWhat}.` : `Paid from: ${picked.name}.`;
   if (before) return `Paid from changed: ${before.name} → ${picked.name}.`;
-  return fits.length === 1 ? `Paid from: ${picked.name}, the only source for this model.` : `Paid from: ${picked.name}.`;
+  return fits.length === 1 ? `Paid from: ${picked.name}, the only source for ${forWhat}.` : `Paid from: ${picked.name}.`;
 }
 
 /** Whether moving to this source goes from a subscription (a plan) to a pay-as-you-go one (API credit), which the owner must confirm (BOS-3335). */

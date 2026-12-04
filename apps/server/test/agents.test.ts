@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { AGENT_TEMPLATES } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
@@ -220,6 +220,60 @@ describe("the Agents tab (R62)", () => {
     const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
     expect(r.statusCode).toBe(200);
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
+  });
+
+  it("hires on the default model with the account that can run the harness (BOS-3586)", async () => {
+    // The live shape of the bug: the Hire form leaves Model on Default (a blank model) and the owner never opens
+    // "Paid from". Before this, the agent was saved with no account and its row said "No account to run on yet"
+    // although a Claude plan was connected. A blank model is the harness's default and fits that plan.
+    const c = (ctx = await setup());
+    const [claude] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    const [openai] = await c.db.insert(fundingSources).values({ name: "OpenAI", kind: "subscription", provider: "openai" }).returning();
+    const hired = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Default Dev", template: "engineer", agentKind: "claude", model: null })).json() as { id: string; fundingSourceId: string | null; model: string | null };
+    expect(hired).toMatchObject({ model: null, fundingSourceId: claude!.id });
+    // The row names the account, so no warning shows.
+    const row = ((await c.req("GET", `/api/companies/${c.company.id}/agents`)).json() as Array<{ id: string; funding: string | null }>).find((a) => a.id === hired.id)!;
+    expect(row.funding).toBe("Claude Max");
+    // A Default hire on Codex runs on the OpenAI plan, not the Claude one.
+    const codex = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Default Codex", template: "engineer", agentKind: "codex", model: null })).json() as { id: string; fundingSourceId: string | null };
+    expect(codex.fundingSourceId).toBe(openai!.id);
+  });
+
+  it("an edit that saves a blank model picks the account that can run it (BOS-3586)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [claude] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    // The agent had a real model and no account; clearing the model to Default links the Claude plan.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: null }).where(eq(agents.id, eng.id));
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { model: null });
+    expect(r.statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: null, fundingSourceId: claude!.id });
+  });
+
+  it("links an unpaid default-model agent to the account that can run it on the next Agents page load (BOS-3586)", async () => {
+    // The built-in Wiki Maintainer is created with no model and no account; on a company with a Claude plan it
+    // should name the plan and show no warning.
+    const c = (ctx = await setup());
+    const [claude] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
+    expect(wiki!.fundingSourceId).toBeNull();
+    const row = ((await c.req("GET", `/api/companies/${c.company.id}/agents`)).json() as Array<{ id: string; funding: string | null }>).find((a) => a.id === wiki!.id)!;
+    expect(row.funding).toBe("Claude Max");
+    expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]).toMatchObject({ fundingSourceId: claude!.id });
+  });
+
+  it("records a default-model run against the account that paid for it (BOS-3586)", async () => {
+    // Criterion 5: a run by a default-model agent is booked to its account, so its tokens show on that account's
+    // Funding card. The scheduler reads the agent's funding source when a run starts.
+    const c = (ctx = await setup());
+    const [claude] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    const hired = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Default Dev", template: "engineer", agentKind: "claude", model: null })).json() as { id: string; fundingSourceId: string | null };
+    expect(hired.fundingSourceId).toBe(claude!.id);
+    await c.req("POST", `/api/agents/${hired.id}/wake`, { note: "Say hello." });
+    await c.scheduler.tick();
+    const run = (await c.db.select().from(runs).where(eq(runs.agentId, hired.id)))[0]!;
+    expect(run.fundingSourceId).toBe(claude!.id);
+    expect(run.model).toBeNull();
   });
 
   it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {

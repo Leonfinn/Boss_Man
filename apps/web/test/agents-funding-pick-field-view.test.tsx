@@ -53,6 +53,41 @@ describe("paid from follows the model (BOS-3335)", () => {
     expect(select.value).toBe("a");
   });
 
+  it("picks the Claude account for an agent on the default (blank) model (BOS-3586)", async () => {
+    // The Edit form offers no account while the model is blank before this fix; now it reads the account that
+    // can run the harness, so a Default agent shows "Paid from: Claude Max".
+    stub([agent({ model: null, agentKind: "claude", fundingSourceId: null })], [source("plan", "Claude Max", "anthropic")]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    expect(await screen.findByText("Paid from: Claude Max, the only source for this agent's default model.")).toBeTruthy();
+  });
+
+  it("lists only the accounts that can run the harness for a blank model (BOS-3586)", async () => {
+    // A Claude plan and an OpenAI plan are both connected; only the Claude one can run a Claude Code agent.
+    stub([agent({ model: null, agentKind: "claude", fundingSourceId: null })], [source("openai", "OpenAI", "openai"), source("plan", "Claude Max", "anthropic", { fallbackRank: 1 })]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    // One fitting source on a blank model is a read-only line, never OpenRouter/OpenAI.
+    expect(await screen.findByText("Paid from: Claude Max, the only source for this agent's default model.")).toBeTruthy();
+    expect(screen.queryByText(/OpenAI/)).toBeNull();
+  });
+
+  it("a row with no account links to its own Paid from choice, not the setup page (BOS-3586)", async () => {
+    // The company has accounts but none can run a Claude Code agent on this harness, so the row warns and its
+    // link opens the agent's own settings (where Paid from lives), never a page that says "Connected".
+    stub([agent({ model: null, agentKind: "claude", fundingSourceId: null, funding: null })], [source("openai", "OpenAI", "openai")]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    const warning = await screen.findByTestId("no-account-a1");
+    const link = warning.querySelector("a");
+    expect(link).toBeNull();
+    const choose = warning.querySelector("button")!;
+    expect(choose.textContent).toContain("Choose one");
+    fireEvent.click(choose);
+    // The agent's own settings panel opens (with its Save button), not a setup page that says "Connected".
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeTruthy());
+    expect(document.querySelector('a[href="#/setup"]')).toBeNull();
+  });
+
   it("says no source can pay for the model and blocks saving", async () => {
     stub([agent({ model: "synthetic/model-x", agentKind: "opencode" })], [source("c", "Claude Max", "anthropic")]);
     render(<Agents company={company} onChanged={() => {}} />);

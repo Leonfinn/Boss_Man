@@ -422,7 +422,8 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
   const nowFits = fitsFundingSources(form.agentKind, form.model, fits, form.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
   // No source can pay: only when the company has sources to judge by. Without any, a hire is left as it was (BOS-3335).
-  const noSource = fits.length > 0 && !!form.model.trim() && !picked;
+  // A blank model is the harness's default and fits any account that can run the harness (BOS-3586).
+  const noSource = fits.length > 0 && !picked;
   // The instructions box is kept in this browser as it is typed (DR-045); it goes once the hire goes
   // through, and Cancel/the sheet closing keeps it on purpose.
   const instructionsKey = `hire-instructions/${companyId}`;
@@ -446,7 +447,7 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
           instructions: form.instructions.trim() || null,
           model: form.model.trim() || null,
           thinking: form.thinking || null,
-          fundingSourceId: form.fundingSourceId || null,
+          fundingSourceId: picked?.id ?? (form.fundingSourceId || null),
           agentKind: form.agentKind,
         },
       });
@@ -660,8 +661,9 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
   const beforeFit = a.fundingSourceId ? (fits.find((s) => s.id === a.fundingSourceId) ?? null) : null;
   const needsPayg = movesToPayAsYouGo(beforeFit, picked);
-  // No source can pay: only when the company has sources to judge by (BOS-3335).
-  const noSource = fits.length > 0 && !!form.model.trim() && !picked;
+  // No source can pay: only when the company has sources to judge by (BOS-3335). A blank model is the harness's
+  // default and fits any account that can run the harness (BOS-3586).
+  const noSource = fits.length > 0 && !picked;
   const run = async (fn: () => Promise<unknown>, done: string) => {
     try {
       await fn();
@@ -1187,7 +1189,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
               )}
             </div>
             <div className="muted agent-stats">
-              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
+              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? (srcs.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>)} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
             </div>
             {a.offUntil && !a.retiredAt && (
               <div className="muted agent-stats" data-testid={`off-until-${a.id}`}>
