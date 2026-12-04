@@ -218,6 +218,26 @@ describe("owner GET timing (BOS-3416)", () => {
     expect(row!.maxMs).toBe(355);
   });
 
+  it("keeps a fixed-size sample per route: past 256 loads the count stays 256 and the oldest fall away (BOS-3623)", async () => {
+    let clock = 0;
+    let i = 0;
+    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock });
+    const app = Fastify();
+    apps.push(app);
+    await app.register(async (owner) => {
+      timing.register(owner);
+      // The first 10 loads take 1 ms; the 300 after them take 2 ms.
+      owner.get("/api/many/:id", async () => {
+        clock += i++ < 10 ? 1 : 2;
+        return "ok";
+      });
+    });
+    for (let k = 0; k < 310; k++) await app.inject({ method: "GET", url: `/api/many/${ID}` });
+    const [row] = timing.summary().lastDay.routes;
+    // The ring holds 256: the 10 slow-fast ones are gone, so every kept sample is 2 ms.
+    expect(row).toEqual({ route: "GET /api/many/:id", count: 256, medianMs: 2, p95Ms: 2, maxMs: 2 });
+  });
+
   it("drops samples older than 24 hours and says since (BOS-3623)", async () => {
     let clock = 0;
     const wall = { ms: Date.parse("2026-12-03T09:00:00Z") };
