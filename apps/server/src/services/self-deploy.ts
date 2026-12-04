@@ -1680,7 +1680,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // DR-042 point 5: no runner change in this update, but a live ticket whose only step is the runner update has a
       // merge the runners lack: that ticket on its own sets the offer. Its newest merge is what the runners must have.
       const companyId = await repoCompany();
-      const onlyTickets =companyId && s.to_commit ? await runnerOnlyTickets(db, companyId, s.to_commit) : [];
+      const onlyTickets = companyId && s.to_commit ? await runnerOnlyTickets(db, companyId, s.to_commit) : [];
       const ticketNeeds = onlyTickets.at(-1)?.mergeCommit;
       // BOS-947: an open automatic runner card for an older commit means the runners still lack that change: the live
       // version carries it, so the card is replaced by one for the live version once the trial is over (never left stale).
@@ -2572,7 +2572,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const [real, refused] = [await realStatus(), await refusal()];
       const shown = s && active && s.result === "rejected" ? { ...s, message: s.message.replace(/\s*Try again in \d+ minute\(s\)\.?/i, "").trim() } : s;
       const companyId = await repoCompany();
-      const runnerImage =companyId ? await runnerImageCommit(db, companyId) : null;
+      const runnerImage = companyId ? await runnerImageCommit(db, companyId) : null;
       const need = await runnerNeed(a).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       // BOS-2616: a released runner hold with no runner update needed says so, instead of leaving the panel to imply a card follows.
       const noRetry = need?.state === "not_needed" ? ` No runner update card follows: ${need.words}` : "";

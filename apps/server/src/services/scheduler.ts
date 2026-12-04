@@ -167,6 +167,7 @@ import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { overlapHold } from "./overlap-hold.js";
+import { serverCompany } from "./server-company.js";
 
 /**
  * True while the agent has its own check job queued or running on the ticket (request_check, DR-003).
@@ -1402,7 +1403,7 @@ export function schedulerService(
    * per cap and window (the dedupe key), to the CEO first and on to the owner if unanswered, so it isn't repeated every
    * sweep. It's a heads-up to put a price on the model; the priced spend is still checked against the cap as usual. The
    * company is the policy's own owner: a company cap's company, a project cap's project's company, an agent cap's agent's
-   * company, else Boss Man's own (the oldest) for an instance cap.
+   * company, else the company looking after the server (serverCompany, the oldest by default) for an instance cap.
    */
   async function budgetCoverageNotices(t: Date) {
     let budgets: Awaited<ReturnType<ReturnType<typeof fundingService>["budgetStatuses"]>>;
@@ -1421,7 +1422,7 @@ export function schedulerService(
             ? (await db.select({ c: projects.companyId }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.c
             : policy.scopeKind === "agent"
               ? (await db.select({ c: agents.companyId }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.c
-              : (await db.select({ c: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1))[0]?.c;
+              : await serverCompany(db); // BOS-3461: an instance cap's card goes to the company the owner chose to look after the server
       if (!companyId) continue;
       const named =
         policy.scopeKind === "instance"
