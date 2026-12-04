@@ -31,11 +31,12 @@ async function setup() {
   built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
   const ticket = async (title: string) => (await req("POST", `/api/projects/${project.id}/tickets`, { title })).json() as { id: string };
   let seq = 0;
-  const report = async (tickets: Array<{ ticketId: string; bytes: number }>, extra = 0, space: { freeBytes: number; totalBytes: number; holding?: boolean } = { freeBytes: 0, totalBytes: 0 }) => {
+  const report = async (tickets: Array<{ ticketId: string; bytes: number }>, extra = 0, space: { freeBytes: number; totalBytes: number; holding?: boolean } = { freeBytes: 0, totalBytes: 0 }, folders?: Extract<RunnerEvent, { type: "runner.disk" }>["folders"]) => {
     const event: RunnerEvent = {
       type: "runner.disk",
       // An old runner sends no free-space figures at all (totalBytes 0 here is left out).
       ...(space.totalBytes > 0 ? space : {}),
+      ...(folders ? { folders } : {}),
       usedBytes: tickets.reduce((a, t) => a + t.bytes, 0) + extra,
       tickets: tickets.map((t) => ({ ...t, projectId: project.id })),
       repos: [{ projectId: project.id, bytes: extra }],
@@ -65,6 +66,16 @@ describe("workspace clean-up and disk caps (R54)", () => {
     c.sent.length = 0;
     await c.report([{ ticketId: active.id, bytes: 1000 }, { ticketId: done.id, bytes: 2000 }]);
     expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: done.id }]);
+  });
+
+  // BOS-3455: the whole size of the runner's folders is kept with the size of the disk they are on, and an older report that has none leaves them be.
+  it("keeps the runner's folder sizes with its disk size, and a report without them keeps the last ones", async () => {
+    const c = (ctx = await setup());
+    const folders = [{ key: "opencode" as const, bytes: 80 * GB, inDockerVolume: false }, { key: "claude" as const, bytes: 3 * GB, inDockerVolume: true }];
+    await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, folders);
+    expect((await c.db.select().from(runners))[0]!.diskFolders).toEqual({ totalBytes: 500 * GB, folders });
+    await c.report([], 0, { freeBytes: 190 * GB, totalBytes: 500 * GB });
+    expect((await c.db.select().from(runners))[0]!.diskFolders).toEqual({ totalBytes: 500 * GB, folders });
   });
 
   it("tells the owner once a day while a company is over its disk cap, naming the biggest workspaces", async () => {

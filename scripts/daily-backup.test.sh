@@ -37,6 +37,9 @@ f="$(find "$t/backups" -name 'daily-*.sql.gz')"
 grep -q "daily_backup_last" "$t/sql" || fail "status row not written"
 grep -q "$(basename "$f")" "$t/sql" || fail "status row does not name the file"
 grep -q "DELETE FROM settings WHERE key = 'daily_backup_failed'" "$t/sql" || fail "old failure row not cleared"
+# BOS-3455: the row also carries what all the kept daily files take together, and how many there are (one file here).
+size="$(stat -c %s "$f")"
+grep -q "\"totalBytes\":$size,\"files\":1}" "$t/sql" || fail "status row does not carry the folder total ($size bytes, 1 file): $(grep daily_backup_last "$t/sql")"
 [[ -z $(find "$t/backups" -name '*.partial' -o -name '.*' -mindepth 1) ]] || fail "temp files left"
 
 # A restart or second pass the same day: no new dump.

@@ -250,6 +250,9 @@ export const runners = pgTable("runners", {
   /** Disk use of the runner's workspaces from its last clean-up pass (R54). */
   diskUsedBytes: bigint("disk_used_bytes", { mode: "number" }),
   diskCheckedAt: timestamp("disk_checked_at", { withTimezone: true }),
+  /** BOS-3455: the whole size of each folder the runner keeps on the host's disk, from its last report that had them (null until then),
+   * with the total size of the disk those folders are on, so the server counts them only when that is the server's own data disk. */
+  diskFolders: jsonb("disk_folders").$type<{ totalBytes: number | null; folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean }[] }>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
@@ -2727,6 +2730,9 @@ export const serverSizeReadings = pgTable("server_size_readings", {
   /** BOS-2919 criterion 3: Boss Man's own ticket workspaces on the runner that day, from its last disk report (null on
    * rows from before, or when no runner reported one that day). Part of the same biggest-7-day-grower comparison. */
   workspacesBytes: bigint("workspaces_bytes", { mode: "number" }),
+  /** BOS-3455: the other parts of the used figure that day, by key (runner folders and the daily backups, in bytes), so the card can show
+   * each one's 7-day change. Null on rows from before, or when none was measured that day. */
+  parts: jsonb("parts").$type<Record<string, number>>(),
   recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
