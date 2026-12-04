@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -60,6 +60,25 @@ describe("measureFolder (BOS-3475)", () => {
     expect(m.bytes).toBe(await diskUsage(dir));
     expect(m.inside.map((p) => p.name)).toEqual(["opencode.db", "snapshot", "log"]);
     expect(m.inside[0]!.bytes).toBeGreaterThanOrEqual(300_000);
+    rmSync(dir, { recursive: true });
+  });
+
+  it("counts a hard-linked file once, however many checkouts link it (the pnpm store and every node_modules)", async () => {
+    const dir = made();
+    put(path.join(dir, ".pnpm-store", "files", "aa"), 1_000_000);
+    for (const t of ["t1", "t2", "t3"]) {
+      mkdirSync(path.join(dir, t, "node_modules"), { recursive: true });
+      linkSync(path.join(dir, ".pnpm-store", "files", "aa"), path.join(dir, t, "node_modules", "pkg.js"));
+    }
+    put(path.join(dir, "t1", "own.txt"), 20_000);
+    const plain = await diskUsage(dir); // the old figure: the 1 MB file once per link, four times
+    const m = await measureFolder("workspaces", dir);
+    expect(plain).toBeGreaterThanOrEqual(4_000_000);
+    expect(m.bytes).toBeGreaterThanOrEqual(1_020_000);
+    expect(m.bytes).toBeLessThan(1_100_000);
+    // The parts still add up to the folder (less the folder's own entry), with the file named once, under whichever part the walk met first.
+    const parts = m.inside.reduce((a, p) => a + p.bytes, 0);
+    expect(m.bytes - parts).toBeLessThan(8192);
     rmSync(dir, { recursive: true });
   });
 

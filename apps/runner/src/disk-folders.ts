@@ -10,7 +10,6 @@
 import { readFileSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
-import { diskUsage } from "./workspace.js";
 
 export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
 /** One part of a folder: a name an owner can read (a file or folder name, or a short description) and its size. */
@@ -35,11 +34,38 @@ export function topParts(parts: InsidePart[]): InsidePart[] {
 const allocated = (st: { blocks?: number; size: number }) => (typeof st.blocks === "number" ? st.blocks * 512 : st.size);
 
 /**
- * The whole size of a folder and its biggest parts. Walks each top-level entry on its own (same figure as `diskUsage`: allocated
+ * `diskUsage` with each hard-linked file counted once. pnpm fills every ticket checkout's node_modules with hard links to one
+ * shared store, so a plain sum counts the same bytes once per checkout: on the 253 GB disk the card's parts came to 325 GB.
+ * The links share one inode, so the first walk to reach it counts it and the rest count 0. The memory is one short key per
+ * hard-linked file, per call of this function (so per measured folder), and it goes when that folder's measurement ends.
+ */
+export function uniqueDiskUsage(): (target: string) => Promise<number> {
+  const seen = new Set<string>();
+  const walk = async (p: string): Promise<number> => {
+    const st = await lstat(p).catch(() => null);
+    if (!st) return 0;
+    let total = allocated(st);
+    if (!st.isDirectory()) {
+      if (st.nlink > 1) {
+        const key = `${st.dev}:${st.ino}`;
+        if (seen.has(key)) return 0;
+        seen.add(key);
+      }
+      return total;
+    }
+    const names = await readdir(p).catch(() => [] as string[]);
+    for (const n of names) total += await walk(path.join(p, n));
+    return total;
+  };
+  return walk;
+}
+
+/**
+ * The whole size of a folder and its biggest parts. Walks each top-level entry on its own (the figure of `diskUsage`, with each hard-linked file counted once: allocated
  * blocks, links not followed). In the runner's working data the agents' homes are split in two, because that is the question
  * the owner has: how much of them is OpenCode's session databases (BOS-616 prunes those) and how much is everything else.
  */
-export async function measureFolder(key: FolderKey, dir: string, usage: (d: string) => Promise<number> = diskUsage): Promise<{ bytes: number; inside: InsidePart[] }> {
+export async function measureFolder(key: FolderKey, dir: string, usage: (d: string) => Promise<number> = uniqueDiskUsage()): Promise<{ bytes: number; inside: InsidePart[] }> {
   const st = await lstat(dir);
   let bytes = allocated(st);
   const parts: InsidePart[] = [];
