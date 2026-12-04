@@ -81,7 +81,11 @@ No. Boss Man is self-hosted only.
 
 ## How is it different from Paperclip?
 
-Boss Man was inspired by Paperclip and written from scratch. It does not depend on Paperclip. You can move a company over from Paperclip: see [Moving a company from Paperclip](/guides/move-from-paperclip).
+Boss Man was inspired by Paperclip. It is written from scratch, so it runs on its own and does not need Paperclip installed. Both are open source, and many people will be well served by either.
+
+In short: Paperclip is older, has a far bigger community, works with more agent tools and lets several people log in. Boss Man reviews every task by its risk, asks you before agents push, publish or delete, and fences agents in on Linux. See [Boss Man vs Paperclip](/boss-man-vs-paperclip) for a dated side-by-side table.
+
+You can move a company over from Paperclip: see [Moving a company from Paperclip](/guides/move-from-paperclip).
 
 ## Is it ready to use?
 

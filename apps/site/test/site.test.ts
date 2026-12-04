@@ -100,6 +100,22 @@ describe("build", () => {
     for (const m of read("guides/troubleshooting.html").matchAll(/>From: <a href="(\/guides\/[a-z0-9-]+)/g)) expect(existsSync(path.join(dist, `${m[1].slice(1)}.html`))).toBe(true);
   });
 
+  it("builds the Boss Man vs Paperclip page with its dated table, and links it from the FAQ and the Paperclip guide (BOS-3605)", () => {
+    const html = read("boss-man-vs-paperclip.html");
+    expect(html).toContain("<h1>Boss Man vs Paperclip: self-hosted AI agent tools compared</h1>");
+    expect(html).toContain("<strong>Checked on 4 December 2026</strong>");
+    expect(html).toContain('<div class="g-table" tabindex="0"');
+    // Every Paperclip row links to a Paperclip source: the table's Paperclip column and the "ahead" links.
+    expect(html).toMatch(/href="https:\/\/paperclip\.ing\/"/);
+    expect(html).toMatch(/href="https:\/\/docs\.paperclip\.ing\/reference\/adapters\/overview\/"/);
+    expect(read("faq.html")).toContain('<a href="/boss-man-vs-paperclip">Boss Man vs Paperclip</a>');
+    expect(read("guides/move-from-paperclip.html")).toContain('<a href="/boss-man-vs-paperclip">Boss Man vs Paperclip</a>');
+    // In the Questions group, after the FAQ (order 15), not replacing it.
+    const cards = read("guides/index.html");
+    const list = cards.slice(cards.indexOf('class="g-cards"'));
+    expect(list.indexOf('href="/boss-man-vs-paperclip"')).toBeGreaterThan(list.indexOf('href="/faq"'));
+  });
+
   it("sends the old page addresses to their new homes", () => {
     const redirects = read("_redirects");
     expect(redirects).toContain("/get-started /guides/install-boss-man 301");
