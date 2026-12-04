@@ -1,5 +1,5 @@
 {
-  "id": "377e43ef-b43b-4c4f-b8e0-9d69e805a0a6",
+  "id": "ef6c2df9-b99f-4b60-a32d-21e4d9e2736c",
   "prevId": "5a023f1e-e92b-4e52-bad2-787622b5fefd",
   "version": "7",
   "dialect": "postgresql",
@@ -5816,56 +5816,6 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.job_heartbeats": {
-      "name": "job_heartbeats",
-      "schema": "",
-      "columns": {
-        "name": {
-          "name": "name",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "finished_at": {
-          "name": "finished_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "ok_at": {
-          "name": "ok_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "result": {
-          "name": "result",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "''"
-        },
-        "interval_ms": {
-          "name": "interval_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "due_ms": {
-          "name": "due_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -11749,6 +11699,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'done'"
+        },
+        "until_reason": {
+          "name": "until_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "done_confirm_woken_at": {
+          "name": "done_confirm_woken_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {

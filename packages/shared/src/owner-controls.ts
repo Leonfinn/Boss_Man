@@ -210,6 +210,8 @@ export const OWNER_CONTROLS = {
     "Run the setup wizard", "Clear",
     // Purpose and toggles (BOS-3256): confirm a purpose, or back out of picking one.
     "Use", "Cancel",
+    // Recommended setup (BOS-3265): apply a part, undo it, remove a repeated rule or put it back.
+    "Working",
   ],
   "Server and runner": [
     "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner",
@@ -516,9 +518,9 @@ export const OWNER_SECTIONS = {
   "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],
-  "This server": ["Server", "This host", "Facts only you can give", "Network guard", "Allowed automatically", "Extra lines from your .env", "Extra addresses for a company"],
+  "This server": ["Server", "Company that looks after this server", "This host", "Facts only you can give", "Network guard", "Allowed automatically", "Extra lines from your .env", "Extra addresses for a company"],
   "Devices and privacy": ["Your devices", "Private details to block"],
-  "Purpose and toggles": ["Purpose", "Toggles"],
+  "Purpose and toggles": ["Purpose", "Toggles", "Recommended setup", "Applied from this list"],
   "Import and export": ["Import a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
   Budget: ["Spending limit", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],

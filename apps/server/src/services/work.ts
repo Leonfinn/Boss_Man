@@ -24,7 +24,7 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, openBlockers, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, doneLinkRefusal, openBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
@@ -603,7 +603,11 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
           return parent?.systemState === "watching" ? { countedWithParent: true as const } : {};
         })(),
-        watchEndsAt: t.mergeCommit ? (watchEndsAt(t)?.toISOString() ?? null) : null,
+        // BOS-3119: also on a split-out check ticket, so its card names its watch end beside what it waits for.
+        watchEndsAt: (() => {
+          const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
+          return (t.mergeCommit ? watchEndsAt(t) : parent?.mergeCommit ? watchEndsAt(parent) : undefined)?.toISOString() ?? null;
+        })(),
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),
@@ -698,6 +702,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         companyId: parent.companyId,
         blockedTicketId: parent.id,
         blockerTicketId: childId,
+        // BOS-3480: the one link that means done: the parent asked for help, and the sub-task's result is the help.
+        until: "done",
+        untilReason: "The parent asked for this sub-task's result.",
         actor: { type: "agent", agentId: byAgentId },
       });
       // DR-080: merged work never waits in Blocked; the link is still recorded above.
@@ -967,15 +974,20 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
     },
 
     /** A ticket can wait on another ticket in its company, or on an engagement its company requested (R25). */
-    async addDependency(ticketId: string, blocker: { ticketId?: string; engagementId?: string; until?: "merged" | "done" }, byAgentId: string | null = null) {
+    async addDependency(ticketId: string, blocker: { ticketId?: string; engagementId?: string; until?: "merged" | "done"; untilReason?: string | null }, byAgentId: string | null = null) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, "No such ticket.");
       if (!!blocker.ticketId === !!blocker.engagementId) throw new WorkError(422, "Give exactly one blocker: a ticket or an engagement.");
+      const untilReason = blocker.untilReason?.trim() || null;
+      if (untilReason && untilReason.length > UNTIL_REASON_MAX) throw new WorkError(422, `The reason for waiting until done is one line, up to ${UNTIL_REASON_MAX} characters.`);
       if (blocker.ticketId) {
         if (blocker.ticketId === ticketId) throw new WorkError(422, "A ticket can't block itself.");
         const [b] = await db.select().from(tickets).where(and(eq(tickets.id, blocker.ticketId), eq(tickets.companyId, t.companyId)));
         if (!b) throw new WorkError(422, "The blocking ticket must be in the same company. Use an engagement to wait on another company.");
         if (await this.wouldCycle(ticketId, blocker.ticketId)) throw new WorkError(422, "That would make the tickets wait on each other.");
+        // BOS-3480: "until done" on a ticket with an after-merge watch of a day or more holds this ticket for the whole watch.
+        const refusal = await doneLinkRefusal(db, b.id, blocker.until, untilReason);
+        if (refusal) throw new WorkError(422, refusal);
       } else {
         const [e] = await db.select().from(engagements).where(and(eq(engagements.id, blocker.engagementId!), eq(engagements.requesterCompanyId, t.companyId)));
         if (!e) throw new WorkError(422, "Only an engagement this company requested can block its tickets.");
@@ -985,8 +997,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const [same] = await db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerTicketId, blocker.ticketId)));
         if (same) {
           const until = blocker.until ?? same.until;
-          if (until === same.until) return same;
-          const [changed] = await db.update(ticketDependencies).set({ until }).where(eq(ticketDependencies.id, same.id)).returning();
+          if (until === same.until && (until !== "done" || !untilReason || untilReason === same.untilReason)) return same;
+          // BOS-3480: back to merged drops the reason; a fresh "until done" starts its own once-only wake.
+          const [changed] = await db.update(ticketDependencies).set({ until, untilReason: until === "done" ? (untilReason ?? same.untilReason) : null, ...(until !== same.until ? { doneConfirmWokenAt: null } : {}) }).where(eq(ticketDependencies.id, same.id)).returning();
           await record(db, { companyId: t.companyId, ticketId, kind: "dependency", summary: `Waits on ticket ${blocker.ticketId} until it is ${until}`, at: now() });
           return changed!;
         }
@@ -1000,9 +1013,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         blockerTicketId: blocker.ticketId ?? null,
         blockerEngagementId: blocker.engagementId ?? null,
         until: blocker.until,
+        untilReason,
         actor: { type: "agent", agentId: byAgentId },
       });
-      await record(db, { companyId: t.companyId, ticketId, kind: "dependency", summary: blocker.ticketId ? `Now waits on ticket ${blocker.ticketId} until it is ${blocker.until ?? "done"}` : `Now waits on engagement ${blocker.engagementId}`, at: now() });
+      await record(db, { companyId: t.companyId, ticketId, kind: "dependency", summary: blocker.ticketId ? `Now waits on ticket ${blocker.ticketId} until it is ${dep.until}${dep.untilReason ? ` (${dep.untilReason})` : ""}` : `Now waits on engagement ${blocker.engagementId}`, at: now() });
       return dep;
     },
 

@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
 import { dueChatReport } from "./chat-report-back.js";
@@ -167,6 +167,7 @@ import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { overlapHold } from "./overlap-hold.js";
+import { serverCompany } from "./server-company.js";
 
 /**
  * True while the agent has its own check job queued or running on the ticket (request_check, DR-003).
@@ -282,7 +283,7 @@ export function planFirstText(agentKind: string): string {
 }
 
 /** BOS-3339 (DR-086): every plan opens with the planner's plain words; both plan doors refuse a plan without them. */
-const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences what the change does for the owner and what they would notice: no file names, code words or ticket jargon, and not the ticket's title. The plan is refused without it, and the owner reads it first on the plan card.`;
+const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_SUMMARY_LABEL}" and says in 1 to ${OWNER_SUMMARY_MAX_SENTENCES} plain sentences what the change does for the owner and what they would notice: no file names, code words or ticket jargon, and not the ticket's title. The plan is refused without it, and the owner reads it first on the plan card. Straight after it, put the ${OUTCOME_SKILL} skill's Outcome check block, starting with a line "${OUTCOME_LABEL} When this works, the owner …" (or "${OUTCOME_LABEL} no visible change" for a change the owner does not see): the plan is refused without that line too (BOS-3491).`;
 
 /** BOS-1571: the plan approver reads how the owner lives with a feature before any code is written. */
 const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end the plan with a "${REAL_USE_LABEL}" walk-through: day 1, after routine updates and restarts, a week on, the owner away, and every step the owner repeats with how often. ${OUTGOING_LINE}`;
@@ -1397,6 +1398,59 @@ export function schedulerService(
   }
 
   /**
+   * BOS-3382: a cap whose agents ran a model Boss Man has no price for can't be measured by summing priced cost: those
+   * runs add $0, so the cap reads "ok" and can never trip. When a policy's window holds unpriced runs we raise one card
+   * per cap and window (the dedupe key), to the CEO first and on to the owner if unanswered, so it isn't repeated every
+   * sweep. It's a heads-up to put a price on the model; the priced spend is still checked against the cap as usual. The
+   * company is the policy's own owner: a company cap's company, a project cap's project's company, an agent cap's agent's
+   * company, else the company looking after the server (serverCompany, the oldest by default) for an instance cap.
+   */
+  async function budgetCoverageNotices(t: Date) {
+    let budgets: Awaited<ReturnType<ReturnType<typeof fundingService>["budgetStatuses"]>>;
+    try {
+      budgets = await deps.funding.budgetStatuses(t);
+    } catch {
+      return; // budget admission already fails closed elsewhere; only the notice is skipped here
+    }
+    for (const b of budgets) {
+      const { policy, status } = b;
+      if (!status.unpriced || status.unpriced.runs === 0) continue;
+      const companyId =
+        policy.scopeKind === "company"
+          ? policy.scopeId
+          : policy.scopeKind === "project"
+            ? (await db.select({ c: projects.companyId }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.c
+            : policy.scopeKind === "agent"
+              ? (await db.select({ c: agents.companyId }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.c
+              : await serverCompany(db); // BOS-3461: an instance cap's card goes to the company the owner chose to look after the server
+      if (!companyId) continue;
+      const named =
+        policy.scopeKind === "instance"
+          ? "The spending cap for all companies"
+          : policy.scopeKind === "company"
+            ? `The spending cap for ${(await db.select({ n: companies.name }).from(companies).where(eq(companies.id, policy.scopeId)))[0]?.n ?? "a company"}`
+            : policy.scopeKind === "project"
+              ? `The spending cap for the project "${(await db.select({ n: projects.name }).from(projects).where(eq(projects.id, policy.scopeId)))[0]?.n ?? "?"}"`
+              : `The spending cap for ${(await db.select({ n: agents.name }).from(agents).where(eq(agents.id, policy.scopeId)))[0]?.n ?? "an agent"}`;
+      const window = { billing_cycle: "this billing cycle", calendar_month: "this month", rolling_days: `the last ${policy.rollingDays ?? "?"} days`, lifetime: "in total" }[policy.windowKind] ?? policy.windowKind;
+      const models = status.unpriced.models.length ? status.unpriced.models.join(", ") : "a model with no price";
+      await deps.alert(
+        companyId,
+        `${named} can't be measured ${window}: ${status.unpriced.runs} run${status.unpriced.runs === 1 ? "" : "s"} used ${models}, which Boss Man has no price for, so their cost isn't counted and the cap can't tell how much is really left. Add a price for the model, or move its agent to a plan that's measured by tokens or an allowance. Priced spend is still checked against the cap as before.`,
+        {
+          kind: "owner",
+          from: "ceo",
+          why: "the CEO checks whether a price can be added before it reaches the owner, who set the cap",
+          options: ["Got it"],
+          recommended: "Got it",
+          dedupeKey: `budget-not-measurable:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}`,
+          cause: { companyId },
+        },
+      );
+    }
+  }
+
+  /**
    * The all-companies, per-company and background run limits: the owner's Settings when saved (settings.run_limits), else the defaults.
    * While a server update waits for a quiet machine, and through its standby window, the all-companies limit is capped
    * (BOS-420's soft hold): fewer runs start, so memory frees up. Runs already going are never cut off. No new
@@ -1962,6 +2016,7 @@ export function schedulerService(
         if (await globallyPaused()) return;
         await watchDue();
         await monitorDue();
+        await budgetCoverageNotices(now()).catch((err) => deps.log?.(`budget coverage notices failed: ${(err as Error).message}`));
         await quotaNotices(now()).catch((err) => deps.log?.(`quota notices failed: ${(err as Error).message}`));
       }));
       lane = pass.catch(() => undefined);
@@ -2536,6 +2591,36 @@ export function schedulerService(
     },
 
     /**
+     * BOS-3480: a ticket that waits on this one "until done" is told, once, at this one's merge, that the merge happened
+     * and done may be a long way off (an after-merge watch), so its assignee can confirm done is still needed or switch
+     * the link to merged. The row is stamped before the wake, so a second merge of the same ticket (or a second pass) wakes
+     * nobody; nothing here runs on a clock. A waiting ticket already done, or with no assignee, is left alone (the
+     * stamp is still set, so it is never told later).
+     */
+    async confirmDoneLinks(blockerId: string, causedByRunId?: string | null) {
+      const stamped = await db
+        .update(ticketDependencies)
+        .set({ doneConfirmWokenAt: now() })
+        .where(and(eq(ticketDependencies.blockerTicketId, blockerId), eq(ticketDependencies.until, "done"), isNull(ticketDependencies.doneConfirmWokenAt)))
+        .returning({ id: ticketDependencies.id, blockedId: ticketDependencies.blockedTicketId, reason: ticketDependencies.untilReason });
+      if (!stamped.length) return 0;
+      const [blocker] = await db.select({ title: tickets.title, state: tickets.systemState }).from(tickets).where(eq(tickets.id, blockerId));
+      let woken = 0;
+      for (const s of stamped) {
+        const [w] = await db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, s.blockedId));
+        if (!w?.assigneeAgentId || w.state === "done") continue;
+        await this.notify(w.assigneeAgentId, {
+          ticketId: w.id,
+          reason: "unblocked",
+          causedByRunId,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is ${blocker?.state === "done" ? "done" : "not done yet"}, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+        });
+        woken++;
+      }
+      return woken;
+    },
+
+    /**
      * After a ticket's branch merges (BOS-989): dependents that wait on it "until merged" are released the same
      * way as when it is done, so their assignee is woken (BOS-603/742). A dependent waiting until done is left alone
      * by releaseIfUnblocked, which still sees the blocker unfinished.
@@ -2543,6 +2628,7 @@ export function schedulerService(
     async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
       for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
+      await this.confirmDoneLinks(ticketId, causedByRunId);
       // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
       // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
       await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);

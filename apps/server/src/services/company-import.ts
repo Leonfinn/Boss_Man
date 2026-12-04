@@ -17,6 +17,7 @@ import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./
 import { normalizeStandingRules, standingRulesError } from "./standing-rules.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
+import { AGENT_NOTES_FILE, applyNotes, notesLine, screenNotes, screenWatchdog } from "./company-way-of-working.js";
 import { oldToolLines, resolveChoice, rewriteTicket, suggestTemplate, templateChoices, templateInstructions } from "./import-role-templates.js";
 
 export class ImportError extends Error {
@@ -33,7 +34,7 @@ export const IMPORT_LIMITS = { zipBytes: 48 * 1024 * 1024, unpackedBytes: 256 * 
 const str = (max: number) => z.string().max(max);
 const opt = (max: number) => str(max).nullable().optional();
 const Uuidish = z.string().max(100);
-const Company = z.object({ name: z.string().trim().min(1).max(80), mission: opt(2000), reviewPolicy: z.unknown().optional(), goalCheckDays: z.number().int().min(1).max(365).optional(), ownerApprovesEngagements: z.boolean().optional(), ticketPrefix: z.string().regex(TICKET_PREFIX).nullable().optional().catch(null), standingRules: opt(100_000), watchdog: z.object({ enabled: z.boolean().optional() }).partial().optional() });
+const Company = z.object({ name: z.string().trim().min(1).max(80), mission: opt(2000), reviewPolicy: z.unknown().optional(), goalCheckDays: z.number().int().min(1).max(365).optional(), ownerApprovesEngagements: z.boolean().optional(), ticketPrefix: z.string().regex(TICKET_PREFIX).nullable().optional().catch(null), standingRules: opt(100_000), /** BOS-3464: the switch and the limits; each is read on its own in screenWatchdog, so one bad limit doesn't fail the import. */ watchdog: z.record(z.string(), z.unknown()).optional().catch(undefined) });
 const Agent = z.object({
   ref: Uuidish.optional(),
   name: z.string().trim().min(1).max(80),
@@ -138,6 +139,8 @@ export type Package = {
   permissionRules: Array<z.infer<typeof PermissionRule>>;
   /** BOS-2242: the company's own settings; empty in packages made before it. */
   settings: PackageSettings;
+  /** BOS-3464: each agent's lasting notes, already matched to the package's agents, and the lines for those that can't be kept. Empty in packages made before it. */
+  agentNotes: ReturnType<typeof screenNotes>;
   wiki: Array<z.infer<typeof WikiMeta> & { body: string }>;
   tickets: Array<z.infer<typeof Ticket>>;
   /** What an adapter changed or left out on the way in. */
@@ -309,9 +312,13 @@ export function readPackage(zip: Uint8Array): Package {
       if ((rawSettings as Record<string, unknown>)[k] != null && (pkgSettings as Record<string, unknown>)[k] === undefined) notes.push(`The package's setting for ${label} couldn't be read and was left out; the default is used.`);
   }
 
+  const agentNotes = screenNotes(json(AGENT_NOTES_FILE), pkgAgents);
+  if (agentNotes.problem) notes.push(agentNotes.problem);
+
   return {
     company,
     settings: pkgSettings,
+    agentNotes,
     agents: pkgAgents,
     skills: pkgSkills,
     projects: pkgProjects,
@@ -411,10 +418,13 @@ export async function previewPackage(db: Db, pkg: Package, name = pkg.company.na
   const extras = screenExtras(pkg);
   warnings.push(...extras.lines.filter((l) => !l.startsWith("Add the secret")));
   const companySettings = await screenSettings(db, pkg.settings, pkg.agents);
+  const watchdog = screenWatchdog(pkg.company.watchdog);
+  // BOS-3464: the lasting notes that can't come in are named up front, the ones that can are counted.
+  warnings.push(...pkg.agentNotes.skipped);
   return {
-    settings: [...companySettings.lines, ...companySettings.todo],
+    settings: [...companySettings.lines, ...companySettings.todo, ...watchdog.lines, ...(notesLine(pkg.agentNotes.keep) ? [notesLine(pkg.agentNotes.keep)!] : [])],
     company: { name, nameTaken: !!taken },
-    counts: { agents: pkg.agents.length, skills: pkg.skills.length, projects: pkg.projects.length, objectives: pkg.plan.objectives.length, features: pkg.plan.features.length, toolServers: pkg.toolServers.length, wikiPages: pkg.wiki.length, tickets: pkg.tickets.length, deployTargets: extras.targets.length, permissionRules: extras.rules.length },
+    counts: { agentNotes: pkg.agentNotes.keep.length, agents: pkg.agents.length, skills: pkg.skills.length, projects: pkg.projects.length, objectives: pkg.plan.objectives.length, features: pkg.plan.features.length, toolServers: pkg.toolServers.length, wikiPages: pkg.wiki.length, tickets: pkg.tickets.length, deployTargets: extras.targets.length, permissionRules: extras.rules.length },
     agents: pkg.agents.map((a) => ({
       name: a.name,
       role: a.role,
@@ -499,6 +509,8 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
   if ((await db.select({ id: companies.id }).from(companies).where(eq(companies.name, name))).length) throw new ImportError(409, `There's already a company called ${name}. Pick another name.`);
   // BOS-2242: the company's own settings, screened the same way as for the preview.
   const companySettings = await screenSettings(db, pkg.settings, pkg.agents);
+  // BOS-3464: the watchdog's limits from the package, screened like the other safeguards.
+  const watchdog = screenWatchdog(pkg.company.watchdog);
 
   return db.transaction(async (tx) => {
     // Source ids and folder names → new ids. lost on restart, harmless because they live only for this one import call.
@@ -537,7 +549,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       .insert(companies)
       // BOS-3269: importedAt marks this as an import after the "Finish moving in" list existed, so the list shows and no
       // separate card is raised. importWishes is written below, once the parked tickets have their new ids.
-      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0), importedAt: new Date() })
+      .values({ name, mission: pkg.company.mission ?? null, goalCheckDays: pkg.company.goalCheckDays, ticketPrefix: pkg.company.ticketPrefix ?? defaultTicketPrefix(name), ...(pkg.company.standingRules ? { standingRules: pkg.company.standingRules, standingRulesBy: "import", standingRulesAt: new Date() } : {}), nextTicketNumber: Math.max(0, ...seen) + 1 + (pkg.projects.length ? rewrites.length : 0), importedAt: new Date(), watchdog: watchdog.settings })
       .returning();
     // companies.id is the database's own default (gen_random_uuid), so a missing row means the insert did not
     // take at all, not that the id was blank. Say so plainly instead of dereferencing undefined and letting
@@ -625,6 +637,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       );
 
     await applySettings(tx as unknown as Db, companyId, companySettings, (slug) => agentId.get(slug));
+    await applyNotes(tx as unknown as Db, companyId, pkg.agentNotes.keep, (slug) => agentId.get(slug));
 
     const packageRefs = new Set(pkg.tickets.map((x) => x.ref));
     let parkedCount = 0;
@@ -746,6 +759,9 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       ...extras.lines,
       ...companySettings.lines,
       ...companySettings.todo,
+      ...watchdog.lines,
+      ...(notesLine(pkg.agentNotes.keep) ? [notesLine(pkg.agentNotes.keep)!] : []),
+      ...pkg.agentNotes.skipped,
       ...(opts.fundingSourceId ? [] : ["Give each agent a funding source."]),
       ...pkg.skills.filter((s) => s.files.some((f) => SCRIPT.test(f.path))).map((s) => `Read the scripts in the skill ${s.name} before agents use it.`),
       ...(parkedCount ? [`${parkedCount} imported ticket${parkedCount === 1 ? " was" : "s were"} parked in Backlog (they were Blocked with blockers that did not come over, or In review). Each has a note; move them on when you are ready.`] : []),
@@ -755,7 +771,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       "Every imported agent is paused: check its model and instructions, then unpause it.",
       ...tightened,
     ];
-    return { companyId, name, agentIds: [...agentId.values()], wikiPageIds: pages.map((p) => p.id), checklist };
+    return { companyId, name, agentIds: [...agentId.values()], wikiPageIds: pages.map((p) => p.id), checklist, notesCame: pkg.agentNotes.keep.length, notesSkipped: pkg.agentNotes.skipped };
   });
 }
 

@@ -7,6 +7,7 @@ import type { GoLiveWait } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, projects, settings } from "../db/schema.js";
 import { imageContains, runnerImageCommit } from "./runner-image.js";
+import { oldestCompany } from "./server-company.js";
 import { companyMerges } from "./ticket-merges.js";
 
 const SEEN_PREFIX = "live_release:";
@@ -118,8 +119,9 @@ export type GoLiveTicket = { companyId: string; mergeCommit: string | null; touc
  * commit (which self-deploy records for every company) says nothing about its merges.
  */
 export async function serverIsGoLive(db: Db, companyId: string): Promise<boolean> {
-  const [home] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
-  return home?.id === companyId;
+  // BOS-3461: stays on the oldest company whatever the owner chose to look after the server: this is about which
+  // company's merges are Boss Man's own code going live, not about who gets the server's cards and alerts.
+  return (await oldestCompany(db)) === companyId;
 }
 
 /**

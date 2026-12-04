@@ -55,6 +55,7 @@ export async function wakeCeoIfLiveUnplaced(
 ): Promise<boolean> {
   // BOS-2931: our server's commit is recorded for every company, but only the home company's merges go live with it.
   // Any other company works in its own repository, so its merges can never place our commit: no wake, and no record.
+  // BOS-3461: "home" here is the oldest company (Boss Man's own repo), not the company chosen to get server alerts.
   if (!(await serverIsGoLive(db, companyId))) return false;
   const { live, contains } = await liveServerRecord(db, companyId);
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, KEY(companyId)));

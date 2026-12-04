@@ -58,13 +58,13 @@ const base = {
   windowsSeen: [],
   forecasts: {},
   daily: [
-    { day: "2026-11-26", runs: 2, inputTokens: 900_000, outputTokens: 100_000, costMicros: 0 },
-    { day: "2026-11-27", runs: 3, inputTokens: 1_200_000, outputTokens: 200_000, costMicros: 0 },
-    { day: "2026-11-28", runs: 5, inputTokens: 2_000_000, outputTokens: 300_000, costMicros: 0 },
-    { day: "2026-11-29", runs: 1, inputTokens: 400_000, outputTokens: 50_000, costMicros: 0 },
-    { day: "2026-11-30", runs: 4, inputTokens: 1_500_000, outputTokens: 260_000, costMicros: 0 },
-    { day: "2026-12-01", runs: 6, inputTokens: 2_600_000, outputTokens: 400_000, costMicros: 0 },
-    { day: "2026-12-02", runs: 3, inputTokens: 1_000_000, outputTokens: 120_000, costMicros: 0 },
+    { day: "2026-11-26", runs: 2, tokens: { total: 1_000_000, input: 900_000, output: 100_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 900_000, outputTokens: 100_000, costMicros: 0 },
+    { day: "2026-11-27", runs: 3, tokens: { total: 1_400_000, input: 1_200_000, output: 200_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 1_200_000, outputTokens: 200_000, costMicros: 0 },
+    { day: "2026-11-28", runs: 5, tokens: { total: 2_300_000, input: 2_000_000, output: 300_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 2_000_000, outputTokens: 300_000, costMicros: 0 },
+    { day: "2026-11-29", runs: 1, tokens: { total: 450_000, input: 400_000, output: 50_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 400_000, outputTokens: 50_000, costMicros: 0 },
+    { day: "2026-11-30", runs: 4, tokens: { total: 1_760_000, input: 1_500_000, output: 260_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 1_500_000, outputTokens: 260_000, costMicros: 0 },
+    { day: "2026-12-01", runs: 6, tokens: { total: 3_000_000, input: 2_600_000, output: 400_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 2_600_000, outputTokens: 400_000, costMicros: 0 },
+    { day: "2026-12-02", runs: 3, tokens: { total: 1_120_000, input: 1_000_000, output: 120_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 1_000_000, outputTokens: 120_000, costMicros: 0 },
   ],
   byCompany: [],
   coverage: "boss_man_runs_only",
@@ -75,7 +75,17 @@ const unpriced: FundingStatus = {
   source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
   totalSpentMicros: 0,
   unpricedRuns: { runs: 78, models: ["ollama/hf:moonshotai/kimi-k2-thinking"], tokens: 4_200_000 },
-  whoUsedIt: { days: 7, totalTokens: 4_200_000, totalMicros: 0, agents: [{ id: "a", name: "Freddy", tokens: 4_200_000, costMicros: 0, share: 1, engagement: false }], projects: [] },
+  whoUsedIt: { days: 7, totalTokens: { total: 4_200_000, input: 3_900_000, output: 300_000, cacheRead: 0, cacheWrite: 0 }, totalMicros: 0, agents: [{ id: "a", name: "Freddy", tokens: { total: 4_200_000, input: 3_900_000, output: 300_000, cacheRead: 0, cacheWrite: 0 }, costMicros: 0, share: 1, engagement: false }], projects: [] },
+} as unknown as FundingStatus;
+
+// The live shape (BOS-3377 round 3): 28 runs on the owner's exact model name, tokens recorded, no cost rows (so Who used
+// it is empty). The card must name the model and cost-not-counted, and "Who used it" must not say "Not used".
+const liveUnpriced: FundingStatus = {
+  ...base,
+  source: { id: "s3", name: "Ollama", kind: "subscription", provider: "ollama" },
+  totalSpentMicros: 0,
+  unpricedRuns: { runs: 28, models: ["ollama-cloud/kimi-k3.1-pro"], tokens: 104_000 },
+  whoUsedIt: { days: 7, totalTokens: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, totalMicros: 0, agents: [], projects: [], bossCalls: [] },
 } as unknown as FundingStatus;
 
 const priced: FundingStatus = {
@@ -83,7 +93,7 @@ const priced: FundingStatus = {
   source: { id: "s2", name: "Ollama Pro", kind: "subscription", provider: "ollama" },
   totalSpentMicros: 8_900_000,
   unpricedRuns: { runs: 0, models: [], tokens: 0 },
-  whoUsedIt: { days: 7, totalTokens: 10_930_000, totalMicros: 8_900_000, agents: [{ id: "a", name: "Freddy", tokens: 10_930_000, costMicros: 8_900_000, share: 1, engagement: false }], projects: [] },
+  whoUsedIt: { days: 7, totalTokens: { total: 10_930_000, input: 10_000_000, output: 930_000, cacheRead: 0, cacheWrite: 0 }, totalMicros: 8_900_000, agents: [{ id: "a", name: "Freddy", tokens: { total: 10_930_000, input: 10_000_000, output: 930_000, cacheRead: 0, cacheWrite: 0 }, costMicros: 8_900_000, share: 1, engagement: false }], projects: [] },
 } as unknown as FundingStatus;
 
 const page = (s: FundingStatus) =>
@@ -103,6 +113,7 @@ const read = () => {
   };
   return {
     text: card.innerText,
+    allText: card.textContent ?? "",
     unpricedText: unpricedLine?.textContent ?? null,
     unpricedInside: inside(unpricedLine),
     unpricedHeight: unpricedLine?.getBoundingClientRect().height ?? 0,
@@ -147,6 +158,26 @@ describe.skipIf(!browser)("funding card with an unpriced provider, in a real bro
         expect(got.unpricedText).toBeNull();
         expect(got.bigInside).toBe(true);
         expect(got.overflow).toBeLessThanOrEqual(1);
+      } finally {
+        await p.close();
+      }
+    });
+  }
+
+  for (const d of devices.slice(0, 3)) {
+    it(`${d.name}: the live shape (28 runs on ollama-cloud/kimi-k3.1-pro) names the model and does not say 'Not used'`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await p.setContent(page(liveUnpriced), { waitUntil: "load" });
+        const got = await p.evaluate(read);
+        expect(got.unpricedText).toMatch(/28 runs, no price known for ollama-cloud\/kimi-k3\.1-pro: cost not counted/);
+        expect(got.allText).not.toContain("Not used in the last 7 days");
+        expect(got.allText).toMatch(/in the last 7 days, but no cost recorded for them/);
+        expect(got.text).not.toMatch(/\$0\.00 of \$[0-9,.]+ left/);
+        expect(got.unpricedInside).toBe(true);
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        const path = await shotPath(`live-${d.name}`);
+        if (path) await p.screenshot({ path, fullPage: true });
       } finally {
         await p.close();
       }

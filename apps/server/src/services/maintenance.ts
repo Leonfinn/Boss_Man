@@ -16,6 +16,7 @@ import { autoWrapDue, autoWrapStuck, EMPTY_CHAIN, forUpdateOf, stepTie, tieView,
 import { chatRunsByCompany, runnerBusy, runnerChecks, runsByCompany, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
 import { updateHoldHistory } from "./update-hold-history.js";
 import { runnerImageCommit } from "./runner-image.js";
+import { oldestCompany, serverCompany } from "./server-company.js";
 import { wakeUpdateWatchers, type WatchNotify } from "./watch-triggers.js";
 import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN, drainEndsAt, STANDALONE_WRAPUP_MS, SWAP_WHEN_DONE_CAP_MINUTES, WAIT_RULES } from "./update-waits.js";
 
@@ -553,8 +554,9 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     await deps.notify({ companyId: null, level, title, body, link: "#/settings/updates" });
     // BOS-2755: after the hold is gone, so the watchers' wakes are not held by it. The commit is the home runner's image.
     if (update && deps.wake) {
-      const [home] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
-      const commit = home ? ((await runnerImageCommit(db, home.id).catch(() => null)) ?? "") : "";
+      // BOS-3461: Boss Man's own runner image is recorded on its repo company (the oldest), not the one getting cards.
+      const home = await oldestCompany(db);
+      const commit = home ? ((await runnerImageCommit(db, home).catch(() => null)) ?? "") : "";
       await wakeUpdateWatchers(db, deps.wake, { what: "runner", commit, result: update, started: h ? new Date(h.since) : null, ended: now(), ...(h?.wrapSince ? { wrapUpAt: new Date(h.wrapSince) } : {}) }, deps.log);
     }
     // The agents that wrapped up for the update are woken again, as they were told they would be (BOS-574).
@@ -572,8 +574,10 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
 
   /** The one question at a deadline. The key names the deadline, so "Keep waiting" earns a new one at the next. */
   async function askAtDeadline(h: Hold, n: number, inCompanies: number, checksN = 0) {
-    const [home] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
-    if (!home) return;
+    // BOS-3461: the card goes to the company the owner chose to look after this server (the oldest by default).
+    const homeId = await serverCompany(db, { notify: deps.notify });
+    if (!homeId) return;
+    const home = { id: homeId };
     // BOS-1377: the runs this card shows are the ones told at wrap-up that are still going; "Stop these" touches only them.
     // BOS-1807: every work run still going is listed and can be stopped from this card, told at wrap-up or not.
     const told = { ...h.startTold, ...h.wrapTold };

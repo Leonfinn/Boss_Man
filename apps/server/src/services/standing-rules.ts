@@ -5,8 +5,12 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agentChanges, companies } from "../db/schema.js";
 
-/** The most characters the rules may hold. Kept short so every brief stays small. */
-export const STANDING_RULES_MAX = 2000;
+/**
+ * The most characters the rules may hold (BOS-3463: raised from 2,000 so a company's rules fit in the
+ * box and are not copied into each agent's own instructions, where they drift apart). Every run still
+ * gets the whole saved text.
+ */
+export const STANDING_RULES_MAX = 6000;
 /** The `agent_changes.field` value a standing-rules save is kept under. */
 export const STANDING_RULES_FIELD = "standing_rules";
 
