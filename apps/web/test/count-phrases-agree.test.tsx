@@ -128,7 +128,7 @@ describe("one count phrase, one number (BOS-3043)", () => {
     expect(screen.getByText(/Not counted in "in progress": plan with owner/)).toBeTruthy();
     expect(screen.getByText(/right now\. Not counted in "in progress"\./)).toBeTruthy();
     // BOS-3527: no card has a run going, so the strip says nobody is on them (plain), and lists each with its reason.
-    expect(screen.getByTestId("standing-working").textContent).toContain("Nobody working now");
+    expect(screen.queryByTestId("standing-working")).toBeNull();
     expect(screen.getByTestId("standing-inProgress").textContent).toMatch(/in progress, nobody on them now/);
     fireEvent.click(screen.getByTestId("standing-inProgress"));
     const list = screen.getByTestId("standing-idle-list").textContent ?? "";

@@ -79,10 +79,11 @@ export function WorkStands({ counts, targets, hrefFor, stuck = 0, stuckTicketId,
   return (
     <div className="standing" role="group" aria-label="Where work stands" data-testid="work-stands">
       {/* BOS-3527: green and pulsing only while a run is going; at 0 the pill is plain. */}
-      <a className={`standing-item working${working > 0 ? "" : " idle"}`} href={idle ? undefined : "#/agents"} data-testid="standing-working">
+      {/* With nobody running and tickets listed below, the plain "nobody on them now" button says it all, so no second pill (one row on a phone). */}
+      {!(working === 0 && idle && idle.length > 0) && <a className={`standing-item working${working > 0 ? "" : " idle"}`} href={idle ? undefined : "#/agents"} data-testid="standing-working">
         <span aria-hidden="true" className="standing-icon">{working > 0 ? "●" : "○"}</span>
         {working > 0 ? <><b>{working}</b> {idle ? "being worked on now" : working === 1 ? "agent working now" : "agents working now"}</> : "Nobody working now"}
-      </a>
+      </a>}
       {idle ? (
         idle.length > 0 && (
           <div className="standing-idle" data-testid="standing-idle">
