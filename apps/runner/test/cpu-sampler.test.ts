@@ -1,5 +1,5 @@
 // BOS-3509: the runner's CPU sampler splits the container's CPU into agent runs, checks and the rest.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -143,7 +143,15 @@ describe("appendCpuLogLine", () => {
     }
   });
   it("never throws when the folder can't be made", () => {
-    expect(() => appendCpuLogLine("/proc/no-such-folder/x/cpu.log", "line")).not.toThrow();
+    // A folder can't be made under a plain file (ENOTDIR). Not under /proc: a recursive mkdir there never returns on Node 22.
+    const dir = mkdtempSync(path.join(tmpdir(), "cpu-log-test-"));
+    try {
+      const plainFile = path.join(dir, "plain");
+      writeFileSync(plainFile, "x");
+      expect(() => appendCpuLogLine(path.join(plainFile, "x", "cpu.log"), "line")).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
