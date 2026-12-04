@@ -169,6 +169,20 @@ describe("company-wide lessons (BOS-3462)", () => {
     expect(await companyLessons(c.db, c.company.id)).toEqual(["Read the config from the environment."]);
   });
 
+  it("an answer without the tick is project-only, even if the card already carries a company scope", async () => {
+    const c = (ctx = await setup());
+    await c.sendBack("Use one small change per review.");
+    const d = await sendBackDecision();
+    // A tick saved by an earlier failed attempt leaves "company: true" on the card. The next answer is the
+    // owner's scope whatever the card already says: with no tick, the lesson is a project one (BOS-3462 round 1).
+    await c.db.update(decisions).set({ context: { ...(d!.context as object), company: true } }).where(eq(decisions.id, d!.id));
+    const added = await c.answer(d!.id, "Add");
+    expect(added.statusCode).toBe(200);
+    expect(await companyLessons(c.db, c.company.id)).toEqual([]);
+    const [brief] = await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, briefSlug(c.project.id))));
+    expect(brief?.body ?? "").toContain("Use one small change per review.");
+  });
+
   it("no project page may take the company-lessons address, and the owner's wiki editor can set the list", async () => {
     const c = (ctx = await setup());
     // An agent write to the reserved slug is refused.

@@ -4122,11 +4122,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           }
       } else if (ctx.type === "lesson") {
         // BOS-3462: the owner's "Every project in this company" tick is the scope; the project is the default.
-        const scoped = extra.company ? { ...ctx, company: true } : ctx;
-        // Save the scope onto the card before the retro hook runs: it reloads the context to learn where the
-        // line went (the company's lessons or a project brief), and a copy in memory alone never reached it.
-        if (extra.company && !ctx.company) await db.update(decisions).set({ context: scoped }).where(eq(decisions.id, id));
+        // Force the value from this answer, so a tick saved by an earlier failed attempt can never leak through.
+        const scoped = { ...ctx, company: !!extra.company };
+        // Answer against the chosen scope in memory first, so a failed answer (an edit over the length limit,
+        // say) saves nothing. Only once it succeeds is the scope saved onto the card, because the retro hook
+        // below reloads the context to learn where the line went (BOS-3462 review round 1).
         await answerLessons(d, scoped, answer, extra);
+        if (!!extra.company !== !!ctx.company) await db.update(decisions).set({ context: scoped }).where(eq(decisions.id, id));
         await retroHook?.lessonAnswered(id, answer, extra.note);
       } else if (ctx.type === "workflow_change") {
         await retroHook?.answered(ctx.changeId, answer, { reason: extra.note!, reasonLink: extra.reasonLink?.trim() || null, decidedBy: extra.settledBy ? "ceo" : "owner" });
