@@ -17,7 +17,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { softHold } from "./deploy-wait-hold.js";
-import { MERGE_LINE_KIND, lastLandingAt } from "./merge-line.js";
+import { MERGE_LINE_KIND, lastLandingAt, openCiWaitSince } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
 
 export const LINE_KINDS = [
@@ -105,8 +105,12 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         .limit(1);
       // A queued merge check is a check waiting for a slot, not a seat with none (queued work beside a free slot is idle-check-slot's).
       if (job) return "a merge check is queued or ran for it";
-      // Between checks (prepare, a restack, the wait for GitHub's CI) the merge line writes its own rows: a seated member that
-      // moved since the seat was seen is not stuck.
+      // A passed check whose landing waits for GitHub's CI wrote its `ci_wait_started` row when the check started, before this row,
+      // and writes nothing more until the wait ends (BOS-3518): an open wait is progress, not a seat with no check. Once it ends
+      // without a merge or a new check, this row's clock applies again.
+      if (await openCiWaitSince(db, t.id, now)) return "waiting for GitHub CI";
+      // Between checks (prepare, a restack) the merge line writes its own rows: a seated member that moved since the seat was
+      // seen is not stuck.
       const [moved] = await db
         .select({ id: activity.id })
         .from(activity)
