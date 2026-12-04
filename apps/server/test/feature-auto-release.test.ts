@@ -103,7 +103,9 @@ describe("the rule table's helpers", () => {
     expect(isDeliveryTicket({ ...root, parentTicketId: randomUUID() })).toBe(false);
     expect(isDeliveryTicket({ ...root, title: "Plan (dark mode)" })).toBe(false);
     expect(isDeliveryTicket({ ...root, title: "Design: the toggle" })).toBe(false);
-    expect(isDeliveryTicket({ ...root, planFirst: true })).toBe(false);
+    // BOS-3632: a plan-first ticket is ordinary work that had its plan approved first, so it delivers like any other.
+    expect(isDeliveryTicket({ ...root, planFirst: true })).toBe(true);
+    expect(isDeliveryTicket({ ...root, planFirst: true, title: "Tidy the copy" })).toBe(true);
     // The baseline is the earliest go-live among delivery tickets, and plan tickets don't count.
     const early = { ...root, liveAt: new Date("2026-11-05T00:00:00Z"), liveMarkedAt: null };
     const late = { ...root, title: "Tidy the copy", liveAt: new Date("2026-11-15T00:00:00Z"), liveMarkedAt: null };
@@ -208,6 +210,17 @@ describe("syncFeature: the ordered rule table", () => {
     // A real delivery ticket in progress does move it.
     await ctx.ticket({ featureId: f.id, systemState: "in_progress" });
     expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("in_progress");
+  });
+
+  it("BOS-3632 cause 1: a plan-first ticket is delivery, so on its own it starts the feature and releases it", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    // BOS-3494's shape: the only ticket had its plan approved first (planFirst true) and a plain title, so it counted as
+    // delivery work, not a plan-only ticket.
+    const t = await merged({ featureId: f.id, systemState: "in_progress", planFirst: true, touchesRunner: false, goLiveWait: null, noCode: false });
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("in_progress");
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t.id));
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
   });
 
   it("rule 4: delivery work in review or blocked moves a considering feature to in progress; rule 5 leaves it alone otherwise", async () => {
@@ -354,6 +367,16 @@ describe("the merge/ticket events keep the table up to date", () => {
     await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
     expect((await ctx.feat(f.id)).status).toBe("released");
   });
+
+  it("BOS-3632: the sweep works out every open feature again, so one left behind is corrected without a one-off script", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    // The state a go-live event can leave behind: the delivery ticket is done and live, but nothing re-checked the feature.
+    await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null, noCode: false });
+    expect((await ctx.feat(f.id)).status).toBe("planned");
+    await ctx.req("POST", "/api/sweep");
+    expect((await ctx.feat(f.id)).status).toBe("released");
+  });
 });
 
 describe("the go-live hook (this company puts its own work live)", () => {
@@ -375,5 +398,19 @@ describe("the go-live hook (this company puts its own work live)", () => {
     // Once the ticket is done, the feature's release rule sees it live without another go-live event.
     await ctx.db.update(tickets).set({ systemState: "done", goLiveWait: null }).where(eq(tickets.id, t.id));
     expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
+  });
+
+  it("BOS-3632 cause 2: marking live a ticket already done still re-checks its feature", async () => {
+    const ceo = await ctx.agent(ctx.co.ceo.id);
+    const f = await ctx.feature({ status: "in_progress" });
+    // BOS-3513's shape: the ticket was already done when its merge went live (closed before go-live). The feature is
+    // still unreleased because nothing re-checked it. releaseGoLive used to return early for a done ticket, skipping onLive.
+    const t = await ctx.ticket({ featureId: f.id, systemState: "done", mergeCommit: NEW, mergedAt: new Date(), touchesRunner: false, goLiveWait: "own", noCode: false });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    const out = textOf(await ceo.callTool({ name: "update_ticket", arguments: { ticketId: t.id, markLive: "Their release script put it live", reason: "It is live" } }));
+    expect(out).toContain("Marked live");
+    // The ticket stayed done (no wake for after-merge checks), but its feature was re-checked and released.
+    expect((await ctx.row(t.id)).systemState).toBe("done");
+    expect((await ctx.feat(f.id)).status).toBe("released");
   });
 });

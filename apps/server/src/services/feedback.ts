@@ -31,10 +31,11 @@ const DEFAULTS: Omit<FeedbackSettings, never> = { demandWeight: 3, ceoTriage: fa
 const counted = isNull(feedbackNotes.confirmTokenHash);
 
 /**
- * BOS-2686: the plan and design tickets we already use ("Plan (…)", "Design (…)", and the owner's plan-first tickets).
- * They shape the work but deliver nothing, so they neither count as delivery nor hold a feature open.
+ * BOS-2686: a plan or design ticket ("Plan (…)", "Design (…)") shapes the work but delivers nothing, so it neither
+ * counts as delivery nor holds a feature open. BOS-3632: a plan-first ticket is not that: it is ordinary work that
+ * happened to have its plan approved first, so it delivers like any other ticket.
  */
-const planningTicket = (t: { title: string; planFirst: boolean }) => t.planFirst || /^(plan|design)\s*[(:]/i.test(t.title.trim());
+const planOnlyTicket = (t: { title: string }) => /^(plan|design)\s*[(:]/i.test(t.title.trim());
 
 /**
  * BOS-2686 / BOS-2835: whether a ticket is delivery work for its feature. Delivery is what the feature promised: a
@@ -42,11 +43,12 @@ const planningTicket = (t: { title: string; planFirst: boolean }) => t.planFirst
  * parent; BOS-2682) shows on the feature without holding it or reopening it, and plan and design tickets are never
  * delivery. A ticket created after the feature first went live is still delivery: a fix nobody asked for is work the
  * feature owns until it is live (BOS-2835), not a follow-up that releases it straight away. A follow-up recorded from
- * a plan ticket is still a parent ticket, so it too is a follow-up.
+ * a plan ticket is still a parent ticket, so it too is a follow-up. BOS-3632: `planFirst` is not plan-only, so a
+ * plan-first ticket is delivery too.
  */
 export function isDeliveryTicket(t: { title: string; planFirst: boolean; parentTicketId?: string | null }): boolean {
   if (t.parentTicketId) return false;
-  if (planningTicket(t)) return false;
+  if (planOnlyTicket(t)) return false;
   return true;
 }
 
@@ -818,6 +820,17 @@ export function feedbackService(
       if (!ids.length) return;
       const rows = await db.select({ featureId: tickets.featureId }).from(tickets).where(inArray(tickets.id, ids));
       for (const featureId of new Set(rows.map((r) => r.featureId).filter((id): id is string => !!id))) await this.syncFeature(featureId);
+    },
+
+    /**
+     * BOS-3632: works out every open feature again, whatever event moved or failed to move it. The sweep calls this
+     * each pass, so a feature left behind (a ticket closed before its merge went live, or done before the release
+     * rule could see it) is corrected without a one-off script. Released and declined features are left alone: they
+     * have nothing left to work out by this table.
+     */
+    async syncOpenFeatures() {
+      const fs = await db.select({ id: features.id }).from(features).where(and(ne(features.status, "released"), ne(features.status, "declined")));
+      for (const f of fs) await this.syncFeature(f.id);
     },
 
     /** A ticket's description from a feature: what it is and what people asked for, strongest first. */

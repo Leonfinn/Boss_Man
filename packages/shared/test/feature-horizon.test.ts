@@ -22,10 +22,11 @@ describe("featureHorizon", () => {
     for (const horizon of ["now", "next", "later"] as const) expect(featureHorizon({ status: "released", horizon })).toBe("released");
   });
 
-  it("lets a pinned column win over the status", () => {
+  it("lets a pinned column win over the status, except a feature being built, which is always Now (BOS-3632)", () => {
     expect(featureHorizon({ status: "planned", horizon: "later" })).toBe("later");
     expect(featureHorizon({ status: "idea", horizon: "now" })).toBe("now");
-    expect(featureHorizon({ status: "in_progress", horizon: "next" })).toBe("next");
+    expect(featureHorizon({ status: "in_progress", horizon: "next" })).toBe("now");
+    expect(featureHorizon({ status: "in_progress", horizon: "later" })).toBe("now");
     expect(featureHorizon({ status: "considering", horizon: "later" })).toBe("later");
   });
 
@@ -48,10 +49,11 @@ describe("featureHorizon", () => {
     }
   });
 
-  it("keeps a status pinned to each column in that column, except released", () => {
+  it("keeps a status pinned to each column in that column, except released, and a feature being built is always Now (BOS-3632)", () => {
     for (const status of FEATURE_STATUSES) {
       for (const horizon of ["now", "next", "later"] as const) {
-        expect(featureHorizon({ status, horizon }), `status "${status}" pinned to "${horizon}"`).toBe(status === "released" ? "released" : horizon);
+        const expected = status === "released" ? "released" : status === "in_progress" ? "now" : horizon;
+        expect(featureHorizon({ status, horizon }), `status "${status}" pinned to "${horizon}"`).toBe(expected);
       }
     }
   });
