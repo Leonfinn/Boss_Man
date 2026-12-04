@@ -578,4 +578,24 @@ describe("owner figures over the rows shown (BOS-2532, G2)", () => {
     expect(estimate.getAttribute("data-clear-at")).toBe(at);
     expect(estimate.textContent).toContain(new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }));
   });
+
+  it("BOS-3477: the time says which tickets it covers and that the rest of the line has none yet", async () => {
+    const at = new Date(Date.now() + 25 * 60_000).toISOString();
+    const line = { state: "over_capacity", waiting: 3, inQueue: 10, covered: 3, etaMinutes: 25, etaAt: at, lastLandedAt: null, advice: null };
+    serve({ ...calm, waitingCount: 3, lineCount: 10, waiting: [1, 2, 3].map((n) => ({ ...base, ticketId: `w${n}`, ref: `APP-2${n}`, title: `Waiting ${n}`, state: "waiting_for_slot", label: "waiting for a check slot" })), line, clearAt: at, clearTickets: [1, 2, 3].map((n) => ({ ticketId: `w${n}`, ref: `APP-2${n}` })) }, noChecks);
+    render(<MergeQueue companies={[company]} companyId="c1" />);
+    const estimate = await screen.findByText(/are expected to have landed by about/);
+    expect(estimate.textContent).toContain("The 3 Boss Man is checking or merging are expected");
+    expect(estimate.textContent).toContain("The other 7 are still in review or with an agent or you, so no time for those yet.");
+  });
+
+  it("BOS-3477: after estimates that were far off the page gives no time, only the plain verdict", async () => {
+    const at = new Date(Date.now() + 25 * 60_000).toISOString();
+    const line = { state: "over_capacity", waiting: 3, inQueue: 3, covered: 3, unreliable: { count: 10, avgGapMin: 23 }, etaMinutes: null, etaAt: null, lastLandedAt: null, advice: null };
+    serve({ ...calm, waitingCount: 3, waiting: [1, 2, 3].map((n) => ({ ...base, ticketId: `w${n}`, ref: `APP-2${n}`, title: `Waiting ${n}`, state: "waiting_for_slot", label: "waiting for a check slot" })), line, clearAt: at, estimateUnreliable: { count: 10, avgGapMin: 23 } }, noChecks);
+    render(<MergeQueue companies={[company]} companyId="c1" />);
+    const verdict = await screen.findByText("No reliable estimate yet: the last 10 were off by 23 min on average.");
+    expect(verdict.getAttribute("data-clear-at")).toBeNull();
+    expect(screen.queryByText(/expected to have landed/)).toBeNull();
+  });
 });
