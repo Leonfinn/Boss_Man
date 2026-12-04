@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { windowLabel } from "@boss-man/shared";
 import { FundingCards } from "../src/pages/Funding";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -233,5 +234,47 @@ describe("Synthetic quota", () => {
     synthetic({ used: null, limit: null, renewsAt: null });
     expect(await screen.findByText(/Quota unknown/)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+// BOS-3633: Claude Max at 100% for the week still said Fable "runs out Sat 5 Dec 01:21". A used-up week holds every limit of the account.
+describe("a used-up weekly limit (BOS-3633)", () => {
+  const weekReset = new Date(Date.now() + 3_600_000).toISOString();
+  const fableReset = new Date(Date.now() + 20 * 3_600_000).toISOString();
+  const observedAt = new Date().toISOString();
+
+  function stubTwo(weekly: number, usedUpUntil: string | null) {
+    const status = {
+      source: { id: "s1", name: "Claude Max", kind: "subscription", provider: "anthropic", quotaHoldAt: 0.99 },
+      credit: null,
+      quota: [
+        { window: "seven_day", utilization: weekly, resetsAt: weekReset, status: null, overageInUse: false, observedAt },
+        { window: "seven_day_overage_included", utilization: 0.34, resetsAt: fableReset, status: null, overageInUse: false, observedAt },
+      ],
+      windowsSeen: ["seven_day", "seven_day_overage_included"],
+      forecasts: {
+        seven_day: { utilization: weekly, resetsAt: weekReset, perHour: 0.01, runsOutPerHour: null, runsOutAt: null, beforeReset: false, usedUpUntil },
+        seven_day_overage_included: { utilization: 0.34, resetsAt: fableReset, perHour: 0.091, runsOutPerHour: usedUpUntil ? null : 0.091, runsOutAt: usedUpUntil ? null : new Date(Date.now() + 2 * 3_600_000).toISOString(), beforeReset: !usedUpUntil, usedUpUntil },
+      },
+      daily: [],
+      totalSpentMicros: 0,
+      coverage: "all",
+    };
+    stubFetchByUrl({ "/api/funding-sources": [status.source], "/api/funding-sources/s1/status": status, "/api/secrets": [] });
+  }
+
+  it("says the week is used up with its reset, and gives Fable no run-out time", async () => {
+    stubTwo(1, weekReset);
+    render(<FundingCards />);
+    expect(await screen.findByText(/^Used up\. Work on this account is held until it resets /)).toBeTruthy();
+    expect(screen.getByText(/^No run-out time: this account's weekly limit is used up, so work on it is held until that resets /)).toBeTruthy();
+    expect(screen.queryByText(/Runs out about/)).toBeNull();
+  });
+
+  it("still forecasts Fable when the week has room", async () => {
+    stubTwo(0.5, null);
+    render(<FundingCards />);
+    expect(await screen.findByText(/^Runs out about /)).toBeTruthy();
+    expect(screen.queryByText(/Used up\./)).toBeNull();
   });
 });
