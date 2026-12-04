@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+// The clock guard (BOS-3564): on 4 Dec a test's literal future blocked_until date lay in the past and every branch's quick
+// check went red, at a gate the whole team shares. This fails when a test file carries a literal YYYY-MM-DD date in the next
+// 60 days (or today) while the file reads the real clock (Date.now(), a bare new Date()), because that test stops passing on
+// the day the date passes. Fix it the way the ticket says: make the date relative to now (apps/server/test/helpers/today.ts's
+// daysFromToday) or pin the clock (vi.setSystemTime, vi.useFakeTimers, or the test's own now/setNow);
+// or, when the date cannot reach the clock (a text the test only renders), mark it `test-clock-ok: <why>`.
+//
+// A date in a comment, and a `new Date("YYYY-MM-DD…")` (a fixed instant the test means, not "today"), are not counted.
+// Usage: check-test-clock.mjs [--root <dir>] [--today YYYY-MM-DD] [--days N] [--list]
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const DOC = "BOS-3564 and apps/server/test/helpers/today.ts";
+export const WINDOW_DAYS = 60;
+const DAY_MS = 86_400_000;
+const DATE_RE = /20\d{2}-\d{2}-\d{2}/g;
+const PIN_RE = /setSystemTime|useFakeTimers|fakeTimers\s*\(|vi\.setSystemTime|setNow\(/;
+// The real clock, read by a test itself: Date.now(), a bare new Date(). A `now` the test passes in (now: () => clock,
+// buildApp({ now }), openPglite()) is not the real clock either, so a file using it may also be listed as pinned above.
+const CLOCK_RE = /Date\.now\s*\(|new Date\s*\(\s*\)/;
+const MARKER_RE = /test-clock-ok:/;
+
+/** Blanks the insides of // and /* *\/ comments, keeping the newlines, so a date in prose is not read as code. */
+export function stripComments(src) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const d = src[i + 1];
+    if (c === "/" && d === "/") {
+      let j = src.indexOf("\n", i);
+      if (j < 0) j = n;
+      out += " ".repeat(j - i);
+      i = j;
+      continue;
+    }
+    if (c === "/" && d === "*") {
+      let j = src.indexOf("*/", i + 2);
+      j = j < 0 ? n : j + 2;
+      out += src.slice(i, j).replace(/[^\n]/g, " ");
+      i = j;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+/** True for a day that does not exist (`2027-02-30`, a test's "not a real day" input): it can never pass, so never expires. */
+function isImpossibleDay(date) {
+  const [y, m, d] = date.split("-").map(Number);
+  const at = new Date(Date.UTC(y, m - 1, d));
+  return at.getUTCFullYear() !== y || at.getUTCMonth() !== m - 1 || at.getUTCDate() !== d;
+}
+
+/** True when the literal at `index` is a `new Date("…")`/`Date.parse("…")` argument closed on the same line: a fixed instant. */
+function insideFixedDate(code, index) {
+  const lineStart = code.lastIndexOf("\n", index) + 1;
+  const before = code.slice(lineStart, index);
+  const m = /(new Date|Date\.parse)\s*\(\s*["'`]$/.exec(before);
+  if (!m) return false;
+  // The literal ends at its closing quote; only whitespace may come between that quote and the ctor's `)`.
+  const after = code.slice(index + m[0].length + 10);
+  return /^["'`]\s*\)/.test(after);
+}
+
+/**
+ * The hits in one file's source: a literal date today or within the window, in a file that reads the real clock.
+ * @returns {Array<{ line: number, date: string }>}
+ */
+export function scanSource(src, { today, days = WINDOW_DAYS } = {}) {
+  if (PIN_RE.test(src)) return [];
+  if (!CLOCK_RE.test(src)) return [];
+  const from = today.getTime();
+  const to = today.getTime() + days * DAY_MS;
+  const code = stripComments(src);
+  const codeLines = code.split("\n");
+  const sourceLines = src.split("\n");
+  const hits = [];
+  let offset = 0;
+  for (let i = 0; i < codeLines.length; i++) {
+    const line = codeLines[i];
+    // The marker may sit on the line or above it; read the source's line, since the marker is a comment the code view blanks.
+    const marked = MARKER_RE.test(sourceLines[i] ?? "") || (i > 0 && MARKER_RE.test(sourceLines[i - 1] ?? ""));
+    if (!marked) {
+      DATE_RE.lastIndex = 0;
+      let m;
+      while ((m = DATE_RE.exec(line))) {
+        if (isImpossibleDay(m[0])) continue;
+        const at = Date.parse(`${m[0]}T12:00:00Z`);
+        if (Number.isNaN(at) || at < from || at > to) continue;
+        if (insideFixedDate(code, offset + m.index)) continue;
+        hits.push({ line: i + 1, date: m[0] });
+      }
+    }
+    offset += line.length + 1;
+  }
+  return hits;
+}
+
+/** Every test file under root, relative to root with forward slashes (git ls-files when it is a checkout, else a walk). */
+function testFiles(root) {
+  try {
+    return execFileSync("git", ["-C", root, "ls-files", "apps/*/test/**", "packages/*/test/**", "scripts/*.test.*"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+      .split("\n")
+      .filter((f) => f && /\.(ts|tsx|mjs|js)$/.test(f) && !f.includes("/fixtures/"));
+  } catch {
+    // Not a git checkout (the guard's test points the root at a temp folder): walk it instead.
+    const found = [];
+    const walk = (dir) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        const rel = path.relative(root, full).split(path.sep).join("/");
+        if (entry.isDirectory()) {
+          if (entry.name !== "node_modules" && entry.name !== "fixtures" && !entry.name.startsWith(".")) walk(full);
+        } else if (/\.(ts|tsx|mjs|js)$/.test(entry.name) && /(^|\/)test(\/|\.)/.test(rel)) {
+          found.push(rel);
+        }
+      }
+    };
+    walk(root);
+    return found;
+  }
+}
+
+/**
+ * The offending files and lines under root.
+ * @returns {Array<{ file: string, hits: Array<{ line: number, date: string }> }>}
+ */
+export function scanRepo(root, opts = {}) {
+  const out = [];
+  for (const file of testFiles(root)) {
+    let src;
+    try {
+      src = readFileSync(path.join(root, file), "utf8");
+    } catch {
+      continue;
+    }
+    const hits = scanSource(src, opts);
+    if (hits.length) out.push({ file, hits });
+  }
+  return out;
+}
+
+function main(argv) {
+  const args = argv.slice(2);
+  const ri = args.indexOf("--root");
+  const root = ri >= 0 ? args[ri + 1] : path.resolve(HERE, "..");
+  const ti = args.indexOf("--today");
+  const today = ti >= 0 ? new Date(`${args[ti + 1]}T00:00:00Z`) : new Date(new Date().toISOString().slice(0, 10) + "T00:00:00Z");
+  const di = args.indexOf("--days");
+  const days = di >= 0 ? Number(args[di + 1]) : WINDOW_DAYS;
+  const list = args.includes("--list");
+  const bad = scanRepo(root, { today, days });
+  if (list) {
+    for (const { file, hits } of bad) for (const h of hits) console.log(`${file}:${h.line} ${h.date}`);
+    return 0;
+  }
+  if (bad.length === 0) {
+    console.log(`check-test-clock: no test reads the real clock with a literal date within ${days} days of ${today.toISOString().slice(0, 10)}`);
+    return 0;
+  }
+  for (const { file, hits } of bad) {
+    for (const h of hits) console.error(`${file}:${h.line}: the literal date ${h.date} is within ${days} days of today, and this test reads the real clock.`);
+  }
+  console.error(
+    [
+      "",
+      "guard: a test holds a literal date it compares with the real clock (BOS-3564): it passes today and fails on the day the date passes.",
+      "       Make the date relative to now (import { daysFromToday } from \"./helpers/today.js\" for a server test), or pin the clock",
+      "       (vi.useFakeTimers({ toFake: [\"Date\"] }) + vi.setSystemTime(...), or the test's own now/setNow).",
+      "       If the date cannot reach the clock (a text the test only renders), put `test-clock-ok: <why>` on its line or above it.",
+      `       ${DOC}`,
+    ].join("\n"),
+  );
+  return 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = main(process.argv);
+}
