@@ -77,8 +77,20 @@ run && fail "a registry that always fails passed"
 [ "$(wc -l <"$t/args")" -eq 4 ] || fail "expected 4 attempts, got $(wc -l <"$t/args")"
 grep -q "still failed after 4 tries" "$t/out" || fail "the give-up message is missing: $(tail -n 3 "$t/out")"
 
-# The workflow's push goes through the retry.
-grep -q 'scripts/push-image.sh docker buildx build' "$wf" || fail "publish.yml pushes without scripts/push-image.sh"
+# The workflow's push goes through the retry. (The $ in the patterns below is literal workflow text.)
+# shellcheck disable=SC2016
+grep -q '"$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker buildx build' "$wf" || fail "publish.yml pushes without scripts/push-image.sh"
 [ "$(grep -c 'docker buildx build' "$wf")" -eq 1 ] || fail "publish.yml has a buildx build that does not go through scripts/push-image.sh"
+
+# BOS-3497: the push helper comes from the workflow's own commit, not the checkout. The checkout is the commit CI passed,
+# which can predate the helper (exit 127 on 3 Dec 2026). No call may run the checkout's copy, and every helper called from
+# the temp folder must be on the list the "Take the publish helpers" step copies.
+grep -qE '(^|[[:space:]])scripts/push-image\.sh' "$wf" && fail "publish.yml runs the checkout's scripts/push-image.sh, which an older checked-out commit lacks"
+# shellcheck disable=SC2016
+grep -q 'git show "$WORKFLOW_SHA:scripts/$f"' "$wf" || fail "publish.yml does not take its helpers from the workflow's own commit"
+list="$(grep -E '^ *for f in .*; do$' "$wf" | head -n 1)"
+while read -r h; do
+  case " $list " in *" $h"[\ \;]*) ;; *) fail "publish.yml calls publish-tools/scripts/$h but the helper step does not copy it" ;; esac
+done < <(grep -oE 'publish-tools/scripts/[a-z0-9-]+\.sh' "$wf" | sed 's|.*/||' | sort -u)
 
 echo "push-image.test.sh: ok"

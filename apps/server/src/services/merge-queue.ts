@@ -4,7 +4,8 @@
 // the tickets in review, their latest check results, the one open merge card per ticket, and the
 // merges this process is running. Nothing here changes the queue.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
+import { type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss-man/shared";
+import { estimateAccuracy, type EstimateStore } from "./merge-estimates.js";
 import type { Db } from "../db/client.js";
 import { stageLine } from "./check-stage-line.js";
 import { agents, checkJobs, checkResults, checkWorkers, companies, decisions, reviewRequests, runs, ticketDependencies, tickets } from "../db/schema.js";
@@ -312,6 +313,13 @@ export type MergeQueueView = {
   recent: RecentRow[];
   /** BOS-2505: when the last ticket of the line is expected to land (ISO), the same figure as the banner's; null when it can't be told. */
   clearAt?: string | null;
+  /**
+   * BOS-3477: the tickets clearAt counts (running checks, those queued for a slot or seat, those waiting on GitHub); the rest of
+   * the line has no time. The Merge queue page says "the other N have no time yet" from its length, the sweep records the estimate with it.
+   */
+  clearTickets?: Array<{ ticketId: string; ref: string }>;
+  /** BOS-3477: set when the last recorded estimates were off by more than 15 minutes on average: the banner and the page then show no time. */
+  estimateUnreliable?: EstimateUnreliable | null;
   /** How many approved tickets are waiting to merge, not counting running ones (the start hold's figure). */
   waitingCount: number;
   /**
@@ -544,6 +552,8 @@ export function mergeQueueService(
     usualCiWait?: (companyId: string) => Promise<{ ms: number; samples: number } | null>;
     /** BOS-2505: the usual length of a passed merge check (landing-turn-eta.ts usualMergeCheck); null with too few. */
     usualMergeCheck?: (companyId: string) => Promise<{ ms: number; samples: number } | null>;
+    /** BOS-3477: the recorded estimates against what really landed (merge-estimates.ts); absent: the time is always shown. */
+    estimates?: (companyId: string) => Promise<EstimateStore>;
     now?: () => Date;
   },
 ) {
@@ -1118,7 +1128,11 @@ export function mergeQueueService(
       });
       // BOS-3247: the open faults that mean merges are not moving; the banner and the jam alert read them through this one verdict.
       const faults = await openLineFaults(db, companyId, t).catch(() => []);
-      const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, faults });
+      // BOS-3477: the tickets that time counts, and whether the last recorded estimates were close enough to show it.
+      const refOfId = (id: string) => waiting.find((w) => w.ticketId === id)?.ref ?? running.find((r) => r.ticketId === id)?.ref ?? waiting.find((w) => w.ticketId === id)?.title ?? id.slice(0, 8);
+      const clearTickets = clearAt === null ? [] : [...mergeRunning.map((r) => r.ticketId), ...waiting.filter((w) => w.actor === "system" && !w.decisionId && (w.state === "waiting_for_check_capacity" || w.state === "waiting_for_seat" || w.state === "waiting_for_slot")).map((w) => w.ticketId), ...ciWait.keys()].map((ticketId) => ({ ticketId, ref: refOfId(ticketId) }));
+      const estimateUnreliable = clearAt !== null && deps.estimates ? estimateAccuracy(await deps.estimates(companyId).catch(() => ({ open: null, settled: [] }))).unreliable : null;
+      const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults });
       // R47: only read the landings when there is no limit, so a company with the brake on pays nothing.
       const landed = company?.brakeLimit == null ? (await mergeQueueQueries.landedSince(db, companyId, new Date(t.getTime() - 24 * 3_600_000))).map((r) => r.at.getTime()) : [];
       const brakeOff = startBrakeOff({ brakeLimit: company?.brakeLimit ?? null, waiting, landed, now: t });
@@ -1141,6 +1155,8 @@ export function mergeQueueService(
         line,
         /** BOS-2505: when the last ticket of the line is expected to land (ISO); the figure the banner gives too. Null when it can't be told or the line is empty. */
         clearAt: clearAt === null ? null : new Date(clearAt).toISOString(),
+        clearTickets,
+        ...(estimateUnreliable ? { estimateUnreliable } : {}),
         ...(landingTurns.length ? { landingTurns } : {}),
         ...(await (async () => {
           const windows = await companyReleaseWindows(db, companyId, t).catch(() => []);

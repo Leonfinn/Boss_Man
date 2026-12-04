@@ -467,6 +467,20 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     );
     return { outcome: "conflicts", delivered, detail: m };
   }
+  // BOS-3481: the ticket's branch is already inside the default branch, so this merge brings in nothing. It must never be
+  // recorded as merged with the default branch's current head (another ticket's commit), which would close the ticket with
+  // none of its code landed (BOS-3377, 3 Dec). Ticket-head-on-main with the passed head was recorded earlier (recordLanded);
+  // what reaches here is a branch that adds nothing while the copy's HEAD holds the work (a reopened ticket's fix on another
+  // branch), or a branch that was never worked on.
+  if (m.status === "already_merged") {
+    const branch = t.branch ?? `bossman/${t.id}`;
+    const where = changed?.unsynced ? ` The runner says: ${changed.unsynced}.` : "";
+    const line = `Not merged: the ticket's branch ${branch} has no commits beyond ${defaultBranch}: nothing to merge.`;
+    await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: `${line} Nothing was recorded as merged; the ticket went back to its assignee.`, detail: { unsynced: changed?.unsynced ?? null } });
+    const delivered = await sendBack(`The review was approved, but ${line}${where} If your fix is committed on another branch, put it on the ticket's branch (git branch -f ${branch} HEAD, then git switch ${branch}), then move the ticket back to review. If there is no new work, say so on the ticket.`, "branch has nothing beyond main", `the ticket's branch ${branch} has no commits beyond ${defaultBranch}, so nothing was merged`);
+    await keepBounce(`Boss Man sent this back before merging: ${line}${where}`);
+    return { outcome: "empty", delivered, detail: { ...m, note: `${line}${where}` } };
+  }
   if (m.status === "pushed" && pr) {
     let opened;
     try {

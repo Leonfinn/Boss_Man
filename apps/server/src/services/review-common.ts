@@ -154,6 +154,8 @@ export function landingText(r: { outcome: string; detail?: unknown }, ctx: { bra
         ? `Approved, but not merged: Boss Man couldn't check whether the branch carries other tickets' unmerged work (${d.unchecked}), so it didn't merge. The ticket stays in review; approving it again tries the check again.`
         : `Approved, but not merged: its branch also carries unapproved work from ${(d.carried ?? []).map((c) => `"${c.title}"`).join(", ")}. That ticket must merge first; the ticket stays in review.`;
     case "empty":
+      // BOS-3481: a branch already inside the default branch carries its own line (merge-attempt.ts).
+      if (d.note) return `Approved, but not merged: ${d.note} ${back} to put the work on the ticket's branch.`;
       return `Approved, but not closed: nothing in the repository changed. ${back} to make the change, or to mark the ticket as not needing code.`;
     case "verify_failed":
       if ((d as { ci?: string }).ci === "failed") {

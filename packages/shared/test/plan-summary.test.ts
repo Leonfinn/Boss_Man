@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { OWNER_SUMMARY_MAX_CHARS, ownerSummaryOf, planSummaryCheck } from "../src/plan-summary.js";
+import { OUTCOME_BLOCK_FIRST_LINES, OUTCOME_SKILL, OWNER_SUMMARY_MAX_CHARS, outcomeLineOf, ownerSummaryOf, planSummaryCheck } from "../src/plan-summary.js";
 
 const TITLE = "Stuck-work ledger: job heartbeats and a watcher";
 const GOOD = "Stuck jobs are noticed within a minute and the person who can fix them is woken. You will see one plain card per stuck job instead of finding it hours later.";
@@ -70,9 +70,51 @@ describe("ownerSummaryOf (BOS-3339)", () => {
   });
 });
 
+describe("outcomeLineOf (BOS-3491)", () => {
+  it("reads the line in its usual shapes, and tells an empty line from a missing one", () => {
+    for (const line of ["Outcome: When this works, the owner X.", "**Outcome:** When this works, the owner X.", "**Outcome**: When this works, the owner X.", "- Outcome: When this works, the owner X.", "### Outcome: When this works, the owner X.", "  outcome : When this works, the owner X."]) {
+      expect(outcomeLineOf(`For the owner: ${GOOD}\n\n## Outcome check\n${line}`), line).toBe("When this works, the owner X.");
+    }
+    expect(outcomeLineOf("Outcome:")).toBe("");
+    expect(outcomeLineOf("**Outcome:**  ")).toBe("");
+  });
+
+  it("does not take the block's heading, a plural, or the word inside a sentence for the line", () => {
+    for (const plan of ["## Outcome check\nWhen this works, the owner X.", "Outcomes: many", "Outcome-first design: done", "The outcome: better", "1. Outcome: in a step", null]) {
+      expect(outcomeLineOf(plan), String(plan)).toBeNull();
+    }
+  });
+});
+
 describe("planSummaryCheck (both plan doors)", () => {
+  const OUTCOME = "Outcome: When this works, the owner hears of a stuck job within a minute.";
   it("gives the summary to store on a good plan", () => {
-    expect(planSummaryCheck(`For the owner: ${GOOD}`, TITLE, "call submit_plan again")).toEqual({ ok: true, summary: GOOD });
+    expect(planSummaryCheck(`For the owner: ${GOOD}\n\n${OUTCOME}`, TITLE, "call submit_plan again")).toEqual({ ok: true, summary: GOOD });
+  });
+
+  it("takes the short form for a change the owner does not see (BOS-3491)", () => {
+    expect(planSummaryCheck(`For the owner: ${GOOD}\n\nOutcome: no visible change\n\n1. Rename it.`, TITLE, "again")).toEqual({ ok: true, summary: GOOD });
+  });
+
+  it("ends the summary at an Outcome line with no blank line before it, so the card's words stay the summary", () => {
+    expect(planSummaryCheck(`For the owner: ${GOOD}\n${OUTCOME}`, TITLE, "again")).toEqual({ ok: true, summary: GOOD });
+  });
+
+  it("refuses a good summary with no Outcome line, or an empty one, naming the skill and the block's first two lines (BOS-3491)", () => {
+    const r = planSummaryCheck(`For the owner: ${GOOD}\n\n1. Add a column.`, TITLE, "call submit_plan again");
+    expect(r).toMatchObject({ ok: false, missing: "outcome" });
+    if (r.ok) return;
+    expect(r.refusal).toContain('no line starting "Outcome:"');
+    expect(r.refusal).toContain(`the ${OUTCOME_SKILL} skill`);
+    expect(r.refusal).toContain(OUTCOME_BLOCK_FIRST_LINES.join("\n"));
+    expect(OUTCOME_BLOCK_FIRST_LINES).toEqual(["## Outcome check", "Outcome: When this works, the owner …"]);
+    expect(r.refusal).toContain("call submit_plan again");
+    const empty = planSummaryCheck(`For the owner: ${GOOD}\n\nOutcome:\n\n1. Add a column.`, TITLE, "again");
+    expect(empty).toMatchObject({ ok: false, missing: "outcome", refusal: expect.stringContaining('the "Outcome:" line is empty') });
+  });
+
+  it("asks for the summary first when both are missing", () => {
+    expect(planSummaryCheck("1. Add a column.", TITLE, "again")).toMatchObject({ ok: false, missing: "summary" });
   });
 
   it("gives a refusal that names the problem, the format and how to present again", () => {

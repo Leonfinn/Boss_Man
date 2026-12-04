@@ -78,6 +78,16 @@ const unpriced: FundingStatus = {
   whoUsedIt: { days: 7, totalTokens: 4_200_000, totalMicros: 0, agents: [{ id: "a", name: "Freddy", tokens: 4_200_000, costMicros: 0, share: 1, engagement: false }], projects: [] },
 } as unknown as FundingStatus;
 
+// The live shape (BOS-3377 round 3): 28 runs on the owner's exact model name, tokens recorded, no cost rows (so Who used
+// it is empty). The card must name the model and cost-not-counted, and "Who used it" must not say "Not used".
+const liveUnpriced: FundingStatus = {
+  ...base,
+  source: { id: "s3", name: "Ollama", kind: "subscription", provider: "ollama" },
+  totalSpentMicros: 0,
+  unpricedRuns: { runs: 28, models: ["ollama-cloud/kimi-k3.1-pro"], tokens: 104_000 },
+  whoUsedIt: { days: 7, totalTokens: 0, totalMicros: 0, agents: [], projects: [], bossCalls: [] },
+} as unknown as FundingStatus;
+
 const priced: FundingStatus = {
   ...base,
   source: { id: "s2", name: "Ollama Pro", kind: "subscription", provider: "ollama" },
@@ -103,6 +113,7 @@ const read = () => {
   };
   return {
     text: card.innerText,
+    allText: card.textContent ?? "",
     unpricedText: unpricedLine?.textContent ?? null,
     unpricedInside: inside(unpricedLine),
     unpricedHeight: unpricedLine?.getBoundingClientRect().height ?? 0,
@@ -147,6 +158,26 @@ describe.skipIf(!browser)("funding card with an unpriced provider, in a real bro
         expect(got.unpricedText).toBeNull();
         expect(got.bigInside).toBe(true);
         expect(got.overflow).toBeLessThanOrEqual(1);
+      } finally {
+        await p.close();
+      }
+    });
+  }
+
+  for (const d of devices.slice(0, 3)) {
+    it(`${d.name}: the live shape (28 runs on ollama-cloud/kimi-k3.1-pro) names the model and does not say 'Not used'`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await p.setContent(page(liveUnpriced), { waitUntil: "load" });
+        const got = await p.evaluate(read);
+        expect(got.unpricedText).toMatch(/28 runs, no price known for ollama-cloud\/kimi-k3\.1-pro: cost not counted/);
+        expect(got.allText).not.toContain("Not used in the last 7 days");
+        expect(got.allText).toMatch(/in the last 7 days, but no cost recorded for them/);
+        expect(got.text).not.toMatch(/\$0\.00 of \$[0-9,.]+ left/);
+        expect(got.unpricedInside).toBe(true);
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        const path = await shotPath(`live-${d.name}`);
+        if (path) await p.screenshot({ path, fullPage: true });
       } finally {
         await p.close();
       }
