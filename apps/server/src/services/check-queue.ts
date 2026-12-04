@@ -361,7 +361,7 @@ export function checkQueue(db: Db) {
   }
 
   /** Why a queued job of a ticket waiting for its train seat is not in the serving order (BOS-1504). */
-  const TRAIN_HELD = "waiting for a seat in the merge train";
+  const TRAIN_HELD = "waiting for a place in the merge line";
 
   /** The serving order, and the queued jobs the merge train holds back (BOS-1504); the rest left out are a red main's. */
   async function serving(now = new Date(), trainFirst = true): Promise<{ order: CheckJob[]; trainHeld: Set<string> }> {
@@ -507,7 +507,7 @@ export function checkQueue(db: Db) {
   async function moveSeatWaiter(companyId: string, ticketId: string, by: string, reason?: string, now = new Date()): Promise<boolean> {
     const [t] = await db.select({ projectId: tickets.projectId }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, companyId)));
     if (!t || !retierWaiting(t.projectId, ticketId, 0)) return false;
-    await record(db, { companyId, ticketId, kind: "reorganised", summary: `${by} moved this merge to the front of the merge train${reason ? `: ${reason}` : ""}`, detail: { by, reason: reason ?? null, where: "train" }, at: now });
+    await record(db, { companyId, ticketId, kind: "reorganised", summary: `${by} moved this merge to the front of the merge line${reason ? `: ${reason}` : ""}`, detail: { by, reason: reason ?? null, where: "train" }, at: now });
     return true;
   }
 
@@ -896,7 +896,7 @@ export function checkQueue(db: Db) {
     const rows = [
       ...runningJobs.map((r) => row(r.job, null, null)),
       ...order.map((j, i) => row(j, i + 1, waitWhy ? waitWhy(j) : full ? `all ${limit} check ${limit === 1 ? "slot is" : "slots are"} busy` : null)),
-      ...held.map((j) => row(j, null, served.trainHeld.has(j.id) ? `${TRAIN_HELD}, so this merge check waits until the ticket is seated` : "main is red, so this merge check waits until main is fixed")),
+      ...held.map((j) => row(j, null, served.trainHeld.has(j.id) ? `${TRAIN_HELD}, so this merge check waits until the ticket has one` : "main is red, so this merge check waits until main is fixed")),
     ];
     // BOS-1938: the last few finished checks that are not merge checks (the Merges tab lists those), with their stage line.
     const doneRows = await db
@@ -959,7 +959,7 @@ export function checkQueue(db: Db) {
   const laneAge = () => laneAgeMinutes(db);
   async function setLaneAge(minutes: number): Promise<void> {
     const value = readLaneAgeMinutes(minutes);
-    if (value !== minutes) throw new Error("The background lane wait must be a whole number of minutes from 0 to 1440.");
+    if (value !== minutes) throw new Error("The wait for background checks must be a whole number of minutes from 0 to 1440.");
     await db.insert(settings).values({ key: BACKGROUND_LANE_AGE_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
     setTrainLaneAge(value * 60_000);
   }
