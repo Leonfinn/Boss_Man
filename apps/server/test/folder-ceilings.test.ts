@@ -12,7 +12,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions } from "../src/db/schema.js";
 import { alertClearing } from "../src/services/alert-clearing.js";
-import { diskBreakdown } from "../src/services/disk-breakdown.js";
+import { diskBreakdown, folderLabel } from "../src/services/disk-breakdown.js";
 import { flagOf, growthRun, nextWatch, readRaised, trackFolders, type DayParts, type FolderWatch } from "../src/services/folder-ceilings.js";
 
 const GB = 1024 ** 3;
@@ -23,6 +23,10 @@ describe("the ceilings in code (packages/shared/src/folder-ceilings.ts)", () => 
     expect(Object.keys(FOLDER_CEILINGS).sort()).toEqual([...FOLDER_KEYS].sort());
     for (const key of FOLDER_KEYS) {
       expect(FOLDER_CEILINGS[key].note.length, key).toBeGreaterThan(10);
+      // The card must name every folder it measures (a key with no label would show as its raw key).
+      expect(folderLabel(key), `${key} has no label on the card`).not.toBe(key);
+      // A ceiling is a number or an explicit null with its reason: never left out.
+      expect(FOLDER_CEILINGS[key].ceilingBytes === null || FOLDER_CEILINGS[key].ceilingBytes! > 0, key).toBe(true);
     }
   });
 
