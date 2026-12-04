@@ -31,6 +31,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { idleReason, isWorkingNow } from "../idle-reason";
 import { BlockGroups } from "../components/BlockGroups";
 import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
@@ -774,6 +775,13 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
           )}
         </span>
       )}
+      {/* BOS-3527: an In progress card with no run going says so, plainly; the pulsing "working" line below is only for a live run. The cases above and the quota/check/stuck notes already say why. */}
+      {t.systemState === "in_progress" && !isWorkingNow(t) && !t.wipExempt && !t.quotaHeldUntil && !t.ownCheck && !t.looksStuck && !t.recurring && !t.waitingOnOwner && (
+        <span className="state-line" data-testid="board-idle-note">
+          <span className="ico" aria-hidden="true">○</span>
+          <span>Nobody is working on it now: {idleReason(t, (n) => ticketRef(prefix, n) ?? `#${n}`)}.</span>
+        </span>
+      )}
       {t.nextUp && t.systemState === "ready" && (
         <span className="state-line" data-testid="board-next-up-note">
           <span className="ico" aria-hidden="true">→</span>
@@ -1092,6 +1100,11 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     blocked: lanes.filter((l) => l.col.systemState === "blocked" && !l.liveCheck && !l.parkedUntil).reduce((n, l) => n + l.tickets.filter(passes).length, 0) + ownerWaitingIn("blocked").filter((t) => blockBucket(t, nowMs) === "waiting").length,
     parkedUntil: lanes.find((l) => l.parkedUntil)?.tickets.filter(passes).length ?? 0,
   };
+  // BOS-3527: the green pulse counts tickets with a live run now (their `working` list, as on the cards); the other In progress tickets list with why nothing runs.
+  const workingNow = new Set(cols.flatMap((c) => c.tickets.filter((t) => isWorkingNow(t) && passes(t)).map((t) => t.id))).size;
+  const idleInProgress = (progressCol?.tickets ?? [])
+    .filter((t) => !isWorkingNow(t) && !t.waitingOnOwner && !t.recurring && !t.ownCheck && passes(t))
+    .map((t) => ({ id: t.id, ref: t.number ? ticketRef(filterCompany?.ticketPrefix, t.number) : null, title: t.title, reason: idleReason(t, (n) => ticketRef(filterCompany?.ticketPrefix, n) ?? `#${n}`) }));
   // BOS-1910: every shown card the watchdog has handed on, in lane order; the strip links to the first.
   const stuckCards = lanes.flatMap((l) => l.tickets.filter((t) => t.looksStuck && passes(t)));
   const standingTargets = { inProgress: progressCol ? `lane-${progressCol.id}` : undefined, nextUp: readyCol ? `lane-${readyCol.id}` : undefined, beingChecked: "lane-being-checked", waitingGoLive: "lane-live-check", watching: "lane-live-check", blocked: blockedCol ? `lane-${blockedCol.id}` : undefined, parkedUntil: "lane-parked-until" };
@@ -1410,7 +1423,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         </div>
       </div>
       {selecting && view !== "features" && <BulkBar count={selected.size} agents={company?.agents ?? []} busy={bulkBusy} result={bulkResult} onRun={(a) => void runBulk(a)} onClear={() => { setSelected(new Set()); setBulkResult(null); lastPicked.current = null; }} />}
-      {board.data && view !== "features" && <WorkStands counts={standing} targets={standingTargets} stuck={stuckCards.length} stuckTicketId={stuckCards[0]?.id} onShowStuck={() => setFilter({ stuckOnly: true })} />}
+      {board.data && view !== "features" && <WorkStands counts={standing} working={workingNow} idle={idleInProgress} targets={standingTargets} stuck={stuckCards.length} stuckTicketId={stuckCards[0]?.id} onShowStuck={() => setFilter({ stuckOnly: true })} />}
       {board.data && view !== "features" && (
         <p style={{ margin: "4px 0 0" }}>
           <GuideLink slug="board-and-decisions">How the board works</GuideLink>

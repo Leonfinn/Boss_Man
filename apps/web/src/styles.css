@@ -396,6 +396,12 @@ p { margin: 0; }
 .standing-item.working { background: var(--green-soft); color: var(--green-ink); }
 .standing-item.working .standing-icon { animation: pulse 1.6s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .standing-item.working .standing-icon { animation: none; } }
+/* BOS-3527: nothing running: the pill and the "in progress, nobody on them" button are plain, no green, no pulse. */
+.standing-item.working.idle, .standing-item.inProgress.plain { background: var(--panel-soft, rgba(127, 127, 127, 0.12)); color: var(--head); }
+.standing-item.working.idle .standing-icon { animation: none; }
+.standing-item.inProgress.plain { border: 0; font: inherit; font-size: 13px; cursor: pointer; }
+.standing-idle { display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
+.standing-idle-list { margin: 0; padding: 0 0 0 18px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .standing-item.inProgress:not(:has(.standing-icon)) { background: var(--panel-soft, rgba(127, 127, 127, 0.12)); color: var(--head); }
 .standing-quiet { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; padding: 0 12px; border: 1px dashed var(--line-strong); border-radius: 20px; }
 .standing-quiet-title { font-size: 12px; color: var(--muted); margin-right: 8px; }

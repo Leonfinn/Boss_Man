@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WATCH_WORDS } from "@boss-man/shared";
 import type { Company } from "../src/api";
@@ -127,6 +127,12 @@ describe("one count phrase, one number (BOS-3043)", () => {
     expect(note.textContent).toContain('2 left out of "in progress" above');
     expect(screen.getByText(/Not counted in "in progress": plan with owner/)).toBeTruthy();
     expect(screen.getByText(/right now\. Not counted in "in progress"\./)).toBeTruthy();
-    expect(screen.getByTestId("standing-inProgress").textContent).toContain("2 in progress");
+    // BOS-3527: no card has a run going, so the strip says nobody is on them (plain), and lists each with its reason.
+    expect(screen.getByTestId("standing-working").textContent).toContain("Nobody working now");
+    expect(screen.getByTestId("standing-inProgress").textContent).toMatch(/in progress, nobody on them now/);
+    fireEvent.click(screen.getByTestId("standing-inProgress"));
+    const list = screen.getByTestId("standing-idle-list").textContent ?? "";
+    expect(list).toContain("waiting on a plan approval");
+    expect(list).toContain("agent busy on");
   });
 });
