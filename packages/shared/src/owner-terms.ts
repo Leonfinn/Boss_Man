@@ -64,6 +64,27 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\brebuild leftovers\b/i,
   },
   {
+    // BOS-3455: the last line of a figures card whose parts add up to a total (the Server health disk card first).
+    id: "not-itemised",
+    term: "Not itemised",
+    meaning: "The part of a total that the lines above it do not break down. It is the total minus those lines, so the lines and this one always add up to the total. On the disk card it holds the host's own files, other apps on the disk and anything Boss Man does not measure yet.",
+    pattern: /\bnot itemised\b/i,
+  },
+  {
+    // BOS-3455: a part of the Server health disk card.
+    id: "reserved-by-the-filesystem",
+    term: "Reserved by the filesystem",
+    meaning: "Space the disk keeps back for the system administrator, usually about 5% of an ext4 disk. No file uses it, but nothing else can either, so the disk's used figure counts it.",
+    pattern: /\breserved by the filesystem\b/i,
+  },
+  {
+    // BOS-3455: the leftover line of a figures card when its parts come to more than its total.
+    id: "overlap",
+    term: "Overlap",
+    meaning: "How much the lines of a figures card add up to more than the total above them. It happens when the lines were read at different times, or when two of them count the same thing.",
+    pattern: /^overlap$/i,
+  },
+  {
     // BOS-2965, BOS-3160: the live half of the Watching lane, never the lane's total.
     id: "checking-live",
     term: "Checking live",
@@ -136,7 +157,7 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bpermission second opinion\b/i,
   },
   {
-    // BOS-3428: the token figures count cached tokens too; the owner meets the words on the Dashboard and the spend page.
+    // BOS-3425, BOS-3428: the token figures count cached tokens too; the owner meets the words on the Funding page, the Dashboard and the spend page.
     id: "cached-read",
     term: "Cached read",
     meaning: "Prompt text a run re-reads from the model's cache instead of sending again. On a long run it is most of the tokens, so leaving it out makes the total look far too small.",

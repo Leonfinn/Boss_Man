@@ -191,11 +191,15 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
   if (!wanted.length) return [];
   const have = new Set((await openTies(db, t.id)).map((o) => o.criterion));
   const ref = ticketRef(prefix, t.number) ?? `"${t.title}"`;
+  // BOS-3503: a criterion an open ticket already carries (a followUps ticket of this build, or one waiting on it) gets no check.
+  const carriers = await openCheckersOf(db, t.id, wanted.filter((i) => !have.has(i + 1)).map((i) => criterionText(criteria[i]!)));
   const made: LongWatchCheck[] = [];
   for (const i of wanted) {
     const n = i + 1;
     if (have.has(n)) continue;
     const text = criterionText(criteria[i]!);
+    const carrier = carriers.find((c) => c.criterion === text);
+    if (carrier && (await tieToCarrier(db, { build: t, criterion: n, text, carrier, byAgentId: opts.byAgentId }))) continue;
     const phrase = watchPhrase(text) ?? "checked after merge";
     // BOS-2855: an open check for the same event takes this criterion too, so one reading isn't paid for twice.
     const key = eventKey(text);
@@ -228,6 +232,31 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
     made.push({ id: c.id, ref: checkRef, criterion: n, phrase, ...(merged ? { afterMerge: true } : {}) });
   }
   return made;
+}
+
+/**
+ * BOS-3503: the build's criterion `n` is already carried by an open ticket (openCheckersOf: a followUps ticket of the
+ * build, or one waiting on it), so no check ticket is opened for it. BOS-3119's close handed criterion 4 to BOS-3495,
+ * and its merge then opened BOS-3498 for the same check: the CEO cancelled two of the three. This is BOS-3389's rule in
+ * the other order (there the check existed first and the follow-up was skipped).
+ *
+ * The carrier is tied to the criterion with a check_ticket_links row (appended false: the criterion was already its
+ * own, as in foldFollowUpIntoCheck), so its own verdict on that criterion is written back here when it closes
+ * (reportFoldedChecks runs on every close) and a merged build can close at go-live with the tie (closableChecks), as it
+ * would with the check that was not opened. Without the tie the build would sit in Watching on a criterion nothing
+ * reports. A line on the build's note and history names the carrier; it holds no pass or fail word. False when the
+ * carrier's own criteria no longer hold the text (read again here): the caller then opens the check as before.
+ */
+async function tieToCarrier(db: Db, x: { build: typeof tickets.$inferSelect; criterion: number; text: string; carrier: OpenChecker; byAgentId: string | null }): Promise<boolean> {
+  const [c] = await db.select({ criteria: tickets.acceptanceCriteria }).from(tickets).where(eq(tickets.id, x.carrier.id));
+  const own = c ? readCriteria(c.criteria).findIndex((k) => mentionsCriterion(x.text, criterionText(k))) + 1 : 0;
+  if (own < 1) return false;
+  await db.insert(checkTicketLinks).values({ checkTicketId: x.carrier.id, ownCriterion: own, ticketId: x.build.id, criterion: x.criterion, appended: false }).onConflictDoNothing();
+  const line = `No check ticket opened for criterion ${x.criterion}: open ticket ${x.carrier.ref} (#/tickets/${x.carrier.id}) already carries it (${x.carrier.how}), and its result on it is written here when it closes`;
+  const [now] = await db.select({ note: tickets.stateNote }).from(tickets).where(eq(tickets.id, x.build.id));
+  await db.update(tickets).set({ stateNote: appendLine(now?.note ?? null, line) }).where(eq(tickets.id, x.build.id));
+  await record(db, { companyId: x.build.companyId, ticketId: x.build.id, agentId: x.byAgentId, kind: "after_merge_check", summary: `${line} ("${x.text}").`, detail: { criterion: x.criterion, checkerTicketId: x.carrier.id, ownCriterion: own } });
+  return true;
 }
 
 /**

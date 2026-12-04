@@ -179,7 +179,7 @@ describe("Synthetic quota", () => {
     const day = new Date().toISOString().slice(0, 10);
     synthetic(
       { used: 5170, limit: 10_000, renewsAt: null, measure: "weekly" },
-      { daily: [{ day, runs: 2, inputTokens: 30_000, outputTokens: 12_000, costMicros: 0 }], totalSpentMicros: 0 },
+      { daily: [{ day, runs: 2, tokens: { total: 42_000, input: 30_000, output: 12_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 30_000, outputTokens: 12_000, costMicros: 0 }], totalSpentMicros: 0 },
     );
     expect(await screen.findByText(/Last 7 days, tokens per day/)).toBeTruthy();
     expect(screen.queryByText(/Last 7 days, spend per day/)).toBeNull();

@@ -1,5 +1,5 @@
 {
-  "id": "6effc2d2-91a8-4053-aace-fe3cf2df2cbc",
+  "id": "98edfe3c-4d2c-42f4-9679-89e453907d5c",
   "prevId": "ef6c2df9-b99f-4b60-a32d-21e4d9e2736c",
   "version": "7",
   "dialect": "postgresql",
@@ -2444,7 +2444,7 @@
           "type": "jsonb",
           "primaryKey": false,
           "notNull": true,
-          "default": "'{\"enabled\":true,\"recordOnly\":false,\"unassignedMinutes\":15,\"inProgressHours\":2,\"reviewHours\":2,\"blockedHours\":8,\"blockedUntilGraceHours\":2,\"ownerDecisionHours\":8,\"reviewBounces\":2,\"maxSnoozeHours\":48,\"maxSmRunsPerHour\":4,\"maxNudgesPerHour\":12,\"alertMinutes\":30,\"maxCeoAlertsPerHour\":6,\"progressContract\":true,\"silentSteerMinutes\":30,\"silentFlagMinutes\":60,\"unprovenHours\":2,\"idleAgentMinutes\":15,\"spareCapacityMinutes\":20}'::jsonb"
+          "default": "'{\"enabled\":true,\"recordOnly\":false,\"fixedSteps\":true,\"unassignedMinutes\":15,\"inProgressHours\":2,\"reviewHours\":2,\"blockedHours\":8,\"blockedUntilGraceHours\":2,\"ownerDecisionHours\":8,\"reviewBounces\":2,\"maxSnoozeHours\":48,\"maxSmRunsPerHour\":4,\"maxNudgesPerHour\":12,\"alertMinutes\":30,\"maxCeoAlertsPerHour\":6,\"progressContract\":true,\"silentSteerMinutes\":30,\"silentFlagMinutes\":60,\"unprovenHours\":2,\"idleAgentMinutes\":15,\"spareCapacityMinutes\":20}'::jsonb"
         },
         "watchdog_tripped_at": {
           "name": "watchdog_tripped_at",
@@ -5313,18 +5313,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
-        },
-        "signin_state": {
-          "name": "signin_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "signin_checked_at": {
-          "name": "signin_checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_at": {
           "name": "created_at",
@@ -15176,8 +15164,7 @@
         "gateway",
         "openrouter",
         "ollama",
-        "synthetic",
-        "google"
+        "synthetic"
       ]
     },
     "public.quota_overage_mode": {

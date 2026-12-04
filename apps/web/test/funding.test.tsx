@@ -116,7 +116,7 @@ describe("unpriced provider on the funding card", () => {
     quota: [],
     windowsSeen: [],
     forecasts: {},
-    daily: [{ day: "2026-12-02", runs: 3, inputTokens: 9000, outputTokens: 1000, costMicros: 0 }],
+    daily: [{ day: "2026-12-02", runs: 3, tokens: { total: 10_000, input: 9000, output: 1000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 9000, outputTokens: 1000, costMicros: 0 }],
     byCompany: [],
     totalSpentMicros: 0,
     coverage: "boss_man_runs_only",
@@ -140,7 +140,7 @@ describe("unpriced provider on the funding card", () => {
       source: { id: "s2", name: "Ollama Pro", kind: "subscription", provider: "ollama" },
       totalSpentMicros: 4_250_000,
       unpricedRuns: { runs: 0, models: [], tokens: 0 },
-      whoUsedIt: { days: 7, totalTokens: 10_000, totalMicros: 4_250_000, agents: [{ id: "a", name: "Freddy", tokens: 10_000, costMicros: 4_250_000, share: 1, engagement: false }], projects: [] },
+      whoUsedIt: { days: 7, totalTokens: { total: 10_000, input: 9000, output: 1000, cacheRead: 0, cacheWrite: 0 }, totalMicros: 4_250_000, agents: [{ id: "a", name: "Freddy", tokens: { total: 10_000, input: 9000, output: 1000, cacheRead: 0, cacheWrite: 0 }, costMicros: 4_250_000, share: 1, engagement: false }], projects: [] },
     });
     expect(await screen.findByText("$4.25")).toBeTruthy();
     expect(screen.getByText(/spent through Boss Man on Ollama Cloud/)).toBeTruthy();

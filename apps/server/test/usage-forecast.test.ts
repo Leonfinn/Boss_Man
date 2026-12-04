@@ -152,16 +152,16 @@ describe("limit estimate and daily use (R78)", () => {
     try {
       const max = (await c.req("GET", `/api/funding-sources/${c.sub.id}/status?tz=UTC`)).json();
       expect(max.daily.at(-1)).toMatchObject({ runs: 1, inputTokens: 100, outputTokens: 10 });
-      expect(max.byCompany).toEqual([expect.objectContaining({ runs: 1, tokens: 110 })]);
+      expect(max.byCompany).toEqual([expect.objectContaining({ runs: 1, tokens: expect.objectContaining({ total: 110 }) })]);
       // The run nothing records is told apart, not added to the configured account's bars.
-      expect(max.notRecorded).toEqual({ runs: 1, tokens: 330 });
+      expect(max.notRecorded).toEqual({ runs: 1, tokens: expect.objectContaining({ total: 330 }) });
       expect(max.timeZone).toBe("UTC");
 
       const two = (await c.req("GET", `/api/funding-sources/${max2.id}/status?tz=UTC`)).json();
       expect(two.daily.at(-1)).toMatchObject({ runs: 3, inputTokens: 10_700, outputTokens: 1070 });
-      expect(two.byCompany).toEqual([expect.objectContaining({ runs: 3, tokens: 11_770 })]);
+      expect(two.byCompany).toEqual([expect.objectContaining({ runs: 3, tokens: expect.objectContaining({ total: 11_770 }) })]);
       // No agent is set to Claude Max 2, so no run is left unrecorded there.
-      expect(two.notRecorded).toEqual({ runs: 0, tokens: 0 });
+      expect(two.notRecorded).toEqual({ runs: 0, tokens: expect.objectContaining({ total: 0 }) });
     } finally {
       vi.useRealTimers();
     }

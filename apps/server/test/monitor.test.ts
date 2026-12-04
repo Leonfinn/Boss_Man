@@ -53,7 +53,7 @@ const working = async () => {
   await ctx.work.updateTicket(t.id, { state: "in_progress" });
   return t;
 };
-const schedule = (c: Client, ticketId: string, extra: Record<string, unknown> = {}) => c.callTool({ name: "schedule_check", arguments: { ticketId, note: "CI on the PR", inMinutes: 30, ...extra } });
+const schedule = (c: Client, ticketId: string, extra: Record<string, unknown> = {}) => c.callTool({ name: "schedule_check", arguments: { ticketId, note: "CI on the PR", inMinutes: 30, outside: "the CI service is outside Boss Man", ...extra } });
 /** Makes the monitor due now. */
 const due = (id: string) => ctx.db.update(tickets).set({ monitorAt: new Date(Date.now() - 1000) }).where(eq(tickets.id, id));
 
@@ -80,7 +80,7 @@ describe("schedule_check", () => {
   it("refuses a past time and a ticket that is not in progress or review", async () => {
     const t = await working();
     const me = await agent(ctx.co.ceo.id);
-    const past = await me.callTool({ name: "schedule_check", arguments: { ticketId: t.id, note: "x", at: new Date(Date.now() - 60_000).toISOString() } });
+    const past = await me.callTool({ name: "schedule_check", arguments: { ticketId: t.id, note: "x", outside: "an outside service", at: new Date(Date.now() - 60_000).toISOString() } });
     expect(textOf(past)).toMatch(/in the future/);
     await ctx.work.updateTicket(t.id, { state: "backlog" });
     expect(textOf(await schedule(me, t.id))).toMatch(/in progress, in review, blocked or watching; this one is backlog/);

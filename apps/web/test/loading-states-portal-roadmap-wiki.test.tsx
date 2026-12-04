@@ -6,6 +6,7 @@ import type { Company } from "../src/api";
 import { PortalApp } from "../src/pages/Portal";
 import { Roadmap } from "../src/pages/Roadmap";
 import { Wiki } from "../src/pages/Wiki";
+import { waitMs } from "./load-scaled-wait";
 
 afterEach(() => {
   cleanup();
@@ -15,7 +16,7 @@ afterEach(() => {
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
 // The Loader waits one second before showing its words, so the findBy timeout is longer than that.
-const slow = { timeout: 4000 };
+const slow = { timeout: waitMs() };
 const never = () => vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
 
 describe("loading states (BOS-2102)", () => {

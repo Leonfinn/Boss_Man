@@ -31,7 +31,8 @@ import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
-import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
+import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
+import { agents, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
 import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
@@ -739,7 +740,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
      * its own ticket, in the future; the owner may set "now". The owner re-arming a fired or exhausted
      * monitor starts the count again.
      */
-    async setMonitor(ticketId: string, input: { at: Date; note: string; maxChecks?: number; by?: { agentId: string; companyId: string } }) {
+    async setMonitor(ticketId: string, input: { at: Date; note: string; maxChecks?: number; by?: { agentId: string; companyId: string }; /** BOS-3450: wake on this event; `at` is then the deadline. */ waitFor?: ResolvedWait; /** BOS-3450: why a time-only check is for something Boss Man can't see. */ outside?: string }) {
       const [t] = await db.select().from(tickets).where(input.by ? and(eq(tickets.id, ticketId), eq(tickets.companyId, input.by.companyId)) : eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, input.by ? "No ticket with that ID in your company." : "No such ticket.");
       const note = input.note.trim();
@@ -770,7 +771,14 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         .where(eq(tickets.id, ticketId))
         .returning();
       const [who] = input.by ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, input.by.agentId)) : [];
-      await record(db, { companyId: t.companyId, agentId: input.by?.agentId, ticketId, kind: "monitor", summary: `${who?.name ?? "The owner"} scheduled a check for ${input.at.toISOString()}: ${note}`, at: now() });
+      // BOS-3450: booking again replaces the earlier wait, as it replaces the earlier timed check.
+      await closeWaits(db, ticketId, "replaced by a new check", now());
+      if (input.waitFor && t.assigneeAgentId) {
+        await db.insert(eventWaits).values({ companyId: t.companyId, ticketId, agentId: t.assigneeAgentId, event: input.waitFor.event, spec: input.waitFor.spec, note, since: now(), deadlineAt: input.at });
+        await record(db, { companyId: t.companyId, agentId: input.by?.agentId, ticketId, kind: "monitor", summary: `${who?.name ?? "The owner"} will be woken when ${describeWait(input.waitFor.event, input.waitFor.spec)}; deadline ${input.at.toISOString()}: ${note}`, at: now() });
+        return row!;
+      }
+      await record(db, { companyId: t.companyId, agentId: input.by?.agentId, ticketId, kind: "monitor", summary: `${who?.name ?? "The owner"} scheduled a check for ${input.at.toISOString()}: ${note}${input.outside ? ` (outside Boss Man: ${input.outside})` : ""}`, at: now() });
       return row!;
     },
 
@@ -778,7 +786,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const [t] = await db.select().from(tickets).where(by ? and(eq(tickets.id, ticketId), eq(tickets.companyId, by.companyId)) : eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, by ? "No ticket with that ID in your company." : "No such ticket.");
       if (by && t.assigneeAgentId !== by.agentId) throw new WorkError(403, "Only the agent the ticket is assigned to can clear its check.");
-      if (!t.monitorAt) return t;
+      // BOS-3450: an event wait is the check too (its deadline passing clears monitorAt but leaves it open), so clearing ends it.
+      const endedWait = await closeWaits(db, ticketId, "cleared by the agent", now());
+      if (!t.monitorAt && !endedWait) return t;
       const [row] = await db.update(tickets).set({ monitorAt: null, monitorAttempts: 0 }).where(eq(tickets.id, ticketId)).returning();
       await record(db, { companyId: t.companyId, agentId: by?.agentId, ticketId, kind: "monitor", summary: "Cleared the scheduled check", at: now() });
       return row!;

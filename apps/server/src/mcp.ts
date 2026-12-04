@@ -70,6 +70,7 @@ import type { alertLadder } from "./services/alert-ladder.js";
 import type { retroService } from "./services/retro.js";
 import { sizingGuideText } from "./services/sizing.js";
 import { getHold, WRAP_UP } from "./services/maintenance.js";
+import { oldestCompany, serverCompany } from "./services/server-company.js";
 import { ownerTextReceiptRefusal } from "./services/host-fact-gate.js";
 import { ownerFactAnswered, ownerFactHeldLive, recordHeadLine, type GitTokenProbe, ownerSetupFacts, usesOwnerSetupToken } from "./services/owner-record.js";
 import { cleanSummary, SUMMARY_MAX } from "./services/phone-approve.js";
@@ -600,7 +601,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         // criterion check below holds it too). Any other card is posted with a server-written "not live" line.
         // BOS-3050 (N4a): "not live" is read from merge order, but only the goLiveWait column books the go-live wake
         // (releaseGoLiveWaiters), so the wake is promised only when that column is set.
-        const liveWake = m?.goLiveWait ? "Boss Man wakes you when it is live" : "Nothing will wake you when it goes live (no go-live wait is booked for it), so call schedule_check to look again later";
+        const liveWake = m?.goLiveWait ? "Boss Man wakes you when it is live" : "Nothing will wake you when it goes live (no go-live wait is booked for it), so call schedule_check with waitFor { event: \"merge\" } to be woken when it merges, or with outside if it waits on a host Boss Man cannot see";
         if (notLive && criterion !== undefined) return fail(`This ticket's merge isn't live yet (${goLiveWaitWords(notLive)}), so its after-merge checks can't pass and the owner is not asked. ${liveWake}; don't raise this card before then.`);
         if (notLive) notLiveLine = `This ticket's code isn't live yet (waiting for ${goLiveWaitWords(notLive)}).`;
       }
@@ -909,8 +910,10 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         if (input.action === "release_hold" || input.action === "link_hold") {
           // BOS-2554 (DR-076 A): the self-deploy cards belong to Boss Man's home company (the oldest), as in self-deploy.ts.
           // The CEO links the hold to the diagnosing ticket; the CEO or that ticket's assignee releases it (owner-holds.ts).
-          const [home] = await db.select({ id: companies.id }).from(companies).orderBy(asc(companies.createdAt)).limit(1);
-          if (home?.id !== scope.companyId) return fail("Only Boss Man's own company holds its update cards.");
+          // BOS-3461: the cards go to the company the owner chose to look after the server; the oldest company is still
+          // accepted, so a hold raised there before the owner chose another can still be linked and released.
+          const holders = [await serverCompany(db), await oldestCompany(db)];
+          if (!holders.includes(scope.companyId)) return fail("Only the company that looks after this server (Settings → Server and runner → This server) holds its update cards.");
           const [me] = scope.agentId ? await db.select({ name: agents.name, role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
           const isCeo = me?.role === "ceo";
           if (input.action === "link_hold") {

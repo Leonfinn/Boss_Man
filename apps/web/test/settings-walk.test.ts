@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_WATCHDOG } from "@boss-man/shared";
+import { testMs, waitMs } from "./load-scaled-wait";
 import { urlStub } from "./stub-fetch";
 
 const DIST = path.join(path.resolve(fileURLToPath(new URL("..", import.meta.url))), "dist");
@@ -57,6 +58,8 @@ const api = urlStub({
   "/api/netguard-allow": () => ({ report: { mode: "on", entries: [], lineCanGo: false, automatic: [], env: { lines: [], reportedAt: now(), envFound: true }, warnings: [] } }),
   // BOS-3267: the Network guard section's "Extra addresses for a company" list loads with the section.
   "/api/netguard-extras": { extras: [], companies: [{ id: "c1", name: "Acme" }], limits: { perCompany: 20, noteLength: 80 } },
+  // BOS-3461: This server's "Company that looks after this server" section.
+  "/api/settings/server-company": { companies: [{ id: "c1", name: "Acme", paused: false }], chosen: null, oldestId: "c1", inUse: "c1", fallback: null },
   "/api/host-facts": () => ({ hostName: "host", reportedAt: now(), ownerFacts: [], facts: {} }),
   "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false }],
   "/api/policy-rules": { company: [], global: [], defaults: [], shadowedIds: [] },
@@ -150,7 +153,7 @@ async function launch(): Promise<any | null> {
  *  (top N)". It waits, with a deadline, until the scroll position and the page's drawn height have both held still
  *  for a moment: a section that loads its own answer ("Loading…" first) grows the page after the click, which can
  *  leave the jump short (BOS-1319). No fixed sleep; the hold is what tells "still scrolling" from "at rest". */
-async function settleScroll(page: any, target: string, timeout = 10_000, holdMs = 300): Promise<string> {
+async function settleScroll(page: any, target: string, timeout = waitMs(), holdMs = 300): Promise<string> {
   await page
     .waitForFunction(
       (hold: number) => {
@@ -226,7 +229,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
         page.on("pageerror", (e: any) => errors.push(String(e)));
         for (const [id, headings] of Object.entries(MAP)) {
           await page.goto(`${base}/#/settings/c1/${id}`);
-          await page.waitForSelector(".set-page h2", { timeout: 8000 }).catch(async (e: any) => {
+          await page.waitForSelector(".set-page h2", { timeout: waitMs() }).catch(async (e: any) => {
             throw new Error(`${vp.name}: ${id} shows no section: ${String(e).slice(0, 80)}; page says ${JSON.stringify((await page.locator("body").innerText()).slice(-300))}`);
           });
           // Wait for the mapped headings to show (a section that loads its own answer draws them late), with a
@@ -238,12 +241,12 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
                 return hs.every((h) => texts.some((f) => f === h || f.startsWith(h)));
               },
               headings,
-              { timeout: 10_000, polling: 100 },
+              { timeout: waitMs(), polling: 100 },
             )
             .catch(() => undefined);
           if (id === "funding") {
-            await page.waitForSelector(".set-page .source-card", { timeout: 10_000 }).catch(() => undefined);
-            await page.waitForSelector(".set-page table", { timeout: 10_000 }).catch(() => undefined);
+            await page.waitForSelector(".set-page .source-card", { timeout: waitMs() }).catch(() => undefined);
+            await page.waitForSelector(".set-page table", { timeout: waitMs() }).catch(() => undefined);
           }
           const found = (await page.locator(".set-page h2, .set-page h3").allInnerTexts()).map((t: string) => t.trim());
           for (const h of headings) {
@@ -267,7 +270,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
     } finally {
       await browser.close();
     }
-  }, 90_000);
+  }, testMs(90_000));
 
   // BOS-1063: a plain "#id" link replaced the route and sent the owner to the dashboard.
   // One test per size (BOS-1708), for the same reason as the walk above.
@@ -299,7 +302,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
                 return Date.now() - w.__jumpSince >= 400 ? links : false;
               },
               undefined,
-              { timeout: 10_000, polling: 100 },
+              { timeout: waitMs(), polling: 100 },
             )
             .catch(() => undefined);
           const hrefs: string[] = held ? ((await held.jsonValue()) as string[]) : [];
@@ -332,7 +335,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
                     return r.bottom > 0 && r.top < window.innerHeight;
                   },
                   target,
-                  { timeout: 5_000, polling: 50 },
+                  { timeout: waitMs(), polling: 50 },
                 )
                 .catch(() => undefined);
               inView = await settleScroll(page, target);
@@ -349,7 +352,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
     } finally {
       await browser.close();
     }
-  }, 180_000);
+  }, testMs(180_000));
 
   async function landsOn(pairs: ReadonlyArray<readonly [string, string]>) {
     const browser = await launch();
@@ -358,7 +361,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
       const page = await browser.newPage({ viewport: { width: 1550, height: 1000 } });
       for (const [from, to] of pairs) {
         await page.goto(`${base}/#/${from}`);
-        await page.waitForFunction((t: string) => location.hash === `#/${t}`, to, { timeout: 4000 }).catch(() => undefined);
+        await page.waitForFunction((t: string) => location.hash === `#/${t}`, to, { timeout: waitMs() }).catch(() => undefined);
         expect(await page.evaluate(() => location.hash), `${from} lands on ${to}`).toBe(`#/${to}`);
       }
       await page.close();
@@ -376,12 +379,12 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
       // BOS-1492: the one-page "Server and runner" opens Updates, the first of its six pages.
       ["settings/c1/system", "settings/c1/updates"],
     ]);
-  }, 60_000);
+  }, testMs(60_000));
 
   it("lands the old bare #/funding and #/secrets on Funding and Secrets", async () => {
     await landsOn([
       ["funding", "settings/c1/funding"],
       ["secrets", "settings/c1/secrets"],
     ]);
-  }, 60_000);
+  }, testMs(60_000));
 });

@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { testMs, waitMs } from "./load-scaled-wait";
 
 const WEB = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const DIST = path.join(WEB, "dist");
@@ -139,7 +140,7 @@ describe.skipIf(!built)("BOS-988 wrap-up layout at the owner's sizes", () => {
   let browser: Browser | null = null;
   beforeAll(async () => {
     browser = await launch();
-  }, 180_000);
+  }, testMs(180_000));
   afterAll(async () => {
     await browser?.close();
   });
@@ -156,8 +157,8 @@ describe.skipIf(!built)("BOS-988 wrap-up layout at the owner's sizes", () => {
           page.on("pageerror", (e) => errors.push(String(e)));
           // The Updates box is on Settings → Server and runner since the Settings menu redesign; #/settings alone is the menu.
           await page.goto(`${base}/#/settings/${company.id}/updates`);
-          await page.waitForSelector("body", { timeout: 4000 });
-          await page.waitForSelector("section.card:has(h2#deploy-h)", { timeout: 8000 });
+          await page.waitForSelector("body", { timeout: waitMs() });
+          await page.waitForSelector("section.card:has(h2#deploy-h)", { timeout: waitMs() });
           // Wait for the data of this mode to be drawn (an event, with a deadline), not a fixed sleep: a cold GitHub
           // runner is several times slower than a dev machine. The page-error check below still sees late errors
           // because the elements waited on only exist once the maintenance answer has been rendered.
@@ -168,7 +169,7 @@ describe.skipIf(!built)("BOS-988 wrap-up layout at the owner's sizes", () => {
             asked: `${sec0} [data-testid='wrapup-runs']`,
             late: `${sec0} [data-testid='update-main']:has-text('Stop 4 and carry on')`,
           };
-          await page.waitForSelector(ready[m]!, { timeout: 20000 });
+          await page.waitForSelector(ready[m]!, { timeout: waitMs() });
           expect(JSON.stringify(errors), `${vp.name}/${m} page errors`).toBe("[]");
           const updates = page.locator("section.card:has(h2#deploy-h)");
           const box = await updates.boundingBox();
@@ -226,5 +227,5 @@ describe.skipIf(!built)("BOS-988 wrap-up layout at the owner's sizes", () => {
     } finally {
       /* the shared browser is closed in afterAll */
     }
-  }, 60_000);
+  }, testMs(60_000));
 });

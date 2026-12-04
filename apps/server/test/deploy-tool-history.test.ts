@@ -8,6 +8,7 @@ import { and, eq } from "drizzle-orm";
 import { agents, companies, deploys, projects, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { currentHold, openHold } from "../src/services/owner-holds.js";
+import { setServerCompany } from "../src/services/server-company.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -96,7 +97,11 @@ describe("deploy tool: release_hold (BOS-2554, DR-076 A)", () => {
     const ok = { outcome: "retry_safe", ownerText: "fine" };
     expect(await call(ceo, ok)).toMatchObject({ error: true, text: expect.stringContaining("Nothing is held") });
     await openHold(c.db, { subject: "server_deploy", commit: "b".repeat(40), result: "failed", reason: "Building green failed." });
-    expect(await call(other, ok)).toMatchObject({ error: true, text: expect.stringContaining("Only Boss Man's own company") });
+    expect(await call(other, ok)).toMatchObject({ error: true, text: expect.stringContaining("Only the company that looks after this server") });
+    // BOS-3461: once the owner chooses Other to look after the server, its CEO gets past that check (and needs a role, as any caller).
+    await setServerCompany(c.db, other.company.id);
+    expect(await call(other, ok)).toMatchObject({ error: true, text: expect.not.stringContaining("Only the company that looks after this server") });
+    await setServerCompany(c.db, null);
     expect(await call(ceo, { ownerText: "fine" })).toMatchObject({ error: true, text: expect.stringContaining("Give outcome") });
     expect(await call(ceo, { outcome: "retry_safe" })).toMatchObject({ error: true, text: expect.stringContaining("Give ownerText") });
     // A worker with no linked ticket is refused (Brains, DR-076 A).

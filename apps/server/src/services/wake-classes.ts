@@ -75,6 +75,8 @@ const WAKE_TABLE = {
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
   "check due": "scheduled",
+  // BOS-3450: the event an agent asked schedule_check to wake them for (waitFor) was recorded. Boss Man's own, never dropped.
+  "event arrived": "scheduled",
   "missed work": "scheduled",
   "urgent idle": "scheduled",
   "idle slot": "scheduled",

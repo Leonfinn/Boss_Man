@@ -12,6 +12,7 @@ import { harnessVersions } from "./harness-versions.js";
 import { readToolchain } from "./toolchain.js";
 import { CheckJobs } from "./check-jobs.js";
 import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
+import { folderMeter, folderPaths } from "./disk-folders.js";
 import { Journal } from "./journal.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
@@ -213,9 +214,12 @@ setInterval(() => void reportGuard(), 5 * 60_000).unref();
 // like any event, so it reaches the server once the connection is up.
 let lastDiskReport: Awaited<ReturnType<typeof workspaces.housekeeping>> | null = null;
 /** The report with the volume's free space, measured now. */
+// BOS-3455: the whole size of the folders this runner keeps on the host's disk, measured every few hours in the background.
+const folderSizes = folderMeter({ paths: folderPaths(env, workspacesRoot, dataDir) });
 const withFreeSpace = (report: NonNullable<typeof lastDiskReport>) => {
   const space = diskGuard.read();
-  return { ...report, ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}), holding: diskGuard.hold() !== null };
+  const folders = folderSizes.peek();
+  return { ...report, ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}), ...(folders ? { folders } : {}), holding: diskGuard.hold() !== null };
 };
 const housekeeping = async () => {
   try {

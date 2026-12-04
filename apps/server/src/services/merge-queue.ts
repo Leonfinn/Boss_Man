@@ -1127,7 +1127,7 @@ export function mergeQueueService(
         queued: queuedForCheck,
       });
       // BOS-3247: the open faults that mean merges are not moving; the banner and the jam alert read them through this one verdict.
-      const faults = await openLineFaults(db, companyId).catch(() => []);
+      const faults = await openLineFaults(db, companyId, t).catch(() => []);
       // BOS-3477: the tickets that time counts, and whether the last recorded estimates were close enough to show it.
       const refOfId = (id: string) => waiting.find((w) => w.ticketId === id)?.ref ?? running.find((r) => r.ticketId === id)?.ref ?? waiting.find((w) => w.ticketId === id)?.title ?? id.slice(0, 8);
       const clearTickets = clearAt === null ? [] : [...mergeRunning.map((r) => r.ticketId), ...waiting.filter((w) => w.actor === "system" && !w.decisionId && (w.state === "waiting_for_check_capacity" || w.state === "waiting_for_seat" || w.state === "waiting_for_slot")).map((w) => w.ticketId), ...ciWait.keys()].map((ticketId) => ({ ticketId, ref: refOfId(ticketId) }));
