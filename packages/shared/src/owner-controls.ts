@@ -196,6 +196,8 @@ export const OWNER_CONTROLS = {
     "Refresh models", "Asking the runner", "Choose from the list", "Hire …", "Use the default", "Replace with the current …",
     "Fill in from the …", "Rehire", "Undo", "Save", "Add note", "Cancel", "Edit", "Delete", "Start", "Pause", "Close",
     "History", "Retire", "Refresh", "Refreshing", "Clear search", "Download CSV",
+    // A row with no account links to its own Paid from (BOS-3586).
+    "Choose one",
   ],
   Skills: [
     "Add", "Adding", "Search", "Added", "Add to …", "Edit", "Check for updates", "Delete", "Save", "Cancel", "Remove pack",
