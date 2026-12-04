@@ -140,7 +140,7 @@ export function waitLine(w: Extract<DeployWaitView, { on: true }>): string {
         : `Making room before you apply the update to ${w.commit.slice(0, 8)} by hand: ${q?.why.join("; ") || "checking"}.${mem}${held}`
       : `The update to ${w.commit.slice(0, 8)} is waiting for a quiet machine: ${q?.why.join("; ") || "checking"}.${mem} You'll be asked at ${when(w.deadline)} if it is still waiting.${held}`;
   if (w.phase === "sent") return `The update to ${w.commit.slice(0, 8)} has gone to the machine.${held}`;
-  if (w.phase === "window") return `The update is live; its standby window runs until ${when(w.windowUntil ?? w.deadline)}.${held}`;
+  if (w.phase === "window") return `The update is live; its trial runs until ${when(w.windowUntil ?? w.deadline)}.${held}`;
   return `The update is live; waiting for the runner update to start.${held}`;
 }
 
@@ -238,7 +238,7 @@ export function historyWaitingOn(r: HistoryRow, wait: DeployWaitView | null, mai
   if (!w) return "waiting for your approval (nothing has been sent to the host yet)";
   if (w.phase === "waiting") return `waiting for a quiet machine${w.quiet?.why.length ? `: ${w.quiet.why.join("; ")}` : ""} (you have approved it)`;
   if (w.phase === "sent") return "waiting for the host to build and switch to the new server";
-  if (w.phase === "window") return "waiting for the new server's standby window to end";
+  if (w.phase === "window") return "waiting for the new server's trial to end";
   return "waiting for the runner update to start";
 }
 
@@ -478,7 +478,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     // BOS-1469: the waiting/running request comes first; the last real result sits below it as the previous attempt.
     const a = view.active;
     const prev = view.previousRun ?? s;
-    const prevLine = a && prev && prev.result !== "running" ? `Previous attempt: ${prev.result.replace(/_/g, " ")}, ${prev.target} ${prev.to_commit.slice(0, 8)}, ${when(prev.ended || prev.started)}. ${prev.message}` : "";
+    const prevLine = a && prev && prev.result !== "running" ? `Previous attempt: ${previousResultWords(prev.result)}, ${prev.target === "runner" ? "runner update" : "server update"} ${prev.to_commit.slice(0, 8)}, ${when(prev.ended || prev.started)}. ${prev.message}` : "";
     const say = a
       ? `${a.what}, pressed ${when(a.since)}: ${a.phase === "waiting" ? "waiting for the host, it checks every minute." : `running since ${when(a.since)}.`}`
       : "The update is going in now. Pages keep working.";
@@ -504,7 +504,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     };
   }
   if (w)
-    return { tone: "blue", tag: "In trial", say: "The new version is live and its standby window is running.", more: waitLine(w), next: null, primary: null, normal: [{ id: "cancel-wait", label: waitCancelLabel(w) }, ...queueNormal] };
+    return { tone: "blue", tag: "In trial", say: "The new version is live and on trial.", more: waitLine(w), next: null, primary: null, normal: [{ id: "cancel-wait", label: waitCancelLabel(w) }, ...queueNormal] };
 
   // 6. Update ready.
   if (offered) {
@@ -572,6 +572,39 @@ export function runnerProgress(live: LiveRow[] | null | undefined, maint: Mainte
   // A runner update's hold (not a setting change or a wrap-up) is on, so the swap is not finished whatever the images say.
   const held = !!maint && maint.on && maint.kind !== "settings" && maint.kind !== "wrapup" && maint.kind !== "building";
   return { inProgress: held, done, total: runners.length, newest };
+}
+
+/**
+ * BOS-3643: the "Previous attempt" line says how the last attempt ended in words, never the stored value ("rolled_back").
+ * Every value the host or Boss Man stores has its own words; one this page doesn't know gets a plain sentence, not the raw word.
+ */
+export function previousResultWords(result: string): string {
+  switch (result) {
+    case "deployed":
+      return "went live";
+    case "nothing_new":
+      return "nothing new to apply";
+    case "rejected":
+      return "turned down by the host";
+    case "failed":
+      return "did not go through";
+    case "partial":
+      return "only partly applied";
+    case "rolled_back":
+      return "switched back to the old version";
+    case "replaced":
+      return "replaced by a newer update";
+    case "cancelled":
+      return "cancelled";
+    case "not_sent":
+      return "not sent";
+    case "by_hand":
+      return "waiting for you to apply it by hand";
+    case "running":
+      return "still running";
+    default:
+      return "ended in a way this page has no words for";
+  }
 }
 
 /** Recent updates: the tag for one history row. A rejected-as-stale update is REPLACED (grey), not a failure. `swap`: only for the newest runner row. */

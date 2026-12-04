@@ -61,7 +61,7 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
   "server-behind-runner": { forUpdate: "server", waitsFor: ["agent-run", ...ALL_CHECKS, "merge-landing"], blocks: ["agent-run", ...ALL_CHECKS, "quick-check-worker", "merge-landing"], expectedMin: 30, endMin: 70, atEnd: "go-ahead", words: "the runner update that goes first" },
   "server-host-memory": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 30, endMin: 60, atEnd: "give-up", words: "the host to have enough free memory" },
   "server-build": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the host to build and switch to the new server" },
-  "server-window": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the standby window of the new server to end" },
+  "server-window": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the new server's trial to end" },
   "server-handover": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the runner update to start" },
   "runner-queued": { forUpdate: "runner", waitsFor: [], blocks: [], expectedMin: 60, endMin: 180, atEnd: "give-up", words: "the update in front of it" },
   "runner-building": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the new runner image to be built" },
