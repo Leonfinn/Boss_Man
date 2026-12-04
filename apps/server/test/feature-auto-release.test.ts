@@ -376,6 +376,11 @@ describe("the merge/ticket events keep the table up to date", () => {
     expect((await ctx.feat(f.id)).status).toBe("planned");
     await ctx.req("POST", "/api/sweep");
     expect((await ctx.feat(f.id)).status).toBe("released");
+    // And a Planned feature with a delivery ticket in review is set In progress by the same pass.
+    const g = await ctx.feature({ status: "planned" });
+    await ctx.ticket({ featureId: g.id, systemState: "review", noCode: false });
+    await ctx.req("POST", "/api/sweep");
+    expect((await ctx.feat(g.id)).status).toBe("in_progress");
   });
 });
 

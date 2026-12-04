@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { features } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp | undefined;
@@ -60,6 +62,16 @@ describe("feature roadmap", () => {
     expect((await c.req("GET", "/api/roadmap/features")).json().find((x: { id: string }) => x.id === c.company.id).features.find((f: { id: string }) => f.id === idea.id).column).toBe("now");
     expect((await c.req("PATCH", `/api/features/${idea.id}`, { horizon: null })).json().horizon).toBeNull();
     expect((await c.req("GET", "/api/roadmap/features")).json().find((x: { id: string }) => x.id === c.company.id).features.find((f: { id: string }) => f.id === idea.id).column).toBe("later");
+  });
+
+  it("BOS-3632: a feature being built shows under Now even when pinned to Next, with no horizon write", async () => {
+    const c = await setup();
+    const building = await c.feature({ title: "Dark mode", status: "in_progress", horizon: "next" });
+    const board = (await c.req("GET", "/api/roadmap/features")).json();
+    const [co] = board.filter((x: { id: string }) => x.id === c.company.id);
+    expect(co.features.find((f: { id: string }) => f.id === building.id)).toMatchObject({ column: "now" });
+    // The stored horizon is untouched: no write was made to force the column.
+    expect((await t!.db.select().from(features).where(eq(features.id, building.id)))[0]!.horizon).toBe("next");
   });
 
   it("keeps a public summary and a show-publicly switch, off by default and never on without a summary", async () => {
