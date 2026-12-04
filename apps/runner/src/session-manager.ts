@@ -368,6 +368,8 @@ function runTmpRoot(fence: { agentsRoot: string; runTmpRoot?: string }): string 
 type RunState = {
   child: ChildProcess;
   agentKind: string;
+  /** The agent this run belongs to: its OpenCode database is the one in its own home (BOS-3475). */
+  agentId: string;
   sessionId: string | null;
   cancel: () => void;
   pendingPermissions: Map<string, (verdict: "allow" | "deny") => void>;
@@ -517,6 +519,13 @@ export class SessionManager {
   }
 
   private opencodeHeld: Promise<void> | null = null;
+  /** The OpenCode runs of these agents are held while their own database is compacted (BOS-3475); other agents' runs go on. */
+  private readonly agentHeld = new Map<string, Promise<void>>();
+
+  /** The hold a new OpenCode run for this agent has to wait out, if any: the whole runner's, or its own database's. */
+  private holdFor(agentId: string): Promise<void> | null {
+    return this.opencodeHeld ?? this.agentHeld.get(agentId) ?? null;
+  }
 
   /**
    * Runs fn while no OpenCode run is live, holding new OpenCode runs and model probes until it
@@ -524,13 +533,22 @@ export class SessionManager {
    * when an OpenCode run is live or another hold is on. With maxHoldMs the hold is let go at that
    * point even if fn hasn't settled (BOS-622: a backstop; the prune kills its VACUUM before then).
    */
-  async whileOpencodeIdle<T>(fn: () => Promise<T>, maxHoldMs?: number): Promise<T | null> {
-    if (this.opencodeHeld || [...this.runs.values()].some((r) => r.agentKind === "opencode")) return null;
+  async whileOpencodeIdle<T>(fn: () => Promise<T>, maxHoldMs?: number, scope?: { agentId?: string }): Promise<T | null> {
+    // BOS-3475: a fenced agent's database is used only by that agent's runs, so with an agentId only they must be idle and only
+    // their new runs wait. Before this, one OpenCode run anywhere on the runner stopped every database's one-off VACUUM, and a
+    // runner with several OpenCode agents may never be quiet at once.
+    const agentId = scope?.agentId;
+    if (agentId) {
+      if (this.opencodeHeld || this.agentHeld.has(agentId) || [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.agentId === agentId)) return null;
+    } else if (this.opencodeHeld || this.agentHeld.size || [...this.runs.values()].some((r) => r.agentKind === "opencode")) return null;
     let release = () => {};
     const held = new Promise<void>((r) => (release = r));
-    this.opencodeHeld = held;
+    if (agentId) this.agentHeld.set(agentId, held);
+    else this.opencodeHeld = held;
     const letGo = () => {
-      if (this.opencodeHeld === held) this.opencodeHeld = null;
+      if (agentId) {
+        if (this.agentHeld.get(agentId) === held) this.agentHeld.delete(agentId);
+      } else if (this.opencodeHeld === held) this.opencodeHeld = null;
       release();
     };
     const backstop = maxHoldMs === undefined ? null : setTimeout(letGo, maxHoldMs);
@@ -540,6 +558,11 @@ export class SessionManager {
       if (backstop) clearTimeout(backstop);
       letGo();
     }
+  }
+
+  /** The agents that have a run live now (the agent history clean-up skips their homes, BOS-3475). */
+  liveAgentIds(): string[] {
+    return [...new Set([...this.runs.values()].map((r) => r.agentId))];
   }
 
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
@@ -1234,9 +1257,9 @@ export class SessionManager {
     let mcpDir: string | null = null;
     const dropMcp = () => mcpDir && rmSync(mcpDir, { recursive: true, force: true });
     // OpenCode's database is being vacuumed (BOS-616): wait, since OpenCode gives up on its lock after 5 s.
-    if (cmd.agentKind === "opencode" && this.opencodeHeld) {
+    if (cmd.agentKind === "opencode" && this.holdFor(cmd.agentId)) {
       emit({ type: "runner.log", level: "info", message: `Run ${cmd.runId} waits a few minutes while OpenCode's database is compacted.` });
-      while (this.opencodeHeld) await this.opencodeHeld;
+      for (let hold = this.holdFor(cmd.agentId); hold; hold = this.holdFor(cmd.agentId)) await hold;
       if (this.cancelledEarly.delete(cmd.runId)) {
         dropSkills();
         dropTmp();
@@ -1254,7 +1277,7 @@ export class SessionManager {
       stderr = (stderr + String(d)).slice(-4000);
     });
 
-    const state: RunState = { child, agentKind: cmd.agentKind, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [] };
+    const state: RunState = { child, agentKind: cmd.agentKind, agentId: cmd.agentId, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [] };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();

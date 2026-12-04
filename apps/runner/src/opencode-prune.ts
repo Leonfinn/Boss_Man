@@ -58,7 +58,7 @@ export interface OpencodePruneOptions {
    * Runs fn with no OpenCode run live and new ones held until it settles; resolves null without
    * running it when a run is live. Without it the one-off VACUUM is never attempted.
    */
-  whileOpencodeIdle?: <T>(fn: () => Promise<T>) => Promise<T | null>;
+  whileOpencodeIdle?: <T>(fn: () => Promise<T>, scope?: { agentId?: string }) => Promise<T | null>;
   /** Free bytes on the disk holding a folder (for tests); the VACUUM needs about twice the file. */
   freeBytes?: (dir: string) => number;
   /** Pages per incremental_vacuum step (default 2000, 8 MB at 4 KB pages) and steps per pass (default 64). */
@@ -89,6 +89,8 @@ export interface OpencodePruneResult {
   converted: number;
   /** Databases backed up and checked this pass. */
   backedUp: number;
+  /** One entry per database that could be read this pass (BOS-3475). */
+  stats: DatabaseStat[];
 }
 
 interface BackupReport {
@@ -140,6 +142,49 @@ interface VacuumReport {
   steps: number;
   freedBytes: number;
   bytes: number;
+  /** Empty pages still inside the file (they are reused by new sessions, but only a VACUUM or incremental_vacuum returns them to the disk). */
+  freeBytes?: number;
+  /** Sessions in the database and the time (ms) the least recently used one was last touched; null when the table couldn't be read. */
+  sessions?: number | null;
+  oldest?: number | null;
+}
+
+/** What one OpenCode database looked like at the end of a pass (BOS-3475). */
+export interface DatabaseStat {
+  /** True for a fenced agent's home, false for the runner's own. */
+  agentHome: boolean;
+  bytes: number;
+  freeBytes: number;
+  /** True once the file is in incremental auto-vacuum mode, so freed pages go back to the disk. */
+  incremental: boolean;
+  sessions: number | null;
+  oldestDays: number | null;
+}
+
+/** All databases of a pass added up, for the card and the runner log. */
+export interface DatabaseSummary {
+  databases: number;
+  bytes: number;
+  freeBytes: number;
+  /** Databases still waiting for the one-off switch. */
+  notIncremental: number;
+  sessions: number;
+  /** Age in whole days of the oldest session in any database; null when none could be read. */
+  oldestDays: number | null;
+  largestBytes: number;
+}
+
+export function summariseDatabases(stats: DatabaseStat[]): DatabaseSummary {
+  const ages = stats.flatMap((s) => (s.oldestDays === null ? [] : [s.oldestDays]));
+  return {
+    databases: stats.length,
+    bytes: stats.reduce((a, s) => a + s.bytes, 0),
+    freeBytes: stats.reduce((a, s) => a + s.freeBytes, 0),
+    notIncremental: stats.filter((s) => !s.incremental).length,
+    sessions: stats.reduce((a, s) => a + (s.sessions ?? 0), 0),
+    oldestDays: ages.length ? Math.max(...ages) : null,
+    largestBytes: stats.reduce((a, s) => Math.max(a, s.bytes), 0),
+  };
 }
 
 // Runs in a child process (node:sqlite is synchronous). Pragmas only: nothing here depends on OpenCode's schema.
@@ -163,14 +208,26 @@ try {
   }
   let steps = 0;
   if (mode === 2) {
-    while (steps < maxSteps && get("freelist_count") > 0) {
+    // A pass gives back at most maxSteps steps and never works longer than two minutes, so one huge database can't hold the pass.
+    const stop = Date.now() + 120000;
+    while (steps < maxSteps && Date.now() < stop && get("freelist_count") > 0) {
       db.exec("pragma incremental_vacuum(" + stepPages + ")");
       steps++;
     }
     if (steps) db.exec("pragma wal_checkpoint(PASSIVE)");
   }
   const after = get("page_count");
-  parentPort.postMessage({ mode, converted, steps, freedBytes: (before - after) * pageSize, bytes: after * pageSize });
+  // BOS-3475: what the owner asked to see per database. A failure here (a schema this doesn't know) costs only these two figures.
+  let sessions = null;
+  let oldest = null;
+  try {
+    const row = db.prepare("select count(*) as n, min(time_updated) as oldest from session").get();
+    sessions = Number(row.n);
+    oldest = row.oldest === null || row.oldest === undefined ? null : Number(row.oldest);
+  } catch {
+    /* no session table */
+  }
+  parentPort.postMessage({ mode, converted, steps, freedBytes: (before - after) * pageSize, bytes: after * pageSize, freeBytes: get("freelist_count") * pageSize, sessions, oldest });
 } finally {
   db.close();
 }
@@ -226,8 +283,12 @@ const defaultFreeBytes = (dir: string) => {
   return s.bavail * s.bsize;
 };
 
-export const DEFAULT_KEEP_DAYS = 14;
-const DEFAULT_BATCH = 50;
+// BOS-3475: 3 days, not 14. A session is only ever reopened by the next run of the same agent on the same ticket
+// (`resumeSessionId` from that agent's previous run, scheduler.ts), and a reopen of one that is gone starts a fresh session
+// (session-manager.ts), so what an old session holds is only the earlier conversation of a ticket nobody has touched for days.
+export const DEFAULT_KEEP_DAYS = 3;
+// 100 a pass: after the keep-for fell from 14 to 3 days, a database can hold thousands of sessions past it at once.
+const DEFAULT_BATCH = 100;
 const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
 
 /** BOSSMAN_OPENCODE_SESSION_DAYS: a whole number of days, 0 to turn the prune off. Anything else falls back to the default. */
@@ -365,7 +426,7 @@ function run(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: string): 
 }
 
 export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise<OpencodePruneResult> {
-  const result: OpencodePruneResult = { databases: 0, deleted: 0, failed: 0, reclaimedBytes: 0, converted: 0, backedUp: 0 };
+  const result: OpencodePruneResult = { databases: 0, deleted: 0, failed: 0, reclaimedBytes: 0, converted: 0, backedUp: 0, stats: [] };
   if (!(opts.keepDays > 0)) return result;
   const bin = opts.bin ?? "opencode";
   const batch = opts.batch ?? DEFAULT_BATCH;
@@ -428,8 +489,17 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
         log(`OpenCode session prune: couldn't delete ${id}: ${r.stderr.trim().slice(0, 300)}`);
       }
     }
-    const agentHome = !!opts.agentsRoot && !path.relative(opts.agentsRoot, dataHome).startsWith("..");
-    await reclaim(db.file, path.join(backupDir, `${backupKey(dataHome)}.vacuum-cut`), agentHome, opts, now, result, log);
+    const rel = opts.agentsRoot ? path.relative(opts.agentsRoot, dataHome) : "..";
+    const agentHome = !rel.startsWith("..") && !path.isAbsolute(rel);
+    // The agent whose home this is: only its runs use this database, so only its runs need to wait for the VACUUM (BOS-3475).
+    const agentId = agentHome ? rel.split(path.sep)[0] : undefined;
+    await reclaim(db.file, path.join(backupDir, `${backupKey(dataHome)}.vacuum-cut`), agentHome, agentId, opts, now, result, log);
+  }
+  if (result.stats.length) {
+    const s = summariseDatabases(result.stats);
+    log(
+      `OpenCode databases: ${s.databases} (${gib(s.bytes)} on disk, largest ${gib(s.largestBytes)}; ${gib(s.freeBytes)} of it empty pages; ${s.notIncremental} not yet switched to incremental vacuum; ${s.sessions} sessions, oldest ${s.oldestDays === null ? "unknown" : `${s.oldestDays} days`} old; keeping ${opts.keepDays} days)`,
+    );
   }
   return result;
 }
@@ -438,11 +508,13 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
 const VACUUM_RETRY_MS = DAY;
 
 /** Gives freed pages back to the disk: small steps on a converted database, the one-off conversion when OpenCode is idle. */
-async function reclaim(file: string, cutPath: string, agentHome: boolean, opts: OpencodePruneOptions, now: number, result: OpencodePruneResult, log: (m: string) => void) {
+async function reclaim(file: string, cutPath: string, agentHome: boolean, agentId: string | undefined, opts: OpencodePruneOptions, now: number, result: OpencodePruneResult, log: (m: string) => void) {
   const stepPages = Math.max(1, Math.floor(opts.stepPages ?? 2000));
-  const maxSteps = Math.max(1, Math.floor(opts.maxSteps ?? 64));
+  const maxSteps = Math.max(1, Math.floor(opts.maxSteps ?? DEFAULT_MAX_STEPS));
+  let seen: VacuumReport | null = null;
   try {
     const r = await vacuumInChild(file, false, stepPages, maxSteps);
+    seen = r;
     result.reclaimedBytes += Math.max(0, r.freedBytes);
     if (r.mode !== 0 || !opts.whileOpencodeIdle) return;
     const cutAt = existsSync(cutPath) ? Number(readFileSync(cutPath, "utf8")) || 0 : 0;
@@ -459,7 +531,7 @@ async function reclaim(file: string, cutPath: string, agentHome: boolean, opts: 
     const cap = opts.vacuumTimeoutMs ?? DEFAULT_VACUUM_TIMEOUT_MS;
     let done: VacuumReport | null;
     try {
-      done = await opts.whileOpencodeIdle(() => vacuumInChild(file, true, stepPages, maxSteps, cap));
+      done = await opts.whileOpencodeIdle(() => vacuumInChild(file, true, stepPages, maxSteps, cap), { agentId });
     } catch (err) {
       if (!(err instanceof SqliteChildTimeout)) throw err;
       // The child has exited, so the hold is released and its locks are gone; SQLite rolls the VACUUM back.
@@ -470,15 +542,25 @@ async function reclaim(file: string, cutPath: string, agentHome: boolean, opts: 
       opts.onVacuumCut?.({ heldMs, bytes: size, agentHome });
       return;
     }
-    if (!done) return; // an OpenCode run is live: try again next pass
+    if (!done) {
+      // Said in the log since BOS-3475: until then a database that never found a quiet moment left no trace at all.
+      log(`OpenCode session prune: ${file} (${gib(size)}) still needs its one-off VACUUM; ${agentId ? "that agent has" : "OpenCode has"} a run live right now, so it waits for the next pass`);
+      return;
+    }
     rmSync(cutPath, { force: true });
+    seen = done;
     result.reclaimedBytes += Math.max(0, done.freedBytes);
     if (done.converted) result.converted++;
     log(`OpenCode session prune: switched ${file} to incremental vacuum in ${Math.round((Date.now() - started) / 1000)} s (${gib(size)} -> ${gib(done.bytes)})`);
   } catch (err) {
     result.failed++;
     log(`OpenCode session prune: couldn't reclaim space in ${file}: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+  } finally {
+    if (seen) result.stats.push({ agentHome, bytes: seen.bytes, freeBytes: seen.freeBytes ?? 0, incremental: seen.mode === 2, sessions: seen.sessions ?? null, oldestDays: seen.oldest ? Math.max(0, Math.floor((now - seen.oldest) / DAY)) : null });
   }
 }
+
+/** Steps per pass: 8 MB each at 4 KB pages, so a pass can give back up to 4 GB. Each step is a short write that a live run waits out. */
+const DEFAULT_MAX_STEPS = 512;
 
 const gib = (n: number) => `${(n / 1024 ** 3).toFixed(1)} GB`;

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
-import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -212,6 +212,11 @@ describe("the runner launcher (R55)", () => {
     expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_OPENCODE_SESSION_DAYS");
     expect(containerSpec({ ...config(), opencodeSessionDays: 0 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_SESSION_DAYS=0");
     expect([parseOpencodeSessionDays(undefined), parseOpencodeSessionDays(" "), parseOpencodeSessionDays("0"), parseOpencodeSessionDays("30")]).toEqual([undefined, undefined, 0, 30]);
+    // BOS-3475: the same for the Claude transcript keep-for in agents' homes.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_AGENT_HISTORY_DAYS");
+    expect(containerSpec({ ...config(), agentHistoryDays: 30 }, "app-co").Env).toContain("BOSSMAN_AGENT_HISTORY_DAYS=30");
+    expect([parseAgentHistoryDays(undefined), parseAgentHistoryDays("0"), parseAgentHistoryDays("30")]).toEqual([undefined, 0, 30]);
+    expect(() => parseAgentHistoryDays("soon")).toThrow(/BOSSMAN_AGENT_HISTORY_DAYS/);
     expect(() => parseOpencodeSessionDays("-1")).toThrow();
     expect(() => parseOpencodeSessionDays("two weeks")).toThrow();
     expect(parseCpuShares(undefined)).toBe(512);

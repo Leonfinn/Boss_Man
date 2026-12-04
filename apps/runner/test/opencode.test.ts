@@ -4,7 +4,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "../src/models-probe.js";
 import { startMcpServer, type McpCall } from "./mcp-server.js";
@@ -144,6 +144,48 @@ describe("opencode agent kind", () => {
     finish();
     expect(await stuck).toBe("late");
     manager.shutdown();
+  });
+
+  it("holds only the runs of the agent whose database is vacuumed, and lets other agents' runs start (BOS-3475)", async () => {
+    const dump = path.join(mkdtempSync(path.join(tmpdir(), "bm-oc-")), "dump.json");
+    const order: string[] = [];
+    const ended = new Set<string>();
+    let done!: () => void;
+    const bothEnded = new Promise<void>((r) => (done = r));
+    const manager = new SessionManager({
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      baseEnv: { PATH: process.env.PATH },
+      adapterBins: { opencode: fake },
+      resolveEnv: async () => ({ DUMP: dump }),
+      emit: (e) => {
+        if (e.type === "run.started") order.push(`started ${e.runId}`);
+        if (e.type === "runner.log" && e.message.includes("database is compacted")) order.push("waiting");
+        if (e.type === "run.ended") {
+          ended.add(e.runId);
+          if (ended.size === 2) done();
+        }
+      },
+    });
+    const start = (runId: string, agentId: string) =>
+      manager.handle({ type: "run.start", runId, agentId, agentKind: "opencode", model: null, cwd: mkdtempSync(path.join(tmpdir(), "bm-oc-ws-")), prompt: "hi", mcpToken: "t" } as never);
+    let release!: () => void;
+    const hold = manager.whileOpencodeIdle(() => new Promise<string>((r) => (release = () => r("compacted"))), undefined, { agentId: "agent-one" });
+    // The same agent is already being compacted, and a whole-runner hold can't start beside it; another agent's can.
+    expect(await manager.whileOpencodeIdle(async () => "again", undefined, { agentId: "agent-one" })).toBeNull();
+    expect(await manager.whileOpencodeIdle(async () => "whole runner")).toBeNull();
+    expect(await manager.whileOpencodeIdle(async () => "other agent", undefined, { agentId: "agent-two" })).toBe("other agent");
+    start("run-two", "agent-two");
+    start("run-one", "agent-one");
+    // Wait for the other agent's run to finish while the first agent's run is still held.
+    await vi.waitFor(() => expect(ended.has("run-two")).toBe(true));
+    expect(order).toContain("started run-two");
+    expect(order).toContain("waiting"); // said once, for the held agent only
+    expect(order).not.toContain("started run-one");
+    release();
+    expect(await hold).toBe("compacted");
+    await bothEnded;
+    manager.shutdown();
+    expect(order.indexOf("started run-one")).toBeGreaterThan(order.indexOf("started run-two"));
   });
 });
 

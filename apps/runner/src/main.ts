@@ -14,7 +14,8 @@ import { CheckJobs } from "./check-jobs.js";
 import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
 import { Journal } from "./journal.js";
-import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions } from "./opencode-prune.js";
+import { historyDaysFrom, pruneAgentHistory } from "./agent-history.js";
+import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions, summariseDatabases, type DatabaseSummary } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
@@ -207,8 +208,9 @@ const folderSizes = folderMeter({ paths: folderPaths(env, workspacesRoot, dataDi
 const withFreeSpace = (report: NonNullable<typeof lastDiskReport>) => {
   const space = diskGuard.read();
   const folders = folderSizes.peek();
-  return { ...report, ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}), ...(folders ? { folders } : {}), holding: diskGuard.hold() !== null };
+  return { ...report, ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}), ...(folders ? { folders } : {}), ...(lastOpencodeDatabases ? { opencodeDatabases: lastOpencodeDatabases } : {}), holding: diskGuard.hold() !== null };
 };
+let lastOpencodeDatabases: DatabaseSummary | null = null;
 const housekeeping = async () => {
   try {
     const report = await workspaces.housekeeping();
@@ -219,6 +221,18 @@ const housekeeping = async () => {
     log(`workspace clean-up failed: ${(err as Error).message}`);
   }
   await pruneOpencode();
+  await pruneHistory();
+};
+// BOS-3475: Claude's transcripts in the fenced agents' homes were never cleaned up. Untouched for BOSSMAN_AGENT_HISTORY_DAYS
+// (default 14, 0 = off) they go, except from an agent with a run live; see agent-history.ts for what is never touched.
+const historyKeepDays = historyDaysFrom(env.BOSSMAN_AGENT_HISTORY_DAYS, log);
+const pruneHistory = async () => {
+  if (historyKeepDays <= 0) return;
+  try {
+    await pruneAgentHistory({ agentsRoot: path.join(dataDir, "agents"), keepDays: historyKeepDays, liveAgentIds: () => sessions.liveAgentIds(), log });
+  } catch (err) {
+    log(`Agent history clean-up failed: ${(err as Error).message}`);
+  }
 };
 // While space is low the report is repeated every 5 minutes with fresh free-space figures (no clean-up pass again),
 // so the server can warn the owner, and sees when space comes back.
@@ -227,8 +241,8 @@ setInterval(() => {
 }, 5 * 60_000).unref();
 
 // OpenCode never deletes its old sessions (BOS-616): drop ones untouched for
-// BOSSMAN_OPENCODE_SESSION_DAYS (default 14, 0 = off), 50 per database per pass, then give the
-// space back (one VACUUM per database while no OpenCode run is live, small steps after that).
+// BOSSMAN_OPENCODE_SESSION_DAYS (default 3, 0 = off), 100 per database per pass, then give the
+// space back (one VACUUM per database while no run of that database's agent is live, small steps after that).
 // Each database is backed up and checked into runner-data/opencode-prune before its first delete.
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
 let pruning = false;
@@ -244,10 +258,12 @@ const pruneOpencode = async () => {
       stateDir: path.join(dataDir, "opencode-prune"),
       activeSessionIds: () => sessions.activeSessionIds(),
       // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
-      whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
+      whileOpencodeIdle: (fn, scope) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000, scope),
       onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
       log,
     });
+    // BOS-3475: the card says how many OpenCode databases there are and how much of them is empty pages (sent with the next disk report).
+    lastOpencodeDatabases = r.stats.length ? summariseDatabases(r.stats) : lastOpencodeDatabases;
     if (r.deleted || r.failed || r.reclaimedBytes > 0)
       log(`OpenCode sessions older than ${opencodeKeepDays} days: ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
   } catch (err) {

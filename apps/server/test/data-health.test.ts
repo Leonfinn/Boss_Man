@@ -411,6 +411,33 @@ describe("where the used space goes (BOS-3455)", () => {
     expect(b.mostlyNotItemised).toBe(false); // 40 of 250 GB
   });
 
+  it("says what each folder is made of, adds two runners' parts of the same name, and says it once on the working data line that OpenCode databases are there (BOS-3475)", async () => {
+    const one = hostFolders({
+      folders: [
+        { key: "runnerData", bytes: 87 * GB, inDockerVolume: false, inside: [{ name: "OpenCode history inside 20 agent homes", bytes: 60 * GB }, { name: "opencode-prune", bytes: 20 * GB }] },
+        { key: "opencode", bytes: 10 * GB, inDockerVolume: false, inside: [{ name: "snapshot", bytes: 9 * GB }] },
+      ],
+      opencodeDatabases: { databases: 20, bytes: 60 * GB, freeBytes: 40 * GB, notIncremental: 18, sessions: 3000, oldestDays: 40, largestBytes: 9 * GB },
+    });
+    const two = hostFolders({
+      folders: [{ key: "runnerData", bytes: 3 * GB, inDockerVolume: false, inside: [{ name: "opencode-prune", bytes: 2 * GB }] }],
+      opencodeDatabases: { databases: 1, bytes: 1 * GB, freeBytes: 0, notIncremental: 0, sessions: 10, oldestDays: 2, largestBytes: 1 * GB },
+    });
+    const { svc } = await setup({ ...base, runnerFolders: async () => [one, two] });
+    const b = (await svc.read()).breakdown!;
+    const data = part(b, "runnerData")!;
+    expect(data.value).toBe(90 * GB);
+    expect(data.note).toMatch(/Inside: OpenCode history inside 20 agent homes 60\.0 GB, opencode-prune 22\.0 GB/);
+    expect(data.note).toMatch(/21 OpenCode databases take 61\.0 GB \(largest 9\.0 GB\), 40\.0 GB of that empty pages; 18 not yet switched to incremental vacuum, so deleted sessions do not shrink them; 3010 sessions, the oldest 40 days old/);
+    // The OpenCode line says it is the runner's own folder and that fenced agents' databases are counted under working data, not here.
+    const oc = part(b, "opencode")!;
+    expect(oc.note).toMatch(/fenced agents' databases are in Runner working data, not counted here too/);
+    expect(oc.note).toMatch(/Inside: snapshot 9\.0 GB/);
+    expect(oc.note).not.toMatch(/OpenCode databases take/);
+    // Nothing is added twice: the parts' sum is still the folders' sizes, however much the notes say.
+    expect(b.sum).toBe((45 + 90 + 10) * GB);
+  });
+
   it("shows the space the filesystem keeps back for root as its own part", async () => {
     // 25 GB reserved: the disk's used figure (total − available) counts it, and nothing stored uses it.
     const { svc } = await setup({ ...base, reservedGb: 25, runnerFolders: async () => [hostFolders()], backupsBytes: async () => 3 * GB });

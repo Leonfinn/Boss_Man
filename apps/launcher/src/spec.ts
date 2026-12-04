@@ -84,8 +84,10 @@ export type LauncherConfig = {
   requestedAgents?: number;
   /** BOS-1498: the memory runners already had when this launcher first heard the agents number, kept while neither setting is lowered. */
   kept?: KeptMemory;
-  /** BOSSMAN_OPENCODE_SESSION_DAYS: the runner deletes OpenCode sessions untouched this many days (BOS-616). Unset = the runner's default (14); 0 = never. */
+  /** BOSSMAN_OPENCODE_SESSION_DAYS: the runner deletes OpenCode sessions untouched this many days (BOS-616). Unset = the runner's default (3, BOS-3475); 0 = never. */
   opencodeSessionDays?: number;
+  /** BOSSMAN_AGENT_HISTORY_DAYS (BOS-3475): the runner deletes Claude transcripts in agents' homes untouched this many days. Unset = the runner's default (14); 0 = never. */
+  agentHistoryDays?: number;
   /** PNPM_STORE_DIR: the shared pnpm store inside the runner, a folder under the workspaces volume (default: its .pnpm-store). */
   pnpmStoreDir?: string;
   /** How long to wait for a new guard to load its rules (default 20 s). */
@@ -354,6 +356,7 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       `BOSSMAN_CLAUDE_PACK=${CLAUDE_PACK_TARGET}`,
       ...(plan.slots > 1 ? [`BOSSMAN_CHECK_SLOTS=${plan.slots}`] : []),
       ...(cfg.opencodeSessionDays !== undefined ? [`BOSSMAN_OPENCODE_SESSION_DAYS=${cfg.opencodeSessionDays}`] : []),
+      ...(cfg.agentHistoryDays !== undefined ? [`BOSSMAN_AGENT_HISTORY_DAYS=${cfg.agentHistoryDays}`] : []),
       ...(cfg.pnpmStoreDir ? [`PNPM_STORE_DIR=${cfg.pnpmStoreDir}`] : []),
       // The runner has no Docker socket; it reports these with its kernel as the platform fingerprint (DR-049 point 1).
       ...(host ? [`BOSSMAN_HOST_DOCKER=${host.dockerVersion}`, `BOSSMAN_HOST_OS=${host.osType}`] : []),
@@ -413,8 +416,17 @@ export function parseCheckSlots(v: string | undefined): number {
 
 /** Days an OpenCode session is kept on a runner: a whole number from 0 (never delete) to 3650; unset = the runner's default. */
 export function parseOpencodeSessionDays(v: string | undefined): number | undefined {
+  return parseKeepDays("BOSSMAN_OPENCODE_SESSION_DAYS", v);
+}
+
+/** BOS-3475: BOSSMAN_AGENT_HISTORY_DAYS, how long the runner keeps Claude transcripts in the agents' homes. Unset = the runner's default (14); 0 = never delete. */
+export function parseAgentHistoryDays(v: string | undefined): number | undefined {
+  return parseKeepDays("BOSSMAN_AGENT_HISTORY_DAYS", v);
+}
+
+function parseKeepDays(name: string, v: string | undefined): number | undefined {
   if (!v || v.trim() === "") return undefined;
-  if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 3650) throw new Error(`BOSSMAN_OPENCODE_SESSION_DAYS should be a whole number of days from 0 to 3650, not ${v}`);
+  if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 3650) throw new Error(`${name} should be a whole number of days from 0 to 3650, not ${v}`);
   return Number(v);
 }
 

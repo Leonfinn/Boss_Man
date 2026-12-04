@@ -6,16 +6,37 @@ import { breakdown, type Breakdown, type BreakdownPart } from "@boss-man/shared"
 import type { DockerCategory } from "./data-health.js";
 
 export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
-export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean }[] };
-export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean };
+/** BOS-3475: a part of a folder, by name. */
+export type InsidePart = { name: string; bytes: number };
+/** BOS-3475: a runner's OpenCode databases as of its last clean-up pass (see `opencodeDatabases` in the runner.disk report). */
+export type OpencodeDatabases = { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
+export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean; inside?: InsidePart[] }[]; opencodeDatabases?: OpencodeDatabases };
+export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean; inside?: InsidePart[] };
 
 const DOCKER_LABEL: Record<DockerCategory["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Docker volumes", containers: "Docker containers" };
+// The OpenCode line says what it is and what it is not: a fenced agent's own OpenCode database lives in its home folder, which is
+// counted once, under Runner working data (BOS-3475: the owner asked whether the two double count; they don't).
 const FOLDER_LABEL: Record<FolderKey, { label: string; note: string }> = {
   workspaces: { label: "Runner workspaces", note: "ticket checkouts, shared repositories, kept scratch folders and the package cache" },
-  runnerData: { label: "Runner working data", note: "each agent's home folder and the OpenCode clean-up backups" },
+  runnerData: { label: "Runner working data", note: "each agent's home folder (including each fenced agent's own OpenCode database) and the OpenCode clean-up backups" },
   claude: { label: "Claude run history", note: "transcripts of Claude runs" },
-  opencode: { label: "OpenCode run history", note: "OpenCode's session database" },
+  opencode: { label: "OpenCode run history", note: "the runner's own OpenCode folder (its database, snapshots and logs); fenced agents' databases are in Runner working data, not counted here too" },
 };
+const gb = (n: number) => `${(n / 1024 ** 3).toFixed(1)} GB`;
+
+/** "Inside: a 12.3 GB, b 4.5 GB" for a folder's reported parts, or "" when it reported none. */
+function insideNote(inside: InsidePart[] | undefined): string {
+  return inside?.length ? `. Inside: ${inside.map((p) => `${p.name} ${gb(p.bytes)}`).join(", ")}` : "";
+}
+
+/** One sentence about all OpenCode databases, for the line that holds most of them (the runners' working data). */
+export function opencodeDatabasesNote(o: OpencodeDatabases | undefined): string {
+  if (!o || o.databases === 0) return "";
+  const parts = [`${o.databases} OpenCode database${o.databases === 1 ? "" : "s"} take ${gb(o.bytes)} (largest ${gb(o.largestBytes)}), ${gb(o.freeBytes)} of that empty pages`];
+  if (o.notIncremental > 0) parts.push(`${o.notIncremental} not yet switched to incremental vacuum, so deleted sessions do not shrink them`);
+  parts.push(`${o.sessions} sessions${o.oldestDays === null ? "" : `, the oldest ${o.oldestDays} days old`}`);
+  return `. ${parts.join("; ")}`;
+}
 const FOLDER_ORDER: FolderKey[] = ["workspaces", "runnerData", "opencode", "claude"];
 /** A runner counts for this disk when the disk it reports is within this share of the server's data disk's size. */
 const SAME_DISK_TOLERANCE = 0.02;
@@ -24,10 +45,11 @@ const SAME_DISK_TOLERANCE = 0.02;
  * The runner folders that are on this server's data disk, added up per folder (two runners on this host add together), and the
  * size of the folders of runners on a different disk, which are not part of this disk's used space and are listed apart.
  */
-export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number } {
+export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number; opencode?: OpencodeDatabases } {
   // not state: a local of this one call, built from the reports passed in and dropped when it returns.
-  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean }>();
+  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean; inside: Map<string, number> }>();
   let elsewhereBytes = 0;
+  let opencode: OpencodeDatabases | undefined;
   for (const r of runnerReports) {
     const same = r.totalBytes !== null && dataDiskTotal > 0 && Math.abs(r.totalBytes - dataDiskTotal) / dataDiskTotal <= SAME_DISK_TOLERANCE;
     if (!same) {
@@ -37,11 +59,34 @@ export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal:
     }
     for (const f of r.folders) {
       const cur = sum.get(f.key);
+      // Two runners' parts with the same name add up (the names are folder names and fixed descriptions, not ids).
+      const inside = cur?.inside ?? new Map<string, number>();
+      for (const p of f.inside ?? []) inside.set(p.name, (inside.get(p.name) ?? 0) + p.bytes);
       // A key is a Docker volume only when every runner's copy is: one host folder among them is outside Docker's figures.
-      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume });
+      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume, inside });
+    }
+    const o = r.opencodeDatabases;
+    if (o) {
+      opencode = opencode
+        ? {
+            databases: opencode.databases + o.databases,
+            bytes: opencode.bytes + o.bytes,
+            freeBytes: opencode.freeBytes + o.freeBytes,
+            notIncremental: opencode.notIncremental + o.notIncremental,
+            sessions: opencode.sessions + o.sessions,
+            oldestDays: opencode.oldestDays === null ? o.oldestDays : o.oldestDays === null ? opencode.oldestDays : Math.max(opencode.oldestDays, o.oldestDays),
+            largestBytes: Math.max(opencode.largestBytes, o.largestBytes),
+          }
+        : o;
     }
   }
-  return { here: FOLDER_ORDER.flatMap((key) => (sum.has(key) ? [{ key, ...sum.get(key)! }] : [])), elsewhereBytes };
+  const here = FOLDER_ORDER.flatMap((key) => {
+    const s = sum.get(key);
+    if (!s) return [];
+    const inside = [...s.inside].map(([name, bytes]) => ({ name, bytes })).sort((a, b) => b.bytes - a.bytes).slice(0, 8);
+    return [{ key, bytes: s.bytes, inDockerVolume: s.inDockerVolume, ...(inside.length ? { inside } : {}) }];
+  });
+  return { here, elsewhereBytes, ...(opencode ? { opencode } : {}) };
 }
 
 export type DiskBreakdown = Breakdown;
@@ -59,6 +104,8 @@ export function diskBreakdown(input: {
   databaseBytes: number | null;
   /** Each non-Docker part's size 7 days ago, by part key (null: no week-old reading). */
   weekAgoParts: Record<string, number> | null;
+  /** BOS-3475: all runners' OpenCode databases added up, said on the Runner working data line (where fenced agents' databases are). */
+  opencode?: OpencodeDatabases;
 }): DiskBreakdown {
   const parts: BreakdownPart[] = [];
   const apart: BreakdownPart[] = [];
@@ -74,7 +121,8 @@ export function diskBreakdown(input: {
   for (const f of input.folders) {
     const meta = FOLDER_LABEL[f.key];
     // A folder this host keeps in a Docker volume is already inside "Docker volumes" above: shown, not added a second time.
-    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : meta.note });
+    const detail = `${meta.note}${insideNote(f.inside)}${f.key === "runnerData" ? opencodeDatabasesNote(input.opencode) : ""}`;
+    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, note: f.inDockerVolume ? `${detail}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : detail });
   }
   if (input.backupsBytes !== null) {
     parts.push({ key: "backups", label: "Daily database backups", value: input.backupsBytes, weekAgo: input.weekAgoParts?.backups ?? null, note: "the newest daily copies of the database that the backup service keeps" });

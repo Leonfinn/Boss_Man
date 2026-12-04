@@ -6,7 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions } from "../src/opencode-prune.js";
+import { keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions, summariseDatabases } from "../src/opencode-prune.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-opencode-db.mjs");
 const DAY = 86_400_000;
@@ -68,8 +68,45 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(await pruneOpencodeSessions(opts)).toMatchObject({ databases: 1, deleted: 0, failed: 0 });
     expect(calls(main).at(-1)?.[0]).toBe("db");
     expect(calls(main).filter((c) => c[0] === "session").map((c) => c[2])).toEqual(["ses_old1", "ses_old2", "ses_old3"]);
-    expect(logs).toHaveLength(1);
-    expect(logs[0]).toMatch(/backed up .*main \(6 sessions, .*integrity ok\)/);
+    const notes = logs.filter((l) => !l.startsWith("OpenCode databases:")); // the one-line summary of every pass is tested below
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatch(/backed up .*main \(6 sessions, .*integrity ok\)/);
+  });
+
+  it("reports each database's size, empty pages, vacuum mode, sessions and oldest session, and scopes the one-off VACUUM to the agent whose database it is (BOS-3475)", async () => {
+    const { root, bin, stateDir } = setup();
+    const agents = path.join(root, "runner-data", "agents");
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const main = dataHome(root, "main", { ses_a: 20, ses_b: 1 });
+    const agentHome = dataHome(agents, `${agentId}/.local/share`, { ses_c: 9, ses_d: 2, ses_e: 1 });
+    const scopes: Array<string | null> = [];
+    const logs: string[] = [];
+    const idle = async <T,>(fn: () => Promise<T>, scope?: { agentId?: string }) => {
+      scopes.push(scope?.agentId ?? null);
+      return fn();
+    };
+    const r = await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main, agentHome], agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, whileOpencodeIdle: idle, freeBytes: () => 1024 ** 4, log: (m) => logs.push(m) });
+    // The runner's own database waits for the whole runner to be idle; the agent's only for that agent.
+    expect(scopes).toEqual([null, agentId]);
+    expect(r.stats).toHaveLength(2);
+    expect(r.stats[0]).toMatchObject({ agentHome: false, incremental: true, sessions: 2, oldestDays: 20 });
+    expect(r.stats[1]).toMatchObject({ agentHome: true, incremental: true, sessions: 3, oldestDays: 9 });
+    expect(summariseDatabases(r.stats)).toMatchObject({ databases: 2, notIncremental: 0, sessions: 5, oldestDays: 20 });
+    expect(logs.find((l) => l.startsWith("OpenCode databases:"))).toMatch(/^OpenCode databases: 2 \(.* GB on disk, largest .* GB; .* GB of it empty pages; 0 not yet switched to incremental vacuum; 5 sessions, oldest 20 days old; keeping 14 days\)$/);
+
+    // A database that never finds a quiet moment says so, once per pass, and counts as not switched.
+    const quiet = setup();
+    const lonely = dataHome(quiet.root, "main", { ses_a: 20 });
+    const waiting: string[] = [];
+    const r2 = await pruneOpencodeSessions({ keepDays: 14, dataHomes: [lonely], stateDir: quiet.stateDir, bin: quiet.bin, now: NOW, env: { PATH: process.env.PATH }, whileOpencodeIdle: async () => null, freeBytes: () => 1024 ** 4, log: (m) => waiting.push(m) });
+    expect(r2.stats[0]).toMatchObject({ incremental: false });
+    expect(summariseDatabases(r2.stats).notIncremental).toBe(1);
+    expect(waiting.join("\n")).toMatch(/still needs its one-off VACUUM; OpenCode has a run live right now/);
+  });
+
+  it("adds databases up without a session table or an age, and says nothing for none", () => {
+    expect(summariseDatabases([])).toEqual({ databases: 0, bytes: 0, freeBytes: 0, notIncremental: 0, sessions: 0, oldestDays: null, largestBytes: 0 });
+    expect(summariseDatabases([{ agentHome: true, bytes: 10, freeBytes: 4, incremental: false, sessions: null, oldestDays: null }])).toMatchObject({ databases: 1, sessions: 0, oldestDays: null, notIncremental: 1, largestBytes: 10 });
   });
 
   it("backs each database up once before its first delete, checks the copy, and removes it after 7 days", async () => {
@@ -378,11 +415,11 @@ describe("OpenCode session prune (BOS-616)", () => {
     done.close();
   });
 
-  it("reads the retention setting, falling back to 14 days", () => {
+  it("reads the retention setting, falling back to 3 days", () => {
     const warned: string[] = [];
     const warn = (m: string) => warned.push(m);
-    expect([keepDaysFrom(undefined, warn), keepDaysFrom("", warn), keepDaysFrom("0", warn), keepDaysFrom("30", warn), keepDaysFrom("-3", warn), keepDaysFrom("2w", warn)]).toEqual([14, 14, 0, 30, 14, 14]);
+    expect([keepDaysFrom(undefined, warn), keepDaysFrom("", warn), keepDaysFrom("0", warn), keepDaysFrom("30", warn), keepDaysFrom("-3", warn), keepDaysFrom("2w", warn)]).toEqual([3, 3, 0, 30, 3, 3]);
     // Junk is said out loud, not quietly replaced.
-    expect(warned).toEqual(['BOSSMAN_OPENCODE_SESSION_DAYS="-3" isn\'t a whole number of days: using 14', 'BOSSMAN_OPENCODE_SESSION_DAYS="2w" isn\'t a whole number of days: using 14']);
+    expect(warned).toEqual(['BOSSMAN_OPENCODE_SESSION_DAYS="-3" isn\'t a whole number of days: using 3', 'BOSSMAN_OPENCODE_SESSION_DAYS="2w" isn\'t a whole number of days: using 3']);
   });
 });

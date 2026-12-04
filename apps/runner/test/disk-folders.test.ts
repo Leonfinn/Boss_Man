@@ -1,5 +1,9 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { FOLDER_REFRESH_MS, folderMeter, folderPaths, inDockerVolume } from "../src/disk-folders.js";
+import { FOLDER_REFRESH_MS, INSIDE_MAX, folderMeter, folderPaths, inDockerVolume, measureFolder, topParts } from "../src/disk-folders.js";
+import { diskUsage } from "../src/workspace.js";
 
 // BOS-3455. Made-up mount lines in the layout of /proc/self/mountinfo: id parent major:minor root mount-point options - fstype source options.
 const MOUNTS = [
@@ -37,6 +41,62 @@ describe("folderPaths", () => {
       { key: "opencode", dir: "/home/example/.local/share/opencode" },
     ]);
     expect(folderPaths({ HOME: "/home/example", XDG_DATA_HOME: "/xdg" }, "/ws", "/data")[3]!.dir).toBe("/xdg/opencode");
+  });
+});
+
+describe("measureFolder (BOS-3475)", () => {
+  const made = () => mkdtempSync(path.join(tmpdir(), "bm-disk-folders-"));
+  const put = (file: string, bytes: number) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, Buffer.alloc(bytes, 1));
+  };
+
+  it("names the biggest parts of a folder, and the figure is the same as the plain walk", async () => {
+    const dir = made();
+    put(path.join(dir, "opencode.db"), 300_000);
+    put(path.join(dir, "snapshot", "p1", "pack"), 200_000);
+    put(path.join(dir, "log", "a.log"), 20_000);
+    const m = await measureFolder("opencode", dir);
+    expect(m.bytes).toBe(await diskUsage(dir));
+    expect(m.inside.map((p) => p.name)).toEqual(["opencode.db", "snapshot", "log"]);
+    expect(m.inside[0]!.bytes).toBeGreaterThanOrEqual(300_000);
+    rmSync(dir, { recursive: true });
+  });
+
+  it("splits the agents' homes into their OpenCode databases and everything else, without changing the total", async () => {
+    const dir = made();
+    put(path.join(dir, "agents", "a1", ".local", "share", "opencode", "opencode.db"), 400_000);
+    put(path.join(dir, "agents", "a1", ".claude", "x"), 50_000);
+    put(path.join(dir, "agents", "a2", ".local", "share", "opencode", "opencode.db"), 100_000);
+    put(path.join(dir, "agents", "a3", "notes"), 30_000);
+    put(path.join(dir, "opencode-prune", "backups", "k.db"), 250_000);
+    const m = await measureFolder("runnerData", dir);
+    expect(m.bytes).toBe(await diskUsage(dir));
+    const by = Object.fromEntries(m.inside.map((p) => [p.name, p.bytes]));
+    expect(by["OpenCode history inside 2 agent homes"]).toBeGreaterThanOrEqual(500_000);
+    expect(by["OpenCode history inside 2 agent homes"]).toBeLessThan(520_000);
+    expect(by["the rest of 3 agent homes"]).toBeGreaterThanOrEqual(80_000);
+    expect(by["opencode-prune"]).toBeGreaterThanOrEqual(250_000);
+    expect(m.inside.some((p) => p.name === "agents")).toBe(false);
+    rmSync(dir, { recursive: true });
+  });
+
+  it("keeps the biggest parts and adds the rest up as one line, and cleans odd names", () => {
+    const parts = Array.from({ length: 12 }, (_, i) => ({ name: `p${i}`, bytes: (i + 1) * 10 }));
+    const top = topParts(parts);
+    expect(top).toHaveLength(INSIDE_MAX);
+    expect(top[0]).toEqual({ name: "p11", bytes: 120 });
+    expect(top.at(-1)).toEqual({ name: "5 smaller", bytes: 10 + 20 + 30 + 40 + 50 });
+    expect(top.reduce((a, p) => a + p.bytes, 0)).toBe(parts.reduce((a, p) => a + p.bytes, 0));
+    expect(topParts([{ name: "empty", bytes: 0 }])).toEqual([]);
+  });
+
+  it("reports the parts of a folder with the folder, and nothing for one measured by a plain number", async () => {
+    const paths = folderPaths({ HOME: "/home/node" }, "/ws", "/data");
+    const withParts = folderMeter({ paths, measure: async (key) => ({ bytes: 10, inside: key === "opencode" ? [{ name: "opencode.db", bytes: 9 }] : [] }), mountinfo: () => "" });
+    const got = await withParts.read();
+    expect(got.find((f) => f.key === "opencode")?.inside).toEqual([{ name: "opencode.db", bytes: 9 }]);
+    expect(got.find((f) => f.key === "workspaces")).not.toHaveProperty("inside");
   });
 });
 

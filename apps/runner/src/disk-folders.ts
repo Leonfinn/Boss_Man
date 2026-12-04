@@ -4,12 +4,89 @@
 // (the usual install) their size is on the disk but in none of Docker's figures: the Server health card's "used" figure
 // was far bigger than its listed parts for that reason. This reports each one whole, so the card can list them and show
 // what is left over as "Other".
+//
+// BOS-3475: each folder also reports what is inside it, as its biggest parts by name, so the card can say what the 75 GB or
+// the 87 GB is made of. The measuring walk finds that on the way (each top-level entry is walked on its own), so it costs nothing extra.
 import { readFileSync } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { diskUsage } from "./workspace.js";
 
 export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
-export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean };
+/** One part of a folder: a name an owner can read (a file or folder name, or a short description) and its size. */
+export type InsidePart = { name: string; bytes: number };
+export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean; inside?: InsidePart[] };
+
+/** How many named parts a folder reports; the rest are added up as one "N smaller" part so the parts still add up to the folder. */
+export const INSIDE_MAX = 8;
+const NAME_MAX = 60;
+
+/** A file or folder name made safe to show: only plain characters, cut short. */
+const plainName = (n: string) => n.replace(/[^\w .@+()-]/g, "?").slice(0, NAME_MAX);
+
+/** The biggest parts first, at most INSIDE_MAX, with the rest as one line; parts of 0 bytes are dropped. */
+export function topParts(parts: InsidePart[]): InsidePart[] {
+  const sorted = parts.filter((p) => p.bytes > 0).sort((a, b) => b.bytes - a.bytes);
+  if (sorted.length <= INSIDE_MAX) return sorted;
+  const rest = sorted.slice(INSIDE_MAX - 1);
+  return [...sorted.slice(0, INSIDE_MAX - 1), { name: `${rest.length} smaller`, bytes: rest.reduce((a, p) => a + p.bytes, 0) }];
+}
+
+const allocated = (st: { blocks?: number; size: number }) => (typeof st.blocks === "number" ? st.blocks * 512 : st.size);
+
+/**
+ * The whole size of a folder and its biggest parts. Walks each top-level entry on its own (same figure as `diskUsage`: allocated
+ * blocks, links not followed). In the runner's working data the agents' homes are split in two, because that is the question
+ * the owner has: how much of them is OpenCode's session databases (BOS-616 prunes those) and how much is everything else.
+ */
+export async function measureFolder(key: FolderKey, dir: string, usage: (d: string) => Promise<number> = diskUsage): Promise<{ bytes: number; inside: InsidePart[] }> {
+  const st = await lstat(dir);
+  let bytes = allocated(st);
+  const parts: InsidePart[] = [];
+  if (!st.isDirectory()) return { bytes, inside: [] };
+  const names = await readdir(dir).catch(() => [] as string[]);
+  for (const n of names) {
+    if (key === "runnerData" && n === "agents") {
+      const split = await splitAgentHomes(path.join(dir, n), usage);
+      if (split) {
+        parts.push(...split.parts);
+        bytes += split.bytes;
+        continue;
+      }
+    }
+    const size = await usage(path.join(dir, n));
+    bytes += size;
+    parts.push({ name: plainName(n), bytes: size });
+  }
+  return { bytes, inside: topParts(parts) };
+}
+
+/**
+ * Each agent's home is `agents/<id>`; OpenCode keeps its database in `<home>/.local/share/opencode`. Null when there are no homes
+ * to split. `bytes` is the whole `agents` folder (its own entry plus every home), so the folder total is unchanged by the split.
+ */
+async function splitAgentHomes(agentsDir: string, usage: (d: string) => Promise<number>): Promise<{ parts: InsidePart[]; bytes: number } | null> {
+  const homes = await readdir(agentsDir).catch(() => [] as string[]);
+  if (!homes.length) return null;
+  let opencode = 0;
+  let databases = 0;
+  let other = allocated(await lstat(agentsDir));
+  for (const h of homes) {
+    const home = path.join(agentsDir, h);
+    const whole = await usage(home);
+    const oc = Math.min(whole, await usage(path.join(home, ".local", "share", "opencode")));
+    if (oc > 0) databases++;
+    opencode += oc;
+    other += whole - oc;
+  }
+  return {
+    bytes: opencode + other,
+    parts: [
+      { name: `OpenCode history inside ${databases} agent home${databases === 1 ? "" : "s"}`, bytes: opencode },
+      { name: `the rest of ${homes.length} agent home${homes.length === 1 ? "" : "s"}`, bytes: other },
+    ],
+  };
+}
 
 /** Walking the folders is slow on a big disk (hundreds of thousands of files), and they change slowly: measure again only after this long. */
 export const FOLDER_REFRESH_MS = 6 * 3_600_000;
@@ -47,8 +124,9 @@ export function inDockerVolume(dir: string, mountinfo: string): boolean {
 }
 
 /** The cache and the walk, injectable so a test needs no real folders. */
-export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; usage?: (dir: string) => Promise<number>; mountinfo?: () => string; now?: () => number }) {
-  const usage = deps.usage ?? diskUsage;
+export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; usage?: (dir: string) => Promise<number>; measure?: (key: FolderKey, dir: string) => Promise<{ bytes: number; inside: InsidePart[] }>; mountinfo?: () => string; now?: () => number }) {
+  // With only `usage` given (tests) a folder is one number; with neither, the real walk that also names the parts.
+  const measure = deps.measure ?? (deps.usage ? async (_key: FolderKey, dir: string) => ({ bytes: await deps.usage!(dir), inside: [] as InsidePart[] }) : (key: FolderKey, dir: string) => measureFolder(key, dir));
   const mountinfo = deps.mountinfo ?? (() => readFileSync("/proc/self/mountinfo", "utf8"));
   const now = deps.now ?? Date.now;
   let last: { at: number; folders: FolderReport[] } | null = null;
@@ -67,7 +145,8 @@ export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; us
         const folders: FolderReport[] = [];
         for (const p of deps.paths) {
           try {
-            folders.push({ key: p.key, bytes: await usage(p.dir), inDockerVolume: inDockerVolume(p.dir, info) });
+            const m = await measure(p.key, p.dir);
+            folders.push({ key: p.key, bytes: m.bytes, inDockerVolume: inDockerVolume(p.dir, info), ...(m.inside.length ? { inside: m.inside } : {}) });
           } catch {
             // left out
           }
