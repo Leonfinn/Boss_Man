@@ -272,8 +272,8 @@ describe("merge queue attention layout (BOS-1239)", () => {
   it("a merge check held for a place in the merge line says its place as 'next in line' or 'N ahead in line' (BOS-3642)", async () => {
     const held = "waiting for a place in the merge line";
     const rows = [
-      checkRow({ id: "s1", ticketId: "s1", ref: "APP-31", kind: "merge", position: null, heldBy: held, seatPlace: 1 }),
-      checkRow({ id: "s2", ticketId: "s2", ref: "APP-32", kind: "merge", position: null, heldBy: held, seatPlace: 3 }),
+      checkRow({ id: "s1", ticketId: "s1", ref: "APP-31", position: null, heldBy: held, seatPlace: 1 }),
+      checkRow({ id: "s2", ticketId: "s2", ref: "APP-32", position: null, heldBy: held, seatPlace: 3 }),
     ];
     serve(calm, { mode: "server", slots: 2, running: 0, rows });
     goTo("#/merge-queue/c1/checks");
