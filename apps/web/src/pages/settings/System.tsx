@@ -235,7 +235,9 @@ export function BiggestTables({ tables }: { tables: { name: string; bytes: numbe
 
 /**
  * BOS-3623: the 10 slowest of your screens over the last day, typical and slowest load time each. The figures are every
- * owner screen load the server timed (not only the slow ones), from when the server last started. Read-only.
+ * owner screen load the server timed (not only the slow ones), from when the server last started. Read-only. The table
+ * fits its box on every width (the Screen column wraps; the short number columns keep their place), so on a phone
+ * nothing is cut off and the page never scrolls sideways.
  */
 export function ScreenSpeed({ speed }: { speed: ServerHealthView["screenSpeed"] }) {
   const rows = slowestScreens(speed?.routes);
@@ -246,23 +248,24 @@ export function ScreenSpeed({ speed }: { speed: ServerHealthView["screenSpeed"] 
       {rows.length === 0 ? (
         <p className="muted" style={{ margin: "4px 0" }}>No screen has been opened since the server last started.</p>
       ) : (
-        <div style={{ overflowX: "auto", marginTop: 4 }}>
-          <table style={{ borderCollapse: "collapse" }} data-testid="health-screen-speed-table">
+        <div style={{ maxWidth: "100%", marginTop: 4 }}>
+          {/* stack-table: on a phone each row stacks as label/value lines instead of scrolling sideways (styles.css, BOS-3137). */}
+          <table className="table stack-table" style={{ width: "100%" }} data-testid="health-screen-speed-table">
             <thead>
-              <tr className="muted">
-                <th style={{ textAlign: "left", paddingRight: 16, fontWeight: 500 }}>Screen</th>
-                <th style={{ textAlign: "right", paddingRight: 16, fontWeight: 500 }}>Times opened</th>
-                <th style={{ textAlign: "right", paddingRight: 16, fontWeight: 500 }}>Typical</th>
-                <th style={{ textAlign: "right", fontWeight: 500 }}>Slowest</th>
+              <tr>
+                <th>Screen</th>
+                <th>Opened</th>
+                <th>Typical</th>
+                <th>Slowest</th>
               </tr>
             </thead>
             <tbody>
               {rows.map((r) => (
                 <tr key={r.route}>
-                  <td style={{ paddingRight: 16 }}>{screenName(r.route)}</td>
-                  <td style={{ paddingRight: 16, textAlign: "right" }}>{r.count}</td>
-                  <td style={{ paddingRight: 16, textAlign: "right" }}>{speedMs(r.medianMs)}</td>
-                  <td style={{ textAlign: "right" }}>{speedMs(r.maxMs)}</td>
+                  <td data-label="Screen" style={{ overflowWrap: "anywhere" }}>{screenName(r.route)}</td>
+                  <td data-label="Opened">{r.count}</td>
+                  <td data-label="Typical">{speedMs(r.medianMs)}</td>
+                  <td data-label="Slowest">{speedMs(r.maxMs)}</td>
                 </tr>
               ))}
             </tbody>
