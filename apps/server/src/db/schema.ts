@@ -1061,6 +1061,27 @@ export const providerUsageReadings = pgTable(
   (t) => [index("provider_usage_readings_source_time").on(t.fundingSourceId, t.takenAt)],
 );
 
+/**
+ * The daily readback's result per funding source and UTC day (BOS-3545): Boss Man's own figure beside the provider's for
+ * the same day, and whether they agree. The Funding card shows the newest; the mismatch card's closer reads it, so the
+ * provider is called once a day, not on every sweep. `verdict` is "agree", "gap" or "unread" (no figure could be read
+ * that day: no key, the call failed, the day not yet published). Removed with its source.
+ */
+export const fundingReadbacks = pgTable(
+  "funding_readbacks",
+  {
+    id: id(),
+    fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** The UTC day compared, YYYY-MM-DD. */
+    day: text("day").notNull(),
+    verdict: text("verdict").notNull(),
+    /** The two figures in plain words, as the card and the fault show them. */
+    words: text("words").notNull(),
+    checkedAt: timestamp("checked_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("funding_readbacks_source_day").on(t.fundingSourceId, t.day)],
+);
+
 /** A warning the owner already had about a provider's quota, so the same one isn't repeated (BOS-239). */
 export const providerQuotaWarnings = pgTable(
   "provider_quota_warnings",

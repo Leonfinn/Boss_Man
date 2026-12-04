@@ -145,9 +145,10 @@ export function parseSyntheticQuota(resp: unknown): SyntheticQuota | null {
 /**
  * The secret each provider's usage probe reads (BOS-3337): the env name the connect step grants, so the
  * probe finds the same key the runs use. Only providers with a read-only usage endpoint a plain key may
- * read are here; every other provider gets no figure rather than a guessed one.
+ * read are here; every other provider gets no figure rather than a guessed one. Ollama's (BOS-3545) is read only by the
+ * daily readback, for a complete day; the card shows its result, not a live figure.
  */
-export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY" };
+export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY", ollama: "OLLAMA_API_KEY" };
 
 /**
  * A provider's own read-only spend figure, beside Boss Man's own count (BOS-3337). It is never the same
@@ -191,6 +192,30 @@ export function parseOpenRouterCredits(resp: unknown): ProviderUsage | null {
   const used = money(data["total_usage"]) ?? money(resp["total_usage"]);
   if (used === null) return null;
   return { scope: "account", usedMicros: used, limitMicros: null };
+}
+
+/** One complete UTC day of a provider's own usage (BOS-3545). `tokens` counts input (cached included) and output. */
+export type ProviderDay = { day: string; usedMicros: number | null; tokens: number | null; requests: number | null };
+
+/**
+ * Ollama's own usage for one complete UTC day (BOS-3545): `GET https://ollama.com/api/usage?range=7d` sends
+ * `{granularity: "day", buckets: [{from, until, partial?, request_count, usage_usd, input_tokens, cached_input_tokens,
+ * output_tokens}]}` (docs.ollama.com/api/cloud-usage, read 4 Dec 2026; not yet called with a real key). `input_tokens`
+ * already includes the cached ones. Null when the day is missing, still partial, or the reply isn't daily buckets.
+ */
+export function parseOllamaUsageDay(resp: unknown, day: string): ProviderDay | null {
+  if (!isRecord(resp) || resp["granularity"] !== "day" || !Array.isArray(resp["buckets"])) return null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  for (const b of resp["buckets"]) {
+    if (!isRecord(b) || b["partial"] === true) continue;
+    const from = toDate(b["from"]);
+    if (!from || from.toISOString().slice(0, 10) !== day) continue;
+    const usd = num(b["usage_usd"]);
+    const input = num(b["input_tokens"]);
+    const output = num(b["output_tokens"]);
+    return { day, usedMicros: usd === null ? null : usdToMicros(usd), tokens: input === null && output === null ? null : (input ?? 0) + (output ?? 0), requests: num(b["request_count"]) };
+  }
+  return null;
 }
 
 export type UsageCost = { costMicros: number; currency: string; model: string | null; contextUsed: number | null };

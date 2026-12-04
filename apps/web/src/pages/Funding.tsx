@@ -541,6 +541,27 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
+/**
+ * The daily readback (BOS-3545): what Boss Man compares this source's use with each day, and the newest result with both
+ * figures; or, for a provider that publishes nothing, that there is no outside figure, so it is never silently unchecked.
+ */
+function ReadbackLine({ s }: { s: FundingStatus }) {
+  const r = s.readback;
+  if (!r) return null;
+  if (r.none) {
+    return (
+      <span className="muted" style={{ fontSize: 12 }} data-testid="readback-line">
+        {r.none}
+      </span>
+    );
+  }
+  return (
+    <span className="muted" style={{ fontSize: 12, ...(r.last?.verdict === "gap" ? { color: "var(--amber-ink)" } : {}) }} data-testid="readback-line">
+      Checked daily against {r.against}. {r.last ? `Last check: ${r.last.words}` : "No check has run yet."}
+    </span>
+  );
+}
+
 export function SourceCard({ s }: { s: FundingStatus }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
@@ -626,6 +647,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
         </span>
       )}
       <ProviderUsageLine s={s} />
+      <ReadbackLine s={s} />
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
       <UnpricedRuns s={s} />
       <Daily s={s} />

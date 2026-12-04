@@ -30,6 +30,46 @@ export const PROVIDER_LABELS: Record<FundingProvider, string> = {
 };
 export const providerLabel = (value: string) => PROVIDER_LABELS[value as FundingProvider] ?? value;
 
+/**
+ * The daily readback (BOS-3545, generalising BOS-3392): what outside figure Boss Man compares each provider's use with once a
+ * day. Every provider has a mark, so a new provider fails the typecheck (and `funding-readback.test.ts`) until someone says
+ * whether its provider publishes a figure. A source whose mark has no figure is named on its Funding card as having "no
+ * outside figure to check against", never silently passed.
+ *
+ * - `quota-moved`: the account's own stored quota reading (rounded percentages), so the test is "moved at all" (BOS-3392).
+ * - `daily-usage`: the provider's own usage for a complete UTC day, in tokens and dollars (Ollama's `/api/usage`).
+ * - `total-delta`: the provider's all-time total, read once a day; the day's use is the difference (OpenRouter's key figure).
+ *
+ * `kinds` limits a figure to some kinds of source (a Claude plan has a quota reading, a Claude API key has none).
+ */
+export type ReadbackFigure = "quota-moved" | "daily-usage" | "total-delta";
+export type ReadbackMark = { figure: ReadbackFigure; kinds: readonly string[] | "all"; what: string; otherwise: string } | { figure: null; why: string };
+export const PROVIDER_READBACK: Record<FundingProvider, ReadbackMark> = {
+  anthropic: { figure: "quota-moved", kinds: ["subscription"], what: "the account's own quota reading", otherwise: "Anthropic reports API-key usage only to an organisation admin key" },
+  openai: { figure: null, why: "OpenAI reports usage only to an organisation admin key" },
+  bedrock: { figure: null, why: "Amazon Bedrock reports use in the AWS console, not to the key the runs use" },
+  foundry: { figure: null, why: "Microsoft Foundry reports use in the Azure portal, not to the key the runs use" },
+  gateway: { figure: null, why: "a gateway passes calls on to other providers and publishes no figure of its own" },
+  openrouter: { figure: "total-delta", kinds: "all", what: "OpenRouter's own all-time total, day on day", otherwise: "" },
+  ollama: { figure: "daily-usage", kinds: "all", what: "Ollama's own daily usage (tokens and dollars)", otherwise: "" },
+  synthetic: { figure: "quota-moved", kinds: ["subscription"], what: "the plan's own weekly credit reading", otherwise: "Synthetic publishes a reading only for a monthly plan" },
+};
+
+/** The words every source with no figure shows on its Funding card (BOS-3545). */
+export const NO_OUTSIDE_FIGURE = "No outside figure to check against";
+
+/** The figure one source is checked against, or why there is none. Unknown providers have none. */
+export function readbackFor(provider: string, kind: string): { figure: ReadbackFigure; what: string } | { figure: null; why: string } {
+  const mark = PROVIDER_READBACK[provider as FundingProvider] as ReadbackMark | undefined;
+  if (!mark) return { figure: null, why: "Boss Man doesn't know this provider's usage figure" };
+  if (mark.figure === null) return mark;
+  if (mark.kinds !== "all" && !mark.kinds.includes(kind)) return { figure: null, why: mark.otherwise };
+  return { figure: mark.figure, what: mark.what };
+}
+
+/** Exact figures (dollars, tokens) agree when they are within this share of the larger one. A first value, stated on the card. */
+export const READBACK_TOLERANCE = 0.15;
+
 /** OpenCode names a model with its provider as a prefix (`anthropic/claude-sonnet-4-5`), so drop a
  * leading `<provider>/` before judging the family. Another provider's prefix is left in place. */
 const withoutProviderPrefix = (model: string, provider: string) => {

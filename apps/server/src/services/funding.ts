@@ -13,9 +13,12 @@ import {
   parseClaudeRateLimit,
   parseCodexRateLimits,
   parseOpenRouterCredits,
+  parseOllamaUsageDay,
   parseOpenRouterKeyUsage,
   parseSyntheticQuota,
+  NO_OUTSIDE_FIGURE,
   PROVIDER_USAGE_ENV,
+  readbackFor,
   type ProviderUsage,
   windowBounds,
   type BudgetWindow,
@@ -24,7 +27,8 @@ import {
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { notRecorded, servedBy } from "./served-account.js";
-import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
+import { lastCompleteDay, type ReadbackReading } from "./stuck-ledger-funding.js";
+import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingReadbacks, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
 /** One row of provider_usage_readings. */
@@ -347,6 +351,60 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     };
   }
 
+  /** The total-delta reading needs two readings at least this far apart, so "a day's use" is close to a day. */
+  const READBACK_MIN_SPAN_MS = 20 * 3_600_000;
+
+  /**
+   * BOS-3545: the provider's own figure for the daily readback of one source, for the last complete UTC day before `at`.
+   * Ollama: its usage endpoint's daily bucket for that day (tokens and dollars). OpenRouter: a fresh all-time reading less the
+   * newest one at least 20 hours older (the period is those two times, said in the words). Never throws; never logs the key.
+   */
+  async function readbackReading(sourceId: string, at: Date): Promise<ReadbackReading> {
+    const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, sourceId));
+    if (!source) return { ok: false, why: "the source is no longer on record" };
+    const mark = readbackFor(source.provider, source.kind);
+    if (mark.figure === null) return { ok: false, why: mark.why };
+    const { start, end, label } = lastCompleteDay(at);
+    try {
+      if (source.provider === "ollama") {
+        const key = await providerKey(source);
+        if (!key) return { ok: false, why: `there is no Ollama API key to read Ollama's figure with (add one as ${PROVIDER_USAGE_ENV.ollama} in Settings → Secrets)` };
+        const res = await http("https://ollama.com/api/usage?range=7d", { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) return { ok: false, why: `Ollama's usage figure answered ${res.status}` };
+        const d = parseOllamaUsageDay(await res.json(), label);
+        if (!d) return { ok: false, why: `Ollama's reply had no complete figure for ${label}` };
+        return { ok: true, from: start, until: end, usedMicros: d.usedMicros, tokens: d.tokens, period: `${label} (UTC)` };
+      }
+      if (source.provider === "openrouter") {
+        const before = await db
+          .select()
+          .from(providerUsageReadings)
+          .where(and(eq(providerUsageReadings.fundingSourceId, source.id), lt(providerUsageReadings.takenAt, new Date(at.getTime() - READBACK_MIN_SPAN_MS))))
+          .orderBy(desc(providerUsageReadings.takenAt))
+          .limit(1);
+        const reading = await callProviderUsage(source);
+        if (!reading || reading.usedMicros === null) return { ok: false, why: "OpenRouter's usage figure could not be read" };
+        // Kept like the card's own reading, so tomorrow's check has this one to start from.
+        await db.insert(providerUsageReadings).values({ fundingSourceId: source.id, scope: reading.scope, usedMicros: reading.usedMicros, limitMicros: reading.limitMicros, takenAt: at });
+        const prev = before[0];
+        if (!prev) return { ok: false, why: "this is OpenRouter's first daily reading; the comparison starts tomorrow" };
+        if (prev.scope !== reading.scope) return { ok: false, why: "OpenRouter's figure changed from the key's to the account's; the comparison starts tomorrow" };
+        const iso = (d: Date) => `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+        return { ok: true, from: prev.takenAt, until: at, usedMicros: Math.max(0, reading.usedMicros - Number(prev.usedMicros)), tokens: null, oneSided: reading.scope === "account", period: `${iso(prev.takenAt)} to ${iso(at)}` };
+      }
+      return { ok: false, why: `Boss Man has no reader for ${mark.what}` };
+    } catch {
+      return { ok: false, why: `${source.provider === "ollama" ? "Ollama" : "the provider"} could not be reached` };
+    }
+  }
+
+  /** What the Funding card says about the daily readback (BOS-3545): what the source is checked against, or why nothing, and the newest result. */
+  async function readbackView(source: FundingRow): Promise<{ against: string | null; none: string | null; last: { day: string; verdict: string; words: string } | null }> {
+    const mark = readbackFor(source.provider, source.kind);
+    const [last] = await db.select({ day: fundingReadbacks.day, verdict: fundingReadbacks.verdict, words: fundingReadbacks.words }).from(fundingReadbacks).where(eq(fundingReadbacks.fundingSourceId, source.id)).orderBy(desc(fundingReadbacks.day)).limit(1);
+    return mark.figure === null ? { against: null, none: `${NO_OUTSIDE_FIGURE}: ${mark.why}.`, last: null } : { against: mark.what, none: null, last: last ?? null };
+  }
+
   /** One call to Synthetic; never throws and never logs the request or the key. */
   async function callProviderQuota(source: FundingRow): Promise<ProviderQuota> {
     // A failed or missing reading is unknown, never an error: it must not block a run.
@@ -644,6 +702,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   }
 
   return {
+    readbackReading,
     async create(input: typeof fundingSources.$inferInsert) {
       const [row] = await db.insert(fundingSources).values(input).returning();
       return row!;
@@ -701,6 +760,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         providerQuota: await providerQuota(source),
         /** The provider's own read-only usage figure beside Boss Man's count (BOS-3337); null when it has no endpoint or key. */
         providerUsage: await providerUsage(source),
+        /** BOS-3545: what the daily readback checks this source against (or why nothing), and its newest result. */
+        readback: await readbackView(source),
         daily: await this.daily(id, now, timeZone),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,

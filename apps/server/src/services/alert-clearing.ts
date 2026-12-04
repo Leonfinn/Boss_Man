@@ -24,7 +24,7 @@ import { hostWarningGoneReason } from "./host-warnings.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { lineClearReason } from "./stuck-line-rules.js";
-import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
+import { fundingFiguresAgreeNow } from "./stuck-ledger-funding.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -493,9 +493,9 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return up ? null : "the pile is no longer up on a week ago";
       }
       case "fundingFiguresAgree": {
-        const v = await fundingFigureVerdict(db, c.sourceId, now());
+        const v = await fundingFiguresAgreeNow(db, c.sourceId, now());
         if (!v) return "the account is no longer on record";
-        return v.verdict === "agree" ? `the account's booked use and its own quota reading agree for ${v.day}` : null;
+        return v.agree ? v.reason : null;
       }
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone

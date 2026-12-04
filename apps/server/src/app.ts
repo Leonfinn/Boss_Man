@@ -1235,6 +1235,8 @@ export async function buildApp(opts: AppOptions) {
     wake: (agentId, input) => scheduler.notify(agentId, input),
     log: (m) => app.log.warn(m),
     now: opts.now,
+    // BOS-3545: the daily funding readback reads each provider's own figure with the key the source uses.
+    fundingReading: (sourceId, at) => funding.readbackReading(sourceId, at),
   });
   // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert, through
   // the ledger's one fault writer (BOS-3249, design 3.2) so it carries a fault key.
