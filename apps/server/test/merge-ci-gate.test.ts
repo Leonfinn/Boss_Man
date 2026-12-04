@@ -1415,6 +1415,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     // being checked and merged" and nobody could end the attempt. Now a wait has a total cap (retries included), and the CEO
     // and the owner can stop the attempt, in the one-at-a-time path and in the merge train.
     describe("a merge that waits for GitHub CI can be stopped, and gives up at a total cap (BOS-3542)", () => {
+      // An upsert: the server may seed the setting itself while the app starts, and a plain insert then loses the race.
+      const serverMode = (c: Awaited<ReturnType<typeof setup>>) => c.db.insert(settings).values({ key: "check_queue_mode", value: "server" }).onConflictDoUpdate({ target: settings.key, set: { value: "server" } });
       const landing = async (c: Awaited<ReturnType<typeof setup>>) => (await c.req("GET", `/api/tickets/${c.ticket.id}/landing`)).json().landing as { state?: string; outcome?: string } | undefined;
       const leftRows = async (c: Awaited<ReturnType<typeof setup>>) =>
         (await c.db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, c.ticket.id), eq(activity.kind, MERGE_LINE_KIND)))).map((r) => r.detail as { event: string; to?: string; by?: string }).filter((d) => d.event === "left");
@@ -1484,8 +1486,6 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         const res = approveAndWait(c.req, c.ticket.id);
         await finishJob(c, { state: "passed", exitCode: 0 });
         await vi.waitFor(async () => expect(await gaveUpRows(c)).toHaveLength(1), { timeout: 5_000 });
-        // The wait ended at the cap, not at the ceiling, and its seat is free: no wait is recorded as running.
-        expect(await c.review.ciWaitCount()).toBe(0);
         github = "green";
         expect((await res).json()).toMatchObject({ outcome: "merged" });
         expect(await c.events()).toContainEqual(expect.stringContaining("minutes after Boss Man's own check of this merge passed"));
@@ -1564,7 +1564,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
 
       // Updates (BOS-3116, BOS-2479): a seat waiting on GitHub holds neither a runner swap (only a push to main counts) nor a server update.
       it("a seat that gave up on GitHub leaves no wait behind for an update to count", async () => {
-        setLockRetryBase(20);
+        // A long pause before the retry, so the seat can be read while it is free.
+        setLockRetryBase(1_500);
         const c = (ctx = await setup({ afterGatePassMs: 300 }));
         await serverMode(c);
         c.gh.state.ci = (sha) => (sha === MERGE ? running() : green());
