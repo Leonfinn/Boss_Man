@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { costEvents, runs, settings } from "../src/db/schema.js";
 import { COST_REPAIR_APPROVED, COST_REPAIR_DONE, COST_REPAIR_HELD } from "../src/services/cost-repair.js";
+import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp;
@@ -66,6 +67,13 @@ describe("project page: star and spend", () => {
     const noCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
     expect((await req("GET", `/api/projects/${p.id}/spend`)).json().plan).toEqual([
       { provider: "synthetic", monthRuns: 1, totalRuns: 2, monthMicros: 0, totalMicros: 0, coverage: { ...noCoverage, runs: 2 } },
+      { provider: "anthropic", monthRuns: 1, totalRuns: 1, monthMicros: 9_000_000, totalMicros: 9_000_000, coverage: { ...noCoverage, runs: 1 } },
+    ]);
+    // A synthetic subscription run on a model with no price: the plan coverage must show it above zero, not read as
+    // fully priced (BOS-3381, criterion 4). It counts in this month and in the plan figure's run totals.
+    await t.db.insert(runs).values({ companyId: co.company.id, ticketId: small.id, fundingSourceId: synth.id, model: "ollama/brand-new-model", costCheck: NO_LIST_PRICE_CHECK });
+    expect((await req("GET", `/api/projects/${p.id}/spend`)).json().plan).toEqual([
+      { provider: "synthetic", monthRuns: 2, totalRuns: 3, monthMicros: 0, totalMicros: 0, coverage: { runs: 3, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["ollama/brand-new-model"], unpricedTokens: 0 } },
       { provider: "anthropic", monthRuns: 1, totalRuns: 1, monthMicros: 9_000_000, totalMicros: 9_000_000, coverage: { ...noCoverage, runs: 1 } },
     ]);
     expect((await req("GET", `/api/projects/${crypto.randomUUID()}/spend`)).statusCode).toBe(404);

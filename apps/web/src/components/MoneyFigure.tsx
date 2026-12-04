@@ -3,7 +3,7 @@
 // money figure over runs is written with `MoneyFigure` (or `moneyText` where a string is needed), given the server's
 // `pricedCoverage` for the same window. When some runs have no price it says so; when none are priced it shows no figure
 // at all. `apps/web/test/money-figure-guard.test.tsx` fails if a page calls `usd()` on a run-derived total alone.
-import { usd, type PricedCoverage } from "../api";
+import { NO_LIST_PRICE_CHECK, usd, type PricedCoverage } from "../api";
 
 const compact = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 
@@ -52,6 +52,6 @@ export function MoneyFigure({ micros, coverage, mono, style }: { micros: number;
 
 /** The coverage of a single run from its stored check (BOS-3381), for a one-run figure (the Run page, a Runs row). */
 export function runCoverage(r: { model?: string | null; costCheck?: string | null; inputTokens?: number | null; outputTokens?: number | null }): PricedCoverage {
-  const unpriced = r.costCheck === "skipped:no_list_price" ? 1 : 0;
+  const unpriced = r.costCheck === NO_LIST_PRICE_CHECK ? 1 : 0;
   return { runs: 1, pricedRuns: unpriced ? 0 : 1, unpricedRuns: unpriced, unpricedModels: unpriced ? [r.model ?? "unknown model"] : [], unpricedTokens: unpriced ? (r.inputTokens ?? 0) + (r.outputTokens ?? 0) : 0 };
 }

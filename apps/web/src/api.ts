@@ -521,6 +521,9 @@ export type RunRow = {
  * as fully priced: that keeps every older read working, while every money screen this ticket touches sends it.
  */
 export type PricedCoverage = { runs: number; pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; unpricedTokens: number };
+/** The cost check's stored value for a run whose model has no price (BOS-1866/3208). One constant on the web, as
+ * `NO_LIST_PRICE_CHECK` is on the server (BOS-3381): a display path compares against this, never a raw string. */
+export const NO_LIST_PRICE_CHECK = "skipped:no_list_price";
 export type TranscriptItem = { seq: number; type: string; at: string; event: Record<string, unknown> & { update?: Record<string, unknown> } };
 export type Transcript = { run: RunRow & { endedAt: string | null; outcome: string | null; costMicros: number; pricedCoverage?: PricedCoverage }; items: TranscriptItem[]; next: number; more: boolean };
 

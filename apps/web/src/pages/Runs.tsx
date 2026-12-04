@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { runLabel, type RunOrigin } from "@boss-man/shared";
-import { api, type Company, type PricedCoverage, type RunRow } from "../api";
+import { api, NO_LIST_PRICE_CHECK, type Company, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText, runCoverage } from "../components/MoneyFigure";
 import { hashQuery, usePoll } from "../hooks";
 import { Loader } from "../components/Loader";
@@ -90,7 +90,7 @@ export const tokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n 
 /** On a subscription a run costs allowance, not money, so it shows tokens; API credit shows cost (R67). */
 export function usage(r: RunRow) {
   // BOS-3381: a run on a model with no price is stored at $0; say so for that row instead of a bare $0.00.
-  if (r.fundingKind !== "subscription") return { text: moneyText(r.costMicros ?? 0, runCoverage(r)), title: r.costCheck === "skipped:no_list_price" ? `No price known for ${r.model ?? "this model"}: cost not counted` : undefined };
+  if (r.fundingKind !== "subscription") return { text: moneyText(r.costMicros ?? 0, runCoverage(r)), title: r.costCheck === NO_LIST_PRICE_CHECK ? `No price known for ${r.model ?? "this model"}: cost not counted` : undefined };
   // Runs from before token counts were recorded (R67) still show what paid for them.
   if (r.inputTokens == null || r.outputTokens == null) return { text: "Subscription", title: "Paid by the subscription. This run's token use wasn't recorded." };
   return {

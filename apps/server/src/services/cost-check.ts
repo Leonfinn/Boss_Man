@@ -139,7 +139,7 @@ export async function repriceUnpricedRuns(db: Db, opts: { dryRun?: boolean; sinc
       })
       .from(runs)
       .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
-      .where(and(eq(runs.costCheck, "skipped:no_list_price"), isNotNull(runs.fundingSourceId), gte(runs.startedAt, since)));
+      .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), isNotNull(runs.fundingSourceId), gte(runs.startedAt, since)));
     for (const r of rows) {
       const tokens = { input: r.input ?? 0, output: r.output ?? 0, cacheRead: r.cacheRead ?? 0, cacheWrite: r.cacheWrite ?? 0 };
       if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite <= 0) {

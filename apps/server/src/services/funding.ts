@@ -23,7 +23,7 @@ import {
   type SyntheticQuota,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { pricedCoverage } from "./cost-check.js";
+import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
 import { agents, budgetPolicies, companies, costEvents, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
@@ -172,8 +172,8 @@ function toWindow(p: PolicyRow, source: FundingRow | undefined): BudgetWindow {
 /**
  * Runs inside a budget policy's window whose model has no price, so their cost is not counted (BOS-3382). A cap that
  * only sums priced runs would otherwise read "ok" for an agent on an unpriced model, which can never trip it. A run is
- * unpriced when its own end check says `skipped:no_list_price` (the same rule the Funding card's `unpricedRuns` uses,
- * BOS-3377). Scope follows the policy: company by the run's company, project by the run's ticket's project, agent by the
+ * unpriced when its own end check is the shared no-list-price marker (`isUnpricedCheck`, BOS-3381; the same rule the
+ * Funding card's `unpricedRuns` uses, BOS-3377). Scope follows the policy: company by the run's company, project by the run's ticket's project, agent by the
  * run's agent, instance by every run. A policy tied to a funding source counts only that source's runs, by the account the
  * run itself records (`servedBy`: its own account, else its cost rows), the same reader every money figure uses (BOS-3390),
  * not the agent's "Paid from" setting, which is where its NEXT run goes.
@@ -198,7 +198,7 @@ export async function unpricedRunsInScope(db: Db, p: PolicyRow, window: BudgetWi
       and(
         ...(after ? [after] : []),
         ...(before ? [before] : []),
-        eq(runs.costCheck, "skipped:no_list_price"),
+        eq(runs.costCheck, NO_LIST_PRICE_CHECK),
         ...(scope ? [scope] : []),
         ...(p.fundingSourceId ? [servedBy(p.fundingSourceId)] : []),
       ),
