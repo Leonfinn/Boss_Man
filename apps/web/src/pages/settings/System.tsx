@@ -618,7 +618,7 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
               type="button"
               className="btn"
               disabled={act.busy || !idle || !v.available?.deployed}
-              title="Starts the server again at the version it runs now (BOS-647). Use it when a server-health card says memory is high or freezes are piling up and no update is waiting."
+              title="Starts the server again at the version it runs now. Use it when a server-health card says memory is high or freezes are piling up and no update is waiting."
               onClick={() => {
                 const bg = v.available?.bluegreen === true;
                 const ask = bg
@@ -673,15 +673,15 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
             <strong>Staging</strong>
             {v.staging.last
               ? v.staging.last.result === "deployed"
-                ? `: runs ${v.staging.last.commit.slice(0, 8)}${v.staging.last.runnerImage ? ` (runner image ${v.staging.last.runnerImage})` : ""}. Smoke checks: ${v.staging.last.smoke ?? "not run"}.`
-                : `: the last staging request ${v.staging.last.result === "running" || v.staging.last.result === "held" ? "is" : "was"} ${v.staging.last.result}. ${v.staging.last.message}`
+                ? `: runs ${v.staging.last.commit.slice(0, 8)}${v.staging.last.runnerImage ? ` (runner image ${v.staging.last.runnerImage})` : ""}. Smoke checks: ${stagingSmokeWords(v.staging.last.smoke)}.`
+                : `: ${stagingResultLine(v.staging.last.result, v.staging.last.message)}`
               : ": no staging deploy yet."}
           </p>
           {v.staging.last && v.staging.last.checks.length > 0 && (
             <ul className="muted" style={{ margin: "0 0 4px", paddingLeft: 18, fontSize: 14 }}>
               {v.staging.last.checks.map((c) => (
                 <li key={c.name}>
-                  {c.name}: {c.result}
+                  {c.name}: {stagingCheckWords(c.result)}
                   {c.result !== "pass" && c.why ? ` (${c.why})` : ""}
                 </li>
               ))}
@@ -837,11 +837,41 @@ export function pastWaitLine(w: PastWait): string {
 }
 /** One attempt to switch a company's runner to the new image, in words (BOS-3437). */
 export function swapTryLine(t: { slug: string; n: number; outcome: string; error?: string }): string {
-  const result = t.outcome === "recreated" ? "worked" : t.outcome === "failed" ? "failed" : t.outcome;
+  const result = t.outcome === "recreated" ? "worked" : t.outcome === "failed" ? "failed" : `ended in a way this page has no words for (reference: ${t.outcome})`;
   return `Switching ${t.slug}'s runner, attempt ${t.n}: ${result}${t.error ? ` (${t.error})` : ""}`;
 }
-/** What the page says after "Cancel wrap-up": who was told what, and what happens to the update next (BOS-3437). */
-export function cancelWrapLine(updateWaiting: boolean): string {
+/** BOS-3647: a stored staging result in words, never as the kept value or with an underscore. */
+export function stagingResultLine(result: string, message: string): string {
+  const said =
+    result === "running"
+      ? "The last staging request is running"
+      : result === "held"
+        ? "The last staging request is waiting for memory to free up"
+        : result === "deployed"
+          ? "The last staging request went live"
+          : result === "failed"
+            ? "The last staging request failed"
+            : result === "rejected"
+              ? "The last staging request was turned down"
+              : `The last staging request ended in a way this page has no words for (reference: ${result.replace(/_/g, " ")})`;
+  return `${said}. ${message}`;
+}
+/** BOS-3647: the smoke check summary in words ("not run" or the stored smoke result). */
+export function stagingSmokeWords(smoke: string | null | undefined): string {
+  if (!smoke) return "not run";
+  if (smoke === "passed") return "all passed";
+  if (smoke === "failed") return "some failed";
+  if (smoke === "skipped") return "not run";
+  return `ended in a way this page has no words for (reference: ${smoke.replace(/_/g, " ")})`;
+}
+/** BOS-3647: one smoke check's stored result in words (pass, fail or skipped). */
+export function stagingCheckWords(result: string): string {
+  if (result === "pass") return "passed";
+  if (result === "fail") return "failed";
+  if (result === "skipped") return "skipped";
+  return `ended in a way this page has no words for (reference: ${result.replace(/_/g, " ")})`;
+}
+/** What the page says after "Cancel wrap-up": who was told what, and what happens to the update next (BOS-3437). */export function cancelWrapLine(updateWaiting: boolean): string {
   return updateWaiting
     ? "Wrap-up cancelled. The agents that were asked to wrap up are not asked again: they carry on and finish by themselves. The runner update is still waiting for them to finish, and goes ahead once they have. New runs start again after it."
     : "Wrap-up cancelled. New runs start again. The agents that were asked to wrap up carry on and finish by themselves.";
@@ -917,14 +947,14 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
         {/* BOS-1634: never a silent difference between the saved number and the one in force. */}
         <InForceLine limit={d.inForce?.allCompanies} testId="run-limits-in-force" updatesHref={updatesHref} />
         <p className="muted" style={{ fontSize: 14 }}>
-          Agents running at once, across all companies (default {d.defaults.instance}). Each running agent uses memory and CPU on this machine and spends from its funding source. Higher: more work happens in parallel, but more spend at once and more load on the server. Lower: work queues for longer (you'll see "at a concurrency limit: all companies"). When a slot frees, a company with nothing running gets it first, so one busy company can't keep the others waiting.
+          Agents running at once, across all companies (default {d.defaults.instance}). Each running agent uses memory and CPU on this machine and spends from its funding source. Higher: more work happens in parallel, but more spend at once and more load on the server. Lower: work queues for longer (a waiting run says "the limit on agents running at once, across all companies, is reached"). When a slot frees, a company with nothing running gets it first, so one busy company can't keep the others waiting.
         </p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="limit-company">In one company (1 to 16, no more than the number above)</label>
         <input id="limit-company" type="number" min={1} max={16} value={v.company} onChange={(e) => setEdit({ ...v, company: e.target.value })} style={{ width: 80 }} />
         <p className="muted" style={{ fontSize: 14 }}>
-          Agents running at once in one company (default {d.defaults.company}). Stops one busy company from using every slot. Higher: that company's tickets and reviews start sooner; spend can rise faster. Lower: tickets wait in the queue (you'll see "at a concurrency limit: this company").
+          Agents running at once in one company (default {d.defaults.company}). Stops one busy company from using every slot. Higher: that company's tickets and reviews start sooner; spend can rise faster. Lower: tickets wait in the queue (a waiting run says "this company's limit on agents running at once is reached").
         </p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1224,13 +1254,13 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
       </label>
       {v.train && (d.runnersTooOldForTrain ?? []).length > 0 && (
         <p style={{ fontSize: 14 }} data-testid="merge-train-old-runner">
-          <span className="tag red">Update needed</span> The runner for {d.runnersTooOldForTrain!.join(", ")} is too old for the merge train; its merges land one at a time as before until you update the runners (Updates → Build and update runners).
+          <span className="tag red">Update needed</span> The runner for {d.runnersTooOldForTrain!.join(", ")} is too old to merge approved work in order; its merges go one at a time, as before, until you update the runners (Updates → Build and update runners).
         </p>
       )}
       {/* BOS-1803: how long a background-lane merge lets newer ordinary work go first, then it waits by when it joined. */}
       {hasLaneAge && (
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <label htmlFor="check-lane-age">Background lane gives way for (minutes, 0 to {MAX_LANE_AGE_MINUTES})</label>
+          <label htmlFor="check-lane-age">Background checks give way for (minutes, 0 to {MAX_LANE_AGE_MINUTES})</label>
           <input id="check-lane-age" type="number" min={0} max={MAX_LANE_AGE_MINUTES} value={v.laneAge} onChange={(e) => setEdit({ ...v, laneAge: e.target.value })} style={{ width: 80 }} />
           <p className="muted" style={{ fontSize: 14 }}>
             Approved work from background-lane agents lets newer ordinary work merge first for this long; after that it takes its place by when it joined the line (default {d.defaultLaneAgeMinutes ?? 120}). 0 means it always goes after ordinary work.
