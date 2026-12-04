@@ -6,6 +6,7 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { and, asc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { parse as parseYaml } from "yaml";
 import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { hashFiles, scriptFilesOf, sha256 } from "./skill-files.js";
@@ -93,6 +94,103 @@ export function skillInstructions(files: SkillFile[]): SkillInstructions {
   if (bytes.includes(0)) return { path: main.path, body: null, empty: true, unreadable: true };
   const body = parseSkillMd(bytes.toString("utf8")).body.trim();
   return { path: main.path, body, empty: !body, unreadable: false };
+}
+
+/**
+ * Where a SKILL.md says its text really lives, read from `metadata.sources` (the Agent Companies format): Paperclip's
+ * export writes a third-party or bundled skill as a "referenced" stub, frontmatter and that pointer with an empty body
+ * (BOS-3613). Only a pinned-or-branch GitHub folder or file, or an https link, is returned; anything else is null.
+ */
+export type SkillPointer = { kind: "github"; repo: string; dir: string; commit: string | null; branch: string | null } | { kind: "url"; url: string };
+export function skillPointer(text: string): SkillPointer | null {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text.replace(/^﻿/, ""));
+  if (!m) return null;
+  let meta: unknown;
+  try {
+    meta = parseYaml(m[1]!);
+  } catch {
+    return null;
+  }
+  const sources = (meta as { metadata?: { sources?: unknown } } | null)?.metadata?.sources;
+  const s = Array.isArray(sources) ? (sources.find((x) => x && typeof x === "object") as Record<string, unknown> | undefined) : undefined;
+  if (!s) return null;
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  if (s.kind === "github-dir" || s.kind === "github-file") {
+    const repo = str(s.repo);
+    let path = str(s.path) ?? "";
+    if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
+    if (s.kind === "github-file") path = path.replace(/(^|\/)SKILL\.md$/, "");
+    const dir = path ? cleanPath(path) : "";
+    if (dir === null) return null;
+    const commit = str(s.commit);
+    const branch = str(s.trackingRef);
+    return { kind: "github", repo, dir, commit: commit && /^[0-9a-f]{40}$/.test(commit) ? commit : null, branch: branch && /^[\w./-]+$/.test(branch) ? branch : null };
+  }
+  const url = str(s.url);
+  return s.kind === "url" && url && /^https:\/\//.test(url) ? { kind: "url", url } : null;
+}
+
+/** The link a pointer reads from: a GitHub folder at its pinned commit (else its branch), or the plain link. */
+export function pointerUrl(p: SkillPointer, at: "pin" | "branch" = "pin") {
+  if (p.kind === "url") return p.url;
+  const ref = at === "pin" ? (p.commit ?? p.branch ?? "HEAD") : (p.branch ?? p.commit ?? "HEAD");
+  return `https://github.com/${p.repo}/tree/${ref}${p.dir ? `/${p.dir}` : ""}`;
+}
+
+/**
+ * Why a skill would do nothing when loaded (BOS-3613), or null when its SKILL.md has instructions. `where` names the
+ * file for the owner (a folder in a multi-skill import). A stub that points at its source says where the text is.
+ */
+export function noInstructionsReason(files: SkillFile[], where = "SKILL.md"): string | null {
+  const ins = skillInstructions(files);
+  if (!ins.empty || ins.unreadable) return null;
+  if (!ins.path) return `${where} is missing, so the skill would do nothing when loaded.`;
+  const pointer = skillPointer(unb64(files.find((f) => f.path === ins.path)!.content).toString("utf8"));
+  if (pointer)
+    return `${where} has only a name, a description and a pointer to ${pointerUrl(pointer)}: the export left the skill's text out. Add the skill from that link instead.`;
+  return `${where} has a name and description but no instructions after them, so the skill would do nothing when loaded.`;
+}
+
+/** Refuses a skill whose SKILL.md has no instructions, naming the file. */
+export function requireInstructions(files: SkillFile[], where = "SKILL.md") {
+  const why = noInstructionsReason(files, where);
+  if (why) throw new SkillError(400, why);
+}
+
+// What a skill's text leans on outside its own folder (BOS-3613), shown to the owner when it is added so a skill whose
+// steps can't work here, or that needs an account, isn't a surprise later. Heuristics, worded as "check", never a verdict.
+const OUTSIDE_FILE = /(?:^|[\s`'"(=])((?:\.\.\/)+[\w./-]+|\$\{?CLAUDE_PLUGIN_ROOT\}?\/[\w./-]+)/g;
+const LOCAL_FILE = /(?:^|[\s`'"(=])((?:scripts|references|assets|templates|bin|lib)\/[\w./-]*\.[A-Za-z0-9]{1,5})\b/g;
+const KEY_NAME = /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API_KEY|TOKEN|SECRET|KEY|PASSWORD|CREDENTIALS))\b/g;
+const ACCOUNT_WORDS = /\b(MCP server|mcp__[\w-]+|API key|OAuth|service account|access token)\b/i;
+
+export function skillNeeds(files: SkillFile[]): { outsideFiles: string[]; accounts: string[] } {
+  const ins = skillInstructions(files);
+  if (!ins.body) return { outsideFiles: [], accounts: [] };
+  const text = ins.body;
+  const have = new Set(files.map((f) => f.path));
+  const outside = new Set<string>(); // local to one call
+  for (const m of text.matchAll(OUTSIDE_FILE)) outside.add(m[1]!.replace(/[.,;:)]+$/, ""));
+  for (const m of text.matchAll(LOCAL_FILE)) {
+    const p = m[1]!.replace(/[.,;:)]+$/, "");
+    if (!have.has(p)) outside.add(p);
+  }
+  const accounts = new Set<string>(); // local to one call
+  for (const m of text.matchAll(KEY_NAME)) accounts.add(m[1]!);
+  const word = ACCOUNT_WORDS.exec(text)?.[1]?.toLowerCase();
+  if (word && !accounts.size) accounts.add(word.startsWith("mcp") ? "an MCP server" : word === "oauth" ? "an OAuth sign-in" : word === "api key" ? "an API key" : `${/^[aeiou]/.test(word) ? "an" : "a"} ${word}`);
+  return { outsideFiles: [...outside].sort(), accounts: [...accounts].sort() };
+}
+
+/** One plain line for the owner about what a skill leans on, or null. Each list names four, then counts the rest. */
+export function needsLine(name: string, files: SkillFile[]): string | null {
+  const n = skillNeeds(files);
+  const few = (xs: string[]) => `${xs.slice(0, 4).join(", ")}${xs.length > 4 ? ` and ${xs.length - 4} more` : ""}`;
+  const parts = [
+    ...(n.outsideFiles.length ? [`its steps use files that aren't in its folder (${few(n.outsideFiles)}), so those steps will fail`] : []),
+    ...(n.accounts.length ? [`it needs an outside account or key (${few(n.accounts)})`] : []),
+  ];
+  return parts.length ? `Check ${name} before agents use it: ${parts.join("; ")}.` : null;
 }
 
 /** A safe relative path inside the skill folder, or null. */
@@ -346,8 +444,13 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     return as === "json" ? (JSON.parse(body.toString("utf8")) as unknown) : body;
   }
 
-  async function save(companyId: string, input: { files: SkillFile[]; source: "written" | "link" | "upload" | "retro"; sourceUrl?: string | null; sourceRef?: string | null; name?: string | null; replaceId?: string | null; pack?: string | null; packUrl?: string | null }) {
+  /**
+   * `emptyOk`: only the Write form (whose empty-body save the owner confirms) and a proposal's install (checked when it
+   * was proposed, and the owner has decided) may store a SKILL.md with no instructions; every import is refused (BOS-3613).
+   */
+  async function save(companyId: string, input: { files: SkillFile[]; source: "written" | "link" | "upload" | "retro"; sourceUrl?: string | null; sourceRef?: string | null; name?: string | null; replaceId?: string | null; pack?: string | null; packUrl?: string | null; emptyOk?: boolean }) {
     const n = normalise(input.files);
+    if (!input.emptyOk) requireInstructions(n.files, n.folder ? `${n.folder}/SKILL.md` : "SKILL.md");
     const md = parseSkillMd(unb64(n.files[0]!.content).toString("utf8"));
     const name = skillName(input.name ?? md.name ?? n.folder ?? "");
     if (!NAME.test(name)) throw new SkillError(400, "A skill's name can only have lower-case letters, digits and hyphens.");
@@ -369,14 +472,23 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   }
 
   /** Reads every skill under a GitHub link, pinned to the commit the link points at now. */
-  async function readGitHub(url: string, at?: string, scope?: FetchScope) {
+  /**
+   * `cache`: one import that reads many skills of the same repository (a company package's pointers, BOS-3613) passes a
+   * map so each repository's commit and tree are asked for once: GitHub allows 60 API calls an hour without a token.
+   */
+  async function readGitHub(url: string, at?: string, scope?: FetchScope, cache?: Map<string, Promise<unknown>>) {
     const gh = parseGitHub(url);
     if (!gh) return null;
     const auth = await authFor(scope);
     const api = `https://api.github.com/repos/${gh.owner}/${gh.repo}`;
-    const ref = gh.ref ?? ((await fetchOk(api, "json", LIMITS.bytes, auth)) as { default_branch: string }).default_branch;
-    const commit = at ?? ((await fetchOk(`${api}/commits/${encodeURIComponent(ref)}`, "json", LIMITS.bytes, auth)) as { sha: string }).sha;
-    const tree = (await fetchOk(`${api}/git/trees/${commit}?recursive=1`, "json", LIMITS.bytes, auth)) as { tree: Array<{ path: string; type: string; size?: number }>; truncated?: boolean };
+    const once = <T,>(key: string, load: () => Promise<T>): Promise<T> => {
+      if (!cache) return load();
+      if (!cache.has(key)) cache.set(key, load());
+      return cache.get(key) as Promise<T>;
+    };
+    const ref = gh.ref ?? (await once(`${api}#default`, async () => ((await fetchOk(api, "json", LIMITS.bytes, auth)) as { default_branch: string }).default_branch));
+    const commit = at ?? (await once(`${api}@${ref}`, async () => ((await fetchOk(`${api}/commits/${encodeURIComponent(ref)}`, "json", LIMITS.bytes, auth)) as { sha: string }).sha));
+    const tree = await once(`${api}^${commit}`, async () => (await fetchOk(`${api}/git/trees/${commit}?recursive=1`, "json", LIMITS.bytes, auth)) as { tree: Array<{ path: string; type: string; size?: number }>; truncated?: boolean });
     const under = (p: string) => !gh.path || p === gh.path || p.startsWith(`${gh.path}/`);
     const all = tree.tree.filter((e) => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map((e) => e.path.slice(0, -"SKILL.md".length).replace(/\/$/, ""));
     const isClaude = (d: string) => /(^|\/)\.claude\/skills\/[^/]+$/.test(d);
@@ -575,34 +687,45 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         if (before?.body || before?.unreadable) throw new SkillError(409, "This skill has instructions. Saving an empty Instructions box would delete them; confirm the change to remove them.");
       }
       const md = skillMarkdown(input);
-      return save(companyId, { files: [{ path: "SKILL.md", content: b64(md) }], source: input.source ?? "written", name, replaceId: input.replaceId });
+      return save(companyId, { files: [{ path: "SKILL.md", content: b64(md) }], source: input.source ?? "written", name, replaceId: input.replaceId, emptyOk: true });
     },
 
     async upload(companyId: string, files: SkillFile[], name?: string | null) {
       return save(companyId, { files, source: "upload", name });
     },
 
-    /** Adds every skill under a GitHub link (or a link straight to one SKILL.md file). */
+    /**
+     * Adds every skill under a GitHub link (or a link straight to one SKILL.md file). In a link with several skills, one
+     * whose SKILL.md has no instructions is left out and named in `skipped` (BOS-3613); a link whose every skill is
+     * empty is refused, naming the files.
+     */
     async fromLink(companyId: string, url: string) {
       if (!/^https:\/\//.test(url)) throw new SkillError(400, "Give an https link to a GitHub repository, folder or SKILL.md.");
       const gh = await readGitHub(url, undefined, { companyId });
       if (gh) {
+        const skipped: string[] = [];
+        const found = gh.found.filter((f) => {
+          const why = noInstructionsReason(f.files, `${f.folder}/SKILL.md`);
+          if (why) skipped.push(why);
+          return !why;
+        });
+        if (!found.length) throw new SkillError(400, skipped.join(" "));
         // Several skills from one link are a pack, given and updated together (e.g. obra/superpowers).
         const p = parseGitHub(url)!;
-        const pack = gh.found.length > 1 ? `${p.owner}/${p.repo}` : null;
+        const pack = found.length > 1 ? `${p.owner}/${p.repo}` : null;
         const [taken] = pack ? await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, pack))) : [];
         if (taken) throw new SkillError(409, `The ${pack} pack is already in the library; check it for updates instead.`);
-        const names = gh.found.map((f) => skillNameOf(f));
+        const names = found.map((f) => skillNameOf(f));
         const clashes = names.length ? await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), inArray(skills.name, names))) : [];
         if (clashes.length) throw new SkillError(409, `There's already a skill called ${clashes.map((c) => c.name).join(", ")}.`);
         const added = [];
-        for (const f of gh.found) added.push(await save(companyId, { files: f.files, source: "link", sourceUrl: f.url, sourceRef: gh.commit, name: skillNameOf(f), pack, packUrl: pack ? url : null }));
-        return added;
+        for (const f of found) added.push(await save(companyId, { files: f.files, source: "link", sourceUrl: f.url, sourceRef: gh.commit, name: skillNameOf(f), pack, packUrl: pack ? url : null }));
+        return { added, skipped };
       }
       // Anything else must be a single SKILL.md file.
       const bytes = (await fetchOk(url, "bytes", LIMITS.bytes, await authFor({ companyId }, url))) as Buffer;
       // Nothing versions a plain link, so it is pinned by its content: a later check can tell if it changed.
-      return [await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}` })];
+      return { added: [await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}` })], skipped: [] as string[] };
     },
 
     // No refresh here: a new version of a skill goes through a proposal (services/skill-proposals.ts), so it is reviewed and the owner decides.

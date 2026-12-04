@@ -145,7 +145,7 @@ import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
 import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
-import { applyPackage, ImportError, previewPackage, readPackage } from "./services/company-import.js";
+import { applyPackage, fetchPointedSkills, ImportError, previewPackage, readPackage } from "./services/company-import.js";
 import { importChecklist } from "./services/import-checklist.js";
 import { mcpRoutes } from "./mcp.js";
 import { PrivateDetailsRejected, privateDetailsService } from "./services/private-details.js";
@@ -2644,7 +2644,10 @@ export async function buildApp(opts: AppOptions) {
       const b = ImportBody.parse(req.body);
       let done;
       try {
-        done = await applyPackage(db, readPackage(new Uint8Array(Buffer.from(b.zip, "base64"))), { name: b.name, fundingSourceId: b.fundingSourceId, allowStackServices: b.allowStackServices, templates: b.templates });
+        const pkg = readPackage(new Uint8Array(Buffer.from(b.zip, "base64")));
+        // BOS-3613: skills the package holds only as a pointer to their source are read from it, never stored empty.
+        await fetchPointedSkills(pkg, skillsSvc);
+        done = await applyPackage(db, pkg, { name: b.name, fundingSourceId: b.fundingSourceId, allowStackServices: b.allowStackServices, templates: b.templates });
       } catch (err) {
         return importErrors(reply)(err);
       }

@@ -101,6 +101,8 @@ The spec at agentcompanies.io is **not yet read**. This mapping comes from a rea
 | two skills with the same folder name (e.g. the company's own `seo-audit` and a pack's) | the company's own keeps the name; the other gets its source in front (`claude-seo-seo-audit`), noted in the preview |
 | `PROJECT.md` description | a wiki page, `Imported/<project>` (Boss Man projects have no description field) |
 | `dogfood`, `agent-browser` skills | `requires_addons: ["agent-browser"]` (docs/12) |
+| a "referenced" skill: `SKILL.md` with only frontmatter and `metadata.sources` (repo, path, commit), no body. Paperclip exports every bundled skill so, and every GitHub, skills.sh or URL skill unless `--expand-referenced-skills` is set | read from that source at the pinned commit when the import is applied (`fetchPointedSkills`), stored as a linked skill (not reviewed, like every imported skill); one that can't be read is left out and named in the checklist. Before BOS-3613 the empty stub was stored as an upload, which showed as "No instructions" |
+| any other `SKILL.md` with no instructions | left out and named; the rest of the package comes in (BOS-3613) |
 
 As built (step 4): the adapter (`apps/server/src/services/import-agent-companies.ts`) writes the files of a Boss Man package, so the importer's own checks and preview apply unchanged. A zip whose files sit under one top folder is accepted, and a Mac's `__MACOSX/` and `.DS_Store` files are ignored. YAML is read with the `yaml` package (2.9.1, ISC, no dependencies). Tested on a fixture written for the test; tried once on the owner's own export outside the repo.
 

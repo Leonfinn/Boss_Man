@@ -50,7 +50,7 @@ async function readUpload(list: FileList): Promise<Upload[]> {
   return out;
 }
 
-function AddSkill({ companyId, onAdded }: { companyId: string; onAdded: (names: string[]) => void }) {
+function AddSkill({ companyId, onAdded }: { companyId: string; onAdded: (names: string[], notes: string[]) => void }) {
   const [tab, setTab] = useState<"link" | "written" | "upload">("link");
   const [url, setUrl] = useState("");
   const [form, setForm] = useState({ name: "", description: "", body: "" });
@@ -65,12 +65,13 @@ function AddSkill({ companyId, onAdded }: { companyId: string; onAdded: (names: 
     setError(null);
     try {
       const body = tab === "link" ? { from: "link", url: url.trim() } : tab === "written" ? { from: "written", ...form } : { from: "upload", files };
-      const added = await api<Array<{ name: string }>>(`/api/companies/${companyId}/skills`, { method: "POST", body });
+      const added = await api<Array<{ name: string; notes?: string[] }>>(`/api/companies/${companyId}/skills`, { method: "POST", body });
       setUrl("");
       setForm({ name: "", description: "", body: "" });
       clearDraft(bodyKey);
       setFiles([]);
-      onAdded(added.map((s) => s.name));
+      // BOS-3613: skills left out for having no instructions, and what the added ones lean on, ride on the first row.
+      onAdded(added.map((s) => s.name), added[0]?.notes ?? []);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -847,9 +848,10 @@ export function Skills({ company, skillId }: { company: Company | undefined; ski
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
             <AddSkill
               companyId={company.id}
-              onAdded={(names) => {
+              onAdded={(names, notes) => {
                 setAdding(false);
-                setAdded(names.join(", "));
+                // The banner ends "Choose who has it below.", so the last note's own full stop is dropped.
+                setAdded(`${names.join(", ")}${notes.length ? `. ${notes.join(" ").replace(/\.$/, "")}` : ""}`);
                 list.reload();
                 // Several at once were a pack: open the pack, so it can be given in one go.
                 void api<SkillRow[]>(`/api/companies/${company.id}/skills`).then((all) => {

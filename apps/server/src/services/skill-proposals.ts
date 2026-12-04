@@ -10,7 +10,7 @@ import { record } from "./activity.js";
 import { byLoad, securityReviewers } from "./review-policy.js";
 import { SKILL_ADD, SKILL_CONDITIONS, SKILL_OVERRIDE, SKILL_REJECT } from "./decisions.js";
 import { hashFiles, scriptFilesOf, sha256, skillChangeEntry, skillSide, unreadableFile } from "./skill-files.js";
-import { normalise, parseSkillMd, skillName, skillNameOf, SkillError, type SkillFile, type skillsService } from "./skills.js";
+import { normalise, parseSkillMd, requireInstructions, skillName, skillNameOf, SkillError, type SkillFile, type skillsService } from "./skills.js";
 
 type SkillsSvc = ReturnType<typeof skillsService>;
 type Proposal = typeof skillProposals.$inferSelect;
@@ -259,6 +259,8 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
           sourceUrl = input.url;
         }
       }
+      // BOS-3613: a skill with no instructions would do nothing when loaded; refuse it before anyone reviews it.
+      requireInstructions(files);
       const bad = unreadableFile(files);
       if (bad) throw new SkillError(400, `${bad} isn't a readable text file (it has binary data or isn't UTF-8). Nobody could review it, so a skill with such a file is refused.`);
       const sizes = files.map((f) => Buffer.from(f.content, "base64").length);
@@ -529,7 +531,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
         else {
           // An update overwrites the library copy: keep its old bytes for the log below (BOS-181).
           const [old] = p.replacesSkillId ? await db.select().from(skills).where(and(eq(skills.id, p.replacesSkillId), eq(skills.companyId, companyId))) : [];
-          const saved = await skillsSvc.save(companyId, { files: p.files, source: p.source === "link" ? "link" : p.source === "retro" ? "retro" : "written", sourceUrl: p.sourceUrl, sourceRef: p.pinnedRef, name: p.name, replaceId: p.replacesSkillId });
+          const saved = await skillsSvc.save(companyId, { files: p.files, source: p.source === "link" ? "link" : p.source === "retro" ? "retro" : "written", sourceUrl: p.sourceUrl, sourceRef: p.pinnedRef, name: p.name, replaceId: p.replacesSkillId, emptyOk: true });
           skill = saved;
           if (old) {
             const entry = skillChangeEntry(old.id, skillSide(old), skillSide(saved), (from, to, was) => `${by} approved an update to the skill ${saved.name}${was} from ${from} to ${to}`, " Through the add-a-skill review; full text in detail.");

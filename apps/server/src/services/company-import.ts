@@ -12,7 +12,8 @@ import { agentAvatars, agentSkills, agents, companies, deployTargets, features, 
 import { EXPORT_FORMAT } from "./company-export.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
 import { MAX_BODY, slugify } from "./wiki.js";
-import { cleanPath, LIMITS, normalise, parseSkillMd, skillName, SkillError, type SkillFile } from "./skills.js";
+import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, pointerUrl, skillName, SkillError, skillPointer, type SkillFile, type SkillPointer, type skillsService } from "./skills.js";
+import { sha256 } from "./skill-files.js";
 import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./launcher.js";
 import { normalizeStandingRules, standingRulesError } from "./standing-rules.js";
 import { addTicketDependency } from "./ticket-links.js";
@@ -130,6 +131,15 @@ export type Package = {
   company: z.infer<typeof Company>;
   agents: Array<z.infer<typeof Agent> & { slug: string; avatar: { bytes: Uint8Array; type: string } | null }>;
   skills: Array<{ name: string; folder: string; description: string; files: SkillFile[]; bytes: number; meta: z.infer<typeof SkillMeta> | null }>;
+  /**
+   * BOS-3613: skills whose SKILL.md is only a pointer to their source (Paperclip exports third-party and bundled skills
+   * so, with an empty body). fetchPointedSkills reads each from that source into `skills`; one it can't read stays here.
+   */
+  pointedSkills: Array<{ name: string; folder: string; description: string; pointer: SkillPointer; meta: z.infer<typeof SkillMeta> | null }>;
+  /** BOS-3613: one line per skill left out (no instructions, or its source couldn't be read), for the preview and the checklist. */
+  skillsLeftOut: string[];
+  /** BOS-3613: skills fetched from their source on the way in. */
+  skillsFetched: Array<{ name: string; url: string }>;
   projects: Array<z.infer<typeof Project> & { slug: string }>;
   plan: z.infer<typeof Plan>;
   toolServers: Array<z.infer<typeof ToolServer>>;
@@ -248,21 +258,34 @@ export function readPackage(zip: Uint8Array): Package {
   if (new Set(duties).size !== duties.length) throw new ImportError(400, "The package gives the same duty to two agents.");
 
   const metas = parse(z.array(SkillMeta).max(1000), json("skills.json") ?? [], "skills.json");
-  const pkgSkills = folders("skills").map((folder) => {
+  const pkgSkills: Package["skills"] = [];
+  const pointedSkills: Package["pointedSkills"] = [];
+  const skillsLeftOut: string[] = [];
+  for (const folder of folders("skills")) {
     const own = under(`skills/${folder}`).map((p) => ({ path: p.slice(`skills/${folder}/`.length), content: Buffer.from(files.get(p)!).toString("base64") }));
     try {
       const n = normalise(own);
-      const md = parseSkillMd(Buffer.from(n.files[0]!.content, "base64").toString("utf8"));
+      const text = Buffer.from(n.files[0]!.content, "base64").toString("utf8");
+      const md = parseSkillMd(text);
       const description = (md.description ?? "").slice(0, 1024);
       if (!description) throw new SkillError(400, "SKILL.md needs a description.");
       const meta = metas.find((m) => m.name === folder) ?? null;
-      return { name: skillName(meta?.name ?? md.name ?? folder), folder, description, files: n.files, bytes: n.bytes, meta };
+      const name = skillName(meta?.name ?? md.name ?? folder);
+      // BOS-3613: a SKILL.md with no instructions is never stored. A pointer to its source is fetched from there by
+      // fetchPointedSkills; any other is left out and named, and the rest of the package still comes in.
+      if (noInstructionsReason(n.files)) {
+        const pointer = skillPointer(text);
+        if (pointer) pointedSkills.push({ name, folder, description, pointer, meta });
+        else skillsLeftOut.push(`The skill ${name} was left out: skills/${folder}/SKILL.md has a name and description but no instructions, so it would do nothing when loaded.`);
+        continue;
+      }
+      pkgSkills.push({ name, folder, description, files: n.files, bytes: n.bytes, meta });
     } catch (err) {
       if (err instanceof SkillError) throw new ImportError(400, `skills/${folder}: ${err.message}`);
       throw err;
     }
-  });
-  const skillNames = pkgSkills.map((s) => s.name);
+  }
+  const skillNames = [...pkgSkills, ...pointedSkills].map((s) => s.name);
   if (new Set(skillNames).size !== skillNames.length) throw new ImportError(400, "Two skills in the package end up with the same name.");
 
   for (const a of pkgAgents) {
@@ -321,6 +344,9 @@ export function readPackage(zip: Uint8Array): Package {
     agentNotes,
     agents: pkgAgents,
     skills: pkgSkills,
+    pointedSkills,
+    skillsLeftOut,
+    skillsFetched: [],
     projects: pkgProjects,
     plan: parse(Plan, json("plan.json") ?? {}, "plan.json"),
     toolServers: parse(z.array(ToolServer).max(100), json("tool-servers.json") ?? [], "tool-servers.json"),
@@ -331,6 +357,76 @@ export function readPackage(zip: Uint8Array): Package {
     tickets: pkgTickets,
     notes,
   };
+}
+
+type SkillReader = Pick<ReturnType<typeof skillsService>, "readGitHub" | "fetchBytes">;
+
+/**
+ * BOS-3613: reads each pointed-at skill from its source, at the pinned commit when the pointer has one (the Agent
+ * Companies spec's resolution rule), into `pkg.skills` as a linked skill. One whose source can't be read, holds no
+ * instructions, or would take an agent over its skills allowance stays out and is named in `pkg.skillsLeftOut`, so one
+ * bad pointer never fails the whole import. No company exists yet, so no git token is used: public sources only.
+ * Before this, Boss Man stored the empty pointer itself, and ~50 HolidayHours skills showed "No instructions".
+ */
+export async function fetchPointedSkills(pkg: Package, reader: SkillReader) {
+  const cache = new Map<string, Promise<unknown>>(); // lost on restart, harmless: one import call's GitHub answers
+  const held = new Map<string, number>(); // agent slug → bytes of skills held; local to this call
+  for (const s of pkg.skills) for (const slug of s.meta?.agents ?? []) held.set(slug, (held.get(slug) ?? 0) + s.bytes);
+  for (const p of pkg.pointedSkills) {
+    const from = pointerUrl(p.pointer);
+    const out = (why: string) => void pkg.skillsLeftOut.push(`The skill ${p.name} was left out: skills/${p.folder}/SKILL.md holds only a pointer to ${from}, and ${why} Add it from that link in Settings → Skills.`);
+    try {
+      let files: SkillFile[];
+      let sourceRef: string;
+      const gh = p.pointer.kind === "github" ? await reader.readGitHub(from, p.pointer.commit ?? undefined, undefined, cache) : null;
+      if (gh) {
+        // readGitHub names each skill by the same tree link the pointer gives, so the pointed folder is an exact match.
+        const hit = gh.found.find((f) => f.url === from);
+        if (!hit) {
+          out(`that source has no single skill there.`);
+          continue;
+        }
+        files = normalise(hit.files).files;
+        sourceRef = gh.commit;
+      } else {
+        const bytes = await reader.fetchBytes(from);
+        files = normalise([{ path: "SKILL.md", content: bytes.toString("base64") }]).files;
+        sourceRef = `sha256:${sha256(bytes)}`;
+      }
+      if (noInstructionsReason(files)) {
+        out("the SKILL.md there has no instructions either.");
+        continue;
+      }
+      const bytes = files.reduce((n, f) => n + Buffer.from(f.content, "base64").length, 0);
+      const over = (p.meta?.agents ?? []).find((slug) => (held.get(slug) ?? 0) + bytes > LIMITS.perAgentBytes);
+      if (over) {
+        out(`with it ${pkg.agents.find((a) => a.slug === over)?.name ?? over}'s skills would come to more than ${LIMITS.perAgentBytes / 1024 / 1024} MB.`);
+        continue;
+      }
+      for (const slug of p.meta?.agents ?? []) held.set(slug, (held.get(slug) ?? 0) + bytes);
+      const md = parseSkillMd(Buffer.from(files[0]!.content, "base64").toString("utf8"));
+      const sourceUrl = pointerUrl(p.pointer, "branch");
+      pkg.skills.push({ name: p.name, folder: p.folder, description: (md.description ?? p.description).slice(0, 1024), files, bytes, meta: { name: p.name, agents: [], ...p.meta, source: "link", sourceUrl, sourceRef } });
+      pkg.skillsFetched.push({ name: p.name, url: sourceUrl });
+    } catch (err) {
+      if (!(err instanceof SkillError)) throw err;
+      out(`reading it failed: ${err.message}`);
+    }
+  }
+  // Every pointer is settled now: fetched into `skills`, or named in `skillsLeftOut`.
+  pkg.pointedSkills = [];
+}
+
+/** The owner's lines about the package's skills (BOS-3613): what was left out, what was fetched, what each leans on. */
+function skillLines(pkg: Package, when: "preview" | "done") {
+  return [
+    // Pointers not read (an apply with no fetchPointedSkills first) are named, never dropped silently.
+    ...(pkg.pointedSkills.length && when === "done" ? [`Left out, because the package held only a pointer to their source and it wasn't read: ${pkg.pointedSkills.map((p) => `${p.name} (${pointerUrl(p.pointer)})`).join(", ")}. Add each from its link in Settings → Skills.`] : []),
+    ...(pkg.pointedSkills.length && when === "preview" ? [`${pkg.pointedSkills.length} skill${pkg.pointedSkills.length === 1 ? " holds" : "s hold"} only a pointer to ${pkg.pointedSkills.length === 1 ? "its" : "their"} source, not ${pkg.pointedSkills.length === 1 ? "its" : "their"} instructions (the export left third-party skills out). Boss Man reads each from that source when you import: ${pkg.pointedSkills.map((p) => `${p.name} (${pointerUrl(p.pointer)})`).join(", ")}.`] : []),
+    ...(pkg.skillsFetched.length ? [`${pkg.skillsFetched.length} skill${pkg.skillsFetched.length === 1 ? " was" : "s were"} read from ${pkg.skillsFetched.length === 1 ? "its" : "their"} source, because the package held only a pointer: ${pkg.skillsFetched.map((s) => s.name).join(", ")}. Like every imported skill, ${pkg.skillsFetched.length === 1 ? "it was" : "they were"} added by you and not security-reviewed.`] : []),
+    ...pkg.skillsLeftOut,
+    ...pkg.skills.map((s) => needsLine(s.name, s.files)).filter((l): l is string => !!l),
+  ];
 }
 
 /**
@@ -421,10 +517,11 @@ export async function previewPackage(db: Db, pkg: Package, name = pkg.company.na
   const watchdog = screenWatchdog(pkg.company.watchdog);
   // BOS-3464: the lasting notes that can't come in are named up front, the ones that can are counted.
   warnings.push(...pkg.agentNotes.skipped);
+  warnings.push(...skillLines(pkg, "preview"));
   return {
     settings: [...companySettings.lines, ...companySettings.todo, ...watchdog.lines, ...(notesLine(pkg.agentNotes.keep) ? [notesLine(pkg.agentNotes.keep)!] : [])],
     company: { name, nameTaken: !!taken },
-    counts: { agentNotes: pkg.agentNotes.keep.length, agents: pkg.agents.length, skills: pkg.skills.length, projects: pkg.projects.length, objectives: pkg.plan.objectives.length, features: pkg.plan.features.length, toolServers: pkg.toolServers.length, wikiPages: pkg.wiki.length, tickets: pkg.tickets.length, deployTargets: extras.targets.length, permissionRules: extras.rules.length },
+    counts: { agentNotes: pkg.agentNotes.keep.length, agents: pkg.agents.length, skills: pkg.skills.length + pkg.pointedSkills.length, projects: pkg.projects.length, objectives: pkg.plan.objectives.length, features: pkg.plan.features.length, toolServers: pkg.toolServers.length, wikiPages: pkg.wiki.length, tickets: pkg.tickets.length, deployTargets: extras.targets.length, permissionRules: extras.rules.length },
     agents: pkg.agents.map((a) => ({
       name: a.name,
       role: a.role,
@@ -438,7 +535,11 @@ export async function previewPackage(db: Db, pkg: Package, name = pkg.company.na
       oldToolLines: a.imported === "paperclip" ? oldToolLines(a.instructions) : [],
     })),
     templates: templateChoices(),
-    skills: pkg.skills.map((s) => ({ name: s.name, renamedFrom: s.name !== s.folder ? s.folder : null, description: s.description, scripts: s.files.map((f) => f.path).filter((p) => SCRIPT.test(p)) })),
+    skills: [
+      ...pkg.skills.map((s) => ({ name: s.name, renamedFrom: s.name !== s.folder ? s.folder : null, description: s.description, scripts: s.files.map((f) => f.path).filter((p) => SCRIPT.test(p)) })),
+      // BOS-3613: read from their source at import; their scripts aren't known until then.
+      ...pkg.pointedSkills.map((s) => ({ name: s.name, renamedFrom: s.name !== s.folder ? s.folder : null, description: s.description, scripts: [] as string[], fetchedFrom: pointerUrl(s.pointer) })),
+    ],
     secrets: pkg.secrets.map((s) => ({ name: s.name, envName: s.envName, agents: s.agents })),
     // Each tool server and the host:port the runner's network guard would let through for it (null: none it can allow).
     // Each project's verify commands word for word: they run on the runner during checks (BOS-818). Shown, not judged.
@@ -764,6 +865,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       ...pkg.agentNotes.skipped,
       ...(opts.fundingSourceId ? [] : ["Give each agent a funding source."]),
       ...pkg.skills.filter((s) => s.files.some((f) => SCRIPT.test(f.path))).map((s) => `Read the scripts in the skill ${s.name} before agents use it.`),
+      ...skillLines(pkg, "done"),
       ...(parkedCount ? [`${parkedCount} imported ticket${parkedCount === 1 ? " was" : "s were"} parked in Backlog (they were Blocked with blockers that did not come over, or In review). Each has a note; move them on when you are ready.`] : []),
       ...(plans.some((p) => p.templateId) ? [`${plans.filter((p) => p.templateId).map((p) => p.a.name).join(", ")} now work from a Boss Man role template; the instructions they came with are on wiki pages under Imported.`] : []),
       ...(rewrites.length && firstProject ? [`${rewrites.map((p) => p.a.name).join(", ")} kept the instructions they came with. There is a ticket for the CEO to rewrite each one for Boss Man.`] : []),
