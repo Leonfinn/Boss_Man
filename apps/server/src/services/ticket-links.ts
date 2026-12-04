@@ -28,6 +28,23 @@ export function ticketBlockerFinished(d: { ticketState: string | null; mergeComm
   return d.ticketState === "done" || (d.until === "merged" && !!d.mergeCommit);
 }
 
+/**
+ * BOS-3568: of these blocker tickets, the ones a link "until merged" still waits for although they have a merge commit:
+ * merged once, approved again and not landed again (remergePending, BOS-3414). For the screens that judge many links
+ * from loaded rows (the Board, the ticket page) so they agree with openBlockers. Only merged, not-done rows are read.
+ */
+export async function remergingBlockers(db: Db, blockers: Array<{ id: string; systemState: string | null; mergeCommit: string | null; mergedAt: Date | null }>): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const b of blockers) if (b.mergeCommit && b.systemState !== "done" && (await remergePending(db, b.id, b.mergedAt))) out.add(b.id);
+  return out;
+}
+
+/** BOS-3568: ticketBlockerFinished, with a blocker in `remerging` (remergingBlockers) still open on a link "until merged". */
+export function linkFinished(d: { blockerId: string | null; ticketState: string | null; mergeCommit: string | null; until: string }, remerging: Set<string>): boolean {
+  if (!ticketBlockerFinished(d)) return false;
+  return !(d.ticketState !== "done" && d.until === "merged" && !!d.blockerId && remerging.has(d.blockerId));
+}
+
 export { ticketBlockerOpenSql } from "./blocker-sql.js";
 
 /** BOS-3480: the longest an "until done" reason may be, and the one place the refusal reads. */
