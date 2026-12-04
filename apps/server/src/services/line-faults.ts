@@ -2,8 +2,10 @@
  * The open stuck-work faults that make the merge line stuck, for the "Merges are stuck" banner (BOS-3247). The banner and the
  * jam alert read the Merge queue's one verdict (merge-line-health.ts); that verdict now takes these, so the banner's words come
  * from the fault card itself: what is stuck, who has it, and whether that agent has started a run on it or nobody has.
+ * BOS-3447: who has it is actsNext's answer for the card's current rung, the same one every other alert line reads.
  */
 import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { actsNext, holdsLine, type ActsNext } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, runs } from "../db/schema.js";
 import type { Ladder } from "./alert-ladder.js";
@@ -19,19 +21,17 @@ export type LineFault = {
   since: string;
   /** Whether the card may reach the owner (a fault_owner card). */
   ownerLevel: boolean;
-  /** Who has it now, and the time of their newest run since the card was raised (null: none yet); null holder: nobody to name. */
-  holder: { name: string; ranAt: string | null } | null;
+  /** Who acts next on the card now (actsNext), and the time of that agent's newest run since the card was raised (null: none yet). Null: nobody to name. */
+  holder: { acts: ActsNext; ranAt: string | null } | null;
 };
 
-const hhmm = (iso: string) => `${iso.slice(11, 16)} UTC`;
-
-/** "Kit has it and started a run on it at 14:32 UTC" / "... has not started a run on it yet" / "Nobody has picked it up yet". */
+/** "Kit has it and started a run on it at 14:32 UTC" / "... has not started a run on it yet" / "The owner has it" / "Nobody has picked it up yet". */
 export function faultFixText(f: Pick<LineFault, "holder">): string {
   if (!f.holder) return "Nobody has picked it up yet.";
-  return f.holder.ranAt ? `${f.holder.name} has it and started a run on it at ${hhmm(f.holder.ranAt)}.` : `${f.holder.name} has it and has not started a run on it yet.`;
+  return holdsLine(f.holder.acts, f.holder.ranAt);
 }
 
-export async function openLineFaults(db: Db, companyId: string): Promise<LineFault[]> {
+export async function openLineFaults(db: Db, companyId: string, at: Date = new Date()): Promise<LineFault[]> {
   const rows = await db
     .select()
     .from(decisions)
@@ -49,16 +49,22 @@ export async function openLineFaults(db: Db, companyId: string): Promise<LineFau
   for (const d of rows) {
     const ctx = d.context as { fault?: { kind?: string }; ladder?: Ladder };
     const ladder = ctx.ladder;
-    // The agent the card is with now: the named fixer on the first rung, else the company's CEO. The owner's rung names nobody.
-    let holderId: string | null = null;
-    if (ladder?.rung === "fixer") holderId = ladder.fixerAgentId ?? d.forAgentId ?? null;
-    else if (ladder?.rung === "ceo") holderId = (await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"))).limit(1))[0]?.id ?? null;
     let holder: LineFault["holder"] = null;
-    if (holderId) {
-      const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, holderId));
-      if (a) {
-        const [r] = await db.select({ at: runs.startedAt }).from(runs).where(and(eq(runs.agentId, holderId), gte(runs.startedAt, new Date(ladder?.since ?? d.createdAt)))).orderBy(desc(runs.startedAt)).limit(1);
-        holder = { name: a.name, ranAt: r?.at ? r.at.toISOString() : null };
+    if (ladder) {
+      // The agent the card is with now: the named fixer on the first rung (forAgentId), else the company's CEO on the CEO's rung.
+      // The owner's rung has no agent, but the owner has it, and the banner says so rather than "nobody".
+      const fixerId = ladder.rung === "fixer" ? (ladder.fixerAgentId ?? d.forAgentId ?? null) : null;
+      const [named] = fixerId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, fixerId)) : [];
+      const acts = actsNext({ open: true, rung: ladder.rung, forAgentName: named?.name ?? null, planBy: ladder.planBy, planRung: ladder.planRung, since: ladder.since, minutes: ladder.minutes }, at);
+      const holderId =
+        ladder.rung === "fixer"
+          ? fixerId
+          : ladder.rung === "ceo"
+            ? ((await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"))).limit(1))[0]?.id ?? null)
+            : null;
+      if (acts.who === "owner" || (holderId && (acts.name || acts.who === "ceo"))) {
+        const [r] = holderId ? await db.select({ at: runs.startedAt }).from(runs).where(and(eq(runs.agentId, holderId), gte(runs.startedAt, new Date(ladder.since ?? d.createdAt)))).orderBy(desc(runs.startedAt)).limit(1) : [];
+        holder = { acts, ranAt: r?.at ? r.at.toISOString() : null };
       }
     }
     out.push({ id: d.id, kind: ctx.fault?.kind ?? "", words: d.question, since: d.createdAt.toISOString(), ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });

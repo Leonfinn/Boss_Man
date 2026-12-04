@@ -4,7 +4,7 @@
 // allowed actions run here too, so the hourly cap, the log and undo hold whichever way they're
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, or, sql } from "drizzle-orm";
-import { GO_LIVE_WAIT_MAX_MS, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -1440,7 +1440,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       if (!ticket) continue;
       const holder = holderOf({ rung: ladder.rung });
       const since = new Date(ladder.hops.at(-1)?.at ?? ladder.since);
-      const hopDone: DoneItem[] = ladder.hops.map((h) => ({ label: `Passed to ${h.to === "owner" ? "the owner" : h.to === "ceo" ? "the CEO" : "the Scrum Master"}`, reason: h.why, at: h.at })).reverse().slice(0, 3);
+      const hopDone: DoneItem[] = ladder.hops.map((h) => ({ label: `Passed to ${actsNext({ open: true, rung: h.to }, now()).label}`, reason: h.why, at: h.at })).reverse().slice(0, 3);
       const actionDone: DoneItem[] = actions
         .filter((a) => (a.after as { decisionId?: string } | null)?.decisionId === d.id)
         .slice(0, 3)
