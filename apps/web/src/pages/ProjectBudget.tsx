@@ -88,8 +88,12 @@ export function ProjectLimitForm({ project }: { project: Project }) {
   );
 }
 
-/** What a project has cost on API and credit runs (subscription runs aren't in the dollar figures), the month being the UTC calendar month. */
-export function ProjectBudget({ project }: { project: Project }) {
+/**
+ * What a project has cost on API and credit runs (subscription runs aren't in the dollar figures), the month being the UTC calendar month.
+ * `heading` is the project's name, shown as this block's top heading on screens that list several projects (BOS-3744); the
+ * project page leaves it out, since its page header already shows the name.
+ */
+export function ProjectBudget({ project, heading }: { project: Project; heading?: string }) {
   const spend = usePoll((signal) => api<Spend>(`/api/projects/${project.id}/spend?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`, { signal }), 30_000, `spend-${project.id}`);
   const s = spend.data;
   const plan = s?.plan ?? [];
@@ -97,9 +101,10 @@ export function ProjectBudget({ project }: { project: Project }) {
   if (!s) return <Loader label="Loading the budget" />;
   return (
     <>
+      {heading && <h3 className="project-spend-name">{heading}</h3>}
       <div style={{ display: "flex", gap: 32, flexWrap: "wrap" }}>
         <section aria-label="Pay-as-you-go spend" style={{ flex: "1 1 280px" }}>
-          <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>Pay-as-you-go spend</h2>
+          <h4 style={{ fontSize: 16, margin: "0 0 8px" }}>Pay-as-you-go spend</h4>
           <dl style={{ display: "flex", gap: 32, flexWrap: "wrap", margin: 0 }}>
             <div><dt className="muted">This month</dt><dd style={{ fontSize: 24, margin: 0 }}>{usd(s.monthMicros)}</dd></div>
             <div><dt className="muted">All time</dt><dd style={{ fontSize: 24, margin: 0 }}>{usd(s.totalMicros)}</dd></div>
@@ -108,7 +113,7 @@ export function ProjectBudget({ project }: { project: Project }) {
           <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }}>Estimates at list prices, from the accounts you pay per use (such as OpenRouter or Ollama credit). <a href={`#/spend/${project.companyId}`}>See spend by day, agent and feature</a>.</p>
         </section>
         <section aria-label="On your subscriptions" style={{ flex: "1 1 280px" }}>
-          <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>On your subscriptions</h2>
+          <h4 style={{ fontSize: 16, margin: "0 0 8px" }}>On your subscriptions</h4>
           {plan.length ? (
             <dl style={{ margin: 0 }}>
               {plan.map((p) => (
@@ -152,7 +157,7 @@ export function ProjectBudget({ project }: { project: Project }) {
       <p className="muted" style={{ fontSize: 13 }}>The dollar figures are list-price estimates for API and credit runs, not a bill and not total spend. Runs paid from a subscription (such as Claude Max) are left out, and the monthly cap does not stop them. The cap per task does count subscription runs, at list prices. Extra usage or top-up bought on a subscription is not seen here. The month is the calendar month (UTC). Set the caps on the Config tab.</p>
       {s.tokens && (
         <>
-          <h2 style={{ fontSize: 16, marginTop: 24 }}>Tokens</h2>
+          <h4 style={{ fontSize: 16, marginTop: 24 }}>Tokens</h4>
           <p className="muted" style={{ fontSize: 13, margin: 0 }}>Every run on this project's tasks, subscription runs included, counting all four kinds of token: cached read and cached write are most of a run's tokens.</p>
           <dl style={{ display: "flex", gap: 32, flexWrap: "wrap", margin: 0 }}>
             <div><dt className="muted">This month</dt><dd style={{ fontSize: 20, margin: 0 }}>{tokenBreakdown(s.tokens.month)}</dd></div>
@@ -161,7 +166,7 @@ export function ProjectBudget({ project }: { project: Project }) {
         </>
       )}
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "baseline" }}>
-        <h2 style={{ fontSize: 16, marginTop: 24 }}>Costliest tasks</h2>
+        <h4 style={{ fontSize: 16, marginTop: 24 }}>Costliest tasks</h4>
         {s.topTickets.length > 0 && (
           <button type="button" className="btn" onClick={() => download(costliestTasksCsvName(project.name), costliestTasksCsv(s.topTickets))}>
             Download CSV
@@ -181,7 +186,7 @@ export function ProjectBudget({ project }: { project: Project }) {
       ) : (
         <p>No spend or priced plan runs on this project's tasks yet.</p>
       )}
-      <h2 style={{ fontSize: 16, marginTop: 24 }}>Spending limit</h2>
+      <h4 style={{ fontSize: 16, marginTop: 24 }}>Spending limit</h4>
       <ProjectLimitForm project={project} />
     </>
   );
