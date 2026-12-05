@@ -115,7 +115,7 @@ export async function crowdedBlockers(db: Db): Promise<CrowdedBlocker[]> {
     .where(inArray(tickets.id, blockerIds));
   const open = blockers.filter((b) => b.state !== "done" && !b.paused);
   const byId = new Map(open.map((b) => [b.id, b]));
-  const counts = new Map<string, Set<string>>();
+  const counts = new Map<string, Set<string>>(); // not state: built fresh for this pass, thrown away with the result
   for (const r of rows) {
     // A ticket that waits on itself is no chain.
     if (!r.blockerId || r.blockerId === r.waitingId || !byId.has(r.blockerId)) continue;
