@@ -235,6 +235,7 @@ async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean
         }
         await db.update(checkJobs).set({ state: "passed", exitCode: 0, logTail: "ok", startedAt: new Date(), endedAt: new Date() }).where(and(eq(checkJobs.id, j.id), inArray(checkJobs.state, ["queued", "running"]))).catch(() => undefined);
       }
+      // test-lines-ok: the fake check runner's poll interval inside its `while (!stopped)` loop, not a wait for readiness.
       await new Promise((r) => setTimeout(r, 30));
     }
   })();
