@@ -25,10 +25,11 @@ const KNOWN_FEATURES = [
   "ci-publish-main-workflows",
   "branch-head",
   "migration-adopt",
+  "instruction-files",
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 21 capability names the server and runner agree on", () => {
+  it("lists exactly the 22 capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 

@@ -44,6 +44,7 @@ describe("OWNER_ONLY_ANSWER_TYPES", () => {
     "goal_check",
     "guard_unavailable",
     "hire",
+    "instruction_review",
     "instructions",
     "maintenance",
     "model_change",
