@@ -381,7 +381,6 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/review-kinds.ts": NEVER_DROPPED,
     "services/runs.ts": NEVER_DROPPED,
     "services/scheduler.ts": CHECKS_OUTCOME + " (check due retries next tick; nudge reports the drop)",
-    "services/stale-requests.ts": CHECKS_OUTCOME + " (a dropped check is skipped)",
     "services/review-holds.ts": NEVER_DROPPED,
     "services/sweeps.ts": NEVER_DROPPED,
     "services/line-holder.ts": NEVER_DROPPED + " (line holder sent back and line holder stuck are waiting reasons)",

@@ -11,6 +11,7 @@ import { agents, companies, decisions, tickets, wakes } from "../src/db/schema.j
 import { issueRunToken } from "../src/mcp.js";
 import { ceoAnswerRefusal, CEO_QUESTION_HANDOVER_MINUTES, OWNER_ONLY_KINDS, routeAgentCard } from "../src/services/decisions.js";
 import { phoneApprovable } from "../src/services/phone-approve.js";
+import { ownerActed } from "../src/services/stale-requests.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -214,6 +215,24 @@ describe("the handover to the owner (BOS-1318)", () => {
     expect(after.tier).toBe("owner");
     expect(ctxOf(after).triedFirst).toContain("Looked at the ticket");
     expect(ctxOf(after).triedFirst).toContain("Tried by the CEO first");
+  });
+
+  it("BOS-3682: an owner action on its ticket neither hides the card nor wakes anyone to re-read it, and the card still climbs at its deadline", async () => {
+    const d = await row(idOf(textOf(await ask(ctx.dev.id, { blocksTicketId: ctx.ticket.id }))));
+    ctx.advance(10);
+    // The owner writes on the ticket (and later a ticket it is about merges). Before BOS-3682 this put the card into
+    // "being re-checked" (hidden from the owner, staleAt set) and booked a "checking an old card" wake for its author.
+    await ownerActed(ctx.db, { companyId: ctx.companyId, ticketIds: [ctx.ticket.id], reason: "the owner wrote on this ticket", now: ctx.advance(0) });
+    await ownerActed(ctx.db, { companyId: ctx.companyId, ticketIds: [ctx.ticket.id], reason: "a ticket it is about merged", now: ctx.advance(1) });
+    expect(await row(d.id)).toMatchObject({ status: "open", tier: "ceo", staleAt: null, recheckStage: null });
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "checking an old card"))).toEqual([]);
+    // Its own deadline still moves it on: 60 minutes after it was raised it reaches the owner.
+    ctx.advance(48);
+    expect((await ctx.alerts.sweep()).moved).toBe(0);
+    ctx.advance(2);
+    expect((await ctx.alerts.sweep()).moved).toBe(1);
+    expect(await row(d.id)).toMatchObject({ status: "open", tier: "owner", staleAt: null });
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "checking an old card"))).toEqual([]);
   });
 
   it("Approve from the phone is never offered for a CEO-rung card, nor for one handed over to the owner", async () => {

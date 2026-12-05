@@ -1,37 +1,21 @@
-// Stale "waiting on you" requests (BOS-123): when the owner acts, open cards and state
-// notes about the same ticket (or anything waiting on it) are marked possibly out of date,
-// and the agent that wrote them is woken once to confirm or withdraw. A request the owner
-// has already answered is refused, quoting the earlier answer.
+// Stale "waiting on you" requests (BOS-123): when the owner acts, the state notes about the same ticket (or anything
+// waiting on it) are marked "after this was written, …", so whoever reads them next knows. A request the owner has
+// already answered is refused, quoting the earlier answer.
+//
+// BOS-3682 (BOS-3250 step 2, DR-085): nobody is woken for this any more, and no card is put into "being re-checked".
+// The "checking an old card" re-read wakes are gone: a card Boss Man can see is dead closes by itself (the validity
+// table, card-validity.ts, every sweep), a card that named its own end closes by it (clearsWhen, alert-clearing.ts),
+// a go-live card shows the open security alerts on its face, and every other card keeps its own route and deadline
+// (CEO first, then the owner) and the ladder's climb. A card still in a re-check from before this change goes back
+// on the owner's list at its deadline (recheckDeadlines), with no wake.
 import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, deploys, runs, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
-import { closeInvalidCards, hiddenWhileRechecked, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
-import { engagedRecently, reachedOwner, recheckBackBy, recheckLine } from "./closed-notice.js";
-import type { NotifyInput } from "./notifications.js";
+import { companies, decisions, deploys, runs, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
+import { RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 
 type DecisionRow = typeof decisions.$inferSelect;
-
-/** Why a stale-request wake starts a run (BOS-254): plain words, not "stale request". */
-export const STALE_REASON = "checking an old card";
-
-/** Wakes an agent; the scheduler's notify matches this shape. */
-export type WakeFn = (input: { agentId: string; reason: string; note: string; ticketId?: string | null; priority?: number }) => Promise<unknown>;
-
-/**
- * What an author does when woken about a card that is being re-checked (BOS-1193): each way takes one tool call.
- * The wake names the cards' ids (BOS-3149): the author's list doesn't show a plan card, so without the id there was
- * nothing to confirm or withdraw.
- */
-const recheckSteps = (ids: string[]) => [
-  `A card being re-checked is hidden from the owner's main list while you re-check it. You have 30 minutes, then it goes to the CEO.${ids.length === 1 ? ` Its full id is ${ids[0]}.` : ids.length > 1 ? " Their full ids are listed above." : ""}`,
-  "Check the live state first: their latest answers, what's deployed, and whether the tickets involved are done. Then do exactly one, passing that card's id as decisionId:",
-  "- It still holds: withdraw_decision with decisionId and action confirm plus checked (one line on what you checked). Nothing is written on the card. This works for a plan card as well as a question card.",
-  "- It needs changing: raise one corrected card with raise_decision replaces <that card's id>; the old one closes as superseded.",
-  "- It is no longer needed: withdraw_decision with decisionId and action withdraw (with a reason and replacedBy: card:<id>, ticket:<ref> with when, or none).",
-];
-const cardLine = (id: string, question: string) => `- ${id}: "${question.split("\n")[0]!.slice(0, 160)}"`;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -78,303 +62,46 @@ export async function dependentsOf(db: Db, ticketId: string): Promise<string[]> 
   return [...seen];
 }
 
-/** A card confirmed this many times and flagged again within a day goes straight to the CEO (DR-054 point 5). */
-export const RECHECK_NOISY_COUNT = 2;
-const DAY_MS = 86_400_000;
-
-type FlaggedCard = { id: string; raisedByAgentId: string | null; recheckedAt?: Date | null; recheckCount?: number };
-
 /**
- * BOS-1193 (DR-054): puts these cards into "being re-checked". Boss Man checks first: a card the validity table can
- * close is closed here and never flagged, so its author isn't woken for nothing. The rest go to their author with 30
- * minutes to settle them. A card with no author, a paused or deleted author, the CEO as author, or one confirmed twice
- * in the last day goes straight to the CEO's stage. Returns the cards now in re-check, and which of them are at the CEO.
+ * The owner (or the CEO, or a merge) did something on these tickets: the state notes about them, and about everything that
+ * waits on them, are marked "after this was written, <reason>". A note already marked is left alone. Nobody is woken and no
+ * card is touched (BOS-3682): the next run on the ticket reads the mark, and cards keep their own route and deadline.
  */
-async function enterRecheck(db: Db, input: { cards: FlaggedCard[]; reason: string; now: Date; notify?: ((n: NotifyInput) => Promise<unknown>) | null }): Promise<{ rechecking: FlaggedCard[]; atCeo: Set<string> }> {
-  if (!input.cards.length) return { rechecking: [], atCeo: new Set() };
-  await closeInvalidCards(db, { now: () => input.now }, { ids: input.cards.map((c) => c.id) });
-  const still = await db
-    .select({ id: decisions.id })
-    .from(decisions)
-    .where(and(inArray(decisions.id, input.cards.map((c) => c.id)), eq(decisions.status, "open"), isNull(decisions.staleAt)));
-  const live = new Set(still.map((s) => s.id));
-  const rechecking = input.cards.filter((c) => live.has(c.id));
-  if (!rechecking.length) return { rechecking: [], atCeo: new Set() };
-  const authorIds = [...new Set(rechecking.map((c) => c.raisedByAgentId).filter((a): a is string => !!a))];
-  const authors = authorIds.length ? await db.select({ id: agents.id, role: agents.role, paused: agents.paused }).from(agents).where(inArray(agents.id, authorIds)) : [];
-  const reachable = new Set(authors.filter((a) => !a.paused && a.role !== "ceo").map((a) => a.id));
-  const atCeo = new Set(
-    rechecking
-      .filter((c) => !c.raisedByAgentId || !reachable.has(c.raisedByAgentId) || ((c.recheckCount ?? 0) >= RECHECK_NOISY_COUNT && !!c.recheckedAt && input.now.getTime() - c.recheckedAt.getTime() < DAY_MS))
-      .map((c) => c.id),
-  );
-  const toCeo = [...atCeo];
-  const toAuthor = rechecking.filter((c) => !atCeo.has(c.id)).map((c) => c.id);
-  const base = { staleAt: input.now, staleReason: input.reason, recheckStageAt: input.now };
-  if (toAuthor.length) await db.update(decisions).set({ ...base, recheckStage: "author" }).where(and(inArray(decisions.id, toAuthor), eq(decisions.status, "open"), isNull(decisions.staleAt)));
-  if (toCeo.length) await db.update(decisions).set({ ...base, recheckStage: "ceo" }).where(and(inArray(decisions.id, toCeo), eq(decisions.status, "open"), isNull(decisions.staleAt)));
-  if (input.notify) await tellOwnerIfOpen(db, rechecking.map((c) => c.id), input.now, input.notify).catch(() => undefined);
-  return { rechecking, atCeo };
-}
-
-/**
- * BOS-1691: a card the owner had open in the last 30 minutes (closed-notice.ts engagedRecently) that now leaves their
- * list for a re-check gets a feed note, so it doesn't just vanish from under them. Decisions shows the line in its place.
- */
-async function tellOwnerIfOpen(db: Db, ids: string[], now: Date, notify: (n: NotifyInput) => Promise<unknown>) {
-  if (!ids.length) return;
-  const rows = await db
-    .select({ id: decisions.id, companyId: decisions.companyId, createdAt: decisions.createdAt, context: decisions.context, tier: decisions.tier, question: decisions.question, staleAt: decisions.staleAt, staleReason: decisions.staleReason, recheckStage: decisions.recheckStage, recheckStageAt: decisions.recheckStageAt, by: agents.name })
-    .from(decisions)
-    .leftJoin(agents, eq(agents.id, decisions.raisedByAgentId))
-    .where(and(inArray(decisions.id, ids), eq(decisions.status, "open")));
-  const hidden = await hiddenWhileRechecked(db, rows);
-  for (const r of rows) {
-    if (!hidden.has(r.id) || !reachedOwner(r) || !engagedRecently(r, now)) continue;
-    const line = recheckLine({ by: r.by ?? "the agent", reason: r.staleReason, backBy: recheckBackBy(r, RECHECK_AUTHOR_MS, RECHECK_CEO_MS) });
-    await notify({ companyId: r.companyId, level: "flag", title: "A card you had open is being re-checked", body: `"${r.question.split("\n")[0]!.slice(0, 120)}": ${line}`, link: "#/decisions" });
-  }
-}
-
-/** The author could not be woken (the wake was dropped): their cards go to the CEO now rather than after 30 minutes. */
-async function moveToCeo(db: Db, ids: string[], now: Date) {
-  if (ids.length) await db.update(decisions).set({ recheckStage: "ceo", recheckStageAt: now }).where(and(inArray(decisions.id, ids), eq(decisions.status, "open"), eq(decisions.recheckStage, "author")));
-}
-
-/**
- * Wakes the CEO once with every card now at their stage in a company (one list, not one wake per card), and
- * says what to do with each. Returns true when the CEO was woken.
- */
-export async function wakeCeoForRecheck(db: Db, input: { companyId: string; wake?: WakeFn | null; ids: string[] }): Promise<boolean> {
-  if (!input.wake || !input.ids.length) return false;
-  const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.role, "ceo")));
-  if (!ceo) return false;
-  const cards = await db.select({ id: decisions.id, question: decisions.question, reason: decisions.staleReason, by: agents.name }).from(decisions).leftJoin(agents, eq(agents.id, decisions.raisedByAgentId)).where(and(inArray(decisions.id, input.ids), eq(decisions.status, "open"), eq(decisions.recheckStage, "ceo")));
-  if (!cards.length) return false;
-  // BOS-3149: opens "Card <id> is being re-checked", so the CEO has the card the wake is about without hunting.
-  const about = cards.length === 1 ? `Card ${cards[0]!.id} "${cards[0]!.question.split("\n")[0]!.slice(0, 120)}" is` : `${cards.length} cards (ids below) are`;
-  const w = await input.wake({
-    agentId: ceo.id,
-    ticketId: null,
-    reason: STALE_REASON,
-    note: [
-      `${about} being re-checked and its author did not settle ${cards.length === 1 ? "it" : "them"} in time. You have 30 minutes; after that ${cards.length === 1 ? "it goes" : "they go"} back to the owner marked as not re-checked by you.`,
-      ...cards.map((c) => `- ${c.id}: "${c.question.slice(0, 160)}" (raised by ${c.by ?? "Boss Man"}; flagged because ${c.reason ?? "something it depends on changed"})`),
-      "Check each against the live state. Use the decisions tool: action recheck with the card's id and note (one line on what you checked) to confirm it still holds, or action withdraw with a reason, or raise one corrected card with raise_decision replaces <id>.",
-    ].join("\n"),
-  });
-  return !(!w || (typeof w === "object" && "status" in w && (w as { status?: string }).status === "dropped"));
-}
-
-/**
- * A card on the alert ladder is Boss Man's own and is never marked stale, except a question an agent asked by hand
- * that waits with the CEO first (context type "question", BOS-1318): it is still the agent's card and keeps its flag-and-wake.
- */
-const notOnSystemLadder = sql`(${decisions.context}->'ladder' is null or ${decisions.context}->>'type' = 'question')`;
-const onSystemLadder = sql`not ${notOnSystemLadder}`;
-
-type ActedResult ={ flaggedDecisions: string[]; flaggedTickets: string[]; woken: string[] };
-
-/**
- * The owner did something on these tickets: mark open cards about them (and everything that
- * waits on them) "may be out of date", mark their state notes stale, and wake each author
- * once to confirm or withdraw. Anything already flagged is left alone, so one action is one wake.
- */
-export async function ownerActed(db: Db, input: { companyId: string; ticketIds: string[]; reason: string; wake?: WakeFn | null; now?: Date; /** Agents already being woken for this action, so they get one note, not two. */ skipAgents?: Array<string | null>; /** When set, an assignee is woken for a stale state note only on a ticket in this set (BOS-2291). */ assigneeWakeOnly?: Set<string>; /** The owner's feed, told when a card they had open leaves their list for a re-check (BOS-1691). */ notify?: ((n: NotifyInput) => Promise<unknown>) | null }): Promise<ActedResult> {
+export async function ownerActed(db: Db, input: { companyId: string; ticketIds: string[]; reason: string; now?: Date }): Promise<{ flaggedTickets: string[] }> {
   const now = input.now ?? new Date();
   const roots = [...new Set(input.ticketIds.filter((id): id is string => !!id))];
-  if (!roots.length) return { flaggedDecisions: [], flaggedTickets: [], woken: [] };
+  if (!roots.length) return { flaggedTickets: [] };
   const dependents = (await Promise.all(roots.map((id) => dependentsOf(db, id)))).flat();
   const scope = [...new Set([...roots, ...dependents])];
 
   // A finished ticket's own note no longer matters; the ones that wait on it do.
   const noted = await db
-    .select({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, state: tickets.systemState })
+    .select({ id: tickets.id })
     .from(tickets)
     // BOS-1860: the merge gate's own "retrying after a push/fetch failure" flag gives way to a real event like this one.
     .where(and(eq(tickets.companyId, input.companyId), inArray(tickets.id, scope), or(isNull(tickets.stateNoteStaleAt), inArray(tickets.stateNoteStaleReason, [GIT_RETRY_NOTE, GIT_RETRY_CARD_NOTE])), sql`${tickets.stateNote} is not null`, ne(tickets.systemState, "done")));
   const flaggedTickets = noted.map((n) => n.id);
   if (flaggedTickets.length) await db.update(tickets).set({ stateNoteStaleAt: now, stateNoteStaleReason: input.reason }).where(inArray(tickets.id, flaggedTickets));
-
-  // A card's tickets are the ones its context names (ticketId, blockedTicketId) or blocks, plus for
-  // a permission or stall card the ticket of the run it names and for a deploy the ticket it
-  // deploys. All of that is resolved in SQL, so an owner action doesn't run a query per open card
-  // in the company (BOS-175); the per-card lookup below then confirms the matches. Compared as
-  // text, so a context value that isn't an id simply doesn't match rather than failing to cast.
-  const named = sql`${inArray(sql`(${decisions.context} ->> 'ticketId')`, scope)} or ${inArray(sql`(${decisions.context} ->> 'blockedTicketId')`, scope)}`;
-  const blocking = sql`exists (select 1 from ${ticketDependencies} where ${ticketDependencies.blockerDecisionId} = ${decisions.id} and ${inArray(ticketDependencies.blockedTicketId, scope)})`;
-  const deployTicket = sql`exists (select 1 from ${deploys} where ${deploys.id}::text = (${decisions.context} ->> 'deployId') and ${inArray(deploys.ticketId, scope)})`;
-  // An engagement card names no ticket or card id, only an engagement; its tickets are the ones blocked
-  // by that engagement. Found in SQL too, or an owner action would stop marking it (BOS-175).
-  const engagementCard = sql`exists (select 1 from ${ticketDependencies} where ${ticketDependencies.blockerEngagementId}::text = (${decisions.context} ->> 'engagementId') and ${inArray(ticketDependencies.blockedTicketId, scope)})`;
-  // Only cards a person wrote: a card Boss Man raised itself (no raiser, or one that went up the
-  // alert ladder) is not made "may be out of date" by an answer. That guess is how Jane's answer on
-  // one card was quoted on Rod's stalled-run card for the same ticket (BOS-470); a system card is
-  // either current or closed by its own condition, not marked stale. A question an agent asked by
-  // hand keeps today's flag-and-wake, and is matched only by the ticket it names or blocks, never by
-  // an answer on a different card about the same ticket.
-  const system = or(isNull(decisions.raisedByAgentId), onSystemLadder);
-  const open = await db
-    .select({ id: decisions.id, raisedByAgentId: decisions.raisedByAgentId, context: decisions.context, recheckedAt: decisions.recheckedAt, recheckCount: decisions.recheckCount })
-    .from(decisions)
-    .where(and(eq(decisions.companyId, input.companyId), eq(decisions.status, "open"), isNull(decisions.staleAt), sql`not (${system})`, or(named, blocking, deployTicket, engagementCard)));
-  // The query above already picked out the cards about these tickets (BOS-175). Boss Man checks them before any
-  // author is asked (BOS-1193): a card it can see is dead closes, the rest go into "being re-checked".
-  const { rechecking: flagged, atCeo } = await enterRecheck(db, { cards: open, reason: input.reason, now, notify: input.notify });
-  const flaggedDecisions = flagged.map((d) => d.id);
-
-  // One wake per agent, naming what changed and what to do about it. Only an agent that actually
-  // holds a card or a state note the answer could have made out of date is woken (BOS-254): a
-  // ticket that merely waits on one in scope is flagged for its own note, but its assignee is not
-  // woken just for the wait, and a ticket with no note has nobody to wake.
-  const skip = new Set(input.skipAgents?.filter((id): id is string => !!id) ?? []);
-  // not state: built per call and thrown away.
-  const targets = new Map<string, { ticketId: string | null }>();
-  for (const d of flagged) if (d.raisedByAgentId && !atCeo.has(d.id) && !skip.has(d.raisedByAgentId) && !targets.has(d.raisedByAgentId)) targets.set(d.raisedByAgentId, { ticketId: null });
-  // Woken only for a note or card of their own: `noted` is every flagged note (a dependent's own
-  // "waiting on it" note counts, it is really out of date), and `flagged` is every open card about
-  // anything in scope. Nobody is woken just for a ticket being listed downstream.
-  // BOS-2291: a card answer wakes an assignee for a stale note only when the card blocks or changes that ticket's work (assigneeWakeOnly).
-  const mayWake = (id: string) => !input.assigneeWakeOnly || input.assigneeWakeOnly.has(id);
-  for (const n of noted) if (n.assigneeAgentId && mayWake(n.id) && !skip.has(n.assigneeAgentId) && !targets.has(n.assigneeAgentId)) targets.set(n.assigneeAgentId, { ticketId: n.id });
-  const woken: string[] = [];
-  if (input.wake) {
-    // BOS-3149: the first line of each flagged card, so its author's wake can name it beside its id.
-    const questions = flagged.length ? new Map((await db.select({ id: decisions.id, question: decisions.question }).from(decisions).where(inArray(decisions.id, flagged.map((d) => d.id)))).map((d) => [d.id, d.question])) : new Map<string, string>();
-    for (const [agentId, target] of targets) {
-      // BOS-3149: the ids of this agent's own cards being re-checked, so it can confirm or withdraw each one even
-      // when its list doesn't show it (a plan card never appears there).
-      const theirs = flagged.filter((d) => d.raisedByAgentId === agentId && !atCeo.has(d.id));
-      const w = await input.wake({
-        agentId,
-        ticketId: target.ticketId,
-        reason: STALE_REASON,
-        note: [
-          `The owner acted (${input.reason}), so a decision card or the state note you left may now be out of date.`,
-          ...(theirs.length ? ["Your cards being re-checked now:", ...theirs.map((d) => cardLine(d.id, questions.get(d.id) ?? ""))] : []),
-          ...(theirs.length ? recheckSteps(theirs.map((d) => d.id)) : []),
-          "Also update the ticket's state note in this run if it is affected. If nothing of yours is affected, end the run.",
-        ].join("\n"),
-      });
-      if (!w || (typeof w === "object" && "status" in w && (w as { status?: string }).status === "dropped")) {
-        // Nobody to ask: the CEO has it now, not in 30 minutes.
-        await moveToCeo(db, theirs.map((d) => d.id), now);
-        for (const d of theirs) atCeo.add(d.id);
-        continue;
-      }
-      woken.push(agentId);
-    }
-  }
-  if (input.wake && atCeo.size) await wakeCeoForRecheck(db, { companyId: input.companyId, wake: input.wake, ids: [...atCeo] });
-  return { flaggedDecisions, flaggedTickets, woken };
+  return { flaggedTickets };
 }
 
 /**
- * Flags these open cards "may be out of date" and wakes each author once (BOS-1161). Never closes a card: only a
- * checkable `clearWhen` condition does that (alert-clearing.ts). A card already flagged is left alone, so one event is one wake.
+ * Drains the re-checks left from before BOS-3682, run from the sweep. No card enters a re-check any more, so nobody is
+ * woken for one: a card still in the author's stage 30 minutes on, or the CEO's stage 30 minutes on, goes back on the
+ * owner's list as an ordinary card (flag cleared), not as "lapsed", which would blame an agent that was never asked.
  */
-async function flagCards(db: Db, input: { cards: FlaggedCard[]; reason: string; wake?: WakeFn | null; now: Date; companyId?: string }): Promise<{ flaggedDecisions: string[]; woken: string[] }> {
-  const { rechecking, atCeo } = await enterRecheck(db, { cards: input.cards, reason: input.reason, now: input.now });
-  const woken: string[] = [];
-  if (input.wake) {
-    // BOS-3149: the first line of each card, so an author's wake names it beside its id (their list may not show it).
-    const questions = rechecking.length ? new Map((await db.select({ id: decisions.id, question: decisions.question }).from(decisions).where(inArray(decisions.id, rechecking.map((c) => c.id)))).map((d) => [d.id, d.question])) : new Map<string, string>();
-    for (const agentId of new Set(rechecking.filter((c) => !atCeo.has(c.id)).map((c) => c.raisedByAgentId).filter((a): a is string => !!a))) {
-      // BOS-3149: name this agent's own cards (their ids too), so it can settle each by id.
-      const theirs = rechecking.filter((c) => c.raisedByAgentId === agentId && !atCeo.has(c.id));
-      const w = await input.wake({
-        agentId,
-        ticketId: null,
-        reason: STALE_REASON,
-        note: [`${input.reason}, so a decision card you raised may now be out of date.`, ...(theirs.length ? ["Your cards being re-checked now:", ...theirs.map((c) => cardLine(c.id, questions.get(c.id) ?? "")), ...recheckSteps(theirs.map((c) => c.id))] : []), "Also update the ticket's state note in this run if it is affected."].join("\n"),
-      });
-      if (!w || (typeof w === "object" && "status" in w && (w as { status?: string }).status === "dropped")) {
-        await moveToCeo(db, theirs.map((c) => c.id), input.now);
-        for (const c of theirs) atCeo.add(c.id);
-        continue;
-      }
-      woken.push(agentId);
-    }
-    if (atCeo.size && input.companyId) await wakeCeoForRecheck(db, { companyId: input.companyId, wake: input.wake, ids: [...atCeo] });
-  }
-  return { flaggedDecisions: rechecking.map((c) => c.id), woken };
-}
-
-/** The open cards a person (an agent) wrote and nobody has flagged yet: Boss Man's own cards close by their own condition instead (BOS-470). */
-const agentCardFilter = (companyId: string) =>
-  and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), isNull(decisions.staleAt), sql`${decisions.raisedByAgentId} is not null`, notOnSystemLadder);
-
-/**
- * The runners were rebuilt (BOS-1161): open question cards that talk about the runners or a rebuild may be moot now.
- * Matched on the card's own words, because a card about the runner names no ticket; it is flagged and its author
- * woken to confirm or withdraw, never closed (a card that named a rebuild in `clearsWhen` was closed already).
- */
-export async function runnerRebuilt(db: Db, input: { companyId: string; wake?: WakeFn | null; now?: Date }) {
-  const open = await db
-    .select({ id: decisions.id, raisedByAgentId: decisions.raisedByAgentId, recheckedAt: decisions.recheckedAt, recheckCount: decisions.recheckCount })
-    .from(decisions)
-    .where(and(agentCardFilter(input.companyId), sql`(${decisions.question} ~* 'runner|rebuild')`));
-  return flagCards(db, { cards: open, reason: "the runners were rebuilt", wake: input.wake, now: input.now ?? new Date(), companyId: input.companyId });
-}
-
-/**
- * BOS-2085 (R54): a repo security alert opened or closed, so every open go-live card in the company may no longer be safe
- * to approve (a release tagged before a high alert opened, or one an alert's closing now unblocks). Each goes into the
- * re-check at the author stage with the alert named in the reason; a card already in re-check is left alone, so one alert is one wake.
- */
-export async function securityAlertChanged(db: Db, input: { companyId: string; change: "opened" | "closed"; alert: string; wake?: WakeFn | null; now?: Date }) {
-  const open = await db
-    .select({ id: decisions.id, raisedByAgentId: decisions.raisedByAgentId, recheckedAt: decisions.recheckedAt, recheckCount: decisions.recheckCount })
-    .from(decisions)
-    .where(and(agentCardFilter(input.companyId), sql`(${decisions.context} ->> 'goLive') = 'true'`));
-  return flagCards(db, { cards: open, reason: `a repo security alert ${input.change} (${input.alert.replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 120)})`, wake: input.wake, now: input.now ?? new Date(), companyId: input.companyId });
-}
-
-/**
- * A card's own ticket changed state well after the card was raised (BOS-1161): the work went on without the answer, or
- * someone moved it. Compared to the card's age plus a grace period, because raising a card that blocks its ticket moves
- * the ticket too. Run from the sweep, since ticket state moves from many places (a database trigger stamps each one).
- */
-export const STATE_CHANGE_GRACE_MS = 2 * 60_000;
-export async function ticketStateChanged(db: Db, input: { companyId?: string; wake?: WakeFn | null; now?: Date }) {
+export async function recheckDeadlines(db: Db, input: { now?: Date }) {
   const now = input.now ?? new Date();
-  const open = await db
-    .select({ id: decisions.id, raisedByAgentId: decisions.raisedByAgentId, companyId: decisions.companyId, recheckedAt: decisions.recheckedAt, recheckCount: decisions.recheckCount })
-    .from(decisions)
-    .innerJoin(tickets, sql`${tickets.id}::text = (${decisions.context} ->> 'ticketId')`)
-    // A card a re-check confirmed is only flagged by a change after that confirmation (BOS-1193): else the same old
-    // state change would flag it again on every sweep. `greatest` ignores a null recheckedAt.
-    .where(and(eq(decisions.status, "open"), isNull(decisions.staleAt), sql`${decisions.raisedByAgentId} is not null`, notOnSystemLadder, sql`(${decisions.kind} <> 'permission' or ${decisions.context}->>'plan' = 'true')`, sql`${tickets.stateChangedAt} > greatest(${decisions.createdAt} + (${STATE_CHANGE_GRACE_MS} * interval '1 millisecond'), ${decisions.recheckedAt})`, ...(input.companyId ? [eq(decisions.companyId, input.companyId)] : [])));
-  const out = { flaggedDecisions: [] as string[], woken: [] as string[] };
-  for (const companyId of new Set(open.map((d) => d.companyId))) {
-    const r = await flagCards(db, { cards: open.filter((d) => d.companyId === companyId), reason: "the ticket it is about changed state", wake: input.wake, now, companyId });
-    out.flaggedDecisions.push(...r.flaggedDecisions);
-    out.woken.push(...r.woken);
-  }
-  return out;
-}
-
-/**
- * The re-check clock (BOS-1193, DR-054), run from the sweep: a card its author did not settle in 30 minutes goes to the
- * CEO (one wake per company listing every such card), and a card the CEO did not settle in a further 30 goes back to the
- * owner as "lapsed", which says plainly who failed to re-check it. A lapsed card is not re-checked again.
- */
-export async function recheckDeadlines(db: Db, input: { wake?: WakeFn | null; now?: Date }) {
-  const now = input.now ?? new Date();
-  const lapsed = await db
+  const due = or(
+    and(eq(decisions.recheckStage, "author"), sql`${decisions.recheckStageAt} <= ${new Date(now.getTime() - RECHECK_AUTHOR_MS)}`),
+    and(eq(decisions.recheckStage, "ceo"), sql`${decisions.recheckStageAt} <= ${new Date(now.getTime() - RECHECK_CEO_MS)}`),
+  );
+  const back = await db
     .update(decisions)
-    .set({ recheckStage: "lapsed", recheckStageAt: now })
-    .where(and(eq(decisions.status, "open"), eq(decisions.recheckStage, "ceo"), sql`${decisions.recheckStageAt} <= ${new Date(now.getTime() - RECHECK_CEO_MS)}`))
+    .set({ staleAt: null, staleReason: null, recheckStage: null, recheckStageAt: null })
+    .where(and(eq(decisions.status, "open"), due))
     .returning({ id: decisions.id });
-  const toCeo = await db
-    .update(decisions)
-    .set({ recheckStage: "ceo", recheckStageAt: now })
-    .where(and(eq(decisions.status, "open"), eq(decisions.recheckStage, "author"), sql`${decisions.recheckStageAt} <= ${new Date(now.getTime() - RECHECK_AUTHOR_MS)}`))
-    .returning({ id: decisions.id, companyId: decisions.companyId });
-  for (const companyId of new Set(toCeo.map((c) => c.companyId))) {
-    await wakeCeoForRecheck(db, { companyId, wake: input.wake, ids: toCeo.filter((c) => c.companyId === companyId).map((c) => c.id) });
-  }
-  return { lapsed: lapsed.map((l) => l.id), movedToCeo: toCeo.map((c) => c.id) };
+  return { returned: back.map((b) => b.id) };
 }
 
 export type OwnerAnswer ={ kind: "decision" | "message"; question: string | null; answer: string; at: Date; /** The answered card, for a decision (BOS-1591). */ cardId?: string; /** The ticket the card was about, like "BOS-976" (BOS-1591). */ ticketRef?: string | null; /** The owner's note on the card answer (BOS-1593). */ note?: string };
