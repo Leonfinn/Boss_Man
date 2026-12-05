@@ -62,7 +62,7 @@ On a setup that is not in the first list, Boss Man still refuses to run agents u
 
 ## Install with one command
 
-This is the install for plain Linux and a Proxmox virtual machine (BOS-3669). It does sections 1 to 3 below for you. With Docker installed (above), find this machine's address on your network, which the command asks for:
+This is the install for plain Linux and a Proxmox virtual machine (BOS-3669). It does sections 1 to 3 below for you. **The command only works once a release carries the script:** the first one is the weekly release of 8 Dec 2026. Before that, the command fails with `curl: (22)` and you follow "Do it by hand" below. The website's install guides are built from a release's own commit, so they show this command only when that release has the script. With Docker installed (above), find this machine's address on your network, which the command asks for:
 
 ```
 hostname -I
