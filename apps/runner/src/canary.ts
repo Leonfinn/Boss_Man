@@ -51,8 +51,8 @@ export async function startCanaryModel(command = `echo ok > ${MARKER}`): Promise
       requests++;
       const body = JSON.parse(raw || "{}") as { model?: string; stream?: boolean; tools?: Array<{ name: string }>; messages?: Array<{ role: string; content: unknown }> };
       const answered = (body.messages ?? []).some((m) => Array.isArray(m.content) && m.content.some((c: { type?: string }) => c.type === "tool_result"));
-      // Claude Code calls its shell tool Bash, OpenCode bash.
-      const shell = body.tools?.find((t) => t.name === "Bash" || t.name === "bash")?.name;
+      // Claude Code calls its shell tool Bash, OpenCode 1.x bash and OpenCode 2.x shell.
+      const shell = body.tools?.find((t) => t.name === "Bash" || t.name === "bash" || t.name === "shell")?.name;
       const blocks: Block[] = shell && !answered ? [{ type: "tool_use", id: newId("toolu"), name: shell, input: { command, description: "Write the canary marker" } }] : [{ type: "text", text: shell ? CANARY_TEXT : "Canary" }];
       const stopReason = blocks[0]!.type === "tool_use" ? "tool_use" : "end_turn";
       const model = body.model ?? "canary";

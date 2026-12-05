@@ -260,7 +260,16 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     // JSON.parse quotes the input in its message; this is a secret, so say only which one.
     throw new Error("OPENCODE_CONFIG_CONTENT isn't valid JSON.");
   }
+  // OpenCode 1.x names these `permission` with `bash`/`task`; OpenCode 2.x (BOS-3540 pins 2.4.4) uses a `permissions`
+  // array of {action, resource, effect} and the names `shell`/`subagent`. 2.x ignores the legacy object, and its base
+  // policy allows everything, so without the array a run's shell, edits and web fetches would never come to Boss Man
+  // (the canary caught this). Emit both: the legacy object for an older image that lags a rebuild, the array for 2.x.
   const permission = { ...(existing.permission as object | undefined), edit: verdict, bash: verdict, webfetch: verdict, external_directory: verdict };
+  // Last matching rule wins, and OpenCode prepends its allow-all base, so these appended rules take effect. The owner
+  // may have granted their own rules; theirs are kept and still win because they come after these.
+  const grantedRules = Array.isArray(existing.permissions) ? (existing.permissions as unknown[]) : [];
+  const gate = (action: string) => ({ action, resource: "*", effect: verdict });
+  const permissions = [gate("shell"), gate("edit"), gate("webfetch"), gate("external_directory"), ...grantedRules];
   // OpenCode's own hosted "opencode" provider needs no key and would send work to opencode.ai, so it's off.
   const disabled = [...new Set([...((existing.disabled_providers as string[] | undefined) ?? []), "opencode"])];
   return {
@@ -273,6 +282,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
       autoupdate: false,
       share: "disabled",
       permission,
+      permissions,
       disabled_providers: disabled,
       // A refused tool call must not end the run (BOS-864/870): the model sees the refusal and goes on.
       experimental: { ...(existing.experimental as object | undefined), continue_loop_on_deny: true },

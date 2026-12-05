@@ -78,6 +78,24 @@ describe("Synthetic Infinite mode on OpenCode (BOS-279)", () => {
     expect(dump.config.permission.bash).toBe("ask");
   });
 
+  // BOS-3540: OpenCode 2.x (the pinned 2.4.4) reads permissions from a `permissions` array of
+  // {action, resource, effect} and the actions `shell`/`edit`/`webfetch`/`external_directory`; it ignores the
+  // 1.x `permission` object, and its base policy allows everything, so without the array a run would never come
+  // to Boss Man for a shell command or edit. Emitting both keeps a 1.x image that lags a rebuild working.
+  it("asks Boss Man through OpenCode 2.x's `permissions` array, not only the 1.x `permission` object", () => {
+    const ask = JSON.parse(opencodeEnv(undefined, "ask").OPENCODE_CONFIG_CONTENT!);
+    for (const action of ["shell", "edit", "webfetch", "external_directory"]) {
+      expect(ask.permissions).toContainEqual({ action, resource: "*", effect: "ask" });
+    }
+    const deny = JSON.parse(opencodeEnv(undefined, "deny").OPENCODE_CONFIG_CONTENT!);
+    expect(deny.permissions).toContainEqual({ action: "shell", resource: "*", effect: "deny" });
+    // The 1.x names stay, so an older image still gets the verdict.
+    expect(ask.permission.bash).toBe("ask");
+    // The owner's own rules are kept, after ours, so theirs still win (last match wins).
+    const mine = JSON.parse(opencodeEnv(JSON.stringify({ permissions: [{ action: "shell", resource: "git status *", effect: "allow" }] }), "ask").OPENCODE_CONFIG_CONTENT!);
+    expect(mine.permissions.at(-1)).toEqual({ action: "shell", resource: "git status *", effect: "allow" });
+  });
+
   it("keeps skill folders the owner already granted", () => {
     const config = JSON.parse(opencodeEnv(JSON.stringify({ skills: { paths: ["/owner/skills"] } }), "ask", false, "/run/skills").OPENCODE_CONFIG_CONTENT!);
     expect(config.skills.paths).toEqual(["/owner/skills", "/run/skills"]);
