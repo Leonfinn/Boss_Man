@@ -82,7 +82,9 @@ docker info >/dev/null 2>&1 || die "Docker does not answer for this user. Is Doc
 [ -e "$sock" ] || die "no Docker socket at $sock. If Docker keeps it elsewhere, run this again with BOSSMAN_DOCKER_SOCK=<path>."
 
 compose=docker-compose.images.yml
-dc() { docker compose --env-file images.env -f "$compose" "$@"; }
+# Compose never reads our standard input. The guide's command is `curl ... | bash`, so bash reads this script from that pipe as it goes,
+# and a program that also read the pipe (`docker compose run` passes stdin on to its container) would swallow the rest of the script.
+dc() { docker compose --env-file images.env -f "$compose" "$@" </dev/null; }
 
 # 1. Is this a new install? Both release files in the folder mean it is not: images.env holds the settings, and the update button
 # moves the release. This is decided before anything is made or downloaded, so a refusal below leaves nothing half-written.

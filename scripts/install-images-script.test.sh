@@ -18,6 +18,8 @@ for f in docker-compose.images.yml images.env; do echo "sig of $f" >"$T/web/$f.s
 cat >"$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 echo "docker $*" >>"$FAKE_LOG"
+# With FAKE_READS_STDIN set, `run` and `up` read their standard input to the end, as `docker compose run` does when it passes it on.
+case "$*" in *" run "*|*" up "*) [ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null ;; esac
 case "$*" in
   *"run --rm setup"*)
     if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"
@@ -237,6 +239,15 @@ grep -q '^no script$' "$T/old.out" || fail "a commit with no install script was 
 grep -q '::notice::' "$T/old.out" || fail "a release without the script did not say so"
 ( cd "$G" && RELEASE_SHA="$new_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/new.out" 2>&1 || fail "the release step failed for a commit with the install script: $(cat "$T/new.out")"
 grep -q '^script=install-images.sh$' "$T/new.out" || fail "a commit with the install script did not pick it: $(cat "$T/new.out")"
+# 10. The pasted command is `curl ... | bash`: bash reads the script from the pipe as it runs, so a program that reads the same standard
+# input would swallow the rest of the script (Rex's review). The fake `docker compose run` and `up` read their input to the end here;
+# the piped script must still make the keys, start the stack, wait for the server and say it is running.
+rm -rf "$D" "$T/key-made"; : >"$FAKE_LOG"; rm -f "$T/health-calls"
+# shellcheck disable=SC2002 # a pipe on purpose: the same way `curl ... | bash` hands the script to bash
+cat "$S" | FAKE_READS_STDIN=1 bash -s -- --dir "$D" --host 192.168.2.2 >"$T/out" 2>&1 || fail "the piped script failed"
+said "Boss Man is running" || fail "the piped script did not reach its last message: a program read the rest of the script from the pipe"
+logged "run --rm setup" || fail "the piped script did not make the keys"
+logged " up -d" || fail "the piped script did not start the stack"
 # --help works with nothing installed and prints the options.
 "$S" --help | grep -q -- '--host' || fail "--help does not list --host"
 echo "install-images-script.test.sh: ok"
