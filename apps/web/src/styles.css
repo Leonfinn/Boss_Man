@@ -90,6 +90,26 @@ p { margin: 0; }
 
 /* ---------- Layout ---------- */
 .app { min-height: 100vh; display: flex; flex-wrap: wrap; }
+/* BOS-3624: the "Skip to main content" link. It is the app's first focusable element and sits out of
+   the way (clipped, not display:none, so Tab still reaches it) until it has focus, when it drops in
+   over the top-left corner. It takes no space in .app's flex row while hidden, so no page moves. */
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: -100px;
+  z-index: 100;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+.skip-link:focus { top: 8px; outline: 3px solid #fff; outline-offset: 2px; }
+/* A programmatic focus on the page body (after following the skip link) is not the start of a
+   keyboard walk, so it draws no ring; the page's own controls keep theirs. */
+.app > main:focus { outline: none; }
 /* One width for the expanded menu on every screen (BOS-2745); 240px is what it measured on Chat, where the footer's Settings label fits. */
 :root { --side-width: 240px; }
 .app > nav { flex: 1 1 var(--side-width); max-width: 100%; }
