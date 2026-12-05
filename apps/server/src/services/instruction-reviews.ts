@@ -316,6 +316,19 @@ export function instructionReviewsService(db: Db, deps: Deps) {
         if (gone) await retire(gone, "The files are gone from main.");
         return { kind: "cleared" };
       }
+      // The files are back to a set the owner already answered on: the review still open is for nothing, and that answer stands.
+      if (state?.open && state.covered?.bundleHash === hash && state.covered.answer !== "baseline") {
+        let gone: OpenReview | null = null;
+        await patch(projectId, (cur) => {
+          gone = cur?.open && cur.covered?.bundleHash === hash ? cur.open : null;
+          return gone ? { ...cur!, open: null, seen: list.head, connectPending: false } : null;
+        });
+        if (gone) {
+          await retire(gone, "The files went back to a set the owner already answered on.");
+          await record(db, { companyId: p.companyId, kind: "instruction_review.superseded", summary: `The instruction files in ${p.name} went back to a set the owner already answered on; the review still open was withdrawn.` });
+        }
+        return { kind: "unchanged" };
+      }
       if (state && source === "main" && state.seen === list.head) {
         await svc.reconcile(projectId);
         return { kind: "unchanged" };
