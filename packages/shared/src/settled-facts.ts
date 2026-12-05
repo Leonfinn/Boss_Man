@@ -128,6 +128,25 @@ export const SETTLED_FACTS: SettledFact[] = [
     allowed: [],
     guardedBy: "packages/shared/test/owner-figures-wording.test.ts (R43, BOS-2583): ALLOWED",
   },
+  {
+    id: "background-slots-all-day",
+    fact: "The background run limit (the background slots) applies all day; call them background slots, never overnight slots. 00:00-08:00 is only the owner's quiet time.",
+    ownerWords: "stop calling them overnight slots, they run all day",
+    ruledOn: "2026-12-04",
+    source: "owner chat, 4 Dec ~18:10 UTC, on the CEO's reply about Rosalie's run (engineering/boss-man-cock-ups-from-27-nov-2026); same ruling as BOS-3436 (no day/night split); BOS-3635 keeps it",
+    banned: [
+      // "overnight slot(s)", "overnight background slot(s)", "overnight run slots": the background limit named after the night.
+      /overnight (?:background |run |background run )?slots?/i,
+      // "overnight lane" was the background lane's old name (BOS-1099); "overnight background lane/limit/runs" too.
+      /overnight (?:background )?lanes?/i,
+      /overnight background (?:limit|runs?|agents?)/i,
+    ],
+    bannedExample: { file: "CEO reply, 4 Dec", text: "Rosalie's run used one of the 2 overnight background slots." },
+    answeredBy: { file: "apps/server/src/services/fair-share.ts", name: "HELD_BACKGROUND" },
+    scan: ["web", "server", "shared", "guides", "docs"],
+    cardLint: true,
+    allowed: [],
+  },
 ];
 
 /** The entry with this id; throws on a typo so a caller can't silently read nothing. */

@@ -476,6 +476,107 @@ describe("passed-not-landed: a seat whose check and CI passed and which has not 
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("its last merge check passed at 13:47 UTC and GitHub CI passed at 13:29 UTC");
   });
+
+  // The 5 Dec shape (BOS-3674): passed seats waited 18 minutes behind a front check that ran 80 minutes. That wait is normal; only
+  // a seat that still has not landed 10 minutes after the check ahead ended is a fault.
+  it("a seat waiting behind a running check gets no card, however long; 10 minutes after that check ends with no landing it does", async () => {
+    clock = at(13, 48);
+    const rows = () => ctx.db.select().from(expectations).where(eq(expectations.kind, "passed-not-landed"));
+    const a = await passedSeat("Waiting change");
+    const ledger = ledgerWithSeats([a]);
+    await ledger.pass(); // nothing runs yet: a row starts, clocked from the pass at 13:47
+    expect(await rows()).toHaveLength(1);
+    ctx.advance(2); // 13:50: a check ahead starts
+    const front = await ctx.ticket("Front change");
+    const frontJob = await ctx.job(front.id, { state: "running", startedAt: clock });
+    for (let i = 0; i < 18; i++) {
+      ctx.advance(1); // to 14:08, past the 10 minutes from the pass
+      await ledger.pass();
+    }
+    expect(await ctx.faultCards("passed-not-landed")).toHaveLength(0);
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+    const waited = await rows();
+    expect(waited).toHaveLength(1); // the first row was met and no new one started while the check ahead ran
+    expect(waited[0]!.metAt).not.toBeNull();
+    await ctx.db.update(checkJobs).set({ state: "passed", endedAt: clock }).where(eq(checkJobs.id, frontJob.id)); // 14:08
+    ctx.advance(9); // 14:17
+    await ledger.pass();
+    expect(await ctx.faultCards("passed-not-landed")).toHaveLength(0);
+    ctx.advance(1); // 14:18, 10 minutes after the check ahead ended
+    await ledger.pass();
+    const cards = await ctx.faultCards("passed-not-landed");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain('"Waiting change" passed its merge check at 13:47 UTC and GitHub CI at 13:29 UTC, the merge check ahead of it ended at 14:08 UTC, and has not landed');
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+});
+
+// BOS-3674: 5 Dec 15:46. BOS-3635 and BOS-3653 had passed their checks (and GitHub CI) and waited 18 minutes to land behind the front
+// change, whose own check ran 80 minutes. The seat rule saw no queued or running check and no open GitHub wait, and raised
+// "no merge check has started" for both, although each check had ended before the ledger first saw the seat.
+describe("seat-no-check: a passed check waiting to land behind a running one (BOS-3674)", () => {
+  const ledgerWithSeats = (seats: Array<{ id: string }>) => stuckLedger(ctx.db, { alerts: ctx.built.alerts, homeCompany: async () => ctx.companyId, trainSeats: async () => seats.map((s) => ({ companyId: ctx.companyId, projectId: ctx.projectId, ticketId: s.id })), now: () => clock });
+  const checkEnded = (t: typeof tickets.$inferSelect, passed: boolean | null) =>
+    lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "check_ended", check: "scripts/check-quick.sh", way: "queue", passed }, clock);
+  const rows = () => ctx.db.select().from(expectations).where(eq(expectations.kind, "seat-no-check"));
+
+  it("raises nothing for a seat whose check passed while another merge check is still running, however long it waits", async () => {
+    const front = await ctx.ticket("Front change");
+    const a = await ctx.ticket("Seated change");
+    await ctx.job(front.id, { state: "running", startedAt: clock });
+    await checkEnded(a, true);
+    ctx.advance(1); // the ledger first sees the seat after its check ended
+    const ledger = ledgerWithSeats([a]);
+    await ledger.pass();
+    ctx.advance(4);
+    await ledger.pass();
+    ctx.advance(30);
+    await ledger.pass();
+    expect(await rows()).toHaveLength(0);
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+
+  it("still raises when nothing is queued or running in the project: the wait then has no work ahead of it", async () => {
+    const a = await ctx.ticket("Seated change");
+    await checkEnded(a, true);
+    ctx.advance(1);
+    const ledger = ledgerWithSeats([a]);
+    await ledger.pass();
+    ctx.advance(3);
+    await ledger.pass();
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(1);
+  });
+
+  it("still raises for a check that ended failed or with no result, even with a check running ahead", async () => {
+    const front = await ctx.ticket("Front change");
+    await ctx.job(front.id, { state: "running", startedAt: clock });
+    const failed = await ctx.ticket("Failed change");
+    const unknown = await ctx.ticket("Unknown change");
+    await checkEnded(failed, false);
+    await checkEnded(unknown, null);
+    ctx.advance(1);
+    const ledger = ledgerWithSeats([failed, unknown]);
+    await ledger.pass();
+    ctx.advance(3);
+    await ledger.pass();
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(2);
+  });
+
+  it("a row opened while nothing ran is met once a check ahead is running and the seat's check has passed", async () => {
+    const a = await ctx.ticket("Seated change");
+    await checkEnded(a, true);
+    ctx.advance(1); // the row starts after the check ended, so a newer merge-line row does not meet it
+    const ledger = ledgerWithSeats([a]);
+    await ledger.pass(); // nothing runs yet: a row starts
+    expect(await rows()).toHaveLength(1);
+    ctx.advance(1);
+    const front = await ctx.ticket("Front change");
+    await ctx.job(front.id, { state: "running", startedAt: clock });
+    ctx.advance(3);
+    await ledger.pass();
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+    expect((await rows())[0]!.metAt).not.toBeNull();
+  });
 });
 
 describe("check-over-limit: a check running past its scope's limit plus 10 minutes", () => {
