@@ -10,7 +10,7 @@ import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 
 export const CEO_BATCH_REASON = "ceo batch";
-/** The settings row (Settings → System): `{ minutes }`, 0 switches batching off. */
+/** The settings row (Settings → Limits and checks, "Agents at once"): `{ minutes }`, 0 switches batching off. */
 export const CEO_BATCH_SETTING = "ceo_batch";
 export const DEFAULT_CEO_BATCH_MINUTES = 5;
 export const MAX_CEO_BATCH_MINUTES = 30;
