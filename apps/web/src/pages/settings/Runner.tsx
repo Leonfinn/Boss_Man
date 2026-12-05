@@ -352,7 +352,7 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
             <>
               <dt>Network guard</dt>
               <dd data-testid="runner-guard-row">
-                launcher: {c ? c.guard ?? "not reported" : "no container"} · runner: {s.sandbox?.guard ? (s.sandbox.guard.state === "on" ? "on" : `absent (${s.sandbox.guard.reason})`) : "not reported yet"}
+                Network guard: {c ? (c.guard === "on" ? "on for the launcher" : `missing for the launcher (${c.guard ?? "not reported"})`) : "missing for the launcher (no container)"} · {s.sandbox?.guard ? (s.sandbox.guard.state === "on" ? "on for the runner" : `missing for the runner (${s.sandbox.guard.reason})`) : "not reported for the runner yet"}
               </dd>
             </>
           )}
