@@ -13,6 +13,7 @@ import { when } from "../Runs";
 import type { HostFactsView } from "../../host-facts-display";
 import { workerAddressChoices, workerComposeFile, workerSocketUrl } from "./check-worker-compose";
 import { LoadError } from "../../components/LoadError";
+import { NumberField } from "../../components/NumberField";
 import { SaveButton } from "../../components/SaveButton";
 import { useAction } from "./shared";
 import { DEFAULT_POLICY, policyLine, policyValid, SlotSplitFields, type MachineTakes, type SlotPolicy } from "./SlotSplit";
@@ -275,7 +276,7 @@ function WorkerForm({ draft, setDraft, companies, maxSlots, idPrefix, machineMb 
       <label htmlFor={`${idPrefix}-threads`}>Test threads per check (optional)</label>
       <input id={`${idPrefix}-threads`} type="number" min={1} max={256} value={draft.threads} onChange={(e) => setDraft({ ...draft, threads: e.target.value })} style={{ width: 80 }} />
       <label htmlFor={`${idPrefix}-memory`}>Memory limit per check (GB, optional)</label>
-      <input id={`${idPrefix}-memory`} type="number" min={0.25} step={0.5} value={draft.memoryGb} onChange={(e) => setDraft({ ...draft, memoryGb: e.target.value })} style={{ width: 80 }} />
+      <NumberField id={`${idPrefix}-memory`} value={draft.memoryGb} onChange={(memoryGb) => setDraft({ ...draft, memoryGb })} style={{ width: 80 }} />
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
         The most memory Boss Man lets one check use on this machine. It does not give the machine more memory: the machine's total is set where the worker runs (<code>mem_limit</code> in its compose file). Set this to the machine's memory ÷ checks at once.
       </p>

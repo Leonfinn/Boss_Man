@@ -6,6 +6,7 @@ import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
+import { NumberField } from "../components/NumberField";
 
 const pct = (f: number) => `${Math.round(f * 100)}%`;
 /** "Thu 29 Oct at 14:04": day, date and time in the same style as the reset line. */
@@ -326,7 +327,12 @@ function Trend({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
 
 /** The hold controls for a subscription: threshold, extra usage and which windows count (BOS-227). */
 function QuotaSettings({ s }: { s: FundingStatus }) {
-  const [holdAt, setHoldAt] = useState(Math.round((s.source.quotaHoldAt ?? 0.95) * 100));
+  // Kept as typed while editing (BOS-3679): the box never snaps, steps or refills on a keystroke. The server takes any
+  // whole percent from 80 to 100, checked on Save and said next to the box instead of silently replacing the value.
+  const [holdAtText, setHoldAtText] = useState(String(Math.round((s.source.quotaHoldAt ?? 0.95) * 100)));
+  const holdAt = Number(holdAtText);
+  const holdAtOk = holdAtText.trim() !== "" && Number.isInteger(holdAt) && holdAt >= 80 && holdAt <= 100;
+  const holdAtProblem = holdAtText.trim() === "" ? "Type a percentage from 80 to 100." : !Number.isInteger(holdAt) ? "Use a whole number from 80 to 100." : holdAt < 80 || holdAt > 100 ? "Use a whole number from 80 to 100." : null;
   const [overage, setOverage] = useState<"pause" | "urgent" | "all">(s.source.quotaOverage ?? "pause");
   const [off, setOff] = useState<string[]>(s.source.quotaDisabledWindows ?? []);
   const claude = s.source.provider === "anthropic";
@@ -339,6 +345,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
   const save = async () => {
     setError(null);
+    if (!holdAtOk) return;
     try {
       await api(`/api/funding-sources/${s.source.id}`, { method: "PATCH", body: { quotaHoldAt: holdAt / 100, quotaOverage: overage, quotaDisabledWindows: off, ...(claude ? { fallbackRank: rank ? Number(rank) : null, secretId: secretId || undefined } : {}) } });
       setSaved(true);
@@ -355,9 +362,14 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
       <label className="field-stack">
         <span>Hold routine work at</span>
         <span className="field-inline">
-          <input aria-label="Hold routine work at this percentage" type="number" min={80} max={100} value={holdAt} onChange={(e) => setHoldAt(Math.max(80, Math.min(100, Number(e.target.value) || 95)))} style={{ width: 96 }} />
+          <NumberField aria-label="Hold routine work at this percentage" value={holdAtText} onChange={setHoldAtText} style={{ width: 96 }} aria-invalid={holdAtProblem ? true : undefined} aria-describedby={holdAtProblem ? "hold-at-error" : undefined} />
           <span>%</span>
         </span>
+        {holdAtProblem && (
+          <span id="hold-at-error" role="alert" className="error" style={{ fontSize: 12 }}>
+            {holdAtProblem}
+          </span>
+        )}
       </label>
       {/* The same setting as Claude's extra usage (BOS-227): Synthetic spends paid top-up credit once the weekly allowance is used (BOS-934). */}
       <label className="field-stack">
@@ -409,7 +421,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           <span style={{ fontWeight: 600, fontSize: 13 }}>Switch between Claude accounts</span>
           <label className="field-stack">
             <span>Order (1 is used first; leave empty to keep this account out of the list)</span>
-            <input aria-label="Claude account order" type="number" min={1} max={10} value={rank} onChange={(e) => setRank(e.target.value)} style={{ width: 96 }} />
+            <NumberField aria-label="Claude account order" value={rank} onChange={setRank} style={{ width: 96 }} />
           </label>
           <label className="field-stack">
             <span>Login for this account</span>

@@ -38,7 +38,7 @@ export function SlotSplitFields({ value, onChange, slots, idPrefix }: { value: S
       {value.takes === "both" && (
         <>
           <label htmlFor={`${idPrefix}-kept`}>Kept for merge checks (0 to {slots})</label>
-          <input id={`${idPrefix}-kept`} type="number" min={0} max={slots} value={value.mergeKept} onChange={(e) => onChange({ ...value, mergeKept: Number(e.target.value) })} style={{ width: 80 }} />
+          <input id={`${idPrefix}-kept`} type="number" min={0} max={slots} value={Number.isFinite(value.mergeKept) ? value.mergeKept : ""} onChange={(e) => onChange({ ...value, mergeKept: e.target.value === "" ? NaN : Number(e.target.value) })} style={{ width: 80 }} />
         </>
       )}
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
