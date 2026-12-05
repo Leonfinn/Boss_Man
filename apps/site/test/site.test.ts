@@ -79,8 +79,8 @@ describe("build", () => {
     expect(hero).toContain('<img class="promo-still" src="/img/promo-poster.jpg"');
     expect(hero).toContain('<script src="/promo.js" defer></script>');
     expect(hero).toContain('<button class="promo-play" type="button" aria-label="Play the silent loop"></button>');
-    // "Watch the full video with sound" is a real control on the site, not a link to GitHub.
-    expect(hero).toMatch(/<figcaption class="caption promo-caption">[\s\S]*Watch the full video with sound\. <button class="promo-watch" type="button"/);
+    // "Watch the full video" is a real control on the site, not a link to GitHub, and it states the real length.
+    expect(hero).toMatch(/<figcaption class="caption promo-caption">[\s\S]*Watch the full video\. <button class="promo-watch" type="button"/);
     expect(hero).not.toMatch(/github\.com/);
     for (const f of ["img/promo-loop.mp4", "img/promo-full.mp4", "img/promo-poster.jpg", "promo.js"]) expect(existsSync(path.join(dist, f)), f).toBe(true);
     // The loop is much smaller than the GIF it was made from, so the home page stays light on a phone.

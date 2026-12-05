@@ -95,7 +95,7 @@ a { color: inherit; text-underline-offset: 3px; }
 .stage .card-label { position: absolute; left: 22px; top: -18px; background: var(--amber); color: var(--ink); font-weight: 700; font-size: 15px; padding: 4px 12px; border-radius: 6px; }
 .caption { font-size: 15px; color: var(--chalk-2); padding: 16px 0 40px; }
 
-/* The promo video (BOS-3693): the silent loop near the top, the full video with sound only when asked for. */
+/* The promo video (BOS-3693): the silent loop near the top, the full video only when asked for. */
 .promo { margin-top: 48px; max-width: 960px; }
 .promo-frame { position: relative; border-radius: 14px; overflow: hidden; background: #0f151d; box-shadow: 0 -2px 0 var(--line-dark), 0 30px 80px rgba(5, 9, 15, 0.55); }
 .promo-frame video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; }

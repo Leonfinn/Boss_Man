@@ -1,6 +1,6 @@
 // The home page's promo video (BOS-3693). The loop autoplays muted by itself; this script only does what autoplay and
 // CSS cannot do alone:
-//  - the full video with sound replaces the loop when someone asks for it, so it downloads only then (preload="none"),
+//  - the full video replaces the loop when someone asks for it, so it downloads only then (preload="none"),
 //    and gets focus so a keyboard or screen-reader user lands on its controls;
 //  - a browser that prefers less motion starts no animation: it keeps the still and the play button, which starts the
 //    muted loop (or, once the person asked for it, the full video plays on its own).
