@@ -3,6 +3,7 @@ import {
   deploysNothing,
   GO_LIVE_WAIT_MAX_MS,
   goLiveWaitWords,
+  partlyLiveWords,
   watchGroup,
   ownerApprovedFiles,
   touchesRunnerCode,
@@ -147,5 +148,16 @@ describe("goLiveWaitWords: what the board says a merged ticket waits for (BOS-11
   it("lets a ticket wait three days before the watchdog looks at it again", () => {
     expect(GO_LIVE_WAIT_MAX_MS).toBe(3 * 24 * 60 * 60 * 1000);
     expect(GO_LIVE_WAIT_MAX_MS).toBe(259_200_000);
+  });
+
+  // BOS-3681: the "later commits" wait, and the "partly live" wording beside it.
+  it("has a wait for later commits, and says partly live with the merged sha", () => {
+    const later = goLiveWaitWords("later");
+    expect(later.startsWith("waiting for go-live")).toBe(true);
+    expect(later).toContain("later commits");
+    expect(new Set([goLiveWaitWords("server"), goLiveWaitWords("runner"), goLiveWaitWords("both"), goLiveWaitWords("own"), later]).size).toBe(5);
+    const sha = "e5b9111bb98a721ff397bea5fa929c24940947c0";
+    const words = partlyLiveWords(sha);
+    expect(words).toBe("partly live: e5b9111b is live; later commits are not merged");
   });
 });

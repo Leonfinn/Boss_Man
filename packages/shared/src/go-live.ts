@@ -102,7 +102,7 @@ export const ownerApprovedFiles = (paths: readonly string[]): string[] => paths.
  * What a merged ticket's after-merge checks still wait for: the server deploy, the runner rebuild, or both; or,
  * for a company Boss Man's server doesn't put live (BOS-1345), its CEO marking the ticket live ("own").
  */
-export type GoLiveWait = "server" | "runner" | "both" | "own";
+export type GoLiveWait = "server" | "runner" | "both" | "own" | "later";
 
 /** Plain words for the board: what "waiting for go-live" is waiting for. */
 export const goLiveWaitWords = (w: GoLiveWait): string =>
@@ -112,7 +112,17 @@ export const goLiveWaitWords = (w: GoLiveWait): string =>
       ? "waiting for go-live: the server update and the runner rebuild"
       : w === "runner"
         ? "waiting for go-live: the runner rebuild"
-        : "waiting for go-live: the server update";
+        : w === "later"
+          ? "waiting for go-live: the later commits to be merged (the recorded merge is already live)"
+          : "waiting for go-live: the server update";
+
+/**
+ * BOS-3681: what the go-live line says when a ticket's recorded merge is live but its branch has commits past it that
+ * aren't merged (a reopened ticket whose new work hasn't landed, BOS-3415). "yes" would be wrong: the merge is live,
+ * the later commits are not. Names the merged sha, so the CEO can tell which part is live.
+ */
+export const partlyLiveWords = (merged: string): string =>
+  `partly live: ${merged.slice(0, 8)} is live; later commits are not merged`;
 
 /** How long a ticket may wait before the watchdog looks at it again (nobody may have deployed). */
 export const GO_LIVE_WAIT_MAX_MS = 3 * 24 * 60 * 60 * 1000;

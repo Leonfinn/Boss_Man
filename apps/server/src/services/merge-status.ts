@@ -196,6 +196,39 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
 }
 
 /**
+ * BOS-3681: does the ticket's branch have commits past its recorded merge that aren't merged yet? True when the branch
+ * tip is not contained in the default branch (so a reopened ticket whose new work hasn't landed reads true, BOS-3415).
+ * Null when it can't be told: no merge recorded, no branch, no git host or token, the branch is gone on the host, a
+ * truncated compare (250 commits) or any error. Null reads as "no later commits", so a reader keeps the old line rather
+ * than guessing. Read-only: the host's compare of the default branch with the ticket's branch, no merge, nothing pushed.
+ */
+export async function branchHasLaterCommits(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<boolean | null> {
+  const { deps, ticketWithRepo } = ctx;
+  let row: Awaited<ReturnType<typeof ticketWithRepo>>;
+  try {
+    row = await ticketWithRepo(ticketId, companyId);
+  } catch {
+    return null;
+  }
+  const { t, repoUrl, defaultBranch, gitHost, gitApiBase } = row;
+  if (!t.mergeCommit || !t.branch || !deps.gitHosts || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase) return null;
+  const a = repoUrl ? parseRepoUrl(repoUrl) : null;
+  const token = await deps.gitToken?.(t.companyId).catch(() => undefined);
+  if (!a || !token) return null;
+  const cfg = { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo };
+  try {
+    const ahead = await deps.gitHosts.compare(cfg, token, defaultBranch, t.branch);
+    // A compare that hits the host's 250-commit cap can't say the branch is fully merged; treat it as "can't tell".
+    if (ahead.length >= 250) return null;
+    return ahead.length > 0;
+  } catch (err) {
+    // A branch the host no longer has (deleted after merge) carries nothing: fully merged. Any other error: can't tell.
+    if (err instanceof GitHostError && err.status === 404) return false;
+    return null;
+  }
+}
+
+/**
  * BOS-2907: lines for `tickets read` on GitHub's images job for the ticket (images-job.ts): each architecture's result and
  * how far install-images.test.sh's real install got. Null when there is nothing to show or anything fails unexpectedly;
  * the same conditions as the CI line (a branch, not merged, not done, a GitHub project with a token).

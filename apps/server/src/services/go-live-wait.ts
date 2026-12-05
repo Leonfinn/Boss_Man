@@ -3,7 +3,7 @@
 // on an image built from it. The server has no git, so "contains" is read from merge order, as in
 // runner-image.ts; a merge Boss Man can't place is never assumed to be live.
 import { asc, eq } from "drizzle-orm";
-import type { GoLiveWait } from "@boss-man/shared";
+import { partlyLiveWords, type GoLiveWait } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, projects, settings } from "../db/schema.js";
 import { imageContains, runnerImageCommit } from "./runner-image.js";
@@ -108,8 +108,13 @@ export async function commitIsLive(
   return serverContains(rec.live ?? (fallback && isSha(fallback) ? fallback : null), commit, order, rec.contains);
 }
 
-/** The go-live facts of a merged ticket that every reader needs (liveMarkedAt is required so no caller can forget it). */
-export type GoLiveTicket = { companyId: string; mergeCommit: string | null; touchesRunner: boolean | null; liveMarkedAt: Date | null; liveEvidence?: string | null; deploysNothing?: boolean | null };
+/**
+ * BOS-3681: the go-live facts of a merged ticket that every reader needs (liveMarkedAt is required so no caller can forget
+ * it). `laterCommits` says whether the ticket's branch has commits past the recorded merge that aren't in it: true when it
+ * has (a reopened ticket whose new work hasn't merged, BOS-3415), false when it hasn't, undefined when nobody asked or it
+ * can't be told. The reader (mcp.ts, the release pass) fills it from the branch; goLiveLine and goLiveWaitOf only read it.
+ */
+export type GoLiveTicket = { companyId: string; mergeCommit: string | null; touchesRunner: boolean | null; liveMarkedAt: Date | null; liveEvidence?: string | null; deploysNothing?: boolean | null; laterCommits?: boolean | null };
 
 /**
  * BOS-1345: whether Boss Man's own server (its deploy and its runner image) is how this company's merges go live.
@@ -141,6 +146,8 @@ export async function otherProducts(db: Db, companyId: string): Promise<string[]
  * known to have touched it (touchesRunner true). At merge an unknown file list is stored as true (wait for both);
  * a null is only a ticket merged before this wait existed, which waits for the server alone. A company that puts
  * its own work live waits for its CEO to mark the ticket live ("own"), never for our server (BOS-1345).
+ * BOS-3681: when the recorded merge is live but the ticket's branch has commits past it that aren't merged
+ * (laterCommits), the wait is "later": the after-go-live steps are not clear yet.
  */
 export async function goLiveWaitOf(db: Db, t: GoLiveTicket): Promise<GoLiveWait | null> {
   if (!t.mergeCommit) return null;
@@ -153,17 +160,28 @@ export async function goLiveWaitOf(db: Db, t: GoLiveTicket): Promise<GoLiveWait 
   // Nothing recorded about what runs (a fresh install, a runner that never said its image commit) means there
   // is nothing to wait for: that is the behaviour from before this wait existed, and it can't hang forever.
   // The same holds for a company that puts its own work live: no record means Boss Man keeps no go-live facts here.
-  if (!(await serverIsGoLive(db, t.companyId))) return live === null || t.liveMarkedAt ? null : "own";
+  if (!(await serverIsGoLive(db, t.companyId))) {
+    if (live === null || t.liveMarkedAt) {
+      // BOS-3681: marked live, but the branch has commits past the merge that aren't merged: not clear yet.
+      return t.laterCommits === true ? "later" : null;
+    }
+    return "own";
+  }
   const server = live !== null && !serverContains(live, merge, order, rec.contains);
   const image = await runnerImageCommit(db, t.companyId);
   const runner = t.touchesRunner === true && image !== null && !imageContains(image, merge, order, imageKnown(image, rec));
-  return server && runner ? "both" : server ? "server" : runner ? "runner" : null;
+  if (!server && !runner) {
+    // BOS-3681: the recorded merge runs, but the ticket's branch has commits past it that aren't merged (a reopened
+    // ticket whose new work hasn't landed, BOS-3415): the after-go-live steps are not clear yet.
+    return t.laterCommits === true ? "later" : null;
+  }
+  return server && runner ? "both" : server ? "server" : "runner";
 }
 
 /** The two go-live facts of a merged ticket: undefined where nothing is recorded or needed (no runner code, no report yet). */
 export async function goLiveFacts(
   db: Db,
-  t: { companyId: string; mergeCommit: string | null; touchesRunner: boolean | null },
+  t: { companyId: string; mergeCommit: string | null; touchesRunner: boolean | null; laterCommits?: boolean | null },
 ): Promise<{ live: string | null; server: boolean | undefined; serverUnknownReason?: string; runners: boolean | undefined } | null> {
   if (!t.mergeCommit) return null;
   const merge = t.mergeCommit.toLowerCase();
@@ -183,8 +201,12 @@ export async function goLiveFacts(
 
 const yesNo = (b: boolean | undefined): string => (b === undefined ? "unknown (nothing reported yet)" : b ? "yes" : "no");
 
-/** One line for `tickets read` on a merged ticket (BOS-1024); null for a ticket with no merge commit. */
-export async function goLiveLine(db: Db, t: GoLiveTicket): Promise<string | null> {
+/**
+ * One line for `tickets read` on a merged ticket (BOS-1024); null for a ticket with no merge commit. `laterCommitsOf`
+ * (BOS-3681) is a lazy reader of whether the branch has commits past the merge that aren't merged; it is only asked
+ * when the recorded merge itself reads live, so a read of a ticket that isn't live costs no git-host or runner call.
+ */
+export async function goLiveLine(db: Db, t: GoLiveTicket, laterCommitsOf?: () => Promise<boolean | null>): Promise<string | null> {
   if (t.mergeCommit && !(await serverIsGoLive(db, t.companyId)) && (t.liveMarkedAt || (await liveServerCommit(db, t.companyId)) !== null)) {
     return t.liveMarkedAt
       ? `Go-live: this company puts its own work live; the CEO marked this merge live at ${t.liveMarkedAt.toISOString().slice(0, 16).replace("T", " ")} UTC (evidence: ${t.liveEvidence ?? "none recorded"}).`
@@ -192,6 +214,12 @@ export async function goLiveLine(db: Db, t: GoLiveTicket): Promise<string | null
   }
   const f = await goLiveFacts(db, t);
   if (!f) return null;
+  // BOS-3681: the recorded merge runs, but the branch has commits past it that aren't merged: the ticket is only partly
+  // live, so the line never says "yes" for it. The CEO and the owner rely on this line (BOS-3415, from the 5 Dec cock-up).
+  const later = t.laterCommits ?? (f.server === true && laterCommitsOf ? await laterCommitsOf().catch(() => null) : null);
+  if (later === true && f.server === true) {
+    return `Go-live: ${partlyLiveWords(t.mergeCommit ?? "")}. Say "is live" or "is deployed" only when this says yes.`;
+  }
   const server = `live on the server: ${f.serverUnknownReason ? `can't tell (${f.serverUnknownReason})` : yesNo(f.server)}${f.live ? ` (the server runs commit ${f.live.slice(0, 8)})` : ""}`;
   return `Go-live: ${server}${t.touchesRunner === true ? `; runners rebuilt: ${yesNo(f.runners)}` : ""}. Say "is live" or "is deployed" only when this says yes.`;
 }

@@ -89,6 +89,12 @@ export const releaseLogService = (
     notifyOwner?: (n: NotifyInput) => Promise<unknown>;
     /** Runs on every pass for each company, after the live commit is noted: lets after-merge checks that waited for go-live start (BOS-1021). */
     afterLive?: (companyId: string) => Promise<unknown>;
+    /**
+     * BOS-3681: true when a ticket's branch has commits past its recorded merge that aren't merged yet (a reopened ticket
+     * whose new work hasn't landed). Such a ticket is only partly live, so the owner's setup card is not raised for it.
+     * Absent or null: not asked, keep the old behaviour.
+     */
+    laterCommits?: (ticketId: string) => Promise<boolean | null>;
     /** The host facts a go-live setup card is filled from and checked against (DR-052); without it, every host token
      * becomes its plain label and the lint runs without host facts. */
     ownerSetupFacts?: () => Promise<OwnerSetupFacts>;
@@ -274,6 +280,13 @@ export const releaseLogService = (
       // place is left alone rather than guessed at.
       if (at < 0) continue; // left alone: no card, no withdrawal (DR-061 Q5; it used to fall through and get a card)
       if (steppedBack || (liveAt >= 0 && at > liveAt)) {
+        if (t.ownerSetupDecisionId) withdrawing.add(t.ownerSetupDecisionId);
+        continue;
+      }
+      // BOS-3681: the recorded merge is live, but the ticket's branch has commits past it that aren't merged (a reopened
+      // ticket whose new work hasn't landed, BOS-3415): it is only partly live, so the owner's steps aren't clear yet.
+      // Treated like a step-back: any card already raised is taken back, and none is raised until the later work merges.
+      if (deps.laterCommits && (await deps.laterCommits(t.id).catch(() => null)) === true) {
         if (t.ownerSetupDecisionId) withdrawing.add(t.ownerSetupDecisionId);
         continue;
       }

@@ -489,6 +489,8 @@ export async function buildApp(opts: AppOptions) {
   await checkBundleRoutes(app, db, { store: bundleStore, runners, workers: checkWorkersSvc, checks });
   // After-merge checks that waited for go-live (BOS-1021) start when the server commit or the runner image catches up; review exists further down.
   let releaseGoLive: ((companyId: string) => Promise<unknown>) | undefined;
+  // BOS-3681: whether a ticket's branch has commits past its merge that aren't merged (later commits); filled in beside releaseGoLive.
+  let laterCommits: ((ticketId: string) => Promise<boolean | null>) | undefined;
   await runnerSocketRoutes(app, runners, secretsSvc, { heartbeatMs: opts.heartbeatMs, isLeader: () => leader.isLeader(), checks, onImage: (companyId) => releaseGoLive?.(companyId) ?? Promise.resolve(),
     // BOS-1161: a finished runner rebuild closes the cards that named it in clearsWhen and flags (and wakes the authors of) the rest that talk about the runners.
     onRebuilt: async (companyId) => {
@@ -504,6 +506,9 @@ export async function buildApp(opts: AppOptions) {
     closeTicket: (id) => work.updateTicket(id, { state: "done" }),
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
     afterLive: (companyId) => releaseGoLive?.(companyId) ?? Promise.resolve(),
+    // BOS-3681: whether a ticket's branch has commits past its merge that aren't merged, so a reopened ticket's owner steps
+    // aren't raised while it is only partly live. review exists further down; filled in beside releaseGoLive below.
+    laterCommits: (ticketId) => laterCommits?.(ticketId) ?? Promise.resolve(null),
     // DR-052: go-live setup cards are filled and checked with the host's facts, like every other owner card.
     // hostFacts is created just below; this only runs on a later release pass.
     // BOS-1650: the values behind `[when <fact>]` steps come from the same record server_status shows; null when it can't be read.
@@ -1416,6 +1421,8 @@ export async function buildApp(opts: AppOptions) {
     },
   });
   releaseGoLive = (companyId) => review.releaseGoLiveWaiters(companyId);
+  // BOS-3681: the branch check the owner's setup pass uses, from the same review service.
+  laterCommits = (ticketId) => review.branchHasLaterCommits(ticketId);
   // The owner's read-only merge queue screen (BOS-587): what runs, what waits, how the last ones ended.
   // In server mode (BOS-316, BOS-597) it reports the server-owned check queue's own mode, slots, and
   // running and waiting counts for the company, so the screen can show "waiting for a check slot".
