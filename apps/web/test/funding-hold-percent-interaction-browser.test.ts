@@ -17,9 +17,10 @@ const built = existsSync(path.join(DIST, "index.html"));
 
 const now = () => new Date().toISOString();
 const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, ticketPrefix: "BOS", nextTicketNumber: 12, agents: [], projects: [], createdAt: "2026-11-01T00:00:00Z" };
-const source = { id: "s1", name: "Claude Max", kind: "subscription", provider: "anthropic", monthlyGrantMicros: null, quotaHoldAt: 0.8 };
-const status = {
-  source,
+// Mutable, so a save is visible on the next load (the reload check): the PATCH handler copies quotaHoldAt onto it.
+const source: { id: string; name: string; kind: string; provider: string; monthlyGrantMicros: null; quotaHoldAt: number } = { id: "s1", name: "Claude Max", kind: "subscription", provider: "anthropic", monthlyGrantMicros: null, quotaHoldAt: 0.8 };
+const status = () => ({
+  source: { ...source },
   credit: null,
   quota: [{ window: "seven_day_overage_included", utilization: 0.33, resetsAt: null, status: null, overageInUse: false, observedAt: now() }],
   windowsSeen: ["seven_day_overage_included"],
@@ -27,7 +28,7 @@ const status = {
   daily: [],
   totalSpentMicros: 0,
   coverage: "all",
-};
+});
 
 // Records the PATCHes the page sends, so a save's body can be checked.
 const patches: Array<{ url: string; body: unknown }> = [];
@@ -41,7 +42,7 @@ function answer(p: string): unknown {
   if (p === "/api/notifications/unseen") return { count: 0 };
   if (["/api/runs", "/api/decisions", "/api/decisions/advised", "/api/decisions/with-team", "/api/decisions/closed-notices", "/api/devices", "/api/secrets"].includes(p)) return [];
   if (p === "/api/funding-sources") return [source];
-  if (p === "/api/funding-sources/s1/status") return status;
+  if (p === "/api/funding-sources/s1/status") return status();
   if (p === "/api/budgets") return [];
   if (p === "/api/health") return { role: "leader", version: "1.2.0", commit: "aaaaaaaaaaaa", colour: null, startedAt: now() };
   if (p === "/api/bluegreen" || p === "/api/self-deploy") return { enabled: false };
@@ -73,6 +74,8 @@ beforeAll(async () => {
             body = raw;
           }
           patches.push({ url: p, body });
+          // The save is now the source's stored value, so a reload shows it (the criterion 1 reload check).
+          if (p === "/api/funding-sources/s1" && body && typeof (body as { quotaHoldAt?: number }).quotaHoldAt === "number") source.quotaHoldAt = (body as { quotaHoldAt: number }).quotaHoldAt;
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ...source, ...(body as object) }));
         });
@@ -138,6 +141,7 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
   for (const s of SIZES) {
     it(`${s.name}: clear, type 90, save stores 0.9`, async () => {
       patches.length = 0;
+      source.quotaHoldAt = 0.8;
       const ctx = await browser!.newContext({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, deviceScaleFactor: 1 });
       try {
         const page = await ctx.newPage();
@@ -162,6 +166,13 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
         expect((patch!.body as { quotaHoldAt: number }).quotaHoldAt).toBeCloseTo(0.9, 5);
         expect(await box.inputValue()).toBe("90");
         await saveShot(`bos-3679-after-${s.name}.png`, page);
+        // Criterion 1: reload the page and the box still says 90 (the save really stored it).
+        await page.reload({ waitUntil: "domcontentloaded" });
+        const boxAfterReload = page.getByLabel("Hold routine work at this percentage");
+        await boxAfterReload.waitFor({ timeout: 15_000 });
+        await boxAfterReload.scrollIntoViewIfNeeded();
+        expect(await boxAfterReload.inputValue()).toBe("90");
+        await saveShot(`bos-3679-reloaded-${s.name}.png`, page);
       } finally {
         await ctx.close();
       }
@@ -169,6 +180,7 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
 
     it(`${s.name}: 65 stays on screen but its save is refused with the 80 to 100 message`, async () => {
       patches.length = 0;
+      source.quotaHoldAt = 0.8;
       const ctx = await browser!.newContext({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, deviceScaleFactor: 1 });
       try {
         const page = await ctx.newPage();
