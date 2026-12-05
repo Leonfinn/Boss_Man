@@ -536,7 +536,7 @@ describe("owner chat", () => {
     const second = c.sent.find((x): x is Start => x.type === "run.start")!;
     await c.emit({ type: "run.ended", runId: second.runId, stopReason: "end_turn", error: null });
     await c.settle();
-    expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items.at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it ended its turn without writing one; stop reason "end_turn"), so it was asked again.' });
+    expect((await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items.at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it ended its turn without writing one; stop reason "end_turn"), so Boss Man started it again.' });
   });
 
   it("asks a run that ended without a reply again once, then tells the owner why and flags it (BOS-1734)", async () => {
@@ -555,7 +555,7 @@ describe("owner chat", () => {
     expect(second.runId).not.toBe(first.runId);
     expect(second).toMatchObject({ boardToolsOnly: true, cwd: `/ws/chat/${c.company.id}/${c.ceo.id}` });
     expect((await chat()).find((m) => m.role === "owner")!.runId).toBe(second.runId);
-    expect((await chat()).at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it hit its step limit; stop reason "max_turn_requests"), so it was asked again.' });
+    expect((await chat()).at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it hit its step limit; stop reason "max_turn_requests"), so Boss Man started it again.' });
     expect((await c.db.select().from(runs).where(eq(runs.id, first.runId)))[0]!.outcome).toBe("max_turn_requests");
 
     // Silent again: no third run; the owner reads why, that the message is kept, and gets a flag.
@@ -591,6 +591,22 @@ describe("owner chat", () => {
     await c.scheduler.tick();
     expect(starts().at(-1)!.runId).toBe(fourth.runId);
     expect((await chat()).at(-1)!.text).toBe('CEO finished without a reply (it was cancelled; stop reason "cancelled"). Your message is kept: CEO\'s next chat run answers it, and sending another message starts one.');
+  });
+
+  it("BOS-3659: a chat run cancelled at 183 s before it replied (the never-began cut-off) is started again on the next pass, and the line says so and why", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    const chat = () => c.req("GET", `/api/companies/${c.company.id}/chat`).then((r) => r.json().items as Array<{ role: string; text: string }>);
+    const starts = () => c.sent.filter((x): x is Start => x.type === "run.start");
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Where are we on the update?" });
+    await c.scheduler.tick();
+    const first = starts().at(-1)!;
+    // The runner reports the cancel it was given for a run that never began (no cancel was asked for by hand).
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: "cancelled", error: null });
+    await c.settle();
+    await c.scheduler.tick();
+    expect(starts().at(-1)!.runId).not.toBe(first.runId);
+    expect((await chat()).at(-1)).toMatchObject({ role: "system", text: 'CEO finished without a reply (it was cancelled; stop reason "cancelled"), so Boss Man started it again.' });
   });
 
   it("says when a run fails, and asks again after a runner restart", async () => {

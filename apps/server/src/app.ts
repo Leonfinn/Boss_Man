@@ -109,6 +109,7 @@ import { portalRoutes, sendLogo, type PortalLimits } from "./portal.js";
 import { TicketImageError, ticketImagesService } from "./services/ticket-images.js";
 import { NOTE_KEEP_MAX, NOTE_PASTE_MAX, shrinkNote } from "./services/long-note.js";
 import { ChatError, chatService } from "./services/chat.js";
+import { chatSilenceService } from "./services/chat-silence.js";
 import { chatTraceService } from "./services/chat-trace.js";
 import type { TraceUpdate } from "./services/chat-trace.js";
 import { paService } from "./services/pa.js";
@@ -597,6 +598,7 @@ export async function buildApp(opts: AppOptions) {
     named: { addons: () => addonFacts(), serverHost: () => hostFacts.serverHost(), gitTokenProbe: (companyId) => gitTokenProbe(companyId), limits: async () => { const l = await scheduler.limitsInForce(); return { allCompanies: l.allCompanies, background: l.background }; }, now: opts.now },
     now: opts.now,
   });
+  const chatSilence = chatSilenceService(db, { notify: (agentId, input) => scheduler.notify(agentId, input), trace, now: opts.now });
   const pa =paService(db, {
     notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
@@ -1132,6 +1134,8 @@ export async function buildApp(opts: AppOptions) {
     fault: (kind, input) => ledger.raiseFault({ kind: kind as "spend_reconcile", input }),
     // The owner's messages on tickets that nobody has answered (BOS-425).
     ownerReplies: (t) => ownerReplies.sweep(t),
+    // BOS-3659: the owner chat's messages nobody has answered for 180 s get a line saying why; a cut-off chat run is started again.
+    chatSilence: (t) => chatSilence.sweep(t),
     // Whether a run committed (BOS-612): the branch head from the runner that holds the worktree. Read only when a "looks stuck" card is being written.
     // BOS-3150: the head alone (one rev-parse on a runner with "branch-head"), not a fetch and a full diff per ticket.
     branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),

@@ -435,7 +435,7 @@ export function chatService(
       const [woke] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.runId, runId), eq(wakes.note, NO_REPLY_NOTE)));
       const byHand = !!r.cancelRequestedAt && !r.stopReason;
       if (!woke && !byHand) {
-        await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text: `${r.name} finished without a reply (${stop}), so it was asked again.${did}`, runId });
+        await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text: `${r.name} finished without a reply (${stop}), so Boss Man started it again.${did}`, runId });
         await deps.notify(agentId, { reason: CHAT_REASON, priority: 4, note: NO_REPLY_NOTE, causedByRunId: runId });
         return;
       }
