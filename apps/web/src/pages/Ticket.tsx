@@ -28,6 +28,7 @@ import { LoadError } from "../components/LoadError";
 import { away } from "../server-watch";
 import { blockedUntilWords, waitLine } from "../ticket-wait-line";
 import { TicketWaitLine } from "../components/TicketWaitLine";
+import { TicketWaitChain } from "../components/TicketWaitChain";
 
 type TicketImage = { id: string; name: string; caption: string | null; size: number; createdAt: string };
 import { when } from "./Runs";
@@ -833,6 +834,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const beingChecked = !!t.checkHoldAt && !open.length;
   const approvedMerging = !beingChecked && !open.length && !heldNotOwner && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing" && !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
   const earlyDecide = beingChecked || approvedMerging;
+  // BOS-3715: a held ("Passed, held") or Blocked ticket shows its whole wait chain to the end, and says what the approval did.
+  const allApproved = !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
+  const showWaitChain = !!links.data?.chain?.links?.some((l) => l.open) && (t.systemState === "blocked" || !!t.hold || approvedMerging);
   // BOS-3163: what a Blocked ticket waits on, named by reference as the Board's group line does.
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
   // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.
@@ -912,6 +916,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       </header>
 
       {wait && <TicketWaitLine wait={wait} />}
+      {showWaitChain && <TicketWaitChain t={t} chain={links.data?.chain} approved={allApproved} />}
 
       {statusLine.data?.statusLine && (
         <div className="card" role="status" data-ticket-status-line="true" style={{ marginBottom: 16 }}>

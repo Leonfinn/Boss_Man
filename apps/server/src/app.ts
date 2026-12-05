@@ -123,6 +123,7 @@ import { secretScanService } from "./services/secret-scan.js";
 import { PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
+import { raiseCrowdedBlockers } from "./services/wait-chain.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
 import { splitStuckWatches } from "./services/after-merge-check-tickets.js";
@@ -1040,6 +1041,8 @@ export async function buildApp(opts: AppOptions) {
     priorityWatch: () => priorityWatch.run(),
     // BOS-2581: a milestone the owner put in the CEO's hands turning At risk or Late; tells only.
     milestoneRisk: () => milestoneRisk.run(),
+    // BOS-3715: an open ticket three or more finished ones wait on is marked urgent and the CEO told once.
+    raiseCrowded: () => raiseCrowdedBlockers(db, { wake: (input) => scheduler.wake(input) }),
     // BOS-2863: an event check ends 7 days after go-live; it closes as "not observed" and its assignee is warned a day before.
     // BOS-2934: also the old watches, builds watching their own event, and builds left with only their check tickets.
     // BOS-3016: first, the one-time split of builds left Blocked on a watch with no check ticket, so this pass can close them.

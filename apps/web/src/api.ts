@@ -639,9 +639,13 @@ export type PlanNode = {
   holdingUp: number;
 };
 export type Plan = { nodes: PlanNode[]; edges: Array<{ id: string; from: string; to: string }>; columns: string[][]; startHold?: { reason: string; tickets: Array<{ id: string; title: string; link: string }> } | null };
+/** One link of a ticket's whole wait chain (BOS-3715): a ticket with its state and assignee, or a card/engagement. */
+export type WaitChainLink = { kind: "ticket" | "engagement" | "decision"; id: string; ref: string | null; title: string; state: string; assignee: string | null; open: boolean; until?: "merged" | "done"; depth: number; link: string };
 export type TicketLinks = {
   waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; open: boolean; until?: "merged" | "done"; link: string }>;
   blocks: Array<{ dependencyId: string; id: string; title: string; state: string; link: string }>;
+  /** BOS-3715: every link the ticket waits on to the end, and whether the chain was cut (a cycle or very deep). Absent from an older server. */
+  chain?: { links: WaitChainLink[]; chainEnds: boolean };
 };
 
 /** One ticket in the ticket page's Related section. */

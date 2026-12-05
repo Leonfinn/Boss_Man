@@ -8,6 +8,7 @@ import { agents, companies, decisions, engagements, features, keyResults, milest
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
+import { waitChain } from "./wait-chain.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
@@ -402,7 +403,9 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       // A card being re-checked is not the owner's to answer yet (BOS-1193), so this ticket's page doesn't offer to answer it.
       const hiddenCards = await hiddenWhileRechecked(db, ds);
       const t = (id: string) => ts.find((x) => x.id === id);
+      const chain = await waitChain(db, ticketId);
       return {
+        chain,
         waitsOn: rows
           .filter((r) => r.blockedTicketId === ticketId)
           .map((r) => {
