@@ -300,6 +300,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
    * BOS-3662: the guard and the download must see the same addresses. Each host is resolved once and kept for
    * 60 s; that same answer is what a connection may use, and only while every address in it is public.
    */
+  // shortcut: lost on restart, harmless because a fresh process just resolves each host again (BOS-3662).
   const hostCache = new Map<string, { at: number; addrs: string[] }>();
   const HOST_TTL_MS = 60_000;
   async function publicAddresses(host: string): Promise<string[]> {
