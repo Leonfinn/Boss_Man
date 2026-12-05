@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api, usd, type Agent, type Company, type Project } from "../../api";
 import { hashQuery, usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
@@ -405,7 +405,102 @@ export function projectsToCsv(list: Array<{ id: string; name: string }>, statsFo
   );
 }
 
-function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats }: { p: Project; go: (to: string) => void; agents: Agent[]; onStar: () => void; starBusy?: boolean; onChanged: () => void; stats?: ProjectSummary }) {
+/** The cost repair's readout as the server sends it (BOS-3206/BOS-3415): the per-month figures and the step-0 audit counts. */
+type CostMonth = { month: string; recordedMicros: number; correctedMicros: number; tokenPricedMicros: number; rows: number };
+type CostRepairReadout = {
+  // Both are optional: a server answer without them (an older database still doing its one dry run) must still render.
+  report?: { dryRun: boolean; months: CostMonth[]; runsChanged: number; rowsChanged: number };
+  audit?: { duplicateRowCount: number; orphanRowCount: number; mismatchedRowCount: number };
+  figuresAt: string | null;
+  held: { at: string | null; novMicros: number | null } | null;
+};
+
+/**
+ * The one-time cost correction's figures, shown on a screen (BOS-3415). It used to be a JSON address only, which sat
+ * loading for minutes on the live database and had no page for the owner to open; this screen loads the same readout,
+ * so the owner can see the figures and whether the page answers quickly. Read-only: nothing here changes anything.
+ */
+export function CostRepairReadout({ p }: { p: Project }) {
+  // Loaded once when the settings panel is opened, with a Refresh: the figures never change after the correction ran, so
+  // there is nothing to poll for, and a poll here would keep the minutes-long first read going (BOS-3415).
+  const [r, setR] = useState<CostRepairReadout | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setError(null);
+    api<CostRepairReadout>(`/api/projects/${p.id}/cost-repair`)
+      .then((got) => {
+        // An answer with neither report nor audit is not the readout (a quiet server's empty reply): retry, never render it.
+        if (!got.report && !got.audit) throw new Error("The server did not return the correction's figures. Try again.");
+        setR(got);
+      })
+      .catch((e: Error) => setError(e.message));
+  }, [p.id]);
+  useEffect(load, [load]);
+  return (
+    <section aria-labelledby={`cost-repair-${p.id}`} style={{ display: "grid", gap: 8, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+      <h3 id={`cost-repair-${p.id}`}>Cost correction</h3>
+      {r ? (
+        <>
+          <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+            The one-time correction of past cost rows. Figures are what the correction saw and did{r.figuresAt ? `, saved ${new Date(r.figuresAt).toLocaleString()}` : ""}. Read-only.{" "}
+            <button type="button" className="linkish" onClick={load}>
+              Refresh
+            </button>
+          </p>
+          {/* A server answer with no report yet (an older database still doing its one dry run, or none) shows the
+              note and the audit only, never a crash on a missing table. */}
+          {r.report?.months && (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ fontSize: 13 }}>
+                <thead>
+                  <tr>
+                    <th scope="col">Month</th>
+                    <th scope="col">Recorded</th>
+                    <th scope="col">Token-priced</th>
+                    <th scope="col">Corrected</th>
+                    <th scope="col">Rows</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {r.report.months.map((m) => (
+                    <tr key={m.month}>
+                      <th scope="row">{m.month}</th>
+                      <td>{usd(m.recordedMicros)}</td>
+                      <td>{usd(m.tokenPricedMicros)}</td>
+                      <td>{usd(m.correctedMicros)}</td>
+                      <td>{m.rows}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {r.report && (
+            <p style={{ fontSize: 13, margin: 0 }}>
+              {r.report.dryRun ? `The correction would change ${r.report.runsChanged} run${r.report.runsChanged === 1 ? "" : "s"} (${r.report.rowsChanged} cost row${r.report.rowsChanged === 1 ? "" : "s"}).` : `The correction changed ${r.report.runsChanged} run${r.report.runsChanged === 1 ? "" : "s"} (${r.report.rowsChanged} cost row${r.report.rowsChanged === 1 ? "" : "s"}).`}
+            </p>
+          )}
+          {r.held && (
+            <p className="error" style={{ fontSize: 13, margin: 0 }}>
+              Held back: November's token-priced total was {r.held.novMicros != null ? usd(r.held.novMicros) : "outside the expected range"}, so nothing was changed until it is settled.
+            </p>
+          )}
+          {r.audit && (
+            <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+              Old cost-row check: {r.audit.duplicateRowCount} run{r.audit.duplicateRowCount === 1 ? "" : "s"} with more than one cost row, {r.audit.orphanRowCount} cost row{r.audit.orphanRowCount === 1 ? "" : "s"} with no run, {r.audit.mismatchedRowCount} row{r.audit.mismatchedRowCount === 1 ? "" : "s"} whose company or funding source differs from its run's.
+            </p>
+          )}
+        </>
+      ) : error ? (
+        <LoadError what="the cost correction's figures" message={error} onRetry={load} />
+      ) : (
+        <Loader label="Loading the cost correction's figures" />
+      )}
+    </section>
+  );
+}
+
+function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats, showCostRepair }: { p: Project; go: (to: string) => void; agents: Agent[]; onStar: () => void; starBusy?: boolean; onChanged: () => void; stats?: ProjectSummary; showCostRepair?: boolean }) {
   const [open, setOpen] = useState(false);
   const summary = p.repoUrl ? `Repo set · ${p.landing === "pull_request" ? "opens pull requests" : "merges into the default branch"}` : "Documents and research · work is kept in the wiki and on each task";
   return (
@@ -424,6 +519,9 @@ function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats }: { p:
       {stats && <p className="muted" style={{ fontSize: 13, margin: "2px 0 0" }} title={POINTS_EXPLAINED}>{projectSummaryLine(stats)}</p>}
       <div id={`settings-${p.id}`} hidden={!open} style={{ marginTop: 10 }}>
         <ProjectRow p={p} agents={agents} onChanged={onChanged} />
+        {/* BOS-3415 review: the figures come from one company-wide row, so the panel is on one card only, and only while
+            that card is open — otherwise opening Settings → Projects sent one slow request per project at once. */}
+        {open && showCostRepair && <CostRepairReadout p={p} />}
         <GithubWatch projectId={p.id} />
       </div>
     </div>
@@ -508,7 +606,7 @@ export function ProjectsPage({ companies, companyId, go, onChanged }: { companie
             )}
             {projects.data?.length
               ? sortProjects(active, sort, statsFor).map((p) => (
-                  <ProjectCard key={p.id} p={p} go={go} agents={company.agents} onStar={() => patch(p.id, { starred: !p.starred })} starBusy={act.busy} stats={statsFor(p.id)} onChanged={() => { projects.reload(); onChanged?.(); }} />
+                  <ProjectCard key={p.id} p={p} go={go} agents={company.agents} onStar={() => patch(p.id, { starred: !p.starred })} starBusy={act.busy} stats={statsFor(p.id)} showCostRepair={p.id === active[0]?.id} onChanged={() => { projects.reload(); onChanged?.(); }} />
                 ))
               : projects.data && <p>No projects yet.</p>}
             {act.view}
