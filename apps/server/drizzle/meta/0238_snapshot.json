@@ -5479,24 +5479,7 @@
           "default": "now()"
         }
       },
-      "indexes": {
-        "funding_sources_one_google": {
-          "name": "funding_sources_one_google",
-          "columns": [
-            {
-              "expression": "provider",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"funding_sources\".\"provider\" = 'google'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "funding_sources_secret_id_secrets_id_fk": {
           "name": "funding_sources_secret_id_secrets_id_fk",

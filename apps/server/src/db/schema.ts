@@ -975,10 +975,9 @@ export const fundingSources = pgTable("funding_sources", {
   signinState: text("signin_state"),
   signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
   createdAt: createdAt(),
-}, (t) => [
-  // BOS-3379: one person's Google subscription (Antigravity terms 6(c)), so at most one Google source, even when two saves race.
-  uniqueIndex("funding_sources_one_google").on(t.provider).where(sql`${t.provider} = 'google'`),
-]);
+  // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
+  // named in the release that adds it (docs/10-migrations.md rule 5), so saves take fundingService.withGoogleLock instead.
+});
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);
 
