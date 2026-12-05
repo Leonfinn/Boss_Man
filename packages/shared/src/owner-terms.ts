@@ -169,6 +169,19 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "Prompt text a run saves into the model's cache the first time, so later turns can read it back. It counts as tokens a run spends, beside input and output.",
     pattern: /\bcached write\b/i,
   },
+  {
+    // BOS-3719: the read-only panel on Settings → Projects that shows the one-time correction of past cost figures.
+    id: "cost-correction",
+    term: "Cost correction",
+    meaning: "A one-time read-only page that shows how Boss Man fixed earlier cost figures that were worked out before it knew a model's real price. It changes nothing; it only shows the figures it saw and did.",
+    pattern: /\bcost correction\b/i,
+  },
+  {
+    id: "token-priced",
+    term: "Token-priced",
+    meaning: "A cost worked out from the tokens a run actually used at the model's price, rather than a rough estimate. Boss Man shows it beside the recorded figure so the two can be compared.",
+    pattern: /\btoken-priced\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
