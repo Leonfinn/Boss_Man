@@ -2,24 +2,24 @@
 // state and assignee), and after an approval on a held ticket it says what the approval did: what holds it and who.
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { TicketDetail } from "../src/api";
+import type { TicketDetail, WaitChainLink } from "../src/api";
 import { TicketWaitChain, approvalResultWords, linkWords } from "../src/components/TicketWaitChain";
 
 const t = { companyId: "c1" } as TicketDetail;
 
-const chain = (links: Array<Record<string, unknown>>, chainEnds = true) => ({ links: links as never, chainEnds });
+const chain = (links: WaitChainLink[], chainEnds = true) => ({ links, chainEnds });
 
-const link = (over: Record<string, unknown>) => ({
+const link = (over: Partial<WaitChainLink>): WaitChainLink => ({
+  id: "x",
   kind: "ticket",
-  id: over.id ?? "x",
-  ref: over.ref ?? "BOS-1",
-  title: over.title ?? "A task",
-  state: over.state ?? "review",
-  assignee: over.assignee ?? "X",
-  open: over.open ?? true,
-  depth: over.depth ?? 1,
-  link: `#/tickets/${over.id ?? "x"}`,
+  ref: "BOS-1",
+  title: "A task",
+  state: "review",
+  assignee: "X",
+  open: true,
+  depth: 1,
   ...over,
+  link: `#/tickets/${over.id ?? "x"}`,
 });
 
 describe("TicketWaitChain (BOS-3715 criterion 1)", () => {
