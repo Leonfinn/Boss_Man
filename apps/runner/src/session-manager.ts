@@ -373,6 +373,10 @@ export function opencodeMajor(bin = "opencode"): Promise<number> {
     });
   });
 }
+/** The major version `opencodeMajor` already resolved for this bin, or 2 when it hasn't been asked yet (BOS-3540). */
+export function cachedOpencodeMajor(bin = "opencode"): number {
+  return opencodeMajorCache.get(bin) ?? 2;
+}
 /** The ACP adapter to run for an agent kind. Claude's adapter lives in the ready Claude pack, not in the
  * runner's node_modules (DR-050): the pack's bin comes in as `claudeAdapter` (from main.ts). Without a
  * ready pack, a Claude run says Claude isn't installed here rather than failing on a missing module.
@@ -945,7 +949,7 @@ export class SessionManager {
     }
   }
 
-  private async launchEnv(cmd: StartCommand, secrets: Record<string, string>): Promise<NodeJS.ProcessEnv> {
+  private launchEnv(cmd: StartCommand, secrets: Record<string, string>, opencodeMajorVersion?: number): NodeJS.ProcessEnv {
     const base = this.opts.baseEnv ?? process.env;
     const env: NodeJS.ProcessEnv = {};
     for (const k of BASE_ENV_KEYS) if (base[k] !== undefined) env[k] = base[k];
@@ -972,7 +976,7 @@ export class SessionManager {
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     // The permission shape follows the running binary's major version (BOS-3540): a 1.x OpenCode refuses a `permissions` array.
-    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, await opencodeMajor(this.opts.adapterBins?.opencode ?? "opencode")));
+    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, opencodeMajorVersion ?? 2));
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
     // Kept scratch (BOS-592): proofs and check logs that /tmp loses on every restart. Made here so a command
     // that only wants to write into it never has to, and reported as a warning when it can't be made.
@@ -1156,7 +1160,7 @@ export class SessionManager {
           await new Promise((r) => setTimeout(r, Math.min(base * 2 ** (attempt - 1), this.opts.secretsRetry?.maxDelayMs ?? 10_000)));
         }
       }
-      env = await this.launchEnv(cmd, secrets);
+      env = this.launchEnv(cmd, secrets, cmd.agentKind === "opencode" ? await opencodeMajor(this.opts.adapterBins?.opencode ?? "opencode") : undefined);
     } catch (err) {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't load the company's secrets: ${String(err)}` });
       return;
@@ -1221,7 +1225,7 @@ export class SessionManager {
       try {
         skillsDir = writeSkills(path.join(this.opts.skillsRoot ?? path.join(tmpdir(), "bossman-skills"), cmd.runId), cmd.skills);
         // OpenCode takes the folder through its config, the same files Claude gets (BOS-2264).
-        if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills"), await opencodeMajor(this.opts.adapterBins?.opencode ?? "opencode")));
+        if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills"), cachedOpencodeMajor(this.opts.adapterBins?.opencode ?? "opencode")));
       } catch (err) {
         emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's skills: ${String((err as Error)?.message ?? err)}` });
         return;
