@@ -52,7 +52,6 @@ export const SETTINGS_SUBJECTS = [
     subject: "Money",
     places: [
       { page: "funding", section: "budgets-h", sectionLabel: "Budgets" },
-      { page: "company" },
       { route: "projects", label: "Projects" },
     ],
   },
