@@ -128,6 +128,9 @@ const saveShot = async (name: string, page: any) => {
 };
 
 const SIZES = [
+  // The owner's laptop/desktop (a mouse, like Safari at 1550 wide): the CEO's report says it snaps to 80/100 too, so
+  // typing 90 here is checked as well.
+  { name: "laptop-1550x900", width: 1550, height: 900, touch: false },
   { name: "brave-foldable-1667x724", width: 1667, height: 724, touch: true },
   { name: "phone-380", width: 380, height: 844, touch: true },
 ];
@@ -173,6 +176,34 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
         await boxAfterReload.scrollIntoViewIfNeeded();
         expect(await boxAfterReload.inputValue()).toBe("90");
         await saveShot(`bos-3679-reloaded-${s.name}.png`, page);
+      } finally {
+        await ctx.close();
+      }
+    });
+
+    // The workaround the owner tried: select the existing value, then type 90 over it. Before the fix this jumped to 100.
+    it(`${s.name}: select the existing 80 and type 90 over it stays 90 and saves 0.9`, async () => {
+      patches.length = 0;
+      source.quotaHoldAt = 0.8;
+      const ctx = await browser!.newContext({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, deviceScaleFactor: 1 });
+      try {
+        const page = await ctx.newPage();
+        await page.goto(`${base}/#/settings/c1/funding`, { waitUntil: "domcontentloaded" });
+        const box = page.getByLabel("Hold routine work at this percentage");
+        await box.waitFor({ timeout: 15_000 });
+        await box.scrollIntoViewIfNeeded();
+        expect(await box.inputValue()).toBe("80");
+        // Select all the text, then type 90: the selection is replaced by what was typed, no step, no jump to 100.
+        await box.selectText();
+        await box.pressSequentially("90");
+        expect(await box.inputValue()).toBe("90");
+        await saveShot(`bos-3679-selected-type-${s.name}.png`, page);
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await page.waitForFunction(() => document.body.innerText.includes("Saved"), undefined, { timeout: 5000 });
+        const patch = patches.find((p) => p.url === "/api/funding-sources/s1");
+        expect(patch, "a PATCH was sent").toBeTruthy();
+        expect((patch!.body as { quotaHoldAt: number }).quotaHoldAt).toBeCloseTo(0.9, 5);
+        expect(await box.inputValue()).toBe("90");
       } finally {
         await ctx.close();
       }
