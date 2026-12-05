@@ -262,7 +262,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   }
   if (retroAgent) registerRetro(server, services.retro, scope);
   registerRunTools(server, db, services, scope, hooks, undefined, withServerStatus);
-  registerRoadmap(server, db, services.work, services.planning, scope);
+  registerRoadmap(server, db, services.work, services.planning, services.decisions, scope);
   registerTicketMoves(server, db, { review: services.review, work: services.work, feedback: services.feedback, skillProposals: services.skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, false);
   registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents }, scope);
   registerViewImage(server, services.images, scope);
@@ -1794,7 +1794,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   };
 
   registerBoard(server, db, scope);
-  registerRoadmap(server, db, work, services.planning, scope);
+  registerRoadmap(server, db, work, services.planning, services.decisions, scope);
   registerTicketMoves(server, db, { review, work, feedback, skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, true);
   registerNotes(server, db, scope, true, { ticketChat });
 

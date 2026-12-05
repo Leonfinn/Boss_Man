@@ -123,6 +123,7 @@ import { secretScanService } from "./services/secret-scan.js";
 import { PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
+import { milestoneDateService } from "./services/milestone-date.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
 import { splitStuckWatches } from "./services/after-merge-check-tickets.js";
@@ -1168,6 +1169,9 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now,
   });
   decisionsSvc.setSkillHook((ctx, companyId, answer, by) => skillProposals.decide(companyId, ctx.proposalId, answer, by));
+  // BOS-3745: the owner's answer to a proposed milestone date changes the date itself (or keeps it) and tells the PM.
+  const milestoneDates = milestoneDateService(db, { planning: roadmapPlanning, wake: (agentId, input) => scheduler.notify(agentId, { ...input, priority: 2 }), now: opts.now });
+  decisionsSvc.setMilestoneDateHook((ctx, companyId, answer, card) => milestoneDates.answered(ctx, companyId, answer, card));
   // A limit or auth failure closes into one card per account (DR-017 B, BOS-469 point 3): the agent's own
   // funding source, or the one the run used when it says so.
   const limitRequeues = limitRequeue(db, { now: opts.now ?? (() => new Date()) });

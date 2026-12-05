@@ -1,0 +1,141 @@
+// BOS-3745: the PM (or the CEO) proposes a new milestone date with the roadmap tool's propose_date; the owner approves it
+// on one card and Boss Man changes the date itself (or keeps the old one), recording it in the activity log and telling
+// the agent that asked. While one proposal for a milestone is open, a second replaces it instead of adding a card.
+import { randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { and, eq } from "drizzle-orm";
+import { issueRunToken } from "../src/mcp.js";
+import { activity, decisions, milestones, wakes } from "../src/db/schema.js";
+import { makeApp, signIn, type TestApp } from "./helpers.js";
+
+let ctx: Awaited<ReturnType<typeof setup>>;
+
+async function setup() {
+  const built: TestApp = await makeApp();
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
+  const { cookie } = await signIn(built);
+  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co", ceo: { name: "Chief", agentKind: "claude", model: "claude-opus-5-5" } })).json() as { company: { id: string }; ceo: { id: string } };
+  const pm = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Pat - Product Manager", template: "product-manager" })).json() as { id: string };
+  const engineer = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Ed - Engineer", template: "engineer" })).json() as { id: string };
+  const objective = (await req("POST", `/api/companies/${company.id}/objectives`, { title: "Ship it", priority: 1 })).json() as { id: string };
+  const milestone = (await req("POST", `/api/objectives/${objective.id}/milestones`, { title: "Launch", targetDate: "2026-10-10" })).json() as { id: string };
+  return { ...built, cookie, base, req, company, ceo, pm, engineer, objective, milestone };
+}
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+afterEach(async () => {
+  await ctx.close();
+});
+
+const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
+
+async function agent(agentId: string) {
+  const token = await issueRunToken(ctx.db, { companyId: ctx.company.id, agentId, runId: randomUUID() });
+  const c = new Client({ name: "test", version: "0" });
+  await c.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+  return c;
+}
+
+const readTargetDate = async (id: string) => (await ctx.db.select({ targetDate: milestones.targetDate }).from(milestones).where(eq(milestones.id, id)))[0]!.targetDate;
+const openCards = async () => (await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.company.id), eq(decisions.status, "open")))).filter((d) => (d.context as { type?: string }).type === "milestone_date");
+const answer = (id: string, answerText: string) => ctx.req("POST", `/api/decisions/${id}/answer`, { answer: answerText });
+
+describe("roadmap propose_date (BOS-3745)", () => {
+  it("a product manager raises one owner card showing the milestone, its old and new dates and the reason", async () => {
+    const c = await agent(ctx.pm.id);
+    const res = await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-11-20", reason: "The team is behind by a month." } });
+    expect(res.isError).not.toBe(true);
+    expect(textOf(res)).toMatch(/card/);
+    const cards = await openCards();
+    expect(cards).toHaveLength(1);
+    const card = cards[0]!;
+    expect(card.kind).toBe("approval");
+    expect(card.tier).toBe("owner");
+    expect(card.raisedByAgentId).toBe(ctx.pm.id);
+    expect(card.options).toEqual(["Approve", "Keep the old date"]);
+    expect(card.question).toContain("Launch");
+    expect(card.question).toContain("2026-10-10");
+    expect(card.question).toContain("2026-11-20");
+    expect(card.question).toContain("The team is behind by a month.");
+    // Nothing has changed yet.
+    expect(await readTargetDate(ctx.milestone.id)).toBe("2026-10-10");
+    await c.close();
+  });
+
+  it("the CEO can propose a date too", async () => {
+    const c = await agent(ctx.ceo.id);
+    const res = await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-11-20", reason: "Owner asked to push it." } });
+    expect(res.isError).not.toBe(true);
+    expect(await openCards()).toHaveLength(1);
+    await c.close();
+  });
+
+  it("a worker (not the CEO or a product manager) is refused", async () => {
+    const c = await agent(ctx.engineer.id);
+    const res = await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-11-20", reason: "Moving it." } });
+    expect(isError(res)).toBe(true);
+    expect(await openCards()).toHaveLength(0);
+    await c.close();
+  });
+
+  it("Approve changes the date itself, records it in the activity log and wakes the proposer", async () => {
+    const c = await agent(ctx.pm.id);
+    await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-11-20", reason: "Behind by a month." } });
+    const [card] = await openCards();
+    expect((await answer(card!.id, "Approve")).statusCode).toBe(200);
+    expect(await readTargetDate(ctx.milestone.id)).toBe("2026-11-20");
+    const logged = await ctx.db.select().from(activity).where(and(eq(activity.companyId, ctx.company.id), eq(activity.kind, "roadmap")));
+    expect(logged.some((r) => r.summary.includes("2026-11-20") && r.summary.includes("Launch"))).toBe(true);
+    // The proposer is told: a wake for them says the date moved, and Boss Man made the change.
+    const told = await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.pm.id), eq(wakes.reason, "milestone date answered")));
+    expect(told).toHaveLength(1);
+    expect(told[0]!.note).toContain("2026-11-20");
+    expect(told[0]!.note).toMatch(/Boss Man changed it/);
+    expect(await openCards()).toHaveLength(0);
+    await c.close();
+  });
+
+  it("Keep the old date leaves the date unchanged and tells the proposer", async () => {
+    const c = await agent(ctx.pm.id);
+    await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-11-20", reason: "Behind by a month." } });
+    const [card] = await openCards();
+    expect((await answer(card!.id, "Keep the old date")).statusCode).toBe(200);
+    expect(await readTargetDate(ctx.milestone.id)).toBe("2026-10-10");
+    const logged = await ctx.db.select().from(activity).where(and(eq(activity.companyId, ctx.company.id), eq(activity.kind, "roadmap")));
+    expect(logged.some((r) => r.summary.includes("kept the old date"))).toBe(true);
+    expect(logged.some((r) => r.summary.includes("2026-11-20 not applied") || r.summary.includes("not applied"))).toBe(true);
+    const told = await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.pm.id), eq(wakes.reason, "milestone date answered")));
+    expect(told).toHaveLength(1);
+    expect(told[0]!.note).toMatch(/kept the old date/);
+    await c.close();
+  });
+
+  it("a second proposal for the same milestone replaces the open card instead of adding one", async () => {
+    const c = await agent(ctx.pm.id);
+    await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-11-20", reason: "First date." } });
+    const [first] = await openCards();
+    await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-12-05", reason: "A later date." } });
+    const open = await openCards();
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(first!.id);
+    expect(open[0]!.question).toContain("2026-12-05");
+    const [old] = await ctx.db.select().from(decisions).where(eq(decisions.id, first!.id));
+    expect(old!.status).toBe("withdrawn");
+    await c.close();
+  });
+
+  it("a proposal with the date it already has is refused", async () => {
+    const c = await agent(ctx.pm.id);
+    const res = await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-10-10", reason: "Same." } });
+    expect(isError(res)).toBe(true);
+    expect(await openCards()).toHaveLength(0);
+    await c.close();
+  });
+});
