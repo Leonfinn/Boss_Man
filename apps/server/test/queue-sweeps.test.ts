@@ -1183,7 +1183,8 @@ describe("the server ends runs it can't reach", () => {
 
     // The runner restarts, and never reports this run (its record of live runs was lost, say).
     await ctx.runners.bootSeen(runner!, "boot-2");
-    const held = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "engagement", note: "Engagement: the server is back." });
+    // An "unblocked" wake: an agent-started wake the CEO is given at once (an engagement note would wait in the CEO's batch, BOS-3703).
+    const held = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "unblocked", note: "A ticket you waited on was merged." });
     await ctx.scheduler.tick();
     expect((await ctx.db.select().from(wakes).where(eq(wakes.id, held.id)))[0]!.statusReason).toBe(HELD_AGENT);
     // Inside the replay window the runner's own "interrupted" reports get their chance first.
