@@ -7,7 +7,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-fail() { echo "FAIL: $*"; cat "$T/out" 2>/dev/null || true; echo "--- fake log:"; cat "$T/log" 2>/dev/null || true; exit 1; }
+fail() { echo "FAIL: $*"; [ ! -f "$T/out" ] || cat "$T/out"; echo "--- fake log:"; [ ! -f "$T/log" ] || cat "$T/log"; exit 1; }
 mkdir -p "$T/bin" "$T/web"
 echo "services: {}" >"$T/web/docker-compose.images.yml"
 printf 'BOSSMAN_REGISTRY=registry.invalid/me\nBOSSMAN_SERVER_DIGEST=sha256:aaaa\n' >"$T/web/images.env"
@@ -40,7 +40,8 @@ case "$url" in
   https://api.github.com/*) cat "$FAKE_DIR/web/releases.json" ;;
   https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; cp "$FAKE_DIR/web/$f" "$out" ;;
   http://*/api/health)
-    n=$(($(cat "$FAKE_DIR/health-calls" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE_DIR/health-calls"
+    prev=0; [ ! -f "$FAKE_DIR/health-calls" ] || prev=$(cat "$FAKE_DIR/health-calls")
+    n=$((prev + 1)); echo "$n" >"$FAKE_DIR/health-calls"
     [ "$n" -gt "${CURL_FAILS:-0}" ] ;;
   *) exit 6 ;;
 esac
