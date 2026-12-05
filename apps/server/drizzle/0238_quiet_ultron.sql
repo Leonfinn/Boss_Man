@@ -1,0 +1,1 @@
+ALTER TABLE "runs" ADD COLUMN "stepped_down" boolean DEFAULT false NOT NULL;
